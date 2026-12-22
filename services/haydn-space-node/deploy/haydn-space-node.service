@@ -1,0 +1,24 @@
+[Unit]
+Description=Haydn Space Node (Audio-Only & Zero-SPOF Community Hub)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=haydn
+Group=haydn
+ExecStart=/usr/local/bin/haydn-space-node \
+    --listen 127.0.0.1:8788 \
+    --public-origin https://space.example.com \
+    --operator community-hub \
+    --data-dir /var/lib/haydn-space
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/haydn-space
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target

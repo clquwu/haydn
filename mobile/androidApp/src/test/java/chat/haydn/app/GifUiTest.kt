@@ -1,0 +1,125 @@
+package chat.haydn.app
+
+import chat.haydn.shared.BetaConversation
+import chat.haydn.shared.BetaMessage
+import chat.haydn.shared.GifSearchItem
+import chat.haydn.shared.HaydnAppState
+import org.junit.Assert.*
+import org.junit.Test
+
+class GifUiTest {
+    private val wave = GifSearchItem("wave", "Wave", "/preview", "/wave.gif")
+
+    @Test fun favoritesRequestTrendingOnlyWhenEmpty() {
+        assertEquals("", GifTab.Favorites.requestTerm("", emptyList()))
+        assertNull(GifTab.Favorites.requestTerm("", listOf(wave)))
+        assertNull(GifTab.Favorites.requestTerm("  ", listOf(wave)))
+        assertEquals("", GifTab.Trending.requestTerm("  ", listOf(wave)))
+    }
+
+    @Test fun searchOverridesEitherTabUntilCleared() {
+        for (tab in GifTab.entries) {
+            assertEquals("party", tab.requestTerm("party", emptyList()))
+            assertEquals("party", tab.requestTerm("party", listOf(wave)))
+        }
+    }
+
+    @Test fun favoriteMatchesControllerByEitherIdOrMediaUrl() {
+        val favorites = listOf(wave)
+        assertTrue(wave.copy(mediaUrl = "/new.gif").isFavorite(favorites))
+        assertTrue(wave.copy(id = "new").isFavorite(favorites))
+        assertFalse(wave.copy(id = "new", mediaUrl = "/new.gif").isFavorite(favorites))
+    }
+
+    @Test fun onlyGifHeadersQualifyForDirectGifSending() {
+        assertTrue(hasGifHeader("GIF89a".encodeToByteArray()))
+        assertTrue(hasGifHeader("GIF87a".encodeToByteArray()))
+        assertFalse(hasGifHeader("GIF".encodeToByteArray()))
+        assertFalse(hasGifHeader("GIF88a".encodeToByteArray()))
+        assertFalse(hasGifHeader("RIFF1234WEBP".encodeToByteArray()))
+    }
+
+    @Test fun mapperRecognizesMimeOrLegacyExtensionInDirectAndGroupMessages() {
+        val message = BetaMessage(
+            "m", fromMe = true, senderName = null, createdAtMs = 1, timeLabel = "10:00",
+            fileName = "wave.bin", fileMimeType = "IMAGE/GIF",
+        )
+        val conversation = BetaConversation("dm", "dm", "Ada", "ada", messages = listOf(
+            message,
+            message.copy(eventIdHex = "n", fromMe = false, fileName = "wave.GiF", fileMimeType = null),
+            message.copy(eventIdHex = "p", fileName = "wave.gif.png", fileMimeType = "image/png"),
+            message.copy(eventIdHex = "hidden", hiddenLocally = true),
+        ))
+        for (group in listOf(false, true)) {
+            val state = HaydnAppState(
+                activeConversationId = conversation.id, conversations = listOf(conversation.copy(isGroup = group)),
+            )
+            val messages = HaydnFixtureMapper.toFixture(state).threadMessages
+            assertEquals(listOf(true, true, false), messages.map { it.file?.isGif })
+        }
+    }
+
+    @Test fun inboxLabelsImagesAndKeepsOtherFileNames() {
+        fun preview(name: String, mime: String?): String {
+            val message = BetaMessage(
+                "m", fromMe = true, senderName = null, createdAtMs = 1, timeLabel = "10:00",
+                fileName = name, fileMimeType = mime,
+            )
+            val chat = BetaConversation("dm", "dm", "Ada", "ada", messages = listOf(message))
+            return HaydnFixtureMapper.toFixture(HaydnAppState(conversations = listOf(chat))).conversations.single().previewText
+        }
+        assertEquals("GIF", preview("wave.GiF", null))
+        assertEquals("GIF", preview("wave.bin", "IMAGE/GIF"))
+        assertEquals("GIF", preview("wave.gif", "image/png"))
+        assertEquals("Photo", preview("wave.gif.png", "image/png"))
+        assertEquals("File: doc.pdf", preview("doc.pdf", "application/pdf"))
+    }
+
+    @Test fun replyPrefersTextThenMediaVoiceAndFileName() {
+        val message = BetaMessage("m", fromMe = false, senderName = null, createdAtMs = 1, timeLabel = "10:00")
+        assertEquals("Hello", message.copy(text = "Hello", fileName = "wave.gif").replyTargetText())
+        assertEquals("GIF", message.copy(text = " ", fileName = "wave.GIF").replyTargetText())
+        assertEquals("GIF", message.copy(fileMimeType = "image/gif").replyTargetText())
+        assertEquals("Photo", message.copy(fileMimeType = "IMAGE/PNG").replyTargetText())
+        assertEquals("Voice note", message.copy(voiceDurationMs = 500, fileName = "note.opus").replyTargetText())
+        assertEquals("doc.pdf", message.copy(fileName = "doc.pdf").replyTargetText())
+        assertEquals("Message", message.copy(text = "", fileName = " ").replyTargetText())
+    }
+
+    @Test fun cacheEvictsLeastRecentlyUsedAndKeepsActiveCopiesIntact() {
+        val cache = GifCache()
+        val entries = List(9) { byteArrayOf((it + 1).toByte()) }
+        repeat(8) { cache.put(it.toString(), entries[it]) }
+        val active = requireNotNull(cache.copy("0"))
+        cache.put("8", entries.last())
+        assertNull(cache.copy("1"))
+        assertArrayEquals(byteArrayOf(0), entries[1])
+        assertArrayEquals(byteArrayOf(1), cache.copy("0"))
+        cache.close()
+        assertTrue(entries.all { it.single() == 0.toByte() })
+        assertNull(cache.copy("0"))
+        assertArrayEquals(byteArrayOf(1), active)
+    }
+
+    @Test fun aLateDownloadCannotRepopulateABackgroundedCache() {
+        val cache = GifCache()
+        cache.close()
+        val late = byteArrayOf(7, 42)
+        cache.put("wave", late)
+        assertArrayEquals(ByteArray(2), late)
+        assertNull(cache.copy("wave"))
+    }
+
+    @Test fun sendingAndReplacingAPreviewCannotCorruptAnotherOwner() {
+        val cache = GifCache()
+        val original = byteArrayOf(42)
+        cache.put("wave", original)
+        requireNotNull(cache.copy("wave")).fill(0)
+        assertArrayEquals(byteArrayOf(42), original)
+        val replacement = byteArrayOf(19)
+        cache.put("wave", replacement)
+        assertArrayEquals(byteArrayOf(0), original)
+        cache.remove("wave")
+        assertArrayEquals(byteArrayOf(0), replacement)
+    }
+}

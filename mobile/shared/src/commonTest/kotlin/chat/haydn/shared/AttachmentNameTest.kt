@@ -1,0 +1,29 @@
+package chat.haydn.shared
+
+import kotlin.test.Test
+import kotlin.test.assertEquals
+
+class AttachmentNameTest {
+    @Test
+    fun imageNamesUseTheResolvedTypeWhenThePickerOmitsAnExtension() {
+        assertEquals("1000012345.jpg", attachmentDisplayName("1000012345", "image/jpeg"))
+        assertEquals("photo.png", attachmentDisplayName(null, "image/png"))
+        assertEquals("photo.webp", attachmentDisplayName(" attachment.bin ", "IMAGE/WEBP"))
+        assertEquals("holiday.jpg", attachmentDisplayName("holiday.bin", "image/jpeg; charset=binary"))
+        assertEquals("a".repeat(75) + ".webp", attachmentDisplayName("a".repeat(100), "image/webp"))
+    }
+
+    @Test
+    fun existingExtensionsAndNonImageNamesArePreserved() {
+        assertEquals("my.photo.JPEG", attachmentDisplayName("my.photo.JPEG", "image/jpeg"))
+        assertEquals("notes", attachmentDisplayName("notes", "text/plain"))
+        assertEquals("report.pdf", attachmentDisplayName("report.pdf", "application/pdf"))
+        assertEquals("attachment.bin", attachmentDisplayName("  ", "application/octet-stream"))
+        assertEquals("photo", attachmentDisplayName("photo", "image/*"))
+    }
+
+    @Test
+    fun unsafeProviderTextCannotReorderTheDisplayedExtension() {
+        assertEquals("a_b_c.jpg", attachmentDisplayName("a/b\\c\u202E\n", "image/jpeg"))
+    }
+}

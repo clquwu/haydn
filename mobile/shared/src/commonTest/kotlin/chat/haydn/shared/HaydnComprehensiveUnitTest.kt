@@ -1,0 +1,358 @@
+package chat.haydn.shared
+
+import kotlin.test.Test
+import kotlin.test.assertContentEquals
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
+import kotlin.test.assertNotEquals
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+
+/**
+ * Comprehensive unit test suite covering every shared pure-KMP Haydn module:
+ * - Bip39 mnemonic generation, validation, checksum tampering, NFKD & passphrase derivation
+ * - SafetyCode pairwise symmetry, formatting, sensitivity
+ * - ExifStripper JPEG / PNG / WebP stripping & fail-closed TIFF/DNG/HEIC rejection
+ * - DisplayNamePolicy & HandlePolicy edge cases
+ * - CallStateMachine full lifecycle & IP-privacy ICE filtering
+ * - OperatorFailoverPool per-component partial failover & cooldown recovery
+ * - OutboxCoordinator monotonic sequences, defensive copies, quarantine, prefix retirement
+ * - HaydnEvent all 13 EventKind variants + negative validation boundaries
+ * - HaydnAppState privacy transparency & settings invariants
+ */
+class HaydnComprehensiveUnitTest {
+
+    // --- 1. BIP39 Recovery Words ---
+
+    @Test
+    fun bip39GenerateValidateAndDeterministicSeed() {
+        val entropy = ByteArray(32) { (it * 17 + 3).toByte() }
+        val words = Bip39.entropyToMnemonic(entropy)
+        assertEquals(24, words.size)
+        assertTrue(Bip39.validate24Words(words))
+
+        // Corrupt last word -> checksum must fail
+        val tampered = words.toMutableList()
+        tampered[23] = if (tampered[23] == "abandon") "ability" else "abandon"
+        assertFalse(Bip39.validate24Words(tampered))
+
+        // Wrong word count or non-wordlist token -> fail
+        assertFalse(Bip39.validate24Words(words.dropLast(1)))
+        assertFalse(Bip39.validate24Words(words.dropLast(1) + "notaword123"))
+
+        // Deterministic PBKDF2-HMAC-SHA512 seed + passphrase separation
+        val seedA = Bip39.toSeed64(words)
+        val seedB = Bip39.toSeed64(words.map { "  ${it.uppercase()}  " })
+        val seedPass = Bip39.toSeed64(words, passphrase = "secret")
+        assertEquals(64, seedA.size)
+        assertContentEquals(seedA, seedB)
+        assertFalse(seedA.contentEquals(seedPass))
+
+        // Random generation always yields a valid 24-word phrase
+        val randWords = Bip39.generate24Words()
+        assertEquals(24, randWords.size)
+        assertTrue(Bip39.validate24Words(randWords))
+    }
+
+    // --- 2. Pairwise SafetyCode ---
+
+    @Test
+    fun safetyCodeSymmetricFormattedAndSensitive() {
+        val alice = "a".repeat(64)
+        val bob = "b".repeat(64)
+        val c1 = SafetyCode.compute(alice, bob)
+        val c2 = SafetyCode.compute(bob.uppercase(), alice.uppercase())
+        assertEquals(c1, c2)
+        val groups = c1.split(" ")
+        assertEquals(5, groups.size)
+        assertTrue(groups.all { it.length == 5 && it.all(Char::isDigit) })
+
+        val bobBitFlip = "b".repeat(63) + "c"
+        assertNotEquals(c1, SafetyCode.compute(alice, bobBitFlip))
+    }
+
+    // --- 3. ExifStripper (JPEG, PNG, WebP, TIFF/DNG fail-closed, non-image passthrough) ---
+
+    @Test
+    fun exifStripperStripsJpegExifAndCommentsPreservingImage() {
+        // Minimal synthetic JPEG: SOI + APP1(EXIF "GPS") + COM("secret") + SOF0 + SOS + entropy + EOI
+        val jpeg = byteArrayOf(
+            0xFF.toByte(), 0xD8.toByte(), // SOI
+            0xFF.toByte(), 0xE1.toByte(), 0x00, 0x07, 'E'.code.toByte(), 'X'.code.toByte(), 'I'.code.toByte(), 'F'.code.toByte(), 0x00, // APP1
+            0xFF.toByte(), 0xFE.toByte(), 0x00, 0x05, 'g'.code.toByte(), 'p'.code.toByte(), 's'.code.toByte(), // COM
+            0xFF.toByte(), 0xC0.toByte(), 0x00, 0x04, 0x08, 0x01, // SOF0
+            0xFF.toByte(), 0xDA.toByte(), 0x00, 0x03, 0x01, // SOS header
+            0x11, 0x22, 0x33, // scan data
+            0xFF.toByte(), 0xD9.toByte(), // EOI
+        )
+        val stripped = ExifStripper.stripImageMetadata(jpeg, "image/jpeg", "photo.jpg")
+        val asText = stripped.decodeToString()
+        assertFalse(asText.contains("EXIF"))
+        assertFalse(asText.contains("gps"))
+        assertEquals(0xFF.toByte(), stripped[0])
+        assertEquals(0xD8.toByte(), stripped[1])
+        assertEquals(0xFF.toByte(), stripped[stripped.size - 2])
+        assertEquals(0xD9.toByte(), stripped[stripped.size - 1])
+    }
+
+    @Test
+    fun exifStripperRejectsTiffAndPassesPlainText() {
+        val littleTiff = byteArrayOf(0x49, 0x49, 0x2A, 0x00, 0x08, 0x00, 0x00, 0x00)
+        assertFailsWith<IllegalArgumentException> {
+            ExifStripper.stripImageMetadata(littleTiff, "image/tiff", "raw.dng")
+        }
+        val plain = "Hello PDF or plain document".encodeToByteArray()
+        assertContentEquals(plain, ExifStripper.stripImageMetadata(plain, "text/plain", "note.txt"))
+    }
+
+    // --- 4. DisplayNamePolicy & HandlePolicy ---
+
+    @Test
+    fun displayNamePolicyUtf8BoundaryAndTrimming() {
+        assertEquals("Alex", DisplayNamePolicy.requireValid("  Alex  "))
+        assertFailsWith<IllegalArgumentException> { DisplayNamePolicy.requireValid("") }
+        assertFailsWith<IllegalArgumentException> { DisplayNamePolicy.requireValid("   \t\n ") }
+
+        // 16 x 4-byte emoji = exactly 64 UTF-8 bytes (allowed); 17 x 4 = 68 bytes (rejected)
+        val exact64 = "🚀".repeat(16)
+        assertTrue(DisplayNamePolicy.fits(exact64))
+        assertEquals(exact64, DisplayNamePolicy.requireValid(exact64))
+        val over64 = "🚀".repeat(17)
+        assertFalse(DisplayNamePolicy.fits(over64))
+        assertFailsWith<IllegalArgumentException> { DisplayNamePolicy.requireValid(over64) }
+    }
+
+    @Test
+    fun handlePolicyExactNormalizationAndRejection() {
+        assertEquals("alice.99", HandlePolicy.normalizeExact("  @Alice.99  "))
+        assertEquals("bob_chat", HandlePolicy.normalizeExact("bob_chat"))
+        assertNull(HandlePolicy.normalizeExact("ab")) // too short
+        assertNull(HandlePolicy.normalizeExact("bad space"))
+        assertNull(HandlePolicy.normalizeExact(".leadingdot"))
+        assertNull(HandlePolicy.normalizeExact("trailingdot."))
+        assertNull(HandlePolicy.normalizeExact("double..dot"))
+        assertNull(HandlePolicy.normalizeExact("café")) // non-ASCII confusable rejected
+    }
+
+    // --- 5. CallStateMachine (IP-privacy enforcement + full call lifecycle) ---
+
+    @Test
+    fun callStateMachineEnforcesRelayOnlyAndLifecycle() {
+        val sm = CallStateMachine()
+        val turn = TurnCredentials(
+            urls = listOf("turns:turn.haydn.chat:5349"),
+            username = "u1",
+            credential = "p1",
+            ttlSeconds = 3600,
+        )
+
+        // Relay-only mode MUST fail closed without TURN credentials
+        assertTrue(
+            sm.startOutgoing("1".repeat(32), "chat-1", "Jonas", video = false, hideIpFromContacts = true, turn = null)
+                .isFailure,
+        )
+        assertEquals(CallPhase.IDLE, sm.state.phase)
+
+        // ICE candidate filter: RELAY_ONLY permits ONLY `typ relay`
+        assertTrue(sm.allowIceCandidate("candidate:1 1 UDP 16777215 1.2.3.4 50000 typ relay", IceTransportMode.RELAY_ONLY))
+        assertFalse(sm.allowIceCandidate("candidate:2 1 UDP 2122260223 192.168.1.5 50001 typ host", IceTransportMode.RELAY_ONLY))
+        assertFalse(sm.allowIceCandidate("candidate:3 1 UDP 1686052607 203.0.113.5 50002 typ srflx", IceTransportMode.RELAY_ONLY))
+        assertFalse(sm.allowIceCandidate("   ", IceTransportMode.DIRECT_WITH_TURN_FALLBACK))
+
+        // Outgoing call lifecycle: IDLE -> OUTGOING_RINGING -> ACTIVE -> ENDED
+        val started = sm.startOutgoing(
+            "1".repeat(32),
+            "chat-1",
+            "Jonas",
+            video = true,
+            hideIpFromContacts = true,
+            turn = turn,
+        ).getOrThrow()
+        assertEquals(CallPhase.OUTGOING_RINGING, started.phase)
+        assertEquals(IceTransportMode.RELAY_ONLY, started.iceMode)
+
+        // Second concurrent call must fail
+        assertTrue(
+            sm.startOutgoing("2".repeat(32), "chat-2", "Amara", video = false, hideIpFromContacts = false, turn = null)
+                .isFailure,
+        )
+
+        sm.toggleMute()
+        assertTrue(sm.state.muted)
+        // Video calls start with speaker ON by default
+        assertTrue(sm.state.speakerOn)
+        sm.toggleSpeaker()
+        assertFalse(sm.state.speakerOn)
+        sm.toggleVideo()
+        assertFalse(sm.state.videoEnabled)
+        sm.toggleCameraFacing()
+        assertFalse(sm.state.frontCamera)
+
+        sm.endCall("hangup")
+        assertEquals(CallPhase.ENDED, sm.state.phase)
+        assertEquals("hangup", sm.state.endReason)
+    }
+
+    // --- 6. OperatorFailoverPool ---
+
+    @Test
+    fun operatorFailoverPoolIsolatesCapabilitiesAndRecoversAfterCooldown() {
+        val op1 = "https://op1.example"
+        val op2 = "https://op2.example"
+        val pool = OperatorFailoverPool(listOf("$op1/", op2, op1), failureCooldownMs = 10_000L)
+        assertEquals(listOf(op1, op2), pool.operators)
+
+        // Trip ONLY op1.SIA; op1.EDGE & op1.TURN remain healthy!
+        pool.recordFailure(op1, OperatorCapability.SIA, nowMs = 1_000L)
+        assertEquals(listOf(op2), pool.healthyFor(OperatorCapability.SIA, nowMs = 2_000L))
+        assertEquals(listOf(op1, op2), pool.healthyFor(OperatorCapability.EDGE, nowMs = 2_000L))
+        assertEquals(listOf(op2, op1), pool.orderedFor(OperatorCapability.SIA, nowMs = 2_000L))
+
+        // Cooldown elapsed -> op1.SIA recovers automatically
+        assertEquals(listOf(op1, op2), pool.healthyFor(OperatorCapability.SIA, nowMs = 12_000L))
+
+        // Explicit /v1/health marking TURN false disables TURN even after cooldown
+        pool.applyHealth(op1, RelayServicesHealth(edge = true, quilAnchor = true, sia = true, turn = false, wake = true), nowMs = 15_000L)
+        assertEquals(listOf(op2), pool.healthyFor(OperatorCapability.TURN, nowMs = 15_000L))
+        pool.recordSuccess(op1, OperatorCapability.TURN)
+        assertEquals(listOf(op1, op2), pool.healthyFor(OperatorCapability.TURN, nowMs = 15_000L))
+    }
+
+    // --- 7. OutboxCoordinator ---
+
+    @Test
+    fun outboxCoordinatorMonotonicQuarantineAndPrefixRetirement() {
+        assertFailsWith<IllegalArgumentException> { OutboxCoordinator(nextSequence = 5L, retiredThrough = 0L) }
+
+        val outbox = OutboxCoordinator()
+        fun textEvt(i: Int) = HaydnEvent(
+            eventIdHex = (i + 1).toString(16).padStart(32, '0'),
+            createdAtMs = 1_700_000_000_000L + i,
+            kind = EventKind.Text("msg-$i"),
+        )
+
+        val e1 = outbox.enqueue(textEvt(1))
+        val e2 = outbox.enqueue(textEvt(2))
+        val e3 = outbox.enqueue(textEvt(3))
+        assertEquals(1L, e1.sequence)
+        assertEquals(2L, e2.sequence)
+        assertEquals(3L, e3.sequence)
+
+        // Mutating returned payload copy MUST NOT mutate internal immutable journal entry
+        e1.payloadBytes[0] = 0x00
+        assertNotEquals(0x00.toByte(), outbox.entry(1L)!!.payloadBytes[0])
+
+        outbox.markUploaded(1L, "aa".repeat(32))
+        outbox.markPrepared(2L, "bb".repeat(32))
+        // Seq 2 is still pending upload, so only prefix through 1 is retirable
+        assertEquals(1L, outbox.computeRetirableWatermark())
+        outbox.commitRetirement(1L)
+        assertEquals(1L, outbox.currentRetiredWatermark)
+        assertEquals(2, outbox.unretiredCount)
+
+        // Quarantine all remaining pending sends (seq 2 prepared + seq 3 queued)
+        assertEquals(2, outbox.quarantineAllPending("device revoked"))
+        // Quarantined entries are intentionally NOT silently retired until explicitly abandoned/resolved!
+        assertNull(outbox.computeRetirableWatermark())
+        assertEquals(2, outbox.unretiredCount)
+    }
+
+    // --- 8. HaydnEvent all variants & negative boundaries ---
+
+    @Test
+    fun haydnEventAllVariantsAndRejections() {
+        val validMedia = EncryptedMediaRef(
+            transport = "relay",
+            objectId = "a".repeat(64),
+            keyHex = "b".repeat(64),
+            ciphertextSha256Hex = "c".repeat(64),
+            mirrors = listOf("https://relay.example"),
+        )
+        val kinds = listOf(
+            EventKind.Text("Hello", replyToHex = "1".repeat(32)),
+            EventKind.Introduction("Hi there!"),
+            EventKind.Reaction("2".repeat(32), "❤️"),
+            EventKind.Reaction("2".repeat(32), null),
+            EventKind.Edit(targetIdHex = "2".repeat(32), revision = 2, newBody = "Updated text"),
+            EventKind.VoiceNote(durationMs = 3_500, waveform = listOf(10, 40, 80), objectRef = validMedia, caption = "caption"),
+            EventKind.FileCard("report.pdf", "application/pdf", 12_345L, validMedia),
+            EventKind.DeleteForEveryone("3".repeat(32)),
+            EventKind.DeliveryReceipt("3".repeat(32)),
+            EventKind.ReadReceipt("3".repeat(32)),
+            EventKind.CallOffer("4".repeat(32), video = true, relayOnly = true, sdp = "v=0"),
+            EventKind.CallAnswer("4".repeat(32), video = false, relayOnly = true, sdp = "v=0"),
+            EventKind.CallIce(callIdHex = "4".repeat(32), candidate = "candidate:1 typ relay", sdpMlineIndex = 0, sdpMid = "0"),
+            EventKind.CallEnd("4".repeat(32), "hangup"),
+        )
+        for ((idx, k) in kinds.withIndex()) {
+            val evt = HaydnEvent(
+                eventIdHex = (idx + 1).toString(16).padStart(32, '0'),
+                createdAtMs = 1_700_000_000_000L + idx,
+                kind = k,
+            )
+            val dec = HaydnEvent.decode(evt.encode())
+            assertEquals(evt, dec)
+        }
+
+        // Security rejections: path traversal & bidi override in FileCard, zero event_id, negative timestamp
+        assertFailsWith<IllegalArgumentException> {
+            HaydnEvent(eventIdHex = "0".repeat(32), createdAtMs = 1L, kind = EventKind.Text("x")).encode()
+        }
+        assertFailsWith<IllegalArgumentException> {
+            HaydnEvent(eventIdHex = "1".repeat(32), createdAtMs = -5L, kind = EventKind.Text("x")).encode()
+        }
+        assertFailsWith<IllegalArgumentException> {
+            HaydnEvent(
+                eventIdHex = "1".repeat(32),
+                createdAtMs = 1L,
+                kind = EventKind.FileCard("../evil.sh", "text/plain", 10L, validMedia),
+            ).encode()
+        }
+        assertFailsWith<IllegalArgumentException> {
+            HaydnEvent(
+                eventIdHex = "1".repeat(32),
+                createdAtMs = 1L,
+                kind = EventKind.FileCard("photo\u202Egpj.exe", "image/jpeg", 10L, validMedia),
+            ).encode()
+        }
+    }
+
+    // --- 9. HaydnAppState transparency rows & privacy banner default ---
+
+    @Test
+    fun appStateDefaultsAndTransparencyRowsHonesty() {
+        val defaultState = HaydnAppState()
+        assertTrue(defaultState.showChatPrivacyBanner)
+        assertTrue(defaultState.hideIpFromContacts)
+        assertTrue(defaultState.genericLockscreenAlerts)
+        assertFalse(defaultState.realCoppiceEncryptionActive)
+
+        val previewRows = defaultState.privacyTransparencyRows()
+        assertEquals("Preview only. Connect to a server to start private encrypted chats.", previewRows.first().visibility)
+        val serverRow = previewRows.first { it.observer == "Servers that deliver your messages" }
+        assertTrue(serverRow.visibility.startsWith("Preview messages aren’t encrypted."))
+        assertFalse(serverRow.visibility.contains("can’t read"))
+        val hiddenIp = previewRows.first { it.observer == "Your IP address with contacts" }
+        assertTrue(hiddenIp.visibility.contains("group audio calls", ignoreCase = true))
+        assertTrue(hiddenIp.visibility.contains("instead of exposing your IP", ignoreCase = true))
+        assertTrue(previewRows.last().visibility.contains("Others can still see it."))
+
+        val liveState = defaultState.copy(
+            isOnboarded = true,
+            realCoppiceEncryptionActive = true,
+            hideIpFromContacts = false,
+            publicHandlePublished = true,
+            meHandle = "alex",
+        )
+        val liveRows = liveState.privacyTransparencyRows()
+        assertEquals(
+            "Only the people in each chat can read your messages and listen to voice notes.",
+            liveRows.first().visibility,
+        )
+        val ipRow = liveRows.first { it.observer.contains("IP address", ignoreCase = true) }
+        assertTrue(ipRow.visibility.contains("direct file or call connections", ignoreCase = true))
+        val userRow = liveRows.first { it.observer == "Finding you by username" }
+        assertTrue(userRow.visibility.contains("@alex", ignoreCase = true))
+    }
+}

@@ -1,0 +1,43 @@
+services:
+  haydn-space-node:
+    build:
+      context: ../../..
+      dockerfile: services/haydn-space-node/deploy/Dockerfile
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8788:8788"
+    volumes:
+      - haydn_space_data:/var/lib/haydn-space
+    command:
+      - "--listen"
+      - "0.0.0.0:8788"
+      - "--public-origin"
+      - "${HAYDN_SPACE_PUBLIC_ORIGIN:-https://space.example.com}"
+      - "--operator"
+      - "${HAYDN_SPACE_OPERATOR:-community-hub}"
+      - "--data-dir"
+      - "/var/lib/haydn-space"
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+
+  # Optional Audio-Only LiveKit SFU sidecar for Large Audio Stages (100-1,000+ listeners).
+  # Enable with: docker compose --profile sfu up -d
+  haydn-audio-sfu:
+    profiles: ["sfu"]
+    image: livekit/livekit-server:latest
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:7880:7880"
+      - "7881:7881/tcp"
+      - "50000-50100:50000-50100/udp"
+    environment:
+      LIVEKIT_KEYS: "${HAYDN_SFU_API_KEY:?set HAYDN_SFU_API_KEY}: ${HAYDN_SFU_API_SECRET:?set HAYDN_SFU_API_SECRET}"
+    command:
+      - "--bind"
+      - "0.0.0.0"
+
+volumes:
+  haydn_space_data:

@@ -1,0 +1,227 @@
+package chat.haydn.app
+
+import android.graphics.ImageDecoder
+import android.graphics.drawable.AnimatedImageDrawable
+import android.widget.ImageView
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.layout.onVisibilityChanged
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.compose.LifecycleStartEffect
+import chat.haydn.shared.BetaConversation
+import chat.haydn.shared.BetaMessage
+import chat.haydn.shared.HaydnBetaController
+import kotlinx.coroutines.*
+import java.nio.ByteBuffer
+
+internal fun hasGifHeader(bytes: ByteArray): Boolean =
+    bytes.size >= 6 && (bytes.decodeToString(0, 6) in setOf("GIF87a", "GIF89a"))
+
+/** Main-thread only. Each caller gets an independent buffer, including the send path. */
+internal class GifCache(private val maxEntries: Int = 8) {
+    private var closed = false
+    private val entries = LinkedHashMap<String, ByteArray>(maxEntries, 0.75f, true)
+
+    fun copy(key: String) = entries[key]?.copyOf()
+
+    fun put(key: String, owned: ByteArray) {
+        // A request can finish after ON_STOP and before Compose disposes its tile.
+        if (closed) {
+            owned.fill(0)
+            return
+        }
+        entries.put(key, owned)?.fill(0)
+        if (entries.size > maxEntries) entries.remove(entries.keys.first())?.fill(0)
+    }
+
+    fun remove(key: String) { entries.remove(key)?.fill(0) }
+
+    fun close() {
+        closed = true
+        entries.values.forEach { it.fill(0) }
+        entries.clear()
+    }
+}
+
+@Composable
+internal fun rememberGifCache(owner: String?): GifCache? {
+    if (owner == null) return null
+    var cache by remember(owner) { mutableStateOf<GifCache?>(null) }
+    LifecycleStartEffect(owner) {
+        val active = GifCache()
+        cache = active
+        onStopOrDispose {
+            active.close()
+            cache = null
+        }
+    }
+    return cache
+}
+
+@Composable
+internal fun AnimatedGifView(
+    controller: HaydnBetaController,
+    conversation: BetaConversation,
+    message: BetaMessage,
+    cache: GifCache?,
+) {
+    val colors = MaterialTheme.colorScheme
+    val id = message.fileObjectIdHex.orEmpty()
+    var visible by remember(message.eventIdHex) { mutableStateOf(false) }
+    Box(
+        Modifier.sizeIn(minWidth = 120.dp, minHeight = 120.dp, maxWidth = 240.dp, maxHeight = 240.dp)
+            .aspectRatio(1f).clip(RoundedCornerShape(18.dp))
+            .background(colors.surfaceContainerHigh)
+            .onVisibilityChanged(minFractionVisible = 0.01f) { visible = it },
+    ) {
+        if (visible && cache != null) {
+            GifTile(cache, id, "Animated GIF", Modifier.matchParentSize()) {
+                controller.downloadAndDecryptMedia(
+                    groupIdHex = conversation.coppiceGroupIdHex,
+                    objectIdHex = id,
+                    keyHex = requireNotNull(message.fileKeyHex),
+                    expectedSha256Hex = requireNotNull(message.fileSha256Hex),
+                    mirrorOperators = message.mediaMirrors,
+                ).getOrThrow()
+            }
+        }
+    }
+}
+
+// The tile owns the download until AndroidView takes it. Cancellation before the first
+// frame and cancellation during decode must never race to erase the same buffer.
+private class GifSource(val bytes: ByteArray) {
+    var claimed = false
+}
+
+@Composable
+internal fun GifTile(
+    cache: GifCache,
+    id: String,
+    description: String,
+    modifier: Modifier,
+    onPick: (() -> Unit)? = null,
+    load: suspend () -> ByteArray,
+) = key(cache, id) {
+    var attempt by remember { mutableIntStateOf(0) }
+    var source by remember { mutableStateOf<GifSource?>(null) }
+    var ready by remember { mutableStateOf(false) }
+    var failed by remember { mutableStateOf(false) }
+    LaunchedEffect(attempt) {
+        var pending: GifSource? = null
+        try {
+            require(id.isNotBlank())
+            val cached = cache.copy(id)
+            val data = cached ?: load()
+            pending = GifSource(data)
+            ensureActive()
+            require(hasGifHeader(data))
+            if (cached == null) cache.put(id, data.copyOf())
+            source = pending
+            awaitCancellation()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            failed = true
+        } finally {
+            if (pending != null && !pending.claimed) pending.bytes.fill(0)
+        }
+    }
+    val pick = if (ready && onPick != null) {
+        Modifier.semantics { contentDescription = description }
+            .clickable(role = Role.Button, onClickLabel = "Send GIF", onClick = onPick)
+    } else Modifier
+    Box(modifier.background(MaterialTheme.colorScheme.surfaceContainerHigh).then(pick), contentAlignment = Alignment.Center) {
+        val frame = source
+        when {
+            failed -> TextButton(
+                onClick = {
+                    cache.remove(id)
+                    source = null
+                    failed = false
+                    attempt++
+                },
+                modifier = Modifier.heightIn(min = 48.dp),
+            ) { Text("Retry GIF") }
+            frame == null -> GifLoading()
+            else -> AnimatedGifBytesView(
+                frame.bytes, if (onPick == null) description else "", Modifier.matchParentSize(),
+                onClaim = { frame.claimed = true },
+                onReady = { ready = true },
+                onFailure = { failed = true },
+            )
+        }
+    }
+}
+
+@Composable
+private fun GifLoading() {
+    CircularProgressIndicator(Modifier.size(24.dp).semantics { contentDescription = "Loading GIF" }, strokeWidth = 2.dp)
+}
+
+/** Takes ownership of [bytes] at [onClaim] and wipes them after the decoder stops. */
+@Composable
+internal fun AnimatedGifBytesView(
+    bytes: ByteArray,
+    contentDescription: String,
+    modifier: Modifier = Modifier,
+    onClaim: () -> Unit = {},
+    onReady: () -> Unit = {},
+    onFailure: () -> Unit = {},
+) = key(bytes) {
+    val scope = rememberCoroutineScope()
+    var loading by remember { mutableStateOf(true) }
+    var job by remember { mutableStateOf<Job?>(null) }
+    Box(modifier, contentAlignment = Alignment.Center) {
+        if (loading) GifLoading()
+        AndroidView(
+            modifier = Modifier.matchParentSize(),
+            factory = { context ->
+                val view = ImageView(context).apply { scaleType = ImageView.ScaleType.CENTER_CROP }
+                job = scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                    // Android may read the source again for every frame. Keep it until detached,
+                    // including cancellation while the worker is still decoding.
+                    onClaim()
+                    try {
+                        val drawable = withContext(Dispatchers.Default) {
+                            val source = ImageDecoder.createSource(ByteBuffer.wrap(bytes))
+                            ImageDecoder.decodeDrawable(source) { decoder, info, _ ->
+                                require(info.mimeType == "image/gif")
+                                val size = info.size
+                                val longest = maxOf(size.width, size.height)
+                                if (longest > 768) decoder.setTargetSampleSize((longest + 767) / 768)
+                            }
+                        }
+                        view.setImageDrawable(drawable)
+                        (drawable as? AnimatedImageDrawable)?.start()
+                        loading = false
+                        onReady()
+                        awaitCancellation()
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        onFailure()
+                    } finally {
+                        (view.drawable as? AnimatedImageDrawable)?.stop()
+                        view.setImageDrawable(null)
+                        bytes.fill(0)
+                    }
+                }
+                view
+            },
+            update = { it.contentDescription = contentDescription.ifBlank { null } },
+            onRelease = { job?.cancel() },
+        )
+    }
+}

@@ -1,0 +1,841 @@
+package chat.haydn.shared
+
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.ByteArrayOutputStream
+import java.io.IOException
+import java.io.InputStream
+import java.net.HttpURLConnection
+import java.net.InetSocketAddress
+import java.net.Proxy
+import java.net.URL
+import java.util.concurrent.ConcurrentHashMap
+
+/**
+ * Multi-hub Android HTTP client for `services/haydn-space-node` with:
+ * - Post-quantum Falcon-512 `AccountStatement` + origin-bound `RequestProof` authentication (`/v1/session`)
+ *   and mandatory Falcon-512 signatures on `PublicSigned` messages.
+ * - Automatic failover across ordered hubs `[Big Primary, Backup 1, Backup 2]`.
+ * - Shared per-hub HMAC-SHA256 session token caching (`tokensByHub`) with automatic 401 refresh.
+ * - Selective Multi-Hub Hibernation (`/v1/session/park` for background hubs).
+ * - Optional fail-closed SOCKS5 proxy support.
+ */
+internal class SpaceHttpStatusException(
+    val statusCode: Int,
+    message: String,
+) : IOException(message)
+
+class HttpSpaceClient(
+    private val socks5ProxyAddress: String = "",
+    private val statementJsonProvider: () -> String? = { null },
+    private val proofSigner: (method: String, originAuthority: String, routeTarget: String, body: ByteArray) -> String = { _, _, _, _ ->
+        throw IOException("Missing Falcon proof signer")
+    },
+    private val tokensByHub: ConcurrentHashMap<String, Pair<String, Long>> = ConcurrentHashMap(),
+) {
+    private val json = Json { ignoreUnknownKeys = true }
+
+    private fun requireSafeId(raw: String, label: String): String {
+        val clean = raw.trim()
+        require(SAFE_ID_RE.matches(clean)) { "Invalid $label" }
+        return clean
+    }
+
+    private fun requireHexAccount(raw: String, label: String): String {
+        val clean = raw.trim().lowercase()
+        require(HEX_ACCOUNT_RE.matches(clean)) { "Invalid $label" }
+        return clean
+    }
+
+    fun evictSessionToken(hubUrl: String) {
+        val hubPrefix = hubUrl.trim().trimEnd('/') + "|"
+        tokensByHub.keys.removeIf { it.startsWith(hubPrefix) }
+    }
+
+    @Serializable
+    private data class JoinResponseWire(
+        val manifest: SpaceManifestInfo,
+        val proof: SpaceMerkleProof,
+    )
+
+    private fun resolveProxy(): Proxy? {
+        val trimmed = socks5ProxyAddress.trim()
+        if (trimmed.isEmpty()) return null
+        val (host, port) = RelayAttestationVerifier.parseSocks5Address(trimmed)
+            ?: throw IOException("Invalid SOCKS5 proxy address: $trimmed")
+        return Proxy(Proxy.Type.SOCKS, InetSocketAddress.createUnresolved(host, port))
+    }
+
+    internal fun originAuthority(baseUrl: String): String {
+        val parsed = URL(baseUrl.trim().trimEnd('/'))
+        val host = parsed.host.lowercase()
+        val port = parsed.port
+        val defaultPort = if (parsed.protocol.equals("https", ignoreCase = true)) 443 else 80
+        return if (port > 0 && port != defaultPort) "$host:$port" else host
+    }
+
+    private fun openConn(
+        url: String,
+        method: String,
+        token: String? = null,
+        proofHeader: String? = null,
+    ): HttpURLConnection {
+        val proxy = resolveProxy()
+        val u = URL(url)
+        return ((if (proxy != null) u.openConnection(proxy) else u.openConnection()) as HttpURLConnection).apply {
+            requestMethod = method
+            connectTimeout = 4_000
+            readTimeout = 8_000
+            useCaches = false
+            instanceFollowRedirects = false
+            setRequestProperty("Accept", "application/json")
+            if (token != null) setRequestProperty("X-Haydn-Session", token)
+            if (proofHeader != null) setRequestProperty("X-Haydn-Proof", proofHeader)
+        }
+    }
+
+    private fun readBounded(stream: InputStream, maxBytes: Int = 2 * 1024 * 1024): ByteArray {
+        val out = ByteArrayOutputStream()
+        val buf = ByteArray(8192)
+        var total = 0
+        while (true) {
+            val n = stream.read(buf)
+            if (n <= 0) break
+            total += n
+            if (total > maxBytes) throw IOException("Space node response exceeded $maxBytes bytes")
+            out.write(buf, 0, n)
+        }
+        return out.toByteArray()
+    }
+
+    private fun requestJsonBytes(
+        method: String,
+        url: String,
+        bodyBytes: ByteArray? = null,
+        token: String? = null,
+        proofHeader: String? = null,
+    ): String {
+        val conn = openConn(url, method, token, proofHeader)
+        try {
+            if (bodyBytes != null) {
+                conn.setRequestProperty("Content-Type", "application/json")
+                conn.doOutput = true
+                conn.setFixedLengthStreamingMode(bodyBytes.size)
+                conn.outputStream.use { it.write(bodyBytes) }
+            }
+            val code = conn.responseCode
+            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+            val resp = stream?.use { readBounded(it) } ?: ByteArray(0)
+            if (code == 401 && token != null) {
+                // Evict stale session token so the next attempt re-authenticates via Falcon-512.
+                val hubPrefix = url.substringBefore("/v1/") + "|"
+                tokensByHub.keys.removeIf { it.startsWith(hubPrefix) }
+            }
+            if (code !in 200..299) {
+                throw SpaceHttpStatusException(code, "Space node HTTP $code")
+            }
+            return resp.toString(Charsets.UTF_8)
+        } finally {
+            runCatching { conn.disconnect() }
+        }
+    }
+
+    private fun requestJson(
+        method: String,
+        url: String,
+        body: String? = null,
+        token: String? = null,
+        proofHeader: String? = null,
+    ): String = requestJsonBytes(
+        method = method,
+        url = url,
+        bodyBytes = body?.toByteArray(Charsets.UTF_8),
+        token = token,
+        proofHeader = proofHeader,
+    )
+
+    private fun sessionTokenFor(hubUrl: String, accountIdHex: String): String {
+        val hub = hubUrl.trim().trimEnd('/')
+        val cacheKey = "$hub|$accountIdHex"
+        val now = System.currentTimeMillis()
+        val cached = tokensByHub[cacheKey]
+        if (cached != null && now + 60_000L < cached.second) {
+            return cached.first
+        }
+        val stmtJson = statementJsonProvider()?.takeIf { it.isNotBlank() }
+            ?: throw IOException("Missing signed Falcon account statement")
+        val bodyBytes = JSONObject()
+            .put("statement", JSONObject(stmtJson))
+            .toString()
+            .toByteArray(Charsets.UTF_8)
+        val proof = proofSigner("POST", originAuthority(hub), "/v1/session", bodyBytes)
+        val raw = requestJsonBytes("POST", "$hub/v1/session", bodyBytes, token = null, proofHeader = proof)
+        val obj = JSONObject(raw)
+        val tok = obj.getString("token")
+        val exp = obj.getLong("expires_at_ms")
+        tokensByHub[cacheKey] = tok to exp
+        return tok
+    }
+
+    suspend fun obtainSessionToken(hubUrl: String, accountIdHex: String): String =
+        withContext(Dispatchers.IO) {
+            sessionTokenFor(hubUrl, accountIdHex)
+        }
+
+    private suspend fun <T> withHubFailover(
+        hubs: List<String>,
+        block: (hub: String) -> T,
+    ): Pair<String, T> = withContext(Dispatchers.IO) {
+        var lastErr: Throwable? = null
+        for (rawHub in hubs) {
+            val hub = rawHub.trim().trimEnd('/')
+            if (hub.isEmpty()) continue
+            try {
+                return@withContext hub to block(hub)
+            } catch (e: SpaceHttpStatusException) {
+                // Audit H-10: on 401, token was evicted; retry ONCE on the same hub with a fresh Falcon session!
+                if (e.statusCode == 401) {
+                    try {
+                        return@withContext hub to block(hub)
+                    } catch (retryErr: SpaceHttpStatusException) {
+                        if (retryErr.statusCode in 400..499) throw retryErr
+                        lastErr = retryErr
+                        continue
+                    } catch (retryErr: Throwable) {
+                        lastErr = retryErr
+                        continue
+                    }
+                }
+                // Audit H12: NEVER fail over deterministic 4xx client/permission/rate-limit errors to another hub!
+                if (e.statusCode in 400..499) throw e
+                lastErr = e
+            } catch (t: Throwable) {
+                lastErr = t
+            }
+        }
+        throw lastErr ?: IOException("No reachable Space hub configured")
+    }
+
+    suspend fun createSpace(
+        hubs: List<String>,
+        accountIdHex: String,
+        name: String,
+        description: String,
+        founderDisplayName: String,
+    ): Pair<String, SpaceManifestInfo> = withHubFailover(hubs) { hub ->
+        val tok = sessionTokenFor(hub, accountIdHex)
+        val body = JSONObject()
+            .put("name", name)
+            .put("description", description)
+            .put("founder_display_name", founderDisplayName)
+            .put("active_hubs", JSONArray(hubs))
+            .toString()
+        val raw = requestJson("POST", "$hub/v1/spaces", body, tok)
+        json.decodeFromString<SpaceManifestInfo>(raw)
+    }
+
+    suspend fun joinSpace(
+        hubs: List<String>,
+        accountIdHex: String,
+        spaceId: String,
+        inviteCode: String,
+        displayName: String,
+    ): Triple<String, SpaceManifestInfo, SpaceMerkleProof> {
+        val safeSpaceId = requireSafeId(spaceId, "spaceId")
+        val (hub, resp) = withHubFailover(hubs) { h ->
+            val tok = sessionTokenFor(h, accountIdHex)
+            val body = JSONObject()
+                .put("invite_code", inviteCode)
+                .put("display_name", displayName)
+                .toString()
+            val raw = requestJson("POST", "$h/v1/spaces/$safeSpaceId/join", body, tok)
+            json.decodeFromString<JoinResponseWire>(raw)
+        }
+        return Triple(hub, resp.manifest, resp.proof)
+    }
+
+    suspend fun rotateInviteCode(
+        hubs: List<String>,
+        accountIdHex: String,
+        spaceId: String,
+    ): Pair<String, SpaceManifestInfo> {
+        val safeSpaceId = requireSafeId(spaceId, "spaceId")
+        return withHubFailover(hubs) { hub ->
+            val tok = sessionTokenFor(hub, accountIdHex)
+            val raw = requestJson("POST", "$hub/v1/spaces/$safeSpaceId/invite/rotate", "{}", tok)
+            json.decodeFromString<SpaceManifestInfo>(raw)
+        }
+    }
+
+    suspend fun listSpaces(
+        hubs: List<String>,
+        accountIdHex: String,
+    ): Pair<String, List<SpaceManifestInfo>> = withHubFailover(hubs) { hub ->
+        val tok = sessionTokenFor(hub, accountIdHex)
+        val raw = requestJson("GET", "$hub/v1/spaces", null, tok)
+        json.decodeFromString<List<SpaceManifestInfo>>(raw)
+    }
+
+    suspend fun members(
+        hubs: List<String>,
+        accountIdHex: String,
+        spaceId: String,
+        cursor: Int,
+    ): Pair<String, SpaceMembersPage> {
+        val safeSpaceId = requireSafeId(spaceId, "spaceId")
+        return withHubFailover(hubs) { hub ->
+            val tok = sessionTokenFor(hub, accountIdHex)
+            val raw = requestJson("GET", "$hub/v1/spaces/$safeSpaceId/members?cursor=$cursor&limit=25", null, tok)
+            json.decodeFromString<SpaceMembersPage>(raw)
+        }
+    }
+
+    suspend fun fetchEvents(
+        hubs: List<String>,
+        accountIdHex: String,
+        spaceId: String,
+        channelId: String,
+        afterSeq: Long = 0L,
+        limit: Int = 50,
+        sinceMutatedMs: Long = 0L,
+    ): Pair<String, List<SpaceMessageInfo>> {
+        val safeSpaceId = requireSafeId(spaceId, "spaceId")
+        val safeChannelId = requireSafeId(channelId, "channelId")
+        return withHubFailover(hubs) { hub ->
+            val tok = sessionTokenFor(hub, accountIdHex)
+            val query = buildString {
+                append("after=").append(afterSeq).append("&limit=").append(limit)
+                if (sinceMutatedMs > 0L) {
+                    append("&since_mutated_ms=").append(sinceMutatedMs)
+                }
+            }
+            val raw = requestJson(
+                "GET",
+                "$hub/v1/spaces/$safeSpaceId/channels/$safeChannelId/events?$query",
+                null,
+                tok,
+            )
+            json.decodeFromString<List<SpaceMessageInfo>>(raw)
+        }
+    }
+
+    suspend fun fetchEventsBefore(
+        hubs: List<String>,
+        accountIdHex: String,
+        spaceId: String,
+        channelId: String,
+        beforeSeq: Long,
+        limit: Int = 50,
+    ): Pair<String, List<SpaceMessageInfo>> {
+        val safeSpaceId = requireSafeId(spaceId, "spaceId")
+        val safeChannelId = requireSafeId(channelId, "channelId")
+        return withHubFailover(hubs) { hub ->
+            val tok = sessionTokenFor(hub, accountIdHex)
+            val raw = requestJson(
+                "GET",
+                "$hub/v1/spaces/$safeSpaceId/channels/$safeChannelId/events?before=$beforeSeq&limit=$limit",
+                null,
+                tok,
+            )
+            json.decodeFromString<List<SpaceMessageInfo>>(raw)
+        }
+    }
+
+    suspend fun postMessage(
+        hubs: List<String>,
+        accountIdHex: String,
+        spaceId: String,
+        channelId: String,
+        bodyText: String,
+        privacyTier: SpaceChannelPrivacyTier = SpaceChannelPrivacyTier.PUBLIC_SIGNED,
+        replyToEventId: String? = null,
+    ): Pair<String, SpaceMessageInfo> {
+        val safeSpaceId = requireSafeId(spaceId, "spaceId")
+        val safeChannelId = requireSafeId(channelId, "channelId")
+        // Audit H12: generate idempotent client_event_id ONCE so failover/retry cannot duplicate messages!
+        val clientEventId = PlatformCrypto.randomBytes(16).toHexLower()
+        return withHubFailover(hubs) { hub ->
+            val tok = sessionTokenFor(hub, accountIdHex)
+            val routeTarget = "/v1/spaces/$safeSpaceId/channels/$safeChannelId/events"
+            val jsonObj = JSONObject()
+                .put("body", bodyText)
+                .put("client_event_id", clientEventId)
+            if (!replyToEventId.isNullOrBlank()) {
+                jsonObj.put("reply_to_event_id", requireSafeId(replyToEventId, "replyToEventId"))
+            }
+            val bodyBytes = jsonObj.toString().toByteArray(Charsets.UTF_8)
+            val proof = if (privacyTier == SpaceChannelPrivacyTier.PUBLIC_SIGNED) {
+                proofSigner("POST", originAuthority(hub), routeTarget, bodyBytes)
+            } else {
+                null
+            }
+            val raw = requestJsonBytes("POST", "$hub$routeTarget", bodyBytes, tok, proof)
+            json.decodeFromString<SpaceMessageInfo>(raw)
+        }
+    }
+
+    suspend fun editMessage(
+        hubs: List<String>,
+        accountIdHex: String,
+        spaceId: String,
+        channelId: String,
+        eventId: String,
+        newBody: String,
+    ): Pair<String, SpaceMessageInfo> {
+        val safeSpaceId = requireSafeId(spaceId, "spaceId")
+        val safeChannelId = requireSafeId(channelId, "channelId")
+        val safeEventId = requireSafeId(eventId, "eventId")
+        return withHubFailover(hubs) { hub ->
+            val tok = sessionTokenFor(hub, accountIdHex)
+            val req = JSONObject().put("body", newBody).toString()
+            val raw = requestJson("POST", "$hub/v1/spaces/$safeSpaceId/channels/$safeChannelId/events/$safeEventId/edit", req, tok)
+            json.decodeFromString<SpaceMessageInfo>(raw)
+        }
+    }
+
+    suspend fun deleteMessage(
+        hubs: List<String>,
+        accountIdHex: String,
+        spaceId: String,
+        channelId: String,
+        eventId: String,
+    ): Pair<String, SpaceMessageInfo> {
+        val safeSpaceId = requireSafeId(spaceId, "spaceId")
+        val safeChannelId = requireSafeId(channelId, "channelId")
+        val safeEventId = requireSafeId(eventId, "eventId")
+        return withHubFailover(hubs) { hub ->
+            val tok = sessionTokenFor(hub, accountIdHex)
+            val raw = requestJson("POST", "$hub/v1/spaces/$safeSpaceId/channels/$safeChannelId/events/$safeEventId/delete", "{}", tok)
+            json.decodeFromString<SpaceMessageInfo>(raw)
+        }
+    }
+
+    suspend fun pinMessage(
+        hubs: List<String>,
+        accountIdHex: String,
+        spaceId: String,
+        channelId: String,
+        eventId: String,
+        pinned: Boolean,
+    ): Pair<String, SpaceMessageInfo> {
+        val safeSpaceId = requireSafeId(spaceId, "spaceId")
+        val safeChannelId = requireSafeId(channelId, "channelId")
+        val safeEventId = requireSafeId(eventId, "eventId")
+        return withHubFailover(hubs) { hub ->
+            val tok = sessionTokenFor(hub, accountIdHex)
+            val req = JSONObject().put("pinned", pinned).toString()
+            val raw = requestJson("POST", "$hub/v1/spaces/$safeSpaceId/channels/$safeChannelId/events/$safeEventId/pin", req, tok)
+            json.decodeFromString<SpaceMessageInfo>(raw)
+        }
+    }
+
+    suspend fun fetchPinnedMessages(
+        hubs: List<String>,
+        accountIdHex: String,
+        spaceId: String,
+        channelId: String,
+    ): Pair<String, List<SpaceMessageInfo>> {
+        val safeSpaceId = requireSafeId(spaceId, "spaceId")
+        val safeChannelId = requireSafeId(channelId, "channelId")
+        return withHubFailover(hubs) { hub ->
+            val tok = sessionTokenFor(hub, accountIdHex)
+            val raw = requestJson("GET", "$hub/v1/spaces/$safeSpaceId/channels/$safeChannelId/pins", null, tok)
+            json.decodeFromString<List<SpaceMessageInfo>>(raw)
+        }
+    }
+
+    suspend fun reactMessage(
+        hubs: List<String>,
+        accountIdHex: String,
+        spaceId: String,
+        channelId: String,
+        eventId: String,
+        emoji: String,
+    ): Pair<String, SpaceMessageInfo> {
+        val safeSpaceId = requireSafeId(spaceId, "spaceId")
+        val safeChannelId = requireSafeId(channelId, "channelId")
+        val safeEventId = requireSafeId(eventId, "eventId")
+        return withHubFailover(hubs) { hub ->
+            val tok = sessionTokenFor(hub, accountIdHex)
+            val req = JSONObject().put("emoji", emoji).toString()
+            val raw = requestJson("POST", "$hub/v1/spaces/$safeSpaceId/channels/$safeChannelId/events/$safeEventId/react", req, tok)
+            json.decodeFromString<SpaceMessageInfo>(raw)
+        }
+    }
+
+    suspend fun fetchVoiceSnapshot(
+        hubs: List<String>,
+        accountIdHex: String,
+        spaceId: String,
+    ): Pair<String, SpaceVoiceSnapshot> {
+        val safeSpaceId = requireSafeId(spaceId, "spaceId")
+        return withHubFailover(hubs) { hub ->
+            val tok = sessionTokenFor(hub, accountIdHex)
+            val raw = requestJson("GET", "$hub/v1/spaces/$safeSpaceId/voice", null, tok)
+            json.decodeFromString<SpaceVoiceSnapshot>(raw)
+        }
+    }
+
+    suspend fun createChannel(
+        hubs: List<String>,
+        accountIdHex: String,
+        spaceId: String,
+        channelId: String,
+        name: String,
+        topic: String,
+        kind: SpaceChannelKind,
+        privacyTier: SpaceChannelPrivacyTier,
+    ): Pair<String, SpaceManifestInfo> {
+        val safeSpaceId = requireSafeId(spaceId, "spaceId")
+        val safeChannelId = requireSafeId(channelId, "channelId")
+        return withHubFailover(hubs) { hub ->
+            val tok = sessionTokenFor(hub, accountIdHex)
+            val kindStr = if (kind == SpaceChannelKind.AUDIO_STAGE) "audio_stage" else "text"
+            val tierStr = when (privacyTier) {
+                SpaceChannelPrivacyTier.PUBLIC_SIGNED -> "public_signed"
+                SpaceChannelPrivacyTier.MEMBERS_ONLY -> "members_only"
+                SpaceChannelPrivacyTier.PRIVATE_VAULT -> "private_vault"
+            }
+            val req = JSONObject()
+                .put("channel_id", safeChannelId)
+                .put("name", name)
+                .put("topic", topic)
+                .put("kind", kindStr)
+                .put("privacy_tier", tierStr)
+                .toString()
+            val raw = requestJson("POST", "$hub/v1/spaces/$safeSpaceId/channels", req, tok)
+            json.decodeFromString<SpaceManifestInfo>(raw)
+        }
+    }
+
+    suspend fun searchChannel(
+        hubs: List<String>,
+        accountIdHex: String,
+        spaceId: String,
+        channelId: String,
+        query: String,
+    ): Pair<String, List<SpaceMessageInfo>> {
+        val safeSpaceId = requireSafeId(spaceId, "spaceId")
+        val safeChannelId = requireSafeId(channelId, "channelId")
+        return withHubFailover(hubs) { hub ->
+            val tok = sessionTokenFor(hub, accountIdHex)
+            val encoded = java.net.URLEncoder.encode(query.trim(), "UTF-8")
+            val raw = requestJson(
+                "GET",
+                "$hub/v1/spaces/$safeSpaceId/channels/$safeChannelId/search?q=$encoded&limit=50",
+                null,
+                tok,
+            )
+            json.decodeFromString<List<SpaceMessageInfo>>(raw)
+        }
+    }
+
+    suspend fun fetchDigests(
+        hubUrl: String,
+        accountIdHex: String,
+        cursors: List<Triple<String, String, Long>>,
+    ): List<SpaceDigestInfo> = withContext(Dispatchers.IO) {
+        val hub = hubUrl.trim().trimEnd('/')
+        val tok = sessionTokenFor(hub, accountIdHex)
+        val arr = JSONArray()
+        for ((sid, cid, seen) in cursors) {
+            arr.put(
+                JSONObject()
+                    .put("space_id", sid)
+                    .put("channel_id", cid)
+                    .put("seen_seq", seen),
+            )
+        }
+        val raw = requestJson("POST", "$hub/v1/digests", JSONObject().put("cursors", arr).toString(), tok)
+        json.decodeFromString<List<SpaceDigestInfo>>(raw)
+    }
+
+    suspend fun parkHubSession(hubUrl: String, accountIdHex: String) = withContext(Dispatchers.IO) {
+        runCatching {
+            val hub = hubUrl.trim().trimEnd('/')
+            val tok = sessionTokenFor(hub, accountIdHex)
+            requestJson("POST", "$hub/v1/session/park", "{}", tok)
+        }
+        Unit
+    }
+
+    suspend fun banMember(
+        hubs: List<String>,
+        accountIdHex: String,
+        spaceId: String,
+        targetAccountIdHex: String,
+    ): Pair<String, SpaceManifestInfo> {
+        val safeSpaceId = requireSafeId(spaceId, "spaceId")
+        val safeTarget = requireHexAccount(targetAccountIdHex, "targetAccountIdHex")
+        return withHubFailover(hubs) { hub ->
+            val tok = sessionTokenFor(hub, accountIdHex)
+            val req = JSONObject().put("account_id_hex", safeTarget).toString()
+            val raw = requestJson("POST", "$hub/v1/spaces/$safeSpaceId/bans", req, tok)
+            json.decodeFromString<SpaceManifestInfo>(raw)
+        }
+    }
+
+    suspend fun unbanMember(
+        hubs: List<String>,
+        accountIdHex: String,
+        spaceId: String,
+        targetAccountIdHex: String,
+    ): Pair<String, SpaceManifestInfo> {
+        val safeSpaceId = requireSafeId(spaceId, "spaceId")
+        val safeTarget = requireHexAccount(targetAccountIdHex, "targetAccountIdHex")
+        return withHubFailover(hubs) { hub ->
+            val tok = sessionTokenFor(hub, accountIdHex)
+            val req = JSONObject().put("account_id_hex", safeTarget).toString()
+            val raw = requestJson("POST", "$hub/v1/spaces/$safeSpaceId/unban", req, tok)
+            json.decodeFromString<SpaceManifestInfo>(raw)
+        }
+    }
+
+    suspend fun kickMember(
+        hubs: List<String>,
+        accountIdHex: String,
+        spaceId: String,
+        targetAccountIdHex: String,
+    ): Pair<String, SpaceManifestInfo> {
+        val safeSpaceId = requireSafeId(spaceId, "spaceId")
+        val safeTarget = requireHexAccount(targetAccountIdHex, "targetAccountIdHex")
+        return withHubFailover(hubs) { hub ->
+            val tok = sessionTokenFor(hub, accountIdHex)
+            val req = JSONObject().put("account_id_hex", safeTarget).toString()
+            val raw = requestJson("POST", "$hub/v1/spaces/$safeSpaceId/kick", req, tok)
+            json.decodeFromString<SpaceManifestInfo>(raw)
+        }
+    }
+
+    suspend fun leaveSpace(
+        hubs: List<String>,
+        accountIdHex: String,
+        spaceId: String,
+    ): Pair<String, Unit> {
+        val safeSpaceId = requireSafeId(spaceId, "spaceId")
+        return withHubFailover(hubs) { hub ->
+            val tok = sessionTokenFor(hub, accountIdHex)
+            requestJson("POST", "$hub/v1/spaces/$safeSpaceId/leave", "{}", tok)
+            Unit
+        }
+    }
+
+    suspend fun transferOwner(
+        hubs: List<String>,
+        accountIdHex: String,
+        spaceId: String,
+        newOwnerAccountHex: String,
+    ): Pair<String, SpaceManifestInfo> {
+        val safeSpaceId = requireSafeId(spaceId, "spaceId")
+        val safeOwner = requireHexAccount(newOwnerAccountHex, "newOwnerAccountHex")
+        return withHubFailover(hubs) { hub ->
+            val tok = sessionTokenFor(hub, accountIdHex)
+            val req = JSONObject().put("new_owner_account_hex", safeOwner).toString()
+            val raw = requestJson("POST", "$hub/v1/spaces/$safeSpaceId/transfer-owner", req, tok)
+            json.decodeFromString<SpaceManifestInfo>(raw)
+        }
+    }
+
+    suspend fun updateChannel(
+        hubs: List<String>,
+        accountIdHex: String,
+        spaceId: String,
+        channelId: String,
+        name: String? = null,
+        topic: String? = null,
+        slowModeSecs: Int? = null,
+    ): Pair<String, SpaceManifestInfo> {
+        val safeSpaceId = requireSafeId(spaceId, "spaceId")
+        val safeChannelId = requireSafeId(channelId, "channelId")
+        return withHubFailover(hubs) { hub ->
+            val tok = sessionTokenFor(hub, accountIdHex)
+            val req = JSONObject().apply {
+                if (name != null) put("name", name)
+                if (topic != null) put("topic", topic)
+                if (slowModeSecs != null) put("slow_mode_secs", slowModeSecs)
+            }.toString()
+            val raw = requestJson("POST", "$hub/v1/spaces/$safeSpaceId/channels/$safeChannelId/update", req, tok)
+            json.decodeFromString<SpaceManifestInfo>(raw)
+        }
+    }
+
+    suspend fun deleteChannel(
+        hubs: List<String>,
+        accountIdHex: String,
+        spaceId: String,
+        channelId: String,
+    ): Pair<String, SpaceManifestInfo> {
+        val safeSpaceId = requireSafeId(spaceId, "spaceId")
+        val safeChannelId = requireSafeId(channelId, "channelId")
+        return withHubFailover(hubs) { hub ->
+            val tok = sessionTokenFor(hub, accountIdHex)
+            val raw = requestJson("POST", "$hub/v1/spaces/$safeSpaceId/channels/$safeChannelId/delete", "{}", tok)
+            json.decodeFromString<SpaceManifestInfo>(raw)
+        }
+    }
+
+    suspend fun upsertRole(
+        hubs: List<String>,
+        accountIdHex: String,
+        spaceId: String,
+        role: SpaceRoleInfo,
+    ): Pair<String, SpaceManifestInfo> {
+        val safeSpaceId = requireSafeId(spaceId, "spaceId")
+        return withHubFailover(hubs) { hub ->
+            val tok = sessionTokenFor(hub, accountIdHex)
+            val req = JSONObject()
+                .put("role_id", role.roleId)
+                .put("name", role.name)
+                .put("permissions", role.permissions)
+                .put("position", role.position)
+                .toString()
+            val raw = requestJson("POST", "$hub/v1/spaces/$safeSpaceId/roles", req, tok)
+            json.decodeFromString<SpaceManifestInfo>(raw)
+        }
+    }
+
+    suspend fun assignMemberRoles(
+        hubs: List<String>,
+        accountIdHex: String,
+        spaceId: String,
+        targetAccountIdHex: String,
+        roleIds: List<String>,
+    ): Pair<String, SpaceManifestInfo> {
+        val safeSpaceId = requireSafeId(spaceId, "spaceId")
+        val safeTarget = requireHexAccount(targetAccountIdHex, "targetAccountIdHex")
+        return withHubFailover(hubs) { hub ->
+            val tok = sessionTokenFor(hub, accountIdHex)
+            val req = JSONObject().put("role_ids", JSONArray(roleIds)).toString()
+            val raw = requestJson("POST", "$hub/v1/spaces/$safeSpaceId/members/$safeTarget/roles", req, tok)
+            json.decodeFromString<SpaceManifestInfo>(raw)
+        }
+    }
+
+    suspend fun exportReplicationSnapshot(
+        hubUrl: String,
+        accountIdHex: String,
+        spaceId: String,
+    ): String = withContext(Dispatchers.IO) {
+        val safeSpaceId = requireSafeId(spaceId, "spaceId")
+        val hub = hubUrl.trim().trimEnd('/')
+        val tok = sessionTokenFor(hub, accountIdHex)
+        requestJson("GET", "$hub/v1/spaces/$safeSpaceId/replicate", null, tok)
+    }
+
+    suspend fun applyReplicationSnapshot(
+        hubUrl: String,
+        accountIdHex: String,
+        spaceId: String,
+        snapshotJson: String,
+    ): SpaceManifestInfo = withContext(Dispatchers.IO) {
+        val safeSpaceId = requireSafeId(spaceId, "spaceId")
+        val hub = hubUrl.trim().trimEnd('/')
+        val tok = sessionTokenFor(hub, accountIdHex)
+        val raw = requestJson("POST", "$hub/v1/spaces/$safeSpaceId/replicate", snapshotJson, tok)
+        json.decodeFromString<SpaceManifestInfo>(raw)
+    }
+
+    suspend fun fetchStageSfuGrant(
+        hubs: List<String>,
+        accountIdHex: String,
+        spaceId: String,
+        channelId: String,
+    ): Pair<String, SpaceSfuGrantInfo> {
+        val safeSpaceId = requireSafeId(spaceId, "spaceId")
+        val safeChannelId = requireSafeId(channelId, "channelId")
+        return withHubFailover(hubs) { hub ->
+            val tok = sessionTokenFor(hub, accountIdHex)
+            val raw = requestJson("POST", "$hub/v1/spaces/$safeSpaceId/voice/$safeChannelId/sfu-token", "{}", tok)
+            json.decodeFromString<SpaceSfuGrantInfo>(raw)
+        }
+    }
+
+    suspend fun setStageRole(
+        hubs: List<String>,
+        accountIdHex: String,
+        spaceId: String,
+        channelId: String,
+        targetAccountIdHex: String,
+        role: VoiceStageRole,
+    ): Pair<String, SpaceVoiceSnapshot> {
+        val safeSpaceId = requireSafeId(spaceId, "spaceId")
+        val safeChannelId = requireSafeId(channelId, "channelId")
+        val safeTarget = requireHexAccount(targetAccountIdHex, "targetAccountIdHex")
+        val roleWire = if (role == VoiceStageRole.SPEAKER) "speaker" else "listener"
+        return withHubFailover(hubs) { hub ->
+            val tok = sessionTokenFor(hub, accountIdHex)
+            val req = JSONObject()
+                .put("target_account", safeTarget)
+                .put("role", roleWire)
+                .toString()
+            val raw = requestJson("POST", "$hub/v1/spaces/$safeSpaceId/voice/$safeChannelId/role", req, tok)
+            json.decodeFromString<SpaceVoiceSnapshot>(raw)
+        }
+    }
+
+    suspend fun modMuteStage(
+        hubs: List<String>,
+        accountIdHex: String,
+        spaceId: String,
+        channelId: String,
+        targetAccountIdHex: String,
+        muted: Boolean,
+    ): Pair<String, SpaceVoiceSnapshot> {
+        val safeSpaceId = requireSafeId(spaceId, "spaceId")
+        val safeChannelId = requireSafeId(channelId, "channelId")
+        val safeTarget = requireHexAccount(targetAccountIdHex, "targetAccountIdHex")
+        return withHubFailover(hubs) { hub ->
+            val tok = sessionTokenFor(hub, accountIdHex)
+            val req = JSONObject()
+                .put("target_account", safeTarget)
+                .put("muted", muted)
+                .toString()
+            val raw = requestJson("POST", "$hub/v1/spaces/$safeSpaceId/voice/$safeChannelId/mod-mute", req, tok)
+            json.decodeFromString<SpaceVoiceSnapshot>(raw)
+        }
+    }
+
+    suspend fun fetchSpaceAnchor(
+        hubs: List<String>,
+        accountIdHex: String,
+        spaceId: String,
+    ): Pair<String, SpaceAnchorStatusInfo> {
+        val safeSpaceId = requireSafeId(spaceId, "spaceId")
+        return withHubFailover(hubs) { hub ->
+            val tok = sessionTokenFor(hub, accountIdHex)
+            val raw = requestJson("GET", "$hub/v1/spaces/$safeSpaceId/anchor", null, tok)
+            json.decodeFromString<SpaceAnchorStatusInfo>(raw)
+        }
+    }
+
+    suspend fun publishSpaceAnchor(
+        hubs: List<String>,
+        accountIdHex: String,
+        manifest: SpaceManifestInfo,
+    ): Pair<String, SpaceManifestAnchorInfo> {
+        val safeSpaceId = requireSafeId(manifest.spaceId, "spaceId")
+        val digest = SpaceManifestVerifier.anchorDigestHex(manifest)
+        val routeTarget = "/v1/spaces/$safeSpaceId/anchor"
+        val bodyBytes = JSONObject()
+            .put("space_id", safeSpaceId)
+            .put("manifest_revision", manifest.manifestRevision)
+            .put("anchor_digest_hex", digest)
+            .toString()
+            .toByteArray(Charsets.UTF_8)
+        return withHubFailover(hubs) { hub ->
+            val tok = sessionTokenFor(hub, accountIdHex)
+            val proof = proofSigner("POST", originAuthority(hub), routeTarget, bodyBytes)
+            val raw = requestJsonBytes("POST", "$hub$routeTarget", bodyBytes, tok, proof)
+            json.decodeFromString<SpaceManifestAnchorInfo>(raw)
+        }
+    }
+
+    companion object {
+        private val SAFE_ID_RE = Regex("^[a-zA-Z0-9_-]{1,64}$")
+        private val HEX_ACCOUNT_RE = Regex("^[0-9a-f]{16,128}$")
+    }
+}

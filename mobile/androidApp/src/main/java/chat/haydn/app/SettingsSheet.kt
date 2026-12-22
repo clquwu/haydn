@@ -1,0 +1,195 @@
+@file:OptIn(ExperimentalMaterial3Api::class, androidx.compose.material3.ExperimentalMaterial3ExpressiveApi::class)
+
+package chat.haydn.app
+
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.FactCheck
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Devices
+import androidx.compose.material.icons.rounded.Key
+import androidx.compose.material.icons.rounded.Badge
+import androidx.compose.material.icons.rounded.Shield
+import androidx.compose.material.icons.rounded.Visibility
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.ModalBottomSheetProperties
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.SheetValue
+import androidx.compose.material3.Text
+import androidx.compose.material3.rememberBottomSheetState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.SecureFlagPolicy
+import chat.haydn.shared.HaydnAppState
+import chat.haydn.shared.HaydnBetaController
+import chat.haydn.shared.P0SelfTestReport
+import chat.haydn.ui.variants.codex.Monogram
+
+@Composable
+internal fun SettingsSheet(
+    state: HaydnAppState,
+    controller: HaydnBetaController,
+    initials: String,
+    onOpenDevices: () -> Unit,
+    p0Report: P0SelfTestReport?,
+    onDismiss: () -> Unit,
+    onSaveRelayUrls: (List<String>) -> Unit,
+    onUpdateDisplayName: suspend (String) -> Result<Unit>,
+    usernameProgress: String?,
+    usernameError: String?,
+    onPublishHandle: (String) -> Unit,
+    onUnpublishHandle: () -> Unit,
+    onToggleHideIp: (Boolean) -> Unit,
+    onToggleGenericLockscreen: (Boolean) -> Unit,
+    onToggleReadReceipts: (Boolean) -> Unit,
+    onTogglePrivacyBanner: (Boolean) -> Unit,
+    onOpenRecovery: () -> Unit,
+    onRunP0Check: () -> Unit,
+) {
+    var linkedDevices by remember { mutableStateOf(false) }
+    var networkPrivacy by remember { mutableStateOf(false) }
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        // The sheet has its own window, including when recovery words are entered for export.
+        properties = ModalBottomSheetProperties(securePolicy = SecureFlagPolicy.SecureOn),
+        sheetState = rememberBottomSheetState(SheetValue.Hidden, setOf(SheetValue.Hidden, SheetValue.Expanded)),
+        containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+    ) {
+        Column(
+            Modifier.fillMaxWidth().navigationBarsPadding().verticalScroll(rememberScrollState())
+                .padding(start = 16.dp, end = 16.dp, bottom = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+        ) {
+            ProfileHeader(state, initials, onDismiss)
+            SheetGroup("Account") {
+                DisplayNameRow(state, onUpdateDisplayName)
+                SheetDivider()
+                UsernameRow(state, usernameProgress, usernameError, onPublishHandle, onUnpublishHandle)
+                SheetDivider()
+                SheetRow("My card", Icons.Rounded.Badge, onClick = onOpenDevices)
+                SheetDivider()
+                SheetRow("Linked devices & browsers", Icons.Rounded.Devices, state.deviceCountLabel) {
+                    linkedDevices = true
+                }
+            }
+
+            SheetGroup("Privacy") {
+                val inset = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)
+                PasskeyRow(state, controller, inset)
+                SheetDivider()
+                AppLockRow(state, controller, inset)
+                SheetDivider()
+                SettingSwitchRow(
+                    title = "Privacy notice in chats",
+                    subtitle = "Show who can read each chat.",
+                    checked = state.showChatPrivacyBanner,
+                    modifier = inset,
+                    onCheckedChange = onTogglePrivacyBanner,
+                )
+                SheetDivider()
+                SettingSwitchRow(
+                    title = "Hide my IP address from contacts",
+                    subtitle = "Files, voice notes and calls go through a server. If it’s unavailable, they stop.",
+                    checked = state.hideIpFromContacts,
+                    modifier = inset,
+                    onCheckedChange = onToggleHideIp,
+                )
+                SheetDivider()
+                SettingSwitchRow(
+                    title = "Hide details when locked",
+                    subtitle = "Hide names, messages and replies on the lock screen.",
+                    checked = state.genericLockscreenAlerts,
+                    modifier = inset,
+                    onCheckedChange = onToggleGenericLockscreen,
+                )
+                SheetDivider()
+                SettingSwitchRow(
+                    title = "Read receipts",
+                    subtitle = "Off during the beta. Others can’t see when you’ve read a message.",
+                    checked = false,
+                    enabled = false,
+                    modifier = inset,
+                    onCheckedChange = onToggleReadReceipts,
+                )
+                SheetDivider()
+                ExpandableRow("Who can see what?", Icons.Rounded.Visibility) {
+                    state.privacyTransparencyRows().forEach { row ->
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text(row.observer, style = MaterialTheme.typography.titleSmall)
+                            SheetHint(row.visibility)
+                        }
+                    }
+                }
+            }
+
+            SheetGroup("Backup & recovery") {
+                SheetRow(
+                    if (state.wordsSaved) "Recovery words saved" else "Save 24 recovery words",
+                    Icons.Rounded.Key, onClick = onOpenRecovery,
+                )
+                SheetDivider()
+                KeyBackupRow(state, controller)
+                SheetDivider()
+                MessageBackupRow(state, controller)
+            }
+
+            SheetGroup("Server & network") {
+                ServerRow(state, onSaveRelayUrls)
+                SheetDivider()
+                SheetRow("Network privacy & relay verification", Icons.Rounded.Shield, state.relayStatusLabel) {
+                    networkPrivacy = true
+                }
+            }
+
+            SheetGroup("Advanced") {
+                ExpandableRow("Device self-test", Icons.AutoMirrored.Rounded.FactCheck) {
+                    OutlinedButton(onClick = onRunP0Check, modifier = SheetControl) {
+                        Text("Run device encryption self-test")
+                    }
+                    if (p0Report != null) InlineFeedback(p0Report.detail, isError = !p0Report.passed)
+                }
+            }
+        }
+    }
+    if (linkedDevices) LinkedDevicesSheet(state, controller) { linkedDevices = false }
+    if (networkPrivacy) NetworkPrivacySheet(state, controller) { networkPrivacy = false }
+}
+
+@Composable
+private fun ProfileHeader(state: HaydnAppState, initials: String, onDismiss: () -> Unit) {
+    val connection = if (state.relayConnected) "Connected" else "Offline"
+    Row(
+        Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Monogram(initials, modifier = Modifier.clearAndSetSemantics {})
+        Column(Modifier.weight(1f)) {
+            Text(state.meName.ifBlank { "You" }, Modifier.semantics { heading() }, style = MaterialTheme.typography.titleLarge)
+            SheetHint(
+                if (state.publicHandlePublished && state.meHandle.isNotBlank()) "@${state.meHandle} · $connection"
+                else connection,
+            )
+        }
+        IconButton(onClick = onDismiss) { Icon(Icons.Rounded.Close, "Close settings") }
+    }
+}

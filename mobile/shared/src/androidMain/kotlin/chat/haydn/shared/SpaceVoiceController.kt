@@ -1,0 +1,499 @@
+package chat.haydn.shared
+
+import android.content.Context
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import org.json.JSONObject
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
+
+/**
+ * Phase 7 Hardened Audio-Only Voice & Large Stage Engine for Haydn Spaces.
+ * - Strictly audio-only (`isGroupCall = true`, `video = false`; never opens camera or negotiates `m=video`).
+ * - Honors `hideIpFromContacts`: ALWAYS enforces `IceTransportMode.RELAY_ONLY` with TURN credentials,
+ *   revalidating the privacy preference immediately before establishing media (zero silent direct-IP fallback!).
+ * - Serializes ALL `_activeVoice` transitions under [stateLock] so concurrent callbacks/toggles can NEVER
+ *   overwrite a moderator mute or role demotion.
+ * - Immediately mutes and tears down WebRTC BEFORE suspending persistence on demotion/mod-mute/eviction.
+ * - Fails closed on SFU grant errors/invalid grants; keeps `transportLive = false` when SFU client media
+ *   is not connected (never falsely reports `"Audio ready"`).
+ */
+internal class SpaceVoiceController(
+    appContext: Context,
+    private val meAccountProvider: () -> String,
+    private val hideIpProvider: () -> Boolean,
+    private val socks5Provider: () -> String,
+    private val turnCredsProvider: suspend () -> List<TurnCredentials>,
+    private val tokenProvider: suspend (hubUrl: String, accountHex: String) -> String,
+    private val sfuGrantProvider: suspend (hubUrl: String, spaceId: String, channelId: String) -> SpaceSfuGrantInfo? = { _, _, _ -> null },
+    private val onAuthRejected: suspend (hubUrl: String) -> Unit = {},
+    private val onVoiceSnapshot: suspend (SpaceVoiceSnapshot) -> Unit,
+) {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val lifecycleMutex = Mutex()
+    private val stateLock = Any()
+    private val sessionGen = AtomicLong(0L)
+    private val _activeVoice = MutableStateFlow<ActiveSpaceVoiceState?>(null)
+    val activeVoice: StateFlow<ActiveSpaceVoiceState?> = _activeVoice.asStateFlow()
+
+    @Volatile
+    private var activeCallId: String = ""
+    @Volatile
+    private var sawSelfInRoom: Boolean = false
+    @Volatile
+    private var latestRoomSpeakers: Set<String> = emptySet()
+
+    private var sessionJob: Job? = null
+    private var outgoingCmds: Channel<String>? = null
+    private val offeredPeers = ConcurrentHashMap.newKeySet<String>()
+    private val inFlightOffers = ConcurrentHashMap.newKeySet<String>()
+    private val connectedPeers = ConcurrentHashMap.newKeySet<String>()
+
+    private fun updateVoiceState(transform: (ActiveSpaceVoiceState) -> ActiveSpaceVoiceState) {
+        synchronized(stateLock) {
+            val cur = _activeVoice.value ?: return
+            _activeVoice.value = transform(cur)
+        }
+    }
+
+    private val rtc = AndroidWebRtcEngine(
+        appContext = appContext,
+        onLocalIceCandidate = { callId, peerKey, sdpMid, sdpMLineIndex, candidateSdp ->
+            if (callId != activeCallId) return@AndroidWebRtcEngine
+            val current = synchronized(stateLock) { _activeVoice.value } ?: return@AndroidWebRtcEngine
+            if (current.sfuMode || current.myRole != VoiceStageRole.SPEAKER) return@AndroidWebRtcEngine
+            val icePayload = JSONObject()
+                .put("sdpMid", sdpMid)
+                .put("sdpMLineIndex", sdpMLineIndex)
+                .put("candidate", candidateSdp)
+                .toString()
+            sendSignal(current.spaceId, current.channelId, peerKey, "ice", icePayload)
+        },
+        onPeerConnected = { callId, peerKey ->
+            if (callId != activeCallId) return@AndroidWebRtcEngine
+            inFlightOffers.remove(peerKey)
+            connectedPeers.add(peerKey)
+            updateConnectedCount()
+        },
+        onPeerDisconnected = { callId, peerKey, _ ->
+            if (callId != activeCallId) return@AndroidWebRtcEngine
+            inFlightOffers.remove(peerKey)
+            connectedPeers.remove(peerKey)
+            offeredPeers.remove(peerKey)
+            updateConnectedCount()
+        },
+    )
+
+    private fun updateConnectedCount(transportLive: Boolean? = null) {
+        val n = connectedPeers.size
+        updateVoiceState { cur ->
+            val live = if (cur.sfuMode) false else (transportLive ?: cur.transportLive)
+            val label = when {
+                cur.sfuMode -> "Large stage waiting for SFU client"
+                !live -> "Connecting audio..."
+                n == 0 -> "Audio ready"
+                n == 1 -> "1 peer connected"
+                else -> "$n peers connected"
+            }
+            cur.copy(
+                connectedPeers = n,
+                transportLive = live,
+                statusLabel = label,
+            )
+        }
+    }
+
+    private fun sendSignal(spaceId: String, channelId: String, toAccount: String, kind: String, payload: String) {
+        val cmd = JSONObject()
+            .put("op", "voice_signal")
+            .put("space_id", spaceId)
+            .put("channel_id", channelId)
+            .put("to_account", toAccount)
+            .put("kind", kind)
+            .put("payload", payload)
+            .toString()
+        outgoingCmds?.trySend(cmd)
+    }
+
+    /** Audit H-08: strict client-side audio-only SDP gate matching `haydn-space-node`. */
+    private fun isStrictAudioOnlySdp(sdp: String): Boolean {
+        var sawAudio = false
+        for (rawLine in sdp.lineSequence()) {
+            val line = rawLine.trimEnd('\r')
+            if (line.startsWith("m=", ignoreCase = true)) {
+                val media = line.substring(2).trimStart().substringBefore(' ')
+                if (media.equals("audio", ignoreCase = true)) {
+                    sawAudio = true
+                } else {
+                    return false
+                }
+            }
+        }
+        return sawAudio
+    }
+
+    private fun teardownMeshMedia() {
+        rtc.setMuted(true)
+        offeredPeers.clear()
+        inFlightOffers.clear()
+        connectedPeers.clear()
+        rtc.endSession()
+    }
+
+    suspend fun join(
+        hubUrl: String,
+        spaceId: String,
+        channelId: String,
+        channelName: String,
+    ) = lifecycleMutex.withLock {
+        leaveLocked()
+        val cleanHub = canonicalizeOperatorOriginUrl(hubUrl, allowLanHttp = false)
+            ?: throw IllegalArgumentException("Invalid Space hub URL.")
+        val me = meAccountProvider()
+        require(me.isNotBlank()) { "Finish account setup before joining voice." }
+
+        val turnServers = runCatching { turnCredsProvider() }.getOrDefault(emptyList())
+        // Audit H-K2: revalidate `hideIpProvider()` AFTER suspending TURN fetch so mid-join privacy toggle fails closed!
+        val hideIp = hideIpProvider()
+        val iceMode = if (hideIp) {
+            require(turnServers.isNotEmpty()) {
+                "Relay-only voice requires a TURN server while IP hiding is on."
+            }
+            IceTransportMode.RELAY_ONLY
+        } else {
+            IceTransportMode.DIRECT_WITH_TURN_FALLBACK
+        }
+
+        val gen = sessionGen.incrementAndGet()
+        val callId = "space:$gen:$spaceId:$channelId"
+        activeCallId = callId
+        sawSelfInRoom = false
+        latestRoomSpeakers = emptySet()
+        val cmds = Channel<String>(capacity = 64)
+        outgoingCmds = cmds
+        offeredPeers.clear()
+        inFlightOffers.clear()
+        connectedPeers.clear()
+        // Fail-closed: keep mic muted until server confirms role & speaking permission!
+        rtc.setMuted(true)
+        rtc.setSpeaker(true)
+        synchronized(stateLock) {
+            _activeVoice.value = ActiveSpaceVoiceState(
+                spaceId = spaceId,
+                channelId = channelId,
+                channelName = channelName,
+                muted = true,
+                speakerOn = true,
+                connectedPeers = 0,
+                relayOnlyEnforced = iceMode == IceTransportMode.RELAY_ONLY,
+                transportLive = false,
+                statusLabel = "Connecting audio...",
+                myRole = VoiceStageRole.LISTENER,
+                handRaised = false,
+                mutedByMod = false,
+                sfuMode = false,
+            )
+        }
+
+        sessionJob = scope.launch {
+            var backoffMs = 1_000L
+            while (sessionGen.get() == gen) {
+                try {
+                    // Revalidate IP-hiding policy on every reconnect attempt!
+                    if (hideIpProvider() && iceMode != IceTransportMode.RELAY_ONLY) {
+                        updateVoiceState {
+                            it.copy(transportLive = false, statusLabel = "Paused: IP hiding turned on")
+                        }
+                        break
+                    }
+                    val token = tokenProvider(cleanHub, me)
+                    if (sessionGen.get() != gen) break
+                    SpaceWebSocketClient(socks5ProxyAddress = socks5Provider()).streamSession(
+                        hubUrl = cleanHub,
+                        sessionToken = token,
+                        spaceId = spaceId,
+                        channelId = null,
+                        outgoingCommands = cmds,
+                        onConnected = {
+                            if (sessionGen.get() != gen) return@streamSession
+                            val joinCmd = JSONObject()
+                                .put("op", "voice_join")
+                                .put("space_id", spaceId)
+                                .put("channel_id", channelId)
+                                .put("muted", true)
+                                .toString()
+                            cmds.trySend(joinCmd)
+                            backoffMs = 1_000L
+                            // Check SFU grant only AFTER room admission is requested (fails closed if invalid).
+                            val grant = runCatching { sfuGrantProvider(cleanHub, spaceId, channelId) }.getOrNull()
+                            if (grant != null && grant.mode == "sfu") {
+                                val grantValid = !grant.canPublishVideo &&
+                                    !grant.sfuUrl.isNullOrBlank() &&
+                                    !grant.token.isNullOrBlank() &&
+                                    grant.expiresAtMs > System.currentTimeMillis()
+                                teardownMeshMedia()
+                                updateVoiceState {
+                                    it.copy(
+                                        sfuMode = true,
+                                        muted = true,
+                                        transportLive = false,
+                                        statusLabel = if (grantValid) {
+                                            "Large stage waiting for SFU client"
+                                        } else {
+                                            "SFU grant invalid"
+                                        },
+                                    )
+                                }
+                            } else {
+                                updateConnectedCount(transportLive = true)
+                            }
+                        },
+                        onAuthRejected = {
+                            onAuthRejected(cleanHub)
+                        },
+                        onVoiceState = { snap ->
+                            if (sessionGen.get() != gen) return@streamSession
+                            val allRoomPeers = snap.channels[channelId].orEmpty()
+                            val myEntry = allRoomPeers.firstOrNull { it.accountIdHex == me }
+                            val speakers = allRoomPeers.filter { it.role == VoiceStageRole.SPEAKER }
+                            val listenersCount = allRoomPeers.size - speakers.size
+                            latestRoomSpeakers = speakers.map { it.accountIdHex }.toSet()
+
+                            // Audit H-K2: apply forced mute & teardown IMMEDIATELY BEFORE any suspending work!
+                            val wasInRoom = sawSelfInRoom
+                            if (myEntry != null) sawSelfInRoom = true
+                            val evictedAfterJoin = wasInRoom && myEntry == null
+                            val nextRole = when {
+                                myEntry != null -> myEntry.role
+                                evictedAfterJoin -> VoiceStageRole.LISTENER
+                                else -> synchronized(stateLock) { _activeVoice.value?.myRole ?: VoiceStageRole.LISTENER }
+                            }
+                            val myHandRaised = myEntry?.handRaised ?: false
+                            val myMutedByMod = myEntry?.mutedByMod ?: evictedAfterJoin
+                            val mustForceMute = evictedAfterJoin || nextRole == VoiceStageRole.LISTENER || myMutedByMod
+
+                            var shouldTeardown = false
+                            var sfuActive = false
+                            updateVoiceState { cur ->
+                                val demoted = cur.myRole == VoiceStageRole.SPEAKER && nextRole == VoiceStageRole.LISTENER
+                                if (demoted || evictedAfterJoin) {
+                                    shouldTeardown = true
+                                }
+                                sfuActive = cur.sfuMode
+                                val nextMuted = if (mustForceMute || sfuActive) true else cur.muted
+                                cur.copy(
+                                    muted = nextMuted,
+                                    myRole = nextRole,
+                                    handRaised = myHandRaised,
+                                    mutedByMod = myMutedByMod,
+                                    speakerCount = speakers.size,
+                                    listenerCount = listenersCount,
+                                    statusLabel = if (evictedAfterJoin) "Removed from stage" else cur.statusLabel,
+                                )
+                            }
+                            if (shouldTeardown) {
+                                teardownMeshMedia()
+                            } else if (mustForceMute || sfuActive) {
+                                rtc.setMuted(true)
+                            }
+
+                            onVoiceSnapshot(snap)
+
+                            if (!sfuActive && !evictedAfterJoin && nextRole == VoiceStageRole.SPEAKER) {
+                                val meshPeers = speakers.take(MAX_MESH_PEERS)
+                                for (p in meshPeers) {
+                                    val peerId = p.accountIdHex
+                                    if (peerId != me &&
+                                        me < peerId &&
+                                        (connectedPeers.size + inFlightOffers.size) < MAX_MESH_PEERS &&
+                                        offeredPeers.add(peerId)
+                                    ) {
+                                        inFlightOffers.add(peerId)
+                                        launch {
+                                            if (sessionGen.get() != gen) {
+                                                inFlightOffers.remove(peerId)
+                                                offeredPeers.remove(peerId)
+                                                return@launch
+                                            }
+                                            runCatching {
+                                                val offerSdp = rtc.createOutgoingOfferSdp(
+                                                    callIdHex = callId,
+                                                    peerKey = peerId,
+                                                    video = false,
+                                                    isGroupCall = true,
+                                                    iceMode = iceMode,
+                                                    turnServers = turnServers,
+                                                )
+                                                if (sessionGen.get() == gen) {
+                                                    sendSignal(spaceId, channelId, peerId, "offer", offerSdp)
+                                                }
+                                            }.onFailure {
+                                                inFlightOffers.remove(peerId)
+                                                offeredPeers.remove(peerId)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                        onVoiceSignal = { sig ->
+                            if (sessionGen.get() != gen || sig.channelId != channelId) return@streamSession
+                            if (sig.fromAccount == me) return@streamSession
+                            val cur = synchronized(stateLock) { _activeVoice.value } ?: return@streamSession
+                            // Audit H-K2: strictly disable mesh signaling when SFU mode is active or caller is a Listener!
+                            if (cur.sfuMode || cur.myRole != VoiceStageRole.SPEAKER) return@streamSession
+                            when (sig.kind) {
+                                "offer" -> {
+                                    if (sig.fromAccount >= me) return@streamSession
+                                    if (sig.fromAccount !in latestRoomSpeakers) return@streamSession
+                                    if (!isStrictAudioOnlySdp(sig.payload)) return@streamSession
+                                    if ((connectedPeers.size + inFlightOffers.size) >= MAX_MESH_PEERS) return@streamSession
+                                    if (!inFlightOffers.add(sig.fromAccount)) return@streamSession
+                                    launch {
+                                        if (sessionGen.get() != gen) {
+                                            inFlightOffers.remove(sig.fromAccount)
+                                            return@launch
+                                        }
+                                        runCatching {
+                                            val answerSdp = rtc.acceptIncomingOfferSdp(
+                                                callIdHex = callId,
+                                                peerKey = sig.fromAccount,
+                                                remoteOfferSdp = sig.payload,
+                                                withVideo = false,
+                                                isGroupCall = true,
+                                                iceMode = iceMode,
+                                                turnServers = turnServers,
+                                            )
+                                            if (sessionGen.get() == gen) {
+                                                sendSignal(spaceId, channelId, sig.fromAccount, "answer", answerSdp)
+                                            }
+                                        }.onFailure {
+                                            inFlightOffers.remove(sig.fromAccount)
+                                        }
+                                    }
+                                }
+                                "answer" -> {
+                                    if (sig.fromAccount !in offeredPeers) return@streamSession
+                                    if (!isStrictAudioOnlySdp(sig.payload)) return@streamSession
+                                    launch {
+                                        if (sessionGen.get() != gen) return@launch
+                                        runCatching {
+                                            rtc.applyRemoteAnswerSdp(callId, sig.fromAccount, sig.payload)
+                                        }
+                                    }
+                                }
+                                "ice" -> {
+                                    if (sig.fromAccount !in offeredPeers && sig.fromAccount !in inFlightOffers) return@streamSession
+                                    val obj = runCatching { JSONObject(sig.payload) }.getOrNull()
+                                    if (obj != null) {
+                                        rtc.addRemoteIceCandidate(
+                                            callIdHex = callId,
+                                            peerKey = sig.fromAccount,
+                                            sdpMid = obj.optString("sdpMid"),
+                                            sdpMLineIndex = obj.optInt("sdpMLineIndex", 0),
+                                            candidateSdp = obj.optString("candidate"),
+                                        )
+                                    }
+                                }
+                            }
+                        },
+                    )
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Throwable) {
+                    if (sessionGen.get() == gen) {
+                        updateVoiceState {
+                            it.copy(
+                                transportLive = false,
+                                statusLabel = "Reconnecting audio...",
+                            )
+                        }
+                    }
+                }
+                if (sessionGen.get() != gen) break
+                delay(backoffMs)
+                backoffMs = (backoffMs * 2L).coerceAtMost(10_000L)
+            }
+        }
+    }
+
+    fun toggleMute() {
+        val nextMuted: Boolean
+        synchronized(stateLock) {
+            val cur = _activeVoice.value ?: return
+            // Listeners, mod-muted users, and SFU-pending sessions CANNOT self-unmute!
+            if (cur.sfuMode || cur.myRole == VoiceStageRole.LISTENER || cur.mutedByMod) {
+                rtc.setMuted(true)
+                return
+            }
+            nextMuted = !cur.muted
+            rtc.setMuted(nextMuted)
+            _activeVoice.value = cur.copy(muted = nextMuted)
+        }
+        outgoingCmds?.trySend(
+            JSONObject()
+                .put("op", "voice_mute")
+                .put("muted", nextMuted)
+                .put("speaking", false)
+                .toString(),
+        )
+    }
+
+    fun raiseHand(raised: Boolean) {
+        updateVoiceState { it.copy(handRaised = raised) }
+        outgoingCmds?.trySend(
+            JSONObject()
+                .put("op", "voice_raise_hand")
+                .put("raised", raised)
+                .toString(),
+        )
+    }
+
+    fun toggleSpeaker() {
+        val nextSpeaker: Boolean
+        synchronized(stateLock) {
+            val cur = _activeVoice.value ?: return
+            nextSpeaker = !cur.speakerOn
+            rtc.setSpeaker(nextSpeaker)
+            _activeVoice.value = cur.copy(speakerOn = nextSpeaker)
+        }
+    }
+
+    suspend fun leave() = lifecycleMutex.withLock {
+        leaveLocked()
+    }
+
+    private suspend fun leaveLocked() {
+        sessionGen.incrementAndGet()
+        activeCallId = ""
+        sawSelfInRoom = false
+        latestRoomSpeakers = emptySet()
+        outgoingCmds?.trySend("""{"op":"voice_leave"}""")
+        outgoingCmds?.close()
+        outgoingCmds = null
+        val job = sessionJob
+        sessionJob = null
+        // Audit H15/H-02: await cancellation BEFORE ending WebRTC so no in-flight offer/answer can reopen the mic!
+        runCatching { job?.cancelAndJoin() }
+        teardownMeshMedia()
+        synchronized(stateLock) {
+            _activeVoice.value = null
+        }
+    }
+
+    companion object {
+        private const val MAX_MESH_PEERS = 8
+    }
+}

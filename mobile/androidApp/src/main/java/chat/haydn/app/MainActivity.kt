@@ -1,0 +1,1939 @@
+@file:OptIn(androidx.compose.material3.ExperimentalMaterial3ExpressiveApi::class)
+
+package chat.haydn.app
+
+import android.Manifest
+import android.content.ActivityNotFoundException
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.media.MediaDataSource
+import android.media.MediaPlayer
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.os.SystemClock
+import android.provider.DocumentsContract
+import android.provider.OpenableColumns
+import android.view.WindowManager
+import android.widget.Toast
+import androidx.activity.SystemBarStyle
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.activity.viewModels
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.Saver
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
+import androidx.fragment.app.FragmentActivity
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
+import chat.haydn.shared.AndroidHaydnBetaController
+import chat.haydn.shared.AndroidVoiceRecorder
+import chat.haydn.shared.BetaConversation
+import chat.haydn.shared.BetaTrustStatus
+import chat.haydn.shared.CallPhase
+import chat.haydn.shared.ChatInput
+import chat.haydn.shared.HandlePolicy
+import chat.haydn.shared.HaydnBetaController
+import chat.haydn.shared.HaydnErrorCopy
+import chat.haydn.shared.InvitePreview
+import chat.haydn.shared.P0SelfTestReport
+import chat.haydn.shared.ParsedSpaceInvite
+import chat.haydn.shared.SpaceInviteLink
+import chat.haydn.shared.StorageInitState
+import chat.haydn.shared.SyncPollingPolicy
+import chat.haydn.shared.UncertainAdmissionException
+import chat.haydn.shared.VoiceDraftState
+import chat.haydn.shared.attachmentDisplayName
+import chat.haydn.ui.haydn.HaydnContactDevicesScreen
+import chat.haydn.ui.haydn.HaydnInboxScreen
+import chat.haydn.ui.haydn.HaydnRecoveryScreen
+import chat.haydn.ui.haydn.HaydnReveal
+import chat.haydn.ui.haydn.HaydnTheme
+import chat.haydn.ui.haydn.HaydnThreadScreen
+import chat.haydn.ui.haydn.MessageSearchHit
+import chat.haydn.ui.haydn.MessageSearchPage
+import chat.haydn.ui.haydn.VoiceNoteState
+import chat.haydn.ui.haydn.haydnHorizontalSlide
+import chat.haydn.ui.variants.codex.LocalSimulatedDeviceFrame
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.flow.dropWhile
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.merge
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import java.io.IOException
+
+/**
+ * Haydn Android Beta Activity.
+ * - Hosts the locked Material 3 Expressive UI with Android 12+ Dynamic Phone Color.
+ * - Enforces `FLAG_SECURE` automatically on Recovery, Devices, locked chats, and Onboarding Restore screens.
+ * - Handles contact and Space invites, leaving the decision to join to the user.
+ * - Schedules `HaydnSyncWorker` for background catch-up & generic lock-screen notifications.
+ */
+class MainActivity : FragmentActivity() {
+    internal val authSession by viewModels<AuthSession>()
+    private var sensitiveScreen = false
+    private var stopped = false
+
+    override fun onStop() {
+        stopped = true
+        window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        authSession.stop(SystemClock.elapsedRealtime())
+        super.onStop()
+    }
+
+    override fun onStart() {
+        authSession.start(SystemClock.elapsedRealtime())
+        stopped = false
+        super.onStart()
+        val state = HaydnAppControllerHolder.get(this).state.value
+        if (authSession.requiresSecureWindow(state, sensitiveScreen)) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        } else {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        }
+    }
+
+    // Audit Codex R9-L05: track monotonic intent ID alongside deep-link token so preview & consumption
+    // bind strictly to the exact intent instance without racing onboarding transitions!
+    private val deepLinkInviteToken = mutableStateOf<Pair<Long, String>?>(null)
+    private val deepLinkSpaceInvite = mutableStateOf<Pair<Long, ParsedSpaceInvite>?>(null)
+    private var nextDeepLinkIntentId: Long = 1L
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        enableEdgeToEdge(statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT))
+        super.onCreate(savedInstanceState)
+        // Android may restore the original launch URI from task history after process death.
+        if (savedInstanceState == null && intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY == 0) {
+            extractInviteFromIntent(intent)
+        } else {
+            intent.data = null
+        }
+        setContent {
+            CompositionLocalProvider(LocalSimulatedDeviceFrame provides false) {
+                val currentDeepLink = deepLinkInviteToken.value
+                val spaceInvite = deepLinkSpaceInvite.value
+                HaydnBetaApp(
+                    activity = this@MainActivity,
+                    deepLinkIntentId = currentDeepLink?.first ?: 0L,
+                    deepLinkToken = currentDeepLink?.second,
+                    onConsumeDeepLink = { consumedId ->
+                        if (deepLinkInviteToken.value?.first == consumedId) {
+                            deepLinkInviteToken.value = null
+                        }
+                    },
+                    spaceInvite = spaceInvite,
+                    onConsumeSpaceInvite = {
+                        if (deepLinkSpaceInvite.value?.first == spaceInvite?.first) {
+                            deepLinkSpaceInvite.value = null
+                        }
+                    },
+                    onSetSecureScreen = { secure ->
+                        sensitiveScreen = secure
+                        if (secure || stopped) {
+                            window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                        } else {
+                            window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                        }
+                    },
+                    onShareText = { text ->
+                        val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                            type = "text/plain"
+                            putExtra(Intent.EXTRA_TEXT, text)
+                        }
+                        startActivity(Intent.createChooser(shareIntent, "Share Haydn invite"))
+                    },
+                )
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        extractInviteFromIntent(intent)
+    }
+
+    private fun extractInviteFromIntent(intent: Intent?) {
+        val data = intent?.data ?: return
+        if (!data.scheme.equals("haydn", ignoreCase = true)) return
+        intent.data = null
+        if (data.host.equals("space", ignoreCase = true)) {
+            val invite = SpaceInviteLink.parse(data.toString()) ?: return
+            deepLinkInviteToken.value = null
+            deepLinkSpaceInvite.value = (nextDeepLinkIntentId++) to invite
+        } else if (data.host.equals("invite", ignoreCase = true)) {
+            val token = data.lastPathSegment?.trim()?.lowercase()
+            // Audit M-04 & R2-C01 / R8-M19: validate 32-char lowercase hex token strictly, preserve ?r= origin
+            // and #a=&o= pins verbatim, AND clear intent.data so activity recreation never replays an invite!
+            if (token != null && Regex("^[0-9a-f]{32}$").matches(token)) {
+                deepLinkSpaceInvite.value = null
+                deepLinkInviteToken.value = (nextDeepLinkIntentId++) to data.toString()
+            }
+        }
+    }
+}
+
+/**
+ * RAM-only [MediaDataSource] for decrypted voice-note playback (Audit Neon M-05 / R2-M08):
+ * never writes plaintext decrypted audio to disk and zeroizes the buffer on [close].
+ */
+private class ByteArrayMediaDataSource(private val data: ByteArray) : MediaDataSource() {
+    @Volatile
+    private var closed = false
+
+    override fun readAt(position: Long, buffer: ByteArray, offset: Int, size: Int): Int {
+        if (closed || position < 0L || position >= data.size.toLong()) return -1
+        val pos = position.toInt()
+        val toRead = minOf(size, data.size - pos)
+        System.arraycopy(data, pos, buffer, offset, toRead)
+        return toRead
+    }
+
+    override fun getSize(): Long = data.size.toLong()
+
+    override fun close() {
+        if (!closed) {
+            closed = true
+            data.fill(0)
+        }
+    }
+}
+
+// An in-flight send can fail after a device change, before the screen sees the new trust state.
+private fun sendError(error: Throwable, fallback: String): String {
+    val message = HaydnErrorCopy.send(error, fallback)
+    return if (message.startsWith("Sending is paused.")) "Sending is paused. Start a new chat to keep messaging."
+    else message
+}
+
+/** All attachment entry points reconcile uncertain admission before offering another send. */
+internal suspend fun HaydnBetaController.sendFileAndCheck(
+    conversationId: String, name: String, mime: String, bytes: ByteArray,
+): String? {
+    val target = state.value.activeConversation
+    if (target?.id != conversationId || target.isReadOnlyArchive || target.trustStatus == BetaTrustStatus.KEY_CHANGED) {
+        return "Sending is paused. Open the chat and check its status."
+    }
+    if (mime.equals("image/gif", ignoreCase = true) && !hasGifHeader(bytes)) {
+        return "That file isn’t a GIF. Choose another GIF."
+    }
+    val error = sendFile(conversationId, name, mime, bytes).exceptionOrNull() ?: return null
+    if (error is UncertainAdmissionException) {
+        val result = reconcileUncertainSendEvent(conversationId, error.eventIdHex)
+        if (result.getOrNull() == true) return null
+        return "Couldn’t confirm your file was sent. Check the chat before sending it again."
+    }
+    return sendError(error, "Couldn’t send your file. Check your connection and try again.")
+}
+
+private enum class BetaScreen {
+    Inbox,
+    Spaces,
+    Thread,
+    Recovery,
+    Devices,
+}
+
+// Restoring a destination must never restore permission to see recovery words.
+private val screenSaver = Saver<BetaScreen, String>(
+    save = { if (it == BetaScreen.Recovery) null else it.name },
+    restore = { name -> BetaScreen.entries.firstOrNull { it.name == name && it != BetaScreen.Recovery } },
+)
+
+/**
+ * Process-scoped controller holder (Audit H-08): guarantees a single serialized
+ * [AndroidHaydnBetaController] instance across Activity recreations and WorkManager syncs.
+ */
+object HaydnAppControllerHolder {
+    @Volatile
+    private var instance: AndroidHaydnBetaController? = null
+
+    fun get(context: android.content.Context): AndroidHaydnBetaController =
+        instance ?: synchronized(this) {
+            instance ?: AndroidHaydnBetaController(context.applicationContext).also { instance = it }
+        }
+}
+
+private data class PendingAttachmentConfirm(
+    val conversationId: String,
+    val conversationTitle: String,
+    val fileName: String,
+    val mimeType: String,
+    val bytes: ByteArray,
+    val preview: Bitmap?,
+)
+
+private const val MAX_ATTACHMENT_BYTES = 7 * 1024 * 1024
+private class AttachmentReadError(val userMessage: String) : IOException()
+
+private fun attachmentPreview(bytes: ByteArray, size: Int): Bitmap? {
+    val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeByteArray(bytes, 0, size, options)
+    if (options.outWidth <= 0 || options.outHeight <= 0) return null
+    val longest = maxOf(options.outWidth, options.outHeight)
+    options.inSampleSize = 1
+    while (longest > 512L * options.inSampleSize) options.inSampleSize *= 2
+    options.inJustDecodeBounds = false
+    return BitmapFactory.decodeByteArray(bytes, 0, size, options)
+}
+
+// Both pickers return provider-controlled URIs. Check before querying even the display name.
+private suspend fun loadAttachment(
+    context: Context,
+    uri: Uri,
+    conversationId: String,
+    conversationTitle: String,
+    keyboardGif: Boolean = false,
+): PendingAttachmentConfirm {
+    require(uri.scheme == "content")
+    require(uri.authority?.startsWith(context.packageName, ignoreCase = true) != true)
+    val resolver = context.contentResolver
+    val mime = if (keyboardGif) "image/gif" else resolver.getType(uri)?.trim()?.lowercase() ?: "application/octet-stream"
+    val displayName = if (keyboardGif) "Keyboard.gif" else runCatching {
+        resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+            if (cursor.moveToFirst()) cursor.getString(0) else null
+        }
+    }.getOrNull()
+    val name = attachmentDisplayName(displayName ?: uri.lastPathSegment?.substringAfterLast('/'), mime)
+    val buffer = ByteArray(MAX_ATTACHMENT_BYTES)
+    try {
+        var size = 0
+        resolver.openInputStream(uri)?.use { stream ->
+            while (size < buffer.size) {
+                currentCoroutineContext().ensureActive()
+                val count = stream.read(buffer, size, minOf(8192, buffer.size - size))
+                if (count < 0) break
+                if (count == 0) throw IOException()
+                size += count
+            }
+            // Probe for EOF so an exact 7 MiB file is accepted without truncating larger files.
+            if (size == buffer.size && stream.read() != -1) {
+                throw AttachmentReadError("That file is larger than 7 MB.")
+            }
+        } ?: throw IOException()
+        if (size == 0) throw AttachmentReadError("That file is empty. Choose another file.")
+        currentCoroutineContext().ensureActive()
+        val preview = if (!keyboardGif && mime.startsWith("image/")) {
+            attachmentPreview(buffer, size) ?: throw AttachmentReadError("Couldn’t read that photo.")
+        } else null
+        return PendingAttachmentConfirm(conversationId, conversationTitle, name, mime, buffer.copyOf(size), preview)
+    } finally {
+        buffer.fill(0)
+    }
+}
+
+private data class PendingFileSave(
+    val groupIdHex: String,
+    val objectIdHex: String,
+    val keyHex: String,
+    val sha256Hex: String,
+    val mirrors: List<String>,
+    val fileName: String,
+)
+
+@Composable
+private fun HaydnBetaApp(
+    activity: MainActivity,
+    deepLinkIntentId: Long,
+    deepLinkToken: String?,
+    onConsumeDeepLink: (Long) -> Unit,
+    spaceInvite: Pair<Long, ParsedSpaceInvite>?,
+    onConsumeSpaceInvite: () -> Unit,
+    onSetSecureScreen: (Boolean) -> Unit,
+    onShareText: (String) -> Unit,
+) {
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val controller = remember(context) { HaydnAppControllerHolder.get(context) }
+    val state by controller.state.collectAsState()
+    LaunchedEffect(controller) { controller.initialize() }
+    // Audit H-04: never flash onboarding/reset screen while protected storage is still initializing!
+    if (state.storageInitState == StorageInitState.INITIALIZING) {
+        HaydnTheme(darkTheme = true) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(MaterialTheme.colorScheme.background),
+                contentAlignment = Alignment.Center,
+            ) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    CircularProgressIndicator()
+                    Text(
+                        "Opening Haydn…",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onBackground,
+                    )
+                }
+            }
+        }
+        return
+    }
+
+    var onboardingBusy by remember { mutableStateOf(false) }
+    val session = activity.authSession
+    // Keep launchers, deep links, dialogs and foreground work outside the locked composition.
+    if (session.requiresUnlock(state) && !onboardingBusy) {
+        DisposableEffect(Unit) {
+            onSetSecureScreen(true)
+            onDispose { onSetSecureScreen(false) }
+        }
+        key(session.generation, state.meAccountIdHex, state.passkeyEnabled, state.passkeyPublicKeyHex) {
+            HaydnAuthLockScreen(activity, state) { session.unlock(state.meAccountIdHex) }
+        }
+        return
+    }
+
+    val scope = rememberCoroutineScope()
+    val voiceRecorder = remember(context) { AndroidVoiceRecorder(context) }
+    val activeCall by controller.activeCall.collectAsState()
+    val voiceDraft by voiceRecorder.state.collectAsState()
+
+    var screen by rememberSaveable(state.meAccountIdHex, stateSaver = screenSaver) { mutableStateOf(BetaScreen.Inbox) }
+    var inviteSheet by rememberSaveable { mutableStateOf<InviteTab?>(null) }
+    var searchTarget by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var openingChat by remember { mutableStateOf(false) }
+    var showSettingsSheet by rememberSaveable { mutableStateOf(false) }
+    var recoveryAuthDialog by remember { mutableStateOf<AuthError?>(null) }
+    var showRecoveryKeyBackupSheet by rememberSaveable { mutableStateOf(false) }
+    var actionTargetMessageId by rememberSaveable { mutableStateOf<String?>(null) }
+    var replyTargetMessageId by rememberSaveable { mutableStateOf<String?>(null) }
+    var onboardingError by remember { mutableStateOf<String?>(null) }
+    val protectedScreens = remember { mutableSetOf<BetaScreen>() }
+    // Audit Codex R10-M17: bind invitePreview strictly to (deepLinkIntentId, deepLinkToken)!
+    var invitePreviewEntry by remember { mutableStateOf<Triple<Long, String, InvitePreview>?>(null) }
+    var p0Report by remember { mutableStateOf<P0SelfTestReport?>(null) }
+    var pendingRecoveryWords by remember(screen, state.meAccountIdHex) { mutableStateOf<List<String>>(emptyList()) }
+    var activeAudioPlayer by remember { mutableStateOf<MediaPlayer?>(null) }
+    var activeAudioSource by remember { mutableStateOf<ByteArrayMediaDataSource?>(null) }
+    var activeAudioJob by remember { mutableStateOf<Job?>(null) }
+    var audioPlaybackGen by remember { mutableStateOf(0) }
+    var activeVoiceMessageId by remember { mutableStateOf<String?>(null) }
+    var voicePlaybackLoading by remember { mutableStateOf(false) }
+    var voicePlaybackPaused by remember { mutableStateOf(false) }
+    var voicePlaybackProgress by remember { mutableStateOf(0f) }
+    var voicePlaybackElapsedSecs by remember { mutableStateOf(0) }
+    // Audit H-09 / M-14 / R7-M21 / R7-M22 / R7-M23 / R8-M15 / R8-M18: pin destination conversation ID,
+    // send-busy guards, rememberSaveable non-secret SAF save identifiers, and prefilled deep-link invite!
+    var pendingAttachmentConvoId by remember { mutableStateOf<String?>(null) }
+    var showGifPicker by remember { mutableStateOf(false) }
+    var showAttachmentSheet by remember { mutableStateOf(false) }
+    var pendingAttachmentConfirm by remember { mutableStateOf<PendingAttachmentConfirm?>(null) }
+    var attachmentSendBusy by remember { mutableStateOf(false) }
+    var pendingVoiceConvoId by remember { mutableStateOf<String?>(null) }
+    var voiceSendBusy by remember { mutableStateOf(false) }
+    var textSendBusy by remember { mutableStateOf(false) }
+    var pendingFileSaveConvoId by rememberSaveable { mutableStateOf<String?>(null) }
+    var pendingFileSaveMsgId by rememberSaveable { mutableStateOf<String?>(null) }
+    var sheetPrefill by remember { mutableStateOf("") }
+    var inviteProgress by remember { mutableStateOf<String?>(null) }
+    var inviteError by remember { mutableStateOf<String?>(null) }
+    var usernameProgress by remember { mutableStateOf<String?>(null) }
+    var usernameError by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(usernameError) {
+        if (usernameError != null) {
+            delay(6_000)
+            usernameError = null
+        }
+    }
+
+    // Keep an explicit publish/remove running even if the user dismisses Settings.
+    fun changeUsername(username: String?) {
+        if (usernameProgress != null) return
+        usernameProgress = if (username == null) "Removing username…" else "Publishing username…"
+        usernameError = null
+        scope.launch {
+            try {
+                if (username == null) controller.unpublishExactHandle().getOrThrow()
+                else controller.publishExactHandle(username).getOrThrow()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                usernameError = if (username == null) {
+                    "Couldn’t confirm removal. People may still find you. Try again when online."
+                } else {
+                    "Couldn’t confirm your username. It may already be public. Check your connection and try again."
+                }
+            } finally {
+                usernameProgress = null
+            }
+        }
+    }
+
+    fun openChat(id: String, messageId: String? = null) {
+        if (openingChat || screen != BetaScreen.Inbox) return
+        openingChat = true
+        scope.launch {
+            try {
+                controller.selectConversation(id)
+                val loaded = messageId != null && controller.ensureMessageLoadedInThread(id, messageId).getOrNull() == true
+                val chat = controller.state.value.activeConversation
+                if (screen != BetaScreen.Inbox || chat?.id != id) return@launch
+                searchTarget = if (loaded && chat.messages.any { it.eventIdHex == messageId && !it.hiddenLocally }) {
+                    id to messageId
+                } else {
+                    if (messageId != null) Toast.makeText(context, "Couldn’t load that message.", Toast.LENGTH_SHORT).show()
+                    null
+                }
+                screen = BetaScreen.Thread
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                Toast.makeText(context, "Couldn’t open this chat.", Toast.LENGTH_SHORT).show()
+            } finally {
+                openingChat = false
+            }
+        }
+    }
+
+    fun openJoin(input: String) {
+        inviteError = null
+        sheetPrefill = input
+        inviteSheet = InviteTab.Join
+    }
+
+    fun dismissInvites() {
+        inviteSheet = null
+        sheetPrefill = ""
+        inviteError = null
+    }
+
+    // The controller returns failures directly, and background sync can replace lastError.
+    // Keep this action's feedback until retry/dismissal without storing any submitted text.
+    fun runInviteAction(progress: String, fallback: String, action: suspend () -> Unit) {
+        if (inviteProgress != null) return
+        inviteProgress = progress
+        inviteError = null
+        scope.launch {
+            try {
+                action()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                inviteError = when (error) {
+                    is java.io.IOException -> "Couldn’t reach the server. Check your connection and try again."
+                    is IllegalArgumentException -> when {
+                        error.message == "Invalid username format" -> HandlePolicy.FORMAT_ERROR
+                        error.message == "Invite not found or expired." -> "This invite has expired or is no longer available."
+                        error.message?.startsWith("No account found") == true -> "No one uses that username. Check the spelling."
+                        else -> fallback
+                    }
+                    else -> fallback
+                }
+            } finally {
+                inviteProgress = null
+            }
+        }
+    }
+
+    fun releaseActiveAudio() {
+        audioPlaybackGen += 1
+        activeAudioJob?.cancel()
+        activeAudioJob = null
+        runCatching { activeAudioPlayer?.release() }
+        activeAudioPlayer = null
+        runCatching { activeAudioSource?.close() }
+        activeAudioSource = null
+        activeVoiceMessageId = null
+        voicePlaybackLoading = false
+        voicePlaybackPaused = false
+        voicePlaybackProgress = 0f
+        voicePlaybackElapsedSecs = 0
+    }
+
+    fun playbackFailed() {
+        releaseActiveAudio()
+        Toast.makeText(context, "Couldn’t play this voice note. Please try again.", Toast.LENGTH_SHORT).show()
+    }
+
+    fun toggleVoicePlayback(convo: BetaConversation, msgId: String) {
+        val convoId = convo.id
+        fun inForeground() = lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) &&
+            screen == BetaScreen.Thread && controller.state.value.activeConversationId == convoId
+
+        if (!inForeground()) return
+        if (activeVoiceMessageId == msgId) {
+            if (voicePlaybackLoading) return
+            val player = activeAudioPlayer ?: return playbackFailed()
+            runCatching {
+                if (voicePlaybackPaused) player.start() else player.pause()
+                voicePlaybackPaused = !voicePlaybackPaused
+            }.onFailure { playbackFailed() }
+            return
+        }
+
+        // Invalidate the previous download and reset timing before starting another note.
+        releaseActiveAudio()
+        val message = convo.messages.firstOrNull { it.eventIdHex == msgId } ?: return playbackFailed()
+        val objectId = message.voiceObjectIdHex ?: return playbackFailed()
+        val key = message.voiceKeyHex ?: return playbackFailed()
+        val sha = message.voiceSha256Hex?.takeIf { it.isNotBlank() } ?: return playbackFailed()
+        val myGen = audioPlaybackGen
+        activeVoiceMessageId = msgId
+        voicePlaybackLoading = true
+        activeAudioJob = scope.launch {
+            try {
+                val decryptedAudio = controller.downloadAndDecryptMedia(
+                    groupIdHex = convo.coppiceGroupIdHex,
+                    objectIdHex = objectId,
+                    keyHex = key,
+                    expectedSha256Hex = sha,
+                    mirrorOperators = message.mediaMirrors,
+                ).getOrThrow()
+                if (myGen != audioPlaybackGen || !isActive || !inForeground()) {
+                    decryptedAudio.fill(0)
+                    if (myGen == audioPlaybackGen) releaseActiveAudio()
+                    return@launch
+                }
+
+                // Take ownership before constructing the player so even setup failures wipe the bytes.
+                val source = ByteArrayMediaDataSource(decryptedAudio)
+                activeAudioSource = source
+                val player = MediaPlayer()
+                activeAudioPlayer = player
+                fun isCurrent() = myGen == audioPlaybackGen && activeAudioPlayer === player
+                player.setDataSource(source)
+                player.setOnPreparedListener {
+                    if (!isCurrent()) return@setOnPreparedListener
+                    if (!inForeground()) {
+                        releaseActiveAudio()
+                        return@setOnPreparedListener
+                    }
+                    runCatching {
+                        player.start()
+                        voicePlaybackLoading = false
+                    }.onFailure { playbackFailed() }
+                }
+                player.setOnCompletionListener {
+                    if (isCurrent()) releaseActiveAudio()
+                }
+                player.setOnErrorListener { _, _, _ ->
+                    if (isCurrent()) playbackFailed()
+                    true
+                }
+                player.prepareAsync()
+            } catch (e: Exception) {
+                if (myGen == audioPlaybackGen) {
+                    if (isActive && inForeground()) playbackFailed() else releaseActiveAudio()
+                }
+                if (e is CancellationException) throw e
+            }
+        }
+    }
+
+    LaunchedEffect(activeVoiceMessageId, voicePlaybackPaused, voicePlaybackLoading) {
+        if (activeVoiceMessageId == null || voicePlaybackPaused || voicePlaybackLoading) return@LaunchedEffect
+        val player = activeAudioPlayer ?: return@LaunchedEffect
+        while (isActive && activeAudioPlayer === player && !voicePlaybackPaused) {
+            runCatching {
+                val position = player.currentPosition.coerceAtLeast(0)
+                val duration = player.duration
+                voicePlaybackProgress = if (duration > 0) (position.toFloat() / duration).coerceIn(0f, 1f) else 0f
+                voicePlaybackElapsedSecs = position / 1000
+            }.onFailure {
+                playbackFailed()
+                return@LaunchedEffect
+            }
+            delay(100)
+        }
+    }
+
+    val micPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        // Audit H-08: only start recording if user is still on the exact pinned Thread screen!
+        if (granted && screen == BetaScreen.Thread && pendingVoiceConvoId != null && pendingVoiceConvoId == state.activeConversation?.id) {
+            voiceRecorder.startRecording()
+        } else {
+            pendingVoiceConvoId = null
+        }
+    }
+
+    var pendingCall by remember { mutableStateOf<CallAction?>(null) }
+    var startingCall by remember { mutableStateOf(false) }
+    fun performCall(action: CallAction) {
+        if (startingCall ||
+            !action.available(controller.state.value, controller.activeCall.value, screen == BetaScreen.Thread)
+        ) return
+        if (action.permissions.any { ContextCompat.checkSelfPermission(context, it) != PackageManager.PERMISSION_GRANTED }) {
+            val message = if (action.video) "Allow microphone and camera access for video calls."
+            else "Allow microphone access for audio calls."
+            Toast.makeText(context, message, Toast.LENGTH_LONG).show()
+            return
+        }
+        startingCall = true
+        scope.launch {
+            try {
+                action.perform(controller)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                val message = if (error.message?.contains("No server is available to hide") == true) {
+                    "No call server is available to hide your IP address. Try again later."
+                } else "Couldn’t connect the call. Check your connection and try again."
+                Toast.makeText(context, message, Toast.LENGTH_LONG).show()
+            } finally {
+                startingCall = false
+            }
+        }
+    }
+
+    val callPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions(),
+    ) {
+        val action = pendingCall
+        pendingCall = null
+        if (action != null) performCall(action)
+    }
+
+    fun requestCall(action: CallAction) {
+        if (pendingCall != null || startingCall ||
+            !action.available(controller.state.value, controller.activeCall.value, screen == BetaScreen.Thread)
+        ) return
+        val missing = action.permissions.filter {
+            ContextCompat.checkSelfPermission(context, it) != PackageManager.PERMISSION_GRANTED
+        }
+        if (missing.isEmpty()) performCall(action)
+        else {
+            pendingCall = action
+            callPermissionLauncher.launch(missing.toTypedArray())
+        }
+    }
+
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { _ -> /* Generic lock-screen alerts activate automatically once granted */ }
+
+    // Audit R7-M22 / R8-M18 / Codex R9-L04 / Codex R10-L03: survive Activity recreation via non-secret (convoId, msgId),
+    // await controller initialization before resolving protected metadata, and guarantee NonCancellable IO cleanup on error/cancel!
+    val saveFileLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("*/*"),
+    ) { uri ->
+        val convoId = pendingFileSaveConvoId
+        val msgId = pendingFileSaveMsgId
+        pendingFileSaveConvoId = null
+        pendingFileSaveMsgId = null
+        if (uri == null) return@rememberLauncherForActivityResult
+        if (convoId == null || msgId == null) {
+            // Audit Codex R11-L05 / R12-L02: if Activity state lost (convoId, msgId) while SAF created a placeholder URI,
+            // clean up the empty SAF destination immediately and inform user if deletion failed!
+            scope.launch {
+                val cleaned = withContext(NonCancellable + Dispatchers.IO) {
+                    runCatching { DocumentsContract.deleteDocument(context.contentResolver, uri) }.getOrDefault(false)
+                }
+                val suffix = if (cleaned) "" else " An empty file may still be in the folder."
+                Toast.makeText(context, "Couldn’t finish saving. Tap “Save file” again.$suffix", Toast.LENGTH_LONG).show()
+            }
+            return@rememberLauncherForActivityResult
+        }
+        scope.launch {
+            var exportSucceeded = false
+            var cleanedAlready = false
+            try {
+                if (controller.state.value.storageInitState == StorageInitState.INITIALIZING) {
+                    runCatching {
+                        controller.state.first { it.storageInitState != StorageInitState.INITIALIZING }
+                    }
+                }
+                val convo = controller.state.value.conversations.firstOrNull { it.id == convoId }
+                val targetMsg = convo?.messages?.firstOrNull { it.eventIdHex == msgId }
+                val objId = targetMsg?.fileObjectIdHex
+                val keyHex = targetMsg?.fileKeyHex
+                val shaHex = targetMsg?.fileSha256Hex
+                val fileName = targetMsg?.fileName
+                if (convo == null || objId.isNullOrBlank() || keyHex.isNullOrBlank() || shaHex.isNullOrBlank() || fileName.isNullOrBlank()) {
+                    Toast.makeText(context, "Couldn’t find the file details. Open the chat and try again.", Toast.LENGTH_LONG).show()
+                    return@launch
+                }
+                val res = controller.downloadAndDecryptMedia(
+                    groupIdHex = convo.coppiceGroupIdHex,
+                    objectIdHex = objId,
+                    keyHex = keyHex,
+                    expectedSha256Hex = shaHex,
+                    mirrorOperators = targetMsg.mediaMirrors,
+                )
+                res.onSuccess { decrypted ->
+                    val writeRes = runCatching {
+                        withContext(Dispatchers.IO) {
+                            context.contentResolver.openOutputStream(uri, "wt")?.use { out ->
+                                out.write(decrypted)
+                                out.flush()
+                            } ?: error("Could not open output destination")
+                        }
+                    }
+                    decrypted.fill(0)
+                    if (writeRes.isSuccess) {
+                        exportSucceeded = true
+                        Toast.makeText(context, "Saved \"$fileName\"", Toast.LENGTH_SHORT).show()
+                    } else {
+                        val cleaned = withContext(NonCancellable + Dispatchers.IO) {
+                            runCatching { DocumentsContract.deleteDocument(context.contentResolver, uri) }.getOrDefault(false)
+                        }
+                        cleanedAlready = true
+                        val cleanupNote = if (cleaned) "" else " An incomplete file may still be in the folder."
+                        Toast.makeText(
+                            context,
+                            "Couldn’t save the file. Check your free space or choose another folder.$cleanupNote",
+                            Toast.LENGTH_LONG,
+                        ).show()
+                    }
+                }.onFailure { err ->
+                    val cleaned = withContext(NonCancellable + Dispatchers.IO) {
+                        runCatching { DocumentsContract.deleteDocument(context.contentResolver, uri) }.getOrDefault(false)
+                    }
+                    cleanedAlready = true
+                    val cleanupNote = if (cleaned) "" else " An empty file may still be in the folder."
+                    Toast.makeText(
+                        context,
+                        HaydnErrorCopy.download(err) + cleanupNote,
+                        Toast.LENGTH_LONG,
+                    ).show()
+                }
+            } finally {
+                if (!exportSucceeded && !cleanedAlready) {
+                    withContext(NonCancellable + Dispatchers.IO) {
+                        runCatching { DocumentsContract.deleteDocument(context.contentResolver, uri) }
+                    }
+                }
+            }
+        }
+    }
+
+    // A system picker pauses the Activity. Only leaving this thread invalidates its destination.
+    val readOnly = state.activeConversation?.let { it.isReadOnlyArchive || it.trustStatus == BetaTrustStatus.KEY_CHANGED } == true
+    val attachmentThreadId = state.activeConversation?.id.takeIf { state.isOnboarded && screen == BetaScreen.Thread && !readOnly }
+    val pickerScope = key(attachmentThreadId) { rememberCoroutineScope() }
+
+    fun openAttachmentSheet(gifs: Boolean) {
+        if (screen != BetaScreen.Thread || pendingAttachmentConvoId != null ||
+            pendingAttachmentConfirm != null || attachmentSendBusy
+        ) return
+        pendingAttachmentConvoId = attachmentThreadId ?: return
+        showGifPicker = gifs
+        showAttachmentSheet = !gifs
+    }
+
+    fun dismissAttachmentSheet() {
+        showGifPicker = false
+        showAttachmentSheet = false
+        pendingAttachmentConvoId = null
+    }
+
+    fun clearAttachment() {
+        pendingAttachmentConfirm?.bytes?.fill(0)
+        pendingAttachmentConfirm = null
+    }
+
+    DisposableEffect(attachmentThreadId) {
+        onDispose {
+            dismissAttachmentSheet()
+            // Once sent, the controller owns the same buffer until sendAttachment's finally block.
+            if (!attachmentSendBusy) clearAttachment()
+        }
+    }
+
+    fun onAttachmentPicked(uri: Uri?) {
+        val targetId = pendingAttachmentConvoId ?: return
+        val target = state.activeConversation
+        if (uri == null || targetId != attachmentThreadId || target?.id != targetId) {
+            dismissAttachmentSheet()
+            return
+        }
+        pickerScope.launch {
+            // Keep ownership across the cancellable IO-to-main handoff until the dialog takes over.
+            var loaded: PendingAttachmentConfirm? = null
+            try {
+                withContext(Dispatchers.IO) {
+                    loaded = loadAttachment(context, uri, targetId, target.title)
+                }
+                if (screen != BetaScreen.Thread || state.activeConversation?.id != targetId) return@launch
+                clearAttachment()
+                pendingAttachmentConfirm = loaded
+                loaded = null
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                val message = (error as? AttachmentReadError)?.userMessage ?: "Couldn’t read that file."
+                Toast.makeText(context, message, Toast.LENGTH_LONG).show()
+            } finally {
+                loaded?.bytes?.fill(0)
+                if (pendingAttachmentConvoId == targetId) pendingAttachmentConvoId = null
+            }
+        }
+    }
+
+    val photoPickerLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.PickVisualMedia(), ::onAttachmentPicked,
+    )
+    val filePickerLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.GetContent(), ::onAttachmentPicked,
+    )
+
+    fun launchPicker(launch: () -> Unit) {
+        if (!showAttachmentSheet && !showGifPicker) return
+        showGifPicker = false
+        showAttachmentSheet = false
+        try {
+            launch()
+        } catch (_: ActivityNotFoundException) {
+            pendingAttachmentConvoId = null
+            Toast.makeText(context, "Couldn’t open the picker.", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    suspend fun receiveKeyboardGif(targetId: String, uri: Uri) {
+        if (attachmentSendBusy || pendingAttachmentConfirm != null || pendingAttachmentConvoId != null ||
+            screen != BetaScreen.Thread || state.activeConversation?.id != targetId
+        ) return
+        attachmentSendBusy = true
+        var loaded: PendingAttachmentConfirm? = null
+        try {
+            withContext(Dispatchers.IO) {
+                loaded = loadAttachment(context, uri, targetId, "", keyboardGif = true)
+            }
+            if (screen != BetaScreen.Thread || state.activeConversation?.id != targetId) return
+            val gif = requireNotNull(loaded)
+            controller.sendFileAndCheck(targetId, gif.fileName, "image/gif", gif.bytes)?.let {
+                Toast.makeText(context, it, Toast.LENGTH_LONG).show()
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            val message = (error as? AttachmentReadError)?.userMessage ?: "Couldn’t read that GIF."
+            Toast.makeText(context, message, Toast.LENGTH_LONG).show()
+        } finally {
+            loaded?.bytes?.fill(0)
+            attachmentSendBusy = false
+        }
+    }
+
+    fun sendAttachment(pending: PendingAttachmentConfirm) {
+        if (attachmentSendBusy || pendingAttachmentConfirm !== pending ||
+            screen != BetaScreen.Thread || state.activeConversation?.id != pending.conversationId
+        ) return
+        attachmentSendBusy = true
+        // Enter the cleanup block before a possible Activity disposal cancels this scope.
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            try {
+                controller.sendFileAndCheck(
+                    pending.conversationId, pending.fileName, pending.mimeType, pending.bytes,
+                )?.let { Toast.makeText(context, it, Toast.LENGTH_LONG).show() }
+            } finally {
+                clearAttachment()
+                attachmentSendBusy = false
+            }
+        }
+    }
+
+    // Schedule periodic WorkManager background catch-up once onboarded, request POST_NOTIFICATIONS on Android 13+,
+    LaunchedEffect(state.isOnboarded) {
+        if (state.isOnboarded) {
+            HaydnSyncWorker.schedule(context)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                val hasNotif = ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.POST_NOTIFICATIONS,
+                ) == PackageManager.PERMISSION_GRANTED
+                if (!hasNotif) {
+                    notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                }
+            }
+        }
+    }
+
+    suspend fun confirmRecoveryAction(title: String, subtitle: String): Boolean {
+        val result = authenticateForLoginOrLinking(activity, state, AuthAction.RECOVERY_WORDS, title, subtitle)
+        result.onFailure {
+            val authError = it as? AuthError
+            if (authError?.offerSettings == true) {
+                recoveryAuthDialog = authError
+            } else {
+                Toast.makeText(context, authError?.userMessage ?: "Couldn’t confirm your identity.", Toast.LENGTH_LONG).show()
+            }
+        }
+        return result.isSuccess
+    }
+
+    fun openRecovery() {
+        scope.launch {
+            if (!confirmRecoveryAction("Recovery words", "Confirm your identity to open your recovery words.")) return@launch
+            showSettingsSheet = false
+            screen = BetaScreen.Recovery
+        }
+    }
+
+    LaunchedEffect(screen) {
+        if (screen == BetaScreen.Recovery) {
+            val words = controller.readPendingRecoveryWords()
+            if (screen == BetaScreen.Recovery && state.sameAuthAs(controller.state.value)) pendingRecoveryWords = words
+        } else {
+            showRecoveryKeyBackupSheet = false
+        }
+    }
+
+    // Audit R7-M23 / Codex R9-L05 / Codex R10-M17: clear stale preview IMMEDIATELY whenever deepLinkIntentId or token
+    // changes, store preview paired with its exact (intentId, token), and never race onboarding completion!
+    LaunchedEffect(deepLinkIntentId, deepLinkToken, state.isOnboarded, onboardingBusy) {
+        if (deepLinkToken.isNullOrBlank() || deepLinkIntentId <= 0L) {
+            invitePreviewEntry = null
+            return@LaunchedEffect
+        }
+        if (invitePreviewEntry?.first != deepLinkIntentId || invitePreviewEntry?.second != deepLinkToken) {
+            invitePreviewEntry = null
+        }
+        if (!state.isOnboarded) {
+            val loadedPreview = controller.previewInvite(deepLinkToken).getOrNull()
+            invitePreviewEntry = loadedPreview?.let { Triple(deepLinkIntentId, deepLinkToken, it) }
+        } else if (!onboardingBusy) {
+            openJoin(deepLinkToken)
+            onConsumeDeepLink(deepLinkIntentId)
+        }
+    }
+
+    // Audit R8-M14: run foreground polling STRICTLY inside Lifecycle.State.RESUMED so stopped/backgrounded
+    // Activities never silently poll or suppress WorkManager lock-screen notifications!
+    LaunchedEffect(lifecycleOwner, state.isOnboarded, state.relayUrls) {
+        if (!state.isOnboarded) return@LaunchedEffect
+        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            var consecutiveOfflinePolls = 0
+            while (isActive) {
+                controller.syncNow()
+                val latest = controller.state.value
+                val phase = controller.activeCall.value.phase
+                val inActiveThread = screen == BetaScreen.Thread
+                val invitesSheetOpen = inviteSheet != null
+                val enrolling = SyncPollingPolicy.hasActiveEnrollment(latest)
+                consecutiveOfflinePolls = if (latest.relayConnected) 0 else consecutiveOfflinePolls + 1
+                val delayMs = SyncPollingPolicy.nextDelayMs(
+                    inActiveThread = inActiveThread,
+                    hasActiveCall = phase != CallPhase.IDLE && phase != CallPhase.ENDED,
+                    invitesSheetOpen = invitesSheetOpen,
+                    hasPendingWork = SyncPollingPolicy.hasPendingWork(latest),
+                    hasActiveEnrollment = enrolling,
+                    relayConnected = latest.relayConnected,
+                    consecutiveOfflinePolls = consecutiveOfflinePolls,
+                )
+                // Only interrupt the wait, never an in-flight sync. Compare with the values
+                // above so a change just before collection starts still wakes the loop.
+                withTimeoutOrNull(delayMs) {
+                    merge(
+                        snapshotFlow { screen == BetaScreen.Thread }.dropWhile { it == inActiveThread },
+                        snapshotFlow { inviteSheet != null }.dropWhile { it == invitesSheetOpen },
+                        controller.state.map { it.relayConnected }.dropWhile { it == latest.relayConnected },
+                        controller.state.map { SyncPollingPolicy.hasActiveEnrollment(it) }.dropWhile { it == enrolling },
+                    ).first { it }
+                }
+            }
+        }
+    }
+
+    LaunchedEffect(voiceDraft.phase) {
+        while (voiceDraft.phase == VoiceDraftState.Phase.RECORDING) {
+            voiceRecorder.sampleAmplitudeTick()
+            delay(200)
+        }
+    }
+
+    // Audit H-08, M-14, R7-M19, R8-M14: track foreground visible Thread ONLY while lifecycle is RESUMED!
+    LaunchedEffect(screen, state.activeConversationId) {
+        if (screen != BetaScreen.Thread) searchTarget = null
+        val isResumed = lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+        controller.setForegroundThread(if (isResumed && screen == BetaScreen.Thread) state.activeConversationId else null)
+        releaseActiveAudio()
+        if (screen != BetaScreen.Thread ||
+            (pendingVoiceConvoId != null && pendingVoiceConvoId != state.activeConversationId)
+        ) {
+            voiceRecorder.discard()
+            pendingVoiceConvoId = null
+            replyTargetMessageId = null
+        }
+    }
+
+    // The recorder must not keep running when the composer becomes read-only.
+    LaunchedEffect(readOnly) {
+        if (readOnly) {
+            voiceRecorder.discard()
+            pendingVoiceConvoId = null
+            replyTargetMessageId = null
+        }
+    }
+
+    // Audit H-08, M-14, L-03, R7-M19: clear foreground thread on ON_PAUSE, restore on ON_RESUME,
+    // stop recording, cancel/zeroize audio, and clear transient recovery words on ON_STOP!
+    DisposableEffect(lifecycleOwner, screen, state.activeConversationId) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> {
+                    controller.setForegroundThread(if (screen == BetaScreen.Thread) state.activeConversationId else null)
+                }
+                Lifecycle.Event.ON_PAUSE -> {
+                    controller.setForegroundThread(null)
+                }
+                Lifecycle.Event.ON_STOP -> {
+                    controller.setForegroundThread(null)
+                    voiceRecorder.discard()
+                    pendingVoiceConvoId = null
+                    pendingRecoveryWords = emptyList()
+                    if (screen == BetaScreen.Recovery) screen = BetaScreen.Inbox
+                    releaseActiveAudio()
+                }
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            controller.setForegroundThread(null)
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            voiceRecorder.discard()
+            pendingVoiceConvoId = null
+            releaseActiveAudio()
+        }
+    }
+
+    // The controller commits the account before the first username publication attempt finishes.
+    if (!state.isOnboarded || onboardingBusy) {
+        val matchedInvitePreview = invitePreviewEntry?.takeIf {
+            it.first == deepLinkIntentId && it.second == deepLinkToken
+        }?.third
+        HaydnOnboardingScreen(
+            initialInviteToken = deepLinkToken,
+            invitePreview = matchedInvitePreview,
+            // Audit Codex R10-H03: preserve FULL multi-operator relayUrls list (NEVER truncate via firstOrNull()!)
+            defaultRelayUrl = state.relayUrls.joinToString(", ").ifBlank { "http://127.0.0.1:8787" },
+            storageLockedOrCorrupted = state.storageInitState == StorageInitState.LOCKED_OR_CORRUPTED,
+            hasPendingRestore = state.hasPendingRestore,
+            busy = onboardingBusy,
+            errorText = onboardingError ?: state.lastError,
+            onRetryUnlockStorage = {
+                scope.launch {
+                    onboardingError = null
+                    controller.initialize()
+                }
+            },
+            onRestoreVisibleChanged = onSetSecureScreen,
+            onImportBackup = { uri, passphrase ->
+                val generation = session.generation
+                fun checkImportSession() {
+                    if (generation != session.generation || !state.sameAuthAs(controller.state.value) ||
+                        !activity.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+                    ) throw AuthError("Backup interrupted. Confirm your identity again.")
+                }
+                authenticateForLoginOrLinking(
+                    activity, state, AuthAction.BACKUP_ACCESS, "Import key backup",
+                    "Confirm your identity to open this backup and load your recovery words.",
+                ).getOrThrow()
+                val json = readBackupDocument(context, uri)
+                checkImportSession()
+                controller.importEncryptedKeyBackup(json, passphrase).also { checkImportSession() }
+            },
+            onComplete = { name, words, editedRelayUrlOrNull, token, intro, revokeOthers, publicUsername ->
+                val capturedIntentId = deepLinkIntentId
+                val capturedDeepLinkToken = deepLinkToken
+                scope.launch {
+                    if (onboardingBusy) return@launch
+                    onboardingBusy = true
+                    onboardingError = null
+                    val generation = session.generation
+                    if (words != null) {
+                        authenticateForLoginOrLinking(
+                            activity, state, AuthAction.LOGIN_RESTORE, "Log in to Haydn",
+                            "Confirm your identity to restore your account.",
+                        ).onFailure {
+                            onboardingError = (it as? AuthError)?.userMessage ?: "Couldn’t confirm your identity."
+                            onboardingBusy = false
+                            return@launch
+                        }
+                    }
+                    // Audit Codex R9-L05 / Codex R10-M17: consume ONLY when the submitted token matches the captured intent!
+                    val consumesCapturedIntent = capturedIntentId > 0L &&
+                        !token.isNullOrBlank() &&
+                        token.trim() == capturedDeepLinkToken?.trim()
+                    // Audit Codex R10-H03: pass null when user did not explicitly edit relay URLs so pending
+                    // multi-operator restores keep their complete original relay set verbatim!
+                    val parsedRelays = editedRelayUrlOrNull
+                        ?.split(',')
+                        ?.map { it.trim() }
+                        ?.filter { it.isNotEmpty() }
+                        ?.takeIf { it.isNotEmpty() }
+                    val res = controller.completeOnboarding(
+                        displayName = name,
+                        restoreWords = words,
+                        inviteToken = token,
+                        introText = intro,
+                        revokeOtherDevicesOnRestore = revokeOthers,
+                        relayUrls = parsedRelays,
+                        publicUsername = publicUsername,
+                    )
+                    res.onSuccess {
+                        // The restore check covers this session. A new account has no prior login.
+                        val account = controller.state.value
+                        if (generation == session.generation && account.isOnboarded && !account.passkeyEnabled) {
+                            session.unlock(account.meAccountIdHex)
+                        }
+                        if (consumesCapturedIntent) {
+                            onConsumeDeepLink(capturedIntentId)
+                        }
+                    }
+                    res.onFailure { onboardingError = HaydnErrorCopy.account(it, restoring = words != null) }
+                    onboardingBusy = false
+                }
+            },
+        )
+        return
+    }
+
+    // Only reach this point after unlock and onboarding have both finished.
+    LaunchedEffect(spaceInvite?.first) {
+        if (spaceInvite == null) return@LaunchedEffect
+        dismissInvites()
+        showSettingsSheet = false
+        actionTargetMessageId = null
+        screen = BetaScreen.Spaces
+    }
+
+    BackHandler(enabled = screen != BetaScreen.Inbox) {
+        // Audit H-08: discard active voice recording on system back navigation!
+        voiceRecorder.discard()
+        pendingVoiceConvoId = null
+        replyTargetMessageId = null
+        screen = BetaScreen.Inbox
+    }
+
+    val fixture = remember(state, pendingRecoveryWords) {
+        HaydnFixtureMapper.toFixture(state, pendingRecoveryWords)
+    }
+
+    HaydnTheme(darkTheme = true) {
+        val motion = MaterialTheme.motionScheme
+        val end = if (LocalLayoutDirection.current == LayoutDirection.Ltr) 1 else -1
+        Box(Modifier.fillMaxSize()) {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(MaterialTheme.colorScheme.background)
+                    // The recovery nudge sits above PixelFrame. It consumes only remaining insets.
+                    .windowInsetsPadding(WindowInsets.statusBars),
+            ) {
+                HaydnReveal(state.showProgressiveRecoveryNudge && !state.wordsSaved && screen == BetaScreen.Inbox) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.secondaryContainer,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        FlowRow(
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
+                            itemVerticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Text(
+                                "Save words to keep your account",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                modifier = if (LocalDensity.current.fontScale > 1.3f) Modifier.fillMaxWidth() else Modifier.weight(1f),
+                            )
+                            Button(onClick = ::openRecovery, modifier = Modifier.heightIn(min = 48.dp)) {
+                                Text("Save words")
+                            }
+                        }
+                    }
+                }
+
+                AnimatedContent(
+                    targetState = screen,
+                    modifier = Modifier.weight(1f).fillMaxWidth(),
+                    transitionSpec = {
+                        if (initialState == BetaScreen.Thread || targetState == BetaScreen.Thread) {
+                            motion.haydnHorizontalSlide(if (targetState == BetaScreen.Thread) end else -end)
+                        } else {
+                            val direction = if (targetState == BetaScreen.Inbox) -1 else 1
+                            (slideInVertically(motion.fastSpatialSpec()) { direction * it / 16 } +
+                                fadeIn(motion.defaultEffectsSpec())) togetherWith
+                                (slideOutVertically(motion.fastSpatialSpec()) { -direction * it / 16 } +
+                                    fadeOut(motion.fastEffectsSpec()))
+                        }
+                    },
+                    label = "Haydn screen",
+                ) { destination ->
+                    // Outgoing content can still be visible after navigation, even on a quick reversal.
+                    if (destination == BetaScreen.Recovery || destination == BetaScreen.Devices ||
+                        (destination == BetaScreen.Thread && state.activeConversation?.isLocked == true)
+                    ) {
+                        DisposableEffect(destination) {
+                            protectedScreens.add(destination)
+                            onSetSecureScreen(true)
+                            onDispose {
+                                protectedScreens.remove(destination)
+                                if (protectedScreens.isEmpty()) onSetSecureScreen(false)
+                            }
+                        }
+                    }
+                    when (destination) {
+                        BetaScreen.Inbox -> HaydnInboxScreen(
+                            fixture = fixture,
+                            modifier = Modifier.fillMaxSize(),
+                            onOpenConversation = { id -> openChat(id) },
+                            onSearchMessages = { query, resume ->
+                                if (resume.isEmpty()) delay(150)
+                                val page = controller.searchLocalHistoryPaged(query, resume)
+                                MessageSearchPage(
+                                    hits = page.hits.map { hit ->
+                                        MessageSearchHit(
+                                            hit.conversationId, hit.conversationTitle, hit.messageId, hit.snippet, hit.timeLabel,
+                                        )
+                                    },
+                                    nextResumeCursors = if (page.truncated) page.nextResumeCursors else emptyMap(),
+                                )
+                            },
+                            onOpenMessageHit = ::openChat,
+                            onOpenRequests = { inviteSheet = InviteTab.Requests },
+                            onNewChat = { inviteSheet = InviteTab.Invite },
+                            onOpenSpaces = { screen = BetaScreen.Spaces },
+                            spacesUnreadCount = state.spaces.sumOf { it.totalUnread },
+                            onSelectContacts = {
+                                inviteSheet = if (fixture.contactRequestsCount > 0) InviteTab.Requests else InviteTab.Invite
+                            },
+                            normalizeStartChatInput = { ChatInput.classify(it)?.prefill },
+                            onStartChatWithInput = ::openJoin,
+                            onSelectYou = { showSettingsSheet = true },
+                            onProfileClick = { screen = BetaScreen.Devices },
+                        )
+
+                        BetaScreen.Spaces -> SpacesScreenHost(
+                            appState = state,
+                            controller = controller,
+                            onChats = { screen = BetaScreen.Inbox },
+                            onYou = { showSettingsSheet = true },
+                            onShare = onShareText,
+                            pendingSpaceInvite = spaceInvite?.second.takeIf { screen == BetaScreen.Spaces },
+                            onConsumePendingSpaceInvite = onConsumeSpaceInvite,
+                        )
+
+                        BetaScreen.Thread -> {
+                            val activeThreadConvo = state.activeConversation
+                            val chatId = activeThreadConvo?.id
+                            var showChatInfo by remember(chatId) { mutableStateOf(false) }
+                            fun startAction(video: Boolean): (() -> Unit)? {
+                                val action = CallAction.Start(chatId ?: return null, video)
+                                if (!action.available(state, activeCall, screen == BetaScreen.Thread)) return null
+                                return {
+                                    showChatInfo = false
+                                    requestCall(action)
+                                }
+                            }
+                            val audioCall = startAction(video = false)
+                            val videoCall = startAction(video = true)
+
+                            if (screen == BetaScreen.Thread && activeThreadConvo != null && showChatInfo) {
+                                ChatInfoSheet(
+                                    fixture = fixture,
+                                    onDismiss = { showChatInfo = false },
+                                    onStartVoiceCall = audioCall,
+                                    onStartVideoCall = videoCall,
+                                    onNewChat = {
+                                        showChatInfo = false
+                                        inviteSheet = InviteTab.Invite
+                                    },
+                                    onArchive = if (activeThreadConvo.isReadOnlyArchive) null else ({
+                                        showChatInfo = false
+                                        scope.launch {
+                                            // This archives the original only. A new chat needs a fresh invite.
+                                            controller.startReplacementChat(activeThreadConvo.id).onFailure {
+                                                Toast.makeText(context, "Couldn’t archive this chat.", Toast.LENGTH_SHORT).show()
+                                            }
+                                        }
+                                    }),
+                                )
+                            }
+                            // Audit Codex R11-L07: read immutable `hasOlderMessages` published atomically in StateFlow!
+                            val canLoadOlder = activeThreadConvo?.hasOlderMessages == true
+                            val gifCache = rememberGifCache(chatId.takeIf { screen == BetaScreen.Thread })
+                            val gifs = remember(activeThreadConvo?.messages) {
+                                activeThreadConvo?.messages.orEmpty()
+                                    .filter { !it.hiddenLocally && it.fileName != null }.associateBy { it.eventIdHex }
+                            }
+                            HaydnThreadScreen(
+                                fixture = fixture,
+                                modifier = Modifier.fillMaxSize(),
+                                onLoadOlder = if (canLoadOlder) {
+                                    {
+                                        val id = activeThreadConvo?.id ?: return@HaydnThreadScreen
+                                        scope.launch { controller.loadOlderMessages(id, pageLimit = 32) }
+                                    }
+                                } else null,
+                                draftKey = state.activeConversation?.id ?: "none",
+                                sendEnabled = screen == BetaScreen.Thread && !textSendBusy,
+                                showPrivacyBanner = state.showChatPrivacyBanner,
+                                onBack = {
+                                    voiceRecorder.discard()
+                                    replyTargetMessageId = null
+                                    screen = BetaScreen.Inbox
+                                },
+                                initialMessageId = searchTarget?.takeIf { it.first == activeThreadConvo?.id }?.second,
+                                onOpenChatInfo = { showChatInfo = true },
+                                onStartVoiceCall = audioCall,
+                                onStartVideoCall = videoCall,
+                                onSendMessageConfirmed = { text, clearDraft ->
+                                    if (textSendBusy) return@HaydnThreadScreen
+                                    val id = state.activeConversation?.id ?: return@HaydnThreadScreen
+                                    val reply = replyTargetMessageId
+                                    textSendBusy = true
+                                    scope.launch {
+                                        try {
+                                            val sendRes = controller.sendText(id, text, reply)
+                                            sendRes.onSuccess {
+                                                if (replyTargetMessageId == reply) replyTargetMessageId = null
+                                                clearDraft()
+                                            }.onFailure { err ->
+                                                // Audit Codex R11-M06 / R12-M07: distinguish committed, definitely absent, and failed reload!
+                                                if (err is UncertainAdmissionException) {
+                                                    val recRes = controller.reconcileUncertainSendEvent(id, err.eventIdHex)
+                                                    when {
+                                                        recRes.getOrNull() == true -> {
+                                                            if (replyTargetMessageId == reply) replyTargetMessageId = null
+                                                            clearDraft()
+                                                        }
+                                                        recRes.isFailure -> {
+                                                            Toast.makeText(
+                                                                context,
+                                                                "Couldn’t check if your message was saved. Restart Haydn and check the chat before sending again.",
+                                                                Toast.LENGTH_LONG,
+                                                            ).show()
+                                                        }
+                                                        else -> {
+                                                            Toast.makeText(
+                                                                context,
+                                                                "Your message wasn’t saved. You can send it again.",
+                                                                Toast.LENGTH_LONG,
+                                                            ).show()
+                                                        }
+                                                    }
+                                                } else {
+                                                    Toast.makeText(
+                                                        context,
+                                                        sendError(err, "Couldn’t send your message. Check the chat before trying again."),
+                                                        Toast.LENGTH_SHORT,
+                                                    ).show()
+                                                }
+                                            }
+                                        } finally {
+                                            textSendBusy = false
+                                        }
+                                    }
+                                },
+                                onAttachFile = { openAttachmentSheet(gifs = false) },
+                                onOpenGifPicker = { openAttachmentSheet(gifs = true) },
+                                onRecordVoiceNote = {
+                                    pendingVoiceConvoId = state.activeConversation?.id
+                                    val hasMic = ContextCompat.checkSelfPermission(
+                                        context,
+                                        Manifest.permission.RECORD_AUDIO,
+                                    ) == PackageManager.PERMISSION_GRANTED
+                                    if (hasMic) {
+                                        voiceRecorder.startRecording()
+                                    } else {
+                                        micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                    }
+                                },
+                                onMessageClick = { msgId -> actionTargetMessageId = msgId },
+                                onReplyToMessage = if (readOnly || chatId == null) null else { msgId ->
+                                    if (screen == BetaScreen.Thread && state.activeConversation?.id == chatId) {
+                                        replyTargetMessageId = msgId
+                                    }
+                                },
+                                gifContent = { message ->
+                                    val gif = gifs[message.id]
+                                    if (gif != null && activeThreadConvo != null) {
+                                        AnimatedGifView(controller, activeThreadConvo, gif, gifCache)
+                                    }
+                                },
+                                onReceiveGifUri = if (attachmentThreadId == null || attachmentSendBusy) null else { uri ->
+                                    receiveKeyboardGif(attachmentThreadId, uri)
+                                },
+                                playingVoiceMessageId = activeVoiceMessageId,
+                                voicePlaybackLoading = voicePlaybackLoading,
+                                voicePlaybackPaused = voicePlaybackPaused,
+                                voicePlaybackProgress = voicePlaybackProgress,
+                                voicePlaybackElapsedSecs = voicePlaybackElapsedSecs,
+                                onToggleVoicePlayback = { msgId ->
+                                    if (activeThreadConvo != null) toggleVoicePlayback(activeThreadConvo, msgId)
+                                },
+                                composerFooter = {
+                                    HaydnReveal(replyTargetMessageId != null) {
+                                        val replyId = rememberExitFrame(replyTargetMessageId != null, replyTargetMessageId)
+                                        val targetText = state.activeConversation?.messages
+                                            ?.firstOrNull { it.eventIdHex == replyId && !it.hiddenLocally }
+                                            ?.replyTargetText() ?: "Message"
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .background(MaterialTheme.colorScheme.surfaceContainerLow)
+                                                .padding(horizontal = 16.dp, vertical = 6.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                        ) {
+                                            Text(
+                                                "Replying to: ${targetText.take(48)}",
+                                                style = MaterialTheme.typography.labelMedium,
+                                                modifier = Modifier.weight(1f),
+                                            )
+                                            TextButton(onClick = { replyTargetMessageId = null }) { Text("Cancel") }
+                                        }
+                                    }
+                                    VoiceRecorderBar(
+                                        draft = voiceDraft,
+                                        sendBusy = voiceSendBusy,
+                                        onPause = { voiceRecorder.pauseRecording() },
+                                        onResume = { voiceRecorder.resumeRecording() },
+                                        onStopForReview = { voiceRecorder.stopForReview() },
+                                        onToggleReviewPlay = { voiceRecorder.toggleReviewPlayback() },
+                                        onSend = {
+                                            // Audit R2-M09, H-08, R4-M15, R7-M21: guard duplicate taps via voiceSendBusy,
+                                            // read finalized bytes on Dispatchers.IO, and discard ONLY matching recordingId!
+                                            if (voiceSendBusy) return@VoiceRecorderBar
+                                            val targetId = pendingVoiceConvoId
+                                            val recId = voiceDraft.recordingId
+                                            if (targetId == null || targetId != state.activeConversation?.id || recId <= 0L) {
+                                                pendingVoiceConvoId = null
+                                                voiceRecorder.discard()
+                                                return@VoiceRecorderBar
+                                            }
+                                            voiceSendBusy = true
+                                            scope.launch {
+                                                var ownedAudioBytes: ByteArray? = null
+                                                try {
+                                                    val finalized = voiceRecorder.readFinalizedBytesAsync(recId) ?: return@launch
+                                                    ownedAudioBytes = finalized.first
+                                                    controller.sendVoiceNote(
+                                                        conversationId = targetId,
+                                                        audioBytes = finalized.first,
+                                                        durationMs = finalized.second,
+                                                        waveform = finalized.third,
+                                                    ).onSuccess {
+                                                        if (voiceRecorder.state.value.recordingId == recId) {
+                                                            pendingVoiceConvoId = null
+                                                        }
+                                                        voiceRecorder.discardIfMatches(recId)
+                                                    }.onFailure { err ->
+                                                        // Audit Neon R12-M03 / Codex R12-M07: reconcile uncertain voice admission & surface error!
+                                                        if (err is UncertainAdmissionException) {
+                                                            val recRes = controller.reconcileUncertainSendEvent(targetId, err.eventIdHex)
+                                                            if (recRes.getOrNull() == true) {
+                                                                if (voiceRecorder.state.value.recordingId == recId) {
+                                                                    pendingVoiceConvoId = null
+                                                                }
+                                                                voiceRecorder.discardIfMatches(recId)
+                                                            } else {
+                                                                Toast.makeText(
+                                                                    context,
+                                                                    "Couldn’t confirm your voice note was saved. Check the chat before sending it again.",
+                                                                    Toast.LENGTH_LONG,
+                                                                ).show()
+                                                            }
+                                                        } else {
+                                                            Toast.makeText(
+                                                                context,
+                                                                sendError(err, "Couldn’t send your voice note. Check your connection and try again."),
+                                                                Toast.LENGTH_LONG,
+                                                            ).show()
+                                                        }
+                                                    }
+                                                } finally {
+                                                    // Audit Codex R9-L03: guarantee unconsumed audio buffer zeroization on cancellation!
+                                                    ownedAudioBytes?.fill(0)
+                                                    voiceSendBusy = false
+                                                }
+                                            }
+                                        },
+                                        onDiscard = {
+                                            pendingVoiceConvoId = null
+                                            voiceRecorder.discard()
+                                        },
+                                    )
+                                },
+                            )
+                        }
+
+                        BetaScreen.Recovery -> HaydnRecoveryScreen(
+                            fixture = fixture,
+                            modifier = Modifier.fillMaxSize(),
+                            initialRevealedCount = 0, // Audit M-03: tap-to-reveal only!
+                            onExportEncryptedBackup = { showRecoveryKeyBackupSheet = true },
+                            onLater = {
+                                showRecoveryKeyBackupSheet = false
+                                screen = BetaScreen.Inbox
+                            },
+                            onConfirmed = {
+                                scope.launch {
+                                    val confirmed = confirmRecoveryAction(
+                                        "Remove recovery words",
+                                        "Confirm you saved all 24 words before removing them from this phone.",
+                                    )
+                                    if (!confirmed || screen != BetaScreen.Recovery) return@launch
+                                    controller.confirmRecoveryWordsSaved()
+                                    pendingRecoveryWords = emptyList()
+                                    screen = BetaScreen.Inbox
+                                }
+                            },
+                        )
+
+                        BetaScreen.Devices -> HaydnContactDevicesScreen(
+                            fixture = fixture,
+                            modifier = Modifier.fillMaxSize(),
+                            onClose = { screen = BetaScreen.Inbox },
+                            onShareInvite = { inviteSheet = InviteTab.Invite },
+                            onScanOrPasteInvite = { inviteSheet = InviteTab.Join },
+                            footerContent = {
+                                Button(onClick = { showSettingsSheet = true }, modifier = SheetControl) {
+                                    Text("Settings & privacy")
+                                }
+                            },
+                        )
+                    }
+                }
+            }
+        }
+
+        inviteSheet?.let { initialTab ->
+            InvitesAndRequestsSheet(
+                state = state,
+                initialTab = initialTab,
+                initialInput = sheetPrefill,
+                progress = inviteProgress,
+                actionError = inviteError,
+                onClearError = { inviteError = null },
+                onDismiss = ::dismissInvites,
+                onCreateGroup = { title, ids ->
+                    runInviteAction("Creating group…", "Couldn’t create the group. Check that each chat is ready.") {
+                        controller.createSmallGroup(title, ids).getOrThrow()
+                        dismissInvites()
+                        searchTarget = null
+                        replyTargetMessageId = null
+                        screen = BetaScreen.Thread
+                    }
+                },
+                onCreateInvite = {
+                    runInviteAction("Creating invite…", "Couldn’t create an invite. Check your connection and try again.") {
+                        controller.generateSingleUseInvite().getOrThrow()
+                    }
+                },
+                onShareInviteLink = { link ->
+                    onShareText("Chat with me on Haydn. This invite works once. $link")
+                },
+                onAcceptRequest = { req ->
+                    runInviteAction("Accepting request…", "Couldn’t accept this request. Wait a few seconds and try again.") {
+                        controller.acceptContactRequest(req).getOrThrow()
+                        dismissInvites()
+                        screen = BetaScreen.Thread
+                    }
+                },
+                onDeclineRequest = { token ->
+                    runInviteAction("Declining request…", "Couldn’t decline this request. Wait a few seconds and try again.") {
+                        controller.declineContactRequest(token).getOrThrow()
+                    }
+                },
+                onReserveCode = { code, intro ->
+                    runInviteAction("Sending request…", "Couldn’t verify this invite. Ask your friend for the full link.") {
+                        if (controller.reserveInvite(code, intro).getOrThrow()) dismissInvites()
+                        else inviteError = "This link is no longer available. Ask your friend for a new one."
+                    }
+                },
+                onSendHandleRequest = { handle, intro ->
+                    runInviteAction("Sending request…", "Couldn’t send your request. Check the username and try again.") {
+                        if (controller.sendHandleContactRequest(handle, intro).getOrThrow()) dismissInvites()
+                        else inviteError = controller.state.value.lastError?.takeIf { it.contains("temporarily full") }
+                            ?: "This username is no longer available. Check with your friend."
+                    }
+                },
+                onDecideHandleRequest = { hreq, accept, block ->
+                    runInviteAction("Updating request…", "Couldn’t update this request. Wait a few seconds and try again.") {
+                        if (controller.decideHandleRequest(hreq, accept, block).getOrThrow() != null) {
+                            dismissInvites()
+                            screen = BetaScreen.Thread
+                        }
+                    }
+                },
+            )
+        }
+
+        val backupDocument = key(state.meAccountIdHex) { rememberKeyBackupDocument() }
+        if (showRecoveryKeyBackupSheet && screen == BetaScreen.Recovery) {
+            val export = rememberEditorAction()
+            EditorSheet(
+                title = if (fixture.privacyClaims) "Export encrypted backup" else "Export backup",
+                busy = export.busy || backupDocument.pending || backupDocument.save.busy,
+                onDismiss = { showRecoveryKeyBackupSheet = false },
+            ) {
+                KeyBackupEditor(state, controller, backupDocument, export)
+            }
+        }
+
+        val targetMsgId = actionTargetMessageId
+        val activeConvo = state.activeConversation
+        if (targetMsgId != null && activeConvo != null) {
+            val targetMsg = activeConvo.messages.firstOrNull { it.eventIdHex == targetMsgId }
+            val voiceObjId = targetMsg?.voiceObjectIdHex
+            val voiceKey = targetMsg?.voiceKeyHex
+            val voiceSha = targetMsg?.voiceSha256Hex
+            val fileObjId = targetMsg?.fileObjectIdHex
+            val fileKey = targetMsg?.fileKeyHex
+            val fileSha = targetMsg?.fileSha256Hex
+            val fileName = targetMsg?.fileName
+            val hasVoice = voiceObjId != null && voiceKey != null && !voiceSha.isNullOrBlank()
+            MessageActionsSheet(
+                canSend = !readOnly,
+                hasVoiceNote = hasVoice,
+                voiceState = VoiceNoteState.forMessage(
+                    targetMsgId == activeVoiceMessageId, voicePlaybackLoading, voicePlaybackPaused,
+                ),
+                hasFileAttachment = fileObjId != null && fileKey != null && !fileSha.isNullOrBlank() && !fileName.isNullOrBlank(),
+                onDismiss = { actionTargetMessageId = null },
+                onPlayVoiceNote = if (hasVoice) {
+                    { toggleVoicePlayback(activeConvo, targetMsgId) }
+                } else null,
+                onSaveFile = if (fileObjId != null && fileKey != null && !fileSha.isNullOrBlank() && !fileName.isNullOrBlank()) {
+                    {
+                        pendingFileSaveConvoId = activeConvo.id
+                        pendingFileSaveMsgId = targetMsgId
+                        saveFileLauncher.launch(fileName)
+                    }
+                } else null,
+                onReply = { replyTargetMessageId = targetMsgId },
+                onReact = { emoji ->
+                    scope.launch { controller.sendReaction(activeConvo.id, targetMsgId, emoji) }
+                },
+                onHideHere = {
+                    if (targetMsgId == activeVoiceMessageId) releaseActiveAudio()
+                    scope.launch { controller.hideMessageLocally(activeConvo.id, targetMsgId) }
+                },
+            )
+        }
+
+        if (showAttachmentSheet && attachmentThreadId != null && pendingAttachmentConvoId == attachmentThreadId) {
+            AttachmentSheet(
+                onDismiss = ::dismissAttachmentSheet,
+                onPhoto = {
+                    launchPicker {
+                        photoPickerLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                    }
+                },
+                onFile = { launchPicker { filePickerLauncher.launch("*/*") } },
+            )
+        }
+
+        if (showGifPicker && attachmentThreadId != null && pendingAttachmentConvoId == attachmentThreadId) {
+            GifPickerSheet(
+                controller, attachmentThreadId, favoriteGifs = state.favoriteGifs,
+                onPickLocal = { launchPicker { filePickerLauncher.launch("image/gif") } },
+                onDismiss = ::dismissAttachmentSheet,
+            )
+        }
+
+        // Audit M-14: confirm picked attachment filename & destination chat before encrypting/sending!
+        pendingAttachmentConfirm?.let { pending ->
+            val sizeKb = (pending.bytes.size + 1023) / 1024
+            AlertDialog(
+                onDismissRequest = { if (!attachmentSendBusy) clearAttachment() },
+                title = {
+                    Text(when {
+                        pending.mimeType == "image/gif" -> "Send GIF?"
+                        pending.preview != null -> "Send photo?"
+                        else -> "Send file?"
+                    })
+                },
+                text = {
+                    Column(
+                        Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text("To ${pending.conversationTitle}", style = MaterialTheme.typography.titleMedium)
+                        pending.preview?.let { preview ->
+                            Image(
+                                bitmap = preview.asImageBitmap(),
+                                contentDescription = "Photo preview",
+                                modifier = Modifier.align(Alignment.CenterHorizontally)
+                                    .heightIn(max = 192.dp).clip(MaterialTheme.shapes.large),
+                            )
+                        }
+                        Text("${pending.fileName} · $sizeKb KB")
+                        if (pending.mimeType.startsWith("image/")) {
+                            Text("Haydn removes location details from JPEG, PNG, WebP and GIF images.")
+                        }
+                    }
+                },
+                confirmButton = {
+                    Button(
+                        enabled = !attachmentSendBusy,
+                        onClick = { sendAttachment(pending) },
+                    ) {
+                        Text(if (attachmentSendBusy) "Sending…" else "Send")
+                    }
+                },
+                dismissButton = {
+                    TextButton(
+                        enabled = !attachmentSendBusy,
+                        onClick = { if (!attachmentSendBusy) clearAttachment() },
+                    ) {
+                        Text("Cancel")
+                    }
+                },
+            )
+        }
+
+        if (showSettingsSheet) {
+            SettingsSheet(
+                state = state,
+                controller = controller,
+                initials = fixture.meInitials,
+                onOpenDevices = {
+                    showSettingsSheet = false
+                    screen = BetaScreen.Devices
+                },
+                p0Report = p0Report,
+                onDismiss = {
+                    showSettingsSheet = false
+                    usernameError = null
+                },
+                onSaveRelayUrls = { urls -> scope.launch { controller.updateRelayUrls(urls) } },
+                onUpdateDisplayName = controller::updateDisplayName,
+                usernameProgress = usernameProgress,
+                usernameError = usernameError,
+                onPublishHandle = { changeUsername(it) },
+                onUnpublishHandle = { changeUsername(null) },
+                onToggleHideIp = { v -> scope.launch { controller.updatePrivacySettings(hideIpFromContacts = v) } },
+                onToggleGenericLockscreen = { v -> scope.launch { controller.updatePrivacySettings(genericLockscreenAlerts = v) } },
+                onTogglePrivacyBanner = { v -> scope.launch { controller.updatePrivacySettings(showChatPrivacyBanner = v) } },
+                onToggleReadReceipts = { v -> scope.launch { controller.updatePrivacySettings(readReceiptsEnabled = v) } },
+                onOpenRecovery = ::openRecovery,
+                onRunP0Check = {
+                    scope.launch { p0Report = controller.runP0DeviceSelfTest() }
+                },
+            )
+        }
+
+        if (recoveryAuthDialog != null) {
+            AlertDialog(
+                onDismissRequest = { recoveryAuthDialog = null },
+                title = { Text("Set up screen lock") },
+                text = {
+                    Text(
+                        "Set up a fingerprint or PIN on this phone to view your recovery words. " +
+                            "You can also turn on a passkey in You settings.",
+                        modifier = Modifier.verticalScroll(rememberScrollState()),
+                    )
+                },
+                confirmButton = {
+                    Column(Modifier.verticalScroll(rememberScrollState())) {
+                        Button(
+                            modifier = SheetControl,
+                            onClick = {
+                                recoveryAuthDialog = null
+                                if (!openSecuritySettings(activity)) {
+                                    Toast.makeText(
+                                        context, "Open your phone’s Security settings to set up a lock.", Toast.LENGTH_SHORT,
+                                    ).show()
+                                }
+                            },
+                        ) { Text("Set up fingerprint or PIN") }
+                        TextButton(
+                            modifier = SheetControl,
+                            onClick = {
+                                recoveryAuthDialog = null
+                                showSettingsSheet = true
+                            },
+                        ) { Text("Passkey settings") }
+                        TextButton(modifier = SheetControl, onClick = { recoveryAuthDialog = null }) { Text("Cancel") }
+                    }
+                },
+            )
+        }
+
+        // Use the call's own chat for the honesty flag, even when another thread is open.
+        if (activeCall.phase != CallPhase.IDLE && activeCall.phase != CallPhase.ENDED) {
+            val callId = activeCall.callIdHex
+            HaydnCallOverlay(
+                call = activeCall,
+                controller = controller,
+                privacyClaims = state.realCoppiceEncryptionActive &&
+                    state.conversations.any { it.id == activeCall.conversationId && it.isLocalCoppiceBacked },
+                onAnswer = { video -> requestCall(CallAction.Answer(callId, video)) },
+                onResumeVideo = { requestCall(CallAction.ResumeVideo(callId)) },
+                onHangup = { scope.launch { controller.endActiveCall("hangup") } },
+            )
+        }
+    }
+}

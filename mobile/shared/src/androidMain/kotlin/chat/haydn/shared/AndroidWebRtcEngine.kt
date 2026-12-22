@@ -1,0 +1,490 @@
+package chat.haydn.shared
+
+import android.content.Context
+import android.media.AudioManager
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.withTimeout
+import org.webrtc.AudioSource
+import org.webrtc.AudioTrack
+import org.webrtc.Camera2Enumerator
+import org.webrtc.CameraVideoCapturer
+import org.webrtc.DataChannel
+import org.webrtc.DefaultVideoDecoderFactory
+import org.webrtc.DefaultVideoEncoderFactory
+import org.webrtc.EglBase
+import org.webrtc.IceCandidate
+import org.webrtc.MediaConstraints
+import org.webrtc.MediaStream
+import org.webrtc.PeerConnection
+import org.webrtc.PeerConnectionFactory
+import org.webrtc.RtpReceiver
+import org.webrtc.RtpTransceiver
+import org.webrtc.SdpObserver
+import org.webrtc.SessionDescription
+import org.webrtc.SurfaceTextureHelper
+import org.webrtc.VideoSink
+import org.webrtc.VideoSource
+import org.webrtc.VideoTrack
+import java.util.concurrent.ConcurrentHashMap
+
+/**
+ * Live Android WebRTC Engine (`io.github.webrtc-sdk:android`) wired strictly over Coppice-encrypted
+ * signaling (`CallOffer` / `CallAnswer` / `CallIce` / `CallEnd`).
+ *
+ * Security & product invariants:
+ * - **Strict IP privacy (`AGENTS.md §2.5`):** When `iceMode == IceTransportMode.RELAY_ONLY`, configures
+ *   `PeerConnection.IceTransportsType.RELAY` AND double-filters every gathered & received ICE candidate
+ *   through [CallStateMachine.allowIceCandidate]. Fails closed if TURN credentials are absent.
+ * - **1:1 calls:** Live Audio + Video (camera capturer + local/remote `VideoSink`).
+ * - **Group calls:** Strictly **Audio-only** multi-peer mesh (up to 7 peers, zero video tracks!).
+ */
+class AndroidWebRtcEngine(
+    private val appContext: Context,
+    private val onLocalIceCandidate: (callIdHex: String, peerKey: String, sdpMid: String, sdpMLineIndex: Int, candidateSdp: String) -> Unit,
+    private val onPeerConnected: (callIdHex: String, peerKey: String) -> Unit,
+    private val onPeerDisconnected: (callIdHex: String, peerKey: String, reason: String) -> Unit,
+) {
+    private val lock = Any()
+    private var initialized = false
+    private var eglBase: EglBase? = null
+    private var factory: PeerConnectionFactory? = null
+
+    private var activeCallId: String = ""
+    private var activeIceMode: IceTransportMode = IceTransportMode.RELAY_ONLY
+    private var activeIsGroup: Boolean = false
+    // Audit H01/M20: persist mute/speaker preference across lazy audio track creation so muting
+    // before the first peer connects NEVER silently unmutes the microphone!
+    private var desiredMuted: Boolean = false
+    private var desiredSpeaker: Boolean? = null
+    private var audioSource: AudioSource? = null
+    private var localAudioTrack: AudioTrack? = null
+    private var videoSource: VideoSource? = null
+    private var localVideoTrack: VideoTrack? = null
+    private var videoCapturer: CameraVideoCapturer? = null
+    private var surfaceTextureHelper: SurfaceTextureHelper? = null
+
+    private val peerConnections = ConcurrentHashMap<String, PeerConnection>()
+    private val pendingRemoteIce = ConcurrentHashMap<String, MutableList<IceCandidate>>()
+    private val remoteDescSet = ConcurrentHashMap<String, Boolean>()
+
+    @Volatile
+    private var localSink: VideoSink? = null
+    @Volatile
+    private var remoteSink: VideoSink? = null
+    @Volatile
+    private var currentRemoteVideoTrack: VideoTrack? = null
+
+    val eglBaseContext: EglBase.Context?
+        get() = synchronized(lock) {
+            ensureInitializedLocked()
+            eglBase?.eglBaseContext
+        }
+
+    fun attachLocalVideoSink(sink: VideoSink?) {
+        synchronized(lock) {
+            localSink?.let { prev -> localVideoTrack?.removeSink(prev) }
+            localSink = sink
+            if (sink != null && !activeIsGroup) {
+                localVideoTrack?.addSink(sink)
+            }
+        }
+    }
+
+    fun attachRemoteVideoSink(sink: VideoSink?) {
+        synchronized(lock) {
+            remoteSink?.let { prev -> currentRemoteVideoTrack?.removeSink(prev) }
+            remoteSink = sink
+            if (sink != null && !activeIsGroup) {
+                currentRemoteVideoTrack?.addSink(sink)
+            }
+        }
+    }
+
+    private fun ensureInitializedLocked() {
+        if (initialized) return
+        PeerConnectionFactory.initialize(
+            PeerConnectionFactory.InitializationOptions.builder(appContext)
+                .setEnableInternalTracer(false)
+                .createInitializationOptions(),
+        )
+        val egl = EglBase.create()
+        eglBase = egl
+        val encoderFactory = DefaultVideoEncoderFactory(egl.eglBaseContext, true, true)
+        val decoderFactory = DefaultVideoDecoderFactory(egl.eglBaseContext)
+        factory = PeerConnectionFactory.builder()
+            .setVideoEncoderFactory(encoderFactory)
+            .setVideoDecoderFactory(decoderFactory)
+            .createPeerConnectionFactory()
+        initialized = true
+    }
+
+    private fun ensureLocalMediaLocked(enableVideo: Boolean) {
+        ensureInitializedLocked()
+        val f = requireNotNull(factory)
+        if (localAudioTrack == null) {
+            val aSrc = f.createAudioSource(MediaConstraints())
+            audioSource = aSrc
+            localAudioTrack = f.createAudioTrack("haydn-audio-0", aSrc).apply {
+                setEnabled(!desiredMuted)
+            }
+        }
+        // Strictly prohibit video capture in group calls!
+        if (enableVideo && !activeIsGroup && localVideoTrack == null) {
+            val enumerator = Camera2Enumerator(appContext)
+            val deviceName = enumerator.deviceNames.firstOrNull { enumerator.isFrontFacing(it) }
+                ?: enumerator.deviceNames.firstOrNull()
+            if (deviceName != null) {
+                val capturer = enumerator.createCapturer(deviceName, null)
+                if (capturer != null) {
+                    val vSrc = f.createVideoSource(capturer.isScreencast)
+                    val helper = SurfaceTextureHelper.create("HaydnCaptureThread", eglBase!!.eglBaseContext)
+                    capturer.initialize(helper, appContext, vSrc.capturerObserver)
+                    runCatching { capturer.startCapture(640, 480, 24) }
+                    videoSource = vSrc
+                    videoCapturer = capturer
+                    surfaceTextureHelper = helper
+                    localVideoTrack = f.createVideoTrack("haydn-video-0", vSrc).apply {
+                        setEnabled(true)
+                        localSink?.let { addSink(it) }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun buildRtcConfig(
+        iceMode: IceTransportMode,
+        turnServers: List<TurnCredentials>,
+    ): PeerConnection.RTCConfiguration {
+        val iceServers = turnServers.flatMap { cred ->
+            cred.urls.map { url ->
+                PeerConnection.IceServer.builder(url)
+                    .setUsername(cred.username)
+                    .setPassword(cred.credential)
+                    .createIceServer()
+            }
+        }
+        return PeerConnection.RTCConfiguration(iceServers).apply {
+            sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
+            bundlePolicy = PeerConnection.BundlePolicy.MAXBUNDLE
+            rtcpMuxPolicy = PeerConnection.RtcpMuxPolicy.REQUIRE
+            // Strictly enforce TURN-only routing whenever IP hiding is requested (zero direct-IP fallback!)
+            iceTransportsType = if (iceMode == IceTransportMode.RELAY_ONLY) {
+                PeerConnection.IceTransportsType.RELAY
+            } else {
+                PeerConnection.IceTransportsType.ALL
+            }
+        }
+    }
+
+    private fun createPeerConnectionLocked(
+        callIdHex: String,
+        peerKey: String,
+        iceMode: IceTransportMode,
+        turnServers: List<TurnCredentials>,
+        enableVideo: Boolean,
+    ): PeerConnection {
+        ensureLocalMediaLocked(enableVideo)
+        val f = requireNotNull(factory)
+        peerConnections.remove(peerKey)?.close()
+        remoteDescSet[peerKey] = false
+        val cfg = buildRtcConfig(iceMode, turnServers)
+        val pc = f.createPeerConnection(
+            cfg,
+            object : PeerConnection.Observer {
+                override fun onIceCandidate(candidate: IceCandidate) {
+                    val sdp = candidate.sdp.orEmpty()
+                    if (iceMode == IceTransportMode.RELAY_ONLY && !isRelayCandidate(sdp)) {
+                        return // Double defense: drop any non-relay candidate before encryption
+                    }
+                    onLocalIceCandidate(callIdHex, peerKey, candidate.sdpMid.orEmpty(), candidate.sdpMLineIndex, sdp)
+                }
+
+                override fun onIceConnectionChange(newState: PeerConnection.IceConnectionState) {
+                    when (newState) {
+                        PeerConnection.IceConnectionState.CONNECTED,
+                        PeerConnection.IceConnectionState.COMPLETED,
+                        -> onPeerConnected(callIdHex, peerKey)
+                        PeerConnection.IceConnectionState.FAILED ->
+                            onPeerDisconnected(callIdHex, peerKey, "ice_failed")
+                        else -> Unit
+                    }
+                }
+
+                override fun onTrack(transceiver: RtpTransceiver?) {
+                    val track = transceiver?.receiver?.track()
+                    if (track is VideoTrack && !activeIsGroup) {
+                        synchronized(lock) {
+                            remoteSink?.let { prev -> currentRemoteVideoTrack?.removeSink(prev) }
+                            currentRemoteVideoTrack = track
+                            remoteSink?.let { track.addSink(it) }
+                        }
+                    }
+                }
+
+                override fun onSignalingChange(s: PeerConnection.SignalingState) = Unit
+                override fun onIceConnectionReceivingChange(b: Boolean) = Unit
+                override fun onIceGatheringChange(s: PeerConnection.IceGatheringState) = Unit
+                override fun onIceCandidatesRemoved(c: Array<out IceCandidate>) = Unit
+                override fun onAddStream(s: MediaStream) = Unit
+                override fun onRemoveStream(s: MediaStream) = Unit
+                override fun onDataChannel(d: DataChannel) = Unit
+                override fun onRenegotiationNeeded() = Unit
+                override fun onAddTrack(r: RtpReceiver, s: Array<out MediaStream>) = Unit
+            },
+        ) ?: error("Failed to create WebRTC PeerConnection")
+
+        val streamIds = listOf("haydn-stream")
+        localAudioTrack?.let { pc.addTrack(it, streamIds) }
+        if (enableVideo && !activeIsGroup) {
+            localVideoTrack?.let { pc.addTrack(it, streamIds) }
+        }
+        peerConnections[peerKey] = pc
+        return pc
+    }
+
+    /** Create an outgoing real WebRTC SDP offer for `peerKey` (1:1 or one peer in a group audio call). */
+    suspend fun createOutgoingOfferSdp(
+        callIdHex: String,
+        peerKey: String,
+        video: Boolean,
+        isGroupCall: Boolean,
+        iceMode: IceTransportMode,
+        turnServers: List<TurnCredentials>,
+    ): String {
+        val effectiveVideo = if (isGroupCall) false else video
+        val pc = synchronized(lock) {
+            if (activeCallId.isNotEmpty() && activeCallId != callIdHex) {
+                endSessionLocked()
+            }
+            activeCallId = callIdHex
+            activeIceMode = iceMode
+            activeIsGroup = isGroupCall
+            configureAudioManager(speaker = desiredSpeaker ?: effectiveVideo)
+            createPeerConnectionLocked(callIdHex, peerKey, iceMode, turnServers, effectiveVideo)
+        }
+        val constraints = MediaConstraints().apply {
+            mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveAudio", "true"))
+            mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveVideo", if (effectiveVideo) "true" else "false"))
+        }
+        val offer = createOfferAsync(pc, constraints)
+        setLocalDescAsync(pc, offer)
+        return offer.description
+    }
+
+    /** Accept an incoming WebRTC SDP offer and return the real local SDP answer. */
+    suspend fun acceptIncomingOfferSdp(
+        callIdHex: String,
+        peerKey: String,
+        remoteOfferSdp: String,
+        withVideo: Boolean,
+        isGroupCall: Boolean,
+        iceMode: IceTransportMode,
+        turnServers: List<TurnCredentials>,
+    ): String {
+        val effectiveVideo = if (isGroupCall) false else withVideo
+        val pc = synchronized(lock) {
+            if (activeCallId.isNotEmpty() && activeCallId != callIdHex) {
+                endSessionLocked()
+            }
+            activeCallId = callIdHex
+            activeIceMode = iceMode
+            activeIsGroup = isGroupCall
+            configureAudioManager(speaker = desiredSpeaker ?: effectiveVideo)
+            createPeerConnectionLocked(callIdHex, peerKey, iceMode, turnServers, effectiveVideo)
+        }
+        setRemoteDescAsync(pc, SessionDescription(SessionDescription.Type.OFFER, remoteOfferSdp))
+        remoteDescSet[peerKey] = true
+        drainPendingIce(peerKey, pc)
+        val constraints = MediaConstraints().apply {
+            mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveAudio", "true"))
+            mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveVideo", if (effectiveVideo) "true" else "false"))
+        }
+        val answer = createAnswerAsync(pc, constraints)
+        setLocalDescAsync(pc, answer)
+        return answer.description
+    }
+
+    /** Apply a remote WebRTC SDP answer received over Coppice. */
+    suspend fun applyRemoteAnswerSdp(callIdHex: String, peerKey: String, answerSdp: String) {
+        val pc = synchronized(lock) {
+            if (activeCallId != callIdHex) return
+            peerConnections[peerKey] ?: return
+        }
+        setRemoteDescAsync(pc, SessionDescription(SessionDescription.Type.ANSWER, answerSdp))
+        remoteDescSet[peerKey] = true
+        drainPendingIce(peerKey, pc)
+    }
+
+    /** Add a verified remote ICE candidate received over Coppice (filtering non-relay when RELAY_ONLY). */
+    fun addRemoteIceCandidate(
+        callIdHex: String,
+        peerKey: String,
+        sdpMid: String,
+        sdpMLineIndex: Int,
+        candidateSdp: String,
+    ) {
+        synchronized(lock) {
+            if (activeCallId != callIdHex) return
+            if (activeIceMode == IceTransportMode.RELAY_ONLY && !isRelayCandidate(candidateSdp)) {
+                return
+            }
+            val candidate = IceCandidate(sdpMid, sdpMLineIndex, candidateSdp)
+            val pc = peerConnections[peerKey]
+            if (pc != null && remoteDescSet[peerKey] == true) {
+                pc.addIceCandidate(candidate)
+            } else {
+                pendingRemoteIce.getOrPut(peerKey) { mutableListOf() }.add(candidate)
+            }
+        }
+    }
+
+    private fun drainPendingIce(peerKey: String, pc: PeerConnection) {
+        val queued = pendingRemoteIce.remove(peerKey) ?: return
+        for (c in queued) {
+            pc.addIceCandidate(c)
+        }
+    }
+
+    fun setMuted(muted: Boolean) {
+        synchronized(lock) {
+            desiredMuted = muted
+            localAudioTrack?.setEnabled(!muted)
+        }
+    }
+
+    fun setSpeaker(speakerOn: Boolean) {
+        synchronized(lock) {
+            desiredSpeaker = speakerOn
+            configureAudioManager(speakerOn)
+        }
+    }
+
+    fun setVideoEnabled(enabled: Boolean) {
+        synchronized(lock) {
+            if (activeIsGroup) return
+            localVideoTrack?.setEnabled(enabled)
+        }
+    }
+
+    fun switchCamera() {
+        synchronized(lock) {
+            if (activeIsGroup) return
+            videoCapturer?.switchCamera(null)
+        }
+    }
+
+    fun endSession() {
+        synchronized(lock) { endSessionLocked() }
+    }
+
+    private fun endSessionLocked() {
+        activeCallId = ""
+        activeIsGroup = false
+        desiredMuted = false
+        desiredSpeaker = null
+        for ((_, pc) in peerConnections) {
+            runCatching { pc.close() }
+        }
+        peerConnections.clear()
+        pendingRemoteIce.clear()
+        remoteDescSet.clear()
+        runCatching { videoCapturer?.stopCapture() }
+        runCatching { videoCapturer?.dispose() }
+        videoCapturer = null
+        runCatching { surfaceTextureHelper?.dispose() }
+        surfaceTextureHelper = null
+        remoteSink?.let { prev -> currentRemoteVideoTrack?.removeSink(prev) }
+        currentRemoteVideoTrack = null
+        localSink?.let { prev -> localVideoTrack?.removeSink(prev) }
+        runCatching { localVideoTrack?.dispose() }
+        localVideoTrack = null
+        runCatching { videoSource?.dispose() }
+        videoSource = null
+        runCatching { localAudioTrack?.dispose() }
+        localAudioTrack = null
+        runCatching { audioSource?.dispose() }
+        audioSource = null
+        resetAudioManager()
+    }
+
+    private fun configureAudioManager(speaker: Boolean) {
+        runCatching {
+            val am = appContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+            am.mode = AudioManager.MODE_IN_COMMUNICATION
+            @Suppress("DEPRECATION")
+            am.isSpeakerphoneOn = speaker
+        }
+    }
+
+    private fun resetAudioManager() {
+        runCatching {
+            val am = appContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+            @Suppress("DEPRECATION")
+            am.isSpeakerphoneOn = false
+            am.mode = AudioManager.MODE_NORMAL
+        }
+    }
+
+    private fun isRelayCandidate(sdp: String): Boolean {
+        val tokens = sdp.trim().lowercase().split(Regex("\\s+"))
+        val idx = tokens.indexOf("typ")
+        return idx >= 0 && tokens.getOrNull(idx + 1) == "relay"
+    }
+
+    private suspend fun createOfferAsync(pc: PeerConnection, constraints: MediaConstraints): SessionDescription {
+        val d = CompletableDeferred<SessionDescription>()
+        pc.createOffer(
+            object : SdpObserver {
+                override fun onCreateSuccess(sdp: SessionDescription) { d.complete(sdp) }
+                override fun onCreateFailure(err: String?) { d.completeExceptionally(IllegalStateException(err ?: "createOffer failed")) }
+                override fun onSetSuccess() = Unit
+                override fun onSetFailure(err: String?) = Unit
+            },
+            constraints,
+        )
+        return withTimeout(10_000L) { d.await() }
+    }
+
+    private suspend fun createAnswerAsync(pc: PeerConnection, constraints: MediaConstraints): SessionDescription {
+        val d = CompletableDeferred<SessionDescription>()
+        pc.createAnswer(
+            object : SdpObserver {
+                override fun onCreateSuccess(sdp: SessionDescription) { d.complete(sdp) }
+                override fun onCreateFailure(err: String?) { d.completeExceptionally(IllegalStateException(err ?: "createAnswer failed")) }
+                override fun onSetSuccess() = Unit
+                override fun onSetFailure(err: String?) = Unit
+            },
+            constraints,
+        )
+        return withTimeout(10_000L) { d.await() }
+    }
+
+    private suspend fun setLocalDescAsync(pc: PeerConnection, sdp: SessionDescription) {
+        val d = CompletableDeferred<Unit>()
+        pc.setLocalDescription(
+            object : SdpObserver {
+                override fun onSetSuccess() { d.complete(Unit) }
+                override fun onSetFailure(err: String?) { d.completeExceptionally(IllegalStateException(err ?: "setLocalDescription failed")) }
+                override fun onCreateSuccess(s: SessionDescription) = Unit
+                override fun onCreateFailure(err: String?) = Unit
+            },
+            sdp,
+        )
+        withTimeout(10_000L) { d.await() }
+    }
+
+    private suspend fun setRemoteDescAsync(pc: PeerConnection, sdp: SessionDescription) {
+        val d = CompletableDeferred<Unit>()
+        pc.setRemoteDescription(
+            object : SdpObserver {
+                override fun onSetSuccess() { d.complete(Unit) }
+                override fun onSetFailure(err: String?) { d.completeExceptionally(IllegalStateException(err ?: "setRemoteDescription failed")) }
+                override fun onCreateSuccess(s: SessionDescription) = Unit
+                override fun onCreateFailure(err: String?) = Unit
+            },
+            sdp,
+        )
+        withTimeout(10_000L) { d.await() }
+    }
+}

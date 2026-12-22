@@ -1,0 +1,133 @@
+services:
+  caddy:
+    image: caddy:2.9-alpine
+    restart: unless-stopped
+    logging:
+      driver: none
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - haydn-relay
+      - haydn-space-node
+      - livekit
+
+  haydn-relay:
+    build:
+      context: ../../../../..
+      dockerfile: services/haydn-node/Dockerfile
+    restart: unless-stopped
+    logging:
+      driver: none
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      HAYDN_LISTEN: "0.0.0.0:8787"
+      HAYDN_PUBLIC_ORIGIN: "https://${RELAY_DOMAIN:?set RELAY_DOMAIN}"
+      HAYDN_OPERATOR: "haydn-primary-fi-hetzner"
+      HAYDN_OHTTP_PEERS: "${OHTTP_PEERS:?set OHTTP_PEERS}"
+      HAYDN_TURN_HOST: "${TURN_DOMAIN:?set TURN_DOMAIN}"
+      HAYDN_TURN_SECRET: "${TURN_SHARED_SECRET:?set TURN_SHARED_SECRET}"
+      HAYDN_SIA_RENTER_URL: "http://sia-renterd:9980"
+      HAYDN_SIA_PASSWORD: "${SIA_API_PASSWORD:?set SIA_API_PASSWORD}"
+    volumes:
+      - relay_data:/var/lib/haydn-relay
+
+  haydn-space-node:
+    build:
+      context: ../../../../..
+      dockerfile: services/haydn-space-node/deploy/Dockerfile
+    restart: unless-stopped
+    logging:
+      driver: none
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      HAYDN_SFU_URL: "wss://${SFU_DOMAIN:?set SFU_DOMAIN}"
+      HAYDN_SFU_API_KEY: "${SFU_API_KEY:?set SFU_API_KEY}"
+      HAYDN_SFU_API_SECRET: "${SFU_API_SECRET:?set SFU_API_SECRET}"
+    command:
+      - "--listen"
+      - "0.0.0.0:8788"
+      - "--public-origin"
+      - "https://${SPACE_DOMAIN:?set SPACE_DOMAIN}"
+      - "--operator"
+      - "haydn-space-primary-fi-hetzner"
+      - "--data-dir"
+      - "/var/lib/haydn-space"
+      # Optional Quilibrium L1 manifest anchor broadcast (explicit opt-in required!):
+      # - "--quil-node-addr"
+      # - "${QUIL_NODE_ADDR}"
+      # - "--quil-peer-id"
+      # - "${QUIL_PEER_ID}"
+      # - "--enable-mainnet-anchor-broadcast"
+    volumes:
+      - space_data:/var/lib/haydn-space
+
+  livekit:
+    image: livekit/livekit-server:latest
+    restart: unless-stopped
+    logging:
+      driver: none
+    ports:
+      - "7881:7881/tcp"
+      - "50000-50200:50000-50200/udp"
+    environment:
+      LIVEKIT_KEYS: "${SFU_API_KEY:?set SFU_API_KEY}: ${SFU_API_SECRET:?set SFU_API_SECRET}"
+    command:
+      - "--bind"
+      - "0.0.0.0"
+
+  coturn:
+    image: coturn/coturn:4.6-alpine
+    restart: unless-stopped
+    logging:
+      driver: none
+    ports:
+      - "3478:3478/udp"
+      - "3478:3478/tcp"
+      - "5349:5349/tcp"
+      - "49152-49400:49152-49400/udp"
+    command:
+      - "-n"
+      - "--no-stdout-log"
+      - "--log-file=/dev/null"
+      - "--fingerprint"
+      - "--use-auth-secret"
+      - "--static-auth-secret=${TURN_SHARED_SECRET:?set TURN_SHARED_SECRET}"
+      - "--realm=${TURN_DOMAIN:?set TURN_DOMAIN}"
+      - "--min-port=49152"
+      - "--max-port=49400"
+      - "--no-multicast-peers"
+      - "--denied-peer-ip=10.0.0.0-10.255.255.255"
+      - "--denied-peer-ip=172.16.0.0-172.31.255.255"
+      - "--denied-peer-ip=192.168.0.0-192.168.255.255"
+      - "--denied-peer-ip=169.254.0.0-169.254.255.255"
+
+  sia-renterd:
+    image: ghcr.io/siafoundation/renterd:latest
+    restart: unless-stopped
+    logging:
+      driver: none
+    environment:
+      RENTERD_API_PASSWORD: "${SIA_API_PASSWORD:?set SIA_API_PASSWORD}"
+      RENTERD_SEED: "${SIA_WALLET_SEED:?set SIA_WALLET_SEED}"
+    volumes:
+      - sia_data:/data
+
+volumes:
+  caddy_data:
+  caddy_config:
+  relay_data:
+  space_data:
+  sia_data:

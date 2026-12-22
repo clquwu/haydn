@@ -1,0 +1,84 @@
+package chat.haydn.app
+
+import androidx.compose.runtime.*
+import chat.haydn.shared.*
+import chat.haydn.ui.haydn.spaces.SpaceSheet
+
+// Permission bits mirror haydn-space-node/src/model.rs. The hub checks each operation again.
+private const val DEFAULT_MEMBER_PERMS = 3L // Read and send
+internal const val MANAGE_MESSAGES = 1L shl 2
+internal const val BAN_MEMBERS = 1L shl 3
+internal const val MANAGE_CHANNELS = 1L shl 4
+private const val MANAGE_ROLES = 1L shl 5
+private const val ADMIN = 1L shl 6
+private const val MANAGEMENT = MANAGE_MESSAGES or BAN_MEMBERS or MANAGE_CHANNELS or MANAGE_ROLES or ADMIN
+
+internal class SpaceAccess(private val mask: Long = 0, val owner: Boolean = false) {
+    val admin get() = mask and ADMIN != 0L
+    val channels get() = admin || mask and MANAGE_CHANNELS != 0L
+    val messages get() = admin || mask and MANAGE_MESSAGES != 0L
+    val members get() = admin || mask and BAN_MEMBERS != 0L
+    val roles get() = admin && mask and MANAGE_ROLES != 0L
+
+    fun canRead(channel: SpaceChannelInfo): Boolean =
+        admin || (mask and channel.minReadPerm) == channel.minReadPerm
+
+    fun canSend(channel: SpaceChannelInfo): Boolean =
+        admin || (mask and channel.minSendPerm) == channel.minSendPerm
+}
+
+internal val defaultMemberAccess = SpaceAccess(DEFAULT_MEMBER_PERMS)
+
+internal suspend fun SpaceManifestInfo.accessFor(
+    me: String, loadPage: suspend (Int) -> SpaceMembersPage?,
+): SpaceAccess {
+    if (me.isBlank()) return SpaceAccess()
+    if (founderAccountHex == me || me in adminAccounts) return SpaceAccess(MANAGEMENT, owner = founderAccountHex == me)
+    var cursor = 0
+    while (true) {
+        val page = loadPage(cursor) ?: return defaultMemberAccess
+        val member = page.members.firstOrNull { it.accountIdHex == me }
+        if (member != null) {
+            if (member.banned) return SpaceAccess()
+            val permissions = roles.filter { it.roleId in member.roleIds }.map { it.permissions }
+            return SpaceAccess(permissions.reduceOrNull(Long::or) ?: DEFAULT_MEMBER_PERMS)
+        }
+        cursor = page.nextCursor?.takeIf { it > cursor && page.members.isNotEmpty() } ?: return SpaceAccess()
+    }
+}
+
+internal suspend fun SpaceManifestInfo.canRotateInvite(me: String, loadPage: suspend (Int) -> SpaceMembersPage?) =
+    accessFor(me, loadPage).channels
+
+internal class SpaceRoster(me: String) {
+    var firstPage by mutableStateOf<Result<SpaceMembersPage>?>(null)
+    var access by mutableStateOf(if (me.isBlank()) SpaceAccess() else defaultMemberAccess)
+    var loaded = false
+}
+
+// The header needs permissions even when all text channels allow posting.
+@Composable
+internal fun rememberSpaceRoster(
+    space: BetaSpace?, me: String, controller: HaydnBetaController, request: SpaceSheetRequest?,
+): SpaceRoster {
+    val roster = remember(controller, space?.id, me, space?.manifest?.manifestRevision,
+        space?.manifest?.membershipRootHex) { SpaceRoster(me) }
+    LaunchedEffect(roster, request) {
+        if (space == null) return@LaunchedEffect
+        val showMembers = request?.page == SpaceSheet.Info
+        if (!roster.loaded) {
+            var failed = false
+            roster.access = space.manifest.accessFor(me) { cursor ->
+                val result = controller.spaceMembers(space.id, cursor)
+                if (cursor == 0) roster.firstPage = result
+                if (result.isFailure) failed = true
+                result.getOrNull()
+            }
+            roster.loaded = !failed
+        }
+        if (showMembers && roster.firstPage?.isSuccess != true) {
+            roster.firstPage = controller.spaceMembers(space.id, 0)
+        }
+    }
+    return roster
+}

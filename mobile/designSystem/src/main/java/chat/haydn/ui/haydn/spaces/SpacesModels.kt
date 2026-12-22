@@ -1,0 +1,112 @@
+package chat.haydn.ui.haydn.spaces
+
+enum class ChannelKind { Public, Members, Vault, Stage }
+
+enum class ChannelSection(val title: String) {
+    Text("TEXT CHANNELS"), Vaults("PRIVATE VAULTS"), Voice("VOICE CHANNELS")
+}
+
+data class SpaceMessage(
+    val author: String,
+    val time: String,
+    val body: String,
+    val role: String? = null,
+    val authorId: String = author,
+    val timestamp: Long = 0,
+    val id: String = "$author:$time",
+    val signatureVerified: Boolean = false,
+    val replyPreview: String? = null,
+    val edited: Boolean = false,
+    val deleted: Boolean = false,
+    val pinned: Boolean = false,
+    val reactions: List<Pair<String, Int>> = emptyList(),
+)
+
+data class Listener(val name: String, val muted: Boolean = false)
+
+data class VoiceSession(
+    val spaceId: String,
+    val channelId: String,
+    val name: String,
+    val muted: Boolean = false,
+    val localOnly: Boolean = true,
+    val speakerOn: Boolean? = null,
+    val statusLabel: String? = null,
+)
+
+data class SpaceChannel(
+    val name: String,
+    val kind: ChannelKind,
+    val unread: Int = 0,
+    val listeners: List<Listener> = emptyList(),
+    val id: String = name,
+    val privacyClaims: Boolean = false,
+    val readOnly: Boolean = false,
+    val canReadHosted: Boolean = kind == ChannelKind.Public || kind == ChannelKind.Members,
+) {
+    val section get() = when (kind) {
+        ChannelKind.Stage -> ChannelSection.Voice
+        ChannelKind.Vault -> ChannelSection.Vaults
+        else -> ChannelSection.Text
+    }
+    val canBrowse get() = when (kind) {
+        ChannelKind.Public, ChannelKind.Members -> canReadHosted
+        ChannelKind.Vault -> privacyClaims && !readOnly
+        ChannelKind.Stage -> false
+    }
+    val canChat get() = canBrowse && !readOnly
+    internal val notice get() = kind.notice(privacyClaims)
+}
+
+data class Space(
+    val name: String,
+    val shortName: String,
+    val members: String,
+    val hubs: String,
+    val channels: List<SpaceChannel>,
+    val id: String = name,
+) {
+    val unread get() = channels.sumOf { it.unread }
+
+    fun channel(id: String?) = channels.firstOrNull { it.id == id && it.kind != ChannelKind.Stage }
+        ?: channels.firstOrNull { it.kind != ChannelKind.Stage }
+}
+
+internal data class ChannelNotice(val badge: String, val detail: String)
+
+internal fun ChannelKind.notice(privacyClaims: Boolean) = when (this) {
+    ChannelKind.Public -> ChannelNotice("Public", "Members and the hosting server can read public channels.")
+    ChannelKind.Members -> ChannelNotice("Members only", "Hosting server enforces access and can read messages.")
+    ChannelKind.Vault -> if (privacyClaims) ChannelNotice(
+        "Private vault · Encrypted", "Private vault. End-to-end encrypted for approved devices.",
+    ) else ChannelNotice("Private vault", "Choose who can take part before sending messages.")
+    ChannelKind.Stage -> ChannelNotice("Audio only", "Join as a listener.")
+}
+
+enum class SpaceSheet { Add, Create, Join, Channel, Invite, Info, Vault, Pinned, Message }
+
+class ChannelActions(
+    val openMessage: (SpaceMessage) -> Unit,
+    val react: (SpaceMessage, String) -> Unit,
+    val loadOlder: (() -> Unit)?,
+    val replyingTo: String?,
+    val cancelReply: () -> Unit,
+    val reply: ((SpaceMessage) -> Unit)? = null,
+)
+
+class SpacesActions(
+    val chats: () -> Unit,
+    val you: () -> Unit,
+    val sheet: (SpaceSheet) -> Unit,
+    val selectSpace: (String) -> Unit,
+    val selectChannel: (String) -> Unit,
+    val chatVisible: (Boolean) -> Unit,
+    val search: (String) -> Unit,
+    val send: (String, () -> Unit) -> Unit,
+    val joinVoice: (VoiceSession) -> Unit,
+    val mute: () -> Unit = {},
+    val speaker: () -> Unit = {},
+    val leaveVoice: () -> Unit = {},
+    val channel: ChannelActions? = null,
+    val canManageChannels: Boolean = false,
+)

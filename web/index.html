@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>Haydn Web Companion — Seed-Free Browser Linking</title>
+  <style>
+    :root { color-scheme: dark; font-family: system-ui, -apple-system, sans-serif; }
+    body { margin: 0; background: #0f1115; color: #eef2f7; display: flex; justify-content: center; padding: 32px 16px; }
+    .card { width: 100%; max-width: 520px; background: #181c23; border: 1px solid #2a303c; border-radius: 24px; padding: 24px; }
+    h1 { margin: 0 0 8px; font-size: 22px; }
+    p { color: #b2bac7; font-size: 14px; line-height: 1.5; }
+    label { display: block; margin-top: 16px; font-size: 13px; color: #d3d9e3; }
+    input, textarea { width: 100%; box-sizing: border-box; margin-top: 6px; padding: 12px; border-radius: 12px; border: 1px solid #303746; background: #101318; color: #eef2f7; font-size: 14px; }
+    button { margin-top: 16px; width: 100%; padding: 14px; border: 0; border-radius: 999px; background: #dfe5f0; color: #111318; font-weight: 600; font-size: 15px; cursor: pointer; }
+    .badge { display: inline-block; padding: 4px 10px; border-radius: 999px; background: #222834; color: #c7d2e6; font-size: 12px; margin-bottom: 12px; }
+    pre { background: #101318; padding: 12px; border-radius: 12px; overflow: auto; font-size: 12px; color: #b7c3d8; }
+  </style>
+</head>
+<body>
+  <main class="card">
+    <span class="badge">Seed-Free Pairing · 24 Words Never Enter Browser</span>
+    <h1>Link this browser to Haydn</h1>
+    <p>
+      Open Haydn on your phone → <strong>You → Linked devices → Link a browser or device</strong>,
+      then paste the one-time <code>haydn://link/…</code> code below. Your phone authorizes this
+      browser’s own local device key — your 24 recovery words stay strictly on your phone.
+    </p>
+
+    <label for="deviceLabel">Browser label (shown on your phone)</label>
+    <input id="deviceLabel" type="text" value="Desktop Browser" maxlength="48">
+
+    <label for="linkInput">One-time pairing link</label>
+    <textarea id="linkInput" rows="3" placeholder="haydn://link/...#k=...&a=..."></textarea>
+
+    <button id="linkBtn" type="button">Request phone approval</button>
+    <pre id="statusLog">Ready. Waiting for a one-time pairing link from your phone.</pre>
+  </main>
+  <script type="module" src="./pairing.js"></script>
+</body>
+</html>

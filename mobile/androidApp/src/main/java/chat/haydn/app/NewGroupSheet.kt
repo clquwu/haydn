@@ -1,0 +1,93 @@
+package chat.haydn.app
+
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.text.input.TextFieldState
+import androidx.compose.material3.Button
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.unit.dp
+import chat.haydn.shared.BetaConversation
+import chat.haydn.shared.BetaTrustStatus
+import chat.haydn.shared.HaydnAppState
+
+internal fun HaydnAppState.groupContacts(): List<BetaConversation> = conversations.filter {
+    it.isLocalCoppiceBacked && !it.isGroup && !it.isReadOnlyArchive && !it.isLocked &&
+        it.trustStatus != BetaTrustStatus.KEY_CHANGED && it.peerAccountIdHex != meAccountIdHex
+}.distinctBy { it.peerAccountIdHex }.sortedBy { it.title.lowercase() }
+
+internal fun canCreateGroup(title: String, selectedCount: Int) =
+    title.trim().length in 1..64 && selectedCount in 1..7
+
+@Composable
+internal fun NewGroupSheet(
+    state: HaydnAppState,
+    progress: String?,
+    error: String?,
+    onDismiss: () -> Unit,
+    onCreate: (String, List<String>) -> Unit,
+) {
+    val name = remember { TextFieldState() }
+    val title = name.text.toString().trim()
+    val busy = progress != null
+    EditorSheet("New group", busy, onDismiss) {
+        SheetTextField(
+            state = name, label = "Group name", singleLine = true, enabled = !busy,
+            isError = title.length > 64,
+            supportingText = { Text("${title.length} of 64 characters") },
+        )
+        val ids = GroupContactPicker(state, busy)
+        InlineFeedback(progress ?: error, isError = !busy, loading = busy)
+        Button(
+            onClick = { onCreate(title, ids) },
+            enabled = !busy && canCreateGroup(title, ids.size),
+            modifier = SheetControl,
+        ) { Text("Create group") }
+    }
+}
+
+@Composable
+internal fun GroupContactPicker(state: HaydnAppState, busy: Boolean): List<String> {
+    val contacts = remember(state.conversations, state.meAccountIdHex) { state.groupContacts() }
+    var selected by remember { mutableStateOf(emptySet<String>()) }
+    // A chat can be archived or paused while the picker is open.
+    val availableIds = remember(contacts) { contacts.mapTo(mutableSetOf()) { it.id } }
+    val ids = selected.filter { it in availableIds }
+    LaunchedEffect(availableIds) { selected = selected.intersect(availableIds) }
+    if (contacts.isEmpty()) {
+        SheetHint("Start a chat with someone first. You can add them once their chat is ready.")
+    } else {
+        SheetHint("Choose 1 to 7 contacts. You’ll be included too.")
+        SheetGroup("${ids.size} of 7 selected") {
+            contacts.forEachIndexed { index, contact ->
+                if (index != 0) SheetDivider()
+                val checked = contact.id in ids
+                val enabled = !busy && (checked || ids.size < 7)
+                Row(
+                    SheetControl.toggleable(checked, enabled, Role.Checkbox) { add ->
+                        if (!add) selected = selected - contact.id
+                        else if (selected.size < 7) selected = selected + contact.id
+                    }.padding(horizontal = 16.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Checkbox(checked, onCheckedChange = null, enabled = enabled)
+                    Text(contact.title, Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
+                }
+            }
+        }
+    }
+    return ids
+}

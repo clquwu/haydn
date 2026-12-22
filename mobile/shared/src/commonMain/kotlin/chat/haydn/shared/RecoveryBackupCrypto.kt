@@ -1,0 +1,426 @@
+package chat.haydn.shared
+
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+
+/**
+ * Layer 2 & Layer 3 Zero-Knowledge Backup & Restore Cryptography (pure KMP `commonMain`).
+ *
+ * - RFC 5869 HKDF-SHA256 & HMAC-SHA256 derived deterministically from the 64-byte BIP39 root seed.
+ * - Layer 2 Encrypted Recovery Directory: fixed-size 16 KiB padded plaintext bucket sealed with
+ *   AES-256-GCM + AAD binding `(accountIdHex, slotIdHex, revision)`.
+ * - Layer 3 Opt-In Encrypted Message Archive: fixed-size 64 KiB padded text chunks with unique
+ *   per-chunk keys `HKDF-SHA256(archiveKey, chunkObjectIdHex, "haydn.archive.chunk.v1")` +
+ *   16 KiB padded encrypted manifest slot.
+ */
+object RecoveryBackupCrypto {
+    const val DIRECTORY_BUCKET_BYTES: Int = 16_384
+    const val ARCHIVE_MANIFEST_BUCKET_BYTES: Int = 16_384
+    const val ARCHIVE_CHUNK_BUCKET_BYTES: Int = 65_536
+
+    private val json = Json {
+        ignoreUnknownKeys = true
+        encodeDefaults = true
+    }
+
+    // --- RFC 2104 HMAC-SHA256 & RFC 5869 HKDF-SHA256 ---
+
+    fun hmacSha256(key: ByteArray, data: ByteArray): ByteArray {
+        val blockSize = 64
+        val kPrime = ByteArray(blockSize)
+        val iPad = ByteArray(blockSize + data.size)
+        val oPad = ByteArray(blockSize + 32)
+        try {
+            if (key.size > blockSize) {
+                val h = PlatformCrypto.sha256(key)
+                h.copyInto(kPrime, 0)
+                h.fill(0)
+            } else {
+                key.copyInto(kPrime, 0)
+            }
+            for (i in 0 until blockSize) {
+                iPad[i] = (kPrime[i].toInt() xor 0x36).toByte()
+                oPad[i] = (kPrime[i].toInt() xor 0x5c).toByte()
+            }
+            data.copyInto(iPad, blockSize)
+            val inner = PlatformCrypto.sha256(iPad)
+            try {
+                inner.copyInto(oPad, blockSize)
+                return PlatformCrypto.sha256(oPad)
+            } finally {
+                inner.fill(0)
+            }
+        } finally {
+            kPrime.fill(0)
+            iPad.fill(0)
+            oPad.fill(0)
+        }
+    }
+
+    fun hkdfSha256(ikm: ByteArray, salt: ByteArray, info: ByteArray, length: Int): ByteArray {
+        require(length in 1..(255 * 32)) { "Invalid HKDF length: $length" }
+        val actualSalt = if (salt.isEmpty()) ByteArray(32) else salt
+        val prk = hmacSha256(actualSalt, ikm)
+        val out = ByteArray(length)
+        var t = ByteArray(0)
+        try {
+            var pos = 0
+            var counter = 1
+            while (pos < length) {
+                val input = ByteArray(t.size + info.size + 1)
+                t.copyInto(input, 0)
+                info.copyInto(input, t.size)
+                input[t.size + info.size] = counter.toByte()
+                val nextT = hmacSha256(prk, input)
+                input.fill(0)
+                t.fill(0)
+                t = nextT
+                val take = minOf(t.size, length - pos)
+                t.copyInto(out, pos, 0, take)
+                pos += take
+                counter++
+            }
+            return out
+        } finally {
+            prk.fill(0)
+            t.fill(0)
+        }
+    }
+
+    /** Deterministic subkeys derived from the 64-byte BIP39 root seed (zeroized after sealing). */
+    class RecoverySubkeys(
+        val dirKey: ByteArray,
+        val dirSlotIdHex: String,
+        val archiveKey: ByteArray,
+        val archiveManifestSlotIdHex: String,
+    ) {
+        fun zeroize() {
+            dirKey.fill(0)
+            archiveKey.fill(0)
+        }
+    }
+
+    fun deriveSubkeys(rootSeed64: ByteArray): RecoverySubkeys {
+        require(rootSeed64.size == 64) { "Root seed must be 64 bytes" }
+        val dirKey = hkdfSha256(
+            ikm = rootSeed64,
+            salt = "haydn.recovery.v1".encodeToByteArray(),
+            info = "dir-key".encodeToByteArray(),
+            length = 32,
+        )
+        val dirSlotIdHex = hmacSha256(dirKey, "haydn.recovery.dir.slot.v1".encodeToByteArray()).toHexLower()
+        val archiveKey = hkdfSha256(
+            ikm = rootSeed64,
+            salt = "haydn.archive.v1".encodeToByteArray(),
+            info = "archive-key".encodeToByteArray(),
+            length = 32,
+        )
+        val archiveManifestSlotIdHex =
+            hmacSha256(archiveKey, "haydn.archive.manifest.slot.v1".encodeToByteArray()).toHexLower()
+        return RecoverySubkeys(
+            dirKey = dirKey,
+            dirSlotIdHex = dirSlotIdHex,
+            archiveKey = archiveKey,
+            archiveManifestSlotIdHex = archiveManifestSlotIdHex,
+        )
+    }
+
+    fun deriveArchiveChunkKey(archiveKey: ByteArray, chunkObjectIdHex: String): ByteArray {
+        require(archiveKey.size == 32) { "Archive key must be 32 bytes" }
+        require(chunkObjectIdHex.length == 64) { "Chunk object ID must be 64 hex chars" }
+        return hkdfSha256(
+            ikm = archiveKey,
+            salt = chunkObjectIdHex.encodeToByteArray(),
+            info = "haydn.archive.chunk.v1".encodeToByteArray(),
+            length = 32,
+        )
+    }
+
+    // --- Fixed-Size Bucket Padding (Zero-Knowledge Size-Hiding) ---
+
+    internal fun padToFixedBucket(payload: ByteArray, bucketBytes: Int): ByteArray {
+        require(bucketBytes >= 64) { "Bucket too small" }
+        require(payload.size <= bucketBytes - 4) {
+            "Payload (${payload.size} B) exceeds fixed bucket capacity (${bucketBytes - 4} B)"
+        }
+        val out = ByteArray(bucketBytes)
+        val len = payload.size
+        out[0] = ((len ushr 24) and 0xFF).toByte()
+        out[1] = ((len ushr 16) and 0xFF).toByte()
+        out[2] = ((len ushr 8) and 0xFF).toByte()
+        out[3] = (len and 0xFF).toByte()
+        payload.copyInto(out, 4)
+        return out
+    }
+
+    internal fun unpadFixedBucket(bucket: ByteArray, expectedBucketBytes: Int): ByteArray {
+        require(bucket.size == expectedBucketBytes) {
+            "Unexpected padded bucket size (${bucket.size} vs $expectedBucketBytes)"
+        }
+        val len = ((bucket[0].toInt() and 0xFF) shl 24) or
+            ((bucket[1].toInt() and 0xFF) shl 16) or
+            ((bucket[2].toInt() and 0xFF) shl 8) or
+            (bucket[3].toInt() and 0xFF)
+        require(len in 1..(expectedBucketBytes - 4)) { "Invalid padded payload length: $len" }
+        // Verify zero padding tail strictly
+        for (i in (4 + len) until expectedBucketBytes) {
+            require(bucket[i] == 0.toByte()) { "Corrupted non-zero padding byte in backup bucket" }
+        }
+        return bucket.copyOfRange(4, 4 + len)
+    }
+
+    // --- Layer 2: Recovery Directory ---
+
+    fun directoryAad(accountIdHex: String, slotIdHex: String, revision: Long): ByteArray =
+        "haydn.dir.v1|$accountIdHex|$slotIdHex|$revision".encodeToByteArray()
+
+    fun sealDirectory(
+        dirKey: ByteArray,
+        accountIdHex: String,
+        slotIdHex: String,
+        payload: RecoveryDirectoryPayload,
+    ): ByteArray {
+        require(dirKey.size == 32) { "Directory key must be 32 bytes" }
+        require(payload.revision >= 1L) { "Directory revision must be >= 1" }
+        val raw = json.encodeToString(payload).encodeToByteArray()
+        val padded = padToFixedBucket(raw, DIRECTORY_BUCKET_BYTES)
+        try {
+            return PlatformCrypto.aes256GcmEncrypt(
+                key32 = dirKey,
+                plaintext = padded,
+                aad = directoryAad(accountIdHex, slotIdHex, payload.revision),
+            )
+        } finally {
+            raw.fill(0)
+            padded.fill(0)
+        }
+    }
+
+    fun openDirectory(
+        dirKey: ByteArray,
+        accountIdHex: String,
+        slotIdHex: String,
+        revision: Long,
+        ciphertext: ByteArray,
+    ): RecoveryDirectoryPayload {
+        require(dirKey.size == 32) { "Directory key must be 32 bytes" }
+        require(revision >= 1L) { "Directory revision must be >= 1" }
+        val padded = PlatformCrypto.aes256GcmDecrypt(
+            key32 = dirKey,
+            nonceAndCiphertext = ciphertext,
+            aad = directoryAad(accountIdHex, slotIdHex, revision),
+        )
+        val raw = try {
+            unpadFixedBucket(padded, DIRECTORY_BUCKET_BYTES)
+        } finally {
+            padded.fill(0)
+        }
+        val decoded = try {
+            json.decodeFromString<RecoveryDirectoryPayload>(raw.decodeToString())
+        } finally {
+            raw.fill(0)
+        }
+        require(decoded.version == 1) { "Unsupported recovery directory version: ${decoded.version}" }
+        require(decoded.revision == revision) { "Recovery directory revision mismatch" }
+        return decoded
+    }
+
+    // --- Layer 3: Opt-In Encrypted Message Archive ---
+
+    fun archiveManifestAad(accountIdHex: String, slotIdHex: String, revision: Long): ByteArray =
+        "haydn.archive.manifest.v1|$accountIdHex|$slotIdHex|$revision".encodeToByteArray()
+
+    fun archiveChunkAad(accountIdHex: String, chunkObjectIdHex: String): ByteArray =
+        "haydn.archive.chunk.v1|$accountIdHex|$chunkObjectIdHex".encodeToByteArray()
+
+    fun sealArchiveChunk(
+        archiveKey: ByteArray,
+        accountIdHex: String,
+        chunkObjectIdHex: String,
+        chunk: ArchiveChunkPayload,
+    ): Pair<ByteArray, String> {
+        val chunkKey = deriveArchiveChunkKey(archiveKey, chunkObjectIdHex)
+        val raw = json.encodeToString(chunk).encodeToByteArray()
+        val padded = padToFixedBucket(raw, ARCHIVE_CHUNK_BUCKET_BYTES)
+        try {
+            val ct = PlatformCrypto.aes256GcmEncrypt(
+                key32 = chunkKey,
+                plaintext = padded,
+                aad = archiveChunkAad(accountIdHex, chunkObjectIdHex),
+            )
+            val shaHex = PlatformCrypto.sha256(ct).toHexLower()
+            return ct to shaHex
+        } finally {
+            chunkKey.fill(0)
+            raw.fill(0)
+            padded.fill(0)
+        }
+    }
+
+    fun openArchiveChunk(
+        archiveKey: ByteArray,
+        accountIdHex: String,
+        chunkObjectIdHex: String,
+        expectedSha256Hex: String,
+        ciphertext: ByteArray,
+    ): ArchiveChunkPayload {
+        val actualSha = PlatformCrypto.sha256(ciphertext).toHexLower()
+        require(actualSha.equals(expectedSha256Hex, ignoreCase = true)) {
+            "Encrypted archive chunk SHA-256 mismatch"
+        }
+        val chunkKey = deriveArchiveChunkKey(archiveKey, chunkObjectIdHex)
+        val padded = try {
+            PlatformCrypto.aes256GcmDecrypt(
+                key32 = chunkKey,
+                nonceAndCiphertext = ciphertext,
+                aad = archiveChunkAad(accountIdHex, chunkObjectIdHex),
+            )
+        } finally {
+            chunkKey.fill(0)
+        }
+        val raw = try {
+            unpadFixedBucket(padded, ARCHIVE_CHUNK_BUCKET_BYTES)
+        } finally {
+            padded.fill(0)
+        }
+        val decoded = try {
+            json.decodeFromString<ArchiveChunkPayload>(raw.decodeToString())
+        } finally {
+            raw.fill(0)
+        }
+        require(decoded.version == 1) { "Unsupported archive chunk version: ${decoded.version}" }
+        return decoded
+    }
+
+    fun sealArchiveManifest(
+        archiveKey: ByteArray,
+        accountIdHex: String,
+        slotIdHex: String,
+        manifest: ArchiveManifestPayload,
+    ): ByteArray {
+        require(archiveKey.size == 32) { "Archive key must be 32 bytes" }
+        require(manifest.revision >= 1L) { "Archive manifest revision must be >= 1" }
+        val raw = json.encodeToString(manifest).encodeToByteArray()
+        val padded = padToFixedBucket(raw, ARCHIVE_MANIFEST_BUCKET_BYTES)
+        try {
+            return PlatformCrypto.aes256GcmEncrypt(
+                key32 = archiveKey,
+                plaintext = padded,
+                aad = archiveManifestAad(accountIdHex, slotIdHex, manifest.revision),
+            )
+        } finally {
+            raw.fill(0)
+            padded.fill(0)
+        }
+    }
+
+    fun openArchiveManifest(
+        archiveKey: ByteArray,
+        accountIdHex: String,
+        slotIdHex: String,
+        revision: Long,
+        ciphertext: ByteArray,
+    ): ArchiveManifestPayload {
+        require(archiveKey.size == 32) { "Archive key must be 32 bytes" }
+        require(revision >= 1L) { "Archive manifest revision must be >= 1" }
+        val padded = PlatformCrypto.aes256GcmDecrypt(
+            key32 = archiveKey,
+            nonceAndCiphertext = ciphertext,
+            aad = archiveManifestAad(accountIdHex, slotIdHex, revision),
+        )
+        val raw = try {
+            unpadFixedBucket(padded, ARCHIVE_MANIFEST_BUCKET_BYTES)
+        } finally {
+            padded.fill(0)
+        }
+        val decoded = try {
+            json.decodeFromString<ArchiveManifestPayload>(raw.decodeToString())
+        } finally {
+            raw.fill(0)
+        }
+        require(decoded.version == 1) { "Unsupported archive manifest version: ${decoded.version}" }
+        require(decoded.revision == revision) { "Archive manifest revision mismatch" }
+        return decoded
+    }
+
+    /** Pack text messages into 64 KiB-safe batches without exceeding bucket capacity. */
+    fun batchMessagesForChunks(messages: List<ArchivedTextMessage>): List<List<ArchivedTextMessage>> {
+        if (messages.isEmpty()) return emptyList()
+        val maxPayload = ARCHIVE_CHUNK_BUCKET_BYTES - 1024 // safety margin for JSON wrapper
+        val batches = mutableListOf<List<ArchivedTextMessage>>()
+        var current = mutableListOf<ArchivedTextMessage>()
+        var estBytes = 64
+        for (m in messages) {
+            val itemBytes = json.encodeToString(m).encodeToByteArray().size + 2
+            if (current.isNotEmpty() && estBytes + itemBytes > maxPayload) {
+                batches += current
+                current = mutableListOf()
+                estBytes = 64
+            }
+            if (itemBytes <= maxPayload) {
+                current += m
+                estBytes += itemBytes
+            }
+        }
+        if (current.isNotEmpty()) batches += current
+        return batches
+    }
+}
+
+@Serializable
+data class RecoveryContactEntry(
+    val conversationId: String,
+    val peerAccountIdHex: String,
+    val title: String,
+    val originOperatorUrl: String = "",
+    val isOwner: Boolean = false,
+    val archived: Boolean = false,
+    val createdAtMs: Long = 0L,
+)
+
+@Serializable
+data class RecoveryDirectoryPayload(
+    val version: Int = 1,
+    val revision: Long,
+    val updatedAtMs: Long,
+    val displayName: String = "",
+    val relayUrls: List<String> = emptyList(),
+    val contacts: List<RecoveryContactEntry> = emptyList(),
+    val messageBackupEnabled: Boolean = true,
+)
+
+@Serializable
+data class ArchivedTextMessage(
+    val conversationId: String,
+    val eventIdHex: String,
+    val fromMe: Boolean,
+    val senderName: String? = null,
+    val text: String,
+    val replyToEventIdHex: String? = null,
+    val replyPreviewText: String? = null,
+    val createdAtMs: Long,
+)
+
+@Serializable
+data class ArchiveChunkPayload(
+    val version: Int = 1,
+    val messages: List<ArchivedTextMessage> = emptyList(),
+)
+
+@Serializable
+data class ArchiveChunkRef(
+    val objectIdHex: String,
+    val sha256Hex: String,
+    val messageCount: Int,
+    val minCreatedAtMs: Long,
+    val maxCreatedAtMs: Long,
+)
+
+@Serializable
+data class ArchiveManifestPayload(
+    val version: Int = 1,
+    val revision: Long,
+    val updatedAtMs: Long,
+    val chunks: List<ArchiveChunkRef> = emptyList(),
+)

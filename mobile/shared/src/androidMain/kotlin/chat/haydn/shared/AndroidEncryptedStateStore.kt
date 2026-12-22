@@ -1,0 +1,1158 @@
+package chat.haydn.shared
+
+import android.content.Context
+import android.system.Os
+import android.system.OsConstants
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import org.coppice.client.CoppiceKeyStore
+import org.coppice.client.CoppiceStorage
+import java.io.File
+import java.io.FileOutputStream
+import java.io.RandomAccessFile
+
+/**
+ * Persisted encrypted application projection + Coppice coordination metadata.
+ * Stored as immutable per-generation AES-256-GCM ciphertext files (`state.g<gen>.enc`) strictly
+ * under Android `noBackupFilesDir`, serialized under a cross-process `FileChannel.lock()` (`state.lock`),
+ * with keys and monotonic witness sealed inside [CoppiceKeyStore] (`AndroidKeyStore` API 28+).
+ *
+ * Security hardening (Audits C-01..H-11, R2..R4-H06, H-07, H-08):
+ * - NEVER stores 24-word BIP39 recovery phrases in `state.*.enc`.
+ * - Immutable generation files (`state.g<gen>.enc`) are written & fsynced BEFORE advancing the
+ *   Keystore witness CAS (`generation|sha256`), and older generation files are pruned ONLY AFTER
+ *   the witness CAS commits — so a losing stale writer can NEVER overwrite committed ciphertext (H-06)!
+ * - Rejects stale input generations explicitly (`bundle.generation == lastCommittedGeneration`)!
+ * - Fresh [CoppiceKeyStore] instances are created after namespace erasure so cached unwrapped keys
+ *   from an erased namespace are NEVER reused (H-07)!
+ * - Recovery phrase storage is bound strictly to `accountIdHex` (H-08)!
+ */
+/** Audit Codex R11-H01 / R11-M06: thrown when a Keystore witness CAS threw or succeeded before readback verification failed. */
+class UncertainWitnessCommitException(
+    message: String,
+    cause: Throwable? = null,
+) : IllegalStateException(message, cause)
+
+/** Audit Codex R11-H04: durable per-operator public handle publication binding. */
+@Serializable
+data class PublishedHandleBinding(
+    val handle: String,
+    val originOperatorUrl: String,
+    val publishedAtMs: Long = 0L,
+)
+
+/** Audit Codex R11-H04: durable per-operator handle removal obligation retried across relay changes & restores. */
+@Serializable
+data class PendingHandleRemoval(
+    val handle: String,
+    val originOperatorUrl: String,
+    val requestedAtMs: Long = 0L,
+)
+
+@Serializable
+data class PendingOutgoingInvite(
+    val token: String,
+    val creatorAccount: String,
+    val creatorDisplayName: String,
+    val creatorOfferSha256: String,
+    val introReceiptHex: String,
+    val originOperatorUrl: String = "",
+    /** Audit R7-H05: persisted BEFORE network reservation so ambiguous HTTP failures retry idempotently! */
+    val sealedIntroJson: String = "",
+    val joinerDisplayName: String = "",
+    val submitted: Boolean = false,
+    /** Audit Codex R9-M03: persisted invite expiry so expired submitted invites stop polling indefinitely! */
+    val expiresAtMs: Long = 0L,
+)
+
+@Serializable
+data class PendingOutgoingHandleRequest(
+    val handle: String,
+    val targetAccount: String,
+    val targetDisplayName: String,
+    val requestId: String = "",
+    val originOperatorUrl: String = "",
+    val createdAtMs: Long = 0L,
+    /** Audit R8-M03: persist immutable intro text + signed DeviceDocument proof so unsubmitted requests auto-retry! */
+    val introText: String = "",
+    val sealedRequestJson: String = "",
+    val introProofJson: String = "",
+    val senderDisplayName: String = "",
+    val submitted: Boolean = false,
+    /** Audit Neon R9-L03: bounded retry backoff timestamp for rate-limited (429) handle submissions. */
+    val retryAfterMs: Long = 0L,
+)
+
+@Serializable
+data class PendingIntroSlotRetirement(
+    val slot: Int,
+    val offerIdHex: String,
+    val receiptHex: String? = null,
+    val sdkOfferExpiresSecs: Long = 0L,
+    val expiresAtMs: Long = 0L,
+)
+
+/** Audit R5-H06 / Codex R12-H03: durable pending owner acceptance decision (with scope & owner key for anchor renewal on delayed replay!). */
+@Serializable
+data class PendingOwnerDecision(
+    val key: String, // "invite:<token>" or "handle:<origin>:<reqId>"
+    val groupIdHex: String,
+    val ownerNamespace: String,
+    val isHandleFlow: Boolean,
+    val inviteToken: String = "",
+    val handleReqId: Long = 0L,
+    val originOperatorUrl: String = "",
+    val decisionPayloadJson: String,
+    val ownerPublicKeyHex: String = "",
+    val decisionScopeHex: String = "",
+    val anchorExpiresSecs: Long = 0L,
+)
+
+/** Audit R7-H03 / Codex R13-H02 / Codex R15-H02: explicit durable restore lifecycle phases including restartable REVOKED_CLEANUP & SUPERSEDED_CLEANUP! */
+@Serializable
+enum class RestorePhase {
+    STAGED,
+    PUBLISHING,
+    CONFIRMED,
+    OBSERVED,
+    PROMOTED,
+    REVOKED_CLEANUP,
+    /** Audit Codex R15-H02: superseded unsubmitted proposal cleaned up while durably preserving the agreed remote checkpoint for replacement restore continuity! */
+    SUPERSEDED_CLEANUP,
+}
+
+/** Audit R5-H07 / R7-H01 / R7-H03 / R8-H04 / R8-M01: durable onboarding/restore transaction stored as an encrypted immutable file with a tiny Keystore witness! */
+@Serializable
+data class PendingRestoreTransaction(
+    val txId: String = "",
+    val txGeneration: Long = 1L,
+    val phase: RestorePhase = RestorePhase.STAGED,
+    /** Audit R8-M01: true when journaling fresh account creation before rev-1 publication. */
+    val isFreshCreate: Boolean = false,
+    /** Audit Neon R9-H01 / Codex R9-H03: remote publication confirmation tracked INDEPENDENTLY of RestorePhase! */
+    val publicationConfirmed: Boolean = false,
+    val stagedNamespace: String,
+    val accountIdHex: String,
+    val deviceIdHex: String,
+    val displayName: String,
+    val statementJson: String,
+    val expectedRevision: Long,
+    val expectedDigestHex: String,
+    val relayUrls: List<String>,
+    /** Audit Codex R9-M08: prior donor operator URLs preserved when restore relay URLs change mid-transaction. */
+    val previousRelayUrls: List<String> = emptyList(),
+    val revokeOtherDevices: Boolean,
+    val wasLockedOrCorrupted: Boolean,
+    /** Audit Neon/Codex R13-H01: durable ordered consecutive statement chain [rev_N..rev_M] awaiting native observe! */
+    val pendingObserveStatements: List<String> = emptyList(),
+    /** Audit Codex R15-H02: durably preserved agreed remote checkpoint across superseded-restore cleanup & replacement onboarding! */
+    val agreedRemoteRevision: Long = 0L,
+    val agreedRemoteDigestHex: String = "",
+    val agreedRemoteStatementJson: String = "",
+    val agreedOperatorUrls: List<String> = emptyList(),
+    /** Explicit opt-in only for an interrupted fresh account creation. */
+    val publicUsername: String? = null,
+)
+
+/** Audit R7-M04 / R8-H06 / Codex R9-M02: durable pre-registration & native-endpoint intent so interrupted acceptance resumes cleanly! */
+@Serializable
+data class PendingGroupRegistration(
+    val key: String, // "invite:<token>" or "handle:<origin>:<reqId>"
+    val groupIdHex: String,
+    val ownerNamespace: String,
+    val ownerPublicKeyHex: String,
+    val ownerContactHex: String,
+    val bootstrapHex: String,
+    val deliveryBytesB64: String,
+    val originOperatorUrl: String,
+    val peerAccount: String,
+    val registeredOnRelay: Boolean = false,
+    val stage: String = "owner_created", // "owner_created" | "registered" | "endpoint_ready"
+    val endpointAttempt: Int = 0,
+    val myMemberIdHex: String = "",
+    val myOfferHex: String = "",
+    val myBindingJson: String = "",
+    /** Audit Codex R11-M03: creation timestamp for safe abandoned never-activated registration cleanup. */
+    val createdAtMs: Long = 0L,
+)
+
+@Serializable
+data class VerifiedIntroductionRecord(
+    val token: String,
+    val senderAccount: String,
+    val senderDisplayName: String,
+    val introText: String,
+    val receiptHex: String,
+    val offerSha256: String,
+    val offerSlot: Int? = null,
+    val offerIdHex: String? = null,
+    val sdkOfferExpiresSecs: Long = 0L,
+    val originOperatorUrl: String = "",
+)
+
+@Serializable
+data class PublishedInviteOfferMeta(
+    val token: String,
+    val offerSha256: String,
+    val slot: Int,
+    val offerIdHex: String,
+    val originOperatorUrl: String = "",
+    val sdkOfferExpiresSecs: Long = 0L,
+    val expiresAtMs: Long = 0L,
+)
+
+@Serializable
+data class PersistedOutboxDraft(
+    val sequence: Long,
+    val eventIdHex: String,
+    val eventBytesB64: String,
+    val status: String, // "queued" | "prepared" | "uploaded" | "quarantined" | "abandoned"
+    val coppiceMessageIdHex: String? = null,
+    val quarantineReason: String? = null,
+)
+
+@Serializable
+data class VerifiedContactRecord(
+    val meAccountIdHex: String,
+    val peerAccountIdHex: String,
+    val safetyCode: String,
+    val verifiedAtMs: Long,
+)
+
+@Serializable
+data class PersistedBetaBundle(
+    val generation: Long = 1L,
+    val activeAccountNamespace: String = "haydn.beta.account.v1",
+    val appState: HaydnAppState = HaydnAppState(),
+    val myLatestStatementJson: String? = null,
+    /** Pending consecutive own AccountStatements persisted BEFORE local CoppiceAccount observation (Audit R4-H03). */
+    val pendingOwnAccountStatements: List<String> = emptyList(),
+    /** Statement JSONs still needing publication confirmation across all configured operators (Audit R4-H02). */
+    val pendingStatementPublicationJson: String? = null,
+    val peerStatementsJson: Map<String, String> = emptyMap(),
+    val conversationMeta: Map<String, ConversationCryptoMeta> = emptyMap(),
+    val pendingOutgoingInvites: Map<String, PendingOutgoingInvite> = emptyMap(),
+    val pendingOutgoingHandles: Map<String, PendingOutgoingHandleRequest> = emptyMap(),
+    val publishedInviteOffers: Map<String, PublishedInviteOfferMeta> = emptyMap(),
+    val verifiedIntroductions: Map<String, VerifiedIntroductionRecord> = emptyMap(),
+    val pendingSlotRetirements: List<PendingIntroSlotRetirement> = emptyList(),
+    val outboxDrafts: Map<String, List<PersistedOutboxDraft>> = emptyMap(),
+    val verifiedContacts: Map<String, VerifiedContactRecord> = emptyMap(),
+    val usedHandleIntroNonces: List<String> = emptyList(),
+    /** Audit R5-M09: expiry-tracked scoped replay nonces (`"<account>|<scope>|<nonce>" -> expiresSecs`), pruned ONLY after expiry! */
+    val usedScopedReplayNonces: Map<String, Long> = emptyMap(),
+    /** Audit R5-H06: durable pending owner acceptance decisions awaiting confirmed relay publication. */
+    val pendingOwnerDecisions: Map<String, PendingOwnerDecision> = emptyMap(),
+    /** Audit R7-M04: durable pending group registration intents preventing orphaned relay quota consumption. */
+    val pendingGroupRegistrations: Map<String, PendingGroupRegistration> = emptyMap(),
+    /** Audit R5-M11: true while recovery cache erasure is still awaiting verified absence. */
+    val recoveryCleanupPending: Boolean = false,
+    /** Audit R8-M14: legacy aggregate unread watermark retained for backward deserialization. */
+    val lastNotifiedUnreadTotal: Int = 0,
+    /** Audit Codex R9-M11: legacy acknowledged notification keys retained for backward deserialization. */
+    val notifiedUnreadEventKeys: List<String> = emptyList(),
+    /**
+     * Audit Codex R10-M10: exact currently-unnotified incoming event & request keys persisted AT INGESTION
+     * and removed ONLY on read, local hide, or confirmed notification delivery (never reconstructed from unreadCount!).
+     */
+    val unnotifiedIncomingKeys: List<String> = emptyList(),
+    /** Audit Codex R11-H04 / R12-H04: exact per-operator public handle publication, pre-PUT ambiguous intents, pending removals & post-restore reconciliation flag. */
+    val publishedHandleBindings: List<PublishedHandleBinding> = emptyList(),
+    val pendingHandlePublications: List<PendingHandlePublication> = emptyList(),
+    val pendingHandleRemovals: List<PendingHandleRemoval> = emptyList(),
+    val handleDiscoveryReconciled: Boolean = true,
+    /** Audit Neon R13-H02 / Codex R13-H04: exact operator origins authoritatively checked via GET /v1/handles/account/{id}. */
+    val reconciledHandleDiscoveryOrigins: List<String> = emptyList(),
+    /**
+     * Audit Codex R11-M08: durable reaction index independent of the 500-message projection cap
+     * (`conversationId -> targetEventIdHex -> senderKey -> emoji`) so reactions on hydrated older
+     * messages are never lost!
+     */
+    val reactionIndex: Map<String, Map<String, Map<String, String>>> = emptyMap(),
+    /** Audit Codex R9-L10: bounded diagnostic note if `prune_outgoing` failed during maintenance. */
+    val lastPruneDiagnostic: String? = null,
+    /** Layer 2: Zero-knowledge encrypted recovery directory state (fixed 16 KiB bucket). */
+    val directorySlotIdHex: String = "",
+    val directoryRevision: Long = 0L,
+    val directoryLastSyncedHashHex: String = "",
+    /** Layer 3: Opt-in encrypted message archive state (OFF by default). */
+    val archiveManifestSlotIdHex: String = "",
+    val archiveManifestRevision: Long = 0L,
+    val archivedChunkRefs: List<ArchiveChunkRef> = emptyList(),
+    val archivedMessageEventIds: List<String> = emptyList(),
+    /** Hardware-Keystore-encrypted X25519 sealed-intro keypair for E2E encrypted username requests. */
+    val sealedIntroPrivHex: String = "",
+    val sealedIntroPubHex: String = "",
+    /** Small encrypted groups (2..8 members) tunneled over pairwise verified Coppice PQ channels. */
+    val smallGroups: Map<String, SmallGroupMeta> = emptyMap(),
+    /** User-friendly labels for authorized linked companion devices / browsers (keyed by deviceIdHex). */
+    val linkedDeviceLabels: Map<String, String> = emptyMap(),
+)
+
+@Serializable
+data class SmallGroupMeta(
+    val groupIdHex: String,
+    val title: String,
+    val ownerAccountIdHex: String,
+    val memberAccountIds: List<String>,
+    val memberDisplayNames: Map<String, String> = emptyMap(),
+    val createdAtMs: Long = 0L,
+    val ownerLostReadOnly: Boolean = false,
+)
+
+@Serializable
+data class ConversationCryptoMeta(
+    val groupIdHex: String,
+    val isOwner: Boolean,
+    val ownerContactHex: String,
+    val ownerPublicKeyHex: String,
+    val peerAccountIdHex: String,
+    val myMemberIdHex: String = "",
+    val peerMemberIdHex: String = "",
+    val myOfferHex: String = "",
+    val myBindingJson: String = "",
+    val peerOfferHex: String = "",
+    val peerBindingJson: String = "",
+    /** Audit R5-H05 / Neon R5-H01: refreshed single-use JoinRequest offers after initial inventory acceptance! */
+    val freshOwnerOfferHex: String = "",
+    val freshJoinerOfferHex: String = "",
+    val nextOutboxSequence: Long = 1L,
+    val retiredThroughSequence: Long = 0L,
+    val unretiredSinceLastRetire: Int = 0,
+    val messageCursor: Long = 0L,
+    val mailboxCursor: Long = 0L,
+    val enrollmentComplete: Boolean = false,
+    /**
+     * Strictly monotonic enrollment stages:
+     * Owner: "init" -> "bootstrap_sent" -> "offer_received" -> "inventory_pending_send" -> "inventory_sent" -> "finalized_pending_notify" -> "complete"
+     * Joiner: "bootstrap_pending" -> "bootstrap_sent" -> "offer_pending_send" -> "offer_sent" -> "inventory_provisioning" -> "ready_pending_send" -> "inventory_sent" -> "complete"
+     */
+    val enrollmentStage: String = "init",
+    val ownerAnchorVerified: Boolean = false,
+    val egressFenced: Boolean = false,
+    val serverIdHex: String = "",
+    val originOperatorUrl: String = "",
+    /** Unlinkable capability-token enrollment mailbox channels & caps (zero account IDs on wire). */
+    val toOwnerMailboxChannel: String = "",
+    val toOwnerMailboxCap: String = "",
+    val toJoinerMailboxChannel: String = "",
+    val toJoinerMailboxCap: String = "",
+    /** Persisted immutable InventoryPlan private bytes so retries never regenerate a new plan (Audit R4-H09). */
+    val inventoryPlanHex: String = "",
+    /** Audit R5-H05: separate expected vs actually completed publisher sets! */
+    val expectedInventoryPublishers: List<String> = emptyList(),
+    val completedInventoryPublishers: List<String> = emptyList(),
+    /** Audit R5-H05: stable 64-hex per-publisher Coppice inventory operation IDs for `provision_inventory_once`. */
+    val ownerInventoryOpId: String = "",
+    val joinerInventoryOpId: String = "",
+    /** Audit R5-H06 / Neon M-03: persisted outbound mailbox frames so failed POSTs retry idempotently! */
+    val pendingInventoryDeliveryJson: String = "",
+    val pendingJoinerReadyJson: String = "",
+    val bootstrapSentAtSecs: Long = 0L,
+    /** Audit R7-H02: explicit durable marker that CoppiceBootstrap was created (replaces nonexistent bootstrap.lease file check!). */
+    val bootstrapCreated: Boolean = false,
+    /** Audit R8-M05: durable marker persisted BEFORE native change_members/resume_change so interrupted finalization resumes cleanly! */
+    val membershipFinalizing: Boolean = false,
+    /** Audit R7-H04 / R7-M02: exact publisher-specific required offers & expected recipient sets persisted per operation. */
+    val expectedOwnerOffers: List<String> = emptyList(),
+    val expectedJoinerOffers: List<String> = emptyList(),
+    val expectedOwnerDeliveryRecipients: List<String> = emptyList(),
+    val expectedJoinerDeliveryRecipients: List<String> = emptyList(),
+    val expectedInventoryDigest: String = "",
+    val usedReadinessNonces: List<String> = emptyList(),
+    val usedOwnerProofNonces: List<String> = emptyList(),
+    /** Audit R5-M09: expiry-tracked enrollment proof nonces (`nonce -> expiresSecs`). */
+    val usedEnrollmentNonces: Map<String, Long> = emptyMap(),
+    /** Consecutive AccountStatements awaiting ordered `observe_account` application on this endpoint (Audit H-08). */
+    val pendingEndpointStatements: Map<String, List<String>> = emptyMap(),
+    /** Audit Codex R9-M02: isolated attempt suffix for native endpoint/bootstrap namespaces after interrupted creation. */
+    val endpointAttempt: Int = 0,
+    val bootstrapAttempt: Int = 0,
+    /** Audit Codex R9-M12: durable locally-hidden event IDs preserved across older-history paging & search hydration. */
+    val hiddenEventIds: List<String> = emptyList(),
+    /** Audit Codex R9-M12: earliest native Coppice message cursor already loaded into the projection (0 = loaded from start). */
+    val earliestProjectedCursor: Long = 0L,
+    /**
+     * Audit Codex R11-H03: durable enrollment retransmission & peer-progression acknowledgement state
+     * so devices offline > 7 days (beyond relay mailbox retention) converge cleanly at every boundary!
+     */
+    val lastOfferSentAtSecs: Long = 0L,
+    val lastInventorySentAtSecs: Long = 0L,
+    val lastReadySentAtSecs: Long = 0L,
+    val pendingFinalizedNotifyJson: String = "",
+    val lastFinalizedSentAtSecs: Long = 0L,
+    val joinerFinalizedAcked: Boolean = false,
+    val pendingFinalizedAckJson: String = "",
+    /** Audit Codex R12-H02: durable owner bootstrap_invite intent committed BEFORE posting to mailbox! */
+    val pendingBootstrapInviteJson: String = "",
+    val pendingBootstrapInviteExpiresSecs: Long = 0L,
+    val bootstrapIssuedAtSecs: Long = 0L,
+    /** Audit Codex R12-H03: durable owner acceptance decision retained for anchor/TTL refresh until joiner bootstrap observed! */
+    val acceptanceDecisionKey: String = "",
+    val acceptanceDecisionScopeHex: String = "",
+    val acceptanceDecisionPayloadJson: String = "",
+    val acceptanceDecisionIsHandle: Boolean = false,
+    val acceptanceDecisionInviteToken: String = "",
+    val acceptanceDecisionHandleReqId: Long = 0L,
+    val lastDecisionRefreshSecs: Long = 0L,
+    /** Audit Codex R13-M02: absolute creation timestamp bounding owner anchor renewal to 30 days. */
+    val acceptanceDecisionCreatedSecs: Long = 0L,
+    val joinerBootstrapObserved: Boolean = false,
+)
+
+/** Audit Codex R9-H01: explicit distinction between absent vs present vs unreadable protected state! */
+sealed class BundleLoadResult {
+    data object Absent : BundleLoadResult()
+    data class Present(val bundle: PersistedBetaBundle) : BundleLoadResult()
+    data class Unreadable(val cause: Throwable) : BundleLoadResult()
+}
+
+class AndroidEncryptedStateStore(context: Context) {
+    private val appContext = context.applicationContext
+    private val namespace = "haydn.beta.appstate.v1"
+    private val keySlot = "appstate.aes256.key"
+    private val witnessNamespace = "haydn.state.witness.v1"
+    private val witnessSlot = "appstate.generation.witness"
+    private val recoveryNamespace = "haydn.recovery.pending.v1"
+    private val backupKeysNamespace = "haydn.backup.subkeys.v1"
+    private val restoreTxNamespace = "haydn.restore.tx.v1"
+    private val restoreTxKeySlot = "restore.tx.aes256.key"
+    private val restoreTxWitnessSlot = "restore.pending.witness"
+    // Audit R8-M07: initialize ALL protected directories & CoppiceKeyStores lazily inside serialized I/O
+    // (never during Activity/Controller constructor on UI thread, so Keystore lock errors stay inside initialize()!).
+    private val restoreTxDir: File by lazy { CoppiceStorage.directory(appContext, restoreTxNamespace) }
+    private val dir: File by lazy { CoppiceStorage.directory(appContext, namespace) }
+    private val legacyStateFile: File by lazy { File(dir, "state.enc") }
+    private val lockFile: File by lazy { File(dir, "state.lock") }
+    private val json = Json {
+        ignoreUnknownKeys = true
+        encodeDefaults = true
+    }
+
+    // Audit R4-H07 / R8-M07: lazy initialization + rebuild after namespace erasure so stale cached keys are NEVER reused!
+    private var _keyStore: CoppiceKeyStore? = null
+    private var _witnessKeyStore: CoppiceKeyStore? = null
+    private var _recoveryKeyStore: CoppiceKeyStore? = null
+    private var _backupKeysStore: CoppiceKeyStore? = null
+    private var _restoreTxKeyStore: CoppiceKeyStore? = null
+
+    private val keyStore: CoppiceKeyStore
+        get() = _keyStore ?: CoppiceKeyStore(appContext, namespace).also { _keyStore = it }
+    private val witnessKeyStore: CoppiceKeyStore
+        get() = _witnessKeyStore ?: CoppiceKeyStore(appContext, witnessNamespace).also { _witnessKeyStore = it }
+    private val recoveryKeyStore: CoppiceKeyStore
+        get() = _recoveryKeyStore ?: CoppiceKeyStore(appContext, recoveryNamespace).also { _recoveryKeyStore = it }
+    private val backupKeysStore: CoppiceKeyStore
+        get() = _backupKeysStore ?: CoppiceKeyStore(appContext, backupKeysNamespace).also { _backupKeysStore = it }
+    private val restoreTxKeyStore: CoppiceKeyStore
+        get() = _restoreTxKeyStore ?: CoppiceKeyStore(appContext, restoreTxNamespace).also { _restoreTxKeyStore = it }
+
+    private fun refreshKeyStores(
+        includeRestoreTx: Boolean = true,
+        includeRecovery: Boolean = true,
+    ) {
+        _keyStore = CoppiceKeyStore(appContext, namespace)
+        _witnessKeyStore = CoppiceKeyStore(appContext, witnessNamespace)
+        _backupKeysStore = CoppiceKeyStore(appContext, backupKeysNamespace)
+        if (includeRecovery) {
+            _recoveryKeyStore = CoppiceKeyStore(appContext, recoveryNamespace)
+        }
+        if (includeRestoreTx) {
+            _restoreTxKeyStore = CoppiceKeyStore(appContext, restoreTxNamespace)
+        }
+    }
+
+    /** Audit R5-H01 / Neon H-02: unique immutable content-addressed generation filename (`state.g<gen>.<sha16>.enc`)! */
+    private fun uniqueGenerationFile(gen: Long, sha256Hex: String): File =
+        File(dir, "state.g$gen.${sha256Hex.take(16)}.enc")
+
+    private fun legacyGenerationFile(gen: Long): File = File(dir, "state.g$gen.enc")
+
+    private fun <T> withFileLock(block: () -> T): T {
+        dir.mkdirs()
+        return RandomAccessFile(lockFile, "rw").use { raf ->
+            raf.channel.lock().use {
+                block()
+            }
+        }
+    }
+
+    private fun fsyncDir() {
+        val dirFd = Os.open(dir.absolutePath, OsConstants.O_RDONLY, 0)
+        try {
+            Os.fsync(dirFd)
+        } finally {
+            Os.close(dirFd)
+        }
+    }
+
+    /** True if an encrypted state file, sealed key, or witness already exists on disk (Audit H-07 / R5-L01 zeroized probes!). */
+    fun hasExistingEncryptedState(): Boolean = withFileLock {
+        val hasFiles = legacyStateFile.exists() ||
+            (dir.listFiles()?.any { it.name.startsWith("state.g") && it.name.endsWith(".enc") } == true)
+        if (hasFiles) return@withFileLock true
+        val hasKey = runCatching {
+            val probe = keyStore.read(keySlot)
+            try { probe != null } finally { probe?.fill(0) }
+        }.getOrDefault(false)
+        if (hasKey) return@withFileLock true
+        runCatching {
+            val probe = witnessKeyStore.read(witnessSlot)
+            try { probe != null } finally { probe?.fill(0) }
+        }.getOrDefault(false)
+    }
+
+    private fun getOrCreateKey(): ByteArray {
+        val existing = keyStore.read(keySlot)
+        if (existing != null && existing.size == 32 + 32) {
+            return try {
+                existing.copyOfRange(32, 64)
+            } finally {
+                existing.fill(0)
+            }
+        }
+        existing?.fill(0)
+        val hasAnyFile = legacyStateFile.exists() ||
+            (dir.listFiles()?.any { it.name.startsWith("state.g") && it.name.endsWith(".enc") } == true)
+        check(!hasAnyFile) { "Encrypted state exists but Keystore key is missing; failing closed." }
+        val fresh = PlatformCrypto.randomBytes(32)
+        check(keyStore.compareExchange(keySlot, null, fresh)) { "Failed to seal app-state key" }
+        return fresh
+    }
+
+    private var expectedWitnessVersion: ByteArray? = null
+    private var lastCommittedGeneration: Long = 0L
+    /** Audit R5-H01: set whenever witness CAS outcome is ambiguous; blocks further writes until cold load() recovers! */
+    private var commitUncertain: Boolean = false
+
+    private data class WitnessRecord(
+        val version: ByteArray,
+        val generation: Long,
+        val digestHex: String,
+    )
+
+    private fun readWitnessStrict(): WitnessRecord? {
+        val raw = witnessKeyStore.read(witnessSlot) ?: return null
+        return try {
+            check(raw.size > 32) { "Corrupted state witness payload" }
+            val ver = raw.copyOfRange(0, 32)
+            val parts = raw.copyOfRange(32, raw.size).toString(Charsets.UTF_8).split('|')
+            check(parts.size == 2) { "Malformed state witness format" }
+            val gen = parts[0].toLongOrNull() ?: error("Malformed state witness generation")
+            val hash = parts[1]
+            check(Regex("^[0-9a-f]{64}$").matches(hash)) { "Malformed state witness digest" }
+            WitnessRecord(ver, gen, hash)
+        } finally {
+            raw.fill(0)
+        }
+    }
+
+    private fun writeWitnessBound(generation: Long, ciphertextSha256Hex: String) {
+        val payload = "$generation|$ciphertextSha256Hex".toByteArray(Charsets.UTF_8)
+        try {
+            val exchanged = try {
+                witnessKeyStore.compareExchange(witnessSlot, expectedWitnessVersion, payload)
+            } catch (t: Throwable) {
+                // Audit R5-H01 / Codex R11-M06: ambiguous CAS exception -> preserve candidate file & signal uncertain commit!
+                commitUncertain = true
+                expectedWitnessVersion = null
+                throw UncertainWitnessCommitException("State witness compare-exchange outcome uncertain", t)
+            }
+            check(exchanged) {
+                expectedWitnessVersion = null
+                "State witness compare-exchange conflict. Stale writer or concurrent modification detected."
+            }
+            // CAS succeeded — any subsequent readback failure is uncertain and MUST NOT delete the committed file!
+            val updated = try {
+                readWitnessStrict()
+            } catch (t: Throwable) {
+                commitUncertain = true
+                expectedWitnessVersion = null
+                throw UncertainWitnessCommitException("State witness readback failed after commit", t)
+            }
+            if (updated == null || updated.generation != generation || updated.digestHex != ciphertextSha256Hex) {
+                commitUncertain = true
+                expectedWitnessVersion = null
+                throw UncertainWitnessCommitException("State witness readback verification failed after commit")
+            }
+            expectedWitnessVersion = updated.version
+            lastCommittedGeneration = generation
+        } finally {
+            payload.fill(0)
+        }
+    }
+
+    /**
+     * Audit Codex R9-H01: distinguish absent protected state from unreadable/locked protected state
+     * so recovery logic NEVER treats a transient storage read failure as "not promoted"!
+     */
+    fun loadResult(): BundleLoadResult = try {
+        val loaded = load()
+        if (loaded.appState.isOnboarded || hasExistingEncryptedState()) {
+            BundleLoadResult.Present(loaded)
+        } else {
+            BundleLoadResult.Absent
+        }
+    } catch (t: Throwable) {
+        BundleLoadResult.Unreadable(t)
+    }
+
+    fun load(): PersistedBetaBundle = withFileLock {
+        val witness = readWitnessStrict()
+        val targetFile: File? = when {
+            witness != null && uniqueGenerationFile(witness.generation, witness.digestHex).exists() ->
+                uniqueGenerationFile(witness.generation, witness.digestHex)
+            witness != null && legacyGenerationFile(witness.generation).exists() ->
+                legacyGenerationFile(witness.generation)
+            witness != null && legacyStateFile.exists() -> legacyStateFile
+            witness == null && legacyStateFile.exists() -> legacyStateFile
+            else -> null
+        }
+        if (targetFile == null) {
+            check(witness == null) {
+                "State witness (gen ${witness?.generation}) exists without matching encrypted state file. Failing closed."
+            }
+            expectedWitnessVersion = null
+            lastCommittedGeneration = 0L
+            commitUncertain = false
+            return@withFileLock PersistedBetaBundle()
+        }
+        val key = getOrCreateKey()
+        var plain: ByteArray? = null
+        try {
+            val sealed = targetFile.readBytes()
+            val actualHash = PlatformCrypto.sha256(sealed).toHexLower()
+            plain = PlatformCrypto.aes256GcmDecrypt(key, sealed, namespace.toByteArray(Charsets.UTF_8))
+            val decoded = json.decodeFromString<PersistedBetaBundle>(plain.toString(Charsets.UTF_8))
+            val keepFileName: String
+            if (witness == null) {
+                // Legacy migration from pre-witness gen <= 2 state.enc
+                check(decoded.generation <= 2L) {
+                    "State rollback witness missing for established state (gen ${decoded.generation}); failing closed."
+                }
+                expectedWitnessVersion = null
+                val migratedFile = uniqueGenerationFile(decoded.generation, actualHash)
+                if (!migratedFile.exists()) {
+                    FileOutputStream(migratedFile).use {
+                        it.write(sealed)
+                        it.fd.sync()
+                    }
+                    fsyncDir()
+                }
+                writeWitnessBound(decoded.generation, actualHash)
+                legacyStateFile.delete()
+                keepFileName = migratedFile.name
+            } else {
+                check(decoded.generation == witness.generation) {
+                    "Encrypted state generation mismatch (file gen ${decoded.generation} != witness ${witness.generation}); failing closed."
+                }
+                check(actualHash == witness.digestHex) {
+                    "Encrypted state ciphertext digest mismatch at gen ${decoded.generation}; failing closed."
+                }
+                expectedWitnessVersion = witness.version
+                lastCommittedGeneration = witness.generation
+                keepFileName = targetFile.name
+            }
+            commitUncertain = false
+            // Clean up any abandoned uncommitted generation files from interrupted saves
+            pruneOldGenerationFiles(keepName = keepFileName)
+            decoded
+        } finally {
+            key.fill(0)
+            plain?.fill(0)
+        }
+    }
+
+    /**
+     * Audit R4-H06 / R5-H01 / Neon R5-H02:
+     * 1. Fails closed if `commitUncertain` is set (requires fresh cold `load()`).
+     * 2. Re-reads authoritative Keystore witness UNDER `withFileLock` BEFORE writing any file,
+     *    rejecting stale writers before touching disk!
+     * 3. Writes uniquely named immutable `state.g<nextGen>.<sha16>.enc` (`check(!target.exists())`) & fsyncs
+     *    BEFORE advancing witness CAS so a concurrent/stale writer can NEVER overwrite or delete a committed file!
+     * 4. Preserves candidate file if witness commitment is uncertain; prunes old files ONLY AFTER verified CAS!
+     */
+    fun save(bundle: PersistedBetaBundle): PersistedBetaBundle = withFileLock {
+        check(!commitUncertain) {
+            "Encrypted state writer invalidated after uncertain commit; reopen via load() required."
+        }
+        val liveWitness = readWitnessStrict()
+        val liveGen = liveWitness?.generation ?: 0L
+        val liveVersionMatches = if (liveWitness == null) {
+            expectedWitnessVersion == null && lastCommittedGeneration == 0L
+        } else {
+            liveGen == lastCommittedGeneration &&
+                expectedWitnessVersion != null &&
+                liveWitness.version.contentEquals(expectedWitnessVersion)
+        }
+        check(liveVersionMatches) {
+            "Stale state writer detected under lock (liveGen=$liveGen, cachedGen=$lastCommittedGeneration); failing closed."
+        }
+        if (lastCommittedGeneration > 0L) {
+            check(bundle.generation == lastCommittedGeneration) {
+                "Refusing save from stale bundle generation ${bundle.generation} (committed=$lastCommittedGeneration)"
+            }
+        }
+        val nextGen = if (lastCommittedGeneration == 0L) {
+            maxOf(bundle.generation, 1L) + 1L
+        } else {
+            lastCommittedGeneration + 1L
+        }
+        // Audit R8-M25: bound in-bundle message projection per chat (500 recent + any active pending/quarantined items)
+        // so bundle serialization/encryption stays O(bounded) while canonical history remains in native Coppice SQLite!
+        val compactedConvos = bundle.appState.conversations.map { chat ->
+            if (chat.messages.size <= 500) chat
+            else {
+                val keepActive = chat.messages.filter {
+                    it.fromMe && (it.delivery == BetaDeliveryStatus.QUEUED_OFFLINE ||
+                        it.delivery == BetaDeliveryStatus.SENDING ||
+                        it.delivery == BetaDeliveryStatus.QUARANTINED_REVOKED)
+                }
+                val activeIds = keepActive.map { it.eventIdHex }.toSet()
+                val tail = chat.messages.filterNot { it.eventIdHex in activeIds }.takeLast(500)
+                val merged = (tail + keepActive).sortedBy { it.createdAtMs }
+                chat.copy(messages = merged)
+            }
+        }
+        val nextBundle = bundle.copy(
+            generation = nextGen,
+            appState = bundle.appState.copy(conversations = compactedConvos),
+        )
+        val key = getOrCreateKey()
+        var plain: ByteArray? = null
+        val suffix = PlatformCrypto.randomBytes(8).toHexLower()
+        val tmp = File(dir, "state.g$nextGen.tmp.$suffix")
+        var target: File? = null
+        var renamed = false
+        try {
+            plain = json.encodeToString(nextBundle).toByteArray(Charsets.UTF_8)
+            val sealed = PlatformCrypto.aes256GcmEncrypt(key, plain, namespace.toByteArray(Charsets.UTF_8))
+            val sealedSha = PlatformCrypto.sha256(sealed).toHexLower()
+            val candidateTarget = uniqueGenerationFile(nextGen, sealedSha)
+            check(!candidateTarget.exists()) {
+                "Refusing to overwrite existing immutable generation file ${candidateTarget.name}"
+            }
+            target = candidateTarget
+            FileOutputStream(tmp).use {
+                it.write(sealed)
+                it.fd.sync()
+            }
+            Os.rename(tmp.absolutePath, candidateTarget.absolutePath)
+            renamed = true
+            fsyncDir()
+            // Advance witness CAS ONLY AFTER unique immutable generation file is durable on disk!
+            writeWitnessBound(nextBundle.generation, sealedSha)
+            // Safe to prune superseded generation files & legacy state.enc now that witness points to nextGen
+            pruneOldGenerationFiles(keepName = candidateTarget.name)
+            legacyStateFile.delete()
+            nextBundle
+        } catch (t: Throwable) {
+            tmp.delete()
+            // Audit R5-H01: ONLY delete candidateTarget if witness commit is definitively NOT uncertain AND did not advance!
+            if (renamed && !commitUncertain && lastCommittedGeneration != nextGen) {
+                val postWitness = runCatching { readWitnessStrict() }.getOrNull()
+                val committedByWitness = postWitness != null &&
+                    target != null &&
+                    uniqueGenerationFile(postWitness.generation, postWitness.digestHex).name == target.name
+                if (!committedByWitness) {
+                    target?.delete()
+                }
+            }
+            throw t
+        } finally {
+            key.fill(0)
+            plain?.fill(0)
+        }
+    }
+
+    private fun pruneOldGenerationFiles(keepName: String) {
+        dir.listFiles()?.forEach { f ->
+            if (f.name.startsWith("state.g") && f.name.endsWith(".enc") && f.name != keepName) {
+                f.delete()
+            }
+        }
+    }
+
+    // --- Durable Pending Restore Transaction (Audit R5-H07 / R7-H01 / R7-H03 / R7-M01) ---
+    // Stores full transaction JSON (including >4 KiB Falcon AccountStatement) in an AES-256-GCM encrypted
+    // immutable file (`restore_tx.g<gen>.<sha16>.enc`), keeping ONLY a tiny (<140 B) witness pointer
+    // inside CoppiceKeyStore (strictly below the 4,096-byte SealedKeyStore ceiling!).
+
+    private fun getOrCreateRestoreTxKey(): ByteArray {
+        val existing = restoreTxKeyStore.read(restoreTxKeySlot)
+        if (existing != null) {
+            return try {
+                require(existing.size == 64) { "Corrupted restore-tx key slot" }
+                existing.copyOfRange(32, 64)
+            } finally {
+                existing.fill(0)
+            }
+        }
+        val key = PlatformCrypto.randomBytes(32)
+        check(restoreTxKeyStore.compareExchange(restoreTxKeySlot, null, key)) {
+            key.fill(0)
+            "Failed to seal restore-tx encryption key"
+        }
+        return key
+    }
+
+    private fun restoreTxFile(gen: Long, digestHex: String): File =
+        File(restoreTxDir, "restore_tx.g$gen.${digestHex.take(16)}.enc")
+
+    private fun fsyncDirectory(targetDir: File) {
+        val dfd = Os.open(targetDir.absolutePath, OsConstants.O_RDONLY, 0)
+        try {
+            Os.fsync(dfd)
+        } finally {
+            Os.close(dfd)
+        }
+    }
+
+    /**
+     * Audit Codex R11-H01 / R11-M01:
+     * - Requires non-blank `tx.txId`.
+     * - Enforces exact transaction ownership BEFORE overwriting any existing durable witness:
+     *   if a witness already exists, `expectedExistingTxId` MUST match `current.txId` (zero silent takeover!).
+     * - Throws [UncertainWitnessCommitException] whenever the Keystore CAS outcome is uncertain or
+     *   post-CAS cold readback fails, so callers ALWAYS preserve `stagedNamespace`!
+     */
+    fun savePendingRestoreTransaction(
+        tx: PendingRestoreTransaction,
+        expectedExistingTxId: String? = null,
+    ): PendingRestoreTransaction = withFileLock {
+        require(tx.txId.isNotBlank()) { "Refusing to save restore transaction with blank txId" }
+        savePendingRestoreTransactionUnlocked(tx, expectedExistingTxId, allowLegacyBlankTakeover = false)
+    }
+
+    /**
+     * Audit Codex R11-M01 / Neon R11-L03: explicit one-time migration assigning a stable non-blank `txId`
+     * to any legacy pre-R8 restore transaction so all normal save/clear paths enforce exact `txId` ownership!
+     */
+    fun migrateLegacyRestoreTransactionIdIfNeeded(): PendingRestoreTransaction? = withFileLock {
+        val current = readPendingRestoreTransactionUnlocked() ?: return@withFileLock null
+        if (current.txId.isNotBlank()) return@withFileLock current
+        val migratedId = "legacy-tx-${current.txGeneration}-${current.accountIdHex.take(12).ifBlank { "acct" }}"
+        savePendingRestoreTransactionUnlocked(
+            tx = current.copy(txId = migratedId),
+            expectedExistingTxId = null,
+            allowLegacyBlankTakeover = true,
+        )
+    }
+
+    private fun savePendingRestoreTransactionUnlocked(
+        tx: PendingRestoreTransaction,
+        expectedExistingTxId: String?,
+        allowLegacyBlankTakeover: Boolean,
+    ): PendingRestoreTransaction {
+        restoreTxDir.mkdirs()
+        val key = getOrCreateRestoreTxKey()
+        var plain: ByteArray? = null
+        var tmp: File? = null
+        try {
+            val prevRaw = restoreTxKeyStore.read(restoreTxWitnessSlot)
+            val prevVer = prevRaw?.copyOfRange(0, 32)
+            val prevGen = if (prevRaw != null && prevRaw.size > 32) {
+                prevRaw.copyOfRange(32, prevRaw.size).toString(Charsets.UTF_8).split('|').firstOrNull()?.toLongOrNull() ?: 0L
+            } else 0L
+            prevRaw?.fill(0)
+
+            if (prevVer != null) {
+                val current = readPendingRestoreTransactionUnlocked()
+                    ?: error("Restore transaction witness present but unreadable before save")
+                val allowed = if (current.txId.isBlank()) {
+                    allowLegacyBlankTakeover
+                } else {
+                    // Audit Codex R12-L03: enforce BOTH current.txId == expectedExistingTxId AND tx.txId == expectedExistingTxId!
+                    expectedExistingTxId != null &&
+                        current.txId == expectedExistingTxId &&
+                        tx.txId == expectedExistingTxId
+                }
+                check(allowed) {
+                    "Restore transaction ownership mismatch on save (expected=$expectedExistingTxId, new=${tx.txId}, active=${current.txId})"
+                }
+            } else {
+                check(expectedExistingTxId == null) {
+                    "Restore transaction expected existing txId=$expectedExistingTxId but none exists"
+                }
+            }
+
+            val nextGen = maxOf(prevGen + 1L, tx.txGeneration)
+            val stamped = tx.copy(txGeneration = nextGen)
+            plain = json.encodeToString(stamped).toByteArray(Charsets.UTF_8)
+            val aad = "$restoreTxNamespace|g=$nextGen".toByteArray(Charsets.UTF_8)
+            val sealed = PlatformCrypto.aes256GcmEncrypt(key, plain, aad)
+            val digestHex = PlatformCrypto.sha256(sealed).toHexLower()
+
+            val target = restoreTxFile(nextGen, digestHex)
+            check(!target.exists()) { "Restore transaction file collision: ${target.name}" }
+            tmp = File(restoreTxDir, "restore_tx.tmp.${PlatformCrypto.randomBytes(8).toHexLower()}")
+            FileOutputStream(tmp).use { fos ->
+                fos.write(sealed)
+                fos.fd.sync()
+            }
+            Os.rename(tmp.absolutePath, target.absolutePath)
+            tmp = null
+            fsyncDirectory(restoreTxDir)
+
+            // Tiny (<140 B) witness pointer strictly under CoppiceKeyStore's 4,096-byte ceiling!
+            val witnessBytes = "$nextGen|$digestHex|${stamped.phase.name}".toByteArray(Charsets.UTF_8)
+            val casOk = try {
+                restoreTxKeyStore.compareExchange(restoreTxWitnessSlot, prevVer, witnessBytes)
+            } catch (t: Throwable) {
+                throw UncertainWitnessCommitException("Restore transaction witness CAS outcome uncertain", t)
+            }
+            check(casOk) {
+                "Restore transaction witness CAS conflict"
+            }
+
+            // Cold readback verification BEFORE returning — any failure AFTER CAS succeeded MUST be treated
+            // as UncertainWitnessCommitException so the caller NEVER deletes the committed staged namespace!
+            val readback = try {
+                readPendingRestoreTransactionUnlocked()
+            } catch (t: Throwable) {
+                throw UncertainWitnessCommitException("Restore transaction cold readback failed after witness CAS", t)
+            }
+            if (readback == null || readback.txGeneration != nextGen || readback.accountIdHex != stamped.accountIdHex || readback.txId != stamped.txId) {
+                throw UncertainWitnessCommitException("Restore transaction cold readback mismatch after witness CAS")
+            }
+            restoreTxDir.listFiles()?.forEach { f ->
+                if (f.name.startsWith("restore_tx.g") && f.name.endsWith(".enc") && f.name != target.name) {
+                    f.delete()
+                }
+            }
+            return stamped
+        } finally {
+            tmp?.delete()
+            key.fill(0)
+            plain?.fill(0)
+        }
+    }
+
+    /**
+     * Audit R7-M01: returns `null` ONLY when no pending restore witness exists.
+     * Propagates Keystore-locked or ciphertext-integrity exceptions so `initialize()` fails closed!
+     */
+    fun readPendingRestoreTransaction(): PendingRestoreTransaction? = withFileLock {
+        readPendingRestoreTransactionUnlocked()
+    }
+
+    private fun readPendingRestoreTransactionUnlocked(): PendingRestoreTransaction? {
+        val raw = restoreTxKeyStore.read(restoreTxWitnessSlot) ?: return null
+        val witnessText = try {
+            require(raw.size > 32) { "Corrupted restore-tx witness slot" }
+            raw.copyOfRange(32, raw.size).toString(Charsets.UTF_8)
+        } finally {
+            raw.fill(0)
+        }
+        val parts = witnessText.split('|')
+        require(parts.size >= 2) { "Malformed restore-tx witness" }
+        val gen = parts[0].toLongOrNull() ?: error("Malformed restore-tx generation")
+        val digestHex = parts[1].lowercase()
+        require(Regex("^[0-9a-f]{64}$").matches(digestHex)) { "Malformed restore-tx digest" }
+        val file = restoreTxFile(gen, digestHex)
+        require(file.exists()) { "Missing encrypted restore transaction file (${file.name})" }
+        val sealed = file.readBytes()
+        val actualDigest = PlatformCrypto.sha256(sealed).toHexLower()
+        require(actualDigest == digestHex) { "Restore transaction ciphertext digest mismatch" }
+        val keyRaw = restoreTxKeyStore.read(restoreTxKeySlot) ?: error("Missing restore-tx encryption key")
+        val key = try {
+            require(keyRaw.size == 64) { "Corrupted restore-tx key slot" }
+            keyRaw.copyOfRange(32, 64)
+        } finally {
+            keyRaw.fill(0)
+        }
+        var plain: ByteArray? = null
+        return try {
+            val aad = "$restoreTxNamespace|g=$gen".toByteArray(Charsets.UTF_8)
+            plain = PlatformCrypto.aes256GcmDecrypt(key, sealed, aad)
+            json.decodeFromString<PendingRestoreTransaction>(plain.toString(Charsets.UTF_8))
+        } finally {
+            key.fill(0)
+            plain?.fill(0)
+        }
+    }
+
+    /**
+     * Audit R8-H03 / R8-H04 / Codex R9-H02 / Codex R10-H02:
+     * 1. Requires a non-empty `expectedTxId` proving ownership (zero nullable bypass!).
+     * 2. Reads the current witness & transaction WITHOUT swallowing read failures (fails closed if unreadable!).
+     * 3. Requires exact `current.txId == expectedTxId` match — throws `IllegalStateException` on mismatch!
+     * 4. Uses SDK version-checked `CoppiceKeyStore.delete(slot, expectedVersion)` on ONLY the witness slot
+     *    (keeping the namespace master key intact and functional), verifies `read(witnessSlot) == null`,
+     *    and ONLY THEN deletes ciphertext files!
+     */
+    fun clearPendingRestoreTransaction(expectedTxId: String) = withFileLock {
+        require(expectedTxId.isNotBlank()) { "Refusing to clear restore transaction without owned txId" }
+        val rawWitness = restoreTxKeyStore.read(restoreTxWitnessSlot)
+        if (rawWitness == null) {
+            restoreTxDir.listFiles()?.forEach { f ->
+                if (f.name.startsWith("restore_tx.")) f.delete()
+            }
+            return@withFileLock
+        }
+        val expectedVer = try {
+            require(rawWitness.size >= 32) { "Corrupted restore-tx witness slot" }
+            rawWitness.copyOfRange(0, 32)
+        } finally {
+            rawWitness.fill(0)
+        }
+        // Propagate any read/decryption failure instead of treating unreadable state as null!
+        val current = readPendingRestoreTransactionUnlocked()
+            ?: error("Restore transaction witness present but unreadable during clear")
+        // Audit Codex R11-M01: require exact non-blank txId match (legacy blank txIds migrate via migrateLegacyRestoreTransactionIdIfNeeded).
+        check(current.txId.isNotBlank() && current.txId == expectedTxId) {
+            "Restore transaction ownership mismatch (expected=$expectedTxId, active=${current.txId})"
+        }
+        check(restoreTxKeyStore.delete(restoreTxWitnessSlot, expectedVer)) {
+            "Restore transaction witness version-checked delete conflict"
+        }
+        val postRead = restoreTxKeyStore.read(restoreTxWitnessSlot)
+        if (postRead != null) {
+            postRead.fill(0)
+            error("Restore transaction witness still present after delete")
+        }
+        restoreTxDir.listFiles()?.forEach { f ->
+            if (f.name.startsWith("restore_tx.")) f.delete()
+        }
+    }
+
+    private fun recoverySlotFor(accountIdHex: String): String {
+        val clean = accountIdHex.trim().lowercase()
+        require(Regex("^[0-9a-f]{64}$").matches(clean)) { "Invalid account ID for recovery phrase binding" }
+        return "mnemonic.24words.$clean"
+    }
+
+    /** Audit R4-H08: bind pending recovery phrase strictly to `accountIdHex` and verify readback! */
+    fun savePendingRecoveryWords(accountIdHex: String, words: List<String>) {
+        require(words.size == 24 && Bip39.validate24Words(words)) { "Refusing to seal invalid 24-word mnemonic" }
+        val slot = recoverySlotFor(accountIdHex)
+        val bytes = words.joinToString(" ").toByteArray(Charsets.UTF_8)
+        try {
+            val existing = recoveryKeyStore.read(slot)
+            val expectedVer = existing?.copyOfRange(0, 32)
+            existing?.fill(0)
+            check(recoveryKeyStore.compareExchange(slot, expectedVer, bytes)) {
+                "Failed to seal account-bound pending recovery words"
+            }
+            // Verify immediate cold readback matches before returning
+            val checkWords = readPendingRecoveryWords(accountIdHex)
+            check(checkWords == words) { "Pending recovery words readback verification failed" }
+        } finally {
+            bytes.fill(0)
+        }
+    }
+
+    fun readPendingRecoveryWords(accountIdHex: String): List<String>? {
+        if (!Regex("^[0-9a-f]{64}$").matches(accountIdHex.trim().lowercase())) return null
+        val slot = recoverySlotFor(accountIdHex)
+        val raw = recoveryKeyStore.read(slot) ?: return null
+        return try {
+            if (raw.size <= 32) return null
+            val text = raw.copyOfRange(32, raw.size).toString(Charsets.UTF_8)
+            val words = text.split(' ').filter { it.isNotBlank() }
+            if (words.size == 24 && Bip39.validate24Words(words)) words else null
+        } finally {
+            raw.fill(0)
+        }
+    }
+
+    fun erasePendingRecoveryWords(): Boolean {
+        CoppiceKeyStore.eraseNamespace(appContext, recoveryNamespace)
+        _recoveryKeyStore = CoppiceKeyStore(appContext, recoveryNamespace)
+        return true
+    }
+
+    fun hasPendingRecoveryWords(accountIdHex: String): Boolean {
+        if (!Regex("^[0-9a-f]{64}$").matches(accountIdHex.trim().lowercase())) return false
+        val probe = recoveryKeyStore.read(recoverySlotFor(accountIdHex))
+        return try {
+            probe != null
+        } finally {
+            probe?.fill(0)
+        }
+    }
+
+    private fun backupSubkeysSlotFor(accountIdHex: String): String {
+        val clean = accountIdHex.trim().lowercase()
+        require(Regex("^[0-9a-f]{64}$").matches(clean)) { "Invalid account ID for backup subkey binding" }
+        return "backup.subkeys.$clean"
+    }
+
+    /**
+     * Hardware-sealed storage for derived 32-byte `dirKey` + 32-byte `archiveKey` (64 bytes total),
+     * bound strictly to `accountIdHex`. NEVER stores the 24-word BIP39 root seed.
+     */
+    fun saveBackupSubkeys(accountIdHex: String, dirKey: ByteArray, archiveKey: ByteArray) {
+        require(dirKey.size == 32 && archiveKey.size == 32) { "Backup subkeys must be 32 bytes each" }
+        val slot = backupSubkeysSlotFor(accountIdHex)
+        val combined = ByteArray(64)
+        dirKey.copyInto(combined, 0)
+        archiveKey.copyInto(combined, 32)
+        try {
+            val existing = backupKeysStore.read(slot)
+            val expectedVer = existing?.copyOfRange(0, 32)
+            existing?.fill(0)
+            check(backupKeysStore.compareExchange(slot, expectedVer, combined)) {
+                "Failed to seal account-bound backup subkeys"
+            }
+        } finally {
+            combined.fill(0)
+        }
+    }
+
+    /** Returns `(dirKey32, archiveKey32)` owned by caller (caller MUST zeroize after use!). */
+    fun readBackupSubkeys(accountIdHex: String): Pair<ByteArray, ByteArray>? {
+        if (!Regex("^[0-9a-f]{64}$").matches(accountIdHex.trim().lowercase())) return null
+        val raw = backupKeysStore.read(backupSubkeysSlotFor(accountIdHex)) ?: return null
+        return try {
+            if (raw.size != 32 + 64) return null
+            raw.copyOfRange(32, 64) to raw.copyOfRange(64, 96)
+        } finally {
+            raw.fill(0)
+        }
+    }
+
+    fun eraseBackupSubkeys() {
+        CoppiceKeyStore.eraseNamespace(appContext, backupKeysNamespace)
+        _backupKeysStore = CoppiceKeyStore(appContext, backupKeysNamespace)
+    }
+
+    /**
+     * Audit R4-H07 / R5-H01 / R8-H03 / Neon R9-H01: erase app-state namespaces AND rebuild fresh [CoppiceKeyStore] handles.
+     * - When `preserveRestoreTransaction == true`, keeps `restoreTxNamespace` + `restore_tx.*` intact so a crash
+     *   between wiping locked/corrupted app state and committing the promoted bundle still resumes cleanly!
+     * - When `preserveRecoveryWords == true`, keeps `recoveryNamespace` intact so newly generated 24-word recovery
+     *   phrases on fresh-account reset survive crash recovery!
+     */
+    fun wipeAll(
+        preserveRestoreTransaction: Boolean = false,
+        preserveRecoveryWords: Boolean = false,
+    ) = withFileLock {
+        expectedWitnessVersion = null
+        lastCommittedGeneration = 0L
+        commitUncertain = false
+        CoppiceKeyStore.eraseNamespace(appContext, namespace)
+        CoppiceKeyStore.eraseNamespace(appContext, witnessNamespace)
+        CoppiceKeyStore.eraseNamespace(appContext, backupKeysNamespace)
+        if (!preserveRecoveryWords) {
+            CoppiceKeyStore.eraseNamespace(appContext, recoveryNamespace)
+        }
+        if (!preserveRestoreTransaction) {
+            CoppiceKeyStore.eraseNamespace(appContext, restoreTxNamespace)
+        }
+        refreshKeyStores(
+            includeRestoreTx = !preserveRestoreTransaction,
+            includeRecovery = !preserveRecoveryWords,
+        )
+        legacyStateFile.delete()
+        dir.listFiles()?.forEach { f ->
+            if (f.name.startsWith("state.g")) f.delete()
+        }
+        if (!preserveRestoreTransaction) {
+            restoreTxDir.listFiles()?.forEach { f ->
+                if (f.name.startsWith("restore_tx.")) f.delete()
+            }
+        }
+    }
+}

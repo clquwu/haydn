@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Haydn Security Rule (HAYDN-UNIFIED-PLAN §3, coppice-client Android storage contract):
+  Never include Coppice SQLite databases, WAL/journals, SealedKeyStore files, or
+  the outbox sequence journal in cloud backups or device-to-device transfers.
+  Restoring live sender state causes nonce/rollback hazards; recovery always uses
+  the 24-word seed to authorize a fresh device.
+-->
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="root" path="." />
+        <exclude domain="file" path="." />
+        <exclude domain="database" path="." />
+        <exclude domain="sharedpref" path="." />
+        <exclude domain="external" path="." />
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="root" path="." />
+        <exclude domain="file" path="." />
+        <exclude domain="database" path="." />
+        <exclude domain="sharedpref" path="." />
+        <exclude domain="external" path="." />
+    </device-transfer>
+</data-extraction-rules>

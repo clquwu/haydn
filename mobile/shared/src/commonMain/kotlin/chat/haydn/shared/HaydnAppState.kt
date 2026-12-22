@@ -1,0 +1,294 @@
+package chat.haydn.shared
+
+import kotlinx.serialization.Serializable
+
+const val WAITING_FOR_USERNAME = "Waiting for username to be set"
+const val WAITING_TO_REMOVE_USERNAME = "Waiting to remove username"
+const val CHECKING_USERNAME = "Checking whether you have a public username…"
+
+/**
+ * Complete reactive application state for Haydn Android Beta (pure KMP `commonMain`).
+ * Maps cleanly onto the locked Material 3 Expressive `designSystem` screens AND
+ * future iOS SwiftUI views.
+ */
+@Serializable
+enum class StorageInitState {
+    INITIALIZING,
+    FRESH,
+    READY,
+    LOCKED_OR_CORRUPTED,
+}
+
+@Serializable
+data class HaydnAppState(
+    val storageInitState: StorageInitState = StorageInitState.INITIALIZING,
+    val hasPendingRestore: Boolean = false,
+    val isOnboarded: Boolean = false,
+    val meName: String = "",
+    val meHandle: String = "",
+    /** True ONLY after the user explicitly opts in to publish their exact-match handle. */
+    val publicHandlePublished: Boolean = false,
+    /** Audit Codex R11-H04 / R12-H04: exact operator origins where our public handle is published, pending publish, pending removal, or unknown (post-restore). */
+    val publishedHandleOrigins: List<String> = emptyList(),
+    val pendingHandlePublishOrigins: List<String> = emptyList(),
+    val pendingHandleUnpublishOrigins: List<String> = emptyList(),
+    val handleDiscoveryUnknown: Boolean = false,
+    val meAccountIdHex: String = "",
+    val meDeviceIdHex: String = "",
+    val wordsSaved: Boolean = false,
+    val showProgressiveRecoveryNudge: Boolean = false,
+    val twoWayExchangesCompleted: Int = 0,
+    val relayUrls: List<String> = listOf("http://127.0.0.1:8787"),
+    val relayConnected: Boolean = false,
+    val relayOperatorLabel: String = "Not connected to a server yet",
+    val relayAttestationStatus: RelayAttestationStatus = RelayAttestationStatus.UNKNOWN,
+    val relayAttestationSummary: String = "",
+    val pinnedTeeMeasurements: List<String> = emptyList(),
+    /** Optional SOCKS5 proxy (`host:port`, e.g. `127.0.0.1:9050` for Tor/Orbot). Fail-closed when set! */
+    val socks5ProxyAddress: String = "",
+    /** Optional 2-hop OHTTP gateway origin URL (e.g. `https://gateway.haydn.example`). Fail-closed when set! */
+    val ohttpGatewayUrl: String = "",
+    val hideIpFromContacts: Boolean = true,
+    val genericLockscreenAlerts: Boolean = true,
+    val showChatPrivacyBanner: Boolean = true,
+    val messageBackupEnabled: Boolean = true,
+    val readReceiptsEnabled: Boolean = false,
+    val appLockEnabled: Boolean = false,
+    val passkeyEnabled: Boolean = false,
+    val passkeyLabel: String = "",
+    val passkeyPublicKeyHex: String = "",
+    val conversations: List<BetaConversation> = emptyList(),
+    val activeConversationId: String? = null,
+    val pendingRequests: List<PendingInviteRequest> = emptyList(),
+    val pendingHandleRequests: List<PendingHandleRequest> = emptyList(),
+    val activeInviteCode: String? = null,
+    val activeInviteLink: String? = null,
+    val linkedDevices: List<LinkedDeviceInfo> = emptyList(),
+    val activeDeviceLinkSession: DeviceLinkSession? = null,
+    val spaceHubUrls: List<String> = listOf("http://127.0.0.1:8788"),
+    val spaces: List<BetaSpace> = emptyList(),
+    val activeSpaceId: String? = null,
+    val activeSpaceChannelId: String? = null,
+    val favoriteGifs: List<GifSearchItem> = emptyList(),
+    val lastSyncLabel: String = "Ready",
+    val lastError: String? = null,
+    /**
+     * Honesty flag (`AGENTS.md` §2.3): true ONLY when the active conversation is backed
+     * by real `coppice-client` post-quantum keys & transport.
+     */
+    val realCoppiceEncryptionActive: Boolean = false,
+) {
+    // Audit H-09: never silently redirect sends to an arbitrary first conversation when activeConversationId is unset/stale!
+    val activeConversation: BetaConversation?
+        get() = activeConversationId?.let { id -> conversations.firstOrNull { it.id == id } }
+
+    private val awaitingRemoval: Boolean
+        get() = pendingHandleUnpublishOrigins.isNotEmpty() || (!publicHandlePublished && publishedHandleOrigins.isNotEmpty())
+
+    // A partial confirmation must not hide an outstanding change or suggest the account is private.
+    fun usernameStatus(inSettings: Boolean = false): String = when {
+        pendingHandlePublishOrigins.isNotEmpty() -> WAITING_FOR_USERNAME
+        awaitingRemoval -> WAITING_TO_REMOVE_USERNAME
+        publicHandlePublished && meHandle.isNotBlank() ->
+            if (inSettings) "Active: @$meHandle" else "@$meHandle · Public username"
+        handleDiscoveryUnknown || publicHandlePublished -> CHECKING_USERNAME
+        else -> if (inSettings) "No public username" else "Invite only · No public username"
+    }
+
+    fun searchVisibleMessages(query: String): List<LocalSearchHit> {
+        val needle = query.trim().lowercase()
+        if (needle.isEmpty()) return emptyList()
+        val hits = mutableListOf<LocalSearchHit>()
+        for (chat in conversations) {
+            if (chat.isLocked) continue
+            for (msg in chat.messages) {
+                if (msg.hiddenLocally) continue
+                val text = msg.text ?: msg.voiceCaption ?: msg.fileName ?: continue
+                if (text.lowercase().contains(needle)) {
+                    hits.add(
+                        LocalSearchHit(
+                            conversationId = chat.id,
+                            conversationTitle = chat.title,
+                            messageId = msg.eventIdHex,
+                            snippet = text.take(120),
+                            timeLabel = msg.timeLabel,
+                        ),
+                    )
+                }
+            }
+        }
+        return hits
+    }
+
+    /** Plain-language "Who can see what?" rows reflecting actual active settings. */
+    fun privacyTransparencyRows(): List<PrivacyObserverRow> = listOf(
+        PrivacyObserverRow(
+            observer = "Message content & voice notes",
+            visibility = if (realCoppiceEncryptionActive) {
+                "Only the people in each chat can read your messages and listen to voice notes."
+            } else {
+                "Preview only. Connect to a server to start private encrypted chats."
+            },
+        ),
+        PrivacyObserverRow(
+            observer = "Servers that deliver your messages",
+            visibility = (if (realCoppiceEncryptionActive) {
+                "These servers can’t read your chat messages, display names on invites, or contact requests sent by invite or username. Messages and media are padded to fixed sizes, and enrollment mailboxes use unlinkable tokens. "
+            } else {
+                "Preview messages aren’t encrypted. "
+            }) + (when {
+                socks5ProxyAddress.isNotBlank() ->
+                    "Your IP address is routed through your SOCKS5 proxy. Servers can still see account and device IDs on signed requests, group registration, and message timing."
+                OhttpRoutingPolicy.isAutoTwoHopActive(relayUrls, ohttpGatewayUrl) ->
+                    "Your IP address is hidden from the destination server via 2-hop OHTTP routing across your servers. Servers can still see account and device IDs on signed requests, group registration, and message timing."
+                else ->
+                    "Servers can still see your IP address on a single-server connection (add a second HTTPS server for automatic 2-hop OHTTP IP hiding, or set a Tor/SOCKS5 proxy), account and device IDs on signed requests, group registration, and message timing."
+            }),
+        ),
+        PrivacyObserverRow(
+            observer = "Your IP address with contacts",
+            visibility = if (hideIpFromContacts) {
+                "Hidden from contacts. Files, voice notes, 1:1 audio/video calls, and group audio calls go through a server. If no call server is available, calls stop instead of exposing your IP."
+            } else {
+                "Contacts may see your IP address when direct file or call connections are used."
+            },
+        ),
+        PrivacyObserverRow(
+            observer = "Finding you by username",
+            visibility = buildList {
+                if (pendingHandlePublishOrigins.isNotEmpty()) {
+                    add("$WAITING_FOR_USERNAME. People may already be able to find you.")
+                }
+                if (awaitingRemoval) {
+                    add("$WAITING_TO_REMOVE_USERNAME. People may still be able to find you.")
+                }
+                if (publicHandlePublished && meHandle.isNotBlank()) {
+                    add("Published (@$meHandle). People can request a chat if they type your exact username.")
+                }
+            }.joinToString(" ").ifEmpty {
+                if (handleDiscoveryUnknown || publicHandlePublished) CHECKING_USERNAME
+                else "Off. People need a private invite link to start a chat."
+            },
+        ),
+        PrivacyObserverRow(
+            observer = "Lock screen & Android backups",
+            visibility = "Notifications hide names and messages while locked. Android leaves your keys and chats out of cloud backups and transfers to other devices.",
+        ),
+        PrivacyObserverRow(
+            observer = "Message history backup",
+            visibility = if (messageBackupEnabled) {
+                if (realCoppiceEncryptionActive) {
+                    "On by default. Chat history is encrypted on this device into fixed-size chunks before saving to your relay so your 24 recovery words restore your chats."
+                } else {
+                    "Message backup is on."
+                }
+            } else {
+                "Off. Your 24 recovery words restore your account and contacts, not old messages."
+            },
+        ),
+        PrivacyObserverRow(
+            observer = "Hiding & disappearing messages",
+            visibility = "“Hide on this phone” only hides the message here. Others can still see it. Disappearing message timers are coming in a future update.",
+        ),
+    )
+}
+
+@Serializable
+data class BetaConversation(
+    val id: String,
+    val coppiceGroupIdHex: String,
+    val title: String,
+    val peerAccountIdHex: String,
+    val isGroup: Boolean = false,
+    val memberNames: List<String> = emptyList(),
+    val trustStatus: BetaTrustStatus = BetaTrustStatus.UNVERIFIED,
+    val verifiedDateLabel: String = "",
+    val safetyCode: String = "",
+    val unreadCount: Int = 0,
+    val isLocked: Boolean = false,
+    val isReadOnlyArchive: Boolean = false,
+    val archiveDividerNote: String? = null,
+    val isLocalCoppiceBacked: Boolean = false,
+    /** Audit Codex R11-L07: computed atomically inside publishUiState() under stateMutex. */
+    val hasOlderMessages: Boolean = false,
+    val messages: List<BetaMessage> = emptyList(),
+)
+
+@Serializable
+enum class BetaTrustStatus {
+    UNVERIFIED,
+    VERIFIED,
+    KEY_CHANGED,
+}
+
+@Serializable
+data class BetaMessage(
+    val eventIdHex: String,
+    val coppiceMessageIdHex: String? = null,
+    /** Audit Codex R10-M11: native Coppice SQLite message cursor for exact older-history paging. */
+    val coppiceCursor: Long? = null,
+    val outboxSequence: Long? = null,
+    val fromMe: Boolean,
+    val senderName: String?,
+    val text: String? = null,
+    val replyToEventIdHex: String? = null,
+    val replyPreviewText: String? = null,
+    val reactions: Map<String, String> = emptyMap(),
+    val voiceDurationMs: Int? = null,
+    val voiceObjectIdHex: String? = null,
+    val voiceKeyHex: String? = null,
+    val voiceSha256Hex: String? = null,
+    val voiceLocalPath: String? = null,
+    val voiceCaption: String? = null,
+    val fileName: String? = null,
+    val fileMimeType: String? = null,
+    val fileSizeLabel: String? = null,
+    val fileObjectIdHex: String? = null,
+    val fileKeyHex: String? = null,
+    val fileSha256Hex: String? = null,
+    /** Audit R7-M20: authenticated mirror operator URLs carried inside encrypted event ref. */
+    val mediaMirrors: List<String> = emptyList(),
+    /** Audit R7-M17: distinguishes pre-enrollment relay-visible handle introductions from Coppice E2EE chat messages. */
+    val isPreEnrollmentPlaintextIntro: Boolean = false,
+    val createdAtMs: Long,
+    val timeLabel: String,
+    val delivery: BetaDeliveryStatus? = null,
+    val hiddenLocally: Boolean = false,
+)
+
+@Serializable
+enum class BetaDeliveryStatus {
+    QUEUED_OFFLINE,
+    SENDING,
+    SENT_TO_RELAY,
+    DELIVERED_TO_DEVICE,
+    QUARANTINED_REVOKED,
+    FAILED,
+}
+
+data class LocalSearchHit(
+    val conversationId: String,
+    val conversationTitle: String,
+    val messageId: String,
+    val snippet: String,
+    val timeLabel: String,
+)
+
+/** Audit Codex R11-M10: explicit resumable search result distinguishing exhaustive vs partial scan. */
+data class LocalSearchResult(
+    val hits: List<LocalSearchHit>,
+    val truncated: Boolean = false,
+    val nextResumeCursors: Map<String, Long> = emptyMap(),
+)
+
+/** Audit Codex R11-M06: distinguishes uncertain durable outbox commit from ordinary pre-commit rejection. */
+class UncertainAdmissionException(
+    val eventIdHex: String,
+    message: String,
+    cause: Throwable? = null,
+) : IllegalStateException(message, cause)
+
+data class PrivacyObserverRow(
+    val observer: String,
+    val visibility: String,
+)

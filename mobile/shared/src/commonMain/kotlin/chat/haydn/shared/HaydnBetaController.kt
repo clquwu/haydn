@@ -1,0 +1,290 @@
+package chat.haydn.shared
+
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+
+/**
+ * Shared KMP controller interface for all Haydn Beta user actions:
+ * - Invitation-first onboarding, single-use invites, optional exact-match public handles
+ * - Post-quantum 1:1 DMs & small managed groups
+ * - Voice notes, encrypted file attachments (with EXIF strip & SHA-256 verification), reactions, replies
+ * - End-to-end encrypted WebRTC + TURN voice/video calls (strict RELAY_ONLY when IP hiding is on)
+ * - Progressive recovery (isolated Keystore slot wiped on confirm), safety-code verification, local search
+ */
+interface HaydnBetaController {
+    val state: StateFlow<HaydnAppState>
+    val activeCall: StateFlow<ActiveCallState>
+
+    suspend fun initialize()
+
+    suspend fun completeOnboarding(
+        displayName: String,
+        restoreWords: List<String>? = null,
+        inviteToken: String? = null,
+        introText: String? = null,
+        relayUrls: List<String>? = null,
+        revokeOtherDevicesOnRestore: Boolean = false,
+        forceResetCorruptedStorage: Boolean = false,
+        publicUsername: String? = null,
+    ): Result<Unit>
+
+    /** Changes the name for future invites and requests. Public username updates remain explicit. */
+    suspend fun updateDisplayName(newName: String): Result<Unit>
+    suspend fun updateRelayUrls(urls: List<String>): Result<Unit>
+    suspend fun updateNetworkPrivacyConfig(
+        socks5ProxyAddress: String? = null,
+        ohttpGatewayUrl: String? = null,
+        pinnedTeeMeasurements: List<String>? = null,
+    ): Result<Unit> = Result.success(Unit)
+    suspend fun updatePrivacySettings(
+        hideIpFromContacts: Boolean? = null,
+        genericLockscreenAlerts: Boolean? = null,
+        readReceiptsEnabled: Boolean? = null,
+        showChatPrivacyBanner: Boolean? = null,
+    )
+    suspend fun setAppLockEnabled(enabled: Boolean): Result<Unit> = Result.success(Unit)
+    suspend fun setPasskeyAuthConfig(
+        enabled: Boolean,
+        label: String = "",
+        publicKeyHex: String = "",
+    ): Result<Unit> = Result.success(Unit)
+
+    // Single-use private invitations
+    suspend fun generateSingleUseInvite(): Result<Pair<String, String>>
+    suspend fun previewInvite(token: String): Result<InvitePreview?>
+    suspend fun reserveInvite(token: String, introText: String): Result<Boolean>
+    suspend fun acceptContactRequest(request: PendingInviteRequest): Result<String>
+    suspend fun declineContactRequest(token: String): Result<Unit>
+
+    // Optional exact-match public handles (opt-in, Falcon RequestProof authenticated)
+    suspend fun publishExactHandle(rawHandle: String): Result<String>
+    suspend fun unpublishExactHandle(): Result<Unit>
+    suspend fun lookupExactHandle(rawHandle: String): Result<ExactHandleLookup?>
+    suspend fun sendHandleContactRequest(rawHandle: String, introText: String): Result<Boolean>
+    suspend fun decideHandleRequest(
+        request: PendingHandleRequest,
+        accept: Boolean,
+        blockSender: Boolean = false,
+    ): Result<String?>
+
+    // Conversations, small groups & messaging
+    suspend fun selectConversation(conversationId: String)
+    /** Audit R7-M19: track whether a thread screen is actually visible in foreground (separate from activeConversationId). */
+    fun setForegroundThread(conversationId: String?)
+    suspend fun createSmallGroup(title: String, memberConversationIds: List<String>): Result<String>
+    suspend fun sendText(conversationId: String, body: String, replyToEventIdHex: String? = null): Result<Unit>
+    suspend fun sendReaction(conversationId: String, targetEventIdHex: String, emoji: String?): Result<Unit>
+    suspend fun sendVoiceNote(
+        conversationId: String,
+        audioBytes: ByteArray,
+        durationMs: Int,
+        waveform: List<Int>,
+        caption: String? = null,
+    ): Result<Unit>
+    suspend fun sendFile(
+        conversationId: String,
+        displayName: String,
+        mimeType: String,
+        rawBytes: ByteArray,
+    ): Result<Unit>
+
+    /** Download, verify mandatory SHA-256 commitment, and AES-256-GCM decrypt a received encrypted media blob. */
+    suspend fun downloadAndDecryptMedia(
+        groupIdHex: String,
+        objectIdHex: String,
+        keyHex: String,
+        expectedSha256Hex: String,
+        mirrorOperators: List<String> = emptyList(),
+    ): Result<ByteArray>
+
+    /** Search or fetch trending GIFs strictly via the configured Haydn relay (zero direct third-party calls). */
+    suspend fun searchGifs(query: String, limit: Int = 20): Result<List<GifSearchItem>> =
+        Result.success(emptyList())
+
+    /** Search or fetch trending GIFs including relay provider metadata (e.g. `"local"` offline test mode). */
+    suspend fun searchGifsPage(query: String, limit: Int = 20): Result<GifSearchResponse> =
+        searchGifs(query, limit).map { GifSearchResponse(items = it) }
+
+    /** Fetch a relay-proxied GIF binary strictly from `/v1/gifs/...` on the configured relay origin. */
+    suspend fun downloadRelayGif(pathOrUrl: String): Result<ByteArray> =
+        Result.failure(UnsupportedOperationException("GIF proxy unavailable"))
+
+    /** Add or remove a GIF from local favorites. Returns true when now favorited. */
+    suspend fun toggleFavoriteGif(gif: GifSearchItem): Result<Boolean> =
+        Result.success(false)
+
+    // WebRTC + TURN encrypted voice/video calls (1:1 audio+video; group audio-only)
+    val webRtcEglContext: Any? get() = null
+    fun attachLocalVideoSink(sink: Any?) = Unit
+    fun attachRemoteVideoSink(sink: Any?) = Unit
+    suspend fun startCall(conversationId: String, video: Boolean): Result<ActiveCallState>
+    suspend fun answerIncomingCall(withVideo: Boolean): Result<ActiveCallState>
+    suspend fun endActiveCall(reason: String = "hangup")
+    fun toggleCallMute()
+    fun toggleCallSpeaker()
+    fun toggleCallVideo()
+    fun toggleCallCamera()
+
+    // Trust, recovery, history & lifecycle
+    suspend fun readPendingRecoveryWords(): List<String>
+    suspend fun confirmRecoveryWordsSaved()
+    suspend fun hideMessageLocally(conversationId: String, eventIdHex: String)
+    /** Audit Codex R9-M12: bounded older-history paging from canonical native Coppice SQLite (respecting local hiding). */
+    suspend fun loadOlderMessages(conversationId: String, pageLimit: Int = 32): Result<Int> = Result.success(0)
+    /** Audit Codex R9-M12: bounded local search hydrated across canonical native history when compacted. */
+    suspend fun searchLocalHistory(query: String): List<LocalSearchHit> = state.value.searchVisibleMessages(query)
+    /** Audit Codex R11-M10: resumable canonical history search reporting exact truncation status & resume cursors. */
+    suspend fun searchLocalHistoryPaged(
+        query: String,
+        resumeCursors: Map<String, Long> = emptyMap(),
+        maxPagesPerConversation: Int = 64,
+    ): LocalSearchResult = LocalSearchResult(hits = searchLocalHistory(query), truncated = false)
+    /** Audit Codex R11-M10: hydrate older canonical history until [eventIdHex] is loaded in [conversationId] (for search jump). */
+    suspend fun ensureMessageLoadedInThread(conversationId: String, eventIdHex: String): Result<Boolean> = Result.success(true)
+    /** Audit Codex R11-M06: cold-reload protected state and report whether an uncertain send eventId was committed. */
+    suspend fun reconcileUncertainSendEvent(conversationId: String, eventIdHex: String): Result<Boolean> = Result.success(false)
+    suspend fun markContactVerified(conversationId: String)
+    suspend fun startReplacementChat(oldConversationId: String): Result<String>
+    suspend fun syncNow(): Result<Unit>
+    suspend fun runP0DeviceSelfTest(): P0SelfTestReport
+
+    // Layer 1: Password-encrypted & Passkey-PRF `.haydn-backup` identity key export/import
+    suspend fun exportEncryptedKeyBackup(
+        passphrase: CharArray,
+        explicitWords: List<String>? = null,
+    ): Result<String> = Result.failure(UnsupportedOperationException())
+
+    suspend fun exportEncryptedKeyBackupWithPasskey(
+        prfDeriver: HaydnKeyBackup.PasskeyPrfKeyDeriver,
+        explicitWords: List<String>? = null,
+    ): Result<String> = Result.failure(UnsupportedOperationException())
+
+    suspend fun importEncryptedKeyBackup(
+        rawBackupJson: String,
+        passphrase: CharArray,
+    ): Result<HaydnKeyBackup.DecryptedKeyBackup> = Result.failure(UnsupportedOperationException())
+
+    suspend fun importEncryptedKeyBackupWithPasskey(
+        rawBackupJson: String,
+        prfDeriver: HaydnKeyBackup.PasskeyPrfKeyDeriver,
+    ): Result<HaydnKeyBackup.DecryptedKeyBackup> = Result.failure(UnsupportedOperationException())
+
+    // Layer 2: Zero-knowledge encrypted recovery directory
+    suspend fun syncRecoveryDirectoryNow(): Result<Unit> = Result.success(Unit)
+
+    // Layer 3: Opt-in encrypted message archive (OFF by default)
+    suspend fun setMessageBackupEnabled(enabled: Boolean): Result<Unit> = Result.success(Unit)
+    suspend fun backupMessageArchiveNow(): Result<Int> = Result.success(0)
+
+    // Seed-free multi-device & browser linking (AGENTS.md §2.6 — 24-word seed NEVER leaves the phone!)
+    suspend fun startDeviceLinkSession(): Result<DeviceLinkSession> =
+        Result.failure(UnsupportedOperationException("Not supported on this platform"))
+    suspend fun pollDeviceLinkSession(): Result<CompanionLinkRequest?> = Result.success(null)
+    suspend fun approveDeviceLinkRequest(recoveryWords: List<String>? = null): Result<LinkedDeviceInfo> =
+        Result.failure(UnsupportedOperationException("Not supported on this platform"))
+    suspend fun cancelDeviceLinkSession() = Unit
+    suspend fun revokeLinkedDevice(deviceIdHex: String, recoveryWords: List<String>? = null): Result<Unit> =
+        Result.failure(UnsupportedOperationException("Not supported on this platform"))
+
+    // Zero-SPOF Multi-Hub Spaces (Quilibrium control plane + federated haydn-space-node hubs)
+    val activeSpaceVoice: StateFlow<ActiveSpaceVoiceState?> get() = MutableStateFlow(null)
+    suspend fun setSpaceHubUrls(urls: List<String>): Result<Unit> = Result.success(Unit)
+    suspend fun createSpace(name: String, description: String = ""): Result<BetaSpace> =
+        Result.failure(UnsupportedOperationException("Not supported on this platform"))
+    suspend fun joinSpace(spaceId: String, inviteCode: String, hubUrl: String? = null): Result<BetaSpace> =
+        Result.failure(UnsupportedOperationException("Not supported on this platform"))
+    suspend fun selectSpaceChannel(spaceId: String, channelId: String): Result<Unit> = Result.success(Unit)
+    suspend fun sendSpaceMessage(
+        spaceId: String,
+        channelId: String,
+        body: String,
+        replyToEventId: String? = null,
+    ): Result<SpaceMessageInfo> =
+        Result.failure(UnsupportedOperationException("Not supported on this platform"))
+    suspend fun loadOlderSpaceMessages(spaceId: String, channelId: String, beforeSeq: Long, limit: Int = 50): Result<Int> =
+        Result.success(0)
+    suspend fun editSpaceMessage(spaceId: String, channelId: String, eventId: String, newBody: String): Result<SpaceMessageInfo> =
+        Result.failure(UnsupportedOperationException("Not supported on this platform"))
+    suspend fun deleteSpaceMessage(spaceId: String, channelId: String, eventId: String): Result<SpaceMessageInfo> =
+        Result.failure(UnsupportedOperationException("Not supported on this platform"))
+    suspend fun toggleSpaceMessagePin(spaceId: String, channelId: String, eventId: String, pinned: Boolean): Result<SpaceMessageInfo> =
+        Result.failure(UnsupportedOperationException("Not supported on this platform"))
+    suspend fun fetchSpacePinnedMessages(spaceId: String, channelId: String): Result<List<SpaceMessageInfo>> =
+        Result.success(emptyList())
+    suspend fun toggleSpaceMessageReaction(spaceId: String, channelId: String, eventId: String, emoji: String): Result<SpaceMessageInfo> =
+        Result.failure(UnsupportedOperationException("Not supported on this platform"))
+    suspend fun createSpaceChannel(
+        spaceId: String,
+        channelId: String,
+        name: String,
+        topic: String,
+        kind: SpaceChannelKind,
+        privacyTier: SpaceChannelPrivacyTier,
+    ): Result<SpaceManifestInfo> = Result.failure(UnsupportedOperationException("Not supported on this platform"))
+    suspend fun updateSpaceChannel(
+        spaceId: String,
+        channelId: String,
+        name: String? = null,
+        topic: String? = null,
+        slowModeSecs: Int? = null,
+    ): Result<SpaceManifestInfo> = Result.failure(UnsupportedOperationException("Not supported on this platform"))
+    suspend fun deleteSpaceChannel(spaceId: String, channelId: String): Result<SpaceManifestInfo> =
+        Result.failure(UnsupportedOperationException("Not supported on this platform"))
+    suspend fun searchSpaceChannel(spaceId: String, channelId: String, query: String): Result<List<SpaceMessageInfo>> =
+        Result.success(emptyList())
+    suspend fun refreshSpacesAndDigests(): Result<Unit> = Result.success(Unit)
+    suspend fun rotateSpaceInviteCode(spaceId: String): Result<SpaceManifestInfo> =
+        Result.failure(UnsupportedOperationException("Not supported on this platform"))
+    suspend fun streamForegroundSpaceChannel(spaceId: String, channelId: String) = Unit
+    suspend fun spaceMembers(spaceId: String, cursor: Int): Result<SpaceMembersPage> =
+        Result.failure(UnsupportedOperationException("Not supported on this platform"))
+    suspend fun upsertSpaceRole(spaceId: String, role: SpaceRoleInfo): Result<SpaceManifestInfo> =
+        Result.failure(UnsupportedOperationException("Not supported on this platform"))
+    suspend fun assignSpaceMemberRoles(spaceId: String, targetAccountIdHex: String, roleIds: List<String>): Result<SpaceManifestInfo> =
+        Result.failure(UnsupportedOperationException("Not supported on this platform"))
+    suspend fun kickSpaceMember(spaceId: String, accountIdHex: String): Result<Unit> =
+        Result.failure(UnsupportedOperationException("Not supported on this platform"))
+    suspend fun banSpaceMember(spaceId: String, accountIdHex: String): Result<Unit> =
+        Result.failure(UnsupportedOperationException("Not supported on this platform"))
+    suspend fun unbanSpaceMember(spaceId: String, accountIdHex: String): Result<Unit> =
+        Result.failure(UnsupportedOperationException("Not supported on this platform"))
+    suspend fun leaveSpace(spaceId: String): Result<Unit> =
+        Result.failure(UnsupportedOperationException("Not supported on this platform"))
+    suspend fun transferSpaceOwner(spaceId: String, newOwnerAccountIdHex: String): Result<SpaceManifestInfo> =
+        Result.failure(UnsupportedOperationException("Not supported on this platform"))
+    // Phase 2: Live Audio-Only Voice Channels (strictly zero video on hosted Spaces)
+    suspend fun joinSpaceVoice(spaceId: String, channelId: String, channelName: String): Result<Unit> =
+        Result.failure(UnsupportedOperationException("Not supported on this platform"))
+    suspend fun leaveSpaceVoice() = Unit
+    fun toggleSpaceVoiceMute() = Unit
+    fun toggleSpaceVoiceSpeaker() = Unit
+    suspend fun refreshSpaceVoice(spaceId: String): Result<SpaceVoiceSnapshot> =
+        Result.success(SpaceVoiceSnapshot(spaceId))
+    // Phase 7: Large Audio Stages (Speaker/Listener, Hand-Raise, Mod Mute) & Quilibrium Manifest Anchor
+    fun raiseSpaceVoiceHand(raised: Boolean) = Unit
+    suspend fun setSpaceVoiceRole(
+        spaceId: String,
+        channelId: String,
+        targetAccountIdHex: String,
+        role: VoiceStageRole,
+    ): Result<Unit> = Result.failure(UnsupportedOperationException("Not supported on this platform"))
+    suspend fun modMuteSpaceVoice(
+        spaceId: String,
+        channelId: String,
+        targetAccountIdHex: String,
+        muted: Boolean,
+    ): Result<Unit> = Result.failure(UnsupportedOperationException("Not supported on this platform"))
+    suspend fun refreshSpaceAnchor(spaceId: String): Result<SpaceAnchorStatusInfo> =
+        Result.failure(UnsupportedOperationException("Not supported on this platform"))
+    suspend fun publishSpaceManifestAnchor(spaceId: String): Result<SpaceManifestAnchorInfo> =
+        Result.failure(UnsupportedOperationException("Not supported on this platform"))
+    // Phase 3: Real Coppice PQ E2EE backing for PrivateVault channels
+    suspend fun activateSpacePrivateVault(
+        spaceId: String,
+        channelId: String,
+        memberConversationIds: List<String> = emptyList(),
+    ): Result<String> = Result.failure(UnsupportedOperationException("Not supported on this platform"))
+    // Phase 5: Zero-SPOF Standby Hub Replication
+    suspend fun replicateSpaceToBackupHubs(spaceId: String): Result<Int> =
+        Result.success(0)
+}

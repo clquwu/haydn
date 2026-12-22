@@ -1,0 +1,30 @@
+# Gradle & Android
+.gradle/
+**/build/
+local.properties
+*.iml
+.idea/
+captures/
+*.apk
+*.aab
+
+# Rust / Cargo & Built Native Libs
+target/
+**/*.rs.bk
+mobile/shared/src/androidMain/jniLibs/
+
+# Node / Web
+node_modules/
+dist/
+.vite/
+
+# OS & Secrets
+.DS_Store
+Thumbs.db
+.env
+.env.*
+*.keystore
+*.jks
+keys.yml
+/mobile/.kotlin/errors
+/mobile/designSystem/src/test/snapshots/images

@@ -1,0 +1,294 @@
+package chat.haydn.shared
+
+import kotlinx.serialization.SerialName
+import kotlinx.serialization.Serializable
+
+/**
+ * Ephemeral TURN REST credentials issued by a Haydn operator (`GET /v1/turn/credentials`).
+ * Contains zero user account identifiers.
+ */
+@Serializable
+data class TurnCredentials(
+    val urls: List<String>,
+    val username: String,
+    val credential: String,
+    @SerialName("ttl_seconds") val ttlSeconds: Long,
+)
+
+enum class CallPhase {
+    IDLE,
+    OUTGOING_RINGING,
+    INCOMING_RINGING,
+    CONNECTING,
+    ACTIVE,
+    ENDED,
+}
+
+enum class IceTransportMode {
+    /** Strictly TURN relay candidates only — zero direct-IP fallback (`Hide my IP from contacts` ON). */
+    RELAY_ONLY,
+    /** Direct P2P with TURN relay fallback. */
+    DIRECT_WITH_TURN_FALLBACK,
+}
+
+data class ActiveCallState(
+    val callIdHex: String = "",
+    val conversationId: String = "",
+    val peerName: String = "",
+    val phase: CallPhase = CallPhase.IDLE,
+    val isGroupCall: Boolean = false,
+    val groupParticipants: List<String> = emptyList(),
+    val callerAccountIdHex: String = "",
+    val videoEnabled: Boolean = false,
+    val muted: Boolean = false,
+    val speakerOn: Boolean = false,
+    val frontCamera: Boolean = true,
+    val liveMediaActive: Boolean = false,
+    val iceMode: IceTransportMode = IceTransportMode.RELAY_ONLY,
+    val turnServerLabel: String = "",
+    val turnServers: List<TurnCredentials> = emptyList(),
+    val remoteOfferSdp: String? = null,
+    val startedAtMs: Long? = null,
+    val endReason: String? = null,
+)
+
+/**
+ * Pure KMP WebRTC + TURN call state machine and strict IP-privacy ICE candidate filter.
+ * Enforces `AGENTS.md` §2.5: NEVER silently fall back from TURN-only protected routing to direct IP!
+ */
+class CallStateMachine {
+    private var current = ActiveCallState()
+
+    val state: ActiveCallState get() = current
+
+    /**
+     * Filter an ICE candidate string according to [IceTransportMode].
+     * When [IceTransportMode.RELAY_ONLY] is active, ONLY `typ relay` candidates pass —
+     * `typ host`, `typ srflx`, and `typ prflx` are strictly dropped to prevent IP leakage.
+     */
+    fun allowIceCandidate(candidate: String, mode: IceTransportMode = current.iceMode): Boolean {
+        val trimmed = candidate.trim()
+        if (trimmed.isEmpty()) return false
+        return when (mode) {
+            IceTransportMode.DIRECT_WITH_TURN_FALLBACK -> true
+            IceTransportMode.RELAY_ONLY -> {
+                val tokens = trimmed.lowercase().split(Regex("\\s+"))
+                val typIndex = tokens.indexOf("typ")
+                typIndex >= 0 && tokens.getOrNull(typIndex + 1) == "relay"
+            }
+        }
+    }
+
+    /**
+     * Start an outgoing voice or video call using all healthy operator TURN servers.
+     * Fails closed if [hideIpFromContacts] is true and no TURN server credentials are available!
+     */
+    fun startOutgoing(
+        callIdHex: String,
+        conversationId: String,
+        peerName: String,
+        video: Boolean,
+        hideIpFromContacts: Boolean,
+        turn: TurnCredentials?,
+    ): Result<ActiveCallState> = startOutgoingMultiTurn(
+        callIdHex = callIdHex,
+        conversationId = conversationId,
+        peerName = peerName,
+        video = video,
+        hideIpFromContacts = hideIpFromContacts,
+        turnServers = listOfNotNull(turn),
+    )
+
+    fun startOutgoingMultiTurn(
+        callIdHex: String,
+        conversationId: String,
+        peerName: String,
+        video: Boolean,
+        hideIpFromContacts: Boolean,
+        turnServers: List<TurnCredentials>,
+        isGroupCall: Boolean = false,
+        groupParticipants: List<String> = emptyList(),
+    ): Result<ActiveCallState> {
+        if (current.phase != CallPhase.IDLE && current.phase != CallPhase.ENDED) {
+            return Result.failure(IllegalStateException("Another call is already active"))
+        }
+        // Group calls are strictly AUDIO ONLY (never enable video on group calls).
+        if (isGroupCall && video) {
+            return Result.failure(IllegalArgumentException("Group calls support audio only."))
+        }
+        val effectiveVideo = if (isGroupCall) false else video
+        val validTurn = turnServers.filter { it.urls.isNotEmpty() }
+        val iceMode = if (hideIpFromContacts) {
+            IceTransportMode.RELAY_ONLY
+        } else {
+            IceTransportMode.DIRECT_WITH_TURN_FALLBACK
+        }
+        if (iceMode == IceTransportMode.RELAY_ONLY && validTurn.isEmpty()) {
+            return Result.failure(
+                IllegalStateException(
+                    "Call blocked. No server is available to hide your IP address.",
+                ),
+            )
+        }
+        val label = when (validTurn.size) {
+            0 -> ""
+            1 -> "1 call server"
+            else -> "${validTurn.size} call servers"
+        }
+        current = ActiveCallState(
+            callIdHex = callIdHex,
+            conversationId = conversationId,
+            peerName = peerName,
+            phase = CallPhase.OUTGOING_RINGING,
+            isGroupCall = isGroupCall,
+            groupParticipants = groupParticipants,
+            videoEnabled = effectiveVideo,
+            muted = false,
+            speakerOn = effectiveVideo,
+            iceMode = iceMode,
+            turnServerLabel = label,
+            turnServers = validTurn,
+        )
+        return Result.success(current)
+    }
+
+    /** Receive an incoming Coppice-encrypted `CallOffer`. */
+    fun onIncomingOffer(
+        callIdHex: String,
+        conversationId: String,
+        peerName: String,
+        video: Boolean,
+        peerRequestsRelayOnly: Boolean,
+        localHideIp: Boolean,
+        sdp: String,
+        isGroupCall: Boolean = false,
+        groupParticipants: List<String> = emptyList(),
+        callerAccountIdHex: String = "",
+    ): ActiveCallState? {
+        if (current.phase != CallPhase.IDLE && current.phase != CallPhase.ENDED) {
+            return null // Busy
+        }
+        val effectiveVideo = if (isGroupCall) false else video
+        val mode = if (localHideIp || peerRequestsRelayOnly) {
+            IceTransportMode.RELAY_ONLY
+        } else {
+            IceTransportMode.DIRECT_WITH_TURN_FALLBACK
+        }
+        current = ActiveCallState(
+            callIdHex = callIdHex,
+            conversationId = conversationId,
+            peerName = peerName,
+            phase = CallPhase.INCOMING_RINGING,
+            isGroupCall = isGroupCall,
+            groupParticipants = groupParticipants,
+            callerAccountIdHex = callerAccountIdHex,
+            videoEnabled = effectiveVideo,
+            speakerOn = effectiveVideo,
+            iceMode = mode,
+            remoteOfferSdp = sdp,
+        )
+        return current
+    }
+
+    /** Accept an incoming ringing call (fails closed if RELAY_ONLY and TURN is missing). */
+    fun acceptIncoming(
+        withVideo: Boolean,
+        turn: TurnCredentials?,
+    ): Result<ActiveCallState> = acceptIncomingMultiTurn(
+        withVideo = withVideo,
+        turnServers = listOfNotNull(turn),
+    )
+
+    fun acceptIncomingMultiTurn(
+        withVideo: Boolean,
+        turnServers: List<TurnCredentials>,
+    ): Result<ActiveCallState> {
+        if (current.phase != CallPhase.INCOMING_RINGING) {
+            return Result.failure(IllegalStateException("No incoming call to accept"))
+        }
+        val validTurn = turnServers.filter { it.urls.isNotEmpty() }
+        if (current.iceMode == IceTransportMode.RELAY_ONLY && validTurn.isEmpty()) {
+            return Result.failure(
+                IllegalStateException("Can’t answer. No server is available to hide your IP address."),
+            )
+        }
+        val label = when (validTurn.size) {
+            0 -> ""
+            1 -> "1 call server"
+            else -> "${validTurn.size} call servers"
+        }
+        val effectiveVideo = if (current.isGroupCall) false else withVideo
+        current = current.copy(
+            phase = CallPhase.CONNECTING,
+            videoEnabled = effectiveVideo,
+            speakerOn = effectiveVideo,
+            turnServerLabel = label,
+            turnServers = validTurn,
+        )
+        return Result.success(current)
+    }
+
+    /**
+     * Audit Neon R5-L02 / Codex R7-M18: record CONNECTING inside state machine when remote CallAnswer arrives,
+     * enforcing the strongest routing requirement (`RELAY_ONLY`) from BOTH parties (failing closed if peer
+     * requires `RELAY_ONLY` and no TURN relay credentials were provisioned!).
+     */
+    fun onRemoteAnswerConnecting(callIdHex: String, peerRequestsRelayOnly: Boolean = false): ActiveCallState {
+        if (current.callIdHex == callIdHex && current.phase == CallPhase.OUTGOING_RINGING) {
+            if (peerRequestsRelayOnly && current.turnServers.isEmpty()) {
+                return endCall("Call preview ended. No server is available to hide your contact’s IP address.")
+            }
+            val effectiveMode = if (peerRequestsRelayOnly) IceTransportMode.RELAY_ONLY else current.iceMode
+            current = current.copy(phase = CallPhase.CONNECTING, iceMode = effectiveMode)
+        }
+        return current
+    }
+
+    fun onRemoteAnswer(callIdHex: String, nowMs: Long): ActiveCallState {
+        if (current.callIdHex == callIdHex && current.phase == CallPhase.OUTGOING_RINGING) {
+            current = current.copy(phase = CallPhase.ACTIVE, startedAtMs = nowMs)
+        }
+        return current
+    }
+
+    fun markMediaConnected(callIdHex: String, nowMs: Long): ActiveCallState {
+        if (current.callIdHex == callIdHex &&
+            (current.phase == CallPhase.CONNECTING || current.phase == CallPhase.OUTGOING_RINGING)
+        ) {
+            current = current.copy(phase = CallPhase.ACTIVE, liveMediaActive = true, startedAtMs = nowMs)
+        }
+        return current
+    }
+
+    fun toggleMute(): ActiveCallState {
+        current = current.copy(muted = !current.muted)
+        return current
+    }
+
+    fun toggleSpeaker(): ActiveCallState {
+        current = current.copy(speakerOn = !current.speakerOn)
+        return current
+    }
+
+    fun toggleVideo(): ActiveCallState {
+        if (current.isGroupCall) return current
+        current = current.copy(videoEnabled = !current.videoEnabled)
+        return current
+    }
+
+    fun toggleCameraFacing(): ActiveCallState {
+        if (current.isGroupCall) return current
+        current = current.copy(frontCamera = !current.frontCamera)
+        return current
+    }
+
+    fun endCall(reason: String = "hangup"): ActiveCallState {
+        current = current.copy(phase = CallPhase.ENDED, endReason = reason)
+        return current
+    }
+
+    fun resetToIdle(): ActiveCallState {
+        current = ActiveCallState()
+        return current
+    }
+}

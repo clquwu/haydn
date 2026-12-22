@@ -1,0 +1,296 @@
+package chat.haydn.app
+
+import android.widget.Toast
+import androidx.activity.compose.LocalActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.text.input.TextFieldState
+import androidx.compose.foundation.text.input.clearText
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.FileUpload
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.unit.dp
+import chat.haydn.shared.HaydnAppState
+import chat.haydn.shared.HaydnBetaController
+import chat.haydn.shared.HaydnKeyBackup
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+
+internal class KeyBackupDocument(
+    val pending: Boolean,
+    val save: EditorAction,
+    val create: (String) -> Unit,
+)
+
+// Recovery closes on ON_STOP, including when Android opens the document picker.
+// Only the encrypted file and its result handler need to outlive the editor.
+@Composable
+internal fun rememberKeyBackupDocument(): KeyBackupDocument {
+    val context = LocalContext.current
+    val save = rememberEditorAction()
+    var pendingExport by remember { mutableStateOf<String?>(null) }
+    DisposableEffect(Unit) { onDispose { pendingExport = null } }
+
+    // Register outside the expandable content so a picker return after recreation gets feedback.
+    val createDocument = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
+        val json = pendingExport
+        pendingExport = null
+        if (uri == null) return@rememberLauncherForActivityResult
+        if (json == null) {
+            Toast.makeText(context, "Backup interrupted. Export again to save a new file.", Toast.LENGTH_LONG).show()
+            return@rememberLauncherForActivityResult
+        }
+        val failure = "Couldn’t save the file. Try another location."
+        save.run("Saving backup…", failure) {
+            try {
+                writeBackupDocument(context, uri, json)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Toast.makeText(context, failure, Toast.LENGTH_LONG).show()
+                throw e
+            }
+            Toast.makeText(context, "Key backup saved.", Toast.LENGTH_SHORT).show()
+            "Key backup saved."
+        }
+    }
+    return KeyBackupDocument(pendingExport != null, save) { json ->
+        pendingExport = json
+        try {
+            createDocument.launch("haydn-account.haydn-backup")
+        } catch (e: Exception) {
+            pendingExport = null
+            throw BackupFileError("Couldn’t open the file picker. Try again.")
+        }
+    }
+}
+
+@Composable
+internal fun KeyBackupRow(state: HaydnAppState, controller: HaydnBetaController) {
+    val privacyClaims = state.realCoppiceEncryptionActive
+    val document = rememberKeyBackupDocument()
+    val export = rememberEditorAction()
+    val subtitle = "Export a password-protected .haydn-backup file"
+    ExpandableRow(
+        if (privacyClaims) "Encrypted key backup" else "Key backup",
+        Icons.Rounded.FileUpload,
+        if (LocalDensity.current.fontScale >= 1.5f) subtitle.replace(" .", "\n.") else subtitle,
+    ) {
+        KeyBackupEditor(state, controller, document, export)
+        SheetDivider()
+        ContactSync(state.relayConnected, privacyClaims, controller)
+    }
+}
+
+@Composable
+internal fun KeyBackupEditor(
+    state: HaydnAppState,
+    controller: HaydnBetaController,
+    document: KeyBackupDocument,
+    export: EditorAction,
+) {
+    val activity = LocalActivity.current as MainActivity
+    if (state.realCoppiceEncryptionActive) SheetHint("Encrypted on this phone with Argon2id. Your password is never sent anywhere.")
+    KeyBackupForm(
+        state.wordsSaved,
+        enabled = !export.busy && !document.pending && !document.save.busy,
+        onEdit = { export.clear(); document.save.clear() },
+    ) { password, words ->
+        export.run("Preparing backup…", "Couldn’t prepare the backup. Check your 24 words and try again.") {
+            authenticateForLoginOrLinking(
+                activity, state, AuthAction.BACKUP_ACCESS, "Export key backup",
+                "Confirm your identity to create a backup of your account.",
+            ).getOrThrow()
+            val json = withBackupPassword(password) { passphrase ->
+                controller.exportEncryptedKeyBackup(passphrase, words).getOrThrow()
+            }
+            currentCoroutineContext().ensureActive()
+            check(state.sameAuthAs(controller.state.value))
+            document.create(json)
+            null
+        }
+    }
+    export.Feedback()
+    document.save.Feedback()
+}
+
+@Composable
+private fun KeyBackupForm(
+    wordsSaved: Boolean,
+    enabled: Boolean,
+    onEdit: () -> Unit,
+    onExport: (String, List<String>?) -> Unit,
+) {
+    val focus = LocalFocusManager.current
+    var password by remember { mutableStateOf("") }
+    var confirmation by remember { mutableStateOf("") }
+    val words = remember { TextFieldState() }
+    DisposableEffect(Unit) {
+        onDispose {
+            password = ""
+            confirmation = ""
+            words.clearText()
+        }
+    }
+    val minimum = HaydnKeyBackup.MIN_PASSPHRASE_LENGTH
+    val mismatch = !password.startsWith(confirmation)
+    val wordCount = if (wordsSaved) RecoveryWord.findAll(words.text).count() else 0
+    SheetHint("Use at least $minimum characters. Keep this password somewhere safe.")
+    BackupPasswordField(password, enabled) {
+        password = it
+        onEdit()
+    }
+    BackupPasswordField(
+        confirmation, enabled, label = "Confirm password",
+        error = if (mismatch) "Passwords don’t match." else null,
+    ) {
+        confirmation = it
+        onEdit()
+    }
+    if (wordsSaved) {
+        SheetTextField(
+            state = words,
+            label = "Enter your 24 recovery words once to lock them into a backup file",
+            minLines = 3,
+            keyboardOptions = BackupKeyboard,
+            enabled = enabled,
+            isError = wordCount > 24,
+            supportingText = { Text("$wordCount of 24 words") },
+        )
+    }
+    Button(
+        onClick = {
+            focus.clearFocus()
+            val explicitWords = if (wordsSaved) RecoveryWord.findAll(words.text).map { it.value }.toList() else null
+            onExport(password, explicitWords)
+            password = ""
+            confirmation = ""
+            words.clearText()
+        },
+        enabled = enabled && password.length >= minimum && password == confirmation && (!wordsSaved || wordCount == 24),
+        modifier = SheetControl,
+    ) { Text("Export .haydn-backup") }
+}
+
+@Composable
+private fun ContactSync(connected: Boolean, privacyClaims: Boolean, controller: HaydnBetaController) {
+    val sync = rememberEditorAction()
+    SheetHint(
+        if (privacyClaims) "Your encrypted contact list syncs automatically with a key made from your 24 words."
+        else "Your contact list syncs automatically when connected.",
+    )
+    OutlinedButton(
+        onClick = {
+            sync.run("Syncing contacts…", "Couldn’t sync contacts. Try again.") {
+                controller.syncRecoveryDirectoryNow().getOrThrow()
+                "Contact sync requested."
+            }
+        },
+        enabled = connected && !sync.busy,
+        modifier = SheetControl,
+    ) { Text("Sync contact list now") }
+    if (!connected) SheetHint("Connect to your server to sync contacts.")
+    sync.Feedback()
+}
+
+@Composable
+internal fun MessageBackupRow(state: HaydnAppState, controller: HaydnBetaController) {
+    val activity = LocalActivity.current as MainActivity
+    val privacyClaims = state.realCoppiceEncryptionActive
+    val enabled = state.messageBackupEnabled
+    var confirmRemoval by remember { mutableStateOf(false) }
+    val action = rememberEditorAction()
+
+    fun changeBackup(turnOn: Boolean) {
+        action.run(
+            if (turnOn) "Turning on message backup…" else "Turning off message backup…",
+            "Couldn’t change message backup. Try again.",
+        ) {
+            authenticateForLoginOrLinking(
+                activity, state, AuthAction.BACKUP_ACCESS,
+                if (turnOn) "Turn on message backup" else "Turn off message backup",
+                if (turnOn) "Confirm your identity to back up your messages."
+                else "Confirm your identity to delete the message backup from the server.",
+            ).getOrThrow()
+            controller.setMessageBackupEnabled(turnOn).getOrThrow()
+            null
+        }
+    }
+
+    Column(Modifier.padding(bottom = 12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        SettingSwitchRow(
+            title = if (privacyClaims) "Encrypted message backup" else "Message backup",
+            subtitle = if (privacyClaims) {
+                "On by default. Encrypts text history on this phone in fixed-size chunks before saving on your server."
+            } else "On by default. Saves text history on your server.",
+            checked = enabled,
+            enabled = !action.busy,
+            modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 12.dp),
+            onCheckedChange = { if (it) changeBackup(true) else confirmRemoval = true },
+        )
+        Column(Modifier.padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (enabled) {
+                FilledTonalButton(
+                    onClick = {
+                        action.run("Backing up messages…", "Couldn’t back up messages. Try again.") {
+                            authenticateForLoginOrLinking(
+                                activity, state, AuthAction.BACKUP_ACCESS, "Back up messages",
+                                "Confirm your identity to back up your messages now.",
+                            ).getOrThrow()
+                            when (val count = controller.backupMessageArchiveNow().getOrThrow()) {
+                                0 -> if (controller.state.value.relayConnected) "Message backup is up to date"
+                                    else "Connect to your server to check your backup."
+                                1 -> "Backed up 1 new message"
+                                else -> "Backed up $count new messages"
+                            }
+                        }
+                    },
+                    enabled = !action.busy && state.relayConnected,
+                    modifier = SheetControl,
+                ) { Text("Back up messages now") }
+                if (!state.relayConnected) SheetHint("Connect to your server to back up messages.")
+            }
+            action.Feedback()
+        }
+    }
+
+    if (confirmRemoval && enabled) {
+        AlertDialog(
+            onDismissRequest = { confirmRemoval = false },
+            title = { Text("Turn off message backup?") },
+            text = {
+                val warning = if (privacyClaims) "Turning off deletes your encrypted message archive from the server."
+                    else "Turning off deletes your message archive from the server."
+                Text("$warning If deletion fails, a copy may remain. Messages on this phone stay here.")
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmRemoval = false
+                    changeBackup(false)
+                }) { Text("Turn off") }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmRemoval = false }) { Text("Keep on") }
+            },
+        )
+    }
+}

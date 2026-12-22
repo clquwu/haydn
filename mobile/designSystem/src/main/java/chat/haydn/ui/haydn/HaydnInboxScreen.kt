@@ -1,0 +1,495 @@
+@file:OptIn(ExperimentalMaterial3ExpressiveApi::class, ExperimentalMaterial3Api::class)
+
+package chat.haydn.ui.haydn
+
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.expandHorizontally
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkHorizontally
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.ChatBubble
+import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.Forum
+import androidx.compose.material.icons.rounded.People
+import androidx.compose.material.icons.rounded.Person
+import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Workspaces
+import androidx.compose.material3.*
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.dp
+import chat.haydn.ui.model.ConversationItem
+import chat.haydn.ui.model.DeliveryState
+import chat.haydn.ui.model.FixtureState
+import chat.haydn.ui.model.HaydnFixture
+import chat.haydn.ui.model.TrustState
+import chat.haydn.ui.model.label
+import chat.haydn.ui.variants.codex.ChatFilter
+import chat.haydn.ui.variants.codex.LocalShowcase
+import chat.haydn.ui.variants.codex.Monogram
+import chat.haydn.ui.variants.codex.PixelFrame
+
+/**
+ * Locked Haydn Inbox:
+ * - Lumen's docked search bar, sync status, requests pill, and filter chips
+ * - Phone Dynamic Color (Material You) via [HaydnTheme]
+ * - Koto-style grouping: dedicated Unread highlight container + Earlier segmented cards
+ * - Floating Material 3 Expressive [HorizontalFloatingToolbar] + primary FAB
+ */
+@Composable
+fun HaydnInboxScreen(
+    fixture: HaydnFixture = FixtureState.sample(privacyClaims = true),
+    modifier: Modifier = Modifier,
+    darkTheme: Boolean = true,
+    colorSchemeOverride: ColorScheme? = null,
+    onOpenConversation: ((String) -> Unit)? = null,
+    onOpenRequests: (() -> Unit)? = null,
+    onNewChat: (() -> Unit)? = null,
+    onSelectContacts: (() -> Unit)? = null,
+    onSelectYou: (() -> Unit)? = null,
+    onProfileClick: (() -> Unit)? = null,
+    // The host supplies the pure shared policy. It returns an @username or the original invite.
+    normalizeStartChatInput: (String) -> String? = { null },
+    onSearchMessages: (suspend (String, Map<String, Long>) -> MessageSearchPage)? = null,
+    onOpenMessageHit: ((conversationId: String, messageId: String) -> Unit)? = null,
+    onStartChatWithInput: ((String) -> Unit)? = null,
+    onOpenSpaces: (() -> Unit)? = null,
+    spacesUnreadCount: Int = 0,
+) {
+    HaydnTheme(darkTheme = darkTheme, colorSchemeOverride = colorSchemeOverride) {
+        PixelFrame(modifier.fillMaxSize(), includeIme = false) {
+            val colors = MaterialTheme.colorScheme
+            val type = MaterialTheme.typography
+            val actions = LocalShowcase.current
+            val motion = MaterialTheme.motionScheme
+            var filter by remember { mutableStateOf(ChatFilter.All) }
+            val unreadTotal = fixture.conversations.count { it.unreadCount > 0 }
+            val filtered = remember(fixture.conversations, filter) { fixture.conversations.filter(filter::matches) }
+            val (unread, earlier) = filtered.partition { it.unreadCount > 0 }
+
+            InboxSearchLayout(
+                initials = fixture.meInitials,
+                conversations = filtered,
+                onOpenConversation = onOpenConversation,
+                onProfileClick = onProfileClick,
+                normalizeStartChatInput = normalizeStartChatInput,
+                onStartChatWithInput = onStartChatWithInput,
+                onSearchMessages = onSearchMessages,
+                onOpenMessageHit = onOpenMessageHit,
+            ) {
+                LazyColumn(
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(bottom = 96.dp),
+                    verticalArrangement = if (filtered.isEmpty()) EmptyInboxArrangement else Arrangement.spacedBy(4.dp),
+                ) {
+                    item(key = "header") {
+                        InboxStatus(fixture, onOpenRequests ?: actions?.devices)
+                        FlowRow(
+                            Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            ChatFilter.entries.forEach { option ->
+                                val active = filter == option
+                                val fill by animateColorAsState(
+                                    if (active) colors.secondaryContainer else colors.surface,
+                                    motion.fastEffectsSpec(),
+                                )
+                                FilterChip(
+                                    selected = active,
+                                    onClick = { filter = option },
+                                    colors = FilterChipDefaults.filterChipColors(containerColor = fill, selectedContainerColor = fill),
+                                    label = {
+                                        Row(verticalAlignment = Alignment.CenterVertically) {
+                                            AnimatedVisibility(
+                                                active,
+                                                enter = expandHorizontally(motion.fastSpatialSpec()) + fadeIn(motion.fastEffectsSpec()),
+                                                exit = shrinkHorizontally(motion.fastSpatialSpec()) + fadeOut(motion.fastEffectsSpec()),
+                                            ) {
+                                                Icon(Icons.Rounded.Check, null, Modifier.padding(end = 6.dp).size(16.dp))
+                                            }
+                                            Text(option.label(unreadTotal))
+                                        }
+                                    },
+                                    shape = CircleShape,
+                                )
+                            }
+                        }
+                    }
+
+                    if (unread.isNotEmpty()) {
+                        item(key = "unread") {
+                            Column(
+                                Modifier.animateItem()
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 16.dp, vertical = 4.dp)
+                                    .background(colors.surfaceContainer, RoundedCornerShape(28.dp))
+                                    .padding(vertical = 8.dp),
+                            ) {
+                                Text(
+                                    "Unread",
+                                    Modifier.padding(start = 16.dp, top = 6.dp, bottom = 2.dp),
+                                    color = colors.primary,
+                                    style = type.titleSmall,
+                                )
+                                unread.forEach { chat ->
+                                    HaydnConversationRow(
+                                        chat = chat,
+                                        previewLines = 2,
+                                        onOpenConversation = onOpenConversation,
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    if (earlier.isNotEmpty()) {
+                        item(key = "earlier") {
+                            Text(
+                                "Earlier",
+                                Modifier.animateItem().padding(start = 32.dp, top = 10.dp, bottom = 4.dp),
+                                color = colors.onSurfaceVariant,
+                                style = type.titleSmall,
+                            )
+                        }
+                        itemsIndexed(earlier, key = { _, chat -> "chat-${chat.id}" }) { index, chat ->
+                            val top = if (index == 0) 28.dp else 6.dp
+                            val bottom = if (index == earlier.lastIndex) 28.dp else 6.dp
+                            Surface(
+                                modifier = Modifier.animateItem().padding(horizontal = 16.dp),
+                                shape = RoundedCornerShape(top, top, bottom, bottom),
+                                color = colors.surfaceContainerLow,
+                            ) {
+                                HaydnConversationRow(
+                                    chat = chat,
+                                    previewLines = 1,
+                                    onOpenConversation = onOpenConversation,
+                                )
+                            }
+                        }
+                    }
+
+                    if (filtered.isEmpty()) {
+                        item(key = "empty") {
+                            InboxEmptyState(
+                                modifier = Modifier.animateItem(),
+                                firstChat = fixture.conversations.isEmpty() && filter == ChatFilter.All,
+                                privacyClaims = fixture.privacyClaims,
+                                onNewChat = onNewChat,
+                            )
+                        }
+                    }
+                }
+
+                HaydnFloatingToolbar(
+                    modifier = Modifier.align(Alignment.BottomCenter),
+                    onNewChat = onNewChat,
+                    onSelectContacts = onSelectContacts,
+                    onOpenSpaces = onOpenSpaces,
+                    spacesUnreadCount = spacesUnreadCount,
+                    onSelectYou = onSelectYou,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun InboxStatus(fixture: HaydnFixture, onOpenRequests: (() -> Unit)?) {
+    val count = fixture.contactRequestsCount
+    val largeText = LocalDensity.current.fontScale > 1.3f
+    FlowRow(
+        Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+        itemVerticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            fixture.syncStatus,
+            modifier = if (largeText) Modifier.fillMaxWidth() else Modifier.weight(1f),
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            style = MaterialTheme.typography.bodySmall,
+        )
+        if (count > 0) {
+            FilledTonalButton(
+                onClick = { onOpenRequests?.invoke() },
+                modifier = Modifier.heightIn(min = 48.dp),
+                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+            ) {
+                Text(
+                    if (count == 1) "1 contact request" else "$count contact requests",
+                    style = MaterialTheme.typography.labelLarge,
+                )
+            }
+        }
+    }
+}
+
+// Keep the header scrollable with the empty state when the keyboard or large type limits space.
+private object EmptyInboxArrangement : Arrangement.Vertical {
+    override fun Density.arrange(totalSize: Int, sizes: IntArray, outPositions: IntArray) {
+        Arrangement.Top.run { arrange(totalSize, sizes, outPositions) }
+        if (sizes.size == 2) outPositions[1] += (totalSize - sizes.sum()).coerceAtLeast(0) / 2
+    }
+}
+
+@Composable
+internal fun InboxEmptyState(
+    modifier: Modifier = Modifier,
+    firstChat: Boolean = false,
+    privacyClaims: Boolean = false,
+    onNewChat: (() -> Unit)? = null,
+) {
+    val colors = MaterialTheme.colorScheme
+    Column(
+        modifier.fillMaxWidth().padding(24.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Icon(
+            if (firstChat) Icons.Rounded.Forum else Icons.Rounded.Search,
+            contentDescription = null,
+            modifier = Modifier.size(64.dp).background(colors.secondaryContainer, CircleShape).padding(16.dp),
+            tint = colors.onSecondaryContainer,
+        )
+        Text(
+            if (firstChat) "No chats yet" else "No current chats",
+            style = MaterialTheme.typography.titleLarge,
+            textAlign = TextAlign.Center,
+        )
+        if (firstChat) {
+            Text(
+                if (privacyClaims) "Share a private invite link or paste one from a friend to start chatting."
+                else "Share an invite link or paste one from a friend to start chatting.",
+                modifier = Modifier.widthIn(max = 300.dp),
+                color = colors.onSurfaceVariant,
+                style = MaterialTheme.typography.bodyMedium,
+                textAlign = TextAlign.Center,
+            )
+            if (onNewChat != null) {
+                FilledTonalButton(onClick = onNewChat, modifier = Modifier.heightIn(min = 48.dp)) {
+                    Text("Start a chat")
+                }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun HaydnVerificationBadge() {
+    val semantics = LocalHaydnSemantics.current
+    Box(
+        Modifier
+            .size(18.dp)
+            .background(semantics.verifiedBadge, MaterialShapes.Cookie12Sided.toShape()),
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(
+            Icons.Rounded.Check,
+            contentDescription = "Verified contact",
+            modifier = Modifier.size(13.dp),
+            tint = semantics.onVerifiedBadge,
+        )
+    }
+}
+
+@Composable
+internal fun HaydnConversationRow(
+    chat: ConversationItem,
+    previewLines: Int,
+    onOpenConversation: ((String) -> Unit)? = null,
+) {
+    val colors = MaterialTheme.colorScheme
+    val type = MaterialTheme.typography
+    val semantics = LocalHaydnSemantics.current
+    val actions = LocalShowcase.current
+    val largeText = LocalDensity.current.fontScale > 1.3f
+    val unread = chat.unreadCount > 0
+    val warning = chat.trust as? TrustState.KeyChanged
+    val delivery = chat.tailState.takeIf { warning == null }
+    val check = delivery?.receiptIcon
+    val status = warning?.label() ?: delivery?.takeIf { check == null }?.label()
+    val statusColor = when {
+        warning != null -> semantics.warning
+        chat.tailState == DeliveryState.Failed -> colors.error
+        else -> colors.onSurfaceVariant
+    }
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .clickable {
+                if (onOpenConversation != null) onOpenConversation(chat.id)
+                else actions?.thread?.invoke()
+            }
+            .heightIn(min = 72.dp)
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Monogram(
+            initials = chat.initials,
+            shape = if (chat.isGroup) RoundedCornerShape(16.dp) else CircleShape,
+            group = chat.isGroup,
+        )
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    chat.title,
+                    Modifier.weight(1f, fill = false),
+                    color = colors.onSurface,
+                    style = type.titleMedium,
+                    maxLines = if (largeText) 2 else 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (!chat.isGroup && chat.trust is TrustState.Verified) {
+                    Spacer(Modifier.width(5.dp))
+                    HaydnVerificationBadge()
+                }
+            }
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                if (check != null) {
+                    Icon(
+                        check,
+                        contentDescription = delivery.label(),
+                        modifier = Modifier.size(15.dp),
+                        tint = if (delivery is DeliveryState.Read) semantics.readReceipt else colors.onSurfaceVariant,
+                    )
+                }
+                Text(
+                    chat.previewLine,
+                    style = type.bodyMedium,
+                    maxLines = if (largeText) 2 else previewLines,
+                    color = if (unread) colors.onSurface else colors.onSurfaceVariant,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            if (status != null) {
+                Text(status, style = type.labelMedium, color = statusColor)
+            }
+        }
+        Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text(
+                chat.timeLabel,
+                style = type.labelMedium,
+                color = if (unread) colors.primary else colors.onSurfaceVariant,
+            )
+            val motion = MaterialTheme.motionScheme
+            AnimatedContent(
+                targetState = chat.unreadCount,
+                transitionSpec = { motion.haydnFadeScale() },
+                contentAlignment = Alignment.Center,
+                label = "Unread count",
+            ) { count ->
+                if (count > 0) {
+                    Box(
+                        Modifier.defaultMinSize(24.dp, 24.dp).background(colors.primary, CircleShape)
+                            .padding(horizontal = 6.dp)
+                            .clearAndSetSemantics {
+                                contentDescription = if (count == 1) "1 unread message" else "$count unread messages"
+                            },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text("$count", color = colors.onPrimary, style = type.labelMedium)
+                    }
+                } else Spacer(Modifier.height(20.dp))
+            }
+        }
+    }
+}
+
+@Composable
+internal fun HaydnFloatingToolbar(
+    onOpenSpaces: (() -> Unit)? = null,
+    spacesUnreadCount: Int = 0,
+    onChats: (() -> Unit)? = null,
+    modifier: Modifier = Modifier,
+    onNewChat: (() -> Unit)? = null,
+    onSelectContacts: (() -> Unit)? = null,
+    onSelectYou: (() -> Unit)? = null,
+) {
+    val actions = LocalShowcase.current
+    val colors = MaterialTheme.colorScheme
+    val compact = LocalDensity.current.fontScale > 1.3f ||
+        (onOpenSpaces != null && androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp < 360)
+    val items = listOf(
+        "Chats" to Icons.Rounded.ChatBubble,
+        if (onOpenSpaces == null) "Contacts" to Icons.Rounded.People else "Spaces" to Icons.Rounded.Workspaces,
+        "You" to Icons.Rounded.Person,
+    )
+    Row(
+        modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterHorizontally),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        HorizontalFloatingToolbar(
+            expanded = true,
+            modifier = Modifier.weight(1f, fill = false),
+            colors = FloatingToolbarDefaults.standardFloatingToolbarColors(),
+            contentPadding = PaddingValues(6.dp),
+        ) {
+            items.forEachIndexed { index, (label, icon) ->
+                val active = index == (if (onChats == null) 0 else 1)
+                val fill = if (active) colors.primaryContainer else Color.Transparent
+                val ink = if (active) colors.onPrimaryContainer else LocalContentColor.current
+                Column(
+                    Modifier
+                        .width(if (compact) 60.dp else 80.dp)
+                        .heightIn(min = 48.dp)
+                        .clip(RoundedCornerShape(24.dp))
+                        .background(fill)
+                        .semantics { selected = active }
+                        .clickable {
+                            when (index) {
+                                0 -> (onChats ?: actions?.inbox)?.invoke()
+                                1 -> (onOpenSpaces ?: onSelectContacts ?: actions?.devices)?.invoke()
+                                else -> (onSelectYou ?: actions?.devices)?.invoke()
+                            }
+                        },
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Center,
+                ) {
+                    if (index == 1 && onOpenSpaces != null && spacesUnreadCount > 0) {
+                        BadgedBox(badge = {
+                            Badge(Modifier.clearAndSetSemantics { contentDescription = "$spacesUnreadCount unread" }) {
+                                Text(if (spacesUnreadCount > 99) "99+" else spacesUnreadCount.toString())
+                            }
+                        }) { Icon(icon, if (compact) label else null, Modifier.size(20.dp), tint = ink) }
+                    } else Icon(icon, if (compact) label else null, Modifier.size(20.dp), tint = ink)
+                    if (!compact) Text(label, color = ink, style = MaterialTheme.typography.labelMedium)
+                }
+            }
+        }
+        if (onChats == null) FloatingActionButton(
+            onClick = { (onNewChat ?: actions?.thread)?.invoke() },
+            containerColor = colors.primary,
+            contentColor = colors.onPrimary,
+        ) {
+            Icon(Icons.Rounded.Edit, "New chat")
+        }
+    }
+}

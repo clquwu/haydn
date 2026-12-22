@@ -1,0 +1,306 @@
+package chat.haydn.shared
+
+import android.content.Context
+import android.os.Build
+import android.util.Base64
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import org.coppice.client.CoppiceAccount
+import org.coppice.client.CoppiceApprovalPolicy
+import org.coppice.client.CoppiceBootstrap
+import org.coppice.client.CoppiceByteTransport
+import org.coppice.client.CoppiceEndpoint
+import org.coppice.client.CoppiceFailure
+import org.coppice.client.CoppiceIdentity
+import org.coppice.client.CoppiceKeyStore
+import org.coppice.client.CoppiceOwner
+import org.coppice.client.CoppiceStorage
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.io.IOException
+import java.text.SimpleDateFormat
+import java.util.Date
+
+internal suspend fun AndroidHaydnBetaController.reconcilePendingHandlePublicationsInternal(): Int {
+    val pending = bundle.pendingHandlePublications
+    if (pending.isEmpty()) return 0
+    val meAcct = bundle.appState.meAccountIdHex
+    val nowMs = PlatformCrypto.nowEpochMillis()
+    val nextPublished = bundle.publishedHandleBindings.toMutableList()
+    val stillPending = mutableListOf<PendingHandlePublication>()
+    for (entry in pending) {
+        val op = entry.originOperatorUrl
+        val outcome = runCatching {
+            entry.reconcile(
+                accountId = meAcct,
+                canRetry = bundle.pendingStatementPublicationJson == null &&
+                    op in bundle.appState.relayUrls && entry.handle == bundle.appState.meHandle &&
+                    bundle.pendingHandleRemovals.none { it.originOperatorUrl == op },
+                lookup = { relayClient().lookupExactHandleOnOperator(entry.handle, op) },
+                lookupOwn = {
+                    relayClient().fetchOwnHandleOnOperator(
+                        meAcct, op, proofSigner("GET", "/v1/handles/account/$meAcct"),
+                    )
+                },
+                register = { name ->
+                    // Never fan out a retry to new relays or ones that already confirmed.
+                    check(op in registerHandle(HttpRelayClient(listOf(op)), entry.handle, name))
+                },
+            )
+        }.getOrDefault(PendingHandlePublication.Outcome.WAITING)
+        when (outcome) {
+            PendingHandlePublication.Outcome.CONFIRMED ->
+                nextPublished += PublishedHandleBinding(entry.handle, op, nowMs)
+            PendingHandlePublication.Outcome.WAITING -> stillPending += entry
+            PendingHandlePublication.Outcome.ABSENT, PendingHandlePublication.Outcome.TAKEN -> Unit
+        }
+    }
+    val dedupPub = nextPublished.distinctBy { it.handle to it.originOperatorUrl }
+    if (stillPending != pending || dedupPub != bundle.publishedHandleBindings) {
+        commitBundle(
+            syncHandleDiscoveryFields(
+                bundle.copy(
+                    publishedHandleBindings = dedupPub,
+                    pendingHandlePublications = stillPending,
+                    handleDiscoveryReconciled = stillPending.isEmpty() && bundle.handleDiscoveryReconciled,
+                ),
+            ),
+        )
+    }
+    return stillPending.size
+}
+
+/**
+ * Audit Codex R14-H01 / R15-H01 / Neon R15-L02:
+ * Centralized authoritative handle-removal drain & post-DELETE verification used by BOTH
+ * explicit `unpublishExactHandle()` and background `syncNow()` recovery!
+ * 1. Invalidates `reconciledHandleDiscoveryOrigins` for affected operators and sets
+ *    `handleDiscoveryReconciled = false` DURABLY BEFORE executing any `DELETE`.
+ * 2. Executes `DELETE /v1/handles/{h}` for all pending removal obligations (keeping
+ *    `handleDiscoveryReconciled = false` while obligations clear).
+ * 3. Runs fresh post-DELETE `GET /v1/handles/account/{meAccountIdHex}` across ALL relevant
+ *    operators so a stale 404 during a concurrent multi-device rename NEVER reports
+ *    invitation-only mode without authoritative post-DELETE confirmation!
+ */
+internal suspend fun AndroidHaydnBetaController.drainPendingHandleRemovalsInternal(
+    verifyAfterDrain: Boolean = true,
+    requeueDiscoveredAsRemoval: Boolean = false,
+    extraRelevantOperators: List<String> = emptyList(),
+): Int {
+    val nowMs = PlatformCrypto.nowEpochMillis()
+    val currentRemovals = bundle.pendingHandleRemovals
+    val affectedOps = currentRemovals.map { it.originOperatorUrl }.filter { it.isNotBlank() }.distinct()
+    if (currentRemovals.isNotEmpty()) {
+        // Invalidate reconciliation for affected operators BEFORE issuing DELETE!
+        val invalidatedReconciled = bundle.reconciledHandleDiscoveryOrigins.filterNot { it in affectedOps }
+        if (bundle.handleDiscoveryReconciled || invalidatedReconciled != bundle.reconciledHandleDiscoveryOrigins) {
+            commitBundle(
+                syncHandleDiscoveryFields(
+                    bundle.copy(
+                        reconciledHandleDiscoveryOrigins = invalidatedReconciled,
+                        handleDiscoveryReconciled = false,
+                    ),
+                ),
+            )
+        }
+        val byHandle = currentRemovals.groupBy { it.handle }
+        val confirmedPairs = mutableSetOf<Pair<String, String>>()
+        for ((h, entries) in byHandle) {
+            val target = "/v1/handles/$h"
+            val origins = entries.map { it.originOperatorUrl }.distinct()
+            val (confirmed, _) = relayClient().deleteExactHandleOnOperators(
+                handle = h,
+                targetOrigins = origins,
+                proofForOp = proofSigner("DELETE", target),
+            )
+            for (op in confirmed) {
+                confirmedPairs.add(h to op)
+            }
+        }
+        val remaining = currentRemovals.filterNot { (it.handle to it.originOperatorUrl) in confirmedPairs }
+        val nextPublished = bundle.publishedHandleBindings.filterNot { (it.handle to it.originOperatorUrl) in confirmedPairs }
+        val nextPendPub = bundle.pendingHandlePublications.filterNot { (it.handle to it.originOperatorUrl) in confirmedPairs }
+        if (remaining != currentRemovals ||
+            nextPublished != bundle.publishedHandleBindings ||
+            nextPendPub != bundle.pendingHandlePublications
+        ) {
+            commitBundle(
+                syncHandleDiscoveryFields(
+                    bundle.copy(
+                        publishedHandleBindings = nextPublished,
+                        pendingHandlePublications = nextPendPub,
+                        pendingHandleRemovals = remaining,
+                        handleDiscoveryReconciled = false,
+                    ),
+                ),
+            )
+        }
+    }
+    if (!verifyAfterDrain) {
+        return bundle.pendingHandleRemovals.size
+    }
+    val app = bundle.appState
+    val relevantOperators = (
+        app.relayUrls +
+            affectedOps +
+            extraRelevantOperators +
+            bundle.publishedHandleBindings.map { it.originOperatorUrl } +
+            bundle.pendingHandlePublications.map { it.originOperatorUrl } +
+            bundle.pendingHandleRemovals.map { it.originOperatorUrl }
+        ).filter { it.isNotBlank() }.distinct()
+    if (relevantOperators.isEmpty() || app.meAccountIdHex.isBlank()) {
+        return bundle.pendingHandleRemovals.size
+    }
+
+    val targetRoute = "/v1/handles/account/${app.meAccountIdHex}"
+    val verifiedOps = mutableSetOf<String>()
+    val nextPublished = bundle.publishedHandleBindings
+        .filterNot { it.originOperatorUrl in relevantOperators }
+        .toMutableList()
+    val extraRemovals = mutableListOf<PendingHandleRemoval>()
+    var anyPostErr = false
+    for (op in relevantOperators) {
+        val probe = runCatching {
+            relayClient().fetchOwnHandleOnOperator(app.meAccountIdHex, op, proofSigner("GET", targetRoute))
+        }
+        if (probe.isFailure) {
+            anyPostErr = true
+            nextPublished += bundle.publishedHandleBindings.filter { it.originOperatorUrl == op }
+        } else {
+            verifiedOps.add(op)
+            val found = probe.getOrNull()
+            if (found != null && found.accountId == app.meAccountIdHex) {
+                val existingTs = bundle.publishedHandleBindings
+                    .firstOrNull { it.handle == found.handle && it.originOperatorUrl == op }
+                    ?.publishedAtMs ?: nowMs
+                nextPublished += PublishedHandleBinding(found.handle, op, existingTs)
+                if (requeueDiscoveredAsRemoval && bundle.pendingHandlePublications.isEmpty()) {
+                    extraRemovals += PendingHandleRemoval(found.handle, op, nowMs)
+                }
+            }
+        }
+    }
+
+    val mergedRemovals = (bundle.pendingHandleRemovals + extraRemovals)
+        .distinctBy { it.handle to it.originOperatorUrl }
+    val dedupPublished = nextPublished.distinctBy { it.handle to it.originOperatorUrl }
+    val allVerified = !anyPostErr &&
+        mergedRemovals.isEmpty() &&
+        bundle.pendingHandlePublications.isEmpty() &&
+        relevantOperators.all { it in verifiedOps }
+    val nextReconciled = verifiedOps.filter { it in app.relayUrls }
+    val nextHandleName = dedupPublished.firstOrNull()?.handle
+        ?: bundle.pendingHandlePublications.firstOrNull()?.handle
+        ?: if (allVerified) "" else bundle.appState.meHandle
+    commitBundle(
+        syncHandleDiscoveryFields(
+            bundle.copy(
+                publishedHandleBindings = dedupPublished,
+                pendingHandleRemovals = mergedRemovals,
+                reconciledHandleDiscoveryOrigins = nextReconciled,
+                handleDiscoveryReconciled = !anyPostErr &&
+                    mergedRemovals.isEmpty() &&
+                    bundle.pendingHandlePublications.isEmpty() &&
+                    app.relayUrls.isNotEmpty() &&
+                    app.relayUrls.all { it in verifiedOps } &&
+                    relevantOperators.all { it in verifiedOps },
+                appState = bundle.appState.copy(meHandle = nextHandleName),
+            ),
+        ),
+    )
+    return mergedRemovals.size + (if (anyPostErr) 1 else 0)
+}
+
+
+/** Ensure this account has a hardware-sealed X25519 keypair for E2E encrypted username requests. */
+internal fun AndroidHaydnBetaController.ensureSealedIntroKeypair(): Pair<String, String> {
+    if (bundle.sealedIntroPrivHex.length == 64 && bundle.sealedIntroPubHex.length == 64) {
+        return bundle.sealedIntroPrivHex to bundle.sealedIntroPubHex
+    }
+    val priv = X25519.generatePrivateKey()
+    val pub = X25519.publicFromPrivate(priv)
+    val privHex = priv.toHexLower()
+    val pubHex = pub.toHexLower()
+    priv.fill(0)
+    commitBundle(bundle.copy(sealedIntroPrivHex = privHex, sealedIntroPubHex = pubHex))
+    return privHex to pubHex
+}
+
+internal suspend fun AndroidHaydnBetaController.registerHandle(relay: HttpRelayClient, handle: String, displayName: String): List<String> {
+    val (_, pubHex) = ensureSealedIntroKeypair()
+    val nowSecs = PlatformCrypto.nowEpochMillis() / 1000L
+    val handleGroupHex = PlatformCrypto.sha256("haydn.handle.pubkey.group.v1|$handle".toByteArray(Charsets.UTF_8)).toHexLower()
+    val pkTranscript = "haydn.handle.pubkey.v1|$handle|${bundle.appState.meAccountIdHex}|$pubHex".toByteArray(Charsets.UTF_8)
+    val pkProof = signAsyncDeviceDocument(
+        groupHex = handleGroupHex,
+        scopeLabel = "haydn.handle.pubkey.v1",
+        transcriptBytes = pkTranscript,
+        expiresSecs = nowSecs + 365L * 86_400L,
+    )
+    // Zero plaintext display name published to username server; senders seal {display_name, intro_text} to pubHex!
+    val body = JSONObject()
+        .put("display_name", "")
+        .put("sealed_intro_pubkey_hex", pubHex)
+        .put("sealed_intro_proof_json", pkProof.toString())
+        .toString()
+        .toByteArray(Charsets.UTF_8)
+    return relay.registerExactHandle(handle, body, proofSigner("PUT", "/v1/handles/$handle", body))
+}
+
+/** Caller holds the writer lock and has already persisted the intent for every target. */
+internal suspend fun AndroidHaydnBetaController.publishQueuedHandleInternal(clean: String) {
+    val app = bundle.appState
+    val nowMs = PlatformCrypto.nowEpochMillis()
+    val confirmedOrigins = registerHandle(relayClient(), clean, app.meName)
+    val confirmedSet = confirmedOrigins.toSet()
+    val newBindings = confirmedOrigins.map { op ->
+        PublishedHandleBinding(handle = clean, originOperatorUrl = op, publishedAtMs = nowMs)
+    }
+    val mergedBindings = (
+        bundle.publishedHandleBindings.filter { it.handle == clean && it.originOperatorUrl !in confirmedSet } +
+            newBindings
+        ).distinctBy { it.handle to it.originOperatorUrl }
+    // Keep any operator that did NOT return 2xx in pendingHandlePublications for explicit reconciliation!
+    val remainingPendingPubs = bundle.pendingHandlePublications.filterNot {
+        it.handle == clean && it.originOperatorUrl in confirmedSet
+    }
+    val mergedRemovals = bundle.pendingHandleRemovals.filterNot {
+        it.handle == clean && it.originOperatorUrl in confirmedSet
+    }
+    // Audit Neon R14-M01: only mark operators that actually confirmed PUT as reconciled!
+    val nextReconciledOrigins = (bundle.reconciledHandleDiscoveryOrigins + confirmedOrigins).distinct()
+    val allOpsReconciled = app.relayUrls.isNotEmpty() && app.relayUrls.all { it in nextReconciledOrigins }
+    val updatedBundle = syncHandleDiscoveryFields(
+        bundle.copy(
+            publishedHandleBindings = mergedBindings,
+            pendingHandlePublications = remainingPendingPubs,
+            pendingHandleRemovals = mergedRemovals,
+            reconciledHandleDiscoveryOrigins = nextReconciledOrigins,
+            handleDiscoveryReconciled = allOpsReconciled,
+            appState = bundle.appState.copy(
+                meHandle = clean,
+                lastSyncLabel = if (remainingPendingPubs.isEmpty()) "@$clean · Public username" else WAITING_FOR_USERNAME,
+                lastError = null,
+            ),
+        ),
+    )
+    commitBundle(updatedBundle)
+    if (remainingPendingPubs.isNotEmpty()) {
+        runCatching { reconcilePendingHandlePublicationsInternal() }
+    }
+    if (mergedRemovals.isNotEmpty()) {
+        runCatching { drainPendingHandleRemovalsInternal() }
+    }
+}
+

@@ -1,0 +1,64 @@
+# Haydn — Feature & Roadmap Tracker
+
+> Last updated: 2026-12-18
+
+A living checklist of what is built, verified, and live in Haydn today, and what is queued next.
+
+---
+
+## Built & Verified
+
+### 1. Post-Quantum Messaging, Small Groups & Identity (`coppice-client`, `haydn-core`, `mobile/shared`)
+- [x] **Zero-phone-number onboarding:** Required display name + optional public `@username`, 24-word BIP39 identity derived on-device (`Falcon-1024` account statements, `ML-KEM` / `NTRU` via pinned `coppice-client`).
+- [x] **Private single-use invites (zero plaintext display names):** NTRU-sealed invitations with `haydn://invite/...` direct-to-app QR deep links, `#a=<acct>&o=<offerSha>&n=<base64urlName>` client-only fragment pins, joiner name sealed inside NTRU v2 payload, and non-consuming preview.
+- [x] **End-to-end encrypted exact-match public usernames:** Opt-in `@username` publishes a Falcon-signed X25519 sealed-intro public key (zero plaintext display name on relay); senders encrypt `{display_name, intro_text}` into fixed-size 1 KiB AES-256-GCM ciphertexts before POSTing so username servers cannot read requests even before acceptance.
+- [x] **Post-quantum 1:1 DMs:** Real Coppice E2E encryption, crash-safe transactional outbox with contiguous-prefix retirement, strict FIFO async send, active-chat fast-path polling (`1.5s` active / `350ms` enrollment burst / `3s` idle / `5–8s` offline backoff), fail-closed device revocation & egress fencing.
+- [x] **Small Encrypted Groups (2–8 people):** Owner-managed small groups tunneled over pairwise verified post-quantum Coppice channels (zero relay group-roster leakage, verified per-sender attribution, text/reactions/voice notes/files, and fail-closed read-only archiving on owner loss with zero silent group recreation).
+- [x] **Live WebRTC Audio & Video Calls:** Real `io.github.webrtc-sdk:android` media streams wired over Coppice-encrypted `CallOffer`/`CallAnswer`/`CallIce`/`CallEnd` signaling + strict TURN `RELAY_ONLY` enforcement when IP hiding is enabled (zero direct-IP fallback):
+  - **1:1 chats:** Live encrypted **Audio & Video** calls with fullscreen remote `SurfaceViewRenderer` + rounded local PiP preview and camera/mute/speaker controls.
+  - **Group chats:** Live encrypted **Audio-only** calls (video strictly disabled in state machine, engine, and UI).
+- [x] **Rich messaging & fixed-size bucket padding:** Replies, emoji reactions, voice notes, photos & file attachments (in-app Photo Picker + file picker, automatic EXIF/GPS stripping, SHA-256 verification). All `HaydnEvent` payloads are padded (`HPD1`) to fixed buckets (`512 B`, `2 KiB`, `8 KiB`, `32 KiB`) across Rust & Kotlin, and encrypted media blobs are padded (`HMB1`) to coarse buckets (`64 KiB`–`7.8 MB`).
+- [x] **Unlinkable capability-token enrollment mailboxes:** New chats mint opaque `cap-<64hex>` channels registered via `POST /v1/mailbox/caps` and authenticated strictly via `X-Haydn-Mailbox-Cap` (zero account IDs or group IDs on mailbox POST/GET).
+- [x] **Unified Inbox search:** Searches chats, local message history (paginated + jump-to-message), and offers 1-tap `@username` / invite-link start-chat shortcuts.
+
+### 2. Multi-Device & Seed-Free Browser Linking (`AGENTS.md §2.6`)
+- [x] **Seed-free phone-authorized device/browser linking:** Phone generates a short-lived (5-minute) single-use `haydn://link/<session>?r=<origin>#k=<ephemeralKey>&a=<acct>` QR/code (**24-word seed never leaves the phone or touches the browser**). Companion devices/browsers submit their own local public device key over AES-256-GCM `/v1/pairing/{session_id}`, phone approves via `CoppiceAccount.change_devices` rev `N+1`, and users can view & revoke linked devices (up to 15) in 1 tap under **You → Linked devices & browsers**.
+- [x] **Browser companion scaffold (`web/`):** Zero-dependency WebCrypto HKDF-SHA256 + AES-256-GCM seed-free pairing client (`web/index.html`, `web/pairing.js`, `web/README.md`).
+
+### 3. 3-Layer Privacy-Preserving Backup & Restore
+- [x] **Layer 1 — `.haydn-backup` Identity Key Backup:** Pure KMP RFC 9106 Argon2id (32 MiB) + AES-256-GCM export/import + Passkey-PRF hook, SAF UI, and RAM zeroization.
+- [x] **Layer 2 — Zero-Knowledge Encrypted Recovery Directory:** HKDF-derived `dirKey` + deterministic slot ID, fixed 16 KiB padded contact/chat locator on `/v1/backup/slots/{slot_id}` with monotonic anti-rollback protection.
+- [x] **Layer 3 — Encrypted Message Archive (Default ON, opt-out in Settings):** Fixed 64 KiB padded text chunks with random object IDs on strictly owner-only `/v1/backup/chunks/{object_id}`, full server wipe on toggle OFF, and automatic restore on recovery.
+
+### 4. Provable No-Log Relays, IP-Hiding Transport & Standalone `haydn-node`
+- [x] **TEE Remote Attestation (`GET /v1/attestation`):** Honest hardware enclave quote endpoint (AWS Nitro Enclave / AMD SEV-SNP / Intel TDX, or explicit `"software_unattested"` dev mode — never faked!) + client `RelayAttestationVerifier` + pinned PCR0 verification UI.
+- [x] **IP-Hiding Transport (Auto 2-Hop OHTTP Default in Prod + SOCKS5):** 2-hop Oblivious HTTP gateway (`GET /v1/ohttp/key`, `POST /v1/ohttp` using X25519 + HKDF-SHA256 + ChaCha20-Poly1305 with strict SSRF origin allowlist) **auto-enabled by default whenever 2+ distinct servers are configured** (`Node A <-> Node B` peering; single-node dev uses direct connection transparently; once 2-hop is active, fail-closed with no silent downgrade to direct IP), plus optional fail-closed SOCKS5 proxy (`host:port`, e.g., Tor/Orbot `127.0.0.1:9050`) configurable under **Settings → Network privacy & relay verification**.
+- [x] **Standalone `services/haydn-node/` Operator Package:** Reproducible multi-stage `Dockerfile`, confidential-computing `Dockerfile.tee` (AWS Nitro / SEV-SNP / TDX), hardened `docker-compose.yml` (relay + `coturn`, `logging: driver: none`), hardened `systemd` unit, `scripts/reproducible-build.sh`, and `.github/workflows/reproducible-release.yml` (SLSA provenance + SHA-256).
+
+### 5. Android UI, Security Audits, Tests & Benchmarks
+- [x] **Fingerprint + Optional Hardware Passkey Gate:** Real `BiometricPrompt` fingerprint unlock (plus optional `AndroidKeyStore` ECDSA P-256 hardware passkey second step under **Settings -> Passkey for login & linking**) required for app unlock (cold start + >30s background), account restore, and all device/browser linking actions (start link, approve, revoke), with fail-closed lock screen (`FLAG_SECURE`) and zero em dashes in app copy.
+- [x] **Material 3 Expressive (`1.5.0`)** + Android 12+ Dynamic Phone Color, `DM Sans` + `JetBrains Mono`, WCAG AA contrast, 200% font-scale reflow, `FLAG_SECURE` on secret/pairing/lock screens, updated `"Who can see what?"` transparency notice.
+- [x] **17 rounds of parallel security audits:** Zero Critical/High findings remaining across Haydn + upstream `coppice-client` fixes.
+- [x] **Automated test & benchmark coverage (168 tests passing):**
+  - 49 Rust workspace tests (including metadata reduction, TEE attestation, cap-mailboxes, 2-hop OHTTP + SSRF rejection, pairing channel, backup slots/chunks, and real-app mirrored benchmarks).
+  - 119 Android/KMP tests (76 `:shared:jvmTest`, 21 `:designSystem` [14 Paparazzi + 3 WCAG contrast + 4 UI state], 22 `:androidApp` unit tests including `AuthRequirementPolicy`, 30s lock timeout, signature rejection, and automated zero-em-dash copy scan).
+
+### 6. Haydn Spaces (Discord-Style Communities — Zero-SPOF Multi-Hub, Audio-Only VC & Coppice Private Vaults)
+- [x] **Phase 1 — Falcon-512 Auth, Live WebSockets & Invite Deep Links:** Post-quantum Falcon-512 `AccountStatement` + origin-bound `RequestProof` authentication (`/v1/session`, anti-replay nonces, persisted statement anti-rollback), mandatory Falcon-signed `PublicSigned` messages (`signature_verified`), zero-dependency RFC 6455 foreground WebSocket streaming (`/v1/streams` with Selective Multi-Hub Hibernation `/v1/session/park`), `haydn://space/...` QR + deep links, and admin invite code rotation.
+- [x] **Phase 2 — Live Audio-Only Voice Channels (Audio VC):** Real server-synced voice presence (`GET /v1/spaces/{id}/voice` + WS `voice_join`/`voice_mute`/`voice_leave` with automatic disconnect cleanup), audio-only WebRTC mesh signaling (`SpaceVoiceController.kt`, strictly zero video tracks + server-side `m=video` rejection + fail-closed TURN `RELAY_ONLY` when IP hiding is on).
+- [x] **Phase 3 — True Coppice PQ E2EE Private Vault Channels:** `PrivateVault` channels activate and route through genuine `coppice-client` post-quantum groups (`activateSpacePrivateVault`), setting `privacyClaims = true` ONLY when backed by a real enrolled Coppice group.
+- [x] **Phase 4 — Rich Discord-Style Messaging, Roles & Moderation:** Replies, emoji reactions, author edits, author/mod tombstone deletions, pinned messages, older history `before=` pagination, server-enforced per-channel slow mode (`429`), channel settings/delete, custom role upsert & member role assignment, Kick/Ban/Unban, Owner transfer, and Leave Space — all inside the Discord-style swipe-right UI with our top Space strip.
+- [x] **Phase 5 — Zero-SPOF Hub-to-Hub Standby Replication & 1-Click Self-Host:** Merkle-verified standby snapshot replication (`GET/POST /v1/spaces/{id}/replicate`) with monotonic anti-rollback (`409`), plus 1-click Docker/systemd deployment bundle (`services/haydn-space-node/deploy/`).
+- [x] **Phase 6 — Scale Benchmarks, Storage Optimization & Dual-Agent Security Hardening:** 1,000-member Merkle tree build in `0.35ms` (`9.4us` proof verify), 5,000-message Block-Roaring search in `12.67ms` (6x speedup via cached segment read handles), and 50-message history pagination in `0.13ms`. Followed by a full dual-agent (Gemini + Codex High) audit fixing all **5 Critical + 18 High** findings across `haydn-space-node`, `mobile/shared`, and `mobile/androidApp` (device-revocation session kill, replication auth & path-traversal hardening, lock-free timed WebSocket writes, strict `m=audio`-only SDP parsing, RBAC escalation prevention, length-prefixed Merkle `v2` leaves, crash-safe `sync_data()` persistence, mic mute persistence across lazy WebRTC tracks, strict `RELAY_ONLY` enforcement with zero localhost-prefix bypass, RFC 6455 fragmentation & mid-frame timeout handling, `KEY_CHANGED` Private Vault gating, and read-only announcement composers) — **152/152** Kotlin/Android/Paparazzi tests + **6/6** Rust Space tests passing.
+- [x] **Phase 7 — Large Audio Stages (SFU Bridge + Speaker/Listener/Hand-Raise) & Quilibrium L1 `SpaceManifest` Anchoring:** Added `VoiceStageRole` (`Speaker`/`Listener`), `hand_raised`/`muted_by_mod` stage moderation (`voice_raise_hand`, `voice_set_role`, `voice_mod_mute`, up to 1,000 listeners / 8 speakers), optional audio-only LiveKit/Str0m SFU HS256 JWT grant bridge (`POST /v1/spaces/{id}/voice/{cid}/sfu-token`, strictly `canPublishSources: ["microphone"]`, `canPublishData: false`, `can_publish_video: false`) + Docker `--profile sfu` sidecar, and Falcon-signed Quilibrium L1 `SpaceManifestAnchor` checkpoints (`GET/POST /v1/spaces/{id}/anchor`, deterministic length-prefixed `haydn.space.anchor.v1|` SHA-256 verified byte-for-byte across Rust & KMP, exact 3-byte SHAKE256 Dispatch bloom filter + `InboxMessagePut` protobuf frame encoding without dialing mainnet, durable `anchor.json` persistence & standby replication). Android UI (via Codex High) adds Stage status/role/hand-raise/mod controls and the Quilibrium anchor verification card — **156/156** Kotlin/Android/Paparazzi tests (`83` shared, `28` designSystem with all 16 goldens byte-identical, `45` androidApp) + **7/7** Rust Space tests + `clippy -D warnings` passing.
+
+---
+
+## Remaining / Future Roadmap
+- [ ] **Live Mainnet Quilibrium L1 `SpaceManifest` Broadcast:** Enable live PQNoise broadcast of the already-encoded `InboxMessagePut` manifest anchor frames to approved Quilibrium mainnet nodes once mainnet traffic is explicitly authorized.
+- [ ] **Live Production SFU Deployment & Load Test:** Deploy the `--profile sfu` LiveKit sidecar in staging and load-test 100–1,000 simultaneous audio-only listeners against `haydn-space-node`.
+- [ ] **Upstream `coppice-client` PRs #2–#6 merge** (#1 security/replica hardening **already merged**; #2 SQLite purge, #3 seed-free enrollment, #4 prepared send cancel, #5 crash-safe open, #6 `389x` `CoverTree` + parallel NTRU wrap are open).
+- [ ] **iOS / Kotlin Multiplatform port** (reusing pure KMP `mobile/shared` + official `coppice-mobile` Swift bindings).
+- [ ] **Native Quilibrium P2P transport** (replacing or augmenting HTTPS relays as Quilibrium delivery matures).
+- [ ] **Disappearing message timers** (gated on upstream `coppice-client` canonical SQLite purge API).
+- [ ] **Physical two-device field validation** of live WebRTC audio/video, group audio calls, and browser QR pairing over real LTE/Wi-Fi + TURN.

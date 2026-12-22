@@ -1,0 +1,148 @@
+package chat.haydn.app
+
+import chat.haydn.shared.*
+import chat.haydn.ui.haydn.spaces.*
+import java.net.URI
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+
+internal fun ActiveSpaceVoiceState.toVoiceSession() = VoiceSession(
+    spaceId, channelId, channelName, muted, localOnly = !transportLive,
+    speakerOn = speakerOn, statusLabel = stageStatus(),
+)
+
+internal fun ActiveSpaceVoiceState.stageStatus() = buildList {
+    val label = when (statusLabel) {
+        "Reconnecting audio...", "Removed from stage", "SFU grant invalid", "Paused: IP hiding turned on" -> statusLabel
+        else -> when {
+            sfuMode || listenerCount > 0 -> "Large stage · Audio only"
+            statusLabel.endsWith(" peer connected") || statusLabel.endsWith(" peers connected") ->
+                statusLabel.removeSuffix(" connected")
+            else -> statusLabel.ifBlank { "Audio only" }
+        }
+    }
+    add(label)
+    if (speakerCount > 0) add(if (speakerCount == 1) "1 speaker" else "$speakerCount speakers")
+    if (listenerCount > 0) add("$listenerCount listening")
+    if (handRaised) add("Hand raised")
+    if (mutedByMod) add("Muted by moderator")
+    if (myRole == VoiceStageRole.LISTENER) add("Listening only")
+}.joinToString(" · ")
+
+internal fun SpaceVoiceParticipant.stageName(showListening: Boolean = false): String {
+    val note = when {
+        handRaised && mutedByMod -> "hand raised, mod muted"
+        handRaised -> "hand raised"
+        mutedByMod -> "mod muted"
+        showListening && role == VoiceStageRole.LISTENER -> "listening"
+        else -> return displayName
+    }
+    return "$displayName ($note)"
+}
+
+internal fun BetaSpace.vaultConversation(channelId: String, conversations: List<BetaConversation>) =
+    vaultConversationIdByChannel[channelId]?.let { id ->
+        conversations.firstOrNull { it.id == id && it.isLocalCoppiceBacked }
+    }
+
+internal fun BetaSpace.toSpace(
+    voice: VoiceSession?,
+    conversations: List<BetaConversation> = emptyList(),
+    access: SpaceAccess = defaultMemberAccess,
+): Space {
+    val hubs = (listOf(activeHubUrl) + manifest.activeHubs).filter(String::isNotBlank).distinct()
+    val regions = hubs.mapNotNull { url ->
+        runCatching { URI(url).host.substringBefore('.').takeIf { it.matches(Regex("[a-zA-Z]{2}")) } }.getOrNull()
+    }
+    val hubLabel = if (hubs.size == 1) "1 hub" else "${hubs.size} hubs"
+    val count = manifest.memberCount
+    return Space(
+        name = name, shortName = name.substringBefore(' '), id = id,
+        members = if (count == 1L) "1 member" else "$count members",
+        hubs = if (regions.isNotEmpty() && regions.size == hubs.size)
+            "$hubLabel · ${regions.joinToString("/").uppercase()}" else hubLabel,
+        channels = manifest.channels.map { ch ->
+            val kind = when {
+                ch.kind == SpaceChannelKind.AUDIO_STAGE -> ChannelKind.Stage
+                ch.privacyTier == SpaceChannelPrivacyTier.PRIVATE_VAULT -> ChannelKind.Vault
+                ch.privacyTier == SpaceChannelPrivacyTier.MEMBERS_ONLY -> ChannelKind.Members
+                else -> ChannelKind.Public
+            }
+            val joined = kind == ChannelKind.Stage && voice?.spaceId == id && voice.channelId == ch.channelId
+            val vault = if (kind == ChannelKind.Vault) vaultConversation(ch.channelId, conversations) else null
+            val participants = voiceParticipantsByChannel[ch.channelId]
+            SpaceChannel(
+                name = ch.name, id = ch.channelId, kind = kind, unread = ch.unreadCount,
+                listeners = when {
+                    kind != ChannelKind.Stage -> emptyList()
+                    participants != null -> {
+                        val hasSpeakers = participants.any { it.role == VoiceStageRole.SPEAKER }
+                        participants.take(12).map { Listener(it.stageName(hasSpeakers), it.muted) }
+                    }
+                    joined && voice?.localOnly == true && voice.statusLabel == null -> listOf(Listener("You", voice.muted))
+                    else -> emptyList()
+                },
+                privacyClaims = vault != null && vault.trustStatus != BetaTrustStatus.KEY_CHANGED,
+                canReadHosted = ch.hostedText && access.canRead(ch),
+                readOnly = when (kind) {
+                    ChannelKind.Vault -> vault?.isReadOnlyArchive == true || vault?.isLocked == true ||
+                        vault?.trustStatus == BetaTrustStatus.KEY_CHANGED
+                    ChannelKind.Public, ChannelKind.Members -> !access.canSend(ch)
+                    ChannelKind.Stage -> false
+                },
+            )
+        },
+    )
+}
+
+internal fun SpaceMessageInfo.toMessage(manifest: SpaceManifestInfo, byId: Map<String, SpaceMessageInfo> = emptyMap()): SpaceMessage {
+    val role = manifest.roles.filter { it.roleId in authorRoleIds && it.roleId != "member" }
+        .maxByOrNull { it.position }
+    val tag = when {
+        authorAccountHex == manifest.founderAccountHex -> "Owner"
+        role?.roleId == "moderator" -> "Mod"
+        role != null -> role.name
+        authorAccountHex in manifest.adminAccounts -> "Admin"
+        else -> null
+    }
+    val time = Instant.ofEpochMilli(createdAtMs).atZone(ZoneId.systemDefault()).format(messageTime)
+    val preview = replyToEventId?.let { id ->
+        val original = byId[id]
+        when {
+            original == null -> "Reply to an earlier message"
+            original.deleted -> "Message deleted"
+            else -> "${original.authorName} · ${original.body.take(120)}"
+        }
+    }
+    return SpaceMessage(authorName, time, if (deleted) "" else body, tag, authorAccountHex, createdAtMs, eventId,
+        signatureVerified = signatureVerified, replyPreview = preview.takeUnless { deleted },
+        edited = editedAtMs != null, deleted = deleted, pinned = pinned,
+        reactions = if (deleted) emptyList() else reactions.mapNotNull { (emoji, accounts) ->
+            if (accounts.isEmpty()) null else emoji to accounts.size
+        })
+}
+
+private val messageTime = DateTimeFormatter.ofPattern("HH:mm")
+
+internal fun BetaSpace.hostedEvents(channelId: String, events: List<SpaceMessageInfo>): List<SpaceMessageInfo> {
+    if (!supportsHostedText(channelId)) return emptyList()
+    return events.filter { it.spaceId == id && it.channelId == channelId &&
+        it.privacyTier != SpaceChannelPrivacyTier.PRIVATE_VAULT }.distinctBy { it.eventId }
+}
+
+internal fun BetaConversation.vaultMessages(query: String): List<SpaceMessage> {
+    if (!isLocalCoppiceBacked || isLocked) return emptyList()
+    return messages.asSequence().filterNot { it.hiddenLocally || it.isPreEnrollmentPlaintextIntro }
+        .filter { query.isBlank() || it.text.orEmpty().contains(query.trim(), ignoreCase = true) }
+        .distinctBy { it.eventIdHex }.map { msg ->
+            val author = if (msg.fromMe) "You" else msg.senderName ?: "Member"
+            SpaceMessage(
+                author, msg.timeLabel, msg.text ?: msg.fileName ?: msg.voiceCaption
+                    ?: if (msg.voiceDurationMs != null) "Voice note" else "Attachment",
+                authorId = if (msg.fromMe) "self" else "member:$author", timestamp = msg.createdAtMs,
+                id = msg.eventIdHex, replyPreview = msg.replyPreviewText,
+                reactions = msg.reactions.values.groupingBy { it }.eachCount().toList(),
+            )
+        }.toList()
+}

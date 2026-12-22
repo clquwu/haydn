@@ -1,0 +1,697 @@
+package chat.haydn.shared
+
+import kotlinx.serialization.SerialName
+import kotlinx.serialization.Serializable
+
+/**
+ * Pure-KMP models, Merkle membership verifier, and Zero-SPOF multi-hub failover policy
+ * for Haydn Spaces (matching `services/haydn-space-node` byte-for-byte).
+ */
+@Serializable
+enum class SpaceChannelPrivacyTier {
+    @SerialName("public_signed")
+    PUBLIC_SIGNED,
+
+    @SerialName("members_only")
+    MEMBERS_ONLY,
+
+    @SerialName("private_vault")
+    PRIVATE_VAULT;
+
+    val e2eeActive: Boolean
+        get() = this == PRIVATE_VAULT
+
+    val shortBadge: String
+        get() = when (this) {
+            PUBLIC_SIGNED -> "Public · Signed"
+            MEMBERS_ONLY -> "Members only"
+            PRIVATE_VAULT -> "Private vault · Encrypted"
+        }
+
+    val honestPrivacyLabel: String
+        get() = when (this) {
+            PUBLIC_SIGNED -> "Public. Signed by author. Members and hosting server can read messages."
+            MEMBERS_ONLY -> "Members only. Hosting server enforces access and can read messages."
+            PRIVATE_VAULT -> "Private vault. End-to-end encrypted for approved devices."
+        }
+}
+
+@Serializable
+enum class SpaceChannelKind {
+    @SerialName("text")
+    TEXT,
+
+    /** Hosted Spaces support Audio-Only Stage channels (video is excluded on hosted Spaces). */
+    @SerialName("audio_stage")
+    AUDIO_STAGE,
+}
+
+@Serializable
+data class SpaceRoleInfo(
+    @SerialName("role_id") val roleId: String,
+    val name: String,
+    val permissions: Long,
+    val position: Int = 0,
+)
+
+@Serializable
+data class SpaceChannelInfo(
+    @SerialName("channel_id") val channelId: String,
+    val name: String,
+    val topic: String = "",
+    val kind: SpaceChannelKind = SpaceChannelKind.TEXT,
+    @SerialName("privacy_tier") val privacyTier: SpaceChannelPrivacyTier = SpaceChannelPrivacyTier.PUBLIC_SIGNED,
+    @SerialName("min_read_perm") val minReadPerm: Long = 1L,
+    @SerialName("min_send_perm") val minSendPerm: Long = 2L,
+    @SerialName("coppice_group_id_hex") val coppiceGroupIdHex: String? = null,
+    @SerialName("slow_mode_secs") val slowModeSecs: Int = 0,
+    val unreadCount: Int = 0,
+    val lastPreview: String = "",
+    val lastSeq: Long = 0L,
+) {
+    val hostedText: Boolean
+        get() = kind == SpaceChannelKind.TEXT && privacyTier != SpaceChannelPrivacyTier.PRIVATE_VAULT
+}
+
+@Serializable
+data class SpaceMemberInfo(
+    @SerialName("account_id_hex") val accountIdHex: String,
+    @SerialName("display_name") val displayName: String,
+    @SerialName("role_ids") val roleIds: List<String> = emptyList(),
+    @SerialName("joined_at_ms") val joinedAtMs: Long = 0L,
+    val banned: Boolean = false,
+)
+
+@Serializable
+data class SpaceMembersPage(
+    val members: List<SpaceMemberInfo>,
+    @SerialName("next_cursor") val nextCursor: Int? = null,
+)
+
+@Serializable
+data class SpaceMerkleProof(
+    @SerialName("space_id") val spaceId: String,
+    @SerialName("membership_root_hex") val membershipRootHex: String,
+    @SerialName("leaf_index") val leafIndex: Int,
+    @SerialName("total_leaves") val totalLeaves: Int,
+    @SerialName("siblings_hex") val siblingsHex: List<String>,
+    val member: SpaceMemberInfo,
+)
+
+@Serializable
+data class SpaceManifestInfo(
+    @SerialName("space_id") val spaceId: String,
+    val name: String,
+    val description: String = "",
+    @SerialName("invite_code") val inviteCode: String = "",
+    @SerialName("manifest_revision") val manifestRevision: Long = 1L,
+    @SerialName("previous_manifest_hash") val previousManifestHash: String = "",
+    @SerialName("founder_account_hex") val founderAccountHex: String = "",
+    @SerialName("admin_accounts") val adminAccounts: List<String> = emptyList(),
+    @SerialName("approval_threshold") val approvalThreshold: Int = 1,
+    @SerialName("active_hubs") val activeHubs: List<String> = emptyList(),
+    val roles: List<SpaceRoleInfo> = emptyList(),
+    val channels: List<SpaceChannelInfo> = emptyList(),
+    @SerialName("membership_root_hex") val membershipRootHex: String = "",
+    @SerialName("revocation_root_hex") val revocationRootHex: String = "",
+    @SerialName("member_count") val memberCount: Long = 1L,
+    @SerialName("updated_at_ms") val updatedAtMs: Long = 0L,
+)
+
+@Serializable
+data class SpaceMessageInfo(
+    val seq: Long,
+    @SerialName("space_id") val spaceId: String,
+    @SerialName("channel_id") val channelId: String,
+    @SerialName("event_id") val eventId: String,
+    @SerialName("author_account_hex") val authorAccountHex: String,
+    @SerialName("author_name") val authorName: String,
+    @SerialName("author_role_ids") val authorRoleIds: List<String> = emptyList(),
+    @SerialName("created_at_ms") val createdAtMs: Long = 0L,
+    val body: String,
+    @SerialName("privacy_tier") val privacyTier: SpaceChannelPrivacyTier = SpaceChannelPrivacyTier.PUBLIC_SIGNED,
+    @SerialName("author_signature_hex") val authorSignatureHex: String = "",
+    @SerialName("signature_verified") val signatureVerified: Boolean = false,
+    @SerialName("reply_to_event_id") val replyToEventId: String? = null,
+    @SerialName("edited_at_ms") val editedAtMs: Long? = null,
+    val deleted: Boolean = false,
+    val pinned: Boolean = false,
+    val reactions: Map<String, List<String>> = emptyMap(),
+)
+
+@Serializable
+enum class VoiceStageRole {
+    @SerialName("speaker")
+    SPEAKER,
+
+    @SerialName("listener")
+    LISTENER,
+}
+
+@Serializable
+data class SpaceVoiceParticipant(
+    @SerialName("account_id_hex") val accountIdHex: String,
+    @SerialName("display_name") val displayName: String,
+    val muted: Boolean = false,
+    val speaking: Boolean = false,
+    @SerialName("joined_at_ms") val joinedAtMs: Long = 0L,
+    val role: VoiceStageRole = VoiceStageRole.SPEAKER,
+    @SerialName("hand_raised") val handRaised: Boolean = false,
+    @SerialName("muted_by_mod") val mutedByMod: Boolean = false,
+)
+
+@Serializable
+data class SpaceVoiceSnapshot(
+    @SerialName("space_id") val spaceId: String,
+    val channels: Map<String, List<SpaceVoiceParticipant>> = emptyMap(),
+)
+
+data class ActiveSpaceVoiceState(
+    val spaceId: String,
+    val channelId: String,
+    val channelName: String,
+    val muted: Boolean = false,
+    val speakerOn: Boolean = true,
+    val connectedPeers: Int = 0,
+    val relayOnlyEnforced: Boolean = true,
+    val transportLive: Boolean = false,
+    val statusLabel: String = "Connecting...",
+    val myRole: VoiceStageRole = VoiceStageRole.SPEAKER,
+    val handRaised: Boolean = false,
+    val mutedByMod: Boolean = false,
+    val sfuMode: Boolean = false,
+    val speakerCount: Int = 0,
+    val listenerCount: Int = 0,
+)
+
+@Serializable
+data class SpaceSfuGrantInfo(
+    val mode: String,
+    @SerialName("sfu_url") val sfuUrl: String? = null,
+    val token: String? = null,
+    @SerialName("room_name") val roomName: String,
+    val role: VoiceStageRole = VoiceStageRole.LISTENER,
+    @SerialName("can_publish_audio") val canPublishAudio: Boolean = false,
+    @SerialName("can_publish_video") val canPublishVideo: Boolean = false,
+    @SerialName("speaker_limit") val speakerLimit: Int = 8,
+    @SerialName("listener_limit") val listenerLimit: Int = 1000,
+    @SerialName("expires_at_ms") val expiresAtMs: Long = 0L,
+)
+
+@Serializable
+data class SpaceManifestAnchorInfo(
+    @SerialName("space_id") val spaceId: String,
+    @SerialName("manifest_revision") val manifestRevision: Long,
+    @SerialName("anchor_digest_hex") val anchorDigestHex: String,
+    @SerialName("previous_manifest_hash") val previousManifestHash: String = "",
+    @SerialName("membership_root_hex") val membershipRootHex: String = "",
+    @SerialName("revocation_root_hex") val revocationRootHex: String = "",
+    @SerialName("active_hubs") val activeHubs: List<String> = emptyList(),
+    @SerialName("quil_topic_hex") val quilTopicHex: String = "",
+    @SerialName("quil_bloom_filter_hex") val quilBloomFilterHex: String = "",
+    @SerialName("signer_account_hex") val signerAccountHex: String = "",
+    @SerialName("signer_device_id_hex") val signerDeviceIdHex: String = "",
+    @SerialName("signed_origin") val signedOrigin: String = "",
+    @SerialName("signer_statement_revision") val signerStatementRevision: Long = 0L,
+    @SerialName("anchored_at_ms") val anchoredAtMs: Long = 0L,
+    @SerialName("proof_base64") val proofBase64: String = "",
+    @SerialName("quil_dispatch_status") val quilDispatchStatus: String = "",
+)
+
+@Serializable
+data class SpaceAnchorStatusInfo(
+    @SerialName("space_id") val spaceId: String,
+    @SerialName("quil_topic_hex") val quilTopicHex: String = "",
+    @SerialName("quil_bloom_filter_hex") val quilBloomFilterHex: String = "",
+    @SerialName("current_manifest_revision") val currentManifestRevision: Long = 0L,
+    @SerialName("current_anchor_digest_hex") val currentAnchorDigestHex: String = "",
+    @SerialName("matches_current_manifest") val matchesCurrentManifest: Boolean = false,
+    val anchor: SpaceManifestAnchorInfo? = null,
+)
+
+@Serializable
+data class SpaceDigestInfo(
+    @SerialName("space_id") val spaceId: String,
+    @SerialName("channel_id") val channelId: String,
+    @SerialName("latest_seq") val latestSeq: Long,
+    @SerialName("unread_count") val unreadCount: Long,
+    @SerialName("latest_preview") val latestPreview: String = "",
+    @SerialName("latest_at_ms") val latestAtMs: Long = 0L,
+)
+
+@Serializable
+data class BetaSpace(
+    val manifest: SpaceManifestInfo,
+    val activeHubUrl: String = "",
+    val activeChannelId: String = "general",
+    val messagesByChannel: Map<String, List<SpaceMessageInfo>> = emptyMap(),
+    val seenSeqByChannel: Map<String, Long> = emptyMap(),
+    val membershipVerified: Boolean = false,
+    val voiceParticipantsByChannel: Map<String, List<SpaceVoiceParticipant>> = emptyMap(),
+    /** Maps PrivateVault channelId -> local real Coppice PQ E2EE conversation ID (`AGENTS.md §2.3`). */
+    val vaultConversationIdByChannel: Map<String, String> = emptyMap(),
+    /** Latest verified Falcon-signed Quilibrium L1 `SpaceManifestAnchor` control-plane checkpoint. */
+    val latestAnchor: SpaceManifestAnchorInfo? = null,
+) {
+    val id: String get() = manifest.spaceId
+    val name: String get() = manifest.name
+    val totalUnread: Int get() = manifest.channels.sumOf { it.unreadCount }
+
+    // A send acknowledgement can arrive ahead of posts we have not fetched yet.
+    // Only advance past our own message if the previous sequence is already known.
+    internal fun cursorAfterSend(channelId: String, sentSeq: Long): Long {
+        val seen = seenSeqByChannel[channelId] ?: 0L
+        return if (sentSeq == seen + 1L) sentSeq else seen
+    }
+
+    fun supportsHostedText(channelId: String): Boolean {
+        val channel = manifest.channels.singleOrNull { it.channelId == channelId } ?: return false
+        return channel.hostedText
+    }
+}
+
+/**
+ * Pure-KMP SHA-256 Merkle membership verifier matching `services/haydn-space-node/src/merkle.rs`.
+ */
+object SpaceMerkleVerifier {
+    /**
+     * Audit H-06: length-prefixed canonical encoding matching `services/haydn-space-node/src/model.rs`
+     * byte-for-byte (`haydn.space.member.v2|`), preventing delimiter collisions.
+     */
+    fun memberLeafHash(member: SpaceMemberInfo): ByteArray {
+        val sortedRoles = member.roleIds.sorted().joinToString(",")
+        val bannedBit = if (member.banned) "1" else "0"
+        val prefix = "haydn.space.member.v2|".encodeToByteArray()
+        val fields = listOf(
+            member.accountIdHex.encodeToByteArray(),
+            member.displayName.encodeToByteArray(),
+            sortedRoles.encodeToByteArray(),
+            bannedBit.encodeToByteArray(),
+        )
+        val totalLen = prefix.size + fields.sumOf { 4 + it.size }
+        val buf = ByteArray(totalLen)
+        prefix.copyInto(buf, 0)
+        var off = prefix.size
+        for (f in fields) {
+            val len = f.size
+            buf[off++] = ((len ushr 24) and 0xFF).toByte()
+            buf[off++] = ((len ushr 16) and 0xFF).toByte()
+            buf[off++] = ((len ushr 8) and 0xFF).toByte()
+            buf[off++] = (len and 0xFF).toByte()
+            f.copyInto(buf, off)
+            off += len
+        }
+        return PlatformCrypto.sha256(buf)
+    }
+
+    fun hashNode(depth: Int, index: Long, left: ByteArray, right: ByteArray): ByteArray {
+        val prefix = "haydn.space.merkle.node.v1|".encodeToByteArray()
+        val buf = ByteArray(prefix.size + 4 + 8 + 32 + 32)
+        prefix.copyInto(buf, 0)
+        var off = prefix.size
+        buf[off++] = ((depth ushr 24) and 0xFF).toByte()
+        buf[off++] = ((depth ushr 16) and 0xFF).toByte()
+        buf[off++] = ((depth ushr 8) and 0xFF).toByte()
+        buf[off++] = (depth and 0xFF).toByte()
+        for (shift in 56 downTo 0 step 8) {
+            buf[off++] = ((index ushr shift) and 0xFF).toByte()
+        }
+        left.copyInto(buf, off)
+        right.copyInto(buf, off + 32)
+        return PlatformCrypto.sha256(buf)
+    }
+
+    fun verify(proof: SpaceMerkleProof): Boolean {
+        if (proof.totalLeaves <= 0 || proof.leafIndex < 0 || proof.leafIndex >= proof.totalLeaves) {
+            return false
+        }
+        var width = 1
+        var depth = 0
+        while (width < proof.totalLeaves) {
+            width = width shl 1
+            depth++
+        }
+        if (proof.siblingsHex.size != depth) return false
+        var cur = memberLeafHash(proof.member)
+        var idx = proof.leafIndex
+        for (d in 0 until depth) {
+            val sibHex = proof.siblingsHex[d].trim().lowercase()
+            if (sibHex.length != 64 || !sibHex.all { it in '0'..'9' || it in 'a'..'f' }) {
+                return false
+            }
+            val sib = sibHex.hexToBytes()
+            cur = if ((idx and 1) == 0) {
+                hashNode(d, (idx ushr 1).toLong(), cur, sib)
+            } else {
+                hashNode(d, (idx ushr 1).toLong(), sib, cur)
+            }
+            idx = idx ushr 1
+        }
+        return cur.toHexLower() == proof.membershipRootHex.trim().lowercase()
+    }
+}
+
+/**
+ * Phase 7 (Audit H-A1/H-K1): Deterministic, length-prefixed SHA-256 manifest anchor verifier matching
+ * `services/haydn-space-node/src/model.rs` (`haydn.space.anchor.v2|`) byte-for-byte.
+ */
+object SpaceManifestVerifier {
+    private val HEX_6_RE = Regex("^[0-9a-fA-F]{6}$")
+    private val B64_RE = Regex("^[A-Za-z0-9+/]+={0,2}$")
+
+    private fun appendLengthPrefixed(out: MutableList<Byte>, bytes: ByteArray) {
+        val len = bytes.size
+        out.add(((len ushr 24) and 0xFF).toByte())
+        out.add(((len ushr 16) and 0xFF).toByte())
+        out.add(((len ushr 8) and 0xFF).toByte())
+        out.add((len and 0xFF).toByte())
+        for (b in bytes) out.add(b)
+    }
+
+    fun deriveQuilTopicHex(spaceId: String): String {
+        val prefix = "haydn.quil.space.manifest.v1|".encodeToByteArray()
+        val idBytes = spaceId.encodeToByteArray()
+        val input = ByteArray(prefix.size + idBytes.size)
+        prefix.copyInto(input, 0)
+        idBytes.copyInto(input, prefix.size)
+        val topic = PlatformCrypto.sha256(input)
+        topic[0] = (topic[0].toInt() and 0x3F).toByte()
+        if (topic.all { it == 0.toByte() }) {
+            topic[31] = 1
+        }
+        return topic.toHexLower()
+    }
+
+    private fun isValidProofBase64(raw: String): Boolean {
+        val s = raw.trim()
+        if (s.length < 88 || s.length % 4 != 0 || !B64_RE.matches(s)) return false
+        val pad = when {
+            s.endsWith("==") -> 2
+            s.endsWith("=") -> 1
+            else -> 0
+        }
+        val decodedLen = (s.length / 4) * 3 - pad
+        return decodedLen >= 64
+    }
+
+    fun anchorDigestHex(manifest: SpaceManifestInfo): String {
+        val buf = ArrayList<Byte>(512)
+        for (b in "haydn.space.anchor.v2|".encodeToByteArray()) buf.add(b)
+        val admins = manifest.adminAccounts.sorted()
+        val roles = manifest.roles.sortedBy { it.roleId }
+        val channels = manifest.channels.sortedBy { it.channelId }
+
+        appendLengthPrefixed(buf, manifest.spaceId.encodeToByteArray())
+        appendLengthPrefixed(buf, manifest.name.encodeToByteArray())
+        appendLengthPrefixed(buf, manifest.description.encodeToByteArray())
+        appendLengthPrefixed(buf, manifest.manifestRevision.toString().encodeToByteArray())
+        appendLengthPrefixed(buf, manifest.previousManifestHash.encodeToByteArray())
+        appendLengthPrefixed(buf, manifest.founderAccountHex.encodeToByteArray())
+        appendLengthPrefixed(buf, admins.size.toString().encodeToByteArray())
+        for (a in admins) appendLengthPrefixed(buf, a.encodeToByteArray())
+        appendLengthPrefixed(buf, manifest.approvalThreshold.toString().encodeToByteArray())
+        // Preserve failover priority order of activeHubs!
+        appendLengthPrefixed(buf, manifest.activeHubs.size.toString().encodeToByteArray())
+        for (hub in manifest.activeHubs) appendLengthPrefixed(buf, hub.encodeToByteArray())
+        appendLengthPrefixed(buf, roles.size.toString().encodeToByteArray())
+        for (r in roles) {
+            appendLengthPrefixed(buf, r.roleId.encodeToByteArray())
+            appendLengthPrefixed(buf, r.name.encodeToByteArray())
+            appendLengthPrefixed(buf, r.permissions.toString().encodeToByteArray())
+            appendLengthPrefixed(buf, r.position.toString().encodeToByteArray())
+        }
+        appendLengthPrefixed(buf, channels.size.toString().encodeToByteArray())
+        for (ch in channels) {
+            val kind = if (ch.kind == SpaceChannelKind.AUDIO_STAGE) "audio_stage" else "text"
+            val tier = when (ch.privacyTier) {
+                SpaceChannelPrivacyTier.PUBLIC_SIGNED -> "public_signed"
+                SpaceChannelPrivacyTier.MEMBERS_ONLY -> "members_only"
+                SpaceChannelPrivacyTier.PRIVATE_VAULT -> "private_vault"
+            }
+            appendLengthPrefixed(buf, ch.channelId.encodeToByteArray())
+            appendLengthPrefixed(buf, ch.name.encodeToByteArray())
+            appendLengthPrefixed(buf, ch.topic.encodeToByteArray())
+            appendLengthPrefixed(buf, kind.encodeToByteArray())
+            appendLengthPrefixed(buf, tier.encodeToByteArray())
+            appendLengthPrefixed(buf, ch.minReadPerm.toString().encodeToByteArray())
+            appendLengthPrefixed(buf, ch.minSendPerm.toString().encodeToByteArray())
+            appendLengthPrefixed(buf, (ch.coppiceGroupIdHex ?: "").encodeToByteArray())
+            appendLengthPrefixed(buf, ch.slowModeSecs.toString().encodeToByteArray())
+        }
+        appendLengthPrefixed(buf, manifest.membershipRootHex.encodeToByteArray())
+        appendLengthPrefixed(buf, manifest.revocationRootHex.encodeToByteArray())
+        appendLengthPrefixed(buf, manifest.memberCount.toString().encodeToByteArray())
+        return PlatformCrypto.sha256(buf.toByteArray()).toHexLower()
+    }
+
+    fun verifyAnchor(anchor: SpaceManifestAnchorInfo, manifest: SpaceManifestInfo): Boolean {
+        val isAuthorizedSigner = anchor.signerAccountHex.isNotBlank() && (
+            anchor.signerAccountHex == manifest.founderAccountHex ||
+                anchor.signerAccountHex in manifest.adminAccounts
+            )
+        return anchor.spaceId == manifest.spaceId &&
+            anchor.manifestRevision == manifest.manifestRevision &&
+            isAuthorizedSigner &&
+            anchor.anchorDigestHex.equals(anchorDigestHex(manifest), ignoreCase = true) &&
+            anchor.previousManifestHash == manifest.previousManifestHash &&
+            anchor.membershipRootHex.equals(manifest.membershipRootHex, ignoreCase = true) &&
+            anchor.revocationRootHex.equals(manifest.revocationRootHex, ignoreCase = true) &&
+            anchor.activeHubs == manifest.activeHubs &&
+            anchor.quilTopicHex.equals(deriveQuilTopicHex(manifest.spaceId), ignoreCase = true) &&
+            HEX_6_RE.matches(anchor.quilBloomFilterHex) &&
+            isValidProofBase64(anchor.proofBase64)
+    }
+}
+
+/**
+ * Pure-KMP Zero-SPOF multi-hub selection & Selective Multi-Hub Hibernation planner:
+ * keeps exactly 1 foreground hub active while marking all backup/background hubs parked.
+ */
+object SpaceHubFailoverPolicy {
+    data class HubPlan(
+        val foregroundHub: String,
+        val parkedHubs: List<String>,
+    )
+
+    /**
+     * Audit C-05: validate every candidate hub URL through [canonicalizeOperatorOriginUrl]
+     * (rejects cleartext non-loopback HTTP, SSRF metadata hosts, embedded credentials, paths, and queries).
+     */
+    fun orderedCandidateHubs(manifestHubs: List<String>, fallbackHubs: List<String>): List<String> =
+        (manifestHubs + fallbackHubs)
+            .mapNotNull { canonicalizeOperatorOriginUrl(it, allowLanHttp = false) }
+            .distinct()
+
+    fun planSelectiveHibernation(
+        activeSpaceHub: String,
+        allJoinedSpaceHubs: List<String>,
+    ): HubPlan {
+        val fg = activeSpaceHub.trim().trimEnd('/')
+        val parked = allJoinedSpaceHubs
+            .map { it.trim().trimEnd('/') }
+            .filter { it.isNotEmpty() && it != fg }
+            .distinct()
+        return HubPlan(foregroundHub = fg, parkedHubs = parked)
+    }
+}
+
+/**
+ * Pure-KMP `haydn://space/{spaceId}?code={inviteCode}&hub={encodedHub}` deep-link builder & parser.
+ */
+data class ParsedSpaceInvite(
+    val spaceId: String,
+    val inviteCode: String,
+    val hubUrl: String?,
+)
+
+object SpaceInviteLink {
+    private val SPACE_ID_RE = Regex("^[a-zA-Z0-9_-]{1,64}$")
+    private val INVITE_CODE_RE = Regex("^[0-9a-fA-F]{16,64}$")
+
+    private fun percentEncode(raw: String): String {
+        val bytes = raw.encodeToByteArray()
+        val sb = StringBuilder(bytes.size * 2)
+        for (b in bytes) {
+            val c = b.toInt() and 0xFF
+            val unreserved = (c in 'A'.code..'Z'.code) ||
+                (c in 'a'.code..'z'.code) ||
+                (c in '0'.code..'9'.code) ||
+                c == '-'.code || c == '_'.code || c == '.'.code || c == '~'.code
+            if (unreserved) {
+                sb.append(c.toChar())
+            } else {
+                sb.append('%')
+                sb.append("0123456789ABCDEF"[c ushr 4])
+                sb.append("0123456789ABCDEF"[c and 0x0F])
+            }
+        }
+        return sb.toString()
+    }
+
+    private fun percentDecode(raw: String): String? {
+        val out = ByteArray(raw.length)
+        var outLen = 0
+        var i = 0
+        while (i < raw.length) {
+            val ch = raw[i]
+            if (ch == '%') {
+                if (i + 2 >= raw.length) return null
+                val hi = raw[i + 1].digitToIntOrNull(16) ?: return null
+                val lo = raw[i + 2].digitToIntOrNull(16) ?: return null
+                out[outLen++] = ((hi shl 4) or lo).toByte()
+                i += 3
+            } else if (ch == '+') {
+                out[outLen++] = ' '.code.toByte()
+                i++
+            } else if (ch.code <= 0x7F) {
+                out[outLen++] = ch.code.toByte()
+                i++
+            } else {
+                return null
+            }
+        }
+        return out.copyOf(outLen).decodeToString()
+    }
+
+    fun build(spaceId: String, inviteCode: String, hubUrl: String? = null): String {
+        val sid = spaceId.trim()
+        val code = inviteCode.trim().lowercase()
+        require(SPACE_ID_RE.matches(sid)) { "Invalid space ID" }
+        require(INVITE_CODE_RE.matches(code)) { "Invalid invite code" }
+        val base = "haydn://space/$sid?code=$code"
+        val cleanHub = hubUrl?.trim()?.takeIf { it.isNotEmpty() }
+            ?.let { canonicalizeOperatorOriginUrl(it, allowLanHttp = true) }
+        return if (cleanHub != null) "$base&hub=${percentEncode(cleanHub)}" else base
+    }
+
+    fun parse(raw: String): ParsedSpaceInvite? {
+        val trimmed = raw.trim()
+        val prefix = "haydn://space/"
+        if (!trimmed.startsWith(prefix, ignoreCase = true)) return null
+        val rest = trimmed.substring(prefix.length)
+        val qIdx = rest.indexOf('?')
+        if (qIdx <= 0) return null
+        val spaceId = rest.substring(0, qIdx).trimEnd('/')
+        if (!SPACE_ID_RE.matches(spaceId)) return null
+        val query = rest.substring(qIdx + 1).substringBefore('#')
+        val params = mutableMapOf<String, String>()
+        for (pair in query.split('&')) {
+            if (pair.isEmpty()) continue
+            val eq = pair.indexOf('=')
+            if (eq <= 0) continue
+            val k = pair.substring(0, eq).lowercase()
+            val v = percentDecode(pair.substring(eq + 1)) ?: return null
+            params[k] = v
+        }
+        val code = params["code"]?.trim()?.lowercase() ?: return null
+        if (!INVITE_CODE_RE.matches(code)) return null
+        val hubRaw = params["hub"]?.trim()?.takeIf { it.isNotEmpty() }
+        val hubUrl = if (hubRaw != null) {
+            canonicalizeOperatorOriginUrl(hubRaw, allowLanHttp = true) ?: return null
+        } else {
+            null
+        }
+        return ParsedSpaceInvite(spaceId = spaceId, inviteCode = code, hubUrl = hubUrl)
+    }
+}
+
+/**
+ * Pure-KMP RFC 6455 WebSocket frame encoder & header validator used by `SpaceWebSocketClient`.
+ */
+object SpaceWsFrameCodec {
+    const val OPCODE_CONTINUATION: Int = 0x0
+    const val OPCODE_TEXT: Int = 0x1
+    const val OPCODE_CLOSE: Int = 0x8
+    const val OPCODE_PING: Int = 0x9
+    const val OPCODE_PONG: Int = 0xA
+    const val MAX_FRAME_BYTES: Int = 256 * 1024
+
+    fun encodeMaskedClientFrame(opcode: Int, payload: ByteArray, maskKey: ByteArray): ByteArray {
+        require(maskKey.size == 4) { "WebSocket mask key must be 4 bytes" }
+        require(payload.size <= MAX_FRAME_BYTES) { "WebSocket frame exceeds $MAX_FRAME_BYTES bytes" }
+        val len = payload.size
+        val headerSize = when {
+            len <= 125 -> 2 + 4
+            len <= 65_535 -> 2 + 2 + 4
+            else -> 2 + 8 + 4
+        }
+        val out = ByteArray(headerSize + len)
+        out[0] = (0x80 or (opcode and 0x0F)).toByte()
+        var off = 2
+        when {
+            len <= 125 -> {
+                out[1] = (0x80 or len).toByte()
+            }
+            len <= 65_535 -> {
+                out[1] = (0x80 or 126).toByte()
+                out[off++] = ((len ushr 8) and 0xFF).toByte()
+                out[off++] = (len and 0xFF).toByte()
+            }
+            else -> {
+                out[1] = (0x80 or 127).toByte()
+                val l = len.toLong()
+                for (shift in 56 downTo 0 step 8) {
+                    out[off++] = ((l ushr shift) and 0xFF).toByte()
+                }
+            }
+        }
+        maskKey.copyInto(out, off)
+        off += 4
+        for (i in 0 until len) {
+            out[off + i] = (payload[i].toInt() xor maskKey[i and 3].toInt()).toByte()
+        }
+        return out
+    }
+}
+
+/**
+ * Auto-binds incoming real Coppice E2EE vault groups to their matching Space `PRIVATE_VAULT` channel.
+ *
+ * Fail-closed rules:
+ * - Only active (`!isReadOnlyArchive`), `isLocalCoppiceBacked` group conversations qualify.
+ * - Group owner MUST be the Space founder or an explicit Space admin (`manifest.adminAccounts`).
+ * - Exact title match `"${space.name} · #${channel.name}"` and a single unambiguous candidate.
+ * - Existing valid live bindings are never overwritten.
+ */
+object SpaceVaultBindingPolicy {
+    fun vaultTitle(spaceName: String, channelName: String): String = "$spaceName · #$channelName"
+
+    fun reconcileAutoBoundVaults(
+        spaces: List<BetaSpace>,
+        conversations: List<BetaConversation>,
+        groupOwnerById: Map<String, String>,
+    ): List<BetaSpace> {
+        if (spaces.isEmpty() || conversations.isEmpty() || groupOwnerById.isEmpty()) return spaces
+        val activeConvosById = conversations.associateBy { it.id }
+        val activeGroups = conversations.filter { it.isGroup && it.isLocalCoppiceBacked && !it.isReadOnlyArchive }
+        if (activeGroups.isEmpty()) return spaces
+        return spaces.map { space ->
+            val authorizedManagers = buildSet {
+                if (space.manifest.founderAccountHex.isNotBlank()) {
+                    add(space.manifest.founderAccountHex.trim().lowercase())
+                }
+                space.manifest.adminAccounts.forEach { acct ->
+                    if (acct.isNotBlank()) add(acct.trim().lowercase())
+                }
+            }
+            if (authorizedManagers.isEmpty()) return@map space
+            var updatedMap = space.vaultConversationIdByChannel
+            for (ch in space.manifest.channels) {
+                if (ch.privacyTier != SpaceChannelPrivacyTier.PRIVATE_VAULT) continue
+                val existingId = updatedMap[ch.channelId]
+                val existingValid = existingId != null &&
+                    activeConvosById[existingId]?.let { it.isLocalCoppiceBacked && !it.isReadOnlyArchive } == true
+                if (existingValid) continue
+                val expectedTitle = vaultTitle(space.name, ch.name)
+                val match = activeGroups.filter { convo ->
+                    convo.title == expectedTitle &&
+                        groupOwnerById[convo.id]?.trim()?.lowercase() in authorizedManagers
+                }.singleOrNull()
+                if (match != null) {
+                    updatedMap = updatedMap + (ch.channelId to match.id)
+                }
+            }
+            if (updatedMap == space.vaultConversationIdByChannel) space else space.copy(vaultConversationIdByChannel = updatedMap)
+        }
+    }
+}
