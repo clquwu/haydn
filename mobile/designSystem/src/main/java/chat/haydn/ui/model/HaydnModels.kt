@@ -78,6 +78,7 @@ data class FileAttachment(
     val sizeLabel: String,
     val transport: FileTransport,
     val isGif: Boolean = false,
+    val isPhoto: Boolean = false,
 ) {
     /** Short upper-case type label for the file tile ("PDF", "ZIP"); empty when there is no extension. */
     val typeLabel: String
@@ -124,6 +125,10 @@ data class ChatMessage(
     val voiceDurationSecs: Int? = null,
     val voiceCaption: String? = null,
     val replyPreview: String? = null,
+    /** A centered line about the chat, such as a timer change. */
+    val isNotice: Boolean = false,
+    /** 0 when unknown. */
+    val sentAtMs: Long = 0,
 )
 
 /** A conversation a newly linked browser can't open yet, worded around a person. */

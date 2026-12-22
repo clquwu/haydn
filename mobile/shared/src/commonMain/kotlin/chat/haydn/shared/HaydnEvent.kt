@@ -99,10 +99,13 @@ data class HaydnEvent(
                 require(isNonZeroHex32(kind.callIdHex))
                 require(kind.reason.isNotEmpty() && kind.reason.encodeToByteArray().size <= 64)
             }
+            is EventKind.DisappearingTimer -> require(DisappearingMessages.isValidTimer(kind.seconds)) {
+                "invalid disappearing timer"
+            }
             is EventKind.GroupSync -> {
                 val hex64 = Regex("^[0-9a-f]{64}$")
                 require(hex64.matches(kind.groupId)) { "group_id must be 64 lowercase hex chars" }
-                require(kind.action in setOf("create", "message", "call", "leave")) {
+                require(kind.action in setOf("create", "message", "call", "call_join", "introduce", "leave")) {
                     "invalid group_sync action"
                 }
                 kind.title?.let { require(it.trim().isNotEmpty() && it.encodeToByteArray().size <= 64) }
@@ -282,11 +285,16 @@ sealed class EventKind {
         val reason: String,
     ) : EventKind()
 
+    /** Applies to messages sent after it. 0 turns the timer off. */
+    @Serializable
+    @SerialName("disappearing_timer")
+    data class DisappearingTimer(val seconds: Int) : EventKind()
+
     @Serializable
     @SerialName("group_sync")
     data class GroupSync(
         @SerialName("group_id") val groupId: String,
-        val action: String, // "create" | "message" | "call" | "leave"
+        val action: String, // "create" | "message" | "call" | "call_join" | "introduce" | "leave"
         val title: String? = null,
         @SerialName("owner_account") val ownerAccount: String? = null,
         @SerialName("member_accounts") val memberAccounts: List<String> = emptyList(),

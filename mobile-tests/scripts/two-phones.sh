@@ -1,0 +1,162 @@
+#!/usr/bin/env bash
+# Two local emulators plus two local relays and two Space hubs for the Mobilewright tests.
+#   up     create/boot both emulators, start the servers, install the debug APK, reset the app
+#   third  add a third phone for three-people.test.ts. Needs about 5 GB of disk and 2 GB of free memory
+#   boot   only boot and unlock the emulators, keeping the app's data
+#   reset  clear the app on both emulators and restart the servers with empty data
+#   apps   only clear the app on every phone, for new accounts on the running servers
+#   servers  restart the servers but keep their data
+#   stop NAME  stop one server: relay, relay2, space or space2
+#   pause NAME, resume NAME  freeze one server and let it go on. It accepts connections but never answers
+#   down   stop only what `up` started
+# Everything stays on this machine. Emulators reach it at 10.0.2.2, not through `adb reverse`:
+# adb drops its reverse tunnels whenever a busy emulator reconnects.
+set -euo pipefail
+
+here="$(cd "$(dirname "$0")/.." && pwd)"
+repo="$(cd "$here/.." && pwd)"
+export ANDROID_HOME="${ANDROID_HOME:-$HOME/Library/Android/sdk}"
+adb="$ANDROID_HOME/platform-tools/adb"
+emulator="$ANDROID_HOME/emulator/emulator"
+image="${HAYDN_AVD_IMAGE:-system-images;android-36;google_apis_playstore;arm64-v8a}"
+apk="${HAYDN_APK:-$repo/mobile/androidApp/build/outputs/apk/debug/androidApp-debug.apk}"
+# The servers live in the haydn-nodes repository, expected next to this one.
+bin="${HAYDN_BIN:-$repo/../haydn-nodes/target/release}"
+app=chat.haydn.app
+pin=1234
+run="$here/.run"
+names=(haydn_a haydn_b)
+# Not the default 5554, so an emulator you already have open keeps its port.
+ports=(5570 5572)
+third=haydn_c
+third_port=5574
+mkdir -p "$run"
+
+stop_pid() { # name
+    local file="$run/$1.pid"
+    [ -f "$file" ] || return 0
+    local pid; pid="$(cat "$file")"
+    if kill "$pid" 2>/dev/null; then
+        for _ in $(seq 1 50); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
+    fi
+    rm -f "$file"
+}
+
+start_servers() { # [keep]
+    stop_pid relay; stop_pid relay2; stop_pid space; stop_pid space2; stop_pid turn
+    # Only the data this script created.
+    [ "${1:-}" = keep ] || rm -rf "$run/relay-data" "$run/relay2-data" "$run/space-data" "$run/space2-data"
+    for port in 8787 8788 8789 8791; do
+        if lsof -nP -iTCP:$port -sTCP:LISTEN >/dev/null 2>&1; then
+            echo "Port $port is already in use by another program. Stop it first." >&2; exit 1
+        fi
+    done
+    # Calls hide IP addresses by default, so they need a TURN server. It only listens on this machine.
+    if command -v turnserver >/dev/null; then
+        export HAYDN_TURN_SECRET=local-test-only HAYDN_TURN_URLS="turn:10.0.2.2:3478?transport=udp" \
+            HAYDN_TURN_HEALTH_ADDR=127.0.0.1:3478
+        nohup turnserver -n --verbose --use-auth-secret --static-auth-secret="$HAYDN_TURN_SECRET" --realm=haydn.test \
+            --listening-ip=127.0.0.1 --relay-ip=127.0.0.1 --listening-port=3478 --allow-loopback-peers \
+            --no-tls --log-file=stdout --pidfile="$run/turnserver.pid" >"$run/turn.log" 2>&1 & echo $! >"$run/turn.pid"
+        # The relay checks the TURN server once at startup and then only every 30 seconds.
+        for _ in $(seq 1 50); do nc -z 127.0.0.1 3478 2>/dev/null && break; sleep 0.1; done
+    else
+        echo "No turnserver found, so calls will not connect. Install it with: brew install coturn" >&2
+    fi
+    start_relay relay 8787; start_relay relay2 8791
+    start_hub space 8788; start_hub space2 8789
+    for port in 8787 8788 8789 8791; do
+        for _ in $(seq 1 50); do nc -z 127.0.0.1 $port 2>/dev/null && continue 2; sleep 0.1; done
+        echo "Nothing is listening on $port. See $run/*.log" >&2; exit 1
+    done
+}
+
+start_relay() { # name port
+    nohup "$bin/haydn-relay" --listen "127.0.0.1:$2" --public-origin "10.0.2.2:$2" \
+        --data-dir "$run/$1-data" --operator "Haydn-Test-$1" >"$run/$1.log" 2>&1 & echo $! >"$run/$1.pid"
+}
+
+start_hub() { # name port
+    nohup "$bin/haydn-space-node" --listen "127.0.0.1:$2" --public-origin "http://10.0.2.2:$2" \
+        --data-dir "$run/$1-data" --operator "Haydn-Test-$1" >"$run/$1.log" 2>&1 & echo $! >"$run/$1.pid"
+}
+
+boot() { # name port
+    if [ "$("$adb" -s "emulator-$2" get-state 2>/dev/null || true)" != device ]; then
+        if [ ! -d "$HOME/.android/avd/$1.avd" ]; then
+            echo no | "$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager" create avd -n "$1" -d medium_phone -k "$image"
+        fi
+        nohup "$emulator" -avd "$1" -port "$2" -memory "${3:-2048}" -cores 2 -no-boot-anim -no-audio \
+            ${HAYDN_EMULATOR_ARGS:--no-window} >"$run/$1.log" 2>&1 & echo $! >"$run/$1.pid"
+    fi
+    for _ in $(seq 1 180); do
+        [ "$("$adb" -s "emulator-$2" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = 1 ] && return 0
+        sleep 1
+    done
+    echo "$1 did not boot. See $run/$1.log" >&2; return 1
+}
+
+prepare() { # port
+    local s="emulator-$1"
+    # Haydn needs a screen lock for unlock, restore and device linking.
+    if ! "$adb" -s "$s" shell locksettings verify --old "$pin" >/dev/null 2>&1; then
+        "$adb" -s "$s" shell locksettings set-pin "$pin" >/dev/null
+    fi
+    "$adb" -s "$s" shell svc power stayon true
+    # Background app updates compete with the tests for the emulator's CPU and memory.
+    "$adb" -s "$s" shell pm disable-user --user 0 com.android.vending >/dev/null
+    "$adb" -s "$s" install -r "$apk" >/dev/null
+    reset_app "$1"
+}
+
+reset_app() { # port
+    local s="emulator-$1"
+    "$adb" -s "$s" reverse --remove-all
+    "$adb" -s "$s" shell pm clear "$app" >/dev/null
+    for p in POST_NOTIFICATIONS RECORD_AUDIO CAMERA; do
+        "$adb" -s "$s" shell pm grant "$app" "android.permission.$p"
+    done
+    "$adb" -s "$s" shell input keyevent KEYCODE_WAKEUP
+    unlock "$s"
+}
+
+locked() { "$adb" -s "$1" shell dumpsys window | grep -qE "(isKeyguardShowing|KeyguardShowing|mShowingLockscreen|isStatusBarKeyguard)=true|mCurrentFocus=.*(NotificationShade|Bouncer)"; }
+
+unlock() { # serial
+    for _ in 1 2 3 4 5; do
+        locked "$1" || return 0
+        "$adb" -s "$1" shell input keyevent KEYCODE_WAKEUP
+        "$adb" -s "$1" shell wm dismiss-keyguard; sleep 2
+        "$adb" -s "$1" shell input text "$pin"; "$adb" -s "$1" shell input keyevent KEYCODE_ENTER
+        sleep 2
+    done
+    echo "$1 is still locked" >&2; return 1
+}
+
+both() { # function; runs it for each phone at the same time
+    local jobs=() failed=0
+    for i in 0 1; do "$1" $([ "$1" = boot ] && echo "${names[$i]}") "${ports[$i]}" & jobs+=($!); done
+    for j in "${jobs[@]}"; do wait "$j" || failed=1; done
+    return $failed
+}
+
+reset_apps() {
+    both reset_app
+    if [ "$("$adb" -s "emulator-$third_port" get-state 2>/dev/null || true)" = device ]; then reset_app "$third_port"; fi
+}
+
+case "${1:-}" in
+    up) both boot; start_servers; both prepare; "$adb" devices ;;
+    boot) both boot; for p in "${ports[@]}"; do unlock "emulator-$p"; done ;;
+    servers) start_servers keep ;;
+    stop) case "${2:-}" in relay|relay2|space|space2) stop_pid "$2" ;; *) echo "Stop which server?" >&2; exit 2 ;; esac ;;
+    pause|resume)
+        case "${2:-}" in relay|relay2|space|space2) ;; *) echo "$1 which server?" >&2; exit 2 ;; esac
+        if [ "$1" = pause ]; then kill -STOP "$(cat "$run/$2.pid")"; else kill -CONT "$(cat "$run/$2.pid")"; fi ;;
+    third) boot "$third" "$third_port" 1536; prepare "$third_port" ;;
+    reset)
+        start_servers; reset_apps ;;
+    apps) reset_apps ;;
+    down) for n in relay relay2 space space2 turn "${names[@]}" "$third"; do stop_pid "$n"; done ;;
+    *) echo "Usage: $0 up|third|boot|reset|apps|servers|stop NAME|pause NAME|resume NAME|down" >&2; exit 2 ;;
+esac

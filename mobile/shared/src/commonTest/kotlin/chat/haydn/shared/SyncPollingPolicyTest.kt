@@ -93,6 +93,17 @@ class SyncPollingPolicyTest {
         )
         assertEquals(350L, delayMs(state = HaydnAppState(conversations = listOf(enrolling))))
         assertEquals(3_000L, delayMs(state = HaydnAppState(conversations = listOf(archived))))
+        assertEquals(350L, delayMs(state = HaydnAppState(connectingMembers = true)))
         assertEquals(5_000L, delayMs(state = HaydnAppState(conversations = listOf(enrolling)), relayConnected = false))
+    }
+
+    @Test
+    fun aChatThatNeverFinishesSettingUpStopsTheFastChecks() {
+        fun delay(polls: Int) = SyncPollingPolicy.nextDelayMs(
+            inActiveThread = false, hasActiveCall = false, invitesSheetOpen = false, hasPendingWork = false,
+            relayConnected = true, consecutiveOfflinePolls = 0, hasActiveEnrollment = true, enrollingPolls = polls,
+        )
+        assertEquals(350L, delay(SyncPollingPolicy.MAX_FAST_ENROLLING_POLLS))
+        assertEquals(3_000L, delay(SyncPollingPolicy.MAX_FAST_ENROLLING_POLLS + 1))
     }
 }

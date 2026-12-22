@@ -41,6 +41,7 @@ interface HaydnBetaController {
         genericLockscreenAlerts: Boolean? = null,
         readReceiptsEnabled: Boolean? = null,
         showChatPrivacyBanner: Boolean? = null,
+        stayConnected: Boolean? = null,
     )
     suspend fun setAppLockEnabled(enabled: Boolean): Result<Unit> = Result.success(Unit)
     suspend fun setPasskeyAuthConfig(
@@ -129,6 +130,8 @@ interface HaydnBetaController {
     suspend fun readPendingRecoveryWords(): List<String>
     suspend fun confirmRecoveryWordsSaved()
     suspend fun hideMessageLocally(conversationId: String, eventIdHex: String)
+    /** Sets the timer for new messages for everyone in the chat. 0 turns it off. */
+    suspend fun setDisappearingTimer(conversationId: String, seconds: Int): Result<Unit>
     /** Audit Codex R9-M12: bounded older-history paging from canonical native Coppice SQLite (respecting local hiding). */
     suspend fun loadOlderMessages(conversationId: String, pageLimit: Int = 32): Result<Int> = Result.success(0)
     /** Audit Codex R9-M12: bounded local search hydrated across canonical native history when compacted. */
@@ -230,8 +233,9 @@ interface HaydnBetaController {
     ): Result<SpaceManifestInfo> = Result.failure(UnsupportedOperationException("Not supported on this platform"))
     suspend fun deleteSpaceChannel(spaceId: String, channelId: String): Result<SpaceManifestInfo> =
         Result.failure(UnsupportedOperationException("Not supported on this platform"))
-    suspend fun searchSpaceChannel(spaceId: String, channelId: String, query: String): Result<List<SpaceMessageInfo>> =
-        Result.success(emptyList())
+    /** Searches text and author names in one channel, or in every channel the member can read when [channelId] is null. */
+    suspend fun searchSpace(spaceId: String, channelId: String?, query: String): Result<SpaceSearchPage> =
+        Result.success(SpaceSearchPage())
     suspend fun refreshSpacesAndDigests(): Result<Unit> = Result.success(Unit)
     suspend fun rotateSpaceInviteCode(spaceId: String): Result<SpaceManifestInfo> =
         Result.failure(UnsupportedOperationException("Not supported on this platform"))

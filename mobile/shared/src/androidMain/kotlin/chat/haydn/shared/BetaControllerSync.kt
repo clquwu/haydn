@@ -32,881 +32,289 @@ import java.io.IOException
 import java.text.SimpleDateFormat
 import java.util.Date
 
-internal suspend fun AndroidHaydnBetaController.syncNowInternal(): Result<Unit> = serializedTx {
-    runCatching {
-        val app = bundle.appState
-        if (!app.isOnboarded || app.storageInitState != StorageInitState.READY) return@runCatching
+/** What the start of a full sync found out, for the turns after it. */
+private class FullSync(
+    val accountIdHex: String,
+    val issues: MutableList<String>,
+    val ownFresh: Boolean,
+    val peerFresh: Map<String, Boolean>,
+)
 
-        // Active-chat fast-path: while the user is inside an enrolled, healthy chat with no pending
-        // account/invite/username housekeeping, poll ONLY the active conversation (with strict
-        // self + peer statement freshness checks preserved!) and run full multi-endpoint housekeeping
-        // every 6s so 1.5s active-thread polling never stalls Send taps behind txMutex.
-        val nowTickMs = PlatformCrypto.nowEpochMillis()
-        val fgId = foregroundThreadConversationId
-        val fgMeta = fgId?.let { bundle.conversationMeta[it] }
-        val hasPendingHousekeeping =
-            !bundle.pendingStatementPublicationJson.isNullOrBlank() ||
-            bundle.pendingHandlePublications.isNotEmpty() ||
-            bundle.pendingHandleRemovals.isNotEmpty() ||
-            bundle.pendingOutgoingInvites.isNotEmpty() ||
-            bundle.pendingOutgoingHandles.isNotEmpty() ||
-            bundle.pendingOwnerDecisions.isNotEmpty() ||
-            bundle.pendingSlotRetirements.isNotEmpty() ||
-            bundle.pendingGroupRegistrations.isNotEmpty() ||
-            !bundle.handleDiscoveryReconciled
-        val canUseActiveThreadFastPath =
-            fgId != null &&
-            fgMeta != null &&
-            fgMeta.enrollmentComplete &&
-            fgMeta.pendingFinalizedAckJson.isEmpty() &&
-            !isConversationFenced(fgId) &&
-            app.relayConnected &&
-            !hasPendingHousekeeping &&
-            (nowTickMs - lastFullHousekeepingAtMs) < 6_000L
-        if (canUseActiveThreadFastPath) {
-            val activeId = fgId!!
-            val activeMeta = fgMeta!!
-            val fastRes = runCatching {
-                val hasDrafts = bundle.outboxDrafts[activeId].orEmpty().isNotEmpty()
-                val reconcileOk = if (hasDrafts) {
-                    // reconcileOutboxDrafts enforces strict own + peer statement freshness before sending
-                    reconcileOutboxDrafts(activeMeta)
-                } else {
-                    refreshOwnStatementsStrict()
-                    refreshPeerStatementsStrict(activeMeta.peerAccountIdHex)
-                    !isConversationFenced(activeId)
-                }
-                if (!reconcileOk) {
-                    if (isConversationFenced(activeId)) return@runCatching
-                    error("Active-chat reconciliation incomplete")
-                }
-                val afterReconcile = bundle.conversationMeta[activeId] ?: activeMeta
-                if (!isConversationFenced(activeId)) {
-                    pollConversationMessages(afterReconcile)
-                }
-            }
-            if (fastRes.isSuccess) {
-                return@runCatching
-            }
-            // On any failure (e.g. server went offline), fall through immediately to full syncNow()
-            // so health status and full error reconciliation run right away.
-        }
+/**
+ * A full sync takes many turns with the account, one per chat. Sending, answering and hanging up only ever wait for
+ * the current turn, not for all of them.
+ *
+ * Keep the steps separate functions as well: Android mishandles errors in a function of more than 65,536
+ * instructions, and never compiles one half that size.
+ */
+internal suspend fun AndroidHaydnBetaController.syncNowInternal(): Result<Unit> = syncMutex.withLock {
+    val sync = serializedTx { runCatching { beginSync() } }.getOrElse { return@withLock Result.failure(it) }
+        ?: return@withLock Result.success(Unit)
+    for (groupId in serializedTx { bundle.conversationMeta.keys.toList() }) {
+        serializedTx { if (bundle.appState.meAccountIdHex == sync.accountIdHex) syncChat(groupId, sync) }
+    }
+    for (step in finishingSteps) {
+        serializedTx { if (bundle.appState.meAccountIdHex == sync.accountIdHex) runCatching { step(sync) } }
+    }
+    serializedTx { runCatching { if (bundle.appState.meAccountIdHex == sync.accountIdHex) reportSync(sync) } }
+}
 
-        val relay = relayClient()
-        val syncIssues = mutableListOf<String>()
-        runCatching { checkRelayHealthInternal() }.onFailure { syncIssues += "checking the server connection" }
-        // Fast-fail when zero operators are reachable so background sync never holds serializedTx
-        // across 8+ sequential dead-relay HTTP timeouts and never freezes user taps!
-        if (!bundle.appState.relayConnected) {
-            return@runCatching
-        }
+/** Everything about the account itself. Null when that was all there was to do. */
+private suspend fun AndroidHaydnBetaController.beginSync(): FullSync? {
+    // A save was cut off, for example by locking the phone. Only the disk knows whether it went through.
+    if (stateStore.needsReload) {
+        bundle = syncHandleDiscoveryFields(reopenExistingAccountStatus(stateStore.load()))
+        publishUiState(bundle)
+    }
+    val app = bundle.appState
+    if (!app.isOnboarded || app.storageInitState != StorageInitState.READY) return null
+    while (unsavedMissedCalls.isNotEmpty()) {
+        val (chat, notice) = unsavedMissedCalls.first()
+        val saved = bundle.appState.conversations.any { c -> c.id == chat && c.messages.any { it.eventIdHex == notice.eventIdHex } }
+        if (!saved && runCatching { addIncomingMessage(chat, notice) }.isFailure) break
+        unsavedMissedCalls.removeAt(0)
+    }
+    // First, so messages also disappear on time while offline.
+    runCatching { purgeExpiredMessagesLocked(PlatformCrypto.nowEpochMillis()) }
+    serveLinkedBrowsersLocked()
 
-        // 0. Retry any pending own AccountStatement publication across all operators (Audit R4-H02 / Codex R10-L06 / R11-L03)
-        val pendingPub = bundle.pendingStatementPublicationJson
-        if (!pendingPub.isNullOrBlank()) {
-            val expectedMeta = verifyStatementJsonAndMeta(app.meAccountIdHex, pendingPub, previousJson = null)
-            val requireAll = relay.operatorUrls.size >= 2
-            val pubOutcome = runCatching {
-                // Audit Codex R11-L03: check current remote head FIRST so a superseded revision reconciles
-                // cleanly instead of repeatedly posting a stale revision into 409 Conflict!
-                when (
-                    val pre = relay.fetchLatestAccountStatementChecked(
-                        app.meAccountIdHex,
-                        statementVerifier(),
-                        requireAllOperators = requireAll,
-                    )
-                ) {
-                    is StatementFetchResult.Found -> {
-                        when {
-                            pre.revision == expectedMeta.revision && pre.verifiedDigestHex == expectedMeta.digestHex -> true
-                            pre.revision > expectedMeta.revision -> {
-                                // Reconcile newer remote history onto local account BEFORE clearing superseded pendingPub!
-                                refreshOwnStatementsStrict()
-                                val latestLocal = bundle.myLatestStatementJson?.let {
-                                    verifyStatementJsonAndMeta(app.meAccountIdHex, it, previousJson = null)
-                                }
-                                latestLocal != null && latestLocal.revision >= pre.revision
-                            }
-                            else -> {
-                                relay.publishAccountStatement(
-                                    app.meAccountIdHex,
-                                    pendingPub,
-                                    requireAllOperators = requireAll,
-                                )
-                                val confirm = relay.fetchLatestAccountStatementChecked(
-                                    app.meAccountIdHex,
-                                    statementVerifier(),
-                                    requireAllOperators = requireAll,
-                                )
-                                confirm is StatementFetchResult.Found &&
-                                    confirm.revision == expectedMeta.revision &&
-                                    confirm.verifiedDigestHex == expectedMeta.digestHex
-                            }
-                        }
-                    }
-                    StatementFetchResult.NotFound -> {
-                        relay.publishAccountStatement(
-                            app.meAccountIdHex,
-                            pendingPub,
-                            requireAllOperators = requireAll,
-                        )
-                        val confirm = relay.fetchLatestAccountStatementChecked(
-                            app.meAccountIdHex,
-                            statementVerifier(),
-                            requireAllOperators = requireAll,
-                        )
-                        confirm is StatementFetchResult.Found &&
-                            confirm.revision == expectedMeta.revision &&
-                            confirm.verifiedDigestHex == expectedMeta.digestHex
-                    }
-                    else -> false
-                }
-            }.getOrDefault(false)
-            if (pubOutcome) {
-                commitBundle(bundle.copy(pendingStatementPublicationJson = null))
+    // Active-chat fast-path: while the user is inside an enrolled, healthy chat with no pending
+    // account/invite/username housekeeping, poll ONLY the active conversation (with strict
+    // self + peer statement freshness checks preserved!) and run full multi-endpoint housekeeping
+    // every 6s so 1.5s active-thread polling never stalls Send taps behind txMutex.
+    val nowTickMs = PlatformCrypto.nowEpochMillis()
+    val fgId = foregroundThreadConversationId
+    val fgMeta = fgId?.let { bundle.conversationMeta[it] }
+    val hasPendingHousekeeping =
+        !bundle.pendingStatementPublicationJson.isNullOrBlank() ||
+        bundle.pendingHandlePublications.isNotEmpty() ||
+        bundle.pendingHandleRemovals.isNotEmpty() ||
+        bundle.pendingOutgoingInvites.values.any { !it.groupOnly } ||
+        bundle.heldInviteRequests.values.any { !it.groupOnly } ||
+        bundle.pendingOutgoingHandles.isNotEmpty() ||
+        bundle.pendingOwnerDecisions.isNotEmpty() ||
+        // An unused invite holds its slot for days. Until then there is nothing to do.
+        bundle.pendingSlotRetirements.any {
+            !it.receiptHex.isNullOrEmpty() ||
+                if (it.sdkOfferExpiresSecs > 0L) nowTickMs / 1000L >= it.sdkOfferExpiresSecs else nowTickMs >= it.expiresAtMs
+        } ||
+        bundle.pendingGroupRegistrations.isNotEmpty() ||
+        !bundle.handleDiscoveryReconciled
+    val canUseActiveThreadFastPath =
+        fgId != null &&
+        fgMeta != null &&
+        fgMeta.enrollmentComplete &&
+        fgMeta.pendingFinalizedAckJson.isEmpty() &&
+        !isConversationFenced(fgId) &&
+        app.relayConnected &&
+        !hasPendingHousekeeping &&
+        (nowTickMs - lastFullHousekeepingAtMs) < 6_000L
+    if (canUseActiveThreadFastPath) {
+        val activeId = fgId!!
+        val activeMeta = fgMeta!!
+        val fastRes = runCatching {
+            val hasDrafts = bundle.outboxDrafts[activeId].orEmpty().isNotEmpty()
+            val reconcileOk = if (hasDrafts) {
+                // reconcileOutboxDrafts enforces strict own + peer statement freshness before sending
+                reconcileOutboxDrafts(activeMeta)
             } else {
-                syncIssues += "confirming your account"
+                refreshOwnStatementsStrict()
+                refreshPeerStatementsStrict(activeMeta.peerAccountIdHex)
+                !isConversationFenced(activeId)
+            }
+            if (!reconcileOk) {
+                if (isConversationFenced(activeId)) return@runCatching
+                error("Active-chat reconciliation incomplete")
+            }
+            val afterReconcile = bundle.conversationMeta[activeId] ?: activeMeta
+            if (!isConversationFenced(activeId)) {
+                pollConversationMessages(afterReconcile)
             }
         }
+        if (fastRes.isSuccess) {
+            return null
+        }
+        // On any failure (e.g. server went offline), fall through immediately to full syncNow()
+        // so health status and full error reconciliation run right away.
+    }
 
-        // 0c. Reconcile ambiguous pre-PUT public handle publications & retry pending removals (Audit Codex R11-H04 / R12-H04)
-        if (bundle.pendingHandlePublications.isNotEmpty()) {
-            val pubLeft = runCatching { reconcilePendingHandlePublicationsInternal() }
-                .getOrDefault(bundle.pendingHandlePublications.size)
-            if (pubLeft > 0) {
-                syncIssues += WAITING_FOR_USERNAME
-            }
-        }
-        // Audit Codex R15-H01: drain any pending handle removals FIRST via the centralized routine
-        // (which invalidates reconciliation BEFORE DELETE and runs authoritative post-DELETE account-level
-        // verification AFTER DELETE!). Only when no removals were drained do we run the standalone refresh!
-        var ranPostDeleteVerify = false
-        if (bundle.pendingHandleRemovals.isNotEmpty()) {
-            ranPostDeleteVerify = true
-            val remLeft = runCatching {
-                drainPendingHandleRemovalsInternal(
-                    verifyAfterDrain = true,
-                    requeueDiscoveredAsRemoval = false,
-                )
-            }.getOrDefault(bundle.pendingHandleRemovals.size + 1)
-            if (remLeft > 0 || !bundle.handleDiscoveryReconciled) {
-                syncIssues += WAITING_TO_REMOVE_USERNAME
-            }
-        }
-        // Audit Neon R13-H02 / Codex R13-H04 / Codex R14-H01 / Neon R15-L02:
-        // Refresh authenticated account-scoped self-discovery across ALL configured operators on EVERY sync
-        // (preserving `publishedAtMs` for unchanged bindings so idle foreground ticks don't rewrite state!).
-        if (!ranPostDeleteVerify && relay.operatorUrls.isNotEmpty() && app.meAccountIdHex.isNotEmpty()) {
-            val nowRefreshMs = PlatformCrypto.nowEpochMillis()
-            val refreshedReconciled = mutableSetOf<String>()
-            val nextPublished = bundle.publishedHandleBindings
-                .filterNot { it.originOperatorUrl in relay.operatorUrls }
-                .toMutableList()
-            var anyProbeFailed = false
-            val targetRoute = "/v1/handles/account/${app.meAccountIdHex}"
-            for (op in relay.operatorUrls) {
-                val probe = runCatching {
-                    relay.fetchOwnHandleOnOperator(
-                        accountIdHex = app.meAccountIdHex,
-                        originUrl = op,
-                        proofForOp = proofSigner("GET", targetRoute),
-                    )
-                }
-                if (probe.isFailure) {
-                    anyProbeFailed = true
-                    syncIssues += CHECKING_USERNAME
-                    nextPublished += bundle.publishedHandleBindings.filter { it.originOperatorUrl == op }
-                } else {
-                    refreshedReconciled.add(op)
-                    val found = probe.getOrNull()
-                    if (found != null && found.accountId == app.meAccountIdHex) {
-                        val existingTs = bundle.publishedHandleBindings
-                            .firstOrNull { it.handle == found.handle && it.originOperatorUrl == op }
-                            ?.publishedAtMs ?: nowRefreshMs
-                        nextPublished += PublishedHandleBinding(
-                            handle = found.handle,
-                            originOperatorUrl = op,
-                            publishedAtMs = existingTs,
-                        )
-                    }
-                }
-            }
-            val allReconciled = !anyProbeFailed && relay.operatorUrls.all { it in refreshedReconciled }
-            val dedupPublished = nextPublished.distinctBy { it.handle to it.originOperatorUrl }
-            val discoveredHandleName = dedupPublished.firstOrNull()?.handle
-                ?: bundle.pendingHandlePublications.firstOrNull()?.handle
-                ?: if (allReconciled && bundle.pendingHandleRemovals.isEmpty()) "" else bundle.appState.meHandle
-            if (refreshedReconciled != bundle.reconciledHandleDiscoveryOrigins.toSet() ||
-                dedupPublished != bundle.publishedHandleBindings ||
-                allReconciled != bundle.handleDiscoveryReconciled ||
-                discoveredHandleName != bundle.appState.meHandle
-            ) {
-                commitBundle(
-                    syncHandleDiscoveryFields(
-                        bundle.copy(
-                            publishedHandleBindings = dedupPublished,
-                            reconciledHandleDiscoveryOrigins = refreshedReconciled.toList(),
-                            handleDiscoveryReconciled = allReconciled,
-                            appState = bundle.appState.copy(meHandle = discoveredHandleName),
-                        ),
-                    ),
-                )
-            }
-        }
+    val relay = relayClient()
+    val syncIssues = mutableListOf<String>()
+    runCatching { checkRelayHealthInternal() }.onFailure { syncIssues += "checking the server connection" }
+    // Fast-fail when zero operators are reachable so background sync never holds serializedTx
+    // across 8+ sequential dead-relay HTTP timeouts and never freezes user taps!
+    if (!bundle.appState.relayConnected) {
+        return null
+    }
 
-        // 0a. Replay any durable pending owner acceptance decisions from an interrupted accept (Audit R5-H06 / Codex R9-L01)
-        for ((_, pendingDec) in bundle.pendingOwnerDecisions.toMap()) {
-            val repRes = runCatching { replayPendingOwnerDecision(pendingDec) }
-            if (repRes.isFailure) {
-                syncIssues += "sending your reply to a request"
-            } else {
-                when (val outcome = repRes.getOrThrow()) {
-                    is DecisionReplayResult.Published -> Unit
-                    is DecisionReplayResult.TerminalFailed -> {
-                        syncIssues += outcome.reason
-                    }
-                }
-            }
-        }
+    publishAccountChanges(relay, app, syncIssues)
+    val nowMs = PlatformCrypto.nowEpochMillis()
+    val activeSlotStates = freeInviteSlots(nowMs, syncIssues)
+    val (verifiedMap, verifiedIncomingReqs, inviteFailedOrigins) = checkInviteRequests(relay, app, activeSlotStates, syncIssues)
+    val (incomingHandleReqs, handleFailedOrigins) = checkHandleRequests(relay, app, syncIssues)
 
-        // 0b. Reconcile & retry pending IntroductionInbox slot retirements + prune expired outgoing records
-        // (Audit R4-M12 / R5-M10 / R8-M24 / R8-L01 / Codex R9-M05 / Codex R9-L10)
-        val nowMs = PlatformCrypto.nowEpochMillis()
-        val nowSecs = nowMs / 1000L
-        val pruneRes = runCatching { pruneExpiredOutgoingIntroductions() }
-        if (pruneRes.isFailure) {
-            val diag = pruneRes.exceptionOrNull()?.message?.take(160) ?: "unknown error"
-            if (bundle.lastPruneDiagnostic != diag) {
-                commitBundle(bundle.copy(lastPruneDiagnostic = diag))
-            }
-        } else if (bundle.lastPruneDiagnostic != null) {
-            commitBundle(bundle.copy(lastPruneDiagnostic = null))
-        }
-        val activeSlotStates: Map<Int, NativeIntroSlotState>? = runCatching { queryNativeIntroductionSlotStates() }.getOrNull()
-        val expiredOffers = bundle.publishedInviteOffers.values.filter { it.expiresAtMs > 0L && it.expiresAtMs < nowMs }
-        val combinedRetirements = (
-            bundle.pendingSlotRetirements +
-                expiredOffers.map { pub ->
-                    val verifiedRec = bundle.verifiedIntroductions[pub.token]
-                    PendingIntroSlotRetirement(
-                        slot = pub.slot,
-                        offerIdHex = pub.offerIdHex,
-                        receiptHex = verifiedRec?.receiptHex,
-                        sdkOfferExpiresSecs = maxOf(pub.sdkOfferExpiresSecs, verifiedRec?.sdkOfferExpiresSecs ?: 0L),
-                        expiresAtMs = pub.expiresAtMs,
-                    )
-                }
-            ).distinctBy { it.slot to it.offerIdHex }
-        if (combinedRetirements.isNotEmpty()) {
-            val stillPending = mutableListOf<PendingIntroSlotRetirement>()
-            for (r in combinedRetirements) {
-                // Audit R8-M24 / Codex R9-M05 / Codex R10-M03 / Neon R10-L03:
-                // Inspect live SDK slot offer ID, state (`offered`|`received`|`retired`), receipt, AND `acknowledged`!
-                // A retired slot with a non-null receipt and `acknowledged == false` MUST remain in the retry loop
-                // until `acknowledged` succeeds so the slot is not stranded for 7 days!
-                var resolvedReceipt = r.receiptHex
-                if (activeSlotStates != null) {
-                    val liveSlot = activeSlotStates[r.slot]
-                    if (liveSlot == null || liveSlot.offerIdHex != r.offerIdHex) {
-                        continue
-                    }
-                    if (liveSlot.stateKind == "retired" && (liveSlot.receiptHex == null || liveSlot.acknowledged)) {
-                        continue
-                    }
-                    if ((liveSlot.stateKind == "received" || liveSlot.stateKind == "retired") &&
-                        resolvedReceipt.isNullOrEmpty() &&
-                        !liveSlot.receiptHex.isNullOrEmpty()
-                    ) {
-                        resolvedReceipt = liveSlot.receiptHex
-                    }
-                }
-                val canAttemptNow = !resolvedReceipt.isNullOrEmpty() ||
-                    (r.sdkOfferExpiresSecs > 0L && nowSecs >= r.sdkOfferExpiresSecs) ||
-                    (r.sdkOfferExpiresSecs == 0L && nowMs >= r.expiresAtMs)
-                if (!canAttemptNow) {
-                    stillPending += r.copy(receiptHex = resolvedReceipt)
-                    continue
-                }
-                val ok = retireAndAcknowledgeIntroductionSlot(r.slot, r.offerIdHex, resolvedReceipt)
-                if (!ok) {
-                    stillPending += r.copy(receiptHex = resolvedReceipt)
-                    syncIssues += "clearing old invites"
-                }
-            }
-            val expiredTokens = expiredOffers.map { it.token }.toSet()
-            val expiredRegKeys = expiredTokens.map { "invite:$it" }.toSet()
-            val clearActiveInvite = bundle.appState.activeInviteCode != null &&
-                bundle.appState.activeInviteCode in expiredTokens
-            if (stillPending != bundle.pendingSlotRetirements || expiredTokens.isNotEmpty()) {
-                commitBundle(
-                    bundle.copy(
-                        publishedInviteOffers = bundle.publishedInviteOffers - expiredTokens,
-                        verifiedIntroductions = bundle.verifiedIntroductions - expiredTokens,
-                        pendingGroupRegistrations = bundle.pendingGroupRegistrations - expiredRegKeys,
-                        pendingSlotRetirements = stillPending,
-                        appState = if (clearActiveInvite) {
-                            bundle.appState.copy(activeInviteCode = null, activeInviteLink = null)
-                        } else bundle.appState,
-                    ),
-                )
-            }
-        }
-
-        // 1. Authenticated invite inbox + MANDATORY NTRU introduction verification (Audit R2-C01, R2-H01, Codex R11-M05)
-        // Preserve cached per-origin invite requests whenever an operator fails during a partial refresh!
-        val inviteFetchRes = runCatching {
-            val target = "/v1/invites/inbox/${app.meAccountIdHex}"
-            relay.listInviteRequestsChecked(app.meAccountIdHex, proofSigner("GET", target))
-        }.onFailure { syncIssues += "checking invites" }.getOrNull()
-        val inviteSucceededOrigins = inviteFetchRes?.succeededOrigins.orEmpty()
-        val inviteFailedOrigins = if (inviteFetchRes != null) {
-            inviteFetchRes.failedOrigins
-        } else {
-            relay.operatorUrls.toSet()
-        }
-        val incomingReqsRaw = if (inviteFetchRes != null) {
-            val preservedFromFailed = bundle.appState.pendingRequests.filter { req ->
-                val orig = req.originOperatorUrl.ifEmpty { relay.operatorUrls.firstOrNull().orEmpty() }
-                orig !in inviteSucceededOrigins
-            }
-            (inviteFetchRes.items + preservedFromFailed).distinctBy { it.token }
-        } else {
-            bundle.appState.pendingRequests
-        }
-
-        val verifiedMap = bundle.verifiedIntroductions.toMutableMap()
-        val verifiedIncomingReqs = mutableListOf<PendingInviteRequest>()
-        for (req in incomingReqsRaw) {
-            val existing = verifiedMap[req.token]
-            if (existing != null) {
-                // Audit R2-H01: NEVER allow relay to mutate sender or intro on an already-verified token!
-                if (existing.senderAccount == req.joinerAccount) {
-                    verifiedIncomingReqs += req.copy(
-                        joinerAccount = existing.senderAccount,
-                        joinerDisplayName = existing.senderDisplayName,
-                        introText = existing.introText,
-                        originOperatorUrl = existing.originOperatorUrl.ifEmpty { req.originOperatorUrl },
-                    )
-                }
+    // 2b. Reconcile abandoned never-activated PendingGroupRegistrations (Audit Codex R11-M03):
+    //     only reclaim registrations with NO pending owner decision, NO active conversation, NO active
+    //     invite/handle request, and older than 24h (stamping createdAtMs on legacy records first!).
+    if (bundle.pendingGroupRegistrations.isNotEmpty() &&
+        inviteFailedOrigins.isEmpty() &&
+        handleFailedOrigins.isEmpty()
+    ) {
+        val activeHandleKeys = incomingHandleReqs.map { "handle:${it.originOperatorUrl}:${it.id}" }.toSet()
+        val nextRegs = bundle.pendingGroupRegistrations.toMutableMap()
+        var regsChanged = false
+        for ((regKey, reg) in bundle.pendingGroupRegistrations.toMap()) {
+            if (reg.createdAtMs <= 0L) {
+                nextRegs[regKey] = reg.copy(createdAtMs = nowMs)
+                regsChanged = true
                 continue
             }
-            // Audit R3-H04 & M-08: REQUIRE matching locally published offer metadata BEFORE opening envelope,
-            // and verify envelope's offer ID, slot, and sender strictly match!
-            val offerMeta = bundle.publishedInviteOffers[req.token] ?: continue
-            if (req.sealedIntroJson.isBlank()) continue
-            val envObj = runCatching { JSONObject(req.sealedIntroJson) }.getOrNull() ?: continue
-            if (envObj.optString("offer") != offerMeta.offerIdHex ||
-                envObj.optInt("slot", -1) != offerMeta.slot ||
-                envObj.optString("sender") != req.joinerAccount
-            ) {
-                continue
-            }
-            val opened = runCatching {
-                val senderStmt = when (
-                    val r = relay.fetchLatestAccountStatementChecked(
-                        req.joinerAccount,
-                        statementVerifier(),
-                        requireAllOperators = (relay.operatorUrls.size >= 2),
-                    )
-                ) {
-                    is StatementFetchResult.Found -> {
-                        verifyStatementJsonAndMeta(req.joinerAccount, r.statementJson, null)
-                        r.statementJson
-                    }
-                    else -> return@runCatching null
-                }
-                // Audit R7-M05 / Codex R9-M05: advance IntroductionInbox peer checkpoint before opening sealed envelope,
-                // AND if a prior crash happened AFTER SDK `receive` committed and BEFORE Android persisted
-                // `verifiedIntroductions`, recover the opened introduction via `pending(slot, receipt)`!
-                ensureIntroductionPeerCheckpointUpToDate(req.joinerAccount, senderStmt)
-                val liveSlot = activeSlotStates?.get(offerMeta.slot)
-                if (liveSlot != null &&
-                    liveSlot.offerIdHex == offerMeta.offerIdHex &&
-                    liveSlot.stateKind == "received" &&
-                    !liveSlot.receiptHex.isNullOrEmpty()
-                ) {
-                    reopenPendingIntroductionJson(offerMeta.slot, liveSlot.receiptHex)
-                } else {
-                    openIntroductionEnvelopeJson(senderStmt, req.sealedIntroJson)
-                }
-            }.getOrNull() ?: continue
-
-            if (opened.senderAccount != req.joinerAccount) continue
-            // Metadata reduction: decode joiner display name & intro text from NTRU-sealed body v2 (or fallback for legacy).
-            val (decodedSenderName, decodedIntroText) = SealedIntroCrypto.decodeInviteIntro(
-                rawBody = opened.bodyText,
-                fallbackDisplayName = req.joinerDisplayName,
-            )
-            if (decodedIntroText.encodeToByteArray().size > HaydnConstants.MAX_INTRO_TEXT_BYTES) continue
-            val record = VerifiedIntroductionRecord(
-                token = req.token,
-                senderAccount = opened.senderAccount,
-                senderDisplayName = decodedSenderName,
-                introText = decodedIntroText,
-                receiptHex = opened.receiptHex,
-                offerSha256 = offerMeta.offerSha256,
-                offerSlot = offerMeta.slot,
-                offerIdHex = offerMeta.offerIdHex,
-                sdkOfferExpiresSecs = offerMeta.sdkOfferExpiresSecs,
-                originOperatorUrl = offerMeta.originOperatorUrl.ifEmpty { req.originOperatorUrl },
-            )
-            verifiedMap[req.token] = record
-            verifiedIncomingReqs += req.copy(
-                joinerAccount = record.senderAccount,
-                joinerDisplayName = record.senderDisplayName,
-                introText = record.introText,
-                originOperatorUrl = record.originOperatorUrl,
-            )
-        }
-
-        // 2. Authenticated exact-match handle inbox + recipient-side async DeviceDocument verification
-        //    (Audit Neon H-01 / R5-M08 / R5-M09 / Codex R11-H04 / Codex R11-M05)
-        //    Keep polling while published OR while any removal obligation is still pending, and preserve
-        //    previously verified cached requests on partial operator failures OR transient verification errors!
-        val handleInboxActive = app.publicHandlePublished ||
-            bundle.publishedHandleBindings.isNotEmpty() ||
-            bundle.pendingHandlePublications.isNotEmpty() ||
-            bundle.pendingHandleRemovals.isNotEmpty() ||
-            !bundle.handleDiscoveryReconciled
-        val prevVerifiedHandleByKey = bundle.appState.pendingHandleRequests.associateBy { "${it.originOperatorUrl}|${it.id}" }
-        var handleFailedOrigins: Set<String> = emptySet()
-        val incomingHandleReqs = if (handleInboxActive) {
-            val handleFetchRes = runCatching {
-                val target = "/v1/handles/inbox/${app.meAccountIdHex}"
-                relay.listHandleRequestsChecked(app.meAccountIdHex, proofSigner("GET", target))
-            }.onFailure { syncIssues += "checking username requests" }.getOrNull()
-            val handleSucceededOrigins = handleFetchRes?.succeededOrigins.orEmpty()
-            handleFailedOrigins = if (handleFetchRes != null) {
-                handleFetchRes.failedOrigins
-            } else {
-                relay.operatorUrls.toSet()
-            }
-            val preservedFromFailed = bundle.appState.pendingHandleRequests.filter { hreq ->
-                val orig = hreq.originOperatorUrl.ifEmpty { relay.operatorUrls.firstOrNull().orEmpty() }
-                orig !in handleSucceededOrigins
-            }
-            val freshlyVerified = mutableListOf<PendingHandleRequest>()
-            for (hreq in handleFetchRes?.items.orEmpty()) {
-                if (hreq.introProofJson.isBlank() ||
-                    !Regex("^[0-9a-f]{64}$").matches(hreq.clientRequestId)
-                ) {
-                    continue
-                }
-                val hk = "${hreq.originOperatorUrl}|${hreq.id}"
-                var resolvedHreq = hreq
-                val verifyOutcome: Boolean? = try {
-                    when (
-                        val r = relay.fetchLatestAccountStatementChecked(
-                            hreq.senderAccount,
-                            statementVerifier(),
-                            requireAllOperators = (relay.operatorUrls.size >= 2),
+            val referencedLocally = regKey in bundle.pendingOwnerDecisions ||
+                reg.groupIdHex in bundle.conversationMeta ||
+                (regKey.startsWith("invite:") && (regKey.removePrefix("invite:") in verifiedMap || regKey.removePrefix("invite:") in bundle.publishedInviteOffers)) ||
+                (regKey.startsWith("handle:") && regKey in activeHandleKeys)
+            if (!referencedLocally && nowMs - reg.createdAtMs >= 24L * 3600_000L) {
+                val reclaimedOnRelay = if (reg.registeredOnRelay) {
+                    runCatching {
+                        relay.deleteUnfinalizedDeliveryGroup(
+                            groupIdHex = reg.groupIdHex,
+                            proofForOp = proofSigner("DELETE", "/v1/delivery/groups/${reg.groupIdHex}"),
+                            strictOperatorUrl = reg.originOperatorUrl.ifEmpty { null },
                         )
-                    ) {
-                        is StatementFetchResult.Found -> {
-                            verifyStatementJsonAndMeta(hreq.senderAccount, r.statementJson, null)
-                            val handleGroupHex = PlatformCrypto.sha256(
-                                "haydn.handle.group.v1|${hreq.handle}".toByteArray(Charsets.UTF_8),
-                            ).toHexLower()
-                            val isSealedV4 = hreq.sealedRequestJson.isNotBlank()
-                            val scopeLabel = if (isSealedV4) "haydn.handle.intro.v4" else "haydn.handle.intro.v3"
-                            val expectedBody = if (isSealedV4) {
-                                val sealedSha = PlatformCrypto.sha256(hreq.sealedRequestJson.toByteArray(Charsets.UTF_8)).toHexLower()
-                                "haydn.handle.v4|${hreq.handle}|${hreq.senderAccount}|${app.meAccountIdHex}|${hreq.clientRequestId}|$sealedSha"
-                                    .toByteArray(Charsets.UTF_8)
-                            } else {
-                                "haydn.handle.v3|${hreq.handle}|${hreq.senderAccount}|${app.meAccountIdHex}|${hreq.clientRequestId}|${hreq.introText}"
-                                    .toByteArray(Charsets.UTF_8)
-                            }
-                            val (nonce, _) = verifyPeerAsyncDeviceDocument(
-                                peerAccountIdHex = hreq.senderAccount,
-                                peerLatestStmtJson = r.statementJson,
-                                docEnvObj = JSONObject(hreq.introProofJson),
-                                groupHex = handleGroupHex,
-                                scopeLabel = scopeLabel,
-                                transcriptBytes = expectedBody,
-                                maxLifetimeSecs = 30L * 86_400L,
-                            )
-                            val scopedKey = "${hreq.senderAccount}|$scopeLabel|$nonce"
-                            val freshNonce = scopedKey !in bundle.usedScopedReplayNonces && nonce !in bundle.usedHandleIntroNonces
-                            if (freshNonce && isSealedV4) {
-                                if (bundle.sealedIntroPrivHex.length == 64 && bundle.sealedIntroPubHex.length == 64) {
-                                    val aad = "haydn.handle_req.v1|${hreq.handle}|${app.meAccountIdHex}|${hreq.senderAccount}|${hreq.clientRequestId}"
-                                    val openedPayload = SealedIntroCrypto.openUsernameRequest(
-                                        recipientPrivKeyHex = bundle.sealedIntroPrivHex,
-                                        recipientPubKeyHex = bundle.sealedIntroPubHex,
-                                        aadString = aad,
-                                        sealedJson = hreq.sealedRequestJson,
-                                    )
-                                    resolvedHreq = hreq.copy(
-                                        senderDisplayName = openedPayload.displayName.ifBlank { "Contact" },
-                                        introText = openedPayload.introText,
-                                    )
-                                    true
-                                } else {
-                                    false
-                                }
-                            } else {
-                                freshNonce
-                            }
-                        }
-                        is StatementFetchResult.NetworkError -> null // Transient — preserve prior verified copy!
-                        else -> false
-                    }
-                } catch (_: IOException) {
-                    null // Transient network error — preserve prior verified copy!
-                } catch (_: Throwable) {
-                    false
+                    }.getOrDefault(false)
+                } else {
+                    true
                 }
-                when (verifyOutcome) {
-                    true -> freshlyVerified += resolvedHreq
-                    null -> {
-                        syncIssues += "verifying a username request"
-                        prevVerifiedHandleByKey[hk]?.let { freshlyVerified += it }
-                    }
-                    false -> Unit
-                }
-            }
-            (freshlyVerified + preservedFromFailed).distinctBy { "${it.originOperatorUrl}|${it.id}" }
-        } else {
-            emptyList()
-        }
-
-        // 2b. Reconcile abandoned never-activated PendingGroupRegistrations (Audit Codex R11-M03):
-        //     only reclaim registrations with NO pending owner decision, NO active conversation, NO active
-        //     invite/handle request, and older than 24h (stamping createdAtMs on legacy records first!).
-        if (bundle.pendingGroupRegistrations.isNotEmpty() &&
-            inviteFailedOrigins.isEmpty() &&
-            handleFailedOrigins.isEmpty()
-        ) {
-            val activeHandleKeys = incomingHandleReqs.map { "handle:${it.originOperatorUrl}:${it.id}" }.toSet()
-            val nextRegs = bundle.pendingGroupRegistrations.toMutableMap()
-            var regsChanged = false
-            for ((regKey, reg) in bundle.pendingGroupRegistrations.toMap()) {
-                if (reg.createdAtMs <= 0L) {
-                    nextRegs[regKey] = reg.copy(createdAtMs = nowMs)
+                if (reclaimedOnRelay) {
+                    nextRegs.remove(regKey)
                     regsChanged = true
-                    continue
                 }
-                val referencedLocally = regKey in bundle.pendingOwnerDecisions ||
-                    reg.groupIdHex in bundle.conversationMeta ||
-                    (regKey.startsWith("invite:") && (regKey.removePrefix("invite:") in verifiedMap || regKey.removePrefix("invite:") in bundle.publishedInviteOffers)) ||
-                    (regKey.startsWith("handle:") && regKey in activeHandleKeys)
-                if (!referencedLocally && nowMs - reg.createdAtMs >= 24L * 3600_000L) {
-                    val reclaimedOnRelay = if (reg.registeredOnRelay) {
-                        runCatching {
-                            relay.deleteUnfinalizedDeliveryGroup(
-                                groupIdHex = reg.groupIdHex,
-                                proofForOp = proofSigner("DELETE", "/v1/delivery/groups/${reg.groupIdHex}"),
-                                strictOperatorUrl = reg.originOperatorUrl.ifEmpty { null },
-                            )
-                        }.getOrDefault(false)
-                    } else {
-                        true
-                    }
-                    if (reclaimedOnRelay) {
-                        nextRegs.remove(regKey)
-                        regsChanged = true
-                    }
-                }
-            }
-            if (regsChanged) {
-                commitBundle(bundle.copy(pendingGroupRegistrations = nextRegs))
             }
         }
+        if (regsChanged) {
+            commitBundle(bundle.copy(pendingGroupRegistrations = nextRegs))
+        }
+    }
 
-        // 3. Refresh local + peer AccountStatements strictly BEFORE any enrollment/reconcile/poll (Audit R2-C02, H-01, R3-H02)
-        val ownFreshOk = runCatching { refreshOwnStatementsStrict() }
-            .onFailure { syncIssues += "checking your account for changes" }
+    // 3. Refresh local + peer AccountStatements strictly BEFORE any enrollment/reconcile/poll (Audit R2-C02, H-01, R3-H02)
+    val ownFreshOk = runCatching { refreshOwnStatementsStrict() }
+        .onFailure { syncIssues += "checking your account for changes" }
+        .isSuccess
+    val peerFreshOk = mutableMapOf<String, Boolean>()
+    for (peerAcct in bundle.peerStatementsJson.keys.toList()) {
+        peerFreshOk[peerAcct] = runCatching { refreshPeerStatementsStrict(peerAcct) }
+            .onFailure { syncIssues += "checking your contacts’ accounts for changes" }
             .isSuccess
-        val peerFreshOk = mutableMapOf<String, Boolean>()
-        for (peerAcct in bundle.peerStatementsJson.keys.toList()) {
-            peerFreshOk[peerAcct] = runCatching { refreshPeerStatementsStrict(peerAcct) }
-                .onFailure { syncIssues += "checking your contacts’ accounts for changes" }
-                .isSuccess
+    }
+
+    for (held in bundle.heldInviteRequests.values.filter { it.notBeforeSecs <= PlatformCrypto.nowEpochMillis() / 1000L }) {
+        val tried = runCatching {
+            reserveInviteInternal(
+                token = held.token,
+                introText = held.introText,
+                expectedCreatorAccount = held.creatorAccount,
+                expectedOfferSha256 = held.offerSha256,
+                strictOriginUrl = held.strictOriginUrl,
+                groupOnly = held.groupOnly,
+            )
+        }.onFailure { syncIssues += "sending an invite request" }
+        // Once sealed, the request is retried below like any other.
+        if (tried.isSuccess || held.token in bundle.pendingOutgoingInvites || held.expiresAtMs <= nowMs) {
+            commitBundle(bundle.copy(heldInviteRequests = bundle.heldInviteRequests - held.token))
         }
+    }
 
-        // 4a. Retry any unsubmitted outgoing invite reservations idempotently (R7-H05), then advance decisions!
-        for ((token, pinned) in bundle.pendingOutgoingInvites.toMap()) {
-            if (!pinned.submitted && pinned.sealedIntroJson.isNotBlank()) {
-                val bodyBytes = JSONObject()
-                    .put("joiner_account", app.meAccountIdHex)
-                    .put("joiner_display_name", pinned.joinerDisplayName)
-                    .put("sealed_intro_json", pinned.sealedIntroJson)
-                    .toString()
-                    .toByteArray(Charsets.UTF_8)
-                val target = "/v1/invites/$token/reserve"
-                val retryRes = runCatching {
-                    relay.reserveInvite(
-                        token,
-                        bodyBytes,
-                        proofSigner("POST", target, bodyBytes),
-                        strictOperatorUrl = pinned.originOperatorUrl.ifEmpty { null },
-                    )
-                }
-                if (retryRes.isFailure) {
-                    syncIssues += "sending an invite request"
-                    continue
-                }
-                val (ok, originOp) = retryRes.getOrThrow()
-                if (ok) {
-                    commitBundle(
-                        bundle.copy(
-                            pendingOutgoingInvites = bundle.pendingOutgoingInvites + (
-                                token to pinned.copy(originOperatorUrl = originOp, submitted = true)
-                            ),
-                        ),
-                    )
-                } else {
-                    // Audit R8-H05 / Neon R8-M01 / Neon R9-L01 / Codex R9-M03: before discarding on 410 GONE,
-                    // poll authenticated decision ONCE and DISTINGUISH transient failure from authoritative 404!
-                    val decisionCheckRes = runCatching {
-                        val decTarget = "/v1/invites/$token/decision"
-                        relay.fetchInviteDecision(
-                            token,
-                            proofSigner("GET", decTarget),
-                            strictOperatorUrl = pinned.originOperatorUrl.ifEmpty { null },
-                        )
-                    }
-                    if (decisionCheckRes.isFailure) {
-                        syncIssues += "checking replies to invites"
-                        continue
-                    }
-                    val decisionCheck = decisionCheckRes.getOrNull()
-                    if (decisionCheck != null && (decisionCheck.status == "accepted" || decisionCheck.status == "reserved")) {
-                        commitBundle(
-                            bundle.copy(
-                                pendingOutgoingInvites = bundle.pendingOutgoingInvites + (
-                                    token to pinned.copy(submitted = true)
-                                ),
-                            ),
-                        )
-                    } else {
-                        commitBundle(bundle.copy(pendingOutgoingInvites = bundle.pendingOutgoingInvites - token))
-                        continue
-                    }
-                }
-            }
-            val livePinned = bundle.pendingOutgoingInvites[token] ?: continue
-            val decisionFetchRes = runCatching {
-                val target = "/v1/invites/$token/decision"
-                relay.fetchInviteDecision(
-                    token,
-                    proofSigner("GET", target),
-                    strictOperatorUrl = livePinned.originOperatorUrl.ifEmpty { null },
-                )
-            }
-            if (decisionFetchRes.isFailure) {
-                syncIssues += "checking replies to invites"
-                continue
-            }
-            val decisionResp = decisionFetchRes.getOrNull()
-            if (decisionResp == null) {
-                // Audit Codex R9-M03 / Codex R10-M04 / Codex R11-L02 / Codex R12-H03:
-                // Relay retains accepted invite decisions for 30 days past acceptance; keep polling
-                // submitted invites through expiresAtMs + 30d before pruning on authoritative 404!
-                if (livePinned.submitted || livePinned.sealedIntroJson.isBlank()) {
-                    if (livePinned.expiresAtMs <= 0L) {
-                        val migratedDeadline = nowMs + 7L * 86_400_000L
-                        commitBundle(
-                            bundle.copy(
-                                pendingOutgoingInvites = bundle.pendingOutgoingInvites + (
-                                    token to livePinned.copy(expiresAtMs = migratedDeadline)
-                                ),
-                            ),
-                        )
-                    } else if (nowMs > livePinned.expiresAtMs + 30L * 86_400_000L + 60_000L) {
-                        commitBundle(bundle.copy(pendingOutgoingInvites = bundle.pendingOutgoingInvites - token))
-                    }
-                }
-                continue
-            }
-            if (decisionResp.status == "accepted" && !decisionResp.decisionPayload.isNullOrBlank()) {
-                runCatching {
-                    completeJoinerBootstrapFromDecision(
-                        pendingKey = token,
-                        expectedCreatorAccount = livePinned.creatorAccount,
-                        originOperatorUrl = livePinned.originOperatorUrl,
-                        inviteBindContext = InviteDecisionBindContext(
-                            token = livePinned.token,
-                            offerSha256 = livePinned.creatorOfferSha256,
-                            introReceiptHex = livePinned.introReceiptHex,
-                        ),
-                        isHandleFlow = false,
-                        decisionJson = decisionResp.decisionPayload,
-                    )
-                }.onFailure { syncIssues += "starting a chat from an invite" }
-            } else if (decisionResp.status == "declined" || decisionResp.status == "expired") {
-                commitBundle(bundle.copy(pendingOutgoingInvites = bundle.pendingOutgoingInvites - token))
-            }
+    advanceOutgoingInvites(relay, app, nowMs, syncIssues)
+    advanceOutgoingHandles(relay, app, nowMs, syncIssues)
+
+    // Audit Codex R10-M10: record exact newly observed incoming invite/handle request keys at ingestion!
+    val prevInvTokens = bundle.appState.pendingRequests.map { it.token }.toSet()
+    val prevHandleKeys = bundle.appState.pendingHandleRequests.map { "${it.originOperatorUrl}|${it.id}" }.toSet()
+    val liveInvKeys = verifiedIncomingReqs.map { "inv|${it.token}" }.toSet()
+    val liveHandleKeys = incomingHandleReqs.map { "hreq|${it.originOperatorUrl}|${it.id}" }.toSet()
+    val newlyArrivedReqKeys = buildList {
+        for (req in verifiedIncomingReqs) {
+            if (req.token !in prevInvTokens) add("inv|${req.token}")
         }
-
-        // 4b. Retry unsubmitted handle requests idempotently (R8-M03 / Neon R9-L03 / Codex R10-M05 / R10-M06 / R11-M04 / R11-L02), then advance decisions!
-        for ((handleKey, pendingHandleRaw) in bundle.pendingOutgoingHandles.toMap()) {
-            // Audit Codex R11-L02: migrate legacy handle requests with createdAtMs <= 0 so they age cleanly!
-            val pendingHandle = if (pendingHandleRaw.createdAtMs <= 0L) {
-                val stamped = pendingHandleRaw.copy(createdAtMs = nowMs)
-                commitBundle(bundle.copy(pendingOutgoingHandles = bundle.pendingOutgoingHandles + (handleKey to stamped)))
-                stamped
-            } else {
-                pendingHandleRaw
-            }
-            val reqAgeMs = (nowMs - pendingHandle.createdAtMs).coerceAtLeast(0L)
-            val hasDurableReqId = Regex("^[0-9a-f]{64}$").matches(pendingHandle.requestId)
-            // Audit Codex R10-M06 / Codex R11-M04 / Codex R12-H03 / Codex R12-M05:
-            // Relay retains pending handle requests 30d and accepted decisions 30d (60d total window)!
-            // Stop new submission retries after 30d, AND NEVER skip decision polling when a durable
-            // requestId exists — even if submission retry failed or returned 404 (handle removed/renamed)!
-            if (reqAgeMs > 60L * 86_400_000L) {
-                commitBundle(bundle.copy(pendingOutgoingHandles = bundle.pendingOutgoingHandles - handleKey))
-                continue
-            }
-            var submitSawNotFound = false
-            if (!pendingHandle.submitted &&
-                reqAgeMs <= 30L * 86_400_000L &&
-                nowMs >= pendingHandle.retryAfterMs &&
-                pendingHandle.introProofJson.isNotBlank() &&
-                hasDurableReqId
-            ) {
-                val target = "/v1/handles/$handleKey/request"
-                val bodyObj = if (pendingHandle.sealedRequestJson.isNotBlank()) {
-                    JSONObject()
-                        .put("sender_display_name", "")
-                        .put("intro_text", "")
-                        .put("sealed_request_json", pendingHandle.sealedRequestJson)
-                        .put("intro_proof_json", pendingHandle.introProofJson)
-                        .put("request_id", pendingHandle.requestId)
-                } else {
-                    JSONObject()
-                        .put("sender_display_name", pendingHandle.senderDisplayName.ifEmpty { app.meName })
-                        .put("intro_text", pendingHandle.introText)
-                        .put("intro_proof_json", pendingHandle.introProofJson)
-                        .put("request_id", pendingHandle.requestId)
-                }
-                val bodyBytes = bodyObj.toString().toByteArray(Charsets.UTF_8)
-                val retryHandle = runCatching {
-                    relay.submitHandleRequest(
-                        handleKey,
-                        bodyBytes,
-                        proofSigner("POST", target, bodyBytes),
-                        strictOperatorUrl = pendingHandle.originOperatorUrl.ifEmpty { null },
-                    )
-                }
-                if (retryHandle.isFailure) {
-                    syncIssues += "sending a username request"
-                    // Audit Codex R12-M05: do NOT `continue`! Still poll decision below using durable requestId!
-                } else {
-                    when (val outcome = retryHandle.getOrThrow()) {
-                        is HandleSubmitResult.Accepted -> {
-                            val finalReqId = outcome.requestId
-                                .takeIf { Regex("^[0-9a-f]{64}$").matches(it) } ?: pendingHandle.requestId
-                            commitBundle(
-                                bundle.copy(
-                                    pendingOutgoingHandles = bundle.pendingOutgoingHandles + (
-                                        handleKey to pendingHandle.copy(
-                                            requestId = finalReqId,
-                                            originOperatorUrl = outcome.originOperatorUrl,
-                                            submitted = true,
-                                            retryAfterMs = 0L,
-                                        )
-                                    ),
-                                ),
-                            )
-                        }
-                        is HandleSubmitResult.NotFound -> {
-                            // Audit Codex R12-M05: handle may have been removed AFTER accepting our earlier ambiguous PUT!
-                            // Check decision FIRST below before deleting!
-                            submitSawNotFound = true
-                        }
-                        is HandleSubmitResult.RateLimited -> {
-                            commitBundle(
-                                bundle.copy(
-                                    pendingOutgoingHandles = bundle.pendingOutgoingHandles + (
-                                        handleKey to pendingHandle.copy(
-                                            originOperatorUrl = outcome.originOperatorUrl,
-                                            retryAfterMs = nowMs + 600_000L,
-                                        )
-                                    ),
-                                ),
-                            )
-                        }
-                    }
-                }
-            } else if (!pendingHandle.submitted && reqAgeMs > 30L * 86_400_000L && !hasDurableReqId) {
-                // Unsubmitted legacy entry without a durable 64-hex requestId cannot be reconciled past 30d
-                commitBundle(bundle.copy(pendingOutgoingHandles = bundle.pendingOutgoingHandles - handleKey))
-                continue
-            }
-            val livePendingHandle = bundle.pendingOutgoingHandles[handleKey] ?: continue
-            val reqId = livePendingHandle.requestId.takeIf { Regex("^[0-9a-f]{64}$").matches(it) }
-            val decisionFetch = runCatching {
-                val target = if (reqId != null) {
-                    "/v1/handles/outgoing/$handleKey/decision?request_id=$reqId"
-                } else {
-                    "/v1/handles/outgoing/$handleKey/decision"
-                }
-                relay.fetchHandleDecision(
-                    handleKey,
-                    proofSigner("GET", target),
-                    requestId = reqId,
-                    strictOperatorUrl = livePendingHandle.originOperatorUrl.ifEmpty { null },
-                )
-            }.onFailure { syncIssues += "checking replies to username requests" }
-            val decisionResp = decisionFetch.getOrNull()
-            if (decisionResp != null && decisionResp.status == "accepted" && !decisionResp.decisionPayload.isNullOrBlank()) {
-                runCatching {
-                    completeJoinerBootstrapFromDecision(
-                        pendingKey = handleKey,
-                        expectedCreatorAccount = livePendingHandle.targetAccount,
-                        originOperatorUrl = livePendingHandle.originOperatorUrl,
-                        inviteBindContext = null,
-                        handleRequestId = reqId,
-                        isHandleFlow = true,
-                        decisionJson = decisionResp.decisionPayload,
-                    )
-                }.onFailure { syncIssues += "starting a chat by username" }
-            } else if (submitSawNotFound && decisionFetch.isSuccess && !hasDurableReqId) {
-                // Audit Codex R13-M01: ONLY discard immediately on submit 404 when no durable 64-hex requestId
-                // exists; an ambiguous prior submit whose target later renamed/unpublished may still be pending
-                // in the recipient's inbox and accepted within the 60d reconciliation window!
-                commitBundle(bundle.copy(pendingOutgoingHandles = bundle.pendingOutgoingHandles - handleKey))
-            }
+        for (hreq in incomingHandleReqs) {
+            val hk = "${hreq.originOperatorUrl}|${hreq.id}"
+            if (hk !in prevHandleKeys) add("hreq|$hk")
         }
-
-        // 5. Advance enrollments, reconcile encrypted outbox drafts (H-03), and poll messages
-        //    STRICTLY ONLY when statement freshness succeeded for BOTH self & peer AND conversation is unfenced (Audit R4-H01 / R5-M13)!
-        for ((groupId, meta) in bundle.conversationMeta.toMap()) {
-            val liveMeta = bundle.conversationMeta[groupId] ?: meta
-            val statementsFresh = ownFreshOk && (peerFreshOk[liveMeta.peerAccountIdHex] == true)
-            if (!statementsFresh || isConversationFenced(groupId)) continue
-
-            if (liveMeta.isOwner) {
-                runCatching { serviceOwnerPendingRpcsAndEnrollment(liveMeta) }
-                    .onFailure { syncIssues += "setting up a chat you started" }
-            } else if (!liveMeta.enrollmentComplete ||
-                liveMeta.pendingFinalizedAckJson.isNotEmpty() ||
-                liveMeta.messageCursor == 0L
-            ) {
-                // Audit Codex R12-M03: before first message exchange, activated joiner continues
-                // servicing any retransmitted `era_finalized` frames with a fresh `era_finalized_ack`!
-                runCatching { advanceJoinerEnrollment(liveMeta) }
-                    .onFailure { syncIssues += "setting up a chat you joined" }
+    }
+    val nextUnnotifiedKeys = (
+        bundle.unnotifiedIncomingKeys.filter { k ->
+            when {
+                k.startsWith("inv|") -> k in liveInvKeys
+                k.startsWith("hreq|") -> k in liveHandleKeys
+                else -> true
             }
-            val latestMeta = bundle.conversationMeta[groupId] ?: continue
-            if (latestMeta.enrollmentComplete && !isConversationFenced(groupId)) {
-                val reconcileRes = runCatching { reconcileOutboxDrafts(latestMeta) }
-                val reconcileOk = reconcileRes.getOrDefault(false)
-                if (reconcileRes.isFailure || !reconcileOk) {
-                    syncIssues += "sending queued messages"
-                }
-                val afterReconcile = bundle.conversationMeta[groupId] ?: latestMeta
-                // Audit R4-H01 / R5-H09: NEVER invoke pollConversationMessages if reconcileOutboxDrafts failed or tripped fence!
-                if (reconcileOk && !isConversationFenced(groupId)) {
-                    runCatching { pollConversationMessages(afterReconcile) }
-                        .onFailure { syncIssues += "checking for new messages" }
-                }
-            }
+        } + newlyArrivedReqKeys
+        ).distinct()
+    // Saved before the chats get their turns. A request answered in between must not come back.
+    if (verifiedMap != bundle.verifiedIntroductions ||
+        nextUnnotifiedKeys != bundle.unnotifiedIncomingKeys ||
+        verifiedIncomingReqs != bundle.appState.pendingRequests ||
+        incomingHandleReqs != bundle.appState.pendingHandleRequests
+    ) {
+        commitBundle(
+            bundle.copy(
+                verifiedIntroductions = verifiedMap,
+                unnotifiedIncomingKeys = nextUnnotifiedKeys,
+                appState = bundle.appState.copy(
+                    pendingRequests = verifiedIncomingReqs,
+                    pendingHandleRequests = incomingHandleReqs,
+                ),
+            ),
+        )
+    }
+    return FullSync(app.meAccountIdHex, syncIssues, ownFreshOk, peerFreshOk)
+}
+
+/**
+ * 5. Advance enrollment, reconcile encrypted outbox drafts (H-03), and poll messages of one chat, STRICTLY ONLY when
+ * statement freshness succeeded for BOTH self & peer AND the conversation is unfenced (Audit R4-H01 / R5-M13)!
+ */
+private suspend fun AndroidHaydnBetaController.syncChat(groupId: String, sync: FullSync) {
+    val syncIssues = sync.issues
+    // Gone when the chat was deleted since the sync began.
+    val liveMeta = bundle.conversationMeta[groupId] ?: return
+    val statementsFresh = sync.ownFresh && sync.peerFresh[liveMeta.peerAccountIdHex] == true
+    if (!statementsFresh || isConversationFenced(groupId)) return
+
+    if (liveMeta.isOwner) {
+        runCatching { serviceOwnerPendingRpcsAndEnrollment(liveMeta) }
+            .onFailure { syncIssues += "setting up a chat you started" }
+    } else if (!liveMeta.enrollmentComplete ||
+        liveMeta.pendingFinalizedAckJson.isNotEmpty() ||
+        liveMeta.messageCursor == 0L
+    ) {
+        // Audit Codex R12-M03: before first message exchange, activated joiner continues
+        // servicing any retransmitted `era_finalized` frames with a fresh `era_finalized_ack`!
+        runCatching { advanceJoinerEnrollment(liveMeta) }
+            .onFailure { syncIssues += "setting up a chat you joined" }
+    }
+    val latestMeta = bundle.conversationMeta[groupId] ?: return
+    if (latestMeta.enrollmentComplete && !isConversationFenced(groupId)) {
+        // Both accounts were just checked, so a chat with nothing left to send needs no second check.
+        val unsent = bundle.outboxDrafts[groupId].orEmpty().any { it.status != "uploaded" && it.status != "abandoned" }
+        val reconcileRes = runCatching {
+            if (unsent) reconcileOutboxDrafts(latestMeta) else { retireResolvedPrefixIfNeeded(groupId, forceIfAny = false); true }
         }
+        val reconcileOk = reconcileRes.getOrDefault(false)
+        if (reconcileRes.isFailure || !reconcileOk) {
+            syncIssues += "sending queued messages"
+        }
+        val afterReconcile = bundle.conversationMeta[groupId] ?: latestMeta
+        // Audit R4-H01 / R5-H09: NEVER invoke pollConversationMessages if reconcileOutboxDrafts failed or tripped fence!
+        if (reconcileOk && !isConversationFenced(groupId)) {
+            runCatching { pollConversationMessages(afterReconcile) }
+                .onFailure { syncIssues += "checking for new messages" }
+        }
+    }
+}
 
+private val finishingSteps: List<suspend AndroidHaydnBetaController.(FullSync) -> Unit> = listOf(
+    { sync ->
         // Audit Neon R9-M02 / Codex R9-M01: sweep cross-chat resolved prefixes whenever global active outbox
         // bytes exceed half the 4 MiB ceiling so sub-threshold chats can NEVER deadlock global admission!
         runCatching {
@@ -914,75 +322,808 @@ internal suspend fun AndroidHaydnBetaController.syncNowInternal(): Result<Unit> 
                 candidateBytes = 0,
                 pressureThresholdBytes = ANDROID_MAX_OUTBOX_BYTES / 2,
             )
-        }.onFailure { syncIssues += "clearing old sending records" }
+        }.onFailure { sync.issues += "clearing old sending records" }
+    },
+    {
+        val spaceRetryMs = PlatformCrypto.nowEpochMillis()
+        if (bundle.pendingSpaceRestores.isNotEmpty() && spaceRetryMs >= nextSpaceRestoreMs) {
+            nextSpaceRestoreMs = spaceRetryMs + 60_000L
+            restorePendingSpacesLocked()
+        }
+    },
+    // Layer 2: event-driven recovery directory sync (ONLY uploads when contacts/profile/relays changed!)
+    { syncRecoveryDirectoryLocked(force = false) },
+    // Layer 3: opt-in encrypted message archive sync (strictly no-op while OFF by default!)
+    { if (bundle.appState.messageBackupEnabled) syncMessageArchiveLocked() },
+    // Seed-free device linking: poll active 5-minute pairing session if user opened QR/code!
+    { if (bundle.appState.activeDeviceLinkSession != null) pollDeviceLinkSessionLocked() },
+)
 
-        // Layer 2: event-driven recovery directory sync (ONLY uploads when contacts/profile/relays changed!)
-        runCatching { syncRecoveryDirectoryLocked(force = false) }
-        // Layer 3: opt-in encrypted message archive sync (strictly no-op while OFF by default!)
-        if (bundle.appState.messageBackupEnabled) {
-            runCatching { syncMessageArchiveLocked() }
-        }
-        // Seed-free device linking: poll active 5-minute pairing session if user opened QR/code!
-        if (bundle.appState.activeDeviceLinkSession != null) {
-            runCatching { pollDeviceLinkSessionLocked() }
-        }
+private fun AndroidHaydnBetaController.reportSync(sync: FullSync) {
+    val uniqueIssues = sync.issues.distinct()
+    val syncLabel = if (uniqueIssues.isEmpty()) {
+        "Synced · ${formatTime(PlatformCrypto.nowEpochMillis())}"
+    } else {
+        "Sync incomplete · ${uniqueIssues.first()}"
+    }
+    val syncErr = if (uniqueIssues.isEmpty()) null else "Sync issues: ${uniqueIssues.joinToString(", ")}"
+    val next = bundle.copy(appState = bundle.appState.copy(lastSyncLabel = syncLabel, lastError = syncErr))
+    if (syncErr != bundle.appState.lastError) {
+        commitBundle(next)
+    } else if (syncLabel != bundle.appState.lastSyncLabel) {
+        // Only the time changed, which is not worth writing everything. The next save includes it.
+        bundle = next
+        publishUiState(next)
+    }
+    lastFullHousekeepingAtMs = PlatformCrypto.nowEpochMillis()
+    if (syncErr != null) error(syncErr)
+}
 
-        // Audit Codex R10-M10: record exact newly observed incoming invite/handle request keys at ingestion!
-        val prevInvTokens = bundle.appState.pendingRequests.map { it.token }.toSet()
-        val prevHandleKeys = bundle.appState.pendingHandleRequests.map { "${it.originOperatorUrl}|${it.id}" }.toSet()
-        val liveInvKeys = verifiedIncomingReqs.map { "inv|${it.token}" }.toSet()
-        val liveHandleKeys = incomingHandleReqs.map { "hreq|${it.originOperatorUrl}|${it.id}" }.toSet()
-        val newlyArrivedReqKeys = buildList {
-            for (req in verifiedIncomingReqs) {
-                if (req.token !in prevInvTokens) add("inv|${req.token}")
-            }
-            for (hreq in incomingHandleReqs) {
-                val hk = "${hreq.originOperatorUrl}|${hreq.id}"
-                if (hk !in prevHandleKeys) add("hreq|$hk")
-            }
-        }
-        val nextUnnotifiedKeys = (
-            bundle.unnotifiedIncomingKeys.filter { k ->
-                when {
-                    k.startsWith("inv|") -> k in liveInvKeys
-                    k.startsWith("hreq|") -> k in liveHandleKeys
-                    else -> true
+private suspend fun AndroidHaydnBetaController.publishAccountChanges(
+    relay: HttpRelayClient,
+    app: HaydnAppState,
+    syncIssues: MutableList<String>,
+) {
+    // 0. Retry any pending own AccountStatement publication across all operators (Audit R4-H02 / Codex R10-L06 / R11-L03)
+    val pendingPub = bundle.pendingStatementPublicationJson
+    if (!pendingPub.isNullOrBlank()) {
+        val expectedMeta = verifyStatementJsonAndMeta(app.meAccountIdHex, pendingPub, previousJson = null)
+        val requireAll = relay.operatorUrls.size >= 2
+        val pubOutcome = runCatching {
+            // Audit Codex R11-L03: check current remote head FIRST so a superseded revision reconciles
+            // cleanly instead of repeatedly posting a stale revision into 409 Conflict!
+            when (
+                val pre = relay.fetchLatestAccountStatementChecked(
+                    app.meAccountIdHex,
+                    statementVerifier(),
+                    requireAllOperators = requireAll,
+                )
+            ) {
+                is StatementFetchResult.Found -> {
+                    when {
+                        pre.revision == expectedMeta.revision && pre.verifiedDigestHex == expectedMeta.digestHex -> true
+                        pre.revision > expectedMeta.revision -> {
+                            // Reconcile newer remote history onto local account BEFORE clearing superseded pendingPub!
+                            refreshOwnStatementsStrict()
+                            val latestLocal = bundle.myLatestStatementJson?.let {
+                                verifyStatementJsonAndMeta(app.meAccountIdHex, it, previousJson = null)
+                            }
+                            latestLocal != null && latestLocal.revision >= pre.revision
+                        }
+                        else -> {
+                            relay.publishAccountStatement(
+                                app.meAccountIdHex,
+                                pendingPub,
+                                requireAllOperators = requireAll,
+                            )
+                            val confirm = relay.fetchLatestAccountStatementChecked(
+                                app.meAccountIdHex,
+                                statementVerifier(),
+                                requireAllOperators = requireAll,
+                            )
+                            confirm is StatementFetchResult.Found &&
+                                confirm.revision == expectedMeta.revision &&
+                                confirm.verifiedDigestHex == expectedMeta.digestHex
+                        }
+                    }
                 }
-            } + newlyArrivedReqKeys
-            ).distinct()
-
-        val uniqueIssues = syncIssues.distinct()
-        val syncLabel = if (uniqueIssues.isEmpty()) {
-            "Synced · ${formatTime(PlatformCrypto.nowEpochMillis())}"
+                StatementFetchResult.NotFound -> {
+                    relay.publishAccountStatement(
+                        app.meAccountIdHex,
+                        pendingPub,
+                        requireAllOperators = requireAll,
+                    )
+                    val confirm = relay.fetchLatestAccountStatementChecked(
+                        app.meAccountIdHex,
+                        statementVerifier(),
+                        requireAllOperators = requireAll,
+                    )
+                    confirm is StatementFetchResult.Found &&
+                        confirm.revision == expectedMeta.revision &&
+                        confirm.verifiedDigestHex == expectedMeta.digestHex
+                }
+                else -> false
+            }
+        }.getOrDefault(false)
+        if (pubOutcome) {
+            commitBundle(bundle.copy(pendingStatementPublicationJson = null))
         } else {
-            "Sync incomplete · ${uniqueIssues.first()}"
+            syncIssues += "confirming your account"
         }
-        val syncErr = if (uniqueIssues.isEmpty()) null else "Sync issues: ${uniqueIssues.joinToString(", ")}"
-        val needsFinalCommit =
-            verifiedMap != bundle.verifiedIntroductions ||
-            nextUnnotifiedKeys != bundle.unnotifiedIncomingKeys ||
-            verifiedIncomingReqs != bundle.appState.pendingRequests ||
-            incomingHandleReqs != bundle.appState.pendingHandleRequests ||
-            syncLabel != bundle.appState.lastSyncLabel ||
-            syncErr != bundle.appState.lastError
-        if (needsFinalCommit) {
+    }
+
+    // 0c. Reconcile ambiguous pre-PUT public handle publications & retry pending removals (Audit Codex R11-H04 / R12-H04)
+    if (bundle.pendingHandlePublications.isNotEmpty()) {
+        val pubLeft = runCatching { reconcilePendingHandlePublicationsInternal() }
+            .getOrDefault(bundle.pendingHandlePublications.size)
+        if (pubLeft > 0) {
+            syncIssues += WAITING_FOR_USERNAME
+        }
+    }
+    // Audit Codex R15-H01: drain any pending handle removals FIRST via the centralized routine
+    // (which invalidates reconciliation BEFORE DELETE and runs authoritative post-DELETE account-level
+    // verification AFTER DELETE!). Only when no removals were drained do we run the standalone refresh!
+    var ranPostDeleteVerify = false
+    if (bundle.pendingHandleRemovals.isNotEmpty()) {
+        ranPostDeleteVerify = true
+        val remLeft = runCatching {
+            drainPendingHandleRemovalsInternal(
+                verifyAfterDrain = true,
+                requeueDiscoveredAsRemoval = false,
+            )
+        }.getOrDefault(bundle.pendingHandleRemovals.size + 1)
+        if (remLeft > 0 || !bundle.handleDiscoveryReconciled) {
+            syncIssues += WAITING_TO_REMOVE_USERNAME
+        }
+    }
+    // Audit Neon R13-H02 / Codex R13-H04 / Codex R14-H01 / Neon R15-L02:
+    // Refresh authenticated account-scoped self-discovery across ALL configured operators on EVERY sync
+    // (preserving `publishedAtMs` for unchanged bindings so idle foreground ticks don't rewrite state!).
+    if (!ranPostDeleteVerify && relay.operatorUrls.isNotEmpty() && app.meAccountIdHex.isNotEmpty()) {
+        val nowRefreshMs = PlatformCrypto.nowEpochMillis()
+        val refreshedReconciled = mutableSetOf<String>()
+        val nextPublished = bundle.publishedHandleBindings
+            .filterNot { it.originOperatorUrl in relay.operatorUrls }
+            .toMutableList()
+        var anyProbeFailed = false
+        val targetRoute = "/v1/handles/account/${app.meAccountIdHex}"
+        for (op in relay.operatorUrls) {
+            val probe = runCatching {
+                relay.fetchOwnHandleOnOperator(
+                    accountIdHex = app.meAccountIdHex,
+                    originUrl = op,
+                    proofForOp = proofSigner("GET", targetRoute),
+                )
+            }
+            if (probe.isFailure) {
+                anyProbeFailed = true
+                syncIssues += CHECKING_USERNAME
+                nextPublished += bundle.publishedHandleBindings.filter { it.originOperatorUrl == op }
+            } else {
+                refreshedReconciled.add(op)
+                val found = probe.getOrNull()
+                if (found != null && found.accountId == app.meAccountIdHex) {
+                    if (bundle.sealedIntroPrivHex.isEmpty()) republishRestoredHandle(relay, found.handle)
+                    val existingTs = bundle.publishedHandleBindings
+                        .firstOrNull { it.handle == found.handle && it.originOperatorUrl == op }
+                        ?.publishedAtMs ?: nowRefreshMs
+                    nextPublished += PublishedHandleBinding(
+                        handle = found.handle,
+                        originOperatorUrl = op,
+                        publishedAtMs = existingTs,
+                    )
+                }
+            }
+        }
+        val allReconciled = !anyProbeFailed && relay.operatorUrls.all { it in refreshedReconciled }
+        val dedupPublished = nextPublished.distinctBy { it.handle to it.originOperatorUrl }
+        val discoveredHandleName = dedupPublished.firstOrNull()?.handle
+            ?: bundle.pendingHandlePublications.firstOrNull()?.handle
+            ?: if (allReconciled && bundle.pendingHandleRemovals.isEmpty()) "" else bundle.appState.meHandle
+        if (refreshedReconciled != bundle.reconciledHandleDiscoveryOrigins.toSet() ||
+            dedupPublished != bundle.publishedHandleBindings ||
+            allReconciled != bundle.handleDiscoveryReconciled ||
+            discoveredHandleName != bundle.appState.meHandle
+        ) {
             commitBundle(
-                bundle.copy(
-                    verifiedIntroductions = verifiedMap,
-                    unnotifiedIncomingKeys = nextUnnotifiedKeys,
-                    appState = bundle.appState.copy(
-                        pendingRequests = verifiedIncomingReqs,
-                        pendingHandleRequests = incomingHandleReqs,
-                        lastSyncLabel = syncLabel,
-                        lastError = syncErr,
+                syncHandleDiscoveryFields(
+                    bundle.copy(
+                        publishedHandleBindings = dedupPublished,
+                        reconciledHandleDiscoveryOrigins = refreshedReconciled.toList(),
+                        handleDiscoveryReconciled = allReconciled,
+                        appState = bundle.appState.copy(meHandle = discoveredHandleName),
                     ),
                 ),
             )
         }
-        lastFullHousekeepingAtMs = PlatformCrypto.nowEpochMillis()
-        if (uniqueIssues.isNotEmpty()) {
-            error(syncErr!!)
+    }
+
+    // 0a. Replay any durable pending owner acceptance decisions from an interrupted accept (Audit R5-H06 / Codex R9-L01)
+    for ((_, pendingDec) in bundle.pendingOwnerDecisions.toMap()) {
+        val repRes = runCatching { replayPendingOwnerDecision(pendingDec) }
+        if (repRes.isFailure) {
+            syncIssues += "sending your reply to a request"
+        } else {
+            when (val outcome = repRes.getOrThrow()) {
+                is DecisionReplayResult.Published -> Unit
+                is DecisionReplayResult.TerminalFailed -> {
+                    syncIssues += outcome.reason
+                }
+            }
         }
     }
 }
 
+private suspend fun AndroidHaydnBetaController.freeInviteSlots(
+    nowMs: Long,
+    syncIssues: MutableList<String>,
+): Map<Int, NativeIntroSlotState>? {
+    // 0b. Reconcile & retry pending IntroductionInbox slot retirements + prune expired outgoing records
+    // (Audit R4-M12 / R5-M10 / R8-M24 / R8-L01 / Codex R9-M05 / Codex R9-L10)
+    val nowSecs = nowMs / 1000L
+    val pruneRes = runCatching { pruneExpiredOutgoingIntroductions() }
+    if (pruneRes.isFailure) {
+        val diag = pruneRes.exceptionOrNull()?.message?.take(160) ?: "unknown error"
+        if (bundle.lastPruneDiagnostic != diag) {
+            commitBundle(bundle.copy(lastPruneDiagnostic = diag))
+        }
+    } else if (bundle.lastPruneDiagnostic != null) {
+        commitBundle(bundle.copy(lastPruneDiagnostic = null))
+    }
+    val activeSlotStates: Map<Int, NativeIntroSlotState>? = runCatching { queryNativeIntroductionSlotStates() }.getOrNull()
+    val expiredOffers = bundle.publishedInviteOffers.values.filter { it.expiresAtMs > 0L && it.expiresAtMs < nowMs }
+    val combinedRetirements = (
+        bundle.pendingSlotRetirements +
+            expiredOffers.map { pub ->
+                val verifiedRec = bundle.verifiedIntroductions[pub.token]
+                PendingIntroSlotRetirement(
+                    slot = pub.slot,
+                    offerIdHex = pub.offerIdHex,
+                    receiptHex = verifiedRec?.receiptHex,
+                    sdkOfferExpiresSecs = maxOf(pub.sdkOfferExpiresSecs, verifiedRec?.sdkOfferExpiresSecs ?: 0L),
+                    expiresAtMs = pub.expiresAtMs,
+                )
+            }
+        ).distinctBy { it.slot to it.offerIdHex }
+    if (combinedRetirements.isNotEmpty()) {
+        val stillPending = mutableListOf<PendingIntroSlotRetirement>()
+        for (r in combinedRetirements) {
+            // Audit R8-M24 / Codex R9-M05 / Codex R10-M03 / Neon R10-L03:
+            // Inspect live SDK slot offer ID, state (`offered`|`received`|`retired`), receipt, AND `acknowledged`!
+            // A retired slot with a non-null receipt and `acknowledged == false` MUST remain in the retry loop
+            // until `acknowledged` succeeds so the slot is not stranded for 7 days!
+            var resolvedReceipt = r.receiptHex
+            if (activeSlotStates != null) {
+                val liveSlot = activeSlotStates[r.slot]
+                if (liveSlot == null || liveSlot.offerIdHex != r.offerIdHex) {
+                    continue
+                }
+                if (liveSlot.stateKind == "retired" && (liveSlot.receiptHex == null || liveSlot.acknowledged)) {
+                    continue
+                }
+                if ((liveSlot.stateKind == "received" || liveSlot.stateKind == "retired") &&
+                    resolvedReceipt.isNullOrEmpty() &&
+                    !liveSlot.receiptHex.isNullOrEmpty()
+                ) {
+                    resolvedReceipt = liveSlot.receiptHex
+                }
+            }
+            val canAttemptNow = !resolvedReceipt.isNullOrEmpty() ||
+                (r.sdkOfferExpiresSecs > 0L && nowSecs >= r.sdkOfferExpiresSecs) ||
+                (r.sdkOfferExpiresSecs == 0L && nowMs >= r.expiresAtMs)
+            if (!canAttemptNow) {
+                stillPending += r.copy(receiptHex = resolvedReceipt)
+                continue
+            }
+            val ok = retireAndAcknowledgeIntroductionSlot(r.slot, r.offerIdHex, resolvedReceipt)
+            if (!ok) {
+                stillPending += r.copy(receiptHex = resolvedReceipt)
+                syncIssues += "clearing old invites"
+            }
+        }
+        val expiredTokens = expiredOffers.map { it.token }.toSet()
+        val expiredRegKeys = expiredTokens.map { "invite:$it" }.toSet()
+        val clearActiveInvite = bundle.appState.activeInviteCode != null &&
+            bundle.appState.activeInviteCode in expiredTokens
+        if (stillPending != bundle.pendingSlotRetirements || expiredTokens.isNotEmpty()) {
+            commitBundle(
+                bundle.copy(
+                    publishedInviteOffers = bundle.publishedInviteOffers - expiredTokens,
+                    verifiedIntroductions = bundle.verifiedIntroductions - expiredTokens,
+                    pendingGroupRegistrations = bundle.pendingGroupRegistrations - expiredRegKeys,
+                    pendingSlotRetirements = stillPending,
+                    appState = if (clearActiveInvite) {
+                        bundle.appState.copy(activeInviteCode = null, activeInviteLink = null)
+                    } else bundle.appState,
+                ),
+            )
+        }
+    }
+    return activeSlotStates
+}
+
+private data class InviteRequests(
+    val verified: MutableMap<String, VerifiedIntroductionRecord>,
+    val incoming: List<PendingInviteRequest>,
+    val failedOrigins: Set<String>,
+)
+
+private suspend fun AndroidHaydnBetaController.checkInviteRequests(
+    relay: HttpRelayClient,
+    app: HaydnAppState,
+    activeSlotStates: Map<Int, NativeIntroSlotState>?,
+    syncIssues: MutableList<String>,
+): InviteRequests {
+    // 1. Authenticated invite inbox + MANDATORY NTRU introduction verification (Audit R2-C01, R2-H01, Codex R11-M05)
+    // Preserve cached per-origin invite requests whenever an operator fails during a partial refresh!
+    val inviteFetchRes = runCatching {
+        val target = "/v1/invites/inbox/${app.meAccountIdHex}"
+        relay.listInviteRequestsChecked(app.meAccountIdHex, proofSigner("GET", target))
+    }.onFailure { syncIssues += "checking invites" }.getOrNull()
+    val inviteSucceededOrigins = inviteFetchRes?.succeededOrigins.orEmpty()
+    val inviteFailedOrigins = if (inviteFetchRes != null) {
+        inviteFetchRes.failedOrigins
+    } else {
+        relay.operatorUrls.toSet()
+    }
+    val incomingReqsRaw = if (inviteFetchRes != null) {
+        val preservedFromFailed = bundle.appState.pendingRequests.filter { req ->
+            val orig = req.originOperatorUrl.ifEmpty { relay.operatorUrls.firstOrNull().orEmpty() }
+            orig !in inviteSucceededOrigins
+        }
+        (inviteFetchRes.items + preservedFromFailed).distinctBy { it.token }
+    } else {
+        bundle.appState.pendingRequests
+    }
+
+    val verifiedMap = bundle.verifiedIntroductions.toMutableMap()
+    val verifiedIncomingReqs = mutableListOf<PendingInviteRequest>()
+    for (req in incomingReqsRaw) {
+        val existing = verifiedMap[req.token]
+        // Answered by connectGroupMembers, never shown as a request.
+        val forGroup = bundle.publishedInviteOffers[req.token]?.forGroupMember.orEmpty().isNotEmpty()
+        if (existing != null) {
+            if (forGroup) continue
+            // Audit R2-H01: NEVER allow relay to mutate sender or intro on an already-verified token!
+            if (existing.senderAccount == req.joinerAccount) {
+                verifiedIncomingReqs += req.copy(
+                    joinerAccount = existing.senderAccount,
+                    joinerDisplayName = existing.senderDisplayName,
+                    introText = existing.introText,
+                    originOperatorUrl = existing.originOperatorUrl.ifEmpty { req.originOperatorUrl },
+                )
+            }
+            continue
+        }
+        // Audit R3-H04 & M-08: REQUIRE matching locally published offer metadata BEFORE opening envelope,
+        // and verify envelope's offer ID, slot, and sender strictly match!
+        val offerMeta = bundle.publishedInviteOffers[req.token] ?: continue
+        if (req.sealedIntroJson.isBlank()) continue
+        val envObj = runCatching { JSONObject(req.sealedIntroJson) }.getOrNull() ?: continue
+        if (envObj.optString("offer") != offerMeta.offerIdHex ||
+            envObj.optInt("slot", -1) != offerMeta.slot ||
+            envObj.optString("sender") != req.joinerAccount
+        ) {
+            continue
+        }
+        val opened = runCatching {
+            val senderStmt = when (
+                val r = relay.fetchLatestAccountStatementChecked(
+                    req.joinerAccount,
+                    statementVerifier(),
+                    requireAllOperators = (relay.operatorUrls.size >= 2),
+                )
+            ) {
+                is StatementFetchResult.Found -> {
+                    verifyStatementJsonAndMeta(req.joinerAccount, r.statementJson, null)
+                    r.statementJson
+                }
+                else -> return@runCatching null
+            }
+            // Audit R7-M05 / Codex R9-M05: advance IntroductionInbox peer checkpoint before opening sealed envelope,
+            // AND if a prior crash happened AFTER SDK `receive` committed and BEFORE Android persisted
+            // `verifiedIntroductions`, recover the opened introduction via `pending(slot, receipt)`!
+            ensureIntroductionPeerCheckpointUpToDate(req.joinerAccount, senderStmt)
+            val liveSlot = activeSlotStates?.get(offerMeta.slot)
+            if (liveSlot != null &&
+                liveSlot.offerIdHex == offerMeta.offerIdHex &&
+                liveSlot.stateKind == "received" &&
+                !liveSlot.receiptHex.isNullOrEmpty()
+            ) {
+                reopenPendingIntroductionJson(offerMeta.slot, liveSlot.receiptHex)
+            } else {
+                openIntroductionEnvelopeJson(senderStmt, req.sealedIntroJson)
+            }
+        }.getOrNull() ?: continue
+
+        if (opened.senderAccount != req.joinerAccount) continue
+        // Metadata reduction: decode joiner display name & intro text from NTRU-sealed body v2 (or fallback for legacy).
+        val (decodedSenderName, decodedIntroText) = SealedIntroCrypto.decodeInviteIntro(
+            rawBody = opened.bodyText,
+            fallbackDisplayName = req.joinerDisplayName,
+        )
+        if (decodedIntroText.encodeToByteArray().size > HaydnConstants.MAX_INTRO_TEXT_BYTES) continue
+        val record = VerifiedIntroductionRecord(
+            token = req.token,
+            senderAccount = opened.senderAccount,
+            senderDisplayName = decodedSenderName,
+            introText = decodedIntroText,
+            receiptHex = opened.receiptHex,
+            offerSha256 = offerMeta.offerSha256,
+            offerSlot = offerMeta.slot,
+            offerIdHex = offerMeta.offerIdHex,
+            sdkOfferExpiresSecs = offerMeta.sdkOfferExpiresSecs,
+            originOperatorUrl = offerMeta.originOperatorUrl.ifEmpty { req.originOperatorUrl },
+        )
+        verifiedMap[req.token] = record
+        if (forGroup) continue
+        verifiedIncomingReqs += req.copy(
+            joinerAccount = record.senderAccount,
+            joinerDisplayName = record.senderDisplayName,
+            introText = record.introText,
+            originOperatorUrl = record.originOperatorUrl,
+        )
+    }
+    return InviteRequests(verifiedMap, verifiedIncomingReqs, inviteFailedOrigins)
+}
+
+/** The requests, and the servers that did not answer. */
+private suspend fun AndroidHaydnBetaController.checkHandleRequests(
+    relay: HttpRelayClient,
+    app: HaydnAppState,
+    syncIssues: MutableList<String>,
+): Pair<List<PendingHandleRequest>, Set<String>> {
+    // 2. Authenticated exact-match handle inbox + recipient-side async DeviceDocument verification
+    //    (Audit Neon H-01 / R5-M08 / R5-M09 / Codex R11-H04 / Codex R11-M05)
+    //    Keep polling while published OR while any removal obligation is still pending, and preserve
+    //    previously verified cached requests on partial operator failures OR transient verification errors!
+    val handleInboxActive = app.publicHandlePublished ||
+        bundle.publishedHandleBindings.isNotEmpty() ||
+        bundle.pendingHandlePublications.isNotEmpty() ||
+        bundle.pendingHandleRemovals.isNotEmpty() ||
+        !bundle.handleDiscoveryReconciled
+    val prevVerifiedHandleByKey = bundle.appState.pendingHandleRequests.associateBy { "${it.originOperatorUrl}|${it.id}" }
+    var handleFailedOrigins: Set<String> = emptySet()
+    val incomingHandleReqs = if (handleInboxActive) {
+        val handleFetchRes = runCatching {
+            val target = "/v1/handles/inbox/${app.meAccountIdHex}"
+            relay.listHandleRequestsChecked(app.meAccountIdHex, proofSigner("GET", target))
+        }.onFailure { syncIssues += "checking username requests" }.getOrNull()
+        val handleSucceededOrigins = handleFetchRes?.succeededOrigins.orEmpty()
+        handleFailedOrigins = if (handleFetchRes != null) {
+            handleFetchRes.failedOrigins
+        } else {
+            relay.operatorUrls.toSet()
+        }
+        val preservedFromFailed = bundle.appState.pendingHandleRequests.filter { hreq ->
+            val orig = hreq.originOperatorUrl.ifEmpty { relay.operatorUrls.firstOrNull().orEmpty() }
+            orig !in handleSucceededOrigins
+        }
+        val freshlyVerified = mutableListOf<PendingHandleRequest>()
+        for (hreq in handleFetchRes?.items.orEmpty()) {
+            if (hreq.introProofJson.isBlank() ||
+                !Regex("^[0-9a-f]{64}$").matches(hreq.clientRequestId)
+            ) {
+                continue
+            }
+            val hk = "${hreq.originOperatorUrl}|${hreq.id}"
+            var resolvedHreq = hreq
+            val verifyOutcome: Boolean? = try {
+                when (
+                    val r = relay.fetchLatestAccountStatementChecked(
+                        hreq.senderAccount,
+                        statementVerifier(),
+                        requireAllOperators = (relay.operatorUrls.size >= 2),
+                    )
+                ) {
+                    is StatementFetchResult.Found -> {
+                        verifyStatementJsonAndMeta(hreq.senderAccount, r.statementJson, null)
+                        val handleGroupHex = PlatformCrypto.sha256(
+                            "haydn.handle.group.v1|${hreq.handle}".toByteArray(Charsets.UTF_8),
+                        ).toHexLower()
+                        val isSealedV4 = hreq.sealedRequestJson.isNotBlank()
+                        val scopeLabel = if (isSealedV4) "haydn.handle.intro.v4" else "haydn.handle.intro.v3"
+                        val expectedBody = if (isSealedV4) {
+                            val sealedSha = PlatformCrypto.sha256(hreq.sealedRequestJson.toByteArray(Charsets.UTF_8)).toHexLower()
+                            "haydn.handle.v4|${hreq.handle}|${hreq.senderAccount}|${app.meAccountIdHex}|${hreq.clientRequestId}|$sealedSha"
+                                .toByteArray(Charsets.UTF_8)
+                        } else {
+                            "haydn.handle.v3|${hreq.handle}|${hreq.senderAccount}|${app.meAccountIdHex}|${hreq.clientRequestId}|${hreq.introText}"
+                                .toByteArray(Charsets.UTF_8)
+                        }
+                        val (nonce, _) = verifyPeerAsyncDeviceDocument(
+                            peerAccountIdHex = hreq.senderAccount,
+                            peerLatestStmtJson = r.statementJson,
+                            docEnvObj = JSONObject(hreq.introProofJson),
+                            groupHex = handleGroupHex,
+                            scopeLabel = scopeLabel,
+                            transcriptBytes = expectedBody,
+                            maxLifetimeSecs = 30L * 86_400L,
+                        )
+                        val scopedKey = "${hreq.senderAccount}|$scopeLabel|$nonce"
+                        val freshNonce = scopedKey !in bundle.usedScopedReplayNonces && nonce !in bundle.usedHandleIntroNonces
+                        if (freshNonce && isSealedV4) {
+                            if (bundle.sealedIntroPrivHex.length == 64 && bundle.sealedIntroPubHex.length == 64) {
+                                val aad = "haydn.handle_req.v1|${hreq.handle}|${app.meAccountIdHex}|${hreq.senderAccount}|${hreq.clientRequestId}"
+                                val openedPayload = SealedIntroCrypto.openUsernameRequest(
+                                    recipientPrivKeyHex = bundle.sealedIntroPrivHex,
+                                    recipientPubKeyHex = bundle.sealedIntroPubHex,
+                                    aadString = aad,
+                                    sealedJson = hreq.sealedRequestJson,
+                                )
+                                resolvedHreq = hreq.copy(
+                                    senderDisplayName = openedPayload.displayName.ifBlank { "Contact" },
+                                    introText = openedPayload.introText,
+                                )
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            freshNonce
+                        }
+                    }
+                    is StatementFetchResult.NetworkError -> null // Transient — preserve prior verified copy!
+                    else -> false
+                }
+            } catch (_: IOException) {
+                null // Transient network error — preserve prior verified copy!
+            } catch (_: Throwable) {
+                false
+            }
+            when (verifyOutcome) {
+                true -> freshlyVerified += resolvedHreq
+                null -> {
+                    syncIssues += "verifying a username request"
+                    prevVerifiedHandleByKey[hk]?.let { freshlyVerified += it }
+                }
+                false -> Unit
+            }
+        }
+        (freshlyVerified + preservedFromFailed).distinctBy { "${it.originOperatorUrl}|${it.id}" }
+    } else {
+        emptyList()
+    }
+    return incomingHandleReqs to handleFailedOrigins
+}
+
+private suspend fun AndroidHaydnBetaController.advanceOutgoingInvites(
+    relay: HttpRelayClient,
+    app: HaydnAppState,
+    nowMs: Long,
+    syncIssues: MutableList<String>,
+) {
+    // 4a. Retry any unsubmitted outgoing invite reservations idempotently (R7-H05), then advance decisions!
+    for ((token, pinned) in bundle.pendingOutgoingInvites.toMap()) {
+        if (!pinned.submitted && pinned.sealedIntroJson.isNotBlank()) {
+            val bodyBytes = JSONObject()
+                .put("joiner_account", app.meAccountIdHex)
+                .put("joiner_display_name", pinned.joinerDisplayName)
+                .put("sealed_intro_json", pinned.sealedIntroJson)
+                .toString()
+                .toByteArray(Charsets.UTF_8)
+            val target = "/v1/invites/$token/reserve"
+            val retryRes = runCatching {
+                relay.reserveInvite(
+                    token,
+                    bodyBytes,
+                    proofSigner("POST", target, bodyBytes),
+                    strictOperatorUrl = pinned.originOperatorUrl.ifEmpty { null },
+                )
+            }
+            if (retryRes.isFailure) {
+                syncIssues += "sending an invite request"
+                continue
+            }
+            val (ok, originOp) = retryRes.getOrThrow()
+            if (ok) {
+                commitBundle(
+                    bundle.copy(
+                        pendingOutgoingInvites = bundle.pendingOutgoingInvites + (
+                            token to pinned.copy(originOperatorUrl = originOp, submitted = true)
+                        ),
+                    ),
+                )
+            } else {
+                // Audit R8-H05 / Neon R8-M01 / Neon R9-L01 / Codex R9-M03: before discarding on 410 GONE,
+                // poll authenticated decision ONCE and DISTINGUISH transient failure from authoritative 404!
+                val decisionCheckRes = runCatching {
+                    val decTarget = "/v1/invites/$token/decision"
+                    relay.fetchInviteDecision(
+                        token,
+                        proofSigner("GET", decTarget),
+                        strictOperatorUrl = pinned.originOperatorUrl.ifEmpty { null },
+                    )
+                }
+                if (decisionCheckRes.isFailure) {
+                    syncIssues += "checking replies to invites"
+                    continue
+                }
+                val decisionCheck = decisionCheckRes.getOrNull()
+                if (decisionCheck != null && (decisionCheck.status == "accepted" || decisionCheck.status == "reserved")) {
+                    commitBundle(
+                        bundle.copy(
+                            pendingOutgoingInvites = bundle.pendingOutgoingInvites + (
+                                token to pinned.copy(submitted = true)
+                            ),
+                        ),
+                    )
+                } else {
+                    commitBundle(bundle.copy(pendingOutgoingInvites = bundle.pendingOutgoingInvites - token))
+                    continue
+                }
+            }
+        }
+        val livePinned = bundle.pendingOutgoingInvites[token] ?: continue
+        val decisionFetchRes = runCatching {
+            val target = "/v1/invites/$token/decision"
+            relay.fetchInviteDecision(
+                token,
+                proofSigner("GET", target),
+                strictOperatorUrl = livePinned.originOperatorUrl.ifEmpty { null },
+            )
+        }
+        if (decisionFetchRes.isFailure) {
+            syncIssues += "checking replies to invites"
+            continue
+        }
+        val decisionResp = decisionFetchRes.getOrNull()
+        if (decisionResp == null) {
+            // Audit Codex R9-M03 / Codex R10-M04 / Codex R11-L02 / Codex R12-H03:
+            // Relay retains accepted invite decisions for 30 days past acceptance; keep polling
+            // submitted invites through expiresAtMs + 30d before pruning on authoritative 404!
+            if (livePinned.submitted || livePinned.sealedIntroJson.isBlank()) {
+                if (livePinned.expiresAtMs <= 0L) {
+                    val migratedDeadline = nowMs + 7L * 86_400_000L
+                    commitBundle(
+                        bundle.copy(
+                            pendingOutgoingInvites = bundle.pendingOutgoingInvites + (
+                                token to livePinned.copy(expiresAtMs = migratedDeadline)
+                            ),
+                        ),
+                    )
+                } else if (nowMs > livePinned.expiresAtMs + 30L * 86_400_000L + 60_000L) {
+                    commitBundle(bundle.copy(pendingOutgoingInvites = bundle.pendingOutgoingInvites - token))
+                }
+            }
+            continue
+        }
+        if (decisionResp.status == "accepted" && !decisionResp.decisionPayload.isNullOrBlank()) {
+            runCatching {
+                completeJoinerBootstrapFromDecision(
+                    pendingKey = token,
+                    expectedCreatorAccount = livePinned.creatorAccount,
+                    originOperatorUrl = livePinned.originOperatorUrl,
+                    inviteBindContext = InviteDecisionBindContext(
+                        token = livePinned.token,
+                        offerSha256 = livePinned.creatorOfferSha256,
+                        introReceiptHex = livePinned.introReceiptHex,
+                    ),
+                    isHandleFlow = false,
+                    decisionJson = decisionResp.decisionPayload,
+                )
+            }.onFailure { syncIssues += "starting a chat from an invite" }
+        } else if (decisionResp.status == "declined" || decisionResp.status == "expired") {
+            commitBundle(bundle.copy(pendingOutgoingInvites = bundle.pendingOutgoingInvites - token))
+        }
+    }
+}
+
+private suspend fun AndroidHaydnBetaController.advanceOutgoingHandles(
+    relay: HttpRelayClient,
+    app: HaydnAppState,
+    nowMs: Long,
+    syncIssues: MutableList<String>,
+) {
+    // 4b. Retry unsubmitted handle requests idempotently (R8-M03 / Neon R9-L03 / Codex R10-M05 / R10-M06 / R11-M04 / R11-L02), then advance decisions!
+    for ((handleKey, pendingHandleRaw) in bundle.pendingOutgoingHandles.toMap()) {
+        // Audit Codex R11-L02: migrate legacy handle requests with createdAtMs <= 0 so they age cleanly!
+        val pendingHandle = if (pendingHandleRaw.createdAtMs <= 0L) {
+            val stamped = pendingHandleRaw.copy(createdAtMs = nowMs)
+            commitBundle(bundle.copy(pendingOutgoingHandles = bundle.pendingOutgoingHandles + (handleKey to stamped)))
+            stamped
+        } else {
+            pendingHandleRaw
+        }
+        val reqAgeMs = (nowMs - pendingHandle.createdAtMs).coerceAtLeast(0L)
+        val hasDurableReqId = Regex("^[0-9a-f]{64}$").matches(pendingHandle.requestId)
+        // Audit Codex R10-M06 / Codex R11-M04 / Codex R12-H03 / Codex R12-M05:
+        // Relay retains pending handle requests 30d and accepted decisions 30d (60d total window)!
+        // Stop new submission retries after 30d, AND NEVER skip decision polling when a durable
+        // requestId exists — even if submission retry failed or returned 404 (handle removed/renamed)!
+        if (reqAgeMs > 60L * 86_400_000L) {
+            commitBundle(bundle.copy(pendingOutgoingHandles = bundle.pendingOutgoingHandles - handleKey))
+            continue
+        }
+        var submitSawNotFound = false
+        if (!pendingHandle.submitted &&
+            reqAgeMs <= 30L * 86_400_000L &&
+            nowMs >= pendingHandle.retryAfterMs &&
+            pendingHandle.introProofJson.isNotBlank() &&
+            hasDurableReqId
+        ) {
+            val target = "/v1/handles/$handleKey/request"
+            val bodyObj = if (pendingHandle.sealedRequestJson.isNotBlank()) {
+                JSONObject()
+                    .put("sender_display_name", "")
+                    .put("intro_text", "")
+                    .put("sealed_request_json", pendingHandle.sealedRequestJson)
+                    .put("intro_proof_json", pendingHandle.introProofJson)
+                    .put("request_id", pendingHandle.requestId)
+            } else {
+                JSONObject()
+                    .put("sender_display_name", pendingHandle.senderDisplayName.ifEmpty { app.meName })
+                    .put("intro_text", pendingHandle.introText)
+                    .put("intro_proof_json", pendingHandle.introProofJson)
+                    .put("request_id", pendingHandle.requestId)
+            }
+            val bodyBytes = bodyObj.toString().toByteArray(Charsets.UTF_8)
+            val retryHandle = runCatching {
+                relay.submitHandleRequest(
+                    handleKey,
+                    bodyBytes,
+                    proofSigner("POST", target, bodyBytes),
+                    strictOperatorUrl = pendingHandle.originOperatorUrl.ifEmpty { null },
+                )
+            }
+            if (retryHandle.isFailure) {
+                syncIssues += "sending a username request"
+                // Audit Codex R12-M05: do NOT `continue`! Still poll decision below using durable requestId!
+            } else {
+                when (val outcome = retryHandle.getOrThrow()) {
+                    is HandleSubmitResult.Accepted -> {
+                        val finalReqId = outcome.requestId
+                            .takeIf { Regex("^[0-9a-f]{64}$").matches(it) } ?: pendingHandle.requestId
+                        commitBundle(
+                            bundle.copy(
+                                pendingOutgoingHandles = bundle.pendingOutgoingHandles + (
+                                    handleKey to pendingHandle.copy(
+                                        requestId = finalReqId,
+                                        originOperatorUrl = outcome.originOperatorUrl,
+                                        submitted = true,
+                                        retryAfterMs = 0L,
+                                    )
+                                ),
+                            ),
+                        )
+                    }
+                    is HandleSubmitResult.NotFound -> {
+                        // Audit Codex R12-M05: handle may have been removed AFTER accepting our earlier ambiguous PUT!
+                        // Check decision FIRST below before deleting!
+                        submitSawNotFound = true
+                    }
+                    is HandleSubmitResult.RateLimited -> {
+                        commitBundle(
+                            bundle.copy(
+                                pendingOutgoingHandles = bundle.pendingOutgoingHandles + (
+                                    handleKey to pendingHandle.copy(
+                                        originOperatorUrl = outcome.originOperatorUrl,
+                                        retryAfterMs = nowMs + 600_000L,
+                                    )
+                                ),
+                            ),
+                        )
+                    }
+                }
+            }
+        } else if (!pendingHandle.submitted && reqAgeMs > 30L * 86_400_000L && !hasDurableReqId) {
+            // Unsubmitted legacy entry without a durable 64-hex requestId cannot be reconciled past 30d
+            commitBundle(bundle.copy(pendingOutgoingHandles = bundle.pendingOutgoingHandles - handleKey))
+            continue
+        }
+        val livePendingHandle = bundle.pendingOutgoingHandles[handleKey] ?: continue
+        val reqId = livePendingHandle.requestId.takeIf { Regex("^[0-9a-f]{64}$").matches(it) }
+        val decisionFetch = runCatching {
+            val target = if (reqId != null) {
+                "/v1/handles/outgoing/$handleKey/decision?request_id=$reqId"
+            } else {
+                "/v1/handles/outgoing/$handleKey/decision"
+            }
+            relay.fetchHandleDecision(
+                handleKey,
+                proofSigner("GET", target),
+                requestId = reqId,
+                strictOperatorUrl = livePendingHandle.originOperatorUrl.ifEmpty { null },
+            )
+        }.onFailure { syncIssues += "checking replies to username requests" }
+        val decisionResp = decisionFetch.getOrNull()
+        if (decisionResp != null && decisionResp.status == "accepted" && !decisionResp.decisionPayload.isNullOrBlank()) {
+            runCatching {
+                completeJoinerBootstrapFromDecision(
+                    pendingKey = handleKey,
+                    expectedCreatorAccount = livePendingHandle.targetAccount,
+                    originOperatorUrl = livePendingHandle.originOperatorUrl,
+                    inviteBindContext = null,
+                    handleRequestId = reqId,
+                    isHandleFlow = true,
+                    decisionJson = decisionResp.decisionPayload,
+                )
+            }.onFailure { syncIssues += "starting a chat by username" }
+        } else if (submitSawNotFound && decisionFetch.isSuccess && !hasDurableReqId) {
+            // Audit Codex R13-M01: ONLY discard immediately on submit 404 when no durable 64-hex requestId
+            // exists; an ambiguous prior submit whose target later renamed/unpublished may still be pending
+            // in the recipient's inbox and accepted within the 60d reconciliation window!
+            commitBundle(bundle.copy(pendingOutgoingHandles = bundle.pendingOutgoingHandles - handleKey))
+        }
+    }
+}

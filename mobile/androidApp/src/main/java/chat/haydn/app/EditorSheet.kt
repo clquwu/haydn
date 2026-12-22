@@ -47,6 +47,8 @@ internal fun EditorSheet(
     busy: Boolean,
     onDismiss: () -> Unit,
     page: String? = null,
+    /** Stays in view below the scrolling part, for the result of an action further up. */
+    footer: @Composable () -> Unit = {},
     content: @Composable () -> Unit,
 ) {
     val scroll = rememberScrollState()
@@ -62,8 +64,8 @@ internal fun EditorSheet(
         sheetState = rememberBottomSheetState(SheetValue.Hidden, setOf(SheetValue.Hidden, SheetValue.Expanded)),
         containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
     ) {
-        Column(
-            Modifier.fillMaxWidth().navigationBarsPadding().imePadding().verticalScroll(scroll)
+        Column(Modifier.fillMaxWidth().navigationBarsPadding().imePadding()) { Column(
+            Modifier.fillMaxWidth().weight(1f, fill = false).verticalScroll(scroll)
                 .padding(start = 16.dp, end = 16.dp, bottom = 16.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
@@ -78,6 +80,7 @@ internal fun EditorSheet(
             }
             content()
         }
+        footer() }
     }
 }
 

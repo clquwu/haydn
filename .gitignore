@@ -23,8 +23,12 @@ dist/
 Thumbs.db
 .env
 .env.*
+!.env.example
 *.keystore
 *.jks
 keys.yml
 /mobile/.kotlin/errors
 /mobile/designSystem/src/test/snapshots/images
+
+# Built by core/scripts/build_web_coppice.sh
+/web/vendor/

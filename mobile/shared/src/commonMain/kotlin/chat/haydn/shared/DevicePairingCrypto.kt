@@ -49,6 +49,9 @@ data class CompanionLinkReply(
     val status: String, // "authorized" | "declined"
     @SerialName("account_id_hex") val accountIdHex: String = "",
     @SerialName("statement_json") val statementJson: String = "",
+    /** Opens the browser's private channel to this phone. Sealed with the one-time pairing key. */
+    @SerialName("channel_key_hex") val channelKeyHex: String = "",
+    @SerialName("channel_token_hex") val channelTokenHex: String = "",
 )
 
 data class ParsedDeviceLinkUri(

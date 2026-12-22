@@ -1,0 +1,154 @@
+import { expect } from '@mobilewright/test';
+import { execFileSync } from 'node:child_process';
+import { join } from 'node:path';
+import jsQR from 'jsqr';
+import { PNG } from 'pngjs';
+import type { Phone } from './phones';
+
+const RELAY = process.env.HAYDN_RELAY_URL ?? 'http://10.0.2.2:8787';
+
+export const field = (phone: Phone, index = 0) => phone.screen.getByRole('textfield').nth(index);
+export const text = (phone: Phone, value: string | RegExp) => phone.screen.getByText(value);
+
+type Locator = ReturnType<typeof field>;
+
+/** Types into a field, but only once it has focus. Typing straight after a tap can land in the previous field. */
+export async function fill(target: Locator, value: string) {
+  await expect.poll(async () => {
+    if (!(await target.isFocused())) await target.tap();
+    return target.isFocused();
+  }).toBe(true);
+  await target.fill(value);
+}
+
+/** Fills the first setup screen. Pass `invite` when the phone already opened an invite link. */
+export async function createAccount(phone: Phone, name: string, invite?: { hello: string }, relays = RELAY) {
+  // Top to bottom: a tap that misses types into whichever field still has focus.
+  await fill(field(phone, 0), name);
+  if (invite) await fill(field(phone, 3), invite.hello);
+  await phone.screen.keyboard.hide();
+  await tapAfterScroll(phone, 'Advanced network settings');
+  // Until the section has opened, the last field is a different one.
+  await expect(text(phone, 'Server addresses (comma-separated)')).toHaveCount(1);
+  await phone.screen.getByRole('textfield').last().scrollIntoViewIfNeeded();
+  await fill(phone.screen.getByRole('textfield').last(), relays);
+  await phone.screen.keyboard.hide();
+  await text(phone, invite ? 'Continue & send hello' : 'Continue').tap();
+  await expect(phone.screen.getByLabel('New chat')).toBeVisible();
+}
+
+async function tapAfterScroll(phone: Phone, label: string) {
+  await text(phone, label).scrollIntoViewIfNeeded();
+  await text(phone, label).tap();
+}
+
+/** Reads the QR code shown on a phone, as a friend's camera would. */
+export async function scanQr(phone: Phone) {
+  let link: string | undefined;
+  await expect.poll(async () => {
+    const png = PNG.sync.read(await phone.screen.screenshot());
+    link = jsQR(new Uint8ClampedArray(png.data), png.width, png.height)?.data;
+    return link;
+  }).toMatch(/^haydn:\/\//);
+  return link!;
+}
+
+export async function send(phone: Phone, message: string) {
+  await fill(phone.screen.getByRole('textfield').last(), message);
+  await phone.screen.getByLabel('Send message').tap();
+}
+
+/** Opens the chat with `name`, from the chat list or if it is already open. */
+export async function openChat(phone: Phone, name: string) {
+  const composer = phone.screen.getByLabel('Attach photo or file');
+  if (await composer.isVisible() && await text(phone, name).isVisible()) return;
+  await text(phone, name).first().tap();
+  await expect(composer).toBeVisible();
+}
+
+/** Leaves any open chat, sheet or keyboard and opens a bottom tab. */
+export async function openTab(phone: Phone, tab: 'Chats' | 'Spaces' | 'You') {
+  await phone.screen.keyboard.hide();
+  for (const label of ['Close sheet', 'Close settings', 'Back to chats', 'Show channels or swipe right']) {
+    const button = phone.screen.getByLabel(label).first();
+    if (await button.isVisible()) await button.tap();
+  }
+  // A page that is scrolled down has no close button in sight.
+  for (let i = 0; i < 3 && !(await phone.screen.getByLabel('New chat').or(text(phone, 'Spaces')).first().isVisible()); i++) {
+    adb(phone, 'shell', 'input keyevent KEYCODE_BACK');
+    await new Promise((done) => setTimeout(done, 700));
+  }
+  await text(phone, tab).last().tap();
+}
+
+/** Long-presses a message until its bar opens. A press misses while a new message is still sliding in. */
+export async function openActions(phone: Phone, message: string) {
+  await expect.poll(async () => {
+    const bar = phone.screen.getByLabel('Reply to message');
+    if (!(await bar.isVisible())) await text(phone, message).last().longPress();
+    return bar.isVisible();
+  }, { timeout: 15_000 }).toBe(true);
+}
+
+/** Opens a channel of the open Space, once its channel list has finished sliding away. */
+export async function openChannel(phone: Phone, name: string) {
+  await phone.screen.keyboard.hide();
+  const channels = phone.screen.getByLabel('Show channels or swipe right');
+  if (await channels.isVisible()) await channels.tap();
+  await text(phone, name).first().tap();
+  await expect(channels).toBeVisible();
+}
+
+/** The titles and texts of the notifications Haydn is showing. The test tool can't see the banner itself. */
+export const notifications = (phone: Phone) =>
+  adb(phone, 'shell', "dumpsys notification --noredact | grep -E 'NotificationRecord|android.title=|android.text='")
+    .split('NotificationRecord').filter((n) => n.includes(`pkg=${'chat.haydn.app'}`)).join('\n');
+
+/** Turns all of a phone's networking off or on. */
+export function setOffline(phone: Phone, offline: boolean) {
+  // Changing the network can drop the emulator's own connection for a moment.
+  adb(phone, 'wait-for-device');
+  adb(phone, 'shell', 'cmd', 'connectivity', 'airplane-mode', offline ? 'enable' : 'disable');
+  adb(phone, 'wait-for-device');
+}
+
+/** Runs scripts/two-phones.sh, for example `servers('stop', 'relay')`. */
+export const servers = (...command: string[]) =>
+  execFileSync(join(__dirname, '../../scripts/two-phones.sh'), command, { stdio: ['ignore', 'ignore', 'inherit'] });
+
+const serials: Record<string, string> = { haydn_a: 'emulator-5570', haydn_b: 'emulator-5572', haydn_c: 'emulator-5574' };
+export const adb = (phone: Phone, ...args: string[]) =>
+  execFileSync('adb', ['-s', serials[phone.id] ?? phone.id, ...args], { encoding: 'utf8' });
+
+/** Puts a file from tests/fixtures on a phone, where the photo and file pickers can find it. */
+export const pushFixture = (phone: Phone, name: string, target: string) => pushFile(phone, join(__dirname, '../fixtures', name), target);
+
+export function pushFile(phone: Phone, path: string, target: string) {
+  adb(phone, 'push', path, target);
+  adb(phone, 'shell', 'content call --uri content://media --method scan_volume --arg external_primary');
+}
+
+/** Unlocks with the PIN set by scripts/two-phones.sh, once the system's lock screen is in front. */
+export async function enterPin(phone: Phone, done: () => Promise<boolean>) {
+  await expect.poll(async () => {
+    if (await done()) return true;
+    if (/ConfirmLock|ConfirmDeviceCredential|BiometricPrompt|Credential/.test(adb(phone, 'shell', 'dumpsys window | grep mCurrentFocus'))) {
+      adb(phone, 'shell', 'input text 1234; input keyevent KEYCODE_ENTER');
+      await new Promise((r) => setTimeout(r, 2_000));
+    }
+    return done();
+  }, { timeout: 40_000 }).toBe(true);
+}
+
+export function lock(phone: Phone) {
+  adb(phone, 'shell', 'svc power stayon false; input keyevent KEYCODE_SLEEP');
+}
+
+export async function unlock(phone: Phone) {
+  adb(phone, 'shell', 'svc power stayon true; input keyevent KEYCODE_WAKEUP');
+  await expect.poll(() => {
+    if (adb(phone, 'shell', 'dumpsys window | grep isKeyguardShowing').includes('false')) return true;
+    adb(phone, 'shell', 'wm dismiss-keyguard; sleep 2; input text 1234; sleep 1; input keyevent KEYCODE_ENTER; sleep 1');
+    return false;
+  }, { timeout: 30_000 }).toBe(true);
+}

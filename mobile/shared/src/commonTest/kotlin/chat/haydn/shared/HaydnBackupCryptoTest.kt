@@ -172,6 +172,29 @@ class HaydnBackupCryptoTest {
     }
 
     @Test
+    fun directoryKeepsNewestChatsAndSpacesWhenItIsFull() {
+        val keys = RecoveryBackupCrypto.deriveSubkeys(ByteArray(64) { it.toByte() })
+        val acct = "aa".repeat(32)
+        val full = RecoveryDirectoryPayload(
+            revision = 1,
+            updatedAtMs = 1L,
+            contacts = List(120) { i ->
+                RecoveryContactEntry("g$i", "cc".repeat(32), "Contact $i", "http://127.0.0.1:8787", archived = i >= 110, createdAtMs = i.toLong())
+            },
+            spaces = listOf(RecoverySpaceEntry("sp-1", "http://127.0.0.1:8788")),
+        )
+        val sealed = RecoveryBackupCrypto.sealDirectory(keys.dirKey, acct, keys.dirSlotIdHex, full)
+        assertEquals(RecoveryBackupCrypto.DIRECTORY_BUCKET_BYTES + 28, sealed.size)
+        val opened = RecoveryBackupCrypto.openDirectory(keys.dirKey, acct, keys.dirSlotIdHex, 1, sealed)
+        assertEquals(full.spaces, opened.spaces)
+        assertTrue(opened.contacts.size > 40)
+        assertTrue(opened.contacts.none { it.archived })
+        assertEquals("g109", opened.contacts.last().conversationId)
+        assertEquals(opened.contacts, full.contacts.filterNot { it.archived }.takeLast(opened.contacts.size))
+        keys.zeroize()
+    }
+
+    @Test
     fun layer3ArchiveChunksFixed64KiBSizePerChunkKeysAndManifestRoundTrip() {
         val seed = ByteArray(64) { (it * 7 + 9).toByte() }
         val keys = RecoveryBackupCrypto.deriveSubkeys(seed)

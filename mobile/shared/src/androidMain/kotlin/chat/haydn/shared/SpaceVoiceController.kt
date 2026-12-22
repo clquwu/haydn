@@ -144,12 +144,29 @@ internal class SpaceVoiceController(
         return sawAudio
     }
 
+    private fun dropPeer(callId: String, peerId: String) {
+        offeredPeers.remove(peerId)
+        inFlightOffers.remove(peerId)
+        connectedPeers.remove(peerId)
+        rtc.removePeer(callId, peerId)
+    }
+
     private fun teardownMeshMedia() {
         rtc.setMuted(true)
         offeredPeers.clear()
         inFlightOffers.clear()
         connectedPeers.clear()
         rtc.endSession()
+        // Ending a session forgets the mute. The next connection must start muted, as the screen shows.
+        rtc.setMuted(true)
+    }
+
+    /** Stops sending and playing at once, for example because a call starts. [leave] tidies up afterwards. */
+    fun silence() {
+        if (synchronized(stateLock) { _activeVoice.value } == null) return
+        sessionGen.incrementAndGet()
+        activeCallId = ""
+        teardownMeshMedia()
     }
 
     suspend fun join(
@@ -216,6 +233,7 @@ internal class SpaceVoiceController(
                         updateVoiceState {
                             it.copy(transportLive = false, statusLabel = "Paused: IP hiding turned on")
                         }
+                        teardownMeshMedia()
                         break
                     }
                     val token = tokenProvider(cleanHub, me)
@@ -270,6 +288,10 @@ internal class SpaceVoiceController(
                             val speakers = allRoomPeers.filter { it.role == VoiceStageRole.SPEAKER }
                             val listenersCount = allRoomPeers.size - speakers.size
                             latestRoomSpeakers = speakers.map { it.accountIdHex }.toSet()
+                            // Someone who left, was removed or moved to the audience must not hear the room any more.
+                            val gone = (offeredPeers + inFlightOffers + connectedPeers) - latestRoomSpeakers
+                            for (peerId in gone) dropPeer(callId, peerId)
+                            if (gone.isNotEmpty()) updateConnectedCount()
 
                             // Audit H-K2: apply forced mute & teardown IMMEDIATELY BEFORE any suspending work!
                             val wasInRoom = sawSelfInRoom
@@ -336,9 +358,8 @@ internal class SpaceVoiceController(
                                                     iceMode = iceMode,
                                                     turnServers = turnServers,
                                                 )
-                                                if (sessionGen.get() == gen) {
-                                                    sendSignal(spaceId, channelId, peerId, "offer", offerSdp)
-                                                }
+                                                if (peerId !in latestRoomSpeakers) dropPeer(callId, peerId)
+                                                else if (sessionGen.get() == gen) sendSignal(spaceId, channelId, peerId, "offer", offerSdp)
                                             }.onFailure {
                                                 inFlightOffers.remove(peerId)
                                                 offeredPeers.remove(peerId)
@@ -376,9 +397,8 @@ internal class SpaceVoiceController(
                                                 iceMode = iceMode,
                                                 turnServers = turnServers,
                                             )
-                                            if (sessionGen.get() == gen) {
-                                                sendSignal(spaceId, channelId, sig.fromAccount, "answer", answerSdp)
-                                            }
+                                            if (sig.fromAccount !in latestRoomSpeakers) dropPeer(callId, sig.fromAccount)
+                                            else if (sessionGen.get() == gen) sendSignal(spaceId, channelId, sig.fromAccount, "answer", answerSdp)
                                         }.onFailure {
                                             inFlightOffers.remove(sig.fromAccount)
                                         }
@@ -478,6 +498,8 @@ internal class SpaceVoiceController(
     private suspend fun leaveLocked() {
         sessionGen.incrementAndGet()
         activeCallId = ""
+        // At once: closing the connection below can take seconds.
+        teardownMeshMedia()
         sawSelfInRoom = false
         latestRoomSpeakers = emptySet()
         outgoingCmds?.trySend("""{"op":"voice_leave"}""")

@@ -1,17 +1,26 @@
 package chat.haydn.app
 
+import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -20,10 +29,13 @@ import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.Call
 import androidx.compose.material.icons.rounded.CallEnd
 import androidx.compose.material.icons.rounded.Cameraswitch
+import androidx.compose.material.icons.rounded.Group
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.MicOff
 import androidx.compose.material.icons.rounded.Videocam
 import androidx.compose.material.icons.rounded.VideocamOff
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.Icon
@@ -44,8 +56,16 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
@@ -98,7 +118,12 @@ internal fun HaydnCallOverlay(
                 failed = egl == null
             }
             val video = egl?.takeUnless { failed }
-            Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.surface) {
+            if (incoming) {
+                // Ringing takes only the room it needs. The app stays visible, dimmed, behind it.
+                Box(Modifier.fillMaxSize().safeDrawingPadding().padding(12.dp), contentAlignment = Alignment.TopCenter) {
+                    IncomingCall(call, privacyClaims, onAnswer, onHangup)
+                }
+            } else Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.surface) {
                 Box(Modifier.fillMaxSize()) {
                     if (video != null) {
                         CallVideo(controller, video, local = false, mirror = false, Modifier.fillMaxSize()) { failed = true }
@@ -107,39 +132,21 @@ internal fun HaydnCallOverlay(
                         Modifier.fillMaxSize().safeDrawingPadding().padding(16.dp),
                         verticalArrangement = Arrangement.spacedBy(16.dp),
                     ) {
-                        Row(
-                            Modifier.weight(1f).fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(12.dp),
-                            verticalAlignment = if (video == null) Alignment.CenterVertically else Alignment.Top,
-                        ) {
-                            Surface(
-                                Modifier.weight(1f), shape = SheetShape,
-                                color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                            ) {
-                                Column(
-                                    Modifier.verticalScroll(rememberScrollState()).padding(16.dp),
-                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                        if (video == null) {
+                            CallPerson(call, privacyClaims, failed, Modifier.weight(1f).fillMaxWidth())
+                        } else {
+                            Row(Modifier.weight(1f).fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                Surface(
+                                    Modifier.weight(1f, fill = false), shape = SheetShape,
+                                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
                                 ) {
-                                    Text(call.callLabel(privacyClaims), style = MaterialTheme.typography.labelLarge)
-                                    Text(
-                                        call.peerName, Modifier.semantics { heading() },
-                                        style = MaterialTheme.typography.headlineSmall,
-                                    )
-                                    CallStatus(call)
-                                    SheetHint(
-                                        if (call.iceMode == IceTransportMode.RELAY_ONLY) "Call server required"
-                                        else "Direct connections allowed",
-                                    )
-                                    if (failed) {
-                                        InlineFeedback("Can’t display video. Your camera may still be on.", isError = true)
-                                    }
-                                    if (call.isGroupCall && call.groupParticipants.isNotEmpty()) {
-                                        Text("Group members", style = MaterialTheme.typography.titleSmall)
-                                        call.groupParticipants.forEach { Text(it) }
+                                    Column(Modifier.verticalScroll(rememberScrollState()).padding(horizontal = 14.dp, vertical = 10.dp)) {
+                                        CallName(call, MaterialTheme.typography.titleMedium)
+                                        CallStatus(call, MaterialTheme.typography.bodyMedium)
+                                        SheetHint(call.details(privacyClaims))
                                     }
                                 }
-                            }
-                            if (video != null) {
+                                Spacer(Modifier.width(12.dp))
                                 val shape = RoundedCornerShape(LocalVideoRadius)
                                 CallVideo(
                                     controller, video, local = true, mirror = call.frontCamera,
@@ -148,7 +155,7 @@ internal fun HaydnCallOverlay(
                                 ) { failed = true }
                             }
                         }
-                        CallControls(call, controller, onAnswer, onResumeVideo, onHangup)
+                        CallControls(call, controller, onResumeVideo, onHangup)
                     }
                 }
             }
@@ -156,8 +163,117 @@ internal fun HaydnCallOverlay(
     }
 }
 
+private fun ActiveCallState.details(privacyClaims: Boolean) = callLabel(privacyClaims) + " · " +
+    if (iceMode == IceTransportMode.RELAY_ONLY) "Call server required" else "Direct connections allowed"
+
 @Composable
-private fun CallStatus(call: ActiveCallState) {
+private fun CallAvatar(call: ActiveCallState, size: Dp) {
+    Box(
+        Modifier.size(size).background(MaterialTheme.colorScheme.primaryContainer, CircleShape).clearAndSetSemantics {},
+        contentAlignment = Alignment.Center,
+    ) {
+        val color = MaterialTheme.colorScheme.onPrimaryContainer
+        if (call.isGroupCall) Icon(Icons.Rounded.Group, null, Modifier.size(size / 2), tint = color)
+        else {
+            // Sized by the circle, not the font setting, so the letter always fits.
+            val letter = with(LocalDensity.current) { (size * 0.42f).toSp() }
+            Text(call.peerName.trim().take(1).uppercase(), color = color, fontSize = letter, lineHeight = letter)
+        }
+    }
+}
+
+@Composable
+private fun CallName(call: ActiveCallState, style: TextStyle, align: TextAlign? = null) {
+    Text(
+        call.peerName, Modifier.semantics { heading() }, style = style, textAlign = align,
+        maxLines = 2, overflow = TextOverflow.Ellipsis,
+    )
+}
+
+@Composable
+private fun IncomingCall(call: ActiveCallState, privacyClaims: Boolean, onAnswer: (Boolean) -> Unit, onHangup: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    Surface(
+        Modifier.widthIn(max = 480.dp).fillMaxWidth(), shape = RoundedCornerShape(28.dp),
+        color = colors.surfaceContainerHigh, shadowElevation = 6.dp,
+    ) {
+        Column(
+            Modifier.verticalScroll(rememberScrollState()).padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+        ) {
+            Row(horizontalArrangement = Arrangement.spacedBy(14.dp), verticalAlignment = Alignment.CenterVertically) {
+                CallAvatar(call, 56.dp)
+                Column(Modifier.weight(1f)) {
+                    CallStatus(call, MaterialTheme.typography.labelLarge)
+                    CallName(call, MaterialTheme.typography.titleLarge)
+                    SheetHint(call.details(privacyClaims))
+                }
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                AnswerButton(Icons.Rounded.CallEnd, "Decline", "Decline call", colors.error, colors.onError, onHangup)
+                AnswerButton(
+                    Icons.Rounded.Call, if (call.hasVideo) "Audio" else "Answer", "Answer with audio",
+                    if (call.hasVideo) colors.secondaryContainer else colors.primary,
+                    if (call.hasVideo) colors.onSecondaryContainer else colors.onPrimary,
+                ) { onAnswer(false) }
+                if (call.hasVideo) {
+                    AnswerButton(Icons.Rounded.Videocam, "Video", "Answer with video", colors.primary, colors.onPrimary) { onAnswer(true) }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun RowScope.AnswerButton(
+    icon: ImageVector, label: String, description: String, container: Color, content: Color, onClick: () -> Unit,
+) {
+    Button(
+        onClick, Modifier.weight(1f).heightIn(min = 56.dp).semantics { contentDescription = description },
+        colors = ButtonDefaults.buttonColors(containerColor = container, contentColor = content),
+        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+    ) {
+        // Large text goes under the icon, where a narrow button has room for it.
+        if (LocalDensity.current.fontScale > 1.3f) {
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Icon(icon, null)
+                Text(label, Modifier.clearAndSetSemantics {}, maxLines = 1, style = MaterialTheme.typography.labelMedium)
+            }
+        } else {
+            Icon(icon, null, Modifier.size(20.dp))
+            Spacer(Modifier.width(6.dp))
+            Text(label, Modifier.clearAndSetSemantics {}, maxLines = 1)
+        }
+    }
+}
+
+/** Fills the screen of a call without video. */
+@Composable
+private fun CallPerson(call: ActiveCallState, privacyClaims: Boolean, videoFailed: Boolean, modifier: Modifier) {
+    Box(modifier, contentAlignment = Alignment.Center) {
+        Column(
+            Modifier.verticalScroll(rememberScrollState()).fillMaxWidth(),
+            horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            CallAvatar(call, 144.dp)
+            Spacer(Modifier.height(14.dp))
+            CallName(call, MaterialTheme.typography.headlineLarge, TextAlign.Center)
+            CallStatus(call, MaterialTheme.typography.titleLarge)
+            SheetHint(call.details(privacyClaims))
+            if (videoFailed) InlineFeedback("Can’t display video. Your camera may still be on.", isError = true)
+            if (call.isGroupCall && call.groupParticipants.isNotEmpty()) {
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    call.groupParticipants.joinToString(", "), style = MaterialTheme.typography.bodyLarge,
+                    textAlign = TextAlign.Center,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun CallStatus(call: ActiveCallState, style: TextStyle) {
     var elapsed by remember(call.startedAtMs) { mutableLongStateOf(0L) }
     LaunchedEffect(call.phase, call.startedAtMs) {
         val start = call.startedAtMs ?: return@LaunchedEffect
@@ -174,7 +290,7 @@ private fun CallStatus(call: ActiveCallState) {
             CallPhase.ACTIVE -> "%02d:%02d".format(elapsed / 60, elapsed % 60)
             else -> "Call ended"
         },
-        style = MaterialTheme.typography.titleMedium,
+        style = style,
     )
 }
 
@@ -182,55 +298,44 @@ private fun CallStatus(call: ActiveCallState) {
 private fun CallControls(
     call: ActiveCallState,
     controller: HaydnBetaController,
-    onAnswer: (Boolean) -> Unit,
     onResumeVideo: () -> Unit,
     onHangup: () -> Unit,
 ) {
-    val incoming = call.phase == CallPhase.INCOMING_RINGING
-    val button = Modifier.size(56.dp)
+    // WebRTC negotiates a camera track only when starting or accepting with video.
+    val negotiatedVideo = rememberSaveable { call.hasVideo }
+    // Five buttons have to fit in one row on a narrow phone.
+    val cameraButtons = !call.isGroupCall && negotiatedVideo
+    val button = Modifier.size(if (cameraButtons) 56.dp else 64.dp)
     FlowRow(
         Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterHorizontally),
+        horizontalArrangement = Arrangement.spacedBy(if (cameraButtons) 12.dp else 20.dp, Alignment.CenterHorizontally),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        if (incoming) {
-            FilledIconButton(onClick = { onAnswer(false) }, modifier = button) {
-                Icon(Icons.Rounded.Call, "Answer with audio")
+        FilledTonalIconButton(onClick = controller::toggleCallMute, modifier = button) {
+            Icon(
+                if (call.muted) Icons.Rounded.MicOff else Icons.Rounded.Mic,
+                if (call.muted) "Unmute microphone" else "Mute microphone",
+            )
+        }
+        FilledTonalIconButton(onClick = controller::toggleCallSpeaker, modifier = button) {
+            Icon(
+                if (call.speakerOn) Icons.AutoMirrored.Rounded.VolumeUp else Icons.AutoMirrored.Rounded.VolumeOff,
+                if (call.speakerOn) "Turn speaker off" else "Turn speaker on",
+            )
+        }
+        if (cameraButtons) {
+            FilledTonalIconButton(
+                onClick = if (call.hasVideo) controller::toggleCallVideo else onResumeVideo,
+                modifier = button,
+            ) {
+                Icon(
+                    if (call.hasVideo) Icons.Rounded.Videocam else Icons.Rounded.VideocamOff,
+                    if (call.hasVideo) "Turn video off" else "Turn video on",
+                )
             }
             if (call.hasVideo) {
-                FilledIconButton(onClick = { onAnswer(true) }, modifier = button) {
-                    Icon(Icons.Rounded.Videocam, "Answer with video")
-                }
-            }
-        } else {
-            FilledTonalIconButton(onClick = controller::toggleCallMute, modifier = button) {
-                Icon(
-                    if (call.muted) Icons.Rounded.MicOff else Icons.Rounded.Mic,
-                    if (call.muted) "Unmute microphone" else "Mute microphone",
-                )
-            }
-            FilledTonalIconButton(onClick = controller::toggleCallSpeaker, modifier = button) {
-                Icon(
-                    if (call.speakerOn) Icons.AutoMirrored.Rounded.VolumeUp else Icons.AutoMirrored.Rounded.VolumeOff,
-                    if (call.speakerOn) "Turn speaker off" else "Turn speaker on",
-                )
-            }
-            // WebRTC negotiates a camera track only when starting or accepting with video.
-            val negotiatedVideo = rememberSaveable { call.hasVideo }
-            if (!call.isGroupCall && negotiatedVideo) {
-                FilledTonalIconButton(
-                    onClick = if (call.hasVideo) controller::toggleCallVideo else onResumeVideo,
-                    modifier = button,
-                ) {
-                    Icon(
-                        if (call.hasVideo) Icons.Rounded.Videocam else Icons.Rounded.VideocamOff,
-                        if (call.hasVideo) "Turn video off" else "Turn video on",
-                    )
-                }
-                if (call.hasVideo) {
-                    FilledTonalIconButton(onClick = controller::toggleCallCamera, modifier = button) {
-                        Icon(Icons.Rounded.Cameraswitch, "Switch camera")
-                    }
+                FilledTonalIconButton(onClick = controller::toggleCallCamera, modifier = button) {
+                    Icon(Icons.Rounded.Cameraswitch, "Switch camera")
                 }
             }
         }
@@ -241,7 +346,7 @@ private fun CallControls(
                 contentColor = MaterialTheme.colorScheme.onError,
             ),
         ) {
-            Icon(Icons.Rounded.CallEnd, if (incoming) "Decline call" else "End call")
+            Icon(Icons.Rounded.CallEnd, "End call")
         }
     }
 }

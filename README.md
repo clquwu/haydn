@@ -8,22 +8,16 @@ Open-source (AGPL-3.0) post-quantum private messenger built on **Quilibrium** an
 
 ```text
 haydn/
-├── AGENTS.md / CLAUDE.md         # Agent project assignment, clean-room & engineering rules
-├── docs/
-│   ├── START-HERE.md             # Fresh-session orientation & immediate P0 checklist
-│   ├── HAYDN-UNIFIED-PLAN.md     # Single source of truth: product, crypto, privacy, accessibility, UI, beta roadmap
-│   ├── plan-stepup-codex.md      # Deep UX, accessibility & privacy review
-│   ├── private-chat-quil-client-spec.md  # Verified Quilibrium node wire spec (TCP 8340, PQNoise, Dispatch)
-│   ├── private-chat-spikes.md    # Historical spike measurements & local toolchain setup
-│   ├── design/                   # Locked Material 3 Expressive UI reference renders
-│   └── archive/                  # Historical November planning drafts (reference only)
-├── mobile/                       # Android Jetpack Compose app (Material 3 Expressive 1.5.0 + Dynamic Color)
-│   ├── designSystem/             # Locked Haydn UI (`chat.haydn.ui.haydn`), Paparazzi & WCAG contrast tests
-│   └── androidApp/               # Android app entrypoint (ready to wire into `haydn-core` + `coppice-mobile`)
-├── core/                         # Rust `haydn-core` workspace (P0: `coppice-client` + Quilibrium light client)
-├── web/                          # Linked PC browser PWA (React + TypeScript + Vite + WASM worker, gated on seed-free pairing)
-└── services/                     # Wake-up relay, day-6 custody / bridge, static invite landing page
+├── AGENTS.md / CLAUDE.md   # Project rules
+├── docs/                   # Product plan, feature tracker, quickstart, what is still untested, design renders
+├── mobile/                 # Android app: designSystem/ (UI), shared/ (Kotlin Multiplatform engine), androidApp/
+├── mobile-tests/           # Mobilewright tests that drive two or three emulators
+├── web/                    # Linked browser
+└── core/                   # Pinned Coppice SDK and the scripts that build it for Android and the browser
 ```
+
+The relay, the Space hub and everything to run them are in the separate **haydn-nodes** repository. The tests
+expect it next to this folder (`../haydn-nodes`), or set `HAYDN_BIN` to the folder with the built servers.
 
 ## Building & Testing the Android UI
 

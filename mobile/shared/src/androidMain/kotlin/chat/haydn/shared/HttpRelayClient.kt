@@ -19,7 +19,7 @@ import javax.crypto.spec.SecretKeySpec
 
 /**
  * Multi-operator Android HTTP client for `services/haydn-relay` with:
- * - Independent per-component partial failover across `[op1, op2]` (`docs/QUILIBRIUM-BETA-INFRA.md`).
+ * - Independent per-component partial failover across `[op1, op2]` (`haydn-nodes: docs/QUILIBRIUM-BETA-INFRA.md`).
  * - Origin-bound Falcon `RequestProof` signing derived strictly from TLS-authenticated URLs (Audit R3-H01 / R4-M04).
  * - Strict multi-operator AccountStatement agreement & lagging-operator repair (Audit R4-H02).
  * - Strict origin pinning on ALL stateful flows (invites, handles, enrollment mailboxes, owner RPC, delivery — Audit R4-H12 / H-13).
@@ -32,10 +32,13 @@ class HttpRelayClient(
     val socks5ProxyAddress: String = "",
     val ohttpGatewayUrl: String = "",
     val autoTwoHopOhttp: Boolean = true,
+    /** Servers that may pass requests on to each other. Can be more than the ones this client talks to. */
+    private val routingUrls: List<String> = operatorUrls,
 ) : HaydnRelayApi {
 
     private val json = Json { ignoreUnknownKeys = true }
     private val cachedOhttpKeys = ConcurrentHashMap<String, OhttpKeyConfig>()
+    private val cachedTurn = ConcurrentHashMap<String, Pair<TurnCredentials, Long>>()
 
     private fun resolveProxy(): Proxy? {
         val trimmed = socks5ProxyAddress.trim()
@@ -77,6 +80,48 @@ class HttpRelayClient(
             val base = strictOperatorUrl.trim().trimEnd('/')
             postBytes("$base/v1/pairing/$sessionIdHex/reply", ciphertext, "application/octet-stream")
             Unit
+        }
+
+    /** Tells the relay that something was sent on a wake [channel], without saying what. */
+    suspend fun postWake(channel: String, kind: WakeKind, relayUrl: String) = withContext(Dispatchers.IO) {
+        val body = org.json.JSONObject().put("channel", channel).put("kind", kind.wire)
+        postBytes("${relayUrl.trimEnd('/')}/v1/wake", body.toString().toByteArray(), "application/json")
+        Unit
+    }
+
+    /** When something last happened on each of [channels]. */
+    suspend fun checkWake(channels: List<String>, relayUrl: String): WakeReport = withContext(Dispatchers.IO) {
+        val body = org.json.JSONObject().put("channels", org.json.JSONArray(channels))
+        val reply = postBytes("${relayUrl.trimEnd('/')}/v1/wake/check", body.toString().toByteArray(), "application/json")
+        json.decodeFromString<WakeReport>(reply.toString(Charsets.UTF_8))
+    }
+
+    /** Leaves one sealed message for a linked browser. [to] is `browser` or `phone`. */
+    suspend fun postCompanion(to: String, tokenHex: String, ciphertext: ByteArray, relayUrl: String) =
+        withContext(Dispatchers.IO) {
+            postBytes(
+                "${relayUrl.trimEnd('/')}/v1/companion/$to",
+                ciphertext,
+                "application/octet-stream",
+                extraHeaders = mapOf("X-Haydn-Companion-Token" to tokenHex),
+            )
+            Unit
+        }
+
+    /** Reads sealed messages after [after]. The relay drops the ones up to it. */
+    suspend fun pollCompanion(to: String, tokenHex: String, after: Long, relayUrl: String): List<Pair<Long, ByteArray>> =
+        withContext(Dispatchers.IO) {
+            val (code, body) = getRaw(
+                "${relayUrl.trimEnd('/')}/v1/companion/$to?after=$after",
+                1024 * 1024,
+                extraHeaders = mapOf("X-Haydn-Companion-Token" to tokenHex),
+            )
+            if (code !in 200..299) throw IOException("Browser channel poll failed (HTTP $code)")
+            val items = org.json.JSONArray(body.toString(Charsets.UTF_8))
+            List(items.length()) { i ->
+                val item = items.getJSONObject(i)
+                item.getLong("seq") to java.util.Base64.getDecoder().decode(item.getString("data"))
+            }
         }
 
     /**
@@ -1279,6 +1324,13 @@ class HttpRelayClient(
             val now = System.currentTimeMillis()
             val results = mutableListOf<TurnCredentials>()
             for (base in failoverPool.orderedFor(OperatorCapability.TURN, now)) {
+                // The relay issues only a few credentials per account in each lifetime, so reuse one
+                // across calls while at least half of its lifetime is left.
+                val held = cachedTurn[base]?.takeIf { (_, reuseUntil) -> now < reuseUntil }?.first
+                if (held != null) {
+                    results += held
+                    continue
+                }
                 runCatching {
                     val (code, body) = getRaw(
                         "$base/v1/turn/credentials",
@@ -1290,6 +1342,7 @@ class HttpRelayClient(
                             val creds = json.decodeFromString<TurnCredentials>(body.toString(Charsets.UTF_8))
                             if (creds.urls.isNotEmpty()) {
                                 failoverPool.recordSuccess(base, OperatorCapability.TURN)
+                                cachedTurn[base] = creds to now + creds.ttlSeconds * 1000 / 2
                                 results += creds
                             }
                         }
@@ -1621,23 +1674,16 @@ class HttpRelayClient(
         for (base in operators) {
             try {
                 val proof = proofForOp(originAuthority(base))
-                val conn = (URL("$base/v1/backup/slots/$slotIdHex").openConnection() as HttpURLConnection).apply {
-                    requestMethod = "GET"
-                    connectTimeout = connectTimeoutFor(base)
-                    readTimeout = 12_000
-                    useCaches = false
-                    instanceFollowRedirects = false
-                    setRequestProperty("X-Haydn-Proof", proof)
-                }
-                val code = conn.responseCode
-                val revHeader = conn.getHeaderField("X-Haydn-Backup-Revision")?.trim()?.toLongOrNull() ?: 0L
-                val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-                val body = stream?.use { readBounded(it, 64 * 1024) } ?: ByteArray(0)
+                var revision = 0L
+                val (code, body) = getRaw(
+                    "$base/v1/backup/slots/$slotIdHex", 64 * 1024, mapOf("X-Haydn-Proof" to proof),
+                    onBackupRevision = { revision = it },
+                )
                 when (code) {
                     200 -> {
                         failoverPool.recordSuccess(base, OperatorCapability.SIA)
-                        if (revHeader >= 1L && body.isNotEmpty()) {
-                            candidates += revHeader to body
+                        if (revision >= 1L && body.isNotEmpty()) {
+                            candidates += revision to body
                         }
                     }
                     404 -> failoverPool.recordSuccess(base, OperatorCapability.SIA)
@@ -1810,23 +1856,25 @@ class HttpRelayClient(
         url: String,
         maxResp: Int,
         extraHeaders: Map<String, String> = emptyMap(),
+        onBackupRevision: (Long) -> Unit = {},
     ): Pair<Int, ByteArray> {
         val gateways = OhttpRoutingPolicy.resolveGatewaysForTarget(
             targetUrl = url,
-            configuredRelayUrls = operatorUrls,
+            configuredRelayUrls = routingUrls,
             explicitGatewayUrl = ohttpGatewayUrl,
             autoTwoHopEnabled = autoTwoHopOhttp,
         )
         if (gateways.isNotEmpty()) {
-            return sendViaOhttpPool(gateways, "GET", url, null, null, 10_000, maxResp, extraHeaders)
+            return sendViaOhttpPool(gateways, "GET", url, null, null, 10_000, maxResp, extraHeaders, onBackupRevision)
         }
-        return getRawDirect(url, maxResp, extraHeaders)
+        return getRawDirect(url, maxResp, extraHeaders, onBackupRevision)
     }
 
     private fun getRawDirect(
         url: String,
         maxResp: Int,
         extraHeaders: Map<String, String> = emptyMap(),
+        onBackupRevision: (Long) -> Unit = {},
     ): Pair<Int, ByteArray> {
         val conn = openDirectConnection(url).apply {
             requestMethod = "GET"
@@ -1838,6 +1886,7 @@ class HttpRelayClient(
         }
         return try {
             val code = conn.responseCode
+            conn.getHeaderField("X-Haydn-Backup-Revision")?.trim()?.toLongOrNull()?.let(onBackupRevision)
             val stream = if (code in 200..299) conn.inputStream else conn.errorStream
             val body = stream?.use { readBounded(it, maxResp) } ?: ByteArray(0)
             code to body
@@ -1874,7 +1923,7 @@ class HttpRelayClient(
     ): Pair<Int, ByteArray> {
         val gateways = OhttpRoutingPolicy.resolveGatewaysForTarget(
             targetUrl = url,
-            configuredRelayUrls = operatorUrls,
+            configuredRelayUrls = routingUrls,
             explicitGatewayUrl = ohttpGatewayUrl,
             autoTwoHopEnabled = autoTwoHopOhttp,
         )
@@ -1929,11 +1978,12 @@ class HttpRelayClient(
         readTimeoutMs: Int,
         maxResp: Int,
         extraHeaders: Map<String, String>,
+        onBackupRevision: (Long) -> Unit = {},
     ): Pair<Int, ByteArray> {
         var lastErr: IOException? = null
         for (gw in gateways) {
             try {
-                return sendViaOhttp(gw, method, targetUrl, body, contentType, readTimeoutMs, maxResp, extraHeaders)
+                return sendViaOhttp(gw, method, targetUrl, body, contentType, readTimeoutMs, maxResp, extraHeaders, onBackupRevision)
             } catch (err: IOException) {
                 lastErr = err
             }
@@ -1955,6 +2005,7 @@ class HttpRelayClient(
         readTimeoutMs: Int,
         maxResp: Int,
         extraHeaders: Map<String, String>,
+        onBackupRevision: (Long) -> Unit = {},
     ): Pair<Int, ByteArray> {
         val gw = gatewayOrigin.trim().trimEnd('/')
         val keyCfg = cachedOhttpKeys[gw] ?: run {
@@ -2021,7 +2072,7 @@ class HttpRelayClient(
                     body = envBody,
                     contentType = "application/json",
                     readTimeoutMs = readTimeoutMs + 5_000,
-                    maxResp = maxResp + 64 * 1024,
+                    maxResp = maxResp / 3 * 8 + 64 * 1024, // The reply is base64 inside hex.
                 )
                 if (gwCode != 200) {
                     if (gwCode == 400) cachedOhttpKeys.remove(gw) // Key may have rotated
@@ -2035,6 +2086,7 @@ class HttpRelayClient(
                 val respPlain = chacha20Poly1305Decrypt(respKey, respNonce, respCiphertext, aad)
                 val innerResp = JSONObject(respPlain.toString(Charsets.UTF_8))
                 val status = innerResp.getInt("status")
+                innerResp.optLong("backup_revision").takeIf { it > 0L }?.let(onBackupRevision)
                 val bodyB64 = innerResp.optString("body_b64", "")
                 val decodedBody = if (bodyB64.isNotEmpty()) {
                     android.util.Base64.decode(bodyB64, android.util.Base64.DEFAULT)

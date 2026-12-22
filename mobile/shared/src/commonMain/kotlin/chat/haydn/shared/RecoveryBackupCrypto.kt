@@ -183,7 +183,7 @@ object RecoveryBackupCrypto {
     ): ByteArray {
         require(dirKey.size == 32) { "Directory key must be 32 bytes" }
         require(payload.revision >= 1L) { "Directory revision must be >= 1" }
-        val raw = json.encodeToString(payload).encodeToByteArray()
+        val raw = encodeFittingDirectory(payload)
         val padded = padToFixedBucket(raw, DIRECTORY_BUCKET_BYTES)
         try {
             return PlatformCrypto.aes256GcmEncrypt(
@@ -194,6 +194,23 @@ object RecoveryBackupCrypto {
         } finally {
             raw.fill(0)
             padded.fill(0)
+        }
+    }
+
+    /**
+     * The directory has a fixed size, so a long chat list may not fit. Leave out archived chats first,
+     * then the oldest chats, rather than letting the backup stop updating.
+     */
+    private fun encodeFittingDirectory(payload: RecoveryDirectoryPayload): ByteArray {
+        val capacity = DIRECTORY_BUCKET_BYTES - 4
+        val droppable = payload.contacts.sortedWith(compareBy({ !it.archived }, { it.createdAtMs }))
+        var dropped = 0
+        while (true) {
+            val keep = if (dropped == 0) payload.contacts else payload.contacts - droppable.take(dropped).toSet()
+            val raw = json.encodeToString(payload.copy(contacts = keep)).encodeToByteArray()
+            if (raw.size <= capacity || keep.isEmpty()) return raw
+            raw.fill(0)
+            dropped++
         }
     }
 
@@ -379,6 +396,13 @@ data class RecoveryContactEntry(
     val createdAtMs: Long = 0L,
 )
 
+/** Where to find a joined Space after a restore. The hub still holds the membership, role and invite code. */
+@Serializable
+data class RecoverySpaceEntry(
+    val spaceId: String,
+    val hubUrl: String,
+)
+
 @Serializable
 data class RecoveryDirectoryPayload(
     val version: Int = 1,
@@ -388,6 +412,10 @@ data class RecoveryDirectoryPayload(
     val relayUrls: List<String> = emptyList(),
     val contacts: List<RecoveryContactEntry> = emptyList(),
     val messageBackupEnabled: Boolean = true,
+    val spaces: List<RecoverySpaceEntry> = emptyList(),
+    /** Opens requests sent to this account's public username, including those sent while the phone was lost. */
+    val usernameKeyPrivHex: String = "",
+    val usernameKeyPubHex: String = "",
 )
 
 @Serializable

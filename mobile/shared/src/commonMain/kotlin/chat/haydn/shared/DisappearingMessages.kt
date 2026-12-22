@@ -1,0 +1,46 @@
+package chat.haydn.shared
+
+/** Timer choices and expiry rules for disappearing messages. */
+object DisappearingMessages {
+    /** Seconds. 0 turns the timer off. */
+    val OPTIONS: List<Int> = listOf(0, 3_600, 86_400, 604_800)
+
+    fun isValidTimer(seconds: Int): Boolean = seconds == 0 || seconds in 60..2_592_000
+
+    fun label(seconds: Int): String = when {
+        seconds <= 0 -> "Off"
+        seconds % 86_400 == 0 -> (seconds / 86_400).let { if (it == 1) "1 day" else "$it days" }
+        seconds % 3_600 == 0 -> (seconds / 3_600).let { if (it == 1) "1 hour" else "$it hours" }
+        else -> (seconds / 60).let { if (it == 1) "1 minute" else "$it minutes" }
+    }
+
+    /** The line everyone in the chat sees when the timer changes. */
+    fun notice(who: String?, seconds: Int): String = when {
+        seconds <= 0 -> "${who ?: "You"} turned off disappearing messages"
+        else -> "${who ?: "You"} set new messages to disappear after ${label(seconds)}"
+    }
+
+    fun deadline(createdAtMs: Long, timerSeconds: Int): Long? =
+        if (timerSeconds > 0) createdAtMs + timerSeconds * 1_000L else null
+
+    /**
+     * The deadline a receiving phone uses. The sender's clock may run ahead, so a message never stays
+     * longer than its own timer after it arrives.
+     */
+    fun localDeadline(event: HaydnEvent, nowMs: Long): Long? = event.expiresAtMs?.let { expires ->
+        minOf(expires, nowMs + (expires - event.createdAtMs).coerceAtLeast(0L))
+    }
+}
+
+internal fun BetaMessage.isExpired(nowMs: Long): Boolean = expiresAtMs?.let { it <= nowMs } == true
+
+/** Removes messages past their deadline, and any quote of them. Returns null when nothing changed. */
+internal fun BetaConversation.withoutExpired(nowMs: Long): BetaConversation? {
+    val expired = messages.filter { it.isExpired(nowMs) }.map { it.eventIdHex }.toSet()
+    if (expired.isEmpty()) return null
+    return copy(
+        messages = messages.filterNot { it.eventIdHex in expired }.map {
+            if (it.replyToEventIdHex in expired) it.copy(replyPreviewText = null) else it
+        },
+    )
+}

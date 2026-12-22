@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+# macOS/Linux counterpart of build_android_coppice.ps1. Keep the two in step.
+# Usage: core/scripts/build_android_coppice.sh [abi ...]   (default: arm64-v8a x86_64)
+set -euo pipefail
+
+repo_root="$(cd "$(dirname "$0")/../.." && pwd)"
+coppice_root="$repo_root/core/vendor/coppice-client"
+out_jni_libs="$repo_root/mobile/shared/src/androidMain/jniLibs"
+
+case "$(uname -s)" in
+    Darwin) host_tag="darwin-x86_64"; default_sdk="$HOME/Library/Android/sdk" ;; # universal binaries
+    Linux) host_tag="linux-x86_64"; default_sdk="$HOME/Android/Sdk" ;;
+    *) echo "Unsupported host: $(uname -s) (use build_android_coppice.ps1 on Windows)" >&2; exit 1 ;;
+esac
+
+export ANDROID_HOME="${ANDROID_HOME:-$default_sdk}"
+ndk_root="${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}"
+if [ -z "$ndk_root" ]; then
+    ndk_root="$(find "$ANDROID_HOME/ndk" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | sort | tail -1)"
+fi
+[ -n "$ndk_root" ] || { echo "No Android NDK found under $ANDROID_HOME/ndk" >&2; exit 1; }
+
+toolchain_bin="$ndk_root/toolchains/llvm/prebuilt/$host_tag/bin"
+[ -d "$toolchain_bin" ] || { echo "NDK LLVM bin directory not found: $toolchain_bin" >&2; exit 1; }
+
+export ANDROID_NDK_HOME="$ndk_root"
+export CMAKE_GENERATOR=Ninja
+export CMAKE_TOOLCHAIN_FILE="$coppice_root/mobile/android/rust-toolchain.cmake"
+
+[ "$#" -gt 0 ] || set -- arm64-v8a x86_64
+
+for abi in "$@"; do
+    case "$abi" in
+        arm64-v8a) target=aarch64-linux-android; suffix=aarch64_linux_android; upper=AARCH64_LINUX_ANDROID ;;
+        x86_64) target=x86_64-linux-android; suffix=x86_64_linux_android; upper=X86_64_LINUX_ANDROID ;;
+        *) echo "Unsupported ABI: $abi" >&2; exit 1 ;;
+    esac
+    clang="$toolchain_bin/${target}28-clang"
+    [ -x "$clang" ] || { echo "Missing compiler wrapper: $clang" >&2; exit 1; }
+
+    echo "=== Building coppice-mobile for $abi ($target) ==="
+    env COPPICE_ANDROID_ABI="$abi" \
+        "CC_$suffix=$clang" "CXX_$suffix=$clang++" "AR_$suffix=$toolchain_bin/llvm-ar" \
+        "CARGO_TARGET_${upper}_LINKER=$clang" \
+        "CARGO_TARGET_${upper}_RUSTFLAGS=-C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,-z,common-page-size=16384" \
+        cargo build --manifest-path "$coppice_root/Cargo.toml" -p coppice-mobile --target "$target" --release
+
+    out="$out_jni_libs/$abi"
+    mkdir -p "$out"
+    cp "$coppice_root/target/$target/release/libcoppice_mobile.so" "$out/"
+
+    "$clang" -std=c11 -fPIC -shared -Wall -Wextra -Werror \
+        -Wl,--no-undefined -Wl,-z,relro,-z,now \
+        -Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384 \
+        -Wl,-soname,libcoppice_mobile_jni.so \
+        -I "$coppice_root/include" \
+        "$coppice_root/mobile/android/jni/coppice_mobile_jni.c" \
+        "$coppice_root/mobile/android/jni/coppice_android_keystore.c" \
+        -L "$out" -lcoppice_mobile \
+        -o "$out/libcoppice_mobile_jni.so"
+    ls -l "$out"
+done

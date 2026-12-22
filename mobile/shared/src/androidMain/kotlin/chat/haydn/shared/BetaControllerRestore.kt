@@ -68,7 +68,7 @@ internal suspend fun AndroidHaydnBetaController.backfillAccountHistoryToOperator
 
     val distinctDonors = (donorUrls + targetUrls).distinct()
     if (distinctDonors.isNotEmpty()) {
-        val donorRelay = HttpRelayClient(distinctDonors)
+        val donorRelay = relayClientFor(distinctDonors)
         val donorRes = donorRelay.fetchAccountStatementsFromChecked(
             accountIdHex = accountIdHex,
             fromRevision = 1L,
@@ -92,7 +92,7 @@ internal suspend fun AndroidHaydnBetaController.backfillAccountHistoryToOperator
     var lastDestErr: Throwable? = null
     for (dest in targetUrls.distinct()) {
         try {
-            val singleDest = HttpRelayClient(listOf(dest))
+            val singleDest = relayClientFor(listOf(dest), through = targetUrls)
             val destHead = singleDest.fetchLatestAccountStatementChecked(
                 accountIdHex = accountIdHex,
                 verifier = statementVerifier(),
@@ -130,7 +130,7 @@ internal suspend fun AndroidHaydnBetaController.backfillAccountHistoryToOperator
         throw (lastDestErr ?: IOException("No destination operators accepted account history backfill"))
     }
 
-    val destRelay = HttpRelayClient(targetUrls)
+    val destRelay = relayClientFor(targetUrls)
     if (expectedRevision != null && !expectedDigestHex.isNullOrEmpty()) {
         when (
             val confirm = destRelay.fetchLatestAccountStatementChecked(
@@ -313,7 +313,7 @@ internal suspend fun AndroidHaydnBetaController.checkAndMaybeAbandonSupersededRe
         .filter { it.isNotBlank() }
         .distinct()
     if (relevantRelays.isEmpty()) return null
-    val remoteOnlyRes = HttpRelayClient(relevantRelays).fetchAccountStatementsFromChecked(
+    val remoteOnlyRes = relayClientFor(relevantRelays).fetchAccountStatementsFromChecked(
         accountIdHex = tx.accountIdHex,
         fromRevision = 1L,
         verifier = statementVerifier(),
@@ -544,7 +544,7 @@ internal suspend fun AndroidHaydnBetaController.resumePendingRestoreTransaction(
             if (missingIntermediate) {
                 val fetchOrigins = (tx.relayUrls + tx.previousRelayUrls).distinct()
                 if (fetchOrigins.isNotEmpty()) {
-                    val suffix = HttpRelayClient(fetchOrigins).fetchAccountStatementsFromChecked(
+                    val suffix = relayClientFor(fetchOrigins).fetchAccountStatementsFromChecked(
                         accountIdHex = tx.accountIdHex,
                         fromRevision = curLocalRev + 1L,
                         verifier = statementVerifier(),
@@ -603,10 +603,17 @@ internal suspend fun AndroidHaydnBetaController.resumePendingRestoreTransaction(
         )
     } else {
         if (tx.wasLockedOrCorrupted) {
+            // Wiping also erases the backup keys, which only the 24 words could bring back.
+            val keys = runCatching { stateStore.readBackupSubkeys(tx.accountIdHex) }.getOrNull()
             stateStore.wipeAll(
                 preserveRestoreTransaction = true,
                 preserveRecoveryWords = tx.isFreshCreate,
             )
+            keys?.let { (dir, archive) ->
+                stateStore.saveBackupSubkeys(tx.accountIdHex, dir, archive)
+                dir.fill(0)
+                archive.fill(0)
+            }
         }
         if (!tx.isFreshCreate) {
             stateStore.erasePendingRecoveryWords()
@@ -703,14 +710,10 @@ internal fun AndroidHaydnBetaController.reopenExistingAccountStatus(loaded: Pers
                 .distinctBy { (_, r) -> r }
                 .map { (s, _) -> s }
             var prevStmt = loaded.myLatestStatementJson
-            var prevDevs = prevStmt?.let {
-                verifyStatementJsonAndMeta(app.meAccountIdHex, it, null).devicePubKeys
-            } ?: emptySet()
             var revDetected = false
             for (s in sortedPending) {
                 val info = verifyStatementJsonAndMeta(app.meAccountIdHex, s, previousJson = prevStmt)
-                if (prevDevs.isNotEmpty() && !info.devicePubKeys.containsAll(prevDevs)) revDetected = true
-                prevDevs = info.devicePubKeys
+                if (app.meDeviceIdHex !in info.deviceIds) revDetected = true
                 prevStmt = s
                 if (info.revision > nativeRev) {
                     decodeOk(acct.call(JSONObject().put("op", "observe").put("statement", JSONObject(s)).toString().toByteArray()))

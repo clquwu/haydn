@@ -24,7 +24,7 @@ private val SpaceSheet.title get() = when (this) {
     SpaceSheet.Invite -> "Invite people"
     SpaceSheet.Info -> "Space info"
     SpaceSheet.Vault -> "Activate encrypted vault"
-    SpaceSheet.Message -> "Message actions"
+    SpaceSheet.Message -> "Edit message"
     SpaceSheet.Pinned -> "Pinned messages"
 }
 
@@ -41,7 +41,12 @@ internal fun SpacesSheet(
         return
     }
     val invite = request.invite
-    EditorSheet(page.title, action.busy, { navigate(null) }) {
+    EditorSheet(page.title, action.busy, { navigate(null) }, footer = {
+        Column(Modifier.padding(horizontal = 16.dp)) {
+            action.Feedback()
+            Spacer(Modifier.height(16.dp))
+        }
+    }) {
         when (page) {
             SpaceSheet.Add -> {
                 SheetRow("Create Space", Icons.Rounded.Add) { navigate(SpaceSheet.Create) }
@@ -103,10 +108,7 @@ internal fun SpacesSheet(
                 }, SheetControl, enabled = !action.busy && ids.isNotEmpty()) { Text("Activate encrypted vault") }
             }
             SpaceSheet.Message -> if (space != null && channelId != null) {
-                MessageActions(space, channelId, state.meAccountIdHex, controller, action, feed, request.messageId,
-                    roster.access) {
-                    navigate(null)
-                }
+                EditSpaceMessage(space, channelId, controller, action, feed, request.messageId) { navigate(null) }
             }
             SpaceSheet.Pinned -> if (space != null && channelId != null && space.supportsHostedText(channelId)) {
                 PinnedMessages(space, channelId, controller)
@@ -131,7 +133,6 @@ internal fun SpacesSheet(
                 }
             }
         }
-        action.Feedback()
     }
 }
 

@@ -11,12 +11,16 @@ internal class SpacesFeed(
     val messages: List<SpaceMessage>,
     val query: String,
     val search: (String) -> Unit,
+    val everywhere: Boolean?,
+    val setEverywhere: (Boolean) -> Unit,
     val status: String?,
     val sending: Boolean,
     val send: (String, () -> Unit) -> Unit,
     val actions: ChannelActions?,
     val reply: (SpaceMessage) -> Unit,
     val react: suspend (SpaceMessage, String) -> Unit,
+    /** Runs a change to a message and shows the given text in the channel if it fails. */
+    val change: (String, suspend () -> Unit) -> Unit,
 )
 
 @Composable
@@ -37,27 +41,36 @@ internal fun rememberSpacesFeed(
     val browsing = visible && channel?.canBrowse == true && (hosted || vault != null)
     val active = browsing && channel?.canChat == true
     val recent = space?.messagesByChannel?.get(cid).orEmpty()
-    var hits by remember(query) { mutableStateOf<List<SpaceMessageInfo>?>(null) }
-    var searchError by remember(query) { mutableStateOf<String?>(null) }
+    // Only channels the hub can read: private vaults stay out of its search.
+    val searchable = space?.manifest?.channels.orEmpty().count { it.hostedText && space?.supportsHostedText(it.channelId) == true }
+    var everywhere by remember { mutableStateOf(false) }
+    var page by remember(query, everywhere) { mutableStateOf<SpaceSearchPage?>(null) }
+    var searchError by remember(query, everywhere) { mutableStateOf<String?>(null) }
 
-    LaunchedEffect(controller, browsing, hosted, query, recent) {
+    // New messages don't repeat the search, so a busy channel costs the hub nothing extra.
+    LaunchedEffect(controller, browsing, hosted, query, everywhere) {
         if (!browsing || !hosted || query.trim().length < 2) return@LaunchedEffect
         delay(300)
-        val result = controller.searchSpaceChannel(sid, cid, query.trim())
+        val result = controller.searchSpace(sid, cid.takeUnless { everywhere }, query.trim())
         ensureActive()
-        result.onSuccess { hits = it.sortedBy { msg -> msg.seq }; searchError = null }
-            .onFailure { searchError = "Could not search this channel." }
+        result.onSuccess { page = it; searchError = null }
+            .onFailure { searchError = if (everywhere) "Could not search this Space." else "Could not search this channel." }
     }
     val events = remember(recent, hosted) { space?.hostedEvents(cid, recent).orEmpty() }
-    val messages = remember(events, space?.manifest, vault, query, hits) {
+    val messages = remember(events, space?.manifest, vault, query, page) {
         when {
             vault != null -> vault.vaultMessages(query)
             !hosted -> emptyList()
             else -> {
-                val rows = if (query.isBlank()) events else space.hostedEvents(cid, hits.orEmpty())
+                val rows = if (query.isBlank()) events else space.searchHits(page?.events.orEmpty())
                 val byId = if (query.isBlank()) events.associateBy { it.eventId }
                     else (rows + events).associateBy { it.eventId }
-                rows.map { (byId[it.eventId] ?: it).toMessage(space.manifest, byId) }
+                rows.map { row ->
+                    (byId[row.eventId] ?: row).toMessage(space.manifest, byId).copy(
+                        foundIn = if (row.channelId == cid) null
+                            else space.manifest.channels.first { it.channelId == row.channelId }.let { SpaceChannelRef(it.channelId, it.name) },
+                    )
+                }
             }
         }
     }
@@ -68,7 +81,8 @@ internal fun rememberSpacesFeed(
         query.isBlank() || !hosted -> feedback
         query.trim().length < 2 -> "Enter at least two characters."
         searchError != null -> searchError
-        hits == null -> "Searching…"
+        page == null -> "Searching…"
+        page?.complete == false -> "Showing the newest matches. Add a word to narrow them down."
         else -> feedback
     }
     val before = events.minOfOrNull { it.seq }
@@ -104,8 +118,18 @@ internal fun rememberSpacesFeed(
             reply = message
         }
     }
+    val change: (String, suspend () -> Unit) -> Unit = { failure, work ->
+        scope.launch {
+            feedback = null
+            runCatching { work() }.onFailure {
+                ensureActive()
+                feedback = failure
+            }
+        }
+    }
     SpacesFeed(
-        messages, query, { query = it; feedback = null }, status, sending,
+        messages, query, { query = it; feedback = null },
+        everywhere.takeIf { hosted && searchable > 1 }, { everywhere = it }, status, sending,
         send = { body, confirm ->
             if (active && !sending) {
                 sending = true
@@ -117,25 +141,19 @@ internal fun rememberSpacesFeed(
                             if (reply == target) reply = null
                             confirm()
                         }
-                        .onFailure { feedback = "Send failed. Check your connection and posting permissions." }
+                        .onFailure { feedback = HaydnErrorCopy.spaceSend(it) }
                     sending = false
                 }
             }
         },
         actions = if (channel?.canBrowse != true) null else ChannelActions(
             openMessage, react = { message, emoji ->
-                scope.launch {
-                    feedback = null
-                    runCatching { react(message, emoji) }.onFailure {
-                        ensureActive()
-                        feedback = "Could not update your reaction."
-                    }
-                }
+                change("Could not update your reaction.") { react(message, emoji) }
             },
             loadOlder = if (canPage) loadOlder else null,
             replyingTo = reply?.author, cancelReply = { reply = null },
             reply = if (active) startReply else null,
         ),
-        reply = startReply, react = react,
+        reply = startReply, react = react, change = change,
     )
 }

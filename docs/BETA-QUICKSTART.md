@@ -1,6 +1,8 @@
 # Haydn — Android Beta Quickstart (Two-Phone Post-Quantum Messaging)
 
-## 1. Start One or Two Independent Beta Relays (`services/haydn-relay`)
+## 1. Start One or Two Independent Beta Relays
+
+The servers are in the separate `haydn-nodes` repository. Run the `cargo` commands below in that folder.
 
 > **Important (Origin-Bound Falcon Proofs):** `--public-origin` MUST match the exact `host[:port]` URL configured in the Android app so origin-scoped Falcon HTTP proofs verify cleanly.
 

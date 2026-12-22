@@ -199,6 +199,7 @@ internal suspend fun AndroidHaydnBetaController.completeJoinerBootstrapFromDecis
         relay.operatorUrls.firstOrNull()?.trim()?.trimEnd('/').orEmpty()
     }
     val strictOp = resolvedOriginOp.ifEmpty { null }
+    val groupOnly = !isHandleFlow && bundle.pendingOutgoingInvites[pendingKey]?.groupOnly == true
     val safety = SafetyCode.compute(bundle.appState.meAccountIdHex, ownerAccount)
     val existingVerified = bundle.verifiedContacts[ownerAccount]
     // Audit H-06: handle-originated chats NEVER auto-inherit VERIFIED badge!
@@ -219,6 +220,7 @@ internal suspend fun AndroidHaydnBetaController.completeJoinerBootstrapFromDecis
         trustStatus = trust,
         safetyCode = safety,
         isLocalCoppiceBacked = false,
+        groupOnly = groupOnly,
     )
     val pendingMeta = ConversationCryptoMeta(
         groupIdHex = groupId,
@@ -241,7 +243,7 @@ internal suspend fun AndroidHaydnBetaController.completeJoinerBootstrapFromDecis
         toJoinerMailboxChannel = capToJoinerChan,
         toJoinerMailboxCap = capToJoinerGet,
     )
-    val keepActive = bundle.appState.activeConversationId ?: groupId
+    val keepActive = bundle.appState.activeConversationId ?: groupId.takeUnless { groupOnly }
     // Audit R4-H10: commit ConversationCryptoMeta(bootstrap_pending) BEFORE posting bootstrap_request
     // so a crash after posting or during network failure resumes cleanly without regenerating CoppiceBootstrap!
     commitBundle(

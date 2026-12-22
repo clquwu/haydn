@@ -1,15 +1,15 @@
 # Haydn — Pinned `coppice-client` & Identity Namespace
 
-**Date:** 2026-12-17  
+**Date:** 2026-12-22  
 **Upstream repository:** `https://github.com/QuilibriumNetwork/coppice-client`  
 **Submodule path:** `core/vendor/coppice-client`  
-**Pinned commit SHA:** `af46f04547471926586cda20706bb0f470243fc6`  
+**Pinned commit SHA:** `d26be6f1afd5a7af7481944aa139d56d29eb9b80`  
 **License:** `MIT OR Apache-2.0` (vendored liboqs algorithm sources unchanged)
 
 ## Engine Origin Verification
 Verified against `core/vendor/coppice-client/engine-origin.json` (LF checkout):
 - **392** original pinned engine files matched SHA-256
-- **29** documented integration edits matched `EXPECTED_CHANGES`
+- **33** documented integration edits matched `EXPECTED_CHANGES`
 - **9** documented additions matched `EXPECTED_ADDITIONS`
 - **0** unexpected modifications; vendored PQClean `NTRU-HPS-2048-677` and `Falcon-padded-512` sources unchanged.
 

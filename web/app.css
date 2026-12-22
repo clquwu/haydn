@@ -1,0 +1,54 @@
+:root { color-scheme: light dark; --bg: #f6f7fb; --card: #fff; --low: #e9ebf2; --text: #1a1c22; --quiet: #555b69; --accent: #324478; --on-accent: #fff; --mine: #d9e1ff; --line: #cfd3df; font: 16px/1.45 "DM Sans", system-ui, sans-serif; }
+@media (prefers-color-scheme: dark) { :root { --bg: #111318; --card: #1a1c22; --low: #26292f; --text: #e6e8ef; --quiet: #b1b6c4; --accent: #b3c5ff; --on-accent: #172e60; --mine: #324478; --line: #3a3e49; } }
+* { box-sizing: border-box; }
+[hidden], .hidden { display: none !important; }
+body { margin: 0; background: var(--bg); color: var(--text); }
+h1, h2, p { margin: 0; }
+h1 { font-size: 24px; line-height: 1.25; }
+h2 { font-size: 18px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.quiet { color: var(--quiet); font-size: 14px; }
+button, input, textarea { font: inherit; color: inherit; }
+button { min-height: 48px; padding: 0 24px; border: 0; border-radius: 24px; background: var(--accent); color: var(--on-accent); cursor: pointer; }
+button:disabled { opacity: .6; cursor: default; }
+button.text { background: none; color: inherit; padding: 0 12px; }
+:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
+input, textarea { width: 100%; padding: 12px 16px; border: 1px solid var(--line); border-radius: 16px; background: var(--card); resize: none; }
+#link { display: flex; justify-content: center; padding: 48px 16px; }
+#linkForm { display: grid; gap: 12px; width: 100%; max-width: 480px; }
+#linkForm label { margin-top: 8px; }
+#linkForm button { margin-top: 12px; }
+#app { display: grid; grid-template-columns: minmax(240px, 340px) 1fr; height: 100dvh; }
+nav, section { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+nav { border-right: 1px solid var(--line); }
+#app header { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 64px; padding: 8px 16px; }
+section header { justify-content: flex-start !important; }
+#connection { padding: 0 16px 8px; color: var(--quiet); font-size: 14px; }
+#chats, #messages { list-style: none; margin: 0; overflow-y: auto; flex: 1; }
+#chats { padding: 0 8px 16px; }
+#chats button { display: grid; grid-template-columns: 1fr auto; gap: 0 8px; width: 100%; padding: 12px; border-radius: 16px; background: none; color: inherit; text-align: left; }
+#chats button:hover { background: var(--card); }
+#chats button[aria-current] { background: var(--low); }
+#chats span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#chats .last { grid-column: 1 / -1; color: var(--quiet); font-size: 14px; }
+#chats .unread { min-width: 24px; padding: 0 7px; border-radius: 12px; background: var(--accent); color: var(--on-accent); font-size: 14px; text-align: center; }
+#messages { display: flex; flex-direction: column; gap: 8px; padding: 16px; }
+#messages li { max-width: min(78%, 60ch); padding: 10px 16px; border-radius: 20px; background: var(--card); align-self: flex-start; white-space: pre-wrap; overflow-wrap: anywhere; }
+#messages li.mine { align-self: flex-end; background: var(--mine); }
+#messages li.notice { align-self: center; background: none; color: var(--quiet); font-size: 14px; text-align: center; }
+#messages .sender { font-weight: 600; font-size: 14px; }
+#messages .quote { padding-left: 8px; border-left: 3px solid var(--accent); font-size: 14px; }
+#messages .meta { font-size: 13px; color: var(--quiet); }
+#messages .mine .meta { color: inherit; opacity: .85; }
+#composer { display: flex; gap: 8px; align-items: flex-end; padding: 8px 16px 16px; }
+#composer textarea { border-radius: 24px; max-height: 160px; min-height: 48px; }
+dialog { max-width: 400px; border: 0; border-radius: 24px; padding: 24px; background: var(--card); color: inherit; }
+dialog form { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
+dialog p { margin-top: 8px; }
+#back { display: none; }
+@media (max-width: 700px) {
+  #app { grid-template-columns: 1fr; }
+  nav { border: 0; }
+  #app section, #app.reading nav { display: none; }
+  #app.reading section { display: flex; }
+  #back { display: block; }
+}

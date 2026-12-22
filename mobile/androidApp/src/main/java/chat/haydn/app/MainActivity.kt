@@ -103,6 +103,7 @@ import chat.haydn.shared.SyncPollingPolicy
 import chat.haydn.shared.UncertainAdmissionException
 import chat.haydn.shared.VoiceDraftState
 import chat.haydn.shared.attachmentDisplayName
+import chat.haydn.shared.UsernameTakenException
 import chat.haydn.ui.haydn.HaydnContactDevicesScreen
 import chat.haydn.ui.haydn.HaydnInboxScreen
 import chat.haydn.ui.haydn.HaydnRecoveryScreen
@@ -111,10 +112,12 @@ import chat.haydn.ui.haydn.HaydnTheme
 import chat.haydn.ui.haydn.HaydnThreadScreen
 import chat.haydn.ui.haydn.MessageSearchHit
 import chat.haydn.ui.haydn.MessageSearchPage
-import chat.haydn.ui.haydn.VoiceNoteState
+import chat.haydn.ui.haydn.MessageBarActions
+import chat.haydn.ui.haydn.nextVoiceSpeed
 import chat.haydn.ui.haydn.haydnHorizontalSlide
 import chat.haydn.ui.variants.codex.LocalSimulatedDeviceFrame
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -168,6 +171,7 @@ class MainActivity : FragmentActivity() {
     private val deepLinkInviteToken = mutableStateOf<Pair<Long, String>?>(null)
     private val deepLinkSpaceInvite = mutableStateOf<Pair<Long, ParsedSpaceInvite>?>(null)
     private var nextDeepLinkIntentId: Long = 1L
+    private val answeredCall = mutableStateOf<String?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge(statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT))
@@ -175,6 +179,7 @@ class MainActivity : FragmentActivity() {
         // Android may restore the original launch URI from task history after process death.
         if (savedInstanceState == null && intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY == 0) {
             extractInviteFromIntent(intent)
+            answeredCall.value = HaydnConnectionService.answeredCall(intent)
         } else {
             intent.data = null
         }
@@ -197,6 +202,8 @@ class MainActivity : FragmentActivity() {
                             deepLinkSpaceInvite.value = null
                         }
                     },
+                    answeredCall = answeredCall.value,
+                    onConsumeAnsweredCall = { answeredCall.value = null },
                     onSetSecureScreen = { secure ->
                         sensitiveScreen = secure
                         if (secure || stopped) {
@@ -220,6 +227,7 @@ class MainActivity : FragmentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         extractInviteFromIntent(intent)
+        HaydnConnectionService.answeredCall(intent)?.let { answeredCall.value = it }
     }
 
     private fun extractInviteFromIntent(intent: Intent?) {
@@ -408,6 +416,8 @@ private fun HaydnBetaApp(
     onConsumeDeepLink: (Long) -> Unit,
     spaceInvite: Pair<Long, ParsedSpaceInvite>?,
     onConsumeSpaceInvite: () -> Unit,
+    answeredCall: String?,
+    onConsumeAnsweredCall: () -> Unit,
     onSetSecureScreen: (Boolean) -> Unit,
     onShareText: (String) -> Unit,
 ) {
@@ -415,7 +425,10 @@ private fun HaydnBetaApp(
     val lifecycleOwner = LocalLifecycleOwner.current
     val controller = remember(context) { HaydnAppControllerHolder.get(context) }
     val state by controller.state.collectAsState()
-    LaunchedEffect(controller) { controller.initialize() }
+    LaunchedEffect(controller) {
+        // Still open when the screen is only rebuilt, or when the service kept it running.
+        if (controller.state.value.storageInitState != StorageInitState.READY) controller.initialize()
+    }
     // Audit H-04: never flash onboarding/reset screen while protected storage is still initializing!
     if (state.storageInitState == StorageInitState.INITIALIZING) {
         HaydnTheme(darkTheme = true) {
@@ -484,6 +497,8 @@ private fun HaydnBetaApp(
     var voicePlaybackPaused by remember { mutableStateOf(false) }
     var voicePlaybackProgress by remember { mutableStateOf(0f) }
     var voicePlaybackElapsedSecs by remember { mutableStateOf(0) }
+    // Kept for the next voice note too, until the app closes.
+    var voicePlaybackSpeed by remember { mutableStateOf(1f) }
     // Audit H-09 / M-14 / R7-M21 / R7-M22 / R7-M23 / R8-M15 / R8-M18: pin destination conversation ID,
     // send-busy guards, rememberSaveable non-secret SAF save identifiers, and prefilled deep-link invite!
     var pendingAttachmentConvoId by remember { mutableStateOf<String?>(null) }
@@ -520,6 +535,8 @@ private fun HaydnBetaApp(
                 else controller.publishExactHandle(username).getOrThrow()
             } catch (cancelled: CancellationException) {
                 throw cancelled
+            } catch (_: UsernameTakenException) {
+                usernameError = "@$username is taken. Try another username."
             } catch (_: Exception) {
                 usernameError = if (username == null) {
                     "Couldn’t confirm removal. People may still find you. Try again when online."
@@ -618,6 +635,16 @@ private fun HaydnBetaApp(
         Toast.makeText(context, "Couldn’t play this voice note. Please try again.", Toast.LENGTH_SHORT).show()
     }
 
+    /** Only while playing: giving a paused player a speed starts it again. */
+    fun MediaPlayer.applySpeed() {
+        playbackParams = playbackParams.setSpeed(voicePlaybackSpeed)
+    }
+
+    fun cycleVoiceSpeed() {
+        voicePlaybackSpeed = nextVoiceSpeed(voicePlaybackSpeed)
+        if (!voicePlaybackPaused && !voicePlaybackLoading) runCatching { activeAudioPlayer?.applySpeed() }
+    }
+
     fun toggleVoicePlayback(convo: BetaConversation, msgId: String) {
         val convoId = convo.id
         fun inForeground() = lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) &&
@@ -628,7 +655,10 @@ private fun HaydnBetaApp(
             if (voicePlaybackLoading) return
             val player = activeAudioPlayer ?: return playbackFailed()
             runCatching {
-                if (voicePlaybackPaused) player.start() else player.pause()
+                if (voicePlaybackPaused) {
+                    player.start()
+                    player.applySpeed()
+                } else player.pause()
                 voicePlaybackPaused = !voicePlaybackPaused
             }.onFailure { playbackFailed() }
             return
@@ -673,6 +703,7 @@ private fun HaydnBetaApp(
                     }
                     runCatching {
                         player.start()
+                        player.applySpeed()
                         voicePlaybackLoading = false
                     }.onFailure { playbackFailed() }
                 }
@@ -700,7 +731,8 @@ private fun HaydnBetaApp(
             runCatching {
                 val position = player.currentPosition.coerceAtLeast(0)
                 val duration = player.duration
-                voicePlaybackProgress = if (duration > 0) (position.toFloat() / duration).coerceIn(0f, 1f) else 0f
+                // The waveform has 20 bars, so only a new bar needs a redraw.
+                voicePlaybackProgress = if (duration > 0) ((position * 20L / duration + 0.5f) / 20f).coerceIn(0f, 1f) else 0f
                 voicePlaybackElapsedSecs = position / 1000
             }.onFailure {
                 playbackFailed()
@@ -904,14 +936,14 @@ private fun HaydnBetaApp(
         }
     }
 
-    fun onAttachmentPicked(uri: Uri?) {
+    fun onAttachmentPicked(uri: Uri?, threadId: String?, scope: CoroutineScope) {
         val targetId = pendingAttachmentConvoId ?: return
         val target = state.activeConversation
-        if (uri == null || targetId != attachmentThreadId || target?.id != targetId) {
+        if (uri == null || targetId != threadId || target?.id != targetId) {
             dismissAttachmentSheet()
             return
         }
-        pickerScope.launch {
+        scope.launch {
             // Keep ownership across the cancellable IO-to-main handoff until the dialog takes over.
             var loaded: PendingAttachmentConfirm? = null
             try {
@@ -934,12 +966,14 @@ private fun HaydnBetaApp(
         }
     }
 
-    val photoPickerLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.PickVisualMedia(), ::onAttachmentPicked,
-    )
-    val filePickerLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.GetContent(), ::onAttachmentPicked,
-    )
+    // Capture the thread and scope in the lambda. Compose keeps the first `::onAttachmentPicked` it sees,
+    // which still holds the values from before a chat was open.
+    val photoPickerLauncher = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) {
+        onAttachmentPicked(it, attachmentThreadId, pickerScope)
+    }
+    val filePickerLauncher = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) {
+        onAttachmentPicked(it, attachmentThreadId, pickerScope)
+    }
 
     fun launchPicker(launch: () -> Unit) {
         if (!showAttachmentSheet && !showGifPicker) return
@@ -1062,19 +1096,39 @@ private fun HaydnBetaApp(
         }
     }
 
+    val inCall = activeCall.phase.ongoing
+    LaunchedEffect(state.isOnboarded, state.stayConnected, inCall) {
+        if (state.isOnboarded && (state.stayConnected || inCall)) HaydnConnectionService.start(context)
+    }
+
+    // Answered from the notification: the same checks as the button on the call screen.
+    LaunchedEffect(answeredCall) {
+        val callId = answeredCall ?: return@LaunchedEffect
+        // Answered on the lock screen: the call itself only arrives now that the phone is unlocked.
+        val call = withTimeoutOrNull(15_000L) {
+            controller.activeCall.first { it.phase == CallPhase.INCOMING_RINGING && (callId.isEmpty() || it.callIdHex == callId) }
+        }
+        onConsumeAnsweredCall()
+        if (call != null) requestCall(CallAction.Answer(call.callIdHex, call.videoEnabled))
+    }
+
     // Audit R8-M14: run foreground polling STRICTLY inside Lifecycle.State.RESUMED so stopped/backgrounded
     // Activities never silently poll or suppress WorkManager lock-screen notifications!
     LaunchedEffect(lifecycleOwner, state.isOnboarded, state.relayUrls) {
         if (!state.isOnboarded) return@LaunchedEffect
         lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
             var consecutiveOfflinePolls = 0
-            while (isActive) {
+            var enrollingPolls = 0
+            HaydnConnectionService.appInFront.value = true
+            HaydnAlerts.clearUnread(context)
+            try { while (isActive) {
                 controller.syncNow()
                 val latest = controller.state.value
                 val phase = controller.activeCall.value.phase
                 val inActiveThread = screen == BetaScreen.Thread
                 val invitesSheetOpen = inviteSheet != null
                 val enrolling = SyncPollingPolicy.hasActiveEnrollment(latest)
+                enrollingPolls = if (enrolling) enrollingPolls + 1 else 0
                 consecutiveOfflinePolls = if (latest.relayConnected) 0 else consecutiveOfflinePolls + 1
                 val delayMs = SyncPollingPolicy.nextDelayMs(
                     inActiveThread = inActiveThread,
@@ -1082,6 +1136,7 @@ private fun HaydnBetaApp(
                     invitesSheetOpen = invitesSheetOpen,
                     hasPendingWork = SyncPollingPolicy.hasPendingWork(latest),
                     hasActiveEnrollment = enrolling,
+                    enrollingPolls = enrollingPolls,
                     relayConnected = latest.relayConnected,
                     consecutiveOfflinePolls = consecutiveOfflinePolls,
                 )
@@ -1095,6 +1150,8 @@ private fun HaydnBetaApp(
                         controller.state.map { SyncPollingPolicy.hasActiveEnrollment(it) }.dropWhile { it == enrolling },
                     ).first { it }
                 }
+            } } finally {
+                HaydnConnectionService.appInFront.value = false
             }
         }
     }
@@ -1249,6 +1306,11 @@ private fun HaydnBetaApp(
                         }
                         if (consumesCapturedIntent) {
                             onConsumeDeepLink(capturedIntentId)
+                        }
+                        // The account is there but the request is not. The next sync would wipe this message.
+                        account.lastError?.takeIf { !token.isNullOrBlank() && it.startsWith("Your account is ready.") }?.let {
+                            openJoin(token.orEmpty().trim())
+                            inviteError = it
                         }
                     }
                     res.onFailure { onboardingError = HaydnErrorCopy.account(it, restoring = words != null) }
@@ -1409,6 +1471,14 @@ private fun HaydnBetaApp(
                                         showChatInfo = false
                                         inviteSheet = InviteTab.Invite
                                     },
+                                    disappearingSeconds = activeThreadConvo.disappearingSeconds,
+                                    onSetDisappearing = if (readOnly) null else { seconds ->
+                                        scope.launch {
+                                            controller.setDisappearingTimer(activeThreadConvo.id, seconds).onFailure {
+                                                Toast.makeText(context, "Couldn’t change the timer. Try again.", Toast.LENGTH_SHORT).show()
+                                            }
+                                        }
+                                    },
                                     onArchive = if (activeThreadConvo.isReadOnlyArchive) null else ({
                                         showChatInfo = false
                                         scope.launch {
@@ -1426,6 +1496,9 @@ private fun HaydnBetaApp(
                             val gifs = remember(activeThreadConvo?.messages) {
                                 activeThreadConvo?.messages.orEmpty()
                                     .filter { !it.hiddenLocally && it.fileName != null }.associateBy { it.eventIdHex }
+                            }
+                            LaunchedEffect(gifs, gifCache) {
+                                gifCache?.retain(gifs.values.mapNotNull { it.fileObjectIdHex }.toSet())
                             }
                             HaydnThreadScreen(
                                 fixture = fixture,
@@ -1516,10 +1589,10 @@ private fun HaydnBetaApp(
                                         replyTargetMessageId = msgId
                                     }
                                 },
-                                gifContent = { message ->
+                                imageContent = { message ->
                                     val gif = gifs[message.id]
                                     if (gif != null && activeThreadConvo != null) {
-                                        AnimatedGifView(controller, activeThreadConvo, gif, gifCache)
+                                        InlineImageView(controller, activeThreadConvo, gif, gifCache)
                                     }
                                 },
                                 onReceiveGifUri = if (attachmentThreadId == null || attachmentSendBusy) null else { uri ->
@@ -1530,6 +1603,34 @@ private fun HaydnBetaApp(
                                 voicePlaybackPaused = voicePlaybackPaused,
                                 voicePlaybackProgress = voicePlaybackProgress,
                                 voicePlaybackElapsedSecs = voicePlaybackElapsedSecs,
+                                voicePlaybackSpeed = voicePlaybackSpeed,
+                                onCycleVoiceSpeed = ::cycleVoiceSpeed,
+                                messageBar = activeThreadConvo?.messages?.firstOrNull { it.eventIdHex == actionTargetMessageId }?.let { target ->
+                                    val id = target.eventIdHex
+                                    val savedName = target.fileName?.takeIf {
+                                        it.isNotBlank() && target.fileObjectIdHex != null && target.fileKeyHex != null &&
+                                            !target.fileSha256Hex.isNullOrBlank()
+                                    }
+                                    MessageBarActions(
+                                        messageId = id,
+                                        onDismiss = { actionTargetMessageId = null },
+                                        onReact = if (readOnly) null else { emoji ->
+                                            scope.launch { controller.sendReaction(activeThreadConvo.id, id, emoji) }
+                                        },
+                                        onReply = if (readOnly) null else ({ replyTargetMessageId = id }),
+                                        onSaveFile = savedName?.let { name ->
+                                            {
+                                                pendingFileSaveConvoId = activeThreadConvo.id
+                                                pendingFileSaveMsgId = id
+                                                saveFileLauncher.launch(name)
+                                            }
+                                        },
+                                        onHide = {
+                                            if (id == activeVoiceMessageId) releaseActiveAudio()
+                                            scope.launch { controller.hideMessageLocally(activeThreadConvo.id, id) }
+                                        },
+                                    )
+                                },
                                 onToggleVoicePlayback = { msgId ->
                                     if (activeThreadConvo != null) toggleVoicePlayback(activeThreadConvo, msgId)
                                 },
@@ -1742,47 +1843,6 @@ private fun HaydnBetaApp(
             }
         }
 
-        val targetMsgId = actionTargetMessageId
-        val activeConvo = state.activeConversation
-        if (targetMsgId != null && activeConvo != null) {
-            val targetMsg = activeConvo.messages.firstOrNull { it.eventIdHex == targetMsgId }
-            val voiceObjId = targetMsg?.voiceObjectIdHex
-            val voiceKey = targetMsg?.voiceKeyHex
-            val voiceSha = targetMsg?.voiceSha256Hex
-            val fileObjId = targetMsg?.fileObjectIdHex
-            val fileKey = targetMsg?.fileKeyHex
-            val fileSha = targetMsg?.fileSha256Hex
-            val fileName = targetMsg?.fileName
-            val hasVoice = voiceObjId != null && voiceKey != null && !voiceSha.isNullOrBlank()
-            MessageActionsSheet(
-                canSend = !readOnly,
-                hasVoiceNote = hasVoice,
-                voiceState = VoiceNoteState.forMessage(
-                    targetMsgId == activeVoiceMessageId, voicePlaybackLoading, voicePlaybackPaused,
-                ),
-                hasFileAttachment = fileObjId != null && fileKey != null && !fileSha.isNullOrBlank() && !fileName.isNullOrBlank(),
-                onDismiss = { actionTargetMessageId = null },
-                onPlayVoiceNote = if (hasVoice) {
-                    { toggleVoicePlayback(activeConvo, targetMsgId) }
-                } else null,
-                onSaveFile = if (fileObjId != null && fileKey != null && !fileSha.isNullOrBlank() && !fileName.isNullOrBlank()) {
-                    {
-                        pendingFileSaveConvoId = activeConvo.id
-                        pendingFileSaveMsgId = targetMsgId
-                        saveFileLauncher.launch(fileName)
-                    }
-                } else null,
-                onReply = { replyTargetMessageId = targetMsgId },
-                onReact = { emoji ->
-                    scope.launch { controller.sendReaction(activeConvo.id, targetMsgId, emoji) }
-                },
-                onHideHere = {
-                    if (targetMsgId == activeVoiceMessageId) releaseActiveAudio()
-                    scope.launch { controller.hideMessageLocally(activeConvo.id, targetMsgId) }
-                },
-            )
-        }
-
         if (showAttachmentSheet && attachmentThreadId != null && pendingAttachmentConvoId == attachmentThreadId) {
             AttachmentSheet(
                 onDismiss = ::dismissAttachmentSheet,
@@ -1875,6 +1935,7 @@ private fun HaydnBetaApp(
                 onPublishHandle = { changeUsername(it) },
                 onUnpublishHandle = { changeUsername(null) },
                 onToggleHideIp = { v -> scope.launch { controller.updatePrivacySettings(hideIpFromContacts = v) } },
+                onToggleStayConnected = { v -> scope.launch { controller.updatePrivacySettings(stayConnected = v) } },
                 onToggleGenericLockscreen = { v -> scope.launch { controller.updatePrivacySettings(genericLockscreenAlerts = v) } },
                 onTogglePrivacyBanner = { v -> scope.launch { controller.updatePrivacySettings(showChatPrivacyBanner = v) } },
                 onToggleReadReceipts = { v -> scope.launch { controller.updatePrivacySettings(readReceiptsEnabled = v) } },

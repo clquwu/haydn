@@ -1,0 +1,66 @@
+package chat.haydn.shared
+
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFails
+import kotlin.test.assertFalse
+import kotlin.test.assertTrue
+
+class BrowserCompanionTest {
+    private val link = BrowserLink("11".repeat(32), "22".repeat(32), "https://relay.example")
+    private val epoch = "ab".repeat(16)
+
+    private fun message(id: String, text: String = id, at: Long = 1, expires: Long? = null, hidden: Boolean = false) =
+        BetaMessage(
+            eventIdHex = id, fromMe = false, senderName = "Ada", text = text, createdAtMs = at, timeLabel = "",
+            expiresAtMs = expires, hiddenLocally = hidden,
+        )
+    private fun chat(id: String, vararg messages: BetaMessage) = BetaConversation(id, id, id, "peer", messages = messages.toList())
+
+    @Test
+    fun messagesOpenOnlyInTheirOwnDirectionAndWithTheirOwnKey() {
+        val request = BrowserRequest(epoch = epoch, type = "send", id = "cd".repeat(16), chat = "c", text = "hi")
+        val sealed = BrowserCompanion.sealRequest(link, request)
+        assertEquals(request, BrowserCompanion.openRequest(link, sealed))
+        assertFails { BrowserCompanion.openUpdate(link, sealed) }
+        assertFails { BrowserCompanion.openRequest(link.copy(channelKeyHex = "33".repeat(32)), sealed) }
+        val update = BrowserUpdate(epoch = epoch, n = 1, type = "pong")
+        assertEquals(update, BrowserCompanion.openUpdate(link, BrowserCompanion.sealUpdate(link, update)))
+    }
+
+    @Test
+    fun malformedRequestsAreRefused() {
+        for (bad in listOf(
+            BrowserRequest(epoch = "short", type = "hello"),
+            BrowserRequest(epoch = epoch, type = "send", id = "zz", chat = "c", text = "hi"),
+            BrowserRequest(epoch = epoch, type = "send", id = "cd".repeat(16), chat = "c", text = "  "),
+        )) assertFails { BrowserCompanion.openRequest(link, BrowserCompanion.sealRequest(link, bad)) }
+    }
+
+    @Test
+    fun lockedHiddenAndExpiredContentStaysOnThePhone() {
+        val state = HaydnAppState(conversations = listOf(
+            chat("old", message("a", at = 1), message("gone", at = 2, expires = 10), message("hidden", at = 3, hidden = true)),
+            chat("locked", message("secret", at = 9)).copy(isLocked = true),
+            chat("new", message("b", at = 5)),
+        ))
+        val seen = BrowserCompanion.chatsFor(state, nowMs = 10)
+        assertEquals(listOf("new", "old"), seen.map { it.id })
+        assertEquals(listOf("a"), seen.last().messages.map { it.id })
+    }
+
+    @Test
+    fun longChatsKeepTheNewestMessagesAndUpdatesStaySmall() {
+        val many = (1..200).map { message("m$it", text = "x".repeat(5_000), at = it.toLong()) }.toTypedArray()
+        val chats = BrowserCompanion.chatsFor(HaydnAppState(conversations = List(8) { chat("c$it", *many) }), 0)
+        assertEquals("m200", chats.first().messages.last().id)
+        assertTrue(chats.all { c -> c.messages.sumOf { it.text.length } <= BrowserCompanion.MAX_CHAT_CHARS })
+        val batches = BrowserCompanion.batches(chats)
+        assertEquals(chats, batches.flatten())
+        for (batch in batches) {
+            val bytes = BrowserCompanion.sealUpdate(link, BrowserUpdate(epoch = epoch, n = 1, type = "chats", chats = batch))
+            assertTrue(bytes.size < 512 * 1024)
+        }
+        assertFalse(BrowserCompanion.digest(chats[0]) == BrowserCompanion.digest(chats[0].copy(unread = 1)))
+    }
+}

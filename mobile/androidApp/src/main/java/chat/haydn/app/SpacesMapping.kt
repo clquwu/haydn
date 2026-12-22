@@ -62,7 +62,7 @@ internal fun BetaSpace.toSpace(
         members = if (count == 1L) "1 member" else "$count members",
         hubs = if (regions.isNotEmpty() && regions.size == hubs.size)
             "$hubLabel · ${regions.joinToString("/").uppercase()}" else hubLabel,
-        channels = manifest.channels.map { ch ->
+        channels = manifest.channels.distinctBy { it.channelId }.map { ch ->
             val kind = when {
                 ch.kind == SpaceChannelKind.AUDIO_STAGE -> ChannelKind.Stage
                 ch.privacyTier == SpaceChannelPrivacyTier.PRIVATE_VAULT -> ChannelKind.Vault
@@ -131,10 +131,28 @@ internal fun BetaSpace.hostedEvents(channelId: String, events: List<SpaceMessage
         it.privacyTier != SpaceChannelPrivacyTier.PRIVATE_VAULT }.distinctBy { it.eventId }
 }
 
+/** Search results in the order they were sent, without anything from a channel this phone doesn't know as readable. */
+internal fun BetaSpace.searchHits(events: List<SpaceMessageInfo>): List<SpaceMessageInfo> {
+    val readable = manifest.channels.map { it.channelId }.filter(::supportsHostedText).toSet()
+    return events.filter { it.spaceId == id && it.channelId in readable && it.privacyTier != SpaceChannelPrivacyTier.PRIVATE_VAULT }
+        .distinctBy { it.eventId }.sortedWith(compareBy({ it.createdAtMs }, { it.seq }))
+}
+
+/** The same rule as the hub's search: every word starts a word of the text or of the author's name. */
+internal fun matchesSearch(query: String, vararg texts: String): Boolean {
+    fun words(text: String) = text.lowercase().split(notAWord).filter { it.isNotEmpty() }
+    val found = texts.flatMap(::words)
+    return words(query).all { word -> found.any { it.startsWith(word) } }
+}
+
+private val notAWord = Regex("[^\\p{L}\\p{N}]+")
+
 internal fun BetaConversation.vaultMessages(query: String): List<SpaceMessage> {
     if (!isLocalCoppiceBacked || isLocked) return emptyList()
     return messages.asSequence().filterNot { it.hiddenLocally || it.isPreEnrollmentPlaintextIntro }
-        .filter { query.isBlank() || it.text.orEmpty().contains(query.trim(), ignoreCase = true) }
+        .filter {
+            query.isBlank() || matchesSearch(query, it.text.orEmpty(), if (it.fromMe) "You" else it.senderName ?: "Member")
+        }
         .distinctBy { it.eventIdHex }.map { msg ->
             val author = if (msg.fromMe) "You" else msg.senderName ?: "Member"
             SpaceMessage(

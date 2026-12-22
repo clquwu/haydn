@@ -14,6 +14,8 @@ import java.net.InetSocketAddress
 import java.net.Proxy
 import java.net.URL
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ScheduledThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 
 /**
  * Multi-hub Android HTTP client for `services/haydn-space-node` with:
@@ -118,8 +120,12 @@ class HttpSpaceClient(
         bodyBytes: ByteArray? = null,
         token: String? = null,
         proofHeader: String? = null,
+        maxBytes: Int = 2 * 1024 * 1024,
     ): String {
         val conn = openConn(url, method, token, proofHeader)
+        // The read timeout restarts with every byte, so a hub could keep a request open for good.
+        val large = maxBytes > 2 * 1024 * 1024 || (bodyBytes?.size ?: 0) > 256 * 1024
+        val tooLong = watchdog.schedule({ runCatching { conn.disconnect() } }, if (large) 90L else 20L, TimeUnit.SECONDS)
         try {
             if (bodyBytes != null) {
                 conn.setRequestProperty("Content-Type", "application/json")
@@ -129,7 +135,7 @@ class HttpSpaceClient(
             }
             val code = conn.responseCode
             val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-            val resp = stream?.use { readBounded(it) } ?: ByteArray(0)
+            val resp = stream?.use { readBounded(it, maxBytes) } ?: ByteArray(0)
             if (code == 401 && token != null) {
                 // Evict stale session token so the next attempt re-authenticates via Falcon-512.
                 val hubPrefix = url.substringBefore("/v1/") + "|"
@@ -140,6 +146,7 @@ class HttpSpaceClient(
             }
             return resp.toString(Charsets.UTF_8)
         } finally {
+            tooLong.cancel(false)
             runCatching { conn.disconnect() }
         }
     }
@@ -150,12 +157,14 @@ class HttpSpaceClient(
         body: String? = null,
         token: String? = null,
         proofHeader: String? = null,
+        maxBytes: Int = 2 * 1024 * 1024,
     ): String = requestJsonBytes(
         method = method,
         url = url,
         bodyBytes = body?.toByteArray(Charsets.UTF_8),
         token = token,
         proofHeader = proofHeader,
+        maxBytes = maxBytes,
     )
 
     private fun sessionTokenFor(hubUrl: String, accountIdHex: String): String {
@@ -278,6 +287,13 @@ class HttpSpaceClient(
         val tok = sessionTokenFor(hub, accountIdHex)
         val raw = requestJson("GET", "$hub/v1/spaces", null, tok)
         json.decodeFromString<List<SpaceManifestInfo>>(raw)
+    }
+
+    /** True only if this hub still has the Space, which anyone may ask. */
+    suspend fun hasSpace(hubUrl: String, accountIdHex: String, spaceId: String): Boolean = withContext(Dispatchers.IO) {
+        val hub = hubUrl.trim().trimEnd('/')
+        val raw = requestJson("GET", "$hub/v1/spaces/${requireSafeId(spaceId, "spaceId")}/manifest", null, sessionTokenFor(hub, accountIdHex))
+        json.decodeFromString<SpaceManifestInfo>(raw).spaceId == spaceId
     }
 
     suspend fun members(
@@ -512,25 +528,20 @@ class HttpSpaceClient(
         }
     }
 
-    suspend fun searchChannel(
+    suspend fun search(
         hubs: List<String>,
         accountIdHex: String,
         spaceId: String,
-        channelId: String,
+        channelId: String?,
         query: String,
-    ): Pair<String, List<SpaceMessageInfo>> {
+    ): Pair<String, SpaceSearchPage> {
         val safeSpaceId = requireSafeId(spaceId, "spaceId")
-        val safeChannelId = requireSafeId(channelId, "channelId")
+        val inChannel = channelId?.let { "&channel_id=${requireSafeId(it, "channelId")}" }.orEmpty()
+        val encoded = java.net.URLEncoder.encode(query.trim().take(100), "UTF-8")
         return withHubFailover(hubs) { hub ->
             val tok = sessionTokenFor(hub, accountIdHex)
-            val encoded = java.net.URLEncoder.encode(query.trim(), "UTF-8")
-            val raw = requestJson(
-                "GET",
-                "$hub/v1/spaces/$safeSpaceId/channels/$safeChannelId/search?q=$encoded&limit=50",
-                null,
-                tok,
-            )
-            json.decodeFromString<List<SpaceMessageInfo>>(raw)
+            val raw = requestJson("GET", "$hub/v1/spaces/$safeSpaceId/search?q=$encoded&limit=50$inChannel", null, tok)
+            json.decodeFromString<SpaceSearchPage>(raw)
         }
     }
 
@@ -719,11 +730,12 @@ class HttpSpaceClient(
         hubUrl: String,
         accountIdHex: String,
         spaceId: String,
+        sinceMs: Long = 0L,
     ): String = withContext(Dispatchers.IO) {
         val safeSpaceId = requireSafeId(spaceId, "spaceId")
         val hub = hubUrl.trim().trimEnd('/')
         val tok = sessionTokenFor(hub, accountIdHex)
-        requestJson("GET", "$hub/v1/spaces/$safeSpaceId/replicate", null, tok)
+        requestJson("GET", "$hub/v1/spaces/$safeSpaceId/replicate?since_ms=$sinceMs", null, tok, maxBytes = 32 * 1024 * 1024)
     }
 
     suspend fun applyReplicationSnapshot(
@@ -731,11 +743,12 @@ class HttpSpaceClient(
         accountIdHex: String,
         spaceId: String,
         snapshotJson: String,
+        messagesOnly: Boolean = false,
     ): SpaceManifestInfo = withContext(Dispatchers.IO) {
         val safeSpaceId = requireSafeId(spaceId, "spaceId")
         val hub = hubUrl.trim().trimEnd('/')
         val tok = sessionTokenFor(hub, accountIdHex)
-        val raw = requestJson("POST", "$hub/v1/spaces/$safeSpaceId/replicate", snapshotJson, tok)
+        val raw = requestJson("POST", "$hub/v1/spaces/$safeSpaceId/replicate?messages_only=$messagesOnly", snapshotJson, tok)
         json.decodeFromString<SpaceManifestInfo>(raw)
     }
 
@@ -836,6 +849,8 @@ class HttpSpaceClient(
 
     companion object {
         private val SAFE_ID_RE = Regex("^[a-zA-Z0-9_-]{1,64}$")
+        private val watchdog = ScheduledThreadPoolExecutor(1) { Thread(it, "space-timeout").apply { isDaemon = true } }
+            .apply { removeOnCancelPolicy = true }
         private val HEX_ACCOUNT_RE = Regex("^[0-9a-f]{16,128}$")
     }
 }

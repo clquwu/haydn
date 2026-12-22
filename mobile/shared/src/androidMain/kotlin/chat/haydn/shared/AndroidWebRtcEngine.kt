@@ -26,6 +26,7 @@ import org.webrtc.VideoSink
 import org.webrtc.VideoSource
 import org.webrtc.VideoTrack
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
 
 /**
  * Live Android WebRTC Engine (`io.github.webrtc-sdk:android`) wired strictly over Coppice-encrypted
@@ -45,6 +46,8 @@ class AndroidWebRtcEngine(
     private val onPeerDisconnected: (callIdHex: String, peerKey: String, reason: String) -> Unit,
 ) {
     private val lock = Any()
+    /** WebRTC calls back on the thread that most calls into it wait for. Waiting for a lock there can hang the app. */
+    private val callbacks = Executors.newSingleThreadExecutor { Thread(it, "haydn-rtc-callbacks").apply { isDaemon = true } }
     private var initialized = false
     private var eglBase: EglBase? = null
     private var factory: PeerConnectionFactory? = null
@@ -56,6 +59,8 @@ class AndroidWebRtcEngine(
     // before the first peer connects NEVER silently unmutes the microphone!
     private var desiredMuted: Boolean = false
     private var desiredSpeaker: Boolean? = null
+    /** Two engines share the phone's audio. Only the one that set it up may put it back. */
+    private var audioConfigured = false
     private var audioSource: AudioSource? = null
     private var localAudioTrack: AudioTrack? = null
     private var videoSource: VideoSource? = null
@@ -65,7 +70,10 @@ class AndroidWebRtcEngine(
 
     private val peerConnections = ConcurrentHashMap<String, PeerConnection>()
     private val pendingRemoteIce = ConcurrentHashMap<String, MutableList<IceCandidate>>()
+    // Room for all seven others in a group.
+    private val ringingIce = RingingIceBuffer<IceCandidate>(maxPerCall = 448)
     private val remoteDescSet = ConcurrentHashMap<String, Boolean>()
+    private val iceModes = ConcurrentHashMap<String, IceTransportMode>()
 
     @Volatile
     private var localSink: VideoSink? = null
@@ -188,6 +196,7 @@ class AndroidWebRtcEngine(
         val f = requireNotNull(factory)
         peerConnections.remove(peerKey)?.close()
         remoteDescSet[peerKey] = false
+        iceModes[peerKey] = iceMode
         val cfg = buildRtcConfig(iceMode, turnServers)
         val pc = f.createPeerConnection(
             cfg,
@@ -197,24 +206,27 @@ class AndroidWebRtcEngine(
                     if (iceMode == IceTransportMode.RELAY_ONLY && !isRelayCandidate(sdp)) {
                         return // Double defense: drop any non-relay candidate before encryption
                     }
-                    onLocalIceCandidate(callIdHex, peerKey, candidate.sdpMid.orEmpty(), candidate.sdpMLineIndex, sdp)
+                    val mid = candidate.sdpMid.orEmpty()
+                    val line = candidate.sdpMLineIndex
+                    callbacks.execute { onLocalIceCandidate(callIdHex, peerKey, mid, line, sdp) }
                 }
 
                 override fun onIceConnectionChange(newState: PeerConnection.IceConnectionState) {
                     when (newState) {
                         PeerConnection.IceConnectionState.CONNECTED,
                         PeerConnection.IceConnectionState.COMPLETED,
-                        -> onPeerConnected(callIdHex, peerKey)
+                        -> callbacks.execute { onPeerConnected(callIdHex, peerKey) }
                         PeerConnection.IceConnectionState.FAILED ->
-                            onPeerDisconnected(callIdHex, peerKey, "ice_failed")
+                            callbacks.execute { onPeerDisconnected(callIdHex, peerKey, "ice_failed") }
                         else -> Unit
                     }
                 }
 
                 override fun onTrack(transceiver: RtpTransceiver?) {
                     val track = transceiver?.receiver?.track()
-                    if (track is VideoTrack && !activeIsGroup) {
+                    if (track is VideoTrack) callbacks.execute {
                         synchronized(lock) {
+                            if (activeIsGroup || activeCallId != callIdHex) return@execute
                             remoteSink?.let { prev -> currentRemoteVideoTrack?.removeSink(prev) }
                             currentRemoteVideoTrack = track
                             remoteSink?.let { track.addSink(it) }
@@ -291,7 +303,12 @@ class AndroidWebRtcEngine(
             activeIceMode = iceMode
             activeIsGroup = isGroupCall
             configureAudioManager(speaker = desiredSpeaker ?: effectiveVideo)
-            createPeerConnectionLocked(callIdHex, peerKey, iceMode, turnServers, effectiveVideo)
+            createPeerConnectionLocked(callIdHex, peerKey, iceMode, turnServers, effectiveVideo).also {
+                for ((peer, candidate) in ringingIce.take(callIdHex)) {
+                    if (iceMode == IceTransportMode.RELAY_ONLY && !isRelayCandidate(candidate.sdp.orEmpty())) continue
+                    pendingRemoteIce.getOrPut(peer) { mutableListOf() }.add(candidate)
+                }
+            }
         }
         setRemoteDescAsync(pc, SessionDescription(SessionDescription.Type.OFFER, remoteOfferSdp))
         remoteDescSet[peerKey] = true
@@ -325,11 +342,15 @@ class AndroidWebRtcEngine(
         candidateSdp: String,
     ) {
         synchronized(lock) {
-            if (activeCallId != callIdHex) return
-            if (activeIceMode == IceTransportMode.RELAY_ONLY && !isRelayCandidate(candidateSdp)) {
+            val candidate = IceCandidate(sdpMid, sdpMLineIndex, candidateSdp)
+            if (activeCallId != callIdHex) {
+                // Still ringing here. acceptIncomingOfferSdp filters these once the ICE mode is known.
+                if (activeCallId.isEmpty()) ringingIce.add(callIdHex, peerKey, candidate)
                 return
             }
-            val candidate = IceCandidate(sdpMid, sdpMLineIndex, candidateSdp)
+            if ((iceModes[peerKey] ?: activeIceMode) == IceTransportMode.RELAY_ONLY && !isRelayCandidate(candidateSdp)) {
+                return
+            }
             val pc = peerConnections[peerKey]
             if (pc != null && remoteDescSet[peerKey] == true) {
                 pc.addIceCandidate(candidate)
@@ -374,8 +395,22 @@ class AndroidWebRtcEngine(
         }
     }
 
+    /** Closes the connection to one person in a group call. */
+    fun removePeer(callIdHex: String, peerKey: String) {
+        synchronized(lock) {
+            if (activeCallId != callIdHex) return
+            peerConnections.remove(peerKey)?.let { runCatching { it.close() } }
+            pendingRemoteIce.remove(peerKey)
+            remoteDescSet.remove(peerKey)
+            iceModes.remove(peerKey)
+        }
+    }
+
     fun endSession() {
-        synchronized(lock) { endSessionLocked() }
+        synchronized(lock) {
+            ringingIce.clear()
+            endSessionLocked()
+        }
     }
 
     private fun endSessionLocked() {
@@ -389,6 +424,7 @@ class AndroidWebRtcEngine(
         peerConnections.clear()
         pendingRemoteIce.clear()
         remoteDescSet.clear()
+        iceModes.clear()
         runCatching { videoCapturer?.stopCapture() }
         runCatching { videoCapturer?.dispose() }
         videoCapturer = null
@@ -411,6 +447,7 @@ class AndroidWebRtcEngine(
     private fun configureAudioManager(speaker: Boolean) {
         runCatching {
             val am = appContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+            audioConfigured = true
             am.mode = AudioManager.MODE_IN_COMMUNICATION
             @Suppress("DEPRECATION")
             am.isSpeakerphoneOn = speaker
@@ -418,6 +455,8 @@ class AndroidWebRtcEngine(
     }
 
     private fun resetAudioManager() {
+        if (!audioConfigured) return
+        audioConfigured = false
         runCatching {
             val am = appContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
             @Suppress("DEPRECATION")

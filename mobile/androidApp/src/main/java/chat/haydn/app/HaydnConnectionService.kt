@@ -1,0 +1,464 @@
+package chat.haydn.app
+
+import android.Manifest
+import android.app.KeyguardManager
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
+import android.media.AudioAttributes
+import android.media.Ringtone
+import android.media.RingtoneManager
+import android.os.Build
+import android.os.IBinder
+import android.os.PowerManager
+import android.os.SystemClock
+import androidx.core.app.NotificationCompat
+import androidx.core.app.Person
+import androidx.core.app.ServiceCompat
+import androidx.core.content.ContextCompat
+import chat.haydn.shared.ActiveCallState
+import chat.haydn.shared.AndroidHaydnBetaController
+import chat.haydn.shared.CALL_NOT_ANSWERED
+import chat.haydn.shared.CallPhase
+import chat.haydn.shared.PlatformCrypto
+import chat.haydn.shared.StorageInitState
+import chat.haydn.shared.SyncPollingPolicy
+import chat.haydn.shared.WakeChannels
+import chat.haydn.shared.WakeUps
+import chat.haydn.shared.checkWake
+import chat.haydn.shared.wakeChannels
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.merge
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+
+internal val CallPhase.ongoing get() = this != CallPhase.IDLE && this != CallPhase.ENDED
+
+/**
+ * Checks for messages and calls while the app is not in front, rings, and keeps the microphone on during a call.
+ * Runs while "Stay connected" is on or a call is going, and stops itself otherwise.
+ */
+class HaydnConnectionService : Service() {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private var started = false
+    private var ringtone: Ringtone? = null
+    private var wakeLock: PowerManager.WakeLock? = null
+    private val keyguard by lazy { getSystemService(KeyguardManager::class.java) }
+
+    /** A call that rings while the phone is locked. Who is calling can only be read once it is unlocked. */
+    private val lockedCall = MutableStateFlow(false)
+    private var silencedAtMs = 0L
+
+    /** Locking and unlocking the phone changes how to check, so neither waits for the next turn. */
+    private val lockChanges = MutableStateFlow(0)
+    private val lockReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            lockChanges.value++
+        }
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        // Android expects this within seconds, before the account is even loaded.
+        val controller = HaydnAppControllerHolder.get(this)
+        if (!show(controller.activeCall.value, appInFront.value, lockedCall.value)) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        if (intent?.action == ACTION_HANG_UP) {
+            val call = controller.activeCall.value
+            if (call.phase.ongoing && intent.getStringExtra(EXTRA_CALL) == call.callIdHex) {
+                scope.launch { controller.endActiveCall("hangup") }
+            } else if (lockedCall.value) {
+                silencedAtMs = SystemClock.elapsedRealtime()
+                lockedCall.value = false
+            }
+        }
+        if (!started) {
+            started = true
+            ContextCompat.registerReceiver(this, lockReceiver, IntentFilter().apply {
+                addAction(Intent.ACTION_USER_PRESENT)
+                addAction(Intent.ACTION_SCREEN_OFF)
+            }, ContextCompat.RECEIVER_NOT_EXPORTED)
+            scope.launch { run(controller) }
+        }
+        return START_STICKY
+    }
+
+    override fun onDestroy() {
+        if (started) runCatching { unregisterReceiver(lockReceiver) }
+        scope.cancel()
+        stopRinging()
+        wakeLock?.takeIf { it.isHeld }?.release()
+        super.onDestroy()
+    }
+
+    private suspend fun run(controller: AndroidHaydnBetaController) {
+        // Nothing can be opened on a locked phone, for example right after it restarted.
+        while (controller.state.value.storageInitState != StorageInitState.READY) {
+            val change = lockChanges.value
+            if (!keyguard.isDeviceLocked) controller.initialize()
+            // No account yet, for example after a restart. Setting one up starts this again.
+            if (controller.state.value.storageInitState == StorageInitState.FRESH) return stopSelf()
+            if (controller.state.value.storageInitState == StorageInitState.READY) break
+            withTimeoutOrNull(60_000L) { lockChanges.first { it != change } }
+        }
+        scope.launch {
+            combine(controller.state.map { it.isOnboarded && it.stayConnected }, controller.activeCall) { on, call ->
+                on || call.phase.ongoing
+            }.distinctUntilChanged().first { !it }
+            stopSelf()
+        }
+        scope.launch {
+            // Locking the phone hides the name in a notification that is already there.
+            combine(controller.activeCall, appInFront, lockedCall, lockChanges) { call, front, locked, change -> Triple(call, front, locked) to change }
+                .distinctUntilChanged().collect { (now, _) -> show(now.first, now.second, now.third) }
+        }
+        scope.launch { appInFront.collect { if (it) lockedCall.value = false } }
+        scope.launch {
+            lockedCall.collectLatest { ringing ->
+                if (!ringing) return@collectLatest
+                try {
+                    startRinging()
+                    delay(RING_MS)
+                    lockedCall.value = false
+                } finally {
+                    stopRinging()
+                }
+            }
+        }
+        scope.launch {
+            controller.activeCall.map { it.callIdHex to it.phase }.distinctUntilChanged().collectLatest { (_, phase) ->
+                stopRinging()
+                when (phase) {
+                    CallPhase.INCOMING_RINGING -> {
+                        // Already turned away on the lock screen, which couldn't tell the caller.
+                        if (silencedAtMs > 0L && SystemClock.elapsedRealtime() - silencedAtMs < RING_MS + 15_000L) {
+                            controller.endActiveCall("hangup")
+                            return@collectLatest
+                        }
+                        startRinging()
+                        delay(RING_MS)
+                        controller.endActiveCall(CALL_NOT_ANSWERED)
+                    }
+                    CallPhase.OUTGOING_RINGING -> {
+                        // Longer than the other phone rings, so its answer decides first.
+                        delay(RING_MS + 15_000L)
+                        controller.endActiveCall(CALL_NOT_ANSWERED)
+                    }
+                    CallPhase.CONNECTING -> {
+                        // WebRTC reports no failure when the other phone sends no route at all.
+                        delay(CONNECT_MS)
+                        controller.endActiveCall("could not connect")
+                    }
+                    else -> Unit
+                }
+            }
+        }
+        // Without this the phone sleeps between two checks and calls don't come through.
+        wakeLock = getSystemService(PowerManager::class.java)
+            .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "haydn:connection").apply { acquire() }
+        withContext(Dispatchers.Default) { keepChecking(controller) }
+    }
+
+    /** The open app checks for itself, so this waits until it is closed or locked. */
+    private suspend fun keepChecking(controller: AndroidHaydnBetaController) {
+        var offline = 0
+        var channels: WakeChannels = controller.wakeChannels()
+        var upToDateAtMs = SystemClock.elapsedRealtime()
+        val seen = mutableMapOf<String, Long>()
+        while (true) {
+            appInFront.first { !it }
+            val lockChange = lockChanges.value
+            val reached = try {
+                if (keyguard.isDeviceLocked) {
+                    checkWhileLocked(controller, channels, seen, upToDateAtMs)
+                } else {
+                    lockedCall.value = false
+                    seen.clear()
+                    val startedAtMs = SystemClock.elapsedRealtime()
+                    if (controller.syncNow().isSuccess && controller.state.value.relayConnected) upToDateAtMs = startedAtMs
+                    channels = controller.wakeChannels()
+                    HaydnAlerts.postUnread(this, controller)
+                    controller.state.value.relayConnected
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                false
+            }
+            offline = if (reached) 0 else offline + 1
+            val phase = controller.activeCall.value.phase
+            val wait = SyncPollingPolicy.backgroundDelayMs(phase.ongoing || lockedCall.value, offline)
+            withTimeoutOrNull(wait) {
+                merge(
+                    controller.activeCall.filter { it.phase.ongoing && it.phase != phase },
+                    lockChanges.filter { it != lockChange },
+                ).first()
+            }
+        }
+    }
+
+    /**
+     * A locked phone can't open its keys, so it can't read what arrived. The relay only says that something did.
+     * [seen] holds, for each relay, its time up to which everything has been alerted.
+     */
+    private suspend fun checkWhileLocked(
+        controller: AndroidHaydnBetaController, channels: WakeChannels, seen: MutableMap<String, Long>, upToDateAtMs: Long,
+    ): Boolean {
+        var reached = channels.isEmpty()
+        var ringing = false
+        for ((relay, names) in channels) {
+            val report = try {
+                controller.checkWake(relay, names)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                continue
+            }
+            reached = true
+            val since = seen.getOrPut(relay) { report.now - (SystemClock.elapsedRealtime() - upToDateAtMs) }
+            val signal = WakeUps.signal(report, since, RING_MS)
+            ringing = ringing || signal.ringing
+            if (signal.message || (lockedCall.value && !signal.ringing)) HaydnAlerts.post(this)
+            // A call keeps counting as new until it stops ringing.
+            if (!signal.ringing) seen[relay] = report.now
+        }
+        if (reached) {
+            val silenced = silencedAtMs > 0L && SystemClock.elapsedRealtime() - silencedAtMs < RING_MS
+            lockedCall.value = ringing && !silenced
+        }
+        return reached
+    }
+
+    /** Shows the notification that fits [call]. Returns false if Android refuses to keep the service running. */
+    private fun show(call: ActiveCallState, appInFront: Boolean, lockedCall: Boolean): Boolean {
+        HaydnAlerts.createChannels(this)
+        val ongoing = call.phase.ongoing || lockedCall
+        val locked = keyguard.isKeyguardLocked
+        val screenOff = !getSystemService(PowerManager::class.java).isInteractive
+        val hide = (locked || screenOff) && HaydnAppControllerHolder.get(this).state.value.genericLockscreenAlerts
+        val name = if (hide) "Haydn" else call.peerName.ifBlank { "Haydn" }
+        val notification = when {
+            lockedCall && !appInFront -> ringing(ActiveCallState(), "Haydn", locked = true)
+            // The app shows its own call screen.
+            !ongoing || appInFront -> quiet(if (ongoing) "Call in progress" else "Connected")
+            call.phase == CallPhase.INCOMING_RINGING -> ringing(call, name, locked)
+            else -> inCall(call, name)
+        }
+        val id = if (ongoing && !appInFront) CALL_NOTIFICATION else CONNECTED_NOTIFICATION
+        val base = if (Build.VERSION.SDK_INT >= 34) ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE else 0
+        val media = if (Build.VERSION.SDK_INT >= 30 && call.phase.ongoing && call.phase != CallPhase.INCOMING_RINGING) {
+            (if (allowed(Manifest.permission.RECORD_AUDIO)) ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE else 0) or
+                (if (call.videoEnabled && allowed(Manifest.permission.CAMERA)) ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA else 0)
+        } else 0
+        // Android only allows adding the microphone while the app is in front. The call goes on either way.
+        return runCatching { ServiceCompat.startForeground(this, id, notification, base or media) }
+            .recoverCatching { ServiceCompat.startForeground(this, id, notification, base) }
+            .isSuccess
+    }
+
+    private fun allowed(permission: String) =
+        ContextCompat.checkSelfPermission(this, permission) == PackageManager.PERMISSION_GRANTED
+
+    private fun quiet(text: String): Notification =
+        NotificationCompat.Builder(this, HaydnAlerts.CONNECTED_CHANNEL)
+            .setSmallIcon(android.R.drawable.stat_notify_sync_noanim)
+            .setContentTitle("Haydn")
+            .setContentText(text)
+            .setContentIntent(HaydnAlerts.openApp(this))
+            .setOngoing(true)
+            .setSilent(true)
+            .build()
+
+    private fun ringing(call: ActiveCallState, name: String, locked: Boolean): Notification {
+        val builder = callBuilder(HaydnAlerts.CALL_CHANNEL)
+            .setContentText(when {
+                call.callIdHex.isEmpty() -> "Incoming call"
+                call.videoEnabled -> "Incoming video call"
+                else -> "Incoming audio call"
+            })
+            .setStyle(NotificationCompat.CallStyle.forIncomingCall(person(name), hangUp(call), answer(call)))
+        // Keeps the banner up until it is answered. Behind a lock screen it would open the app instead.
+        if (!locked) builder.setFullScreenIntent(HaydnAlerts.openApp(this), true)
+        return builder.build()
+    }
+
+    private fun inCall(call: ActiveCallState, name: String): Notification =
+        callBuilder(HaydnAlerts.CONNECTED_CHANNEL)
+            .setContentText("Call in progress")
+            .setStyle(NotificationCompat.CallStyle.forOngoingCall(person(name), hangUp(call)))
+            .build()
+
+    private fun callBuilder(channel: String) = NotificationCompat.Builder(this, channel)
+        .setSmallIcon(android.R.drawable.stat_sys_phone_call)
+        .setCategory(NotificationCompat.CATEGORY_CALL)
+        .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+        .setContentIntent(HaydnAlerts.openApp(this))
+        .setOngoing(true)
+
+    private fun person(name: String) = Person.Builder().setName(name).setImportant(true).build()
+
+    private fun hangUp(call: ActiveCallState): PendingIntent = PendingIntent.getService(
+        this, 1,
+        Intent(this, HaydnConnectionService::class.java).setAction(ACTION_HANG_UP).putExtra(EXTRA_CALL, call.callIdHex),
+        PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+    )
+
+    private fun answer(call: ActiveCallState): PendingIntent = PendingIntent.getActivity(
+        this, 2,
+        Intent(this, MainActivity::class.java).setAction(ACTION_ANSWER)
+            .putExtra(EXTRA_CALL, call.callIdHex).putExtra(EXTRA_KEY, answerKey)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP),
+        PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+    )
+
+    /** Rings with the phone's own ringtone, which follows its volume and silent mode, and lights the screen. */
+    private fun startRinging() {
+        stopRinging()
+        ringtone = runCatching {
+            RingtoneManager.getRingtone(this, RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE))?.apply {
+                audioAttributes = AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION).build()
+                isLooping = true
+                play()
+            }
+        }.getOrNull()
+        @Suppress("DEPRECATION")
+        runCatching {
+            getSystemService(PowerManager::class.java).newWakeLock(
+                PowerManager.SCREEN_BRIGHT_WAKE_LOCK or PowerManager.ACQUIRE_CAUSES_WAKEUP, "haydn:ringing",
+            ).acquire(10_000L)
+        }
+    }
+
+    private fun stopRinging() {
+        runCatching { ringtone?.stop() }
+        ringtone = null
+    }
+
+    companion object {
+        private const val CONNECTED_NOTIFICATION = 1
+        private const val CALL_NOTIFICATION = 2
+        private const val RING_MS = 45_000L
+        private const val CONNECT_MS = 45_000L
+        private const val ACTION_HANG_UP = "chat.haydn.app.HANG_UP"
+        private const val ACTION_ANSWER = "chat.haydn.app.ANSWER"
+        private const val EXTRA_CALL = "call"
+        private const val EXTRA_KEY = "key"
+
+        /** Other apps can open the main screen too. Only an intent carrying this may answer a call. */
+        private val answerKey: String by lazy { PlatformCrypto.randomBytes(16).joinToString("") { "%02x".format(it) } }
+
+        /** True while the app is open, unlocked and checking for messages itself. */
+        internal val appInFront = MutableStateFlow(false)
+
+        /** Android can refuse this while the app is closed. The 15-minute check then tries again. */
+        fun start(context: Context) {
+            runCatching {
+                ContextCompat.startForegroundService(context, Intent(context, HaydnConnectionService::class.java))
+            }
+        }
+
+        /** The call to answer if [intent] is this app's own Answer button. Empty if it was still locked away. */
+        fun answeredCall(intent: Intent?): String? = intent
+            ?.takeIf { it.action == ACTION_ANSWER && it.getStringExtra(EXTRA_KEY) == answerKey }
+            ?.getStringExtra(EXTRA_CALL)
+    }
+}
+
+/** Starts checking again after the phone restarts or the app is updated. The service stops itself if it is not wanted. */
+class HaydnStartReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent) {
+        if (intent.action == Intent.ACTION_BOOT_COMPLETED || intent.action == Intent.ACTION_MY_PACKAGE_REPLACED) {
+            HaydnConnectionService.start(context)
+        }
+    }
+}
+
+/** Notifications never name a sender or quote a message. */
+internal object HaydnAlerts {
+    const val CONNECTED_CHANNEL = "haydn_connected"
+    const val CALL_CHANNEL = "haydn_calls"
+    private const val MESSAGE_CHANNEL = "haydn_generic_alerts"
+    private const val MESSAGE_NOTIFICATION = 1001
+
+    fun createChannels(context: Context) {
+        val manager = context.getSystemService(NotificationManager::class.java) ?: return
+        manager.createNotificationChannels(listOf(
+            NotificationChannel(CONNECTED_CHANNEL, "Connection", NotificationManager.IMPORTANCE_MIN),
+            // The service plays the ringtone.
+            NotificationChannel(CALL_CHANNEL, "Incoming calls", NotificationManager.IMPORTANCE_HIGH)
+                .apply { setSound(null, null) },
+            NotificationChannel(MESSAGE_CHANNEL, "Haydn messages", NotificationManager.IMPORTANCE_DEFAULT)
+                .apply { lockscreenVisibility = NotificationCompat.VISIBILITY_PRIVATE },
+        ))
+    }
+
+    fun openApp(context: Context): PendingIntent = PendingIntent.getActivity(
+        context, 0,
+        Intent(context, MainActivity::class.java).setAction(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP),
+        PendingIntent.FLAG_IMMUTABLE,
+    )
+
+    /** Alerts about anything new, and marks it as alerted only once the notification is really up. */
+    suspend fun postUnread(context: Context, controller: AndroidHaydnBetaController) {
+        val keys = controller.peekUnnotifiedIncomingKeys()
+        // Saving can fail, for example if the phone was just locked. That must not repeat the alert.
+        if (!alerted.containsAll(keys)) {
+            if (!post(context)) return
+            alerted = keys.toSet()
+        }
+        if (keys.isNotEmpty()) controller.acknowledgeNotifiedIncomingKeys(keys)
+    }
+
+    @Volatile
+    private var alerted = emptySet<String>()
+
+    fun clearUnread(context: Context) {
+        context.getSystemService(NotificationManager::class.java)?.cancel(MESSAGE_NOTIFICATION)
+    }
+
+    fun post(context: Context): Boolean {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && ContextCompat.checkSelfPermission(
+                context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) return false
+        val manager = context.getSystemService(NotificationManager::class.java) ?: return false
+        if (!manager.areNotificationsEnabled()) return false
+        createChannels(context)
+        // The person may have turned off this kind of notification only.
+        if (manager.getNotificationChannel(MESSAGE_CHANNEL)?.importance == NotificationManager.IMPORTANCE_NONE) return false
+        manager.notify(MESSAGE_NOTIFICATION, NotificationCompat.Builder(context, MESSAGE_CHANNEL)
+            .setSmallIcon(android.R.drawable.ic_dialog_email)
+            .setContentTitle("Haydn")
+            .setContentText("You may have new messages")
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+            .setContentIntent(openApp(context))
+            .setAutoCancel(true)
+            .build())
+        return true
+    }
+}

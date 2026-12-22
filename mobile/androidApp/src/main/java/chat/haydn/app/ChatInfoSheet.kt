@@ -4,6 +4,7 @@ package chat.haydn.app
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.navigationBarsPadding
@@ -16,6 +17,7 @@ import androidx.compose.material.icons.rounded.Call
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Videocam
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -31,6 +33,7 @@ import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
+import chat.haydn.shared.DisappearingMessages
 import chat.haydn.ui.haydn.DeviceChangedCard
 import chat.haydn.ui.model.HaydnFixture
 import chat.haydn.ui.model.TrustState
@@ -44,6 +47,8 @@ internal fun ChatInfoSheet(
     onStartVideoCall: (() -> Unit)?,
     onNewChat: () -> Unit,
     onArchive: (() -> Unit)?,
+    disappearingSeconds: Int,
+    onSetDisappearing: ((Int) -> Unit)?,
 ) {
     val name = fixture.activeConversationTitle
     ModalBottomSheet(
@@ -94,6 +99,22 @@ internal fun ChatInfoSheet(
                     names.forEachIndexed { index, member ->
                         if (index > 0) SheetDivider()
                         Text(member, Modifier.padding(horizontal = 16.dp, vertical = 12.dp))
+                    }
+                }
+            }
+            if (onSetDisappearing != null) {
+                SheetGroup("Disappearing messages") {
+                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            DisappearingMessages.OPTIONS.forEach { seconds ->
+                                FilterChip(
+                                    selected = seconds == disappearingSeconds,
+                                    onClick = { onSetDisappearing(seconds) },
+                                    label = { Text(DisappearingMessages.label(seconds)) },
+                                )
+                            }
+                        }
+                        SheetHint("New messages are deleted from every phone in this chat after this time. Everyone here sees the change.")
                     }
                 }
             }

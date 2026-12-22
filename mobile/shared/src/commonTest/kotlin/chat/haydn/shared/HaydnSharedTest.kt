@@ -1163,4 +1163,15 @@ class HaydnSharedTest {
             ),
         )
     }
+
+    @Test
+    fun aUsernameIsCheckedOnEveryRelayBeforeTheOldOneIsGivenUp() = runTest {
+        fun owned(by: String) = ExactHandleLookup(handle = "ada", accountId = by, displayName = "")
+        requireUsernameFree("me", listOf("a", "b")) { null }
+        requireUsernameFree("me", listOf("a", "b")) { if (it == "a") owned("me") else error("offline") }
+        assertFailsWith<UsernameTakenException> {
+            requireUsernameFree("me", listOf("a", "b")) { if (it == "b") owned("other") else null }
+        }
+        assertFailsWith<IllegalStateException> { requireUsernameFree("me", listOf("a")) { error("offline") } }
+    }
 }

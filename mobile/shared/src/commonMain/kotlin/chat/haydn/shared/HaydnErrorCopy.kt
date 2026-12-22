@@ -25,6 +25,16 @@ object HaydnErrorCopy {
         }
     }
 
+    const val SLOW_MODE = "Slow mode is on. Wait a moment before you send again."
+    const val NO_POSTING = "You can’t post in this channel."
+
+    /** A failed Space message: the hub's own reason if it gave one. */
+    fun spaceSend(error: Throwable): String = when (error.message) {
+        SLOW_MODE -> SLOW_MODE
+        NO_POSTING -> NO_POSTING
+        else -> "Couldn’t send your message. Check your connection and try again."
+    }
+
     internal const val EMPTY_RECORDING = "This voice note is empty. Record it again."
     internal const val LONG_RECORDING = "This voice note is too large. Try a shorter recording."
     internal const val EMPTY_FILE = "This file is empty. Choose another file."

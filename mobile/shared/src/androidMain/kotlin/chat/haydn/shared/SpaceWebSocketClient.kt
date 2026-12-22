@@ -125,12 +125,23 @@ internal class SpaceWebSocketClient(
                 try {
                     // Audit H-11: reassemble RFC 6455 fragmented text messages (FIN=0 / OPCODE_CONTINUATION).
                     var fragBuf: ByteArrayOutputStream? = null
+                    var heardAtMs = android.os.SystemClock.elapsedRealtime()
+                    var pinged = false
                     while (currentCoroutineContext().isActive) {
                         val frame = try {
                             readFrame(input)
                         } catch (_: IdleReadTimeout) {
+                            // A dead network looks just like a quiet channel, so ask.
+                            val silentMs = android.os.SystemClock.elapsedRealtime() - heardAtMs
+                            if (silentMs > 60_000L) throw IOException("Space stream stopped answering")
+                            if (silentMs > 25_000L && !pinged) {
+                                sendRawFrame(output, writeLock, SpaceWsFrameCodec.OPCODE_PING, ByteArray(0))
+                                pinged = true
+                            }
                             continue
                         } ?: break
+                        heardAtMs = android.os.SystemClock.elapsedRealtime()
+                        pinged = false
 
                         when (frame.opcode) {
                             SpaceWsFrameCodec.OPCODE_TEXT -> {
@@ -262,6 +273,7 @@ internal class SpaceWebSocketClient(
                 params.serverNames = listOf(SNIHostName(host))
             }
             sslSocket.sslParameters = params
+            sslSocket.soTimeout = 5_000
             sslSocket.startHandshake()
             if (!HttpsURLConnection.getDefaultHostnameVerifier().verify(host, sslSocket.session)) {
                 throw IOException("TLS hostname verification failed for Space hub $host")

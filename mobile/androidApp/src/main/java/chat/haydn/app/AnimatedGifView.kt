@@ -28,8 +28,15 @@ import java.nio.ByteBuffer
 internal fun hasGifHeader(bytes: ByteArray): Boolean =
     bytes.size >= 6 && (bytes.decodeToString(0, 6) in setOf("GIF87a", "GIF89a"))
 
+private val PHOTO_TYPES = setOf("image/jpeg", "image/jpg", "image/png", "image/webp", "image/heic", "image/heif")
+
+/** Still images Android can draw in the chat. Anything else stays a file card. */
+internal fun isInlinePhotoType(mime: String?): Boolean = mime?.trim()?.lowercase() in PHOTO_TYPES
+
+private const val MAX_CACHED_BYTES = 24 * 1024 * 1024
+
 /** Main-thread only. Each caller gets an independent buffer, including the send path. */
-internal class GifCache(private val maxEntries: Int = 8) {
+internal class GifCache(private val maxEntries: Int = 8, private val maxBytes: Int = MAX_CACHED_BYTES) {
     private var closed = false
     private val entries = LinkedHashMap<String, ByteArray>(maxEntries, 0.75f, true)
 
@@ -42,8 +49,13 @@ internal class GifCache(private val maxEntries: Int = 8) {
             return
         }
         entries.put(key, owned)?.fill(0)
-        if (entries.size > maxEntries) entries.remove(entries.keys.first())?.fill(0)
+        while (entries.size > maxEntries || (entries.size > 1 && entries.values.sumOf { it.size } > maxBytes)) {
+            entries.remove(entries.keys.first())?.fill(0)
+        }
     }
+
+    /** Drops images whose message is gone, for example because it disappeared. */
+    fun retain(keys: Set<String>) { (entries.keys - keys).forEach(::remove) }
 
     fun remove(key: String) { entries.remove(key)?.fill(0) }
 
@@ -69,8 +81,9 @@ internal fun rememberGifCache(owner: String?): GifCache? {
     return cache
 }
 
+/** A GIF or photo sent in a chat. */
 @Composable
-internal fun AnimatedGifView(
+internal fun InlineImageView(
     controller: HaydnBetaController,
     conversation: BetaConversation,
     message: BetaMessage,
@@ -78,6 +91,7 @@ internal fun AnimatedGifView(
 ) {
     val colors = MaterialTheme.colorScheme
     val id = message.fileObjectIdHex.orEmpty()
+    val photo = !message.isGif()
     var visible by remember(message.eventIdHex) { mutableStateOf(false) }
     Box(
         Modifier.sizeIn(minWidth = 120.dp, minHeight = 120.dp, maxWidth = 240.dp, maxHeight = 240.dp)
@@ -86,7 +100,7 @@ internal fun AnimatedGifView(
             .onVisibilityChanged(minFractionVisible = 0.01f) { visible = it },
     ) {
         if (visible && cache != null) {
-            GifTile(cache, id, "Animated GIF", Modifier.matchParentSize()) {
+            GifTile(cache, id, if (photo) "Photo" else "Animated GIF", Modifier.matchParentSize(), photo = photo) {
                 controller.downloadAndDecryptMedia(
                     groupIdHex = conversation.coppiceGroupIdHex,
                     objectIdHex = id,
@@ -112,6 +126,7 @@ internal fun GifTile(
     description: String,
     modifier: Modifier,
     onPick: (() -> Unit)? = null,
+    photo: Boolean = false,
     load: suspend () -> ByteArray,
 ) = key(cache, id) {
     var attempt by remember { mutableIntStateOf(0) }
@@ -126,7 +141,7 @@ internal fun GifTile(
             val data = cached ?: load()
             pending = GifSource(data)
             ensureActive()
-            require(hasGifHeader(data))
+            require(photo || hasGifHeader(data))
             if (cached == null) cache.put(id, data.copyOf())
             source = pending
             awaitCancellation()
@@ -153,21 +168,23 @@ internal fun GifTile(
                     attempt++
                 },
                 modifier = Modifier.heightIn(min = 48.dp),
-            ) { Text("Retry GIF") }
-            frame == null -> GifLoading()
+            ) { Text(if (photo) "Retry photo" else "Retry GIF") }
+            frame == null -> GifLoading(photo)
             else -> AnimatedGifBytesView(
                 frame.bytes, if (onPick == null) description else "", Modifier.matchParentSize(),
                 onClaim = { frame.claimed = true },
                 onReady = { ready = true },
                 onFailure = { failed = true },
+                photo = photo,
             )
         }
     }
 }
 
 @Composable
-private fun GifLoading() {
-    CircularProgressIndicator(Modifier.size(24.dp).semantics { contentDescription = "Loading GIF" }, strokeWidth = 2.dp)
+private fun GifLoading(photo: Boolean = false) {
+    val label = if (photo) "Loading photo" else "Loading GIF"
+    CircularProgressIndicator(Modifier.size(24.dp).semantics { contentDescription = label }, strokeWidth = 2.dp)
 }
 
 /** Takes ownership of [bytes] at [onClaim] and wipes them after the decoder stops. */
@@ -179,12 +196,13 @@ internal fun AnimatedGifBytesView(
     onClaim: () -> Unit = {},
     onReady: () -> Unit = {},
     onFailure: () -> Unit = {},
+    photo: Boolean = false,
 ) = key(bytes) {
     val scope = rememberCoroutineScope()
     var loading by remember { mutableStateOf(true) }
     var job by remember { mutableStateOf<Job?>(null) }
     Box(modifier, contentAlignment = Alignment.Center) {
-        if (loading) GifLoading()
+        if (loading) GifLoading(photo)
         AndroidView(
             modifier = Modifier.matchParentSize(),
             factory = { context ->
@@ -197,8 +215,10 @@ internal fun AnimatedGifBytesView(
                         val drawable = withContext(Dispatchers.Default) {
                             val source = ImageDecoder.createSource(ByteBuffer.wrap(bytes))
                             ImageDecoder.decodeDrawable(source) { decoder, info, _ ->
-                                require(info.mimeType == "image/gif")
+                                require(if (photo) isInlinePhotoType(info.mimeType) else info.mimeType == "image/gif")
                                 val size = info.size
+                                // Animated images are decoded at full size, whatever sample size is set.
+                                require(size.width.toLong() * size.height <= if (photo) 64_000_000L else 16_000_000L)
                                 val longest = maxOf(size.width, size.height)
                                 if (longest > 768) decoder.setTargetSampleSize((longest + 767) / 768)
                             }

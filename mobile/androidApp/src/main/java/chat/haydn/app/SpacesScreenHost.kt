@@ -1,5 +1,7 @@
 package chat.haydn.app
 
+import androidx.compose.ui.platform.LocalContext
+import android.widget.Toast
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.lifecycle.Lifecycle
@@ -38,6 +40,19 @@ internal fun SpacesScreenHost(
     var hub by remember(appState.spaceHubUrls) {
         mutableStateOf(appState.spaceHubUrls.firstOrNull() ?: "http://127.0.0.1:8788")
     }
+    val context = LocalContext.current
+    val shown = remember { mutableMapOf<String, String>() }
+    LaunchedEffect(appState.spaces) {
+        val now = appState.spaces.associate { it.id to it.name }
+        val left = shown - now.keys
+        shown.clear()
+        shown += now
+        if (left.isNotEmpty()) {
+            // Adding or joining another Space can go on.
+            if (sheet?.page !in listOf(SpaceSheet.Add, SpaceSheet.Create, SpaceSheet.Join)) sheet = null
+            Toast.makeText(context, "You’re no longer in ${left.values.joinToString()}.", Toast.LENGTH_LONG).show()
+        }
+    }
     val space = appState.spaces.find { it.id == selected } ?: appState.spaces.firstOrNull()
     val sid = space?.id
     val request = sheet
@@ -54,23 +69,28 @@ internal fun SpacesScreenHost(
     val channel = spaces.find { it.id == sid }?.channel(channelId)
     val cid = channel?.id
     var visible by remember { mutableStateOf(false) }
+    var barMessageId by remember(sid, cid) { mutableStateOf<String?>(null) }
     val hosted = channel?.canReadHosted == true && space?.supportsHostedText(channel.id) == true
     val vault = if (channel?.kind == ChannelKind.Vault) {
         space?.vaultConversation(channel.id, appState.conversations)
     } else null
-    val feed = rememberSpacesFeed(space, channel, vault, controller, appState.meAccountIdHex, visible) {
-        sheet = SpaceSheetRequest(SpaceSheet.Message, channelId = cid, messageId = it.id)
+    val feed = rememberSpacesFeed(space, channel, vault, controller, appState.meAccountIdHex, visible) { barMessageId = it.id }
+    val messageBar = spaceMessageBar(space, cid, appState.meAccountIdHex, controller, feed, access, barMessageId,
+        dismiss = { barMessageId = null }) { id ->
+        sheet = SpaceSheetRequest(SpaceSheet.Message, channelId = cid, messageId = id)
     }
     var voiceJoinError by remember(sid) { mutableStateOf<String?>(null) }
     val joinVoice = rememberVoiceJoin(controller, space) { voiceJoinError = it }
 
-    LaunchedEffect(lifecycle, controller, sid) {
+    // Messages in an open channel arrive live. New channels, names and unread counts are checked for, sooner while
+    // the list with them is on screen, and right away when it opens.
+    LaunchedEffect(lifecycle, controller, sid, visible) {
         if (sid == null) return@LaunchedEffect
         lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
             while (isActive) {
                 controller.refreshSpaceVoice(sid)
                 controller.refreshSpacesAndDigests()
-                delay(20_000)
+                delay(if (visible) 20_000 else 5_000)
             }
         }
     }
@@ -79,6 +99,11 @@ internal fun SpacesScreenHost(
         lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
             controller.streamForegroundSpaceChannel(sid, cid)
         }
+    }
+    // A private vault is also a chat, so reading it here has to clear its unread mark there.
+    LaunchedEffect(lifecycle, controller, vault?.id, visible, (vault?.unreadCount ?: 0) > 0) {
+        if (!visible || vault == null || vault.unreadCount == 0) return@LaunchedEffect
+        lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) { controller.selectConversation(vault.id) }
     }
     HaydnSpacesScreen(
         spaces, sid, cid, feed.messages, voice,
@@ -89,7 +114,8 @@ internal fun SpacesScreenHost(
             chats = onChats, you = onYou, selectSpace = { selected = it },
             sheet = { sheet = SpaceSheetRequest(it, channelId = cid) },
             selectChannel = { channelId = it }, chatVisible = { visible = it },
-            search = feed.search, send = feed.send, channel = feed.actions,
+            search = feed.search, searchEverywhere = feed.everywhere, setSearchEverywhere = feed.setEverywhere,
+            send = feed.send, channel = feed.actions?.withBar(messageBar),
             joinVoice = joinVoice, mute = controller::toggleSpaceVoiceMute, speaker = controller::toggleSpaceVoiceSpeaker,
             leaveVoice = {
                 scope.launch {

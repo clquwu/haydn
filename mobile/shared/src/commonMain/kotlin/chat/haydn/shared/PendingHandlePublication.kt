@@ -12,6 +12,25 @@ internal fun onboardingPublications(
     return origins.map { PendingHandlePublication(handle, it, now, onboardingDisplayName = displayName) }
 }
 
+/** Someone else already has the username that was asked for. */
+class UsernameTakenException : Exception("This username is taken")
+
+/**
+ * Asks every relay who has a username, before anything is given up for it. Fails when no relay answers, so a
+ * change that cannot work never costs someone the username they have.
+ */
+internal suspend fun requireUsernameFree(
+    accountId: String,
+    origins: List<String>,
+    lookup: suspend (origin: String) -> ExactHandleLookup?,
+) {
+    val answers = origins.map { origin -> runCatching { lookup(origin) } }
+    if (answers.any { it.getOrNull()?.accountId.let { owner -> owner != null && owner != accountId } }) {
+        throw UsernameTakenException()
+    }
+    if (answers.none { it.isSuccess }) throw (answers.firstOrNull()?.exceptionOrNull() ?: IllegalStateException("No relay"))
+}
+
 /** Persisted before PUT. Older entries only authorize checking the result of a previous attempt. */
 @Serializable
 data class PendingHandlePublication(

@@ -60,6 +60,7 @@ internal fun SettingsSheet(
     onPublishHandle: (String) -> Unit,
     onUnpublishHandle: () -> Unit,
     onToggleHideIp: (Boolean) -> Unit,
+    onToggleStayConnected: (Boolean) -> Unit,
     onToggleGenericLockscreen: (Boolean) -> Unit,
     onToggleReadReceipts: (Boolean) -> Unit,
     onTogglePrivacyBanner: (Boolean) -> Unit,
@@ -140,6 +141,16 @@ internal fun SettingsSheet(
                         }
                     }
                 }
+            }
+
+            SheetGroup("Notifications") {
+                SettingSwitchRow(
+                    title = "Stay connected",
+                    subtitle = "Get calls and messages while Haydn is closed. Uses more battery.",
+                    checked = state.stayConnected,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+                    onCheckedChange = onToggleStayConnected,
+                )
             }
 
             SheetGroup("Backup & recovery") {

@@ -2,6 +2,10 @@
 
 package chat.haydn.app
 
+import kotlinx.coroutines.delay
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.foundation.relocation.bringIntoViewRequester
+import androidx.compose.foundation.relocation.BringIntoViewRequester
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.background
@@ -269,10 +273,17 @@ internal fun InlineFeedback(message: String?, isError: Boolean = false, loading:
     val colors = MaterialTheme.colorScheme
     HaydnReveal(message != null) {
         val current = rememberExitFrame(message != null, Triple(message.orEmpty(), isError, loading))
+        // The result often opens below the visible part of a sheet.
+        val view = remember { BringIntoViewRequester() }
+        LaunchedEffect(message) {
+            if (message == null) return@LaunchedEffect
+            delay(300) // Once it has its full height.
+            view.bringIntoView()
+        }
         AnimatedContent(
             targetState = current,
             transitionSpec = { motion.haydnFadeScale() },
-            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+            modifier = Modifier.bringIntoViewRequester(view).semantics { liveRegion = LiveRegionMode.Polite },
             label = "Inline feedback",
         ) { (text, error, progress) ->
             Row(

@@ -1,0 +1,45 @@
+package chat.haydn.shared
+
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertNull
+
+class DisappearingMessagesTest {
+    private val id = "ab".repeat(16)
+    private fun message(id: String, expires: Long? = null, replyTo: String? = null) = BetaMessage(
+        eventIdHex = id, fromMe = false, senderName = null, text = id, createdAtMs = 1, timeLabel = "",
+        replyToEventIdHex = replyTo, replyPreviewText = replyTo?.let { "quote" }, expiresAtMs = expires,
+    )
+
+    @Test
+    fun timerEventSurvivesEncodingAndRejectsOddValues() {
+        val event = HaydnEvent(eventIdHex = id, createdAtMs = 5, expiresAtMs = 9, kind = EventKind.DisappearingTimer(3_600))
+        assertEquals(event, HaydnEvent.decode(event.encode()))
+        for (bad in listOf(-1, 1, 59, 2_592_001)) {
+            assertFailsWith<IllegalArgumentException> { event.copy(kind = EventKind.DisappearingTimer(bad)).encode() }
+        }
+        assertEquals(listOf("Off", "1 hour", "1 day", "7 days"), DisappearingMessages.OPTIONS.map(DisappearingMessages::label))
+    }
+
+    @Test
+    fun aFastSenderClockCannotKeepAMessageLongerThanItsTimer() {
+        val hour = 3_600_000L
+        fun sentAt(ms: Long) = HaydnEvent(eventIdHex = id, createdAtMs = ms, expiresAtMs = ms + hour, kind = EventKind.Text("hi"))
+        assertEquals(100 + hour, DisappearingMessages.localDeadline(sentAt(100 + 10 * hour), nowMs = 100))
+        assertEquals(50 + hour, DisappearingMessages.localDeadline(sentAt(50), nowMs = 100))
+        assertNull(DisappearingMessages.localDeadline(HaydnEvent(eventIdHex = id, createdAtMs = 1, kind = EventKind.Text("hi")), 100))
+    }
+
+    @Test
+    fun expiryRemovesTheMessageAndQuotesOfItOnly() {
+        val chat = BetaConversation("c", "c", "Ada", "ada", messages = listOf(
+            message("gone", expires = 10), message("later", expires = 11),
+            message("quotesGone", replyTo = "gone"), message("quotesLater", replyTo = "later"),
+        ))
+        assertNull(chat.withoutExpired(9))
+        val left = chat.withoutExpired(10)!!.messages
+        assertEquals(listOf("later", "quotesGone", "quotesLater"), left.map { it.eventIdHex })
+        assertEquals(listOf(null, null, "quote"), left.map { it.replyPreviewText })
+    }
+}

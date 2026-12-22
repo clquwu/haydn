@@ -68,7 +68,7 @@ internal fun NetworkPrivacySheet(state: HaydnAppState, controller: HaydnBetaCont
             keyboardOptions = addressKeyboard, isError = input.invalidProxy,
             placeholder = { Text("127.0.0.1:9050") },
             supportingText = {
-                Text(if (input.invalidProxy) "Enter a host and port, like 127.0.0.1:9050." else "For Tor or Orbot, use host:port.")
+                Text(if (input.invalidProxy) "Enter a host and port, like 127.0.0.1:9050." else "For Tor or Orbot, use host:port. Calls and voice channels don’t use it.")
             },
         )
         SheetTextField(

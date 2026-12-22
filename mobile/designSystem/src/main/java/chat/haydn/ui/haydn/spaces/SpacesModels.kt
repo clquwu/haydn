@@ -1,5 +1,7 @@
 package chat.haydn.ui.haydn.spaces
 
+import chat.haydn.ui.haydn.MessageBarActions
+
 enum class ChannelKind { Public, Members, Vault, Stage }
 
 enum class ChannelSection(val title: String) {
@@ -20,7 +22,11 @@ data class SpaceMessage(
     val deleted: Boolean = false,
     val pinned: Boolean = false,
     val reactions: List<Pair<String, Int>> = emptyList(),
+    /** Where a search of the whole Space found this. Null for messages of the open channel. */
+    val foundIn: SpaceChannelRef? = null,
 )
+
+data class SpaceChannelRef(val id: String, val name: String)
 
 data class Listener(val name: String, val muted: Boolean = false)
 
@@ -92,7 +98,11 @@ class ChannelActions(
     val replyingTo: String?,
     val cancelReply: () -> Unit,
     val reply: ((SpaceMessage) -> Unit)? = null,
-)
+    /** The bar on the held message, once [openMessage] has chosen one. */
+    val messageBar: MessageBarActions? = null,
+) {
+    fun withBar(bar: MessageBarActions?) = ChannelActions(openMessage, react, loadOlder, replyingTo, cancelReply, reply, bar)
+}
 
 class SpacesActions(
     val chats: () -> Unit,
@@ -109,4 +119,7 @@ class SpacesActions(
     val leaveVoice: () -> Unit = {},
     val channel: ChannelActions? = null,
     val canManageChannels: Boolean = false,
+    /** Whether search covers the whole Space. Null when there is only one channel to search. */
+    val searchEverywhere: Boolean? = null,
+    val setSearchEverywhere: (Boolean) -> Unit = {},
 )

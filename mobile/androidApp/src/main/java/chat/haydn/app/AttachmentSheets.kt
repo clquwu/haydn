@@ -29,14 +29,11 @@ import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Stop
-import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -50,7 +47,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 import chat.haydn.shared.VoiceDraftState
 import chat.haydn.ui.haydn.HaydnReveal
-import chat.haydn.ui.haydn.VoiceNoteState
+import chat.haydn.ui.haydn.quickReactions
 
 /** Accessible tap-to-record voice note bar (no hold required). */
 @Composable
@@ -187,7 +184,7 @@ internal fun QuickReactions(enabled: Boolean = true, onReact: (String) -> Unit) 
             Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(4.dp),
             horizontalArrangement = Arrangement.SpaceEvenly,
         ) {
-            listOf("👍", "❤️", "😂", "😮", "😢", "🙏").forEach { emoji ->
+            quickReactions.forEach { emoji ->
                 Box(
                     Modifier.clip(CircleShape)
                         .clickable(enabled = enabled, role = Role.Button, onClickLabel = "React") { onReact(emoji) }
@@ -197,67 +194,6 @@ internal fun QuickReactions(enabled: Boolean = true, onReact: (String) -> Unit) 
                     Text(emoji, style = MaterialTheme.typography.titleLarge)
                 }
             }
-        }
-    }
-}
-
-@Composable
-fun MessageActionsSheet(
-    canSend: Boolean = true,
-    hasVoiceNote: Boolean,
-    hasFileAttachment: Boolean = false,
-    onDismiss: () -> Unit,
-    onPlayVoiceNote: (() -> Unit)?,
-    onSaveFile: (() -> Unit)? = null,
-    onReply: () -> Unit,
-    onReact: (String) -> Unit,
-    onHideHere: () -> Unit,
-    voiceState: VoiceNoteState = VoiceNoteState.Idle,
-) {
-    ModalBottomSheet(onDismissRequest = onDismiss) {
-        Column(
-            modifier = Modifier.fillMaxWidth().navigationBarsPadding().verticalScroll(rememberScrollState())
-                .padding(horizontal = 16.dp, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            if (canSend) QuickReactions { emoji ->
-                onReact(emoji)
-                onDismiss()
-            }
-            if (hasVoiceNote && onPlayVoiceNote != null) {
-                Button(
-                    onClick = { onPlayVoiceNote(); onDismiss() },
-                    enabled = voiceState != VoiceNoteState.Loading,
-                    modifier = SheetControl,
-                ) {
-                    Icon(if (voiceState == VoiceNoteState.Playing) Icons.Rounded.Pause else Icons.Rounded.PlayArrow, null)
-                    Spacer(Modifier.width(8.dp))
-                    Text(voiceState.actionLabel)
-                }
-            }
-            if (hasFileAttachment && onSaveFile != null) {
-                Button(
-                    onClick = { onSaveFile(); onDismiss() },
-                    modifier = SheetControl,
-                ) {
-                    Text("Save file")
-                }
-            }
-            if (canSend) {
-                FilledTonalButton(
-                    onClick = { onReply(); onDismiss() },
-                    modifier = SheetControl,
-                ) {
-                    Text("Reply to message")
-                }
-            }
-            OutlinedButton(
-                onClick = { onHideHere(); onDismiss() },
-                modifier = SheetControl,
-            ) {
-                Text("Hide on this phone")
-            }
-            Spacer(Modifier.height(16.dp))
         }
     }
 }

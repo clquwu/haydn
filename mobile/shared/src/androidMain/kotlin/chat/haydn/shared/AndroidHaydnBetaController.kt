@@ -3,6 +3,7 @@ package chat.haydn.shared
 import android.content.Context
 import android.os.Build
 import android.util.Base64
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -56,6 +57,12 @@ import java.util.Locale
  */
 internal const val ANDROID_MAX_DRAFTS_PER_CHAT = 256
 internal const val ANDROID_OUTBOX_RETIRE_THRESHOLD = 32
+internal const val MAX_CLOCK_DIFFERENCE_SECS = 300L
+private const val TRENDING_GIFS_LIFE_MS = 10L * 60 * 1000
+internal const val INVITE_LIFE_MS = 24L * 60 * 60 * 1000
+
+/** As long as Coppice keeps the slot anyway, so a member who is away for days needs only one. */
+internal const val GROUP_INVITE_LIFE_MS = 6L * INVITE_LIFE_MS
 internal const val ANDROID_MAX_OUTBOX_BYTES = 4 * 1024 * 1024
 
 internal class MalformedMailboxFrameException(message: String, cause: Throwable? = null) : Exception(message, cause)
@@ -70,6 +77,7 @@ class AndroidHaydnBetaController(
     internal val stateStore = AndroidEncryptedStateStore(appContext)
     internal val p0Engine = AndroidCoppiceEngine(appContext)
     internal val callSm = CallStateMachine()
+    internal val groupCall = GroupCallPeers()
     internal val webRtcEngine: AndroidWebRtcEngine by lazy {
         AndroidWebRtcEngine(
             appContext = appContext,
@@ -117,9 +125,11 @@ class AndroidHaydnBetaController(
                 }
                 _activeCall.value = connected
             },
-            onPeerDisconnected = { callIdHex, _, reason ->
+            onPeerDisconnected = { callIdHex, peerKey, reason ->
                 val cur = synchronized(callSm) { callSm.state }
-                if (cur.callIdHex == callIdHex && !cur.isGroupCall) {
+                if (cur.callIdHex == callIdHex && cur.isGroupCall) {
+                    controllerScope.launch { serializedTx { groupCallPeerLeft(callIdHex, peerKey) } }
+                } else if (cur.callIdHex == callIdHex) {
                     synchronized(callSm) {
                         callSm.endCall(reason)
                         _activeCall.value = callSm.resetToIdle()
@@ -151,7 +161,13 @@ class AndroidHaydnBetaController(
             txMutex.withLock { block() }
         }
 
+    /** One sync at a time. Always taken before [txMutex], never while holding it. */
+    internal val syncMutex = Mutex()
+
     internal var bundle: PersistedBetaBundle = PersistedBetaBundle()
+    /** Only touched inside [serializedTx]. The next sync saves them. */
+    internal val unsavedMissedCalls = mutableListOf<Pair<String, BetaMessage>>()
+    internal val browserSessions = mutableMapOf<String, BrowserSession>()
     internal val _state = MutableStateFlow(HaydnAppState())
     override val state: StateFlow<HaydnAppState> = _state.asStateFlow()
 
@@ -175,6 +191,7 @@ class AndroidHaydnBetaController(
     internal var cachedAccount: CoppiceAccount? = null
     internal val cachedKeyStores = mutableMapOf<String, CoppiceKeyStore>()
     internal var lastFullHousekeepingAtMs: Long = 0L
+    internal var nextSpaceRestoreMs: Long = 0L
 
     /**
      * Content-addressed LRU cache for standalone `verifyStatementJsonAndMeta` (when `previousJson == null`).
@@ -240,7 +257,13 @@ class AndroidHaydnBetaController(
         cachedKeyStores.clear()
     }
 
-    internal fun closeCachedAccount() {
+    /** Searching and copying a Space sign requests outside the transaction lock, and the account has one user at a time. */
+    private val accountLock = Any()
+
+    /** What the newest backup chunk holds, so adding to it needs no download. */
+    @Volatile internal var lastArchiveChunk: Pair<String, List<ArchivedTextMessage>>? = null
+
+    internal fun closeCachedAccount(): Unit = synchronized(accountLock) {
         val acct = cachedAccount
         cachedAccount = null
         cachedAccountNs = null
@@ -325,7 +348,8 @@ class AndroidHaydnBetaController(
     }
 
     internal fun buildUiStateFromBundle(b: PersistedBetaBundle): HaydnAppState {
-        val mergedConvos = b.appState.conversations.map { chat ->
+        val nowMs = PlatformCrypto.nowEpochMillis()
+        val mergedConvos = b.appState.conversations.filterNot { it.groupOnly }.map { chat ->
             val chatReactions = b.reactionIndex[chat.id]
             val older = hydratedOlderMessages[chat.id]
             val hasOlder = hasOlderMessagesLocked(chat.id, b, chat)
@@ -343,9 +367,15 @@ class AndroidHaydnBetaController(
                 val recentWithReactions = chat.messages.map { applyReactionOverlay(it, chatReactions) }
                 (filteredOlder + recentWithReactions).sortedBy { it.createdAtMs }
             }
-            chat.copy(messages = baseMsgs, hasOlderMessages = hasOlder)
+            // Never show an expired message, even before the next sync deletes it.
+            val shown = chat.copy(messages = baseMsgs, hasOlderMessages = hasOlder)
+            shown.withoutExpired(nowMs) ?: shown
         }
-        return b.appState.copy(conversations = mergedConvos)
+        return b.appState.copy(
+            conversations = mergedConvos,
+            connectingMembers = b.groupIntroductions.isNotEmpty() ||
+                b.appState.conversations.any { it.groupOnly && !it.isReadOnlyArchive && !it.isLocalCoppiceBacked },
+        )
     }
 
     internal fun publishUiState(b: PersistedBetaBundle = bundle) {
@@ -402,17 +432,21 @@ class AndroidHaydnBetaController(
         if (existing != null && cachedRelayUrls == urls && cachedRelaySocks5 == socks && cachedRelayOhttp == ohttp) {
             return existing
         }
-        val created = HttpRelayClient(
-            operatorUrls = urls,
-            socks5ProxyAddress = socks,
-            ohttpGatewayUrl = ohttp,
-        )
+        val created = relayClientFor(urls)
         cachedRelayUrls = urls
         cachedRelaySocks5 = socks
         cachedRelayOhttp = ohttp
         cachedRelayClient = created
         return created
     }
+
+    /** A client for [urls] with the same proxy and gateway as every other request, routed through each other or [through]. */
+    internal fun relayClientFor(urls: List<String>, through: List<String> = urls) = HttpRelayClient(
+        operatorUrls = urls,
+        socks5ProxyAddress = bundle.appState.socks5ProxyAddress,
+        ohttpGatewayUrl = bundle.appState.ohttpGatewayUrl,
+        routingUrls = through,
+    )
 
     /**
      * Origin-scoped `RequestProof.target` matching `services/haydn-relay::origin_scoped_target`
@@ -954,7 +988,7 @@ class AndroidHaydnBetaController(
                     extraKnownStatements = listOf(cachedStmt),
                     requireAllDestinations = newRequireAll,
                 )
-                val newRelay = HttpRelayClient(cleaned)
+                val newRelay = relayClientFor(cleaned)
                 val verifyRes = newRelay.fetchAccountStatementsFromChecked(
                     accountIdHex = me,
                     fromRevision = cachedInfo.revision + 1L,
@@ -1078,6 +1112,7 @@ class AndroidHaydnBetaController(
         genericLockscreenAlerts: Boolean?,
         readReceiptsEnabled: Boolean?,
         showChatPrivacyBanner: Boolean?,
+        stayConnected: Boolean?,
     ) {
         val mustDropDirectVoice = serializedTx {
             val cur = bundle.appState
@@ -1089,6 +1124,7 @@ class AndroidHaydnBetaController(
                         genericLockscreenAlerts = genericLockscreenAlerts ?: cur.genericLockscreenAlerts,
                         readReceiptsEnabled = readReceiptsEnabled ?: cur.readReceiptsEnabled,
                         showChatPrivacyBanner = showChatPrivacyBanner ?: cur.showChatPrivacyBanner,
+                        stayConnected = stayConnected ?: cur.stayConnected,
                     ),
                 ),
             )
@@ -1102,69 +1138,71 @@ class AndroidHaydnBetaController(
 
     // --- Single-Use Private Invitations (Coppice NTRU-Sealed + Falcon Proof Authenticated — Audit C-01) ---
 
-    override suspend fun generateSingleUseInvite(): Result<Pair<String, String>> = serializedTx {
-        runCatching {
-            val app = bundle.appState
-            require(app.isOnboarded) { "Set up your account first." }
-            val token = PlatformCrypto.randomBytes(16).toHexLower()
-            val expires = PlatformCrypto.nowEpochMillis() + 24L * 60 * 60 * 1000
+    override suspend fun generateSingleUseInvite(): Result<Pair<String, String>> = serializedTx { runCatching { createInvite() } }
 
-            // Audit R2-C01, R2-M01, R5-M10: prepare offer, record its true SDK `offer.expires` AND persist
-            // `PublishedInviteOfferMeta` BEFORE calling relay `createInvite` so an interrupted crash never orphans a live slot!
-            val prepared = prepareIntroductionOffer()
-            val preMeta = PublishedInviteOfferMeta(
-                token = token,
-                offerSha256 = prepared.offerSha256,
-                slot = prepared.slot,
-                offerIdHex = prepared.offerIdHex,
-                originOperatorUrl = "",
-                sdkOfferExpiresSecs = prepared.sdkExpiresSecs,
-                expiresAtMs = expires,
-            )
-            commitBundle(
-                bundle.copy(
-                    publishedInviteOffers = bundle.publishedInviteOffers + (token to preMeta),
-                ),
-            )
+    /** With [forGroupMember], the invite is for that account only and stays off the screen. */
+    internal suspend fun createInvite(forGroupMember: String = ""): Pair<String, String> {
+        val app = bundle.appState
+        require(app.isOnboarded) { "Set up your account first." }
+        val token = PlatformCrypto.randomBytes(16).toHexLower()
+        val expires = PlatformCrypto.nowEpochMillis() + if (forGroupMember.isEmpty()) INVITE_LIFE_MS else GROUP_INVITE_LIFE_MS
 
-            // Metadata reduction: keep creator_display_name off the relay (carried only in client-side URL #n= fragment).
-            val bodyObj = JSONObject()
-                .put("token", token)
-                .put("creator_account", app.meAccountIdHex)
-                .put("creator_display_name", "")
-                .put("creator_offer_json", prepared.offerJson)
-                .put("expires_at_ms", expires)
-            val bodyBytes = bodyObj.toString().toByteArray(Charsets.UTF_8)
-            val originOp = try {
-                relayClient().createInvite(bodyBytes, proofSigner("POST", "/v1/invites", bodyBytes))
-            } catch (t: Throwable) {
-                // Roll back pre-persisted unpublished mapping cleanly if relay creation failed
-                runCatching {
-                    commitBundle(bundle.copy(publishedInviteOffers = bundle.publishedInviteOffers - token))
-                }
-                throw t
+        // Audit R2-C01, R2-M01, R5-M10: prepare offer, record its true SDK `offer.expires` AND persist
+        // `PublishedInviteOfferMeta` BEFORE calling relay `createInvite` so an interrupted crash never orphans a live slot!
+        val prepared = prepareIntroductionOffer()
+        val preMeta = PublishedInviteOfferMeta(
+            token = token,
+            offerSha256 = prepared.offerSha256,
+            slot = prepared.slot,
+            offerIdHex = prepared.offerIdHex,
+            originOperatorUrl = "",
+            sdkOfferExpiresSecs = prepared.sdkExpiresSecs,
+            expiresAtMs = expires,
+            forGroupMember = forGroupMember,
+        )
+        commitBundle(
+            bundle.copy(
+                publishedInviteOffers = bundle.publishedInviteOffers + (token to preMeta),
+            ),
+        )
+
+        // Metadata reduction: keep creator_display_name off the relay (carried only in client-side URL #n= fragment).
+        val bodyObj = JSONObject()
+            .put("token", token)
+            .put("creator_account", app.meAccountIdHex)
+            .put("creator_display_name", "")
+            .put("creator_offer_json", prepared.offerJson)
+            .put("expires_at_ms", expires)
+        val bodyBytes = bodyObj.toString().toByteArray(Charsets.UTF_8)
+        val originOp = try {
+            relayClient().createInvite(bodyBytes, proofSigner("POST", "/v1/invites", bodyBytes))
+        } catch (t: Throwable) {
+            // Roll back pre-persisted unpublished mapping cleanly if relay creation failed
+            runCatching {
+                commitBundle(bundle.copy(publishedInviteOffers = bundle.publishedInviteOffers - token))
             }
-            markIntroductionOfferPublished(prepared.slot, prepared.offerIdHex)
-
-            val base = originOp.trimEnd('/')
-            val encodedOrigin = java.net.URLEncoder.encode(base, "UTF-8")
-            val nameFrag = SealedIntroCrypto.encodeFragmentName(app.meName)
-            // Audit R2-C01 + Metadata reduction: bind creator root (#a=), offer commitment (#o=), client-only display name (#n=), and pinned relay (?r=).
-            val link = "haydn://invite/$token?r=$encodedOrigin#a=${app.meAccountIdHex}&o=${prepared.offerSha256}&n=$nameFrag"
-            val offerMeta = preMeta.copy(originOperatorUrl = originOp)
-            commitBundle(
-                bundle.copy(
-                    publishedInviteOffers = bundle.publishedInviteOffers + (token to offerMeta),
-                    appState = bundle.appState.copy(
-                        activeInviteCode = token,
-                        activeInviteLink = link,
-                        lastSyncLabel = "One-time invite ready (expires in 24 hours)",
-                        lastError = null,
-                    ),
-                ),
-            )
-            token to link
+            throw t
         }
+        markIntroductionOfferPublished(prepared.slot, prepared.offerIdHex)
+
+        val base = originOp.trimEnd('/')
+        val encodedOrigin = java.net.URLEncoder.encode(base, "UTF-8")
+        val nameFrag = SealedIntroCrypto.encodeFragmentName(app.meName)
+        // Audit R2-C01 + Metadata reduction: bind creator root (#a=), offer commitment (#o=), client-only display name (#n=), and pinned relay (?r=).
+        val link = "haydn://invite/$token?r=$encodedOrigin#a=${app.meAccountIdHex}&o=${prepared.offerSha256}&n=$nameFrag"
+        val offerMeta = preMeta.copy(originOperatorUrl = originOp)
+        commitBundle(
+            bundle.copy(
+                publishedInviteOffers = bundle.publishedInviteOffers + (token to offerMeta),
+                appState = if (forGroupMember.isNotEmpty()) bundle.appState else bundle.appState.copy(
+                    activeInviteCode = token,
+                    activeInviteLink = link,
+                    lastSyncLabel = "One-time invite ready (expires in 24 hours)",
+                    lastError = null,
+                ),
+            ),
+        )
+        return token to link
     }
 
     override suspend fun previewInvite(token: String): Result<InvitePreview?> = serializedTx {
@@ -1209,6 +1247,7 @@ class AndroidHaydnBetaController(
         expectedCreatorAccount: String,
         expectedOfferSha256: String,
         strictOriginUrl: String? = null,
+        groupOnly: Boolean = false,
     ): Boolean {
         val app = bundle.appState
         val trimmed = introText.trim().truncateUtf8Bytes(HaydnConstants.MAX_INTRO_TEXT_BYTES)
@@ -1248,6 +1287,19 @@ class AndroidHaydnBetaController(
         val nowSecs = PlatformCrypto.nowEpochMillis() / 1000L
         val boundedExpires = minOf(offerExpiresSecs, inviteExpiresSecs, nowSecs + 7L * 24 * 3600L)
         require(boundedExpires > nowSecs) { "This invitation has expired." }
+        // Coppice refuses an invite made even one second in the future, but two phones' clocks always differ a little.
+        val issuedSecs = offerObj.optLong("issued", 0L)
+        if (issuedSecs > nowSecs) {
+            require(issuedSecs - nowSecs <= MAX_CLOCK_DIFFERENCE_SECS) { "Check the date and time on this phone, then try again." }
+            val held = HeldInviteRequest(token, trimmed, expectedCreatorAccount, expectedOfferSha256, strictOriginUrl, groupOnly, issuedSecs, preview.expiresAtMs)
+            commitBundle(
+                bundle.copy(
+                    heldInviteRequests = bundle.heldInviteRequests + (token to held),
+                    appState = if (groupOnly) bundle.appState else bundle.appState.copy(lastSyncLabel = "Sending your request…", lastError = null),
+                ),
+            )
+            return true
+        }
 
         // Audit R7-M05: advance IntroductionInbox's persistent peer checkpoint before sealing!
         ensureIntroductionPeerCheckpointUpToDate(preview.creatorAccount, creatorStmt)
@@ -1288,6 +1340,7 @@ class AndroidHaydnBetaController(
             joinerDisplayName = "",
             submitted = existingPending?.submitted == true,
             expiresAtMs = resolvedExpiry,
+            groupOnly = groupOnly,
         )
         commitBundle(bundle.copy(pendingOutgoingInvites = bundle.pendingOutgoingInvites + (token to prePinned)))
 
@@ -1310,7 +1363,7 @@ class AndroidHaydnBetaController(
                     pendingOutgoingInvites = bundle.pendingOutgoingInvites + (
                         token to prePinned.copy(originOperatorUrl = originOp, submitted = true)
                     ),
-                    appState = bundle.appState.copy(
+                    appState = if (groupOnly) bundle.appState else bundle.appState.copy(
                         lastSyncLabel = "Waiting for ${preview.creatorDisplayName} to accept",
                         lastError = null,
                     ),
@@ -1347,144 +1400,154 @@ class AndroidHaydnBetaController(
     }
 
     override suspend fun acceptContactRequest(request: PendingInviteRequest): Result<String> =
-        serializedTx {
-            runCatching {
-                // Audit R5-H06: if a durable PendingOwnerDecision already exists for this invite token, replay it
-                // instead of creating a duplicate owner group!
-                val decisionKey = "invite:${request.token}"
-                val existingPending = bundle.pendingOwnerDecisions[decisionKey]
-                if (existingPending != null) {
-                    return@runCatching when (val res = replayPendingOwnerDecision(existingPending)) {
-                        is DecisionReplayResult.Published -> res.groupIdHex
-                        is DecisionReplayResult.TerminalFailed -> error(res.reason)
-                    }
-                }
-                // Audit R2-H01: resolve sender root, intro text, offer commitment & receipt EXCLUSIVELY
-                // from locally persisted immutable VerifiedIntroductionRecord!
-                val verified = bundle.verifiedIntroductions[request.token]
-                    ?: error("Cannot accept unverified invitation. Sync and verify sealed introduction first.")
-                val groupId = createDirectDmAsOwner(
-                    peerAccount = verified.senderAccount,
-                    peerDisplayName = verified.senderDisplayName,
-                    introText = verified.introText,
-                    originOperatorUrl = verified.originOperatorUrl,
-                    allowInheritVerified = true,
-                    decisionBindContext = InviteDecisionBindContext(
-                        token = verified.token,
-                        offerSha256 = verified.offerSha256,
-                        introReceiptHex = verified.receiptHex,
-                    ),
-                    handleRequestId = null,
-                    pendingDecisionMeta = PendingOwnerDecisionMeta(
-                        key = decisionKey,
-                        isHandleFlow = false,
-                        inviteToken = verified.token,
-                        handleReqId = 0L,
-                    ),
-                    publishDecision = { decisionPayload ->
-                        val target = "/v1/invites/${verified.token}/decision"
-                        val bodyBytes = JSONObject()
-                            .put("accept", true)
-                            .put("decision_payload", decisionPayload)
-                            .toString()
-                            .toByteArray(Charsets.UTF_8)
-                        relayClient().decideInvite(
-                            verified.token,
-                            bodyBytes,
-                            proofSigner("POST", target, bodyBytes),
-                            strictOperatorUrl = verified.originOperatorUrl.ifEmpty { null },
-                        )
-                    },
-                    onCommitted = { b ->
-                        b.copy(
-                            // Audit Codex R11-M05: clear exact invite notification key atomically on acceptance!
-                            unnotifiedIncomingKeys = b.unnotifiedIncomingKeys.filterNot { it == "inv|${verified.token}" },
-                            appState = b.appState.copy(
-                                pendingRequests = b.appState.pendingRequests.filterNot { it.token == verified.token },
-                            ),
-                        )
-                    },
-                )
-                // Audit R3-H04 / R4-M12 / R5-M10: persist durable slot retirement with true SDK expiry & receipt!
-                val pubMeta = bundle.publishedInviteOffers[verified.token]
-                val retireEntry = if (verified.offerSlot != null && !verified.offerIdHex.isNullOrEmpty()) {
-                    PendingIntroSlotRetirement(
-                        slot = verified.offerSlot,
-                        offerIdHex = verified.offerIdHex,
-                        receiptHex = verified.receiptHex,
-                        sdkOfferExpiresSecs = maxOf(verified.sdkOfferExpiresSecs, pubMeta?.sdkOfferExpiresSecs ?: 0L),
-                        expiresAtMs = pubMeta?.expiresAtMs ?: 0L,
-                    )
-                } else null
-                val retiredOk = retireEntry != null &&
-                    retireAndAcknowledgeIntroductionSlot(retireEntry.slot, retireEntry.offerIdHex, retireEntry.receiptHex)
-                val nextRetirements = if (retireEntry != null && !retiredOk) {
-                    (bundle.pendingSlotRetirements + retireEntry).distinctBy { it.slot to it.offerIdHex }
-                } else {
-                    bundle.pendingSlotRetirements
-                }
-                commitBundle(
-                    bundle.copy(
-                        verifiedIntroductions = bundle.verifiedIntroductions - verified.token,
-                        publishedInviteOffers = bundle.publishedInviteOffers - verified.token,
-                        pendingSlotRetirements = nextRetirements,
-                    ),
-                )
-                groupId
-            }
-        }
+        serializedTx { runCatching { acceptInviteRequest(request.token) } }
 
-    override suspend fun declineContactRequest(token: String): Result<Unit> = serializedTx {
-        runCatching {
-            val cleanToken = parseInviteLinkPins(token, requirePins = false).token
-            val verified = bundle.verifiedIntroductions[cleanToken]
-            val pubMeta = bundle.publishedInviteOffers[cleanToken]
-            val originOp = (verified?.originOperatorUrl ?: pubMeta?.originOperatorUrl).orEmpty()
-            val target = "/v1/invites/$cleanToken/decision"
-            val bodyBytes = JSONObject()
-                .put("accept", false)
-                .put("decision_payload", JSONObject.NULL)
-                .toString()
-                .toByteArray(Charsets.UTF_8)
-            relayClient().decideInvite(
-                cleanToken,
-                bodyBytes,
-                proofSigner("POST", target, bodyBytes),
-                strictOperatorUrl = originOp.ifEmpty { null },
-            )
-            val slot = verified?.offerSlot ?: pubMeta?.slot
-            val offerId = verified?.offerIdHex ?: pubMeta?.offerIdHex
-            val retireEntry = if (slot != null && !offerId.isNullOrEmpty()) {
-                PendingIntroSlotRetirement(
-                    slot = slot,
-                    offerIdHex = offerId,
-                    receiptHex = verified?.receiptHex,
-                    sdkOfferExpiresSecs = maxOf(verified?.sdkOfferExpiresSecs ?: 0L, pubMeta?.sdkOfferExpiresSecs ?: 0L),
-                    expiresAtMs = pubMeta?.expiresAtMs ?: 0L,
-                )
-            } else null
-            val retiredOk = retireEntry != null &&
-                retireAndAcknowledgeIntroductionSlot(retireEntry.slot, retireEntry.offerIdHex, retireEntry.receiptHex)
-            val nextRetirements = if (retireEntry != null && !retiredOk) {
-                (bundle.pendingSlotRetirements + retireEntry).distinctBy { it.slot to it.offerIdHex }
-            } else {
-                bundle.pendingSlotRetirements
+    internal suspend fun acceptInviteRequest(token: String): String {
+        // Audit R5-H06: if a durable PendingOwnerDecision already exists for this invite token, replay it
+        // instead of creating a duplicate owner group!
+        val decisionKey = "invite:$token"
+        val existingPending = bundle.pendingOwnerDecisions[decisionKey]
+        if (existingPending != null) {
+            return when (val res = replayPendingOwnerDecision(existingPending)) {
+                is DecisionReplayResult.Published -> res.groupIdHex
+                is DecisionReplayResult.TerminalFailed -> error(res.reason)
             }
-            val declineKey = "invite:$cleanToken"
-            commitBundle(
-                bundle.copy(
-                    verifiedIntroductions = bundle.verifiedIntroductions - cleanToken,
-                    publishedInviteOffers = bundle.publishedInviteOffers - cleanToken,
-                    pendingGroupRegistrations = bundle.pendingGroupRegistrations - declineKey,
-                    pendingSlotRetirements = nextRetirements,
-                    unnotifiedIncomingKeys = bundle.unnotifiedIncomingKeys.filterNot { it == "inv|$cleanToken" },
-                    appState = bundle.appState.copy(
-                        pendingRequests = bundle.appState.pendingRequests.filterNot { it.token == cleanToken },
-                        lastSyncLabel = "Request declined",
-                    ),
-                ),
-            )
         }
+        // Audit R2-H01: resolve sender root, intro text, offer commitment & receipt EXCLUSIVELY
+        // from locally persisted immutable VerifiedIntroductionRecord!
+        val verified = bundle.verifiedIntroductions[token]
+            ?: error("Cannot accept unverified invitation. Sync and verify sealed introduction first.")
+        val groupOnly = bundle.publishedInviteOffers[token]?.forGroupMember.orEmpty().isNotEmpty()
+        val activeBefore = bundle.appState.activeConversationId
+        val groupId = createDirectDmAsOwner(
+            peerAccount = verified.senderAccount,
+            peerDisplayName = verified.senderDisplayName,
+            introText = verified.introText,
+            originOperatorUrl = verified.originOperatorUrl,
+            allowInheritVerified = true,
+            decisionBindContext = InviteDecisionBindContext(
+                token = verified.token,
+                offerSha256 = verified.offerSha256,
+                introReceiptHex = verified.receiptHex,
+            ),
+            handleRequestId = null,
+            pendingDecisionMeta = PendingOwnerDecisionMeta(
+                key = decisionKey,
+                isHandleFlow = false,
+                inviteToken = verified.token,
+                handleReqId = 0L,
+            ),
+            publishDecision = { decisionPayload ->
+                val target = "/v1/invites/${verified.token}/decision"
+                val bodyBytes = JSONObject()
+                    .put("accept", true)
+                    .put("decision_payload", decisionPayload)
+                    .toString()
+                    .toByteArray(Charsets.UTF_8)
+                relayClient().decideInvite(
+                    verified.token,
+                    bodyBytes,
+                    proofSigner("POST", target, bodyBytes),
+                    strictOperatorUrl = verified.originOperatorUrl.ifEmpty { null },
+                )
+            },
+            onCommitted = { b ->
+                b.copy(
+                    // Audit Codex R11-M05: clear exact invite notification key atomically on acceptance!
+                    unnotifiedIncomingKeys = b.unnotifiedIncomingKeys.filterNot { it == "inv|${verified.token}" },
+                    appState = b.appState.copy(
+                        // Connecting a group member in the background says nothing about the open chat.
+                        realCoppiceEncryptionActive = if (groupOnly) bundle.appState.realCoppiceEncryptionActive else b.appState.realCoppiceEncryptionActive,
+                        lastSyncLabel = if (groupOnly) bundle.appState.lastSyncLabel else b.appState.lastSyncLabel,
+                        pendingRequests = b.appState.pendingRequests.filterNot { it.token == verified.token },
+                        activeConversationId = if (groupOnly) activeBefore else b.appState.activeConversationId,
+                        conversations = if (!groupOnly) b.appState.conversations else b.appState.conversations.map {
+                            if (it.id != b.appState.activeConversationId) it
+                            else it.copy(groupOnly = true, unreadCount = 0, messages = emptyList())
+                        },
+                    ),
+                )
+            },
+        )
+        // Audit R3-H04 / R4-M12 / R5-M10: persist durable slot retirement with true SDK expiry & receipt!
+        val pubMeta = bundle.publishedInviteOffers[verified.token]
+        val retireEntry = if (verified.offerSlot != null && !verified.offerIdHex.isNullOrEmpty()) {
+            PendingIntroSlotRetirement(
+                slot = verified.offerSlot,
+                offerIdHex = verified.offerIdHex,
+                receiptHex = verified.receiptHex,
+                sdkOfferExpiresSecs = maxOf(verified.sdkOfferExpiresSecs, pubMeta?.sdkOfferExpiresSecs ?: 0L),
+                expiresAtMs = pubMeta?.expiresAtMs ?: 0L,
+            )
+        } else null
+        val retiredOk = retireEntry != null &&
+            retireAndAcknowledgeIntroductionSlot(retireEntry.slot, retireEntry.offerIdHex, retireEntry.receiptHex)
+        val nextRetirements = if (retireEntry != null && !retiredOk) {
+            (bundle.pendingSlotRetirements + retireEntry).distinctBy { it.slot to it.offerIdHex }
+        } else {
+            bundle.pendingSlotRetirements
+        }
+        commitBundle(
+            bundle.copy(
+                verifiedIntroductions = bundle.verifiedIntroductions - verified.token,
+                publishedInviteOffers = bundle.publishedInviteOffers - verified.token,
+                pendingSlotRetirements = nextRetirements,
+            ),
+        )
+        return groupId
+    }
+
+    override suspend fun declineContactRequest(token: String): Result<Unit> = serializedTx { runCatching { declineInviteRequest(token) } }
+
+    internal suspend fun declineInviteRequest(token: String) {
+        val cleanToken = parseInviteLinkPins(token, requirePins = false).token
+        val verified = bundle.verifiedIntroductions[cleanToken]
+        val pubMeta = bundle.publishedInviteOffers[cleanToken]
+        val originOp = (verified?.originOperatorUrl ?: pubMeta?.originOperatorUrl).orEmpty()
+        val target = "/v1/invites/$cleanToken/decision"
+        val bodyBytes = JSONObject()
+            .put("accept", false)
+            .put("decision_payload", JSONObject.NULL)
+            .toString()
+            .toByteArray(Charsets.UTF_8)
+        relayClient().decideInvite(
+            cleanToken,
+            bodyBytes,
+            proofSigner("POST", target, bodyBytes),
+            strictOperatorUrl = originOp.ifEmpty { null },
+        )
+        val slot = verified?.offerSlot ?: pubMeta?.slot
+        val offerId = verified?.offerIdHex ?: pubMeta?.offerIdHex
+        val retireEntry = if (slot != null && !offerId.isNullOrEmpty()) {
+            PendingIntroSlotRetirement(
+                slot = slot,
+                offerIdHex = offerId,
+                receiptHex = verified?.receiptHex,
+                sdkOfferExpiresSecs = maxOf(verified?.sdkOfferExpiresSecs ?: 0L, pubMeta?.sdkOfferExpiresSecs ?: 0L),
+                expiresAtMs = pubMeta?.expiresAtMs ?: 0L,
+            )
+        } else null
+        val retiredOk = retireEntry != null &&
+            retireAndAcknowledgeIntroductionSlot(retireEntry.slot, retireEntry.offerIdHex, retireEntry.receiptHex)
+        val nextRetirements = if (retireEntry != null && !retiredOk) {
+            (bundle.pendingSlotRetirements + retireEntry).distinctBy { it.slot to it.offerIdHex }
+        } else {
+            bundle.pendingSlotRetirements
+        }
+        val declineKey = "invite:$cleanToken"
+        commitBundle(
+            bundle.copy(
+                verifiedIntroductions = bundle.verifiedIntroductions - cleanToken,
+                publishedInviteOffers = bundle.publishedInviteOffers - cleanToken,
+                pendingGroupRegistrations = bundle.pendingGroupRegistrations - declineKey,
+                pendingSlotRetirements = nextRetirements,
+                unnotifiedIncomingKeys = bundle.unnotifiedIncomingKeys.filterNot { it == "inv|$cleanToken" },
+                appState = bundle.appState.copy(
+                    pendingRequests = bundle.appState.pendingRequests.filterNot { it.token == cleanToken },
+                    lastSyncLabel = "Request declined",
+                ),
+            ),
+        )
     }
 
     // --- Optional Exact-Match Public Handles (Falcon RequestProof Authenticated — Audit Codex R11-H04 / R12-H04) ---
@@ -1494,6 +1557,7 @@ class AndroidHaydnBetaController(
             val clean = requireNotNull(HandlePolicy.normalizeExact(rawHandle)) { HandlePolicy.FORMAT_ERROR }
             val nowMs = PlatformCrypto.nowEpochMillis()
             val app = bundle.appState
+            requireUsernameFree(app.meAccountIdHex, app.relayUrls) { relayClient().lookupExactHandleOnOperator(clean, it) }
             // Audit Codex R11-H04 / R12-H04:
             // 1. On handle rename, durably record removal obligations for ALL prior published/pending handle bindings!
             // 2. Persist pre-PUT PendingHandlePublication for EVERY target operator BEFORE network PUT so an
@@ -2034,14 +2098,23 @@ class AndroidHaydnBetaController(
         conversationId: String,
         body: String,
         replyToEventIdHex: String?,
-    ): Result<Unit> = serializedTx {
+    ): Result<Unit> = serializedTx { sendTextLocked(conversationId, body, replyToEventIdHex) }
+
+    /** [eventId] lets a linked browser repeat a request without sending the message twice. */
+    internal suspend fun sendTextLocked(
+        conversationId: String,
+        body: String,
+        replyToEventIdHex: String?,
+        eventId: String = PlatformCrypto.randomBytes(16).toHexLower(),
+    ): Result<Unit> {
         val clean = body.trim()
-        if (clean.isEmpty()) return@serializedTx Result.success(Unit)
+        if (clean.isEmpty()) return Result.success(Unit)
         val now = PlatformCrypto.nowEpochMillis()
-        val eventId = PlatformCrypto.randomBytes(16).toHexLower()
+        val expiresAt = disappearingDeadline(conversationId, now)
         val event = HaydnEvent(
             eventIdHex = eventId,
             createdAtMs = now,
+            expiresAtMs = expiresAt,
             kind = EventKind.Text(body = clean, replyToHex = replyToEventIdHex),
         )
         if (conversationId in bundle.smallGroups) {
@@ -2049,7 +2122,7 @@ class AndroidHaydnBetaController(
                 bundle.appState.conversations.firstOrNull { it.id == conversationId }
                     ?.messages?.firstOrNull { it.eventIdHex == tid }?.text?.take(80)
             }
-            return@serializedTx sendGroupInnerEvent(
+            return sendGroupInnerEvent(
                 groupIdHex = conversationId,
                 innerEvent = event,
                 action = "message",
@@ -2063,12 +2136,13 @@ class AndroidHaydnBetaController(
                         replyPreviewText = replyPreview,
                         createdAtMs = now,
                         timeLabel = formatTime(now),
+                        expiresAtMs = expiresAt,
                         delivery = delivery,
                     )
                 },
             )
         }
-        sendEventInternal(
+        return sendEventInternal(
             conversationId = conversationId,
             event = event,
             asyncTransmit = true,
@@ -2083,6 +2157,7 @@ class AndroidHaydnBetaController(
                     replyPreviewText = replyPreview,
                     createdAtMs = now,
                     timeLabel = formatTime(now),
+                    expiresAtMs = expiresAt,
                     delivery = delivery,
                 )
             },
@@ -2212,10 +2287,11 @@ class AndroidHaydnBetaController(
         durationMs: Int,
         waveform: List<Int>,
         caption: String?,
-    ): Result<Unit> = serializedTx {
+    ): Result<Unit> = withContext(Dispatchers.Default) {
         // Audit R4-M15: always zeroize caller plaintext audio buffer even if early authorization/validation fails!
         try {
             runCatching {
+                val account = bundle.appState.meAccountIdHex
                 // Audit M-06 & H-01 & Codex R10-M09 & Codex R11-M07 & Neon/Codex R12-H01:
                 // Generate the REAL non-zero 16-byte eventId BEFORE prototype validation (reusing it in the final
                 // event!) and cap worstCaseMirrors to at most 2 (matching HttpRelayClient.putEncryptedBlob & validate() <= 4)!
@@ -2249,8 +2325,10 @@ class AndroidHaydnBetaController(
                 val isSmallGroup = conversationId in bundle.smallGroups
                 val protoEncodedB64Len = Base64.encodeToString(protoEvent.encode(), Base64.NO_WRAP).length + 256
                 if (!isSmallGroup) {
-                    prepareOutboxAdmission(conversationId, candidateDraftB64Len = protoEncodedB64Len)
-                    ensureConversationAuthorizedForSend(conversationId)
+                    serializedTx {
+                        prepareOutboxAdmission(conversationId, candidateDraftB64Len = protoEncodedB64Len)
+                        ensureConversationAuthorizedForSend(conversationId)
+                    }
                 }
 
                 val objectId = PlatformCrypto.randomBytes(32).toHexLower()
@@ -2267,6 +2345,7 @@ class AndroidHaydnBetaController(
                 }
                 val shaHex = PlatformCrypto.sha256(ciphertext).toHexLower()
 
+                // Not inside serializedTx: a large upload would hold up every message and call.
                 val mirrors = relayClient().putEncryptedBlob(
                     objectIdHex = objectId,
                     ciphertext = ciphertext,
@@ -2276,69 +2355,76 @@ class AndroidHaydnBetaController(
                 // Audit Neon R8-M04 / R8-M13 / Codex R9-M14: apply explicit shareable media-mirror eligibility policy!
                 val wireMirrors = mirrors.filter { isShareableMediaMirrorUrl(it, allowDebugLoopback = isDebuggableBuild()) }
 
-                val now = PlatformCrypto.nowEpochMillis()
-                val event = HaydnEvent(
-                    eventIdHex = eventId,
-                    createdAtMs = now,
-                    kind = EventKind.VoiceNote(
-                        durationMs = durationMs.coerceAtLeast(500),
-                        waveform = waveform.ifEmpty { listOf(20, 45, 70, 50, 35) }.take(256),
-                        objectRef = EncryptedMediaRef(
-                            transport = "sia",
-                            objectId = objectId,
-                            keyHex = mediaKeyHex,
-                            ciphertextSha256Hex = shaHex,
-                            expiresAtMs = now + 7L * 24 * 60 * 60 * 1000,
-                            mirrors = wireMirrors,
+                serializedTx {
+                    check(bundle.appState.meAccountIdHex == account) { "The account changed." }
+                    val now = PlatformCrypto.nowEpochMillis()
+                    val expiresAt = disappearingDeadline(conversationId, now)
+                    val event = HaydnEvent(
+                        eventIdHex = eventId,
+                        createdAtMs = now,
+                        expiresAtMs = expiresAt,
+                        kind = EventKind.VoiceNote(
+                            durationMs = durationMs.coerceAtLeast(500),
+                            waveform = waveform.ifEmpty { listOf(20, 45, 70, 50, 35) }.take(256),
+                            objectRef = EncryptedMediaRef(
+                                transport = "sia",
+                                objectId = objectId,
+                                keyHex = mediaKeyHex,
+                                ciphertextSha256Hex = shaHex,
+                                expiresAtMs = now + 7L * 24 * 60 * 60 * 1000,
+                                mirrors = wireMirrors,
+                            ),
+                            caption = caption,
                         ),
-                        caption = caption,
-                    ),
-                )
-                if (isSmallGroup) {
-                    sendGroupInnerEvent(
-                        groupIdHex = conversationId,
-                        innerEvent = event,
-                        action = "message",
-                        localPreviewMessage = { delivery ->
-                            BetaMessage(
-                                eventIdHex = eventId,
-                                fromMe = true,
-                                senderName = null,
-                                voiceDurationMs = durationMs.coerceAtLeast(500),
-                                voiceObjectIdHex = objectId,
-                                voiceKeyHex = mediaKeyHex,
-                                voiceSha256Hex = shaHex,
-                                voiceCaption = caption,
-                                mediaMirrors = mirrors,
-                                createdAtMs = now,
-                                timeLabel = formatTime(now),
-                                delivery = delivery,
-                            )
-                        },
-                    ).getOrThrow()
-                } else {
-                    sendEventInternal(
-                        conversationId = conversationId,
-                        event = event,
-                        asyncTransmit = true,
-                        localPreviewMessage = { seq, delivery, _ ->
-                            BetaMessage(
-                                eventIdHex = eventId,
-                                outboxSequence = seq,
-                                fromMe = true,
-                                senderName = null,
-                                voiceDurationMs = durationMs.coerceAtLeast(500),
-                                voiceObjectIdHex = objectId,
-                                voiceKeyHex = mediaKeyHex,
-                                voiceSha256Hex = shaHex,
-                                voiceCaption = caption,
-                                mediaMirrors = mirrors,
-                                createdAtMs = now,
-                                timeLabel = formatTime(now),
-                                delivery = delivery,
-                            )
-                        },
-                    ).getOrThrow()
+                    )
+                    if (isSmallGroup) {
+                        sendGroupInnerEvent(
+                            groupIdHex = conversationId,
+                            innerEvent = event,
+                            action = "message",
+                            localPreviewMessage = { delivery ->
+                                BetaMessage(
+                                    eventIdHex = eventId,
+                                    fromMe = true,
+                                    senderName = null,
+                                    voiceDurationMs = durationMs.coerceAtLeast(500),
+                                    voiceObjectIdHex = objectId,
+                                    voiceKeyHex = mediaKeyHex,
+                                    voiceSha256Hex = shaHex,
+                                    voiceCaption = caption,
+                                    mediaMirrors = mirrors,
+                                    createdAtMs = now,
+                                    timeLabel = formatTime(now),
+                                    expiresAtMs = expiresAt,
+                                    delivery = delivery,
+                                )
+                            },
+                        ).getOrThrow()
+                    } else {
+                        sendEventInternal(
+                            conversationId = conversationId,
+                            event = event,
+                            asyncTransmit = true,
+                            localPreviewMessage = { seq, delivery, _ ->
+                                BetaMessage(
+                                    eventIdHex = eventId,
+                                    outboxSequence = seq,
+                                    fromMe = true,
+                                    senderName = null,
+                                    voiceDurationMs = durationMs.coerceAtLeast(500),
+                                    voiceObjectIdHex = objectId,
+                                    voiceKeyHex = mediaKeyHex,
+                                    voiceSha256Hex = shaHex,
+                                    voiceCaption = caption,
+                                    mediaMirrors = mirrors,
+                                    createdAtMs = now,
+                                    timeLabel = formatTime(now),
+                                    expiresAtMs = expiresAt,
+                                    delivery = delivery,
+                                )
+                            },
+                        ).getOrThrow()
+                    }
                 }
             }
         } finally {
@@ -2367,11 +2453,12 @@ class AndroidHaydnBetaController(
         displayName: String,
         mimeType: String,
         rawBytes: ByteArray,
-    ): Result<Unit> = serializedTx {
+    ): Result<Unit> = withContext(Dispatchers.Default) {
         // Audit R4-M15 / Neon L-04 / R5-M12: zeroize plaintext attachment bytes on ALL exit paths,
         // sanitize filename BEFORE upload, and validate declared image MIME + magic bytes together!
         try {
             runCatching {
+                val account = bundle.appState.meAccountIdHex
                 // Audit M-06 & H-01 & Codex R10-M09 & Codex R11-M07: sanitize & validate non-empty attachment AND
                 // validate the complete prototype FileCard event with worst-case shareable mirror URLs BEFORE
                 // encrypting or uploading any blob to relay storage!
@@ -2413,8 +2500,10 @@ class AndroidHaydnBetaController(
                     )
                     val protoEncodedB64Len = Base64.encodeToString(protoEvent.encode(), Base64.NO_WRAP).length + 256
                     if (conversationId !in bundle.smallGroups) {
-                        prepareOutboxAdmission(conversationId, candidateDraftB64Len = protoEncodedB64Len)
-                        ensureConversationAuthorizedForSend(conversationId)
+                        serializedTx {
+                            prepareOutboxAdmission(conversationId, candidateDraftB64Len = protoEncodedB64Len)
+                            ensureConversationAuthorizedForSend(conversationId)
+                        }
                     }
                 } catch (t: Throwable) {
                     sanitizedBytes.fill(0)
@@ -2436,6 +2525,7 @@ class AndroidHaydnBetaController(
                 }
                 val shaHex = PlatformCrypto.sha256(ciphertext).toHexLower()
 
+                // Not inside serializedTx: a large upload would hold up every message and call.
                 val mirrors = relayClient().putEncryptedBlob(
                     objectIdHex = objectId,
                     ciphertext = ciphertext,
@@ -2445,72 +2535,79 @@ class AndroidHaydnBetaController(
                 // Audit Neon R8-M04 / R8-M13 / Codex R9-M14: apply explicit shareable media-mirror eligibility policy!
                 val wireMirrors = mirrors.filter { isShareableMediaMirrorUrl(it, allowDebugLoopback = isDebuggableBuild()) }
 
-                val now = PlatformCrypto.nowEpochMillis()
-                val sizeLabel = formatBytes(sanitizedSize)
-                val event = HaydnEvent(
-                    eventIdHex = eventId,
-                    createdAtMs = now,
-                    kind = EventKind.FileCard(
-                        displayName = safeName,
-                        mimeType = safeMime,
-                        sizeBytes = sanitizedSize,
-                        objectRef = EncryptedMediaRef(
-                            transport = "sia",
-                            objectId = objectId,
-                            keyHex = mediaKeyHex,
-                            ciphertextSha256Hex = shaHex,
-                            expiresAtMs = now + 7L * 24 * 60 * 60 * 1000,
-                            mirrors = wireMirrors,
+                serializedTx {
+                    check(bundle.appState.meAccountIdHex == account) { "The account changed." }
+                    val now = PlatformCrypto.nowEpochMillis()
+                    val sizeLabel = formatBytes(sanitizedSize)
+                    val expiresAt = disappearingDeadline(conversationId, now)
+                    val event = HaydnEvent(
+                        eventIdHex = eventId,
+                        createdAtMs = now,
+                        expiresAtMs = expiresAt,
+                        kind = EventKind.FileCard(
+                            displayName = safeName,
+                            mimeType = safeMime,
+                            sizeBytes = sanitizedSize,
+                            objectRef = EncryptedMediaRef(
+                                transport = "sia",
+                                objectId = objectId,
+                                keyHex = mediaKeyHex,
+                                ciphertextSha256Hex = shaHex,
+                                expiresAtMs = now + 7L * 24 * 60 * 60 * 1000,
+                                mirrors = wireMirrors,
+                            ),
                         ),
-                    ),
-                )
-                if (conversationId in bundle.smallGroups) {
-                    sendGroupInnerEvent(
-                        groupIdHex = conversationId,
-                        innerEvent = event,
-                        action = "message",
-                        localPreviewMessage = { delivery ->
-                            BetaMessage(
-                                eventIdHex = eventId,
-                                fromMe = true,
-                                senderName = null,
-                                fileName = safeName,
-                                fileMimeType = safeMime,
-                                fileSizeLabel = sizeLabel,
-                                fileObjectIdHex = objectId,
-                                fileKeyHex = mediaKeyHex,
-                                fileSha256Hex = shaHex,
-                                mediaMirrors = mirrors,
-                                createdAtMs = now,
-                                timeLabel = formatTime(now),
-                                delivery = delivery,
-                            )
-                        },
-                    ).getOrThrow()
-                } else {
-                    sendEventInternal(
-                        conversationId = conversationId,
-                        event = event,
-                        asyncTransmit = true,
-                        localPreviewMessage = { seq, delivery, _ ->
-                            BetaMessage(
-                                eventIdHex = eventId,
-                                outboxSequence = seq,
-                                fromMe = true,
-                                senderName = null,
-                                fileName = safeName,
-                                fileMimeType = safeMime,
-                                fileSizeLabel = sizeLabel,
-                                fileObjectIdHex = objectId,
-                                fileKeyHex = mediaKeyHex,
-                                fileSha256Hex = shaHex,
-                                mediaMirrors = mirrors,
-                                createdAtMs = now,
-                                timeLabel = formatTime(now),
-                                delivery = delivery,
-                            )
-                        },
-                    ).getOrThrow()
+                    )
+                    if (conversationId in bundle.smallGroups) {
+                        sendGroupInnerEvent(
+                            groupIdHex = conversationId,
+                            innerEvent = event,
+                            action = "message",
+                            localPreviewMessage = { delivery ->
+                                BetaMessage(
+                                    eventIdHex = eventId,
+                                    fromMe = true,
+                                    senderName = null,
+                                    fileName = safeName,
+                                    fileMimeType = safeMime,
+                                    fileSizeLabel = sizeLabel,
+                                    fileObjectIdHex = objectId,
+                                    fileKeyHex = mediaKeyHex,
+                                    fileSha256Hex = shaHex,
+                                    mediaMirrors = mirrors,
+                                    createdAtMs = now,
+                                    timeLabel = formatTime(now),
+                                    expiresAtMs = expiresAt,
+                                    delivery = delivery,
+                                )
+                            },
+                        ).getOrThrow()
+                    } else {
+                        sendEventInternal(
+                            conversationId = conversationId,
+                            event = event,
+                            asyncTransmit = true,
+                            localPreviewMessage = { seq, delivery, _ ->
+                                BetaMessage(
+                                    eventIdHex = eventId,
+                                    outboxSequence = seq,
+                                    fromMe = true,
+                                    senderName = null,
+                                    fileName = safeName,
+                                    fileMimeType = safeMime,
+                                    fileSizeLabel = sizeLabel,
+                                    fileObjectIdHex = objectId,
+                                    fileKeyHex = mediaKeyHex,
+                                    fileSha256Hex = shaHex,
+                                    mediaMirrors = mirrors,
+                                    createdAtMs = now,
+                                    timeLabel = formatTime(now),
+                                    expiresAtMs = expiresAt,
+                                    delivery = delivery,
+                                )
+                            },
+                        ).getOrThrow()
+                    }
                 }
             }
         } finally {
@@ -2524,7 +2621,8 @@ class AndroidHaydnBetaController(
         keyHex: String,
         expectedSha256Hex: String,
         mirrorOperators: List<String>,
-    ): Result<ByteArray> = serializedTx {
+        // Reads no chat state, so it must not hold the transaction lock: photos load on their own.
+    ): Result<ByteArray> = withContext(Dispatchers.Default) {
         runCatching {
             // Audit M-06 / R7-M20 / R8-M17: verify SHA-256 INSIDE mirror loop so corrupted mirrors fall through!
             val expectedShaLower = expectedSha256Hex.lowercase()
@@ -2564,8 +2662,14 @@ class AndroidHaydnBetaController(
     override suspend fun searchGifs(query: String, limit: Int): Result<List<GifSearchItem>> =
         runCatching { relayClient().searchGifs(query, limit).items }
 
-    override suspend fun searchGifsPage(query: String, limit: Int): Result<GifSearchResponse> =
-        runCatching { relayClient().searchGifs(query, limit) }
+    /** Trending GIFs come from far away and change slowly, so opening the picker again shows the last ones at once. */
+    @Volatile private var trendingGifs: Pair<Long, GifSearchResponse>? = null
+
+    override suspend fun searchGifsPage(query: String, limit: Int): Result<GifSearchResponse> = runCatching {
+        val now = PlatformCrypto.nowEpochMillis()
+        val kept = trendingGifs?.takeIf { query.isBlank() && now - it.first in 0..TRENDING_GIFS_LIFE_MS }?.second
+        kept ?: relayClient().searchGifs(query, limit).also { if (query.isBlank() && it.items.isNotEmpty()) trendingGifs = now to it }
+    }
 
     override suspend fun downloadRelayGif(pathOrUrl: String): Result<ByteArray> =
         runCatching { relayClient().downloadRelayGif(pathOrUrl) }
@@ -2586,8 +2690,16 @@ class AndroidHaydnBetaController(
 
     // --- End-to-End Encrypted Live WebRTC + TURN Voice / Video Calls (1:1 Audio+Video; Group Audio-Only!) ---
 
+    /** A call and a Space voice channel must never share the microphone. */
+    private suspend inline fun <T> aloneOnMicrophone(crossinline block: suspend () -> T): T {
+        spaceVoiceController.silence()
+        // Not while holding the data lock: joining a voice channel holds its own lock while waiting for that one.
+        controllerScope.launch { spaceVoiceController.leave() }
+        return serializedTx { block() }
+    }
+
     override suspend fun startCall(conversationId: String, video: Boolean): Result<ActiveCallState> =
-        serializedTx {
+        aloneOnMicrophone {
             runCatching {
                 val convo = bundle.appState.conversations.first { it.id == conversationId }
                 val isGroup = convo.isGroup || conversationId in bundle.smallGroups
@@ -2625,8 +2737,11 @@ class AndroidHaydnBetaController(
                 try {
                     if (isGroup && groupMeta != null) {
                         val meAcct = bundle.appState.meAccountIdHex
-                        val peers = groupMeta.memberAccountIds.filter { it != meAcct }
+                        val peers = groupMeta.memberAccountIds
+                            .filter { it != meAcct && findActiveDmMetaForAccount(it) != null }
+                        groupCall.startCall(callId, peers)
                         for (peerAcct in peers) {
+                            // Without a real offer this person could never be connected.
                             val offerSdp = runCatching {
                                 webRtcEngine.createOutgoingOfferSdp(
                                     callIdHex = callId,
@@ -2636,7 +2751,10 @@ class AndroidHaydnBetaController(
                                     iceMode = callState.iceMode,
                                     turnServers = callState.turnServers,
                                 )
-                            }.getOrElse { buildMinimalSessionSdp(callId, false, callState.iceMode) }
+                            }.getOrElse {
+                                groupCall.left(callId, peerAcct)
+                                continue
+                            }
                             val offerEvent = HaydnEvent(
                                 eventIdHex = PlatformCrypto.randomBytes(16).toHexLower(),
                                 createdAtMs = PlatformCrypto.nowEpochMillis(),
@@ -2652,19 +2770,18 @@ class AndroidHaydnBetaController(
                                 innerEvent = offerEvent,
                                 action = "call",
                                 targetMemberAccountIds = listOf(peerAcct),
-                            )
+                            ).onFailure { groupCall.left(callId, peerAcct) }
                         }
+                        check(!groupCall.isEmpty()) { "Nobody in this group can be called right now." }
                     } else if (dmMeta != null) {
-                        val offerSdp = runCatching {
-                            webRtcEngine.createOutgoingOfferSdp(
-                                callIdHex = callId,
-                                peerKey = dmMeta.peerAccountIdHex,
-                                video = effectiveVideo,
-                                isGroupCall = false,
-                                iceMode = callState.iceMode,
-                                turnServers = callState.turnServers,
-                            )
-                        }.getOrElse { buildMinimalSessionSdp(callId, effectiveVideo, callState.iceMode) }
+                        val offerSdp = webRtcEngine.createOutgoingOfferSdp(
+                            callIdHex = callId,
+                            peerKey = dmMeta.peerAccountIdHex,
+                            video = effectiveVideo,
+                            isGroupCall = false,
+                            iceMode = callState.iceMode,
+                            turnServers = callState.turnServers,
+                        )
                         val offerEvent = HaydnEvent(
                             eventIdHex = PlatformCrypto.randomBytes(16).toHexLower(),
                             createdAtMs = PlatformCrypto.nowEpochMillis(),
@@ -2679,6 +2796,7 @@ class AndroidHaydnBetaController(
                     }
                 } catch (t: Throwable) {
                     webRtcEngine.endSession()
+                    groupCall.endCall()
                     synchronized(callSm) {
                         callSm.endCall("offer_failed")
                         _activeCall.value = callSm.resetToIdle()
@@ -2690,7 +2808,9 @@ class AndroidHaydnBetaController(
         }
 
     override suspend fun answerIncomingCall(withVideo: Boolean): Result<ActiveCallState> =
-        serializedTx {
+        aloneOnMicrophone {
+            // Only a call this tap took over is ended when something fails, not one a first tap already answered.
+            var answering = false
             runCatching {
                 val cur = synchronized(callSm) { callSm.state }
                 val convId = cur.conversationId
@@ -2710,24 +2830,20 @@ class AndroidHaydnBetaController(
                     callSm.acceptIncomingMultiTurn(effectiveVideo, turnServers).getOrThrow()
                 }
                 _activeCall.value = accepted
+                answering = true
 
                 val peerKey = if (isGroup) accepted.callerAccountIdHex else dmMeta!!.peerAccountIdHex
                 val remoteSdp = accepted.remoteOfferSdp.orEmpty()
-                val answerSdp = if (remoteSdp.startsWith("v=")) {
-                    runCatching {
-                        webRtcEngine.acceptIncomingOfferSdp(
-                            callIdHex = accepted.callIdHex,
-                            peerKey = peerKey,
-                            remoteOfferSdp = remoteSdp,
-                            withVideo = effectiveVideo,
-                            isGroupCall = isGroup,
-                            iceMode = accepted.iceMode,
-                            turnServers = accepted.turnServers,
-                        )
-                    }.getOrElse { buildMinimalSessionSdp(accepted.callIdHex, effectiveVideo, accepted.iceMode) }
-                } else {
-                    buildMinimalSessionSdp(accepted.callIdHex, effectiveVideo, accepted.iceMode)
-                }
+                check(remoteSdp.startsWith("v=")) { "The caller's phone sent no connection details." }
+                val answerSdp = webRtcEngine.acceptIncomingOfferSdp(
+                    callIdHex = accepted.callIdHex,
+                    peerKey = peerKey,
+                    remoteOfferSdp = remoteSdp,
+                    withVideo = effectiveVideo,
+                    isGroupCall = isGroup,
+                    iceMode = accepted.iceMode,
+                    turnServers = accepted.turnServers,
+                )
 
                 val answerEvent = HaydnEvent(
                     eventIdHex = PlatformCrypto.randomBytes(16).toHexLower(),
@@ -2746,16 +2862,28 @@ class AndroidHaydnBetaController(
                         action = "call",
                         targetMemberAccountIds = listOf(peerKey).filter { it.isNotBlank() },
                     ).getOrThrow()
+                    joinOthersInCall(accepted, groupCall.answerCall(accepted.callIdHex, caller = peerKey))
                 } else {
                     enqueueAndTransmitControlEvent(dmMeta!!, answerEvent)
                 }
                 accepted
+            }.onFailure {
+                if (!answering) return@onFailure
+                webRtcEngine.endSession()
+                // Tells the caller too, or their phone would keep ringing.
+                controllerScope.launch { endActiveCall("answer_failed") }
             }
         }
 
     override suspend fun endActiveCall(reason: String) = serializedTx {
         val cur = synchronized(callSm) { callSm.state }
         webRtcEngine.endSession()
+        if (reason == CALL_NOT_ANSWERED && cur.phase == CallPhase.INCOMING_RINGING) {
+            val notice = missedCallNotice(PlatformCrypto.randomBytes(16).toHexLower(), cur.videoEnabled, PlatformCrypto.nowEpochMillis())
+            // The phone may have locked while it rang. Nothing can be saved until it is unlocked.
+            runCatching { addIncomingMessage(cur.conversationId, notice) }
+                .onFailure { unsavedMissedCalls += cur.conversationId to notice }
+        }
         if (cur.phase != CallPhase.IDLE && cur.callIdHex.isNotEmpty() && cur.conversationId.isNotEmpty()) {
             val endEvent = HaydnEvent(
                 eventIdHex = PlatformCrypto.randomBytes(16).toHexLower(),
@@ -2772,6 +2900,7 @@ class AndroidHaydnBetaController(
                 }
             }
         }
+        groupCall.endCall()
         val idle = synchronized(callSm) {
             callSm.endCall(reason)
             callSm.resetToIdle()
@@ -2846,6 +2975,9 @@ class AndroidHaydnBetaController(
         }
         Unit
     }
+
+    override suspend fun setDisappearingTimer(conversationId: String, seconds: Int): Result<Unit> =
+        serializedTx { setDisappearingTimerLocked(conversationId, seconds) }
 
     override suspend fun hideMessageLocally(conversationId: String, eventIdHex: String) =
         serializedTx {
@@ -3126,6 +3258,8 @@ class AndroidHaydnBetaController(
             }
             val rawBytes = m.optString("bytes", "").takeIf { it.isNotEmpty() }?.hexToBytes() ?: continue
             val decoded = runCatching { HaydnEvent.decode(rawBytes) }.getOrNull() ?: continue
+            val expiresAt = DisappearingMessages.localDeadline(decoded, nowMs)
+            if (expiresAt != null && expiresAt <= nowMs) continue
             val safeTs = decoded.createdAtMs.coerceIn(nowMs - 365L * 86_400_000L, nowMs + 600_000L)
             val isHidden = decoded.eventIdHex in hiddenSet
             val senderLabel = if (fromMe) null else convo.title
@@ -3146,6 +3280,7 @@ class AndroidHaydnBetaController(
                     timeLabel = formatTime(safeTs),
                     delivery = if (fromMe) BetaDeliveryStatus.SENT_TO_RELAY else null,
                     hiddenLocally = isHidden,
+                    expiresAtMs = expiresAt,
                 )
                 is EventKind.VoiceNote -> out += BetaMessage(
                     eventIdHex = decoded.eventIdHex,
@@ -3164,6 +3299,7 @@ class AndroidHaydnBetaController(
                     timeLabel = formatTime(safeTs),
                     delivery = if (fromMe) BetaDeliveryStatus.SENT_TO_RELAY else null,
                     hiddenLocally = isHidden,
+                    expiresAtMs = expiresAt,
                 )
                 is EventKind.FileCard -> out += BetaMessage(
                     eventIdHex = decoded.eventIdHex,
@@ -3183,6 +3319,7 @@ class AndroidHaydnBetaController(
                     timeLabel = formatTime(safeTs),
                     delivery = if (fromMe) BetaDeliveryStatus.SENT_TO_RELAY else null,
                     hiddenLocally = isHidden,
+                    expiresAtMs = expiresAt,
                 )
                 else -> Unit
             }
@@ -3285,7 +3422,10 @@ class AndroidHaydnBetaController(
             }
         }
 
-    override suspend fun syncNow(): Result<Unit> = syncNowInternal()
+    override suspend fun syncNow(): Result<Unit> = syncNowInternal().also {
+        runCatching { connectGroupMembers() }
+        keepSpaceHubsInStep()
+    }
 
     override suspend fun runP0DeviceSelfTest(): P0SelfTestReport = p0Engine.runP0DeviceSelfTest()
 
@@ -3345,6 +3485,7 @@ class AndroidHaydnBetaController(
 
     // --- Zero-SPOF Multi-Hub Spaces ---
 
+    internal val spaceHubUpkeep = SpaceHubUpkeep()
     internal val spaceSessionTokens = java.util.concurrent.ConcurrentHashMap<String, Pair<String, Long>>()
     internal val spaceVaultMutex = Mutex()
 
@@ -3408,8 +3549,8 @@ class AndroidHaydnBetaController(
             val app = bundle.appState
             val sp = app.spaces.firstOrNull { it.id == spaceId }
             val ch = sp?.manifest?.channels?.firstOrNull { it.channelId == channelId }
-            if (ch?.privacyTier == SpaceChannelPrivacyTier.PRIVATE_VAULT) {
-                val cid = sp.vaultConversationIdByChannel[channelId]
+            if (ch?.privacyTier == SpaceChannelPrivacyTier.PRIVATE_VAULT || sp?.vaultConversationIdByChannel?.containsKey(channelId) == true) {
+                val cid = sp!!.vaultConversationIdByChannel[channelId]
                     ?: error("Activate this private vault with approved contacts first.")
                 require(app.conversations.any { it.id == cid && it.isLocalCoppiceBacked }) {
                     "Private vault encryption is not active on this device yet."
@@ -3518,17 +3659,11 @@ class AndroidHaydnBetaController(
         runCatching { deleteSpaceChannelLocked(spaceId, channelId) }
     }
 
-    override suspend fun searchSpaceChannel(
-        spaceId: String,
-        channelId: String,
-        query: String,
-    ): Result<List<SpaceMessageInfo>> = serializedTx {
-        runCatching { searchSpaceChannelLocked(spaceId, channelId, query) }
-    }
+    override suspend fun searchSpace(spaceId: String, channelId: String?, query: String): Result<SpaceSearchPage> =
+        runCatching { searchSpaceNow(spaceId, channelId, query) }.onFailure { if (it is CancellationException) throw it }
 
-    override suspend fun refreshSpacesAndDigests(): Result<Unit> = serializedTx {
-        runCatching { refreshSpacesAndDigestsLocked() }
-    }
+    override suspend fun refreshSpacesAndDigests(): Result<Unit> =
+        runCatching { refreshSpacesNow() }.onFailure { if (it is CancellationException) throw it }
 
     override suspend fun rotateSpaceInviteCode(spaceId: String): Result<SpaceManifestInfo> = serializedTx {
         runCatching { rotateSpaceInviteCodeLocked(spaceId) }
@@ -3538,16 +3673,12 @@ class AndroidHaydnBetaController(
         streamForegroundSpaceChannelLoop(spaceId, channelId)
     }
 
-    override suspend fun spaceMembers(spaceId: String, cursor: Int): Result<SpaceMembersPage> = serializedTx {
-        runCatching {
-            val app = bundle.appState
-            val space = app.spaces.single { it.id == spaceId }
-            val hubs = SpaceHubFailoverPolicy.orderedCandidateHubs(
-                listOf(space.activeHubUrl) + space.manifest.activeHubs, app.spaceHubUrls,
-            )
-            spaceClient().members(hubs, app.meAccountIdHex, spaceId, cursor).second
-        }
-    }
+    override suspend fun spaceMembers(spaceId: String, cursor: Int): Result<SpaceMembersPage> = runCatching {
+        val app = state.value
+        val space = app.spaces.single { it.id == spaceId }
+        val hubs = SpaceHubFailoverPolicy.orderedCandidateHubs(listOf(space.activeHubUrl) + space.hubs, emptyList())
+        spaceClient().members(hubs, app.meAccountIdHex, spaceId, cursor).second
+    }.onFailure { if (it is CancellationException) throw it }
 
     override suspend fun upsertSpaceRole(spaceId: String, role: SpaceRoleInfo): Result<SpaceManifestInfo> = serializedTx {
         runCatching { upsertSpaceRoleLocked(spaceId, role) }
@@ -3613,9 +3744,8 @@ class AndroidHaydnBetaController(
         spaceVoiceController.toggleSpeaker()
     }
 
-    override suspend fun refreshSpaceVoice(spaceId: String): Result<SpaceVoiceSnapshot> = serializedTx {
-        runCatching { refreshSpaceVoiceLocked(spaceId) }
-    }
+    override suspend fun refreshSpaceVoice(spaceId: String): Result<SpaceVoiceSnapshot> =
+        runCatching { refreshVoiceOf(spaceId) }.onFailure { if (it is CancellationException) throw it }
 
     override fun raiseSpaceVoiceHand(raised: Boolean) {
         spaceVoiceController.raiseHand(raised)
@@ -3655,8 +3785,9 @@ class AndroidHaydnBetaController(
         activateSpacePrivateVaultFlow(spaceId, channelId, memberConversationIds)
     }
 
-    override suspend fun replicateSpaceToBackupHubs(spaceId: String): Result<Int> = serializedTx {
-        runCatching { replicateSpaceToBackupHubsLocked(spaceId) }
+    override suspend fun replicateSpaceToBackupHubs(spaceId: String): Result<Int> = runCatching {
+        val space = state.value.spaces.first { it.id == spaceId }
+        if (space.hubs.size < 2) 0 else copyBetweenHubs(space, space.activeHubUrl.ifBlank { space.hubs.first() })
     }
 
     internal fun existingEndpointConfig(meta: ConversationCryptoMeta, epNs: String): ByteArray =
@@ -3691,7 +3822,7 @@ class AndroidHaydnBetaController(
         }
     }
 
-    internal fun <T> withAccount(block: (CoppiceAccount) -> T): T {
+    internal fun <T> withAccount(block: (CoppiceAccount) -> T): T = synchronized(accountLock) {
         val ns = currentAccountNamespace()
         val acctId = bundle.appState.meAccountIdHex
         val existing = cachedAccount
@@ -3714,7 +3845,7 @@ class AndroidHaydnBetaController(
                 cachedAccountIdHex = acctId
             }
         }
-        return try {
+        try {
             block(acct)
         } catch (t: Throwable) {
             // Invalidate cached handle on unexpected native/storage error so the next op reopens cleanly.
@@ -3863,16 +3994,6 @@ class AndroidHaydnBetaController(
         }
         return CoppiceEndpoint.open(epCfg, epKs, transport).use(block)
     }
-
-    internal fun buildMinimalSessionSdp(callId: String, video: Boolean, mode: IceTransportMode): String =
-        buildString {
-            append("v=0\r\n")
-            append("o=haydn $callId 1 IN IP4 0.0.0.0\r\n")
-            append("s=Haydn-PQ-Call\r\n")
-            append("a=haydn-ice-policy:${if (mode == IceTransportMode.RELAY_ONLY) "relay-only" else "all"}\r\n")
-            append("m=audio 9 UDP/TLS/RTP/SAVPF 111\r\n")
-            if (video) append("m=video 9 UDP/TLS/RTP/SAVPF 96\r\n")
-        }
 
     internal fun directAudienceJson(accountA: String, accountB: String): JSONObject =
         JSONObject()

@@ -135,6 +135,9 @@ internal fun LinkedDevicesSheet(state: HaydnAppState, controller: HaydnBetaContr
                     action.clear()
                     removingId = it
                 }
+                if (state.linkedDevices.any { !it.isCurrentDevice }) {
+                    SheetHint("A linked browser works while Haydn is open on this phone.")
+                }
                 if (full) SheetHint("Remove a device before linking another.")
                 Button(
                     onClick = {

@@ -53,6 +53,18 @@ class GroupAndCallTest {
     }
 
     @Test
+    fun theChatWithTheLatestMessageComesFirst() {
+        fun at(time: Long) = listOf(BetaMessage("m$time", fromMe = true, senderName = null, text = "Hi", createdAtMs = time, timeLabel = ""))
+        val chats = listOf(
+            dm.copy(id = "new"), dm.copy(id = "quiet", messages = at(1)), dm.copy(id = "busy", messages = at(3)),
+            dm.copy(id = "archive", messages = at(2), isReadOnlyArchive = true),
+        )
+        val shown = HaydnFixtureMapper.toFixture(state.copy(conversations = chats)).conversations
+        assertEquals(listOf("new", "busy", "archive", "quiet"), shown.map { it.id })
+        assertEquals("Archived · Read only", shown[2].previewLine)
+    }
+
+    @Test
     fun groupPlaceholderAndVoiceCardKeepSenderAndReactionsSeparateFromText() {
         val text = BetaMessage("m", fromMe = false, senderName = "Ada", text = "Hi",
             createdAtMs = 1, timeLabel = "10:00", reactions = mapOf("a" to "👍", "b" to "👍", "c" to "❤️"))

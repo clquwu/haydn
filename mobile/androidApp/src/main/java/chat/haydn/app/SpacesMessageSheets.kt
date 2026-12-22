@@ -5,62 +5,75 @@ import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import chat.haydn.shared.*
+import chat.haydn.ui.haydn.MessageBarActions
 
 @Composable
-internal fun MessageActions(
-    space: BetaSpace, cid: String, me: String, controller: HaydnBetaController, action: EditorAction,
-    feed: SpacesFeed, messageId: String?, access: SpaceAccess, close: () -> Unit,
+internal fun EditSpaceMessage(
+    space: BetaSpace, cid: String, controller: HaydnBetaController, action: EditorAction,
+    feed: SpacesFeed, messageId: String?, close: () -> Unit,
 ) {
     val message = feed.messages.firstOrNull { it.id == messageId && !it.deleted }
     if (message == null || feed.actions == null) {
         SheetHint("This message is no longer available.")
         return
     }
-    fun update(work: suspend () -> Unit) {
+    val field = remember { TextFieldState(message.body) }
+    val text = field.text.toString().trim()
+    SheetTextField(field, "Edit message", enabled = !action.busy)
+    Button({
         action.run("Saving…", "Could not update this message. Check your connection and permissions.") {
-            work()
+            controller.editSpaceMessage(space.id, cid, message.id, text).getOrThrow()
             close()
             null
         }
+    }, SheetControl, enabled = !action.busy && text != message.body && text.encodeToByteArray().size in 1..8192) {
+        Text("Save changes")
     }
-    val sid = space.id
+}
+
+/** What the held message's bar offers: everyone can react and reply, authors can edit, moderators can pin. */
+@Composable
+internal fun spaceMessageBar(
+    space: BetaSpace?, cid: String?, me: String, controller: HaydnBetaController, feed: SpacesFeed,
+    access: SpaceAccess, messageId: String?, dismiss: () -> Unit, edit: (String) -> Unit,
+): MessageBarActions? {
+    var deleting by remember(space?.id, cid) { mutableStateOf<String?>(null) }
+    if (space == null || cid == null) return null
+    deleting?.let { id ->
+        AlertDialog(
+            onDismissRequest = { deleting = null },
+            title = { Text("Delete message?") },
+            text = { Text("Everyone in the channel will see that this message was deleted.") },
+            confirmButton = {
+                TextButton({
+                    deleting = null
+                    feed.change("Could not delete the message.") { controller.deleteSpaceMessage(space.id, cid, id).getOrThrow() }
+                }, Modifier.heightIn(min = 48.dp),
+                    colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)) { Text("Delete") }
+            },
+            dismissButton = { TextButton({ deleting = null }, Modifier.heightIn(min = 48.dp)) { Text("Cancel") } },
+        )
+    }
+    val message = feed.messages.firstOrNull { it.id == messageId && !it.deleted } ?: return null
     val hosted = space.supportsHostedText(cid)
     val moderate = hosted && access.messages
     val own = hosted && me.isNotBlank() && message.authorId == me
-    var editing by remember { mutableStateOf(false) }
-    if (!editing) QuickReactions(enabled = !action.busy) { emoji -> update { feed.react(message, emoji) } }
-    Text(message.author, style = MaterialTheme.typography.titleMedium)
-    if (editing && own) {
-        val field = remember { TextFieldState(message.body) }
-        val text = field.text.toString().trim()
-        SheetTextField(field, "Edit message", enabled = !action.busy)
-        Button({
-            update { controller.editSpaceMessage(sid, cid, message.id, text).getOrThrow() }
-        }, SheetControl, enabled = !action.busy && text != message.body && text.encodeToByteArray().size in 1..8192) {
-            Text("Save changes")
-        }
-        return
-    }
-    Text(message.body, maxLines = 3, overflow = TextOverflow.Ellipsis)
-    FilledTonalButton({ feed.reply(message); close() }, SheetControl, enabled = !action.busy && !feed.sending) {
-        Text("Reply")
-    }
-    if (own) {
-        OutlinedButton({ editing = true }, SheetControl, enabled = !action.busy) { Text("Edit") }
-    }
-    if (moderate) {
-        OutlinedButton({
-            update { controller.toggleSpaceMessagePin(sid, cid, message.id, !message.pinned).getOrThrow() }
-        }, SheetControl, enabled = !action.busy) { Text(if (message.pinned) "Unpin" else "Pin") }
-    }
-    if (own || moderate) {
-        ConfirmSpaceAction("Delete message", "Everyone in the channel will see that this message was deleted.", action) {
-            update { controller.deleteSpaceMessage(sid, cid, message.id).getOrThrow() }
-        }
-    }
+    return MessageBarActions(
+        messageId = message.id,
+        onDismiss = dismiss,
+        onReact = { emoji -> feed.change("Could not update your reaction.") { feed.react(message, emoji) } },
+        onReply = { feed.reply(message) },
+        onEdit = if (own) ({ edit(message.id) }) else null,
+        pinned = message.pinned,
+        onPin = if (moderate) ({
+            feed.change("Could not update the pin.") {
+                controller.toggleSpaceMessagePin(space.id, cid, message.id, !message.pinned).getOrThrow()
+            }
+        }) else null,
+        onDelete = if (own || moderate) ({ deleting = message.id }) else null,
+    )
 }
 
 @Composable

@@ -50,9 +50,9 @@ internal suspend fun SpaceManifestInfo.accessFor(
 internal suspend fun SpaceManifestInfo.canRotateInvite(me: String, loadPage: suspend (Int) -> SpaceMembersPage?) =
     accessFor(me, loadPage).channels
 
-internal class SpaceRoster(me: String) {
+internal class SpaceRoster(me: String, known: SpaceAccess? = null) {
     var firstPage by mutableStateOf<Result<SpaceMembersPage>?>(null)
-    var access by mutableStateOf(if (me.isBlank()) SpaceAccess() else defaultMemberAccess)
+    var access by mutableStateOf(known ?: if (me.isBlank()) SpaceAccess() else defaultMemberAccess)
     var loaded = false
 }
 
@@ -61,8 +61,10 @@ internal class SpaceRoster(me: String) {
 internal fun rememberSpaceRoster(
     space: BetaSpace?, me: String, controller: HaydnBetaController, request: SpaceSheetRequest?,
 ): SpaceRoster {
+    // Any change to the Space loads permissions again. Until then the last ones stay, or every open sheet would close.
+    val known = remember(controller, space?.id, me) { arrayOfNulls<SpaceAccess>(1) }
     val roster = remember(controller, space?.id, me, space?.manifest?.manifestRevision,
-        space?.manifest?.membershipRootHex) { SpaceRoster(me) }
+        space?.manifest?.membershipRootHex) { SpaceRoster(me, known[0]) }
     LaunchedEffect(roster, request) {
         if (space == null) return@LaunchedEffect
         val showMembers = request?.page == SpaceSheet.Info
@@ -75,6 +77,7 @@ internal fun rememberSpaceRoster(
                 result.getOrNull()
             }
             roster.loaded = !failed
+            if (!failed) known[0] = roster.access
         }
         if (showMembers && roster.firstPage?.isSuccess != true) {
             roster.firstPage = controller.spaceMembers(space.id, 0)

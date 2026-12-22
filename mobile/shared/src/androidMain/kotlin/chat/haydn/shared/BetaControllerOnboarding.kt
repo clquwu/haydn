@@ -175,6 +175,7 @@ internal suspend fun AndroidHaydnBetaController.completeOnboardingInternal(
                             allowAbandonSuperseded = false,
                         )
                         if (resumed) {
+                            stateStore.saveBackupSubkeys(derived.accountIdHex, backupSubkeys.dirKey, backupSubkeys.archiveKey)
                             if (!inviteToken.isNullOrBlank()) {
                                 val parsed = parseInviteLinkPins(inviteToken, requirePins = true)
                                 reserveInviteInternal(
@@ -212,7 +213,7 @@ internal suspend fun AndroidHaydnBetaController.completeOnboardingInternal(
         } else {
             canonicalizeConfiguredRelayUrls(bundle.appState.relayUrls)
         }
-        val onboardingRelay = HttpRelayClient(effectiveRelayUrls)
+        val onboardingRelay = relayClientFor(effectiveRelayUrls)
 
         val priorStatementJson: String? = if (replacementParentTx != null) {
             // Audit Codex R15-H02: MANDATORY continuity from the durably preserved superseded checkpoint!
@@ -378,6 +379,8 @@ internal suspend fun AndroidHaydnBetaController.completeOnboardingInternal(
                     ?: PlatformCrypto.randomBytes(16).toHexLower()
                 // Audit Codex R11-H01 / R15-H02: if replacing a durable SUPERSEDED_CLEANUP checkpoint,
                 // atomically CAS-replace it under the same `txId` with ZERO window without a witness!
+                // A setup that is interrupted from here on is finished without the words, so keep the backup keys now.
+                runCatching { stateStore.saveBackupSubkeys(derived.accountIdHex, backupSubkeys.dirKey, backupSubkeys.archiveKey) }
                 activeRestoreTx = try {
                     stateStore.savePendingRestoreTransaction(
                         PendingRestoreTransaction(
@@ -583,9 +586,9 @@ internal suspend fun AndroidHaydnBetaController.completeOnboardingInternal(
         if (!inviteToken.isNullOrBlank()) {
             // Audit R7-M23: account promotion already succeeded; surface any reservation failure in appState.lastError
             // (while keeping PendingOutgoingInvite saved if ambiguous!) instead of discarding the error!
-            val parsed = parseInviteLinkPins(inviteToken, requirePins = true)
             val greeting = introText?.trim()?.ifEmpty { "Hi, I'm $cleanName!" } ?: "Hi, I'm $cleanName!"
             runCatching {
+                val parsed = parseInviteLinkPins(inviteToken, requirePins = true)
                 val reserved = reserveInviteInternal(
                     token = parsed.token,
                     introText = greeting,
@@ -597,10 +600,12 @@ internal suspend fun AndroidHaydnBetaController.completeOnboardingInternal(
                     error("Invitation was already used or expired")
                 }
             }.onFailure {
+                // Debug builds only. Never the link, a name or an account ID.
+                if (isDebuggableBuild()) android.util.Log.w("HaydnSetup", "request not sent: ${it.javaClass.simpleName}: ${it.message}")
                 commitBundle(
                     bundle.copy(
                         appState = bundle.appState.copy(
-                            lastError = "Your account is ready. We couldn’t confirm your request. Check the link and try again in Join.",
+                            lastError = "Your account is ready. We couldn’t confirm your request. Check the link and try again.",
                         ),
                     ),
                 )

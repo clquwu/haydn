@@ -1,0 +1,146 @@
+import { randomBytes } from 'node:crypto';
+import { mkdtempSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { APP, expect, test, type Phone } from './support/phones';
+import { adb, fill, openActions, openChat, openTab, pushFile, send, setOffline, text } from './support/haydn';
+
+// Needs the chat between Alice and Bob from 1-chat.test.ts.
+const tag = Date.now().toString(36).slice(-4);
+
+/** Slows a phone's network down. `full` and `none` bring back normal speed. */
+function setNetwork(phone: Phone, speed: string, delay: string) {
+  adb(phone, 'emu', 'network', 'speed', speed);
+  adb(phone, 'emu', 'network', 'delay', delay);
+}
+
+test.beforeEach(async ({ phones: { alice, bob } }) => {
+  for (const [phone, other] of [[alice, 'Bob'], [bob, 'Alice']] as const) {
+    if (await phone.screen.getByLabel('Attach photo or file').isVisible()) continue;
+    await openTab(phone, 'Chats');
+    await openChat(phone, other);
+  }
+});
+
+test.afterAll(({ phones: { alice, bob } }) => {
+  for (const phone of [alice, bob]) { setOffline(phone, false); setNetwork(phone, 'full', 'none'); }
+});
+
+test('a message can be hidden on one phone only', async ({ phones: { alice, bob } }) => {
+  await send(alice, `Hide me ${tag}`);
+  await openActions(bob, `Hide me ${tag}`);
+  await bob.screen.getByLabel('Hide on this phone').tap();
+  await expect(text(bob, `Hide me ${tag}`)).not.toBeVisible();
+  adb(bob, 'shell', 'am', 'force-stop', APP);
+  await bob.launchApp(APP);
+  await openChat(bob, 'Alice');
+  await send(alice, `Still here ${tag}`);
+  await expect(text(bob, `Still here ${tag}`)).toBeVisible();
+  await expect(text(bob, `Hide me ${tag}`)).not.toBeVisible();
+  await expect(text(alice, `Hide me ${tag}`)).toBeVisible();
+});
+
+test('searching opens an old message in a long chat', async ({ phones: { alice, bob } }) => {
+  test.setTimeout(150_000);
+  await send(alice, `Needle ${tag}`);
+  for (let i = 1; i <= 30; i++) await send(alice, `Line ${i} ${tag}`);
+  await expect(text(bob, `Line 30 ${tag}`)).toBeVisible();
+  await expect(text(bob, `Needle ${tag}`)).not.toBeVisible();
+  await openTab(bob, 'Chats');
+  await text(bob, 'Search chats & messages').tap();
+  await fill(bob.screen.getByRole('textfield').last(), `Needle ${tag}`);
+  await text(bob, new RegExp(`Needle ${tag}`)).last().tap();
+  await expect(bob.screen.getByLabel('Attach photo or file')).toBeVisible();
+  await expect(text(bob, `Needle ${tag}`)).toBeVisible();
+  await expect(text(bob, `Line 30 ${tag}`)).not.toBeVisible();
+});
+
+test('messages and a photo get through a very slow network', async ({ phones: { alice, bob } }) => {
+  test.setTimeout(150_000);
+  setNetwork(alice, 'gsm', 'gprs');
+  await send(alice, `Slow ${tag}`);
+  await expect(text(bob, `Slow ${tag}`)).toBeVisible({ timeout: 60_000 });
+  await send(bob, `Slow back ${tag}`);
+  await expect(text(alice, `Slow back ${tag}`)).toBeVisible({ timeout: 60_000 });
+  setNetwork(alice, 'full', 'none');
+});
+
+test('messages survive the network dropping again and again', async ({ phones: { alice, bob } }) => {
+  test.setTimeout(150_000);
+  for (let i = 1; i <= 4; i++) {
+    setOffline(alice, i % 2 === 1);
+    await send(alice, `Hop ${i} ${tag}`);
+  }
+  setOffline(alice, false);
+  for (let i = 1; i <= 4; i++) {
+    await expect(text(bob, `Hop ${i} ${tag}`)).toBeVisible({ timeout: 45_000 });
+    await expect(text(bob, `Hop ${i} ${tag}`)).toHaveCount(1);
+  }
+});
+
+test('a file just under the 7 MB limit arrives, and a larger one is refused', async ({ phones: { alice, bob } }) => {
+  test.setTimeout(180_000);
+  const folder = mkdtempSync(join(tmpdir(), 'haydn-'));
+  for (const [name, bytes] of [[`big-${tag}.bin`, 6_900_000], [`toobig-${tag}.bin`, 7_600_000]] as const) {
+    writeFileSync(join(folder, name), randomBytes(bytes));
+    pushFile(alice, join(folder, name), `/sdcard/Download/${name}`);
+    await alice.screen.keyboard.hide();
+    await alice.screen.getByLabel('Attach photo or file').tap();
+    await text(alice, 'File').tap();
+    await text(alice, name).first().tap();
+    if (name.startsWith('toobig')) {
+      // The reason appears in a short Android message, which the tests can't read.
+      await expect(alice.screen.getByLabel('Attach photo or file')).toBeVisible();
+      await new Promise((done) => setTimeout(done, 5_000));
+      await expect(text(alice, 'Send file?')).not.toBeVisible();
+      await expect(text(alice, name)).not.toBeVisible();
+    } else {
+      await expect(text(alice, 'Send file?')).toBeVisible();
+      await text(alice, 'Send').tap();
+      await expect(text(bob, name).last()).toBeVisible({ timeout: 90_000 });
+    }
+  }
+});
+
+test('a call can be muted, put on speaker, and survives a short loss of network', async ({ phones: { alice, bob } }) => {
+  test.setTimeout(150_000);
+  const timer = /^\d\d:\d\d$/;
+  await alice.screen.keyboard.hide();
+  await alice.screen.getByLabel('Video call').tap();
+  await bob.screen.getByLabel('Answer with video').tap();
+  await expect(text(alice, timer)).toBeVisible();
+  for (const [off, on] of [['Mute microphone', 'Unmute microphone'], ['Turn video off', 'Turn video on']]) {
+    await alice.screen.getByLabel(off).tap();
+    await alice.screen.getByLabel(on).tap();
+    await expect(alice.screen.getByLabel(off)).toBeVisible();
+  }
+  const on = alice.screen.getByLabel('Turn speaker on');
+  const [press, then] = (await on.isVisible()) ? ['on', 'off'] : ['off', 'on'];
+  await alice.screen.getByLabel(`Turn speaker ${press}`).tap();
+  await expect(alice.screen.getByLabel(`Turn speaker ${then}`)).toBeVisible();
+  await alice.screen.getByLabel('Switch camera').tap();
+
+  setOffline(bob, true);
+  await new Promise((done) => setTimeout(done, 5_000));
+  setOffline(bob, false);
+  await new Promise((done) => setTimeout(done, 15_000));
+  // Either the call is still going on both phones, or it ended on both. One must never be left alone in it.
+  const going = await Promise.all([alice, bob].map((phone) => phone.screen.getByLabel('End call').isVisible()));
+  if (going[0]) await alice.screen.getByLabel('End call').tap();
+  for (const phone of [alice, bob]) await expect(phone.screen.getByLabel('Attach photo or file')).toBeVisible({ timeout: 45_000 });
+  await send(alice, `After the call ${tag}`);
+  await expect(text(bob, `After the call ${tag}`)).toBeVisible();
+});
+
+test('a new display name is saved, and says who will see it', async ({ phones: { alice } }) => {
+  await openTab(alice, 'You');
+  await text(alice, 'Display name').first().tap();
+  await expect(text(alice, /New chats show this name/)).toBeVisible();
+  for (const name of [`Alice ${tag}`, 'Alice']) {
+    await fill(alice.screen.getByRole('textfield').first(), name);
+    await alice.screen.keyboard.hide();
+    await text(alice, 'Save name').tap();
+    await expect(text(alice, 'Saved')).toBeVisible();
+    await expect(text(alice, name).first()).toBeVisible();
+  }
+});

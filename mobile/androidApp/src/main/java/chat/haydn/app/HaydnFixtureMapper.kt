@@ -14,7 +14,7 @@ import chat.haydn.ui.model.HaydnFixture
 import chat.haydn.ui.model.LinkedDevice
 import chat.haydn.ui.model.TrustState
 
-private fun BetaMessage.isGif() =
+internal fun BetaMessage.isGif() =
     fileMimeType.equals("image/gif", ignoreCase = true) || fileName?.endsWith(".gif", ignoreCase = true) == true
 
 private fun BetaMessage.imageLabel(): String? = when {
@@ -41,7 +41,7 @@ object HaydnFixtureMapper {
     ): HaydnFixture {
         val meName = state.meName.ifBlank { "You" }
         val meInitials = initialsFor(meName)
-        val convos = state.conversations.map { it.toConversationItem() }
+        val convos = state.conversations.newestFirst().map { it.toConversationItem() }
         val active = state.activeConversation
         val visibleMsgs = active?.messages?.filterNot { it.hiddenLocally }.orEmpty()
         val visibleIds = visibleMsgs.map { it.eventIdHex }.toSet()
@@ -98,6 +98,17 @@ object HaydnFixtureMapper {
         )
     }
 
+    /** New chats are stored on top, so a chat without messages keeps its place above the chat below it. */
+    private fun List<BetaConversation>.newestFirst(): List<BetaConversation> {
+        var below = 0L
+        val times = asReversed().map { chat ->
+            val time = chat.messages.lastOrNull { !it.hiddenLocally }?.createdAtMs ?: below
+            below = maxOf(below, time)
+            time
+        }.asReversed()
+        return indices.sortedByDescending { times[it] }.map { this[it] }
+    }
+
     private fun BetaConversation.toConversationItem(): ConversationItem {
         val last = messages.lastOrNull { !it.hiddenLocally }
         val lastVoiceDur = last?.voiceDurationMs
@@ -116,10 +127,10 @@ object HaydnFixtureMapper {
             initials = initialsFor(title),
             trust = toTrustState(),
             previewText = preview,
-            previewSender = if (last?.fromMe == true) "You" else if (isGroup) last?.senderName else null,
+            previewSender = if (isReadOnlyArchive || last?.isNotice == true) null else if (last?.fromMe == true) "You" else if (isGroup) last?.senderName else null,
             timeLabel = last?.timeLabel ?: "",
             unreadCount = unreadCount,
-            tailState = last?.delivery?.toDeliveryState(),
+            tailState = last?.takeUnless { isReadOnlyArchive || it.isNotice }?.delivery?.toDeliveryState(),
             hasKeyChangeWarning = trustStatus == BetaTrustStatus.KEY_CHANGED,
         )
     }
@@ -145,8 +156,8 @@ object HaydnFixtureMapper {
         messages.mapIndexed { idx, msg ->
             val prev = messages.getOrNull(idx - 1)
             val next = messages.getOrNull(idx + 1)
-            val isFirst = prev == null || prev.fromMe != msg.fromMe || prev.senderName != msg.senderName
-            val isLast = next == null || next.fromMe != msg.fromMe || next.senderName != msg.senderName
+            val isFirst = prev == null || prev.isNotice || prev.fromMe != msg.fromMe || prev.senderName != msg.senderName
+            val isLast = next == null || next.isNotice || next.fromMe != msg.fromMe || next.senderName != msg.senderName
 
             val renderedText = buildString {
                 if (msg.voiceDurationMs == null && !msg.text.isNullOrBlank()) {
@@ -164,11 +175,14 @@ object HaydnFixtureMapper {
                     sizeLabel = msg.fileSizeLabel ?: "Size unknown",
                     transport = FileTransport.Relay,
                     isGif = msg.isGif(),
+                    isPhoto = !msg.isGif() && isInlinePhotoType(msg.fileMimeType),
                 )
             }
 
             ChatMessage(
                 id = msg.eventIdHex,
+                isNotice = msg.isNotice,
+                sentAtMs = msg.createdAtMs,
                 senderName = if (msg.fromMe) null else msg.senderName,
                 fromMe = msg.fromMe,
                 text = renderedText,

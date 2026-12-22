@@ -55,7 +55,7 @@ internal suspend fun AndroidHaydnBetaController.reconcilePendingHandlePublicatio
                 },
                 register = { name ->
                     // Never fan out a retry to new relays or ones that already confirmed.
-                    check(op in registerHandle(HttpRelayClient(listOf(op)), entry.handle, name))
+                    check(op in registerHandle(relayClientFor(listOf(op), through = bundle.appState.relayUrls), entry.handle, name))
                 },
             )
         }.getOrDefault(PendingHandlePublication.Outcome.WAITING)
@@ -256,6 +256,20 @@ internal suspend fun AndroidHaydnBetaController.registerHandle(relay: HttpRelayC
         .toString()
         .toByteArray(Charsets.UTF_8)
     return relay.registerExactHandle(handle, body, proofSigner("PUT", "/v1/handles/$handle", body))
+}
+
+/**
+ * For accounts whose recovery directory predates [RecoveryDirectoryPayload.usernameKeyPrivHex]: the
+ * restored phone cannot open requests sent to its username, so publish a new key. If that fails,
+ * forget it so the next sync retries.
+ */
+internal suspend fun AndroidHaydnBetaController.republishRestoredHandle(relay: HttpRelayClient, handle: String) {
+    try {
+        registerHandle(relay, handle, bundle.appState.meName)
+    } catch (error: Throwable) {
+        commitBundle(bundle.copy(sealedIntroPrivHex = "", sealedIntroPubHex = ""))
+        if (error is kotlinx.coroutines.CancellationException) throw error
+    }
 }
 
 /** Caller holds the writer lock and has already persisted the intent for every target. */

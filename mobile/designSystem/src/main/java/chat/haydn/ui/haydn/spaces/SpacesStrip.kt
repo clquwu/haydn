@@ -132,7 +132,7 @@ internal fun ColumnScope.ChannelList(
                     Text("No channels yet", Modifier.padding(start = 32.dp, bottom = 8.dp),
                         style = MaterialTheme.typography.bodyMedium, color = c.onSurfaceVariant)
                 }
-                items(channels, key = { it.id }) { channel ->
+                items(channels, key = { "channel:${it.id}" }) { channel ->
                     val joined = voice?.spaceId == space.id && voice.channelId == channel.id
                     ChannelRow(channel, current?.id == channel.id, joined) {
                         if (channel.kind != ChannelKind.Stage) open(channel)

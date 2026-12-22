@@ -122,7 +122,7 @@ private suspend fun AndroidHaydnBetaController.resolveWordsForExport(
 
 private fun AndroidHaydnBetaController.buildCurrentDirectorySnapshot(): Pair<RecoveryDirectoryPayload, String> {
     val app = bundle.appState
-    val contacts = app.conversations.map { chat ->
+    val contacts = app.conversations.filterNot { it.groupOnly }.map { chat ->
         val meta = bundle.conversationMeta[chat.id]
         RecoveryContactEntry(
             conversationId = chat.id,
@@ -143,6 +143,13 @@ private fun AndroidHaydnBetaController.buildCurrentDirectorySnapshot(): Pair<Rec
         relayUrls = app.relayUrls,
         contacts = contacts,
         messageBackupEnabled = app.messageBackupEnabled,
+        // Keep Spaces that are still waiting to be rejoined, or this upload would erase them.
+        spaces = (
+            app.spaces.map { RecoverySpaceEntry(it.id, it.activeHubUrl) } +
+                bundle.pendingSpaceRestores
+            ).distinctBy { it.spaceId }.sortedBy { it.spaceId }.take(MAX_RECOVERY_SPACES),
+        usernameKeyPrivHex = bundle.sealedIntroPrivHex,
+        usernameKeyPubHex = bundle.sealedIntroPubHex,
     )
     // Deterministic change hash ignoring revision & updatedAtMs so idle syncs never upload duplicates!
     val fingerprintInput = backupFingerprintJson.encodeToString(
@@ -174,12 +181,17 @@ internal suspend fun AndroidHaydnBetaController.syncRecoveryDirectoryLocked(forc
             payload = payload,
         )
         val target = "/v1/backup/slots/$slotId"
-        relayClient().putBackupSlot(
-            slotIdHex = slotId,
-            revision = payload.revision,
-            ciphertext = ciphertext,
-            proofForOp = proofSigner("PUT", target, ciphertext),
-        )
+        try {
+            relayClient().putBackupSlot(
+                slotIdHex = slotId,
+                revision = payload.revision,
+                ciphertext = ciphertext,
+                proofForOp = proofSigner("PUT", target, ciphertext),
+            )
+        } catch (conflict: IllegalStateException) {
+            catchUpWithStoredDirectory(dirKey, archiveKey, slotId)
+            throw conflict
+        }
         commitBundle(
             bundle.copy(
                 directorySlotIdHex = slotId,
@@ -192,6 +204,39 @@ internal suspend fun AndroidHaydnBetaController.syncRecoveryDirectoryLocked(forc
         dirKey.fill(0)
         archiveKey.fill(0)
     }
+}
+
+/**
+ * The server holds a newer copy than this phone knows of: an upload whose answer was lost, or a restore that never
+ * got through. The next sync then uploads on top of it.
+ */
+private suspend fun AndroidHaydnBetaController.catchUpWithStoredDirectory(dirKey: ByteArray, archiveKey: ByteArray, slotId: String) {
+    if (bundle.directoryRevision == 0L) return restoreLate(dirKey, archiveKey, slotId)
+    val stored = relayClient().getBackupSlotCandidates(slotId, proofSigner("GET", "/v1/backup/slots/$slotId"))
+        .firstNotNullOfOrNull { (rev, ct) ->
+            runCatching { RecoveryBackupCrypto.openDirectory(dirKey, bundle.appState.meAccountIdHex, slotId, rev, ct).revision }.getOrNull()
+        } ?: return
+    if (stored > bundle.directoryRevision) commitBundle(bundle.copy(directoryRevision = stored))
+}
+
+private suspend fun AndroidHaydnBetaController.catchUpWithStoredMessages(dirKey: ByteArray, archiveKey: ByteArray, slotId: String) {
+    if (bundle.archiveManifestRevision == 0L) {
+        val dirSlotId = RecoveryBackupCrypto.hmacSha256(dirKey, "haydn.recovery.dir.slot.v1".encodeToByteArray()).toHexLower()
+        return restoreLate(dirKey, archiveKey, dirSlotId)
+    }
+    val stored = relayClient().getBackupSlotCandidates(slotId, proofSigner("GET", "/v1/backup/slots/$slotId"))
+        .firstNotNullOfOrNull { (rev, ct) ->
+            runCatching { RecoveryBackupCrypto.openArchiveManifest(archiveKey, bundle.appState.meAccountIdHex, slotId, rev, ct) }.getOrNull()
+        } ?: return
+    // Messages it already has are uploaded once more. A restore keeps one of each.
+    if (stored.revision > bundle.archiveManifestRevision) {
+        commitBundle(bundle.copy(archiveManifestRevision = stored.revision, archivedChunkRefs = stored.chunks))
+    }
+}
+
+private suspend fun AndroidHaydnBetaController.restoreLate(dirKey: ByteArray, archiveKey: ByteArray, dirSlotId: String) {
+    val manifestSlotId = RecoveryBackupCrypto.hmacSha256(archiveKey, "haydn.archive.manifest.slot.v1".encodeToByteArray()).toHexLower()
+    restoreDirectoryAndArchiveFromRelayLocked(RecoveryBackupCrypto.RecoverySubkeys(dirKey, dirSlotId, archiveKey, manifestSlotId), late = true)
 }
 
 // =============================================================================
@@ -265,12 +310,14 @@ internal suspend fun AndroidHaydnBetaController.syncMessageArchiveLocked(): Int 
         }
         val alreadyArchived = bundle.archivedMessageEventIds.toSet()
         val unarchived = mutableListOf<ArchivedTextMessage>()
-        for (chat in app.conversations) {
+        for (chat in app.conversations.filterNot { it.groupOnly }) {
             val allMsgs = (hydratedOlderMessages[chat.id].orEmpty() + chat.messages)
                 .distinctBy { it.eventIdHex }
                 .sortedBy { it.createdAtMs }
+            val disappearing = allMsgs.filter { it.expiresAtMs != null }.map { it.eventIdHex }.toSet()
             for (msg in allMsgs) {
-                if (msg.hiddenLocally) continue
+                // Disappearing messages never leave this phone in a backup, not even as a quote.
+                if (msg.hiddenLocally || msg.isNotice || msg.expiresAtMs != null) continue
                 val body = msg.text?.takeIf { it.isNotBlank() } ?: continue
                 if (msg.eventIdHex in alreadyArchived) continue
                 unarchived += ArchivedTextMessage(
@@ -280,15 +327,27 @@ internal suspend fun AndroidHaydnBetaController.syncMessageArchiveLocked(): Int 
                     senderName = msg.senderName,
                     text = body,
                     replyToEventIdHex = msg.replyToEventIdHex,
-                    replyPreviewText = msg.replyPreviewText,
+                    replyPreviewText = msg.replyPreviewText.takeUnless { msg.replyToEventIdHex in disappearing },
                     createdAtMs = msg.createdAtMs,
                 )
             }
         }
         if (unarchived.isEmpty()) return 0
 
-        val batches = RecoveryBackupCrypto.batchMessagesForChunks(unarchived)
         val relay = relayClient()
+        // The list of chunks has a fixed size, so fill up the last chunk instead of adding one per sync.
+        val refs = bundle.archivedChunkRefs
+        val toFill = if (refs.size >= COMPACT_ARCHIVE_AT) (refs.filter { it.messageCount < SMALL_ARCHIVE_CHUNK } + refs.last()).distinct()
+            else refs.takeLast(1)
+        val reopened = toFill.mapNotNull { ref ->
+            lastArchiveChunk?.takeIf { it.first == ref.objectIdHex }?.let { ref to it.second } ?: runCatching {
+                val ct = requireNotNull(relay.getBackupChunk(ref.objectIdHex, proofSigner("GET", "/v1/backup/chunks/${ref.objectIdHex}")))
+                ref to RecoveryBackupCrypto.openArchiveChunk(archiveKey, app.meAccountIdHex, ref.objectIdHex, ref.sha256Hex, ct).messages
+            }.getOrNull()
+        }
+        val batches = RecoveryBackupCrypto.batchMessagesForChunks((reopened.flatMap { it.second } + unarchived).distinctBy { it.eventIdHex })
+        // Before any upload, or every sync would leave behind chunks that nothing refers to.
+        check(refs.size - reopened.size + batches.size <= MAX_ARCHIVE_CHUNKS) { "Message backup is full" }
         val newChunkRefs = mutableListOf<ArchiveChunkRef>()
         for (batch in batches) {
             val objId = PlatformCrypto.randomBytes(32).toHexLower()
@@ -312,7 +371,7 @@ internal suspend fun AndroidHaydnBetaController.syncMessageArchiveLocked(): Int 
             )
         }
 
-        val combinedChunks = (bundle.archivedChunkRefs + newChunkRefs).distinctBy { it.objectIdHex }
+        val combinedChunks = (refs - reopened.map { it.first }.toSet() + newChunkRefs).distinctBy { it.objectIdHex }
         val nextRev = (bundle.archiveManifestRevision + 1L).coerceAtLeast(1L)
         val manifest = ArchiveManifestPayload(
             version = 1,
@@ -326,12 +385,17 @@ internal suspend fun AndroidHaydnBetaController.syncMessageArchiveLocked(): Int 
             slotIdHex = manifestSlotId,
             manifest = manifest,
         )
-        relay.putBackupSlot(
-            slotIdHex = manifestSlotId,
-            revision = nextRev,
-            ciphertext = manifestCt,
-            proofForOp = proofSigner("PUT", "/v1/backup/slots/$manifestSlotId", manifestCt),
-        )
+        try {
+            relay.putBackupSlot(
+                slotIdHex = manifestSlotId,
+                revision = nextRev,
+                ciphertext = manifestCt,
+                proofForOp = proofSigner("PUT", "/v1/backup/slots/$manifestSlotId", manifestCt),
+            )
+        } catch (conflict: IllegalStateException) {
+            catchUpWithStoredMessages(dirKey, archiveKey, manifestSlotId)
+            throw conflict
+        }
         val updatedIds = (bundle.archivedMessageEventIds + unarchived.map { it.eventIdHex }).distinct()
         commitBundle(
             bundle.copy(
@@ -341,6 +405,11 @@ internal suspend fun AndroidHaydnBetaController.syncMessageArchiveLocked(): Int 
                 archivedMessageEventIds = updatedIds,
             ),
         )
+        lastArchiveChunk = newChunkRefs.last().objectIdHex to batches.last()
+        // Only now, so being killed never loses a chunk that the stored list still names.
+        for ((ref, _) in reopened) runCatching {
+            relay.deleteBackupChunk(ref.objectIdHex, proofSigner("DELETE", "/v1/backup/chunks/${ref.objectIdHex}"))
+        }
         return unarchived.size
     } finally {
         dirKey.fill(0)
@@ -354,6 +423,7 @@ internal suspend fun AndroidHaydnBetaController.syncMessageArchiveLocked(): Int 
 
 internal suspend fun AndroidHaydnBetaController.restoreDirectoryAndArchiveFromRelayLocked(
     subkeys: RecoveryBackupCrypto.RecoverySubkeys,
+    late: Boolean = false,
 ) {
     val app = bundle.appState
     if (!app.isOnboarded || app.meAccountIdHex.isEmpty()) return
@@ -474,7 +544,14 @@ internal suspend fun AndroidHaydnBetaController.restoreDirectoryAndArchiveFromRe
     }
     // If any archived messages belonged to a conversation not listed in directory, still restore them!
     for ((cid, list) in messagesByConvo) {
-        if (cid in existingById) continue
+        val known = existingById[cid]
+        if (known != null) {
+            // The chats came back earlier and their messages only now.
+            if (known.isReadOnlyArchive && !known.isLocalCoppiceBacked) {
+                existingById[cid] = known.copy(messages = (known.messages + list).distinctBy { it.eventIdHex }.sortedBy { it.createdAtMs })
+            }
+            continue
+        }
         val sorted = list.distinctBy { it.eventIdHex }.sortedBy { it.createdAtMs }
         val peerName = sorted.firstOrNull { !it.fromMe && !it.senderName.isNullOrBlank() }?.senderName
             ?: "Restored chat"
@@ -491,6 +568,8 @@ internal suspend fun AndroidHaydnBetaController.restoreDirectoryAndArchiveFromRe
 
     val mergedConvos = existingById.values.toList()
     val archiveEnabled = when {
+        // By now it may have been turned off here, and it may have been off before.
+        late -> bundle.appState.messageBackupEnabled && recoveredDir?.messageBackupEnabled != false
         recoveredManifest != null -> true
         recoveredDir != null -> recoveredDir.messageBackupEnabled
         else -> bundle.appState.messageBackupEnabled
@@ -511,6 +590,12 @@ internal suspend fun AndroidHaydnBetaController.restoreDirectoryAndArchiveFromRe
             archiveManifestRevision = recoveredManifest?.revision ?: bundle.archiveManifestRevision,
             archivedChunkRefs = recoveredManifest?.chunks ?: bundle.archivedChunkRefs,
             archivedMessageEventIds = recoveredEventIds.distinct(),
+            pendingSpaceRestores = recoveredDir?.spaces ?: bundle.pendingSpaceRestores,
+            // A key this install made is already published with the username.
+            sealedIntroPrivHex = if (late && bundle.sealedIntroPrivHex.isNotEmpty()) bundle.sealedIntroPrivHex
+                else recoveredDir?.usernameKeyPrivHex.orEmpty().ifEmpty { bundle.sealedIntroPrivHex },
+            sealedIntroPubHex = if (late && bundle.sealedIntroPubHex.isNotEmpty()) bundle.sealedIntroPubHex
+                else recoveredDir?.usernameKeyPubHex.orEmpty().ifEmpty { bundle.sealedIntroPubHex },
             appState = bundle.appState.copy(
                 conversations = mergedConvos,
                 messageBackupEnabled = archiveEnabled,
@@ -518,4 +603,39 @@ internal suspend fun AndroidHaydnBetaController.restoreDirectoryAndArchiveFromRe
             ),
         ),
     )
+}
+
+private const val MAX_RECOVERY_SPACES = 32
+
+/** The list of chunks holds about 67. */
+private const val MAX_ARCHIVE_CHUNKS = 64
+private const val COMPACT_ARCHIVE_AT = 48
+private const val SMALL_ARCHIVE_CHUNK = 16
+
+/**
+ * Reopens restored Spaces. A hub that cannot be reached stays queued for a later sync. A Space the hub
+ * no longer lists for this account (left, removed or deleted) is dropped, not joined again.
+ */
+internal suspend fun AndroidHaydnBetaController.restorePendingSpacesLocked() {
+    val selectedSpace = bundle.appState.activeSpaceId
+    val selectedChannel = bundle.appState.activeSpaceChannelId
+    for ((hub, entries) in bundle.pendingSpaceRestores.groupBy { it.hubUrl }) {
+        // The hub's list also carries the current invite code, which may have changed since the backup.
+        val mine = runCatching { spaceClient().listSpaces(listOf(hub), bundle.appState.meAccountIdHex).second }
+            .getOrNull() ?: continue
+        val settled = entries.filter { entry ->
+            val manifest = mine.firstOrNull { it.spaceId == entry.spaceId }
+            manifest == null || bundle.appState.spaces.any { it.id == entry.spaceId } ||
+                runCatching { joinSpaceLocked(entry.spaceId, manifest.inviteCode, hub) }.isSuccess
+        }
+        commitBundle(bundle.copy(pendingSpaceRestores = bundle.pendingSpaceRestores - settled.toSet()))
+    }
+    // Joining selects a Space. Do not switch away from one the user is already in.
+    if (selectedSpace != null && selectedSpace != bundle.appState.activeSpaceId) {
+        commitBundle(
+            bundle.copy(
+                appState = bundle.appState.copy(activeSpaceId = selectedSpace, activeSpaceChannelId = selectedChannel),
+            ),
+        )
+    }
 }

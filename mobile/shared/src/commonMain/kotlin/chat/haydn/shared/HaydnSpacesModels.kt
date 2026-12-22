@@ -118,6 +118,13 @@ data class SpaceManifestInfo(
     @SerialName("updated_at_ms") val updatedAtMs: Long = 0L,
 )
 
+/** Newest matches first. When not [complete], there may be older matches than these. */
+@Serializable
+data class SpaceSearchPage(
+    val events: List<SpaceMessageInfo> = emptyList(),
+    val complete: Boolean = true,
+)
+
 @Serializable
 data class SpaceMessageInfo(
     val seq: Long,
@@ -252,8 +259,23 @@ data class BetaSpace(
     val vaultConversationIdByChannel: Map<String, String> = emptyMap(),
     /** Latest verified Falcon-signed Quilibrium L1 `SpaceManifestAnchor` control-plane checkpoint. */
     val latestAnchor: SpaceManifestAnchorInfo? = null,
+    /** When this phone last brought all of the Space's hubs up to date. */
+    val hubsCopiedAtMs: Long = 0L,
 ) {
     val id: String get() = manifest.spaceId
+    /** The Space's own hubs, the one everyone should use first. */
+    val hubs: List<String> get() = SpaceHubFailoverPolicy.orderedCandidateHubs(manifest.activeHubs, emptyList())
+
+    fun isAdmin(accountIdHex: String): Boolean =
+        accountIdHex == manifest.founderAccountHex || accountIdHex in manifest.adminAccounts
+
+    /** Changes when a message arrives or the settings change. */
+    internal val copyVersion: Long get() = manifest.channels.sumOf { it.lastSeq } * 100_003 + manifest.manifestRevision
+
+    /** Each hub numbers messages itself, so after moving to another one the messages have to be loaded again. */
+    internal fun onHub(hubUrl: String): BetaSpace =
+        if (activeHubUrl.isBlank() || activeHubUrl == hubUrl) copy(activeHubUrl = hubUrl)
+        else copy(activeHubUrl = hubUrl, messagesByChannel = emptyMap())
     val name: String get() = manifest.name
     val totalUnread: Int get() = manifest.channels.sumOf { it.unreadCount }
 
@@ -265,6 +287,8 @@ data class BetaSpace(
     }
 
     fun supportsHostedText(channelId: String): Boolean {
+        // The server must not be able to turn a private vault into a channel it can read.
+        if (channelId in vaultConversationIdByChannel) return false
         val channel = manifest.channels.singleOrNull { it.channelId == channelId } ?: return false
         return channel.hostedText
     }
@@ -467,6 +491,21 @@ object SpaceManifestVerifier {
  * Pure-KMP Zero-SPOF multi-hub selection & Selective Multi-Hub Hibernation planner:
  * keeps exactly 1 foreground hub active while marking all backup/background hubs parked.
  */
+/** The last time one Space was copied to its other hubs. */
+internal data class SpaceCopy(val version: Long, val atMs: Long, val complete: Boolean) {
+    /** Changes go out after a minute. Edits and reactions have no number of their own, so also copy now and then. */
+    fun isDue(currentVersion: Long, nowMs: Long): Boolean =
+        nowMs - atMs >= if (complete && currentVersion != version) CHANGED_MS else UNCHANGED_MS
+
+    companion object {
+        const val CHECK_EVERY_MS = 15_000L
+        const val CHANGED_MS = 60_000L
+        const val UNCHANGED_MS = 600_000L
+        /** Copied again each time, because hubs and phones disagree about the time. */
+        const val OVERLAP_MS = 3_600_000L
+    }
+}
+
 object SpaceHubFailoverPolicy {
     data class HubPlan(
         val foregroundHub: String,

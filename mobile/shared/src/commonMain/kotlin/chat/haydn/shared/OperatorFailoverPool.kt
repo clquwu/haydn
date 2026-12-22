@@ -1,7 +1,7 @@
 package chat.haydn.shared
 
 /**
- * Independent server capabilities advertised by `GET /v1/health` (`docs/QUILIBRIUM-BETA-INFRA.md`).
+ * Independent server capabilities advertised by `GET /v1/health` (`haydn-nodes: docs/QUILIBRIUM-BETA-INFRA.md`).
  * Failure of one subsystem on Server 1 MUST NOT disable healthy subsystems on Server 1.
  */
 enum class OperatorCapability {

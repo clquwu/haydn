@@ -1,0 +1,70 @@
+import { APP, expect, test, type Phone } from './support/phones';
+import { adb, enterPin, field, fill, openTab, text } from './support/haydn';
+
+// Needs the chat from 1-chat.test.ts. Runs after 7-account.test.ts: it replaces Bob's phone.
+const RELAY = process.env.HAYDN_RELAY_URL ?? 'http://10.0.2.2:8787';
+const password = 'correct horse battery';
+
+async function scrollTo(phone: Phone, label: string | RegExp) {
+  const row = text(phone, label).first();
+  for (let i = 0; i < 6 && !(await row.isVisible()); i++) await phone.screen.swipe('up');
+  return row;
+}
+
+test('an account can be moved with a backup file, and its messages come back', async ({ phones: { bob } }) => {
+  test.setTimeout(180_000);
+  adb(bob, 'shell', 'rm -f /sdcard/Download/*.haydn-backup*');
+  await openTab(bob, 'You');
+
+  await (await scrollTo(bob, 'Back up messages now')).tap();
+  await enterPin(bob, () => text(bob, /^Backed up \d+ new message|^Message backup is up to date/).isVisible());
+
+  await bob.screen.swipe('down');
+  await (await scrollTo(bob, 'Encrypted key backup')).tap();
+  await scrollTo(bob, 'Export .haydn-backup');
+  const fields = bob.screen.getByRole('textfield');
+  await fill(fields.nth((await fields.count()) - 2), password);
+  await bob.screen.keyboard.hide();
+  await fill(fields.last(), password);
+  await bob.screen.keyboard.hide();
+  await (await scrollTo(bob, 'Export .haydn-backup')).tap();
+  await enterPin(bob, () => text(bob, /^save$/i).isVisible());
+  await text(bob, /^save$/i).tap();
+  // The name shows up before the contents.
+  await expect.poll(() => Number(adb(bob, 'shell', 'cat /sdcard/Download/haydn-account* | wc -c'))).toBeGreaterThan(200);
+  // The file holds nothing readable.
+  expect(adb(bob, 'shell', 'cat /sdcard/Download/haydn-account*')).not.toMatch(/Bob|Alice/);
+
+  adb(bob, 'shell', 'pm', 'clear', APP);
+  for (const p of ['POST_NOTIFICATIONS', 'RECORD_AUDIO', 'CAMERA']) adb(bob, 'shell', 'pm', 'grant', APP, `android.permission.${p}`);
+  await bob.launchApp(APP);
+  await fill(field(bob, 0), 'Bob');
+  await bob.screen.keyboard.hide();
+  await text(bob, 'Restore with 24 words or a backup file').tap();
+  await (await scrollTo(bob, 'Import .haydn-backup file')).tap();
+  await text(bob, /^haydn-account/).last().tap();
+  await expect(text(bob, 'Unlock backup')).toBeVisible();
+
+  await fill(bob.screen.getByRole('textfield').last(), 'wrong password 123');
+  await bob.screen.keyboard.hide();
+  await text(bob, 'Unlock backup').tap();
+  await enterPin(bob, () => text(bob, /^Couldn’t unlock the backup/).isVisible());
+  await fill(bob.screen.getByRole('textfield').last(), password);
+  await bob.screen.keyboard.hide();
+  await text(bob, 'Unlock backup').tap();
+  await enterPin(bob, () => text(bob, 'Backup unlocked.').isVisible());
+
+  await (await scrollTo(bob, 'Advanced network settings')).tap();
+  await scrollTo(bob, 'Server addresses (comma-separated)');
+  await bob.screen.getByRole('textfield').last().scrollIntoViewIfNeeded();
+  await fill(bob.screen.getByRole('textfield').last(), RELAY);
+  await bob.screen.keyboard.hide();
+  await (await scrollTo(bob, 'Restore Haydn account')).tap();
+  await enterPin(bob, () => bob.screen.getByLabel('New chat').isVisible());
+  await text(bob, 'Alice').last().tap();
+  await expect(text(bob, 'Archived · Read only')).toBeVisible();
+  // The other tests have added a lot below it since.
+  const first = text(bob, 'Got all eight').first();
+  for (let i = 0; i < 25 && !(await first.isVisible()); i++) await bob.screen.swipe('down');
+  await expect(first).toBeVisible();
+});

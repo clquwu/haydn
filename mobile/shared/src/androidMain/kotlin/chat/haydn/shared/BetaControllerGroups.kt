@@ -131,11 +131,14 @@ internal suspend fun AndroidHaydnBetaController.sendGroupInnerEvent(
         }
     }
     val innerJson = innerEvent.encode().toHexLower()
+    require(innerJson.length <= HaydnEvent.MAX_TEXT_BODY_BYTES) { "text body must be shorter in a group" }
     val recipients = (targetMemberAccountIds ?: group.memberAccountIds)
         .filter { it != meAcct }
         .distinct()
     val peerMetas = recipients.mapNotNull { acct -> findActiveDmMetaForAccount(acct) }
-    require(peerMetas.isNotEmpty()) { "No active encrypted member chats are reachable for this group." }
+    // A message waits for members who are still being connected. A call cannot.
+    val waitingFor = if (action == "message") recipients.filter(::isStillConnecting) else emptyList()
+    require(peerMetas.isNotEmpty() || waitingFor.isNotEmpty()) { "No active encrypted member chats are reachable for this group." }
 
     val previewMsg = localPreviewMessage?.invoke(BetaDeliveryStatus.SENDING)
     if (previewMsg != null) {
@@ -150,11 +153,15 @@ internal suspend fun AndroidHaydnBetaController.sendGroupInnerEvent(
         )
     }
 
+    keepForLater(waitingFor, WaitingGroupEvent(groupIdHex, innerEvent.eventIdHex, innerJson, innerEvent.expiresAtMs))
     var sentAny = false
+    var waiting = waitingFor.isNotEmpty()
     for (dmMeta in peerMetas) {
         val wrapped = HaydnEvent(
             eventIdHex = PlatformCrypto.randomBytes(16).toHexLower(),
             createdAtMs = PlatformCrypto.nowEpochMillis(),
+            // The envelope carries the deadline so each pairwise copy is deleted on time.
+            expiresAtMs = innerEvent.expiresAtMs,
             kind = EventKind.GroupSync(
                 groupId = groupIdHex,
                 action = action,
@@ -163,12 +170,27 @@ internal suspend fun AndroidHaydnBetaController.sendGroupInnerEvent(
         )
         runCatching {
             ensureConversationAuthorizedForSend(dmMeta.groupIdHex)
-            enqueueAndTransmitControlEvent(dmMeta, wrapped)
-            sentAny = true
+            when (enqueueAndTransmitControlEvent(dmMeta, wrapped)) {
+                BetaDeliveryStatus.SENT_TO_RELAY -> sentAny = true
+                // Already in the outbox, which marks the message as sent once it gets through.
+                BetaDeliveryStatus.QUEUED_OFFLINE -> waiting = true
+                else -> Unit
+            }
+        }.onFailure {
+            if (it is kotlinx.coroutines.CancellationException) throw it
+            // Goes out with the next sync that gets through. Phones ignore a message they already have.
+            if (action == "message" && !isConversationFenced(dmMeta.groupIdHex)) {
+                keepForLater(listOf(dmMeta.peerAccountIdHex), WaitingGroupEvent(groupIdHex, innerEvent.eventIdHex, innerJson, innerEvent.expiresAtMs))
+                waiting = true
+            }
         }
     }
     if (previewMsg != null) {
-        val finalStatus = if (sentAny) BetaDeliveryStatus.SENT_TO_RELAY else BetaDeliveryStatus.FAILED
+        val finalStatus = when {
+            sentAny -> BetaDeliveryStatus.SENT_TO_RELAY
+            waiting -> BetaDeliveryStatus.QUEUED_OFFLINE
+            else -> BetaDeliveryStatus.FAILED
+        }
         commitBundle(
             bundle.copy(
                 appState = bundle.appState.copy(
@@ -185,7 +207,7 @@ internal suspend fun AndroidHaydnBetaController.sendGroupInnerEvent(
             ),
         )
     }
-    require(sentAny) { "Could not deliver group update to any member right now." }
+    require(sentAny || waiting) { "Could not deliver group update to any member right now." }
 }
 
 internal fun AndroidHaydnBetaController.markSmallGroupOwnerLostReadOnly(groupIdHex: String) {
@@ -221,7 +243,10 @@ internal suspend fun AndroidHaydnBetaController.handleIncomingGroupSync(
             if (meAcct !in syncEvent.memberAccounts) return
             if (syncEvent.memberAccounts.size !in 2..8) return
             val title = syncEvent.title?.trim()?.takeIf { it.isNotEmpty() } ?: return
-            if (gid in bundle.smallGroups) return
+            // The sender picks the ID, so it must never take the place of a chat that is already here.
+            if (gid in bundle.smallGroups || gid in bundle.conversationMeta || bundle.appState.conversations.any { it.id == gid }) return
+            // Someone met only through another group can't start groups here.
+            if (bundle.appState.conversations.none { !it.isGroup && !it.groupOnly && it.peerAccountIdHex == senderAccountIdHex }) return
             val nameMap = buildMap {
                 syncEvent.memberAccounts.forEachIndexed { idx, acct ->
                     val fallback = if (acct == senderAccountIdHex) senderDisplayName else "Member"
@@ -254,9 +279,15 @@ internal suspend fun AndroidHaydnBetaController.handleIncomingGroupSync(
                     ),
                 ),
             )
+            replayEarlyGroupEvents(gid)
         }
-        "message", "call" -> {
-            val group = bundle.smallGroups[gid] ?: return
+        "introduce" -> receiveIntroduction(senderAccountIdHex, syncEvent)
+        "message", "call", "call_join" -> {
+            val group = bundle.smallGroups[gid]
+            if (group == null) {
+                if (syncEvent.action == "message") keepEarlyGroupEvent(senderAccountIdHex, senderDisplayName, syncEvent, createdAtMs)
+                return
+            }
             if (senderAccountIdHex !in group.memberAccountIds) return
             val payloadHex = syncEvent.payloadJson?.takeIf { it.isNotBlank() } ?: return
             val innerEvent = runCatching { HaydnEvent.decode(payloadHex.hexToBytes()) }.getOrNull() ?: return
@@ -264,6 +295,8 @@ internal suspend fun AndroidHaydnBetaController.handleIncomingGroupSync(
             val senderLabel = group.memberDisplayNames[senderAccountIdHex] ?: senderDisplayName
             val nowMs = PlatformCrypto.nowEpochMillis()
             val safeTs = innerEvent.createdAtMs.takeIf { it in 1L..(nowMs + 300_000L) } ?: nowMs
+            val expiresAt = DisappearingMessages.localDeadline(innerEvent, nowMs)
+            if (expiresAt != null && expiresAt <= nowMs) return
 
             when (val k = innerEvent.kind) {
                 is EventKind.Text -> {
@@ -280,13 +313,18 @@ internal suspend fun AndroidHaydnBetaController.handleIncomingGroupSync(
                         replyPreviewText = replyPrev,
                         createdAtMs = safeTs,
                         timeLabel = formatTime(safeTs),
+                        expiresAtMs = expiresAt,
                     )
-                    val unreadInc = if (foregroundThreadConversationId == gid) 0 else 1
+                    addIncomingMessage(gid, msg)
+                }
+                is EventKind.DisappearingTimer -> {
+                    if (groupConvo.messages.any { it.eventIdHex == innerEvent.eventIdHex }) return
+                    val notice = timerNotice(innerEvent.eventIdHex, senderLabel, k.seconds, safeTs)
                     commitBundle(
                         bundle.copy(
                             appState = bundle.appState.copy(
                                 conversations = bundle.appState.conversations.map { c ->
-                                    if (c.id == gid) c.copy(messages = c.messages + msg, unreadCount = c.unreadCount + unreadInc) else c
+                                    if (c.id == gid) c.withIncomingTimer(k.seconds, safeTs, notice) else c
                                 },
                             ),
                         ),
@@ -295,6 +333,8 @@ internal suspend fun AndroidHaydnBetaController.handleIncomingGroupSync(
                 is EventKind.Reaction -> {
                     val chatMap = bundle.reactionIndex[gid].orEmpty().toMutableMap()
                     val msgMap = chatMap[k.targetIdHex].orEmpty().toMutableMap()
+                    // Anyone can react to a message that does not exist.
+                    if (chatMap.size > 1_000) chatMap.keys.retainAll(groupConvo.messages.map { it.eventIdHex }.toSet() + k.targetIdHex)
                     if (k.emoji == null) msgMap.remove(senderAccountIdHex) else msgMap[senderAccountIdHex] = k.emoji
                     if (msgMap.isEmpty()) chatMap.remove(k.targetIdHex) else chatMap[k.targetIdHex] = msgMap
                     commitBundle(bundle.copy(reactionIndex = bundle.reactionIndex + (gid to chatMap)))
@@ -313,17 +353,9 @@ internal suspend fun AndroidHaydnBetaController.handleIncomingGroupSync(
                         mediaMirrors = k.objectRef.mirrors,
                         createdAtMs = safeTs,
                         timeLabel = formatTime(safeTs),
+                        expiresAtMs = expiresAt,
                     )
-                    val unreadInc = if (foregroundThreadConversationId == gid) 0 else 1
-                    commitBundle(
-                        bundle.copy(
-                            appState = bundle.appState.copy(
-                                conversations = bundle.appState.conversations.map { c ->
-                                    if (c.id == gid) c.copy(messages = c.messages + msg, unreadCount = c.unreadCount + unreadInc) else c
-                                },
-                            ),
-                        ),
-                    )
+                    addIncomingMessage(gid, msg)
                 }
                 is EventKind.FileCard -> {
                     if (groupConvo.messages.any { it.eventIdHex == innerEvent.eventIdHex }) return
@@ -331,7 +363,7 @@ internal suspend fun AndroidHaydnBetaController.handleIncomingGroupSync(
                         eventIdHex = innerEvent.eventIdHex,
                         fromMe = false,
                         senderName = senderLabel,
-                        fileName = k.displayName,
+                        fileName = sanitizeAttachmentName(k.displayName),
                         fileMimeType = k.mimeType,
                         fileSizeLabel = formatBytes(k.sizeBytes),
                         fileObjectIdHex = k.objectRef.objectId,
@@ -340,19 +372,15 @@ internal suspend fun AndroidHaydnBetaController.handleIncomingGroupSync(
                         mediaMirrors = k.objectRef.mirrors,
                         createdAtMs = safeTs,
                         timeLabel = formatTime(safeTs),
+                        expiresAtMs = expiresAt,
                     )
-                    val unreadInc = if (foregroundThreadConversationId == gid) 0 else 1
-                    commitBundle(
-                        bundle.copy(
-                            appState = bundle.appState.copy(
-                                conversations = bundle.appState.conversations.map { c ->
-                                    if (c.id == gid) c.copy(messages = c.messages + msg, unreadCount = c.unreadCount + unreadInc) else c
-                                },
-                            ),
-                        ),
-                    )
+                    addIncomingMessage(gid, msg)
                 }
                 is EventKind.CallOffer -> {
+                    if (syncEvent.action == "call_join") {
+                        if (kotlin.math.abs(nowMs - innerEvent.createdAtMs) <= 60_000L) memberJoinedCall(gid, senderAccountIdHex, k)
+                        return
+                    }
                     // Group calls are strictly AUDIO ONLY (ignore any video=true flag)!
                     if (kotlin.math.abs(nowMs - innerEvent.createdAtMs) <= 60_000L) {
                         val incoming = synchronized(callSm) {
@@ -369,20 +397,17 @@ internal suspend fun AndroidHaydnBetaController.handleIncomingGroupSync(
                                 callerAccountIdHex = senderAccountIdHex,
                             )
                         }
-                        if (incoming != null) _activeCall.value = incoming
-                    }
-                }
-                is EventKind.CallAnswer -> {
-                    val nextCall = synchronized(callSm) {
-                        callSm.onRemoteAnswerConnecting(k.callIdHex, peerRequestsRelayOnly = k.relayOnly)
-                    }
-                    _activeCall.value = nextCall
-                    if (nextCall.phase == CallPhase.CONNECTING && k.sdp.startsWith("v=")) {
-                        runCatching {
-                            webRtcEngine.applyRemoteAnswerSdp(k.callIdHex, senderAccountIdHex, k.sdp)
+                        if (incoming != null) {
+                            _activeCall.value = incoming
+                            return
                         }
                     }
+                    // Too late, or on another call.
+                    if (groupConvo.messages.none { it.eventIdHex == innerEvent.eventIdHex }) {
+                        addIncomingMessage(gid, missedCallNotice(innerEvent.eventIdHex, video = false, atMs = safeTs))
+                    }
                 }
+                is EventKind.CallAnswer -> memberAnsweredCall(senderAccountIdHex, k)
                 is EventKind.CallIce -> {
                     webRtcEngine.addRemoteIceCandidate(
                         callIdHex = k.callIdHex,
@@ -393,13 +418,17 @@ internal suspend fun AndroidHaydnBetaController.handleIncomingGroupSync(
                     )
                 }
                 is EventKind.CallEnd -> {
-                    synchronized(callSm) {
-                        if (callSm.state.callIdHex == k.callIdHex) {
-                            callSm.endCall(k.reason)
-                            _activeCall.value = callSm.resetToIdle()
-                        }
+                    val call = synchronized(callSm) { callSm.state }
+                    if (call.callIdHex != k.callIdHex || call.conversationId != gid || call.phase != CallPhase.INCOMING_RINGING) {
+                        groupCallPeerLeft(k.callIdHex, senderAccountIdHex)
+                        return
                     }
-                    webRtcEngine.endSession()
+                    groupCall.left(k.callIdHex, senderAccountIdHex)
+                    // It keeps ringing when another member declines.
+                    if (senderAccountIdHex == call.callerAccountIdHex) {
+                        endCallFromPeer(k)
+                        addIncomingMessage(gid, missedCallNotice(innerEvent.eventIdHex, video = false, atMs = safeTs))
+                    }
                 }
                 else -> Unit
             }

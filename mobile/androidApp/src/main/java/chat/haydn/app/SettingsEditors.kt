@@ -113,13 +113,7 @@ internal fun DisplayNameRow(
             message = saved?.let { if (it) "Saved" else "Couldn’t save your name. Try again." },
             isError = saved == false,
         )
-        if (state.publicHandlePublished) {
-            Text(
-                "After saving, tap “Update username” so people who find you by username see your new name.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
+        SheetHint("New chats show this name. People you already chat with keep seeing the old one.")
     }
 }
 

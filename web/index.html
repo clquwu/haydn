@@ -4,39 +4,45 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <meta name="referrer" content="no-referrer">
-  <title>Haydn Web Companion — Seed-Free Browser Linking</title>
-  <style>
-    :root { color-scheme: dark; font-family: system-ui, -apple-system, sans-serif; }
-    body { margin: 0; background: #0f1115; color: #eef2f7; display: flex; justify-content: center; padding: 32px 16px; }
-    .card { width: 100%; max-width: 520px; background: #181c23; border: 1px solid #2a303c; border-radius: 24px; padding: 24px; }
-    h1 { margin: 0 0 8px; font-size: 22px; }
-    p { color: #b2bac7; font-size: 14px; line-height: 1.5; }
-    label { display: block; margin-top: 16px; font-size: 13px; color: #d3d9e3; }
-    input, textarea { width: 100%; box-sizing: border-box; margin-top: 6px; padding: 12px; border-radius: 12px; border: 1px solid #303746; background: #101318; color: #eef2f7; font-size: 14px; }
-    button { margin-top: 16px; width: 100%; padding: 14px; border: 0; border-radius: 999px; background: #dfe5f0; color: #111318; font-weight: 600; font-size: 15px; cursor: pointer; }
-    .badge { display: inline-block; padding: 4px 10px; border-radius: 999px; background: #222834; color: #c7d2e6; font-size: 12px; margin-bottom: 12px; }
-    pre { background: #101318; padding: 12px; border-radius: 12px; overflow: auto; font-size: 12px; color: #b7c3d8; }
-  </style>
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; style-src 'self'; connect-src *; base-uri 'none'; form-action 'none'">
+  <title>Haydn</title>
+  <link rel="stylesheet" href="./app.css">
 </head>
 <body>
-  <main class="card">
-    <span class="badge">Seed-Free Pairing · 24 Words Never Enter Browser</span>
-    <h1>Link this browser to Haydn</h1>
-    <p>
-      Open Haydn on your phone → <strong>You → Linked devices → Link a browser or device</strong>,
-      then paste the one-time <code>haydn://link/…</code> code below. Your phone authorizes this
-      browser’s own local device key — your 24 recovery words stay strictly on your phone.
-    </p>
-
-    <label for="deviceLabel">Browser label (shown on your phone)</label>
-    <input id="deviceLabel" type="text" value="Desktop Browser" maxlength="48">
-
-    <label for="linkInput">One-time pairing link</label>
-    <textarea id="linkInput" rows="3" placeholder="haydn://link/...#k=...&a=..."></textarea>
-
-    <button id="linkBtn" type="button">Request phone approval</button>
-    <pre id="statusLog">Ready. Waiting for a one-time pairing link from your phone.</pre>
+  <main id="link" hidden>
+    <form id="linkForm">
+      <h1>Link this browser</h1>
+      <p>On your phone, open Haydn and choose You, then Linked devices &amp; browsers, then Link browser or device. Copy the link and paste it here.</p>
+      <label for="linkInput">Link from your phone</label>
+      <textarea id="linkInput" rows="3" autocomplete="off" spellcheck="false" placeholder="haydn://link/" required></textarea>
+      <label for="deviceLabel">Name shown on your phone</label>
+      <input id="deviceLabel" type="text" maxlength="48" value="Browser" autocomplete="off">
+      <button id="linkButton" type="submit">Link browser</button>
+      <p id="linkStatus" role="status"></p>
+      <p class="quiet">Never type your 24 recovery words here. They stay on your phone.</p>
+    </form>
   </main>
-  <script type="module" src="./pairing.js"></script>
+  <div id="app" hidden>
+    <nav aria-label="Chats">
+      <header><h1 id="me">Haydn</h1><button id="forget" type="button" class="text">Unlink</button></header>
+      <p id="connection" role="status"></p>
+      <ul id="chats"></ul>
+    </nav>
+    <section aria-label="Chat">
+      <header><button id="back" type="button" class="text">Back</button><h2 id="title">Choose a chat</h2></header>
+      <ol id="messages" tabindex="0" aria-label="Messages" aria-live="polite"></ol>
+      <form id="composer" hidden>
+        <label class="hidden" for="message">Message</label>
+        <textarea id="message" rows="1" placeholder="Message"></textarea>
+        <button type="submit">Send</button>
+      </form>
+    </section>
+  </div>
+  <dialog id="forgetDialog">
+    <h2>Unlink this browser?</h2>
+    <p>This removes its key and disconnects it. To finish, also remove it on your phone under Linked devices &amp; browsers.</p>
+    <form method="dialog"><button value="no" class="text">Cancel</button><button value="yes">Unlink</button></form>
+  </dialog>
+  <script type="module" src="./app.js"></script>
 </body>
 </html>

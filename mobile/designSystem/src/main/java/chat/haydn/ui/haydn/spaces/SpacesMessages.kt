@@ -1,6 +1,7 @@
 package chat.haydn.ui.haydn.spaces
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.LazyColumn
@@ -17,9 +18,14 @@ import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import chat.haydn.ui.haydn.DayHeader
 import chat.haydn.ui.haydn.HaydnFloatingComposer
+import chat.haydn.ui.haydn.MessageBar
 import chat.haydn.ui.haydn.SwipeReplyRow
+import chat.haydn.ui.haydn.dayLabel
+import chat.haydn.ui.haydn.dayOf
 import chat.haydn.ui.haydn.messageActions
+import java.time.LocalDate
 
 @Composable
 internal fun ColumnScope.ChannelChat(
@@ -77,7 +83,13 @@ internal fun ColumnScope.ChannelChat(
     }
     if (searching) {
         OutlinedTextField(query, actions.search, Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
-            singleLine = true, label = { Text("Search channel") }, shape = RoundedCornerShape(24.dp))
+            singleLine = true, label = { Text("Search messages or people") }, shape = RoundedCornerShape(24.dp))
+        actions.searchEverywhere?.let { everywhere ->
+            FlowRow(Modifier.padding(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FilterChip(!everywhere, { actions.setSearchEverywhere(false) }, { Text("#${channel.name}") })
+                FilterChip(everywhere, { actions.setSearchEverywhere(true) }, { Text("Whole Space") })
+            }
+        }
     }
     if (status != null) {
         Text(status, Modifier.padding(horizontal = 16.dp, vertical = 4.dp).semantics { liveRegion = LiveRegionMode.Polite },
@@ -99,17 +111,34 @@ internal fun ColumnScope.ChannelChat(
         }
     } else key(query) {
         val list = rememberLazyListState()
-        LaunchedEffect(messages.last().id) {
-            if (list.firstVisibleItemIndex <= 1) list.scrollToItem(0)
+        val newest = messages.last().id
+        var followed by remember { mutableStateOf(newest) }
+        LaunchedEffect(newest) {
+            // The list stays on the post it showed, so with several new ones the old bottom has moved up.
+            withFrameNanos { }
+            val oldBottom = messages.lastIndex - messages.indexOfFirst { it.id == followed }
+            followed = newest
+            if (list.firstVisibleItemIndex <= oldBottom + 1) list.scrollToItem(0)
         }
         LazyColumn(Modifier.weight(1f).fillMaxWidth(), state = list, reverseLayout = true,
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.Top) {
+            val today = LocalDate.now()
             itemsIndexed(messages.asReversed(), key = { _, m -> m.id }) { index, message ->
                 val previous = messages.getOrNull(messages.lastIndex - index - 1)
-                val grouped = query.isBlank() && previous?.authorId == message.authorId &&
+                val day = message.timestamp.takeIf { it > 0 }?.let(::dayOf)
+                val newDay = query.isBlank() && day != null && day != previous?.let { dayOf(it.timestamp) }
+                val grouped = query.isBlank() && !newDay && previous?.authorId == message.authorId &&
                     previous.role == message.role && message.timestamp - previous.timestamp in 0L..300_000L
-                MessageRow(message, grouped, actions.channel.takeIf { channel.canChat })
+                Column {
+                    if (newDay && day != null) DayHeader(dayLabel(day, today), Modifier.padding(top = 12.dp))
+                    val found = message.foundIn
+                    MessageRow(
+                        message, grouped, actions.channel.takeIf { channel.canChat && found == null },
+                        time = if (day == null || day == today) message.time else "${dayLabel(day, today)}, ${message.time}",
+                        openFound = found?.let { { actions.selectChannel(it.id) } },
+                    )
+                }
             }
             if (!searching) actions.channel?.loadOlder?.let { load ->
                 item {
@@ -133,14 +162,19 @@ internal fun ColumnScope.ChannelChat(
 }
 
 @Composable
-private fun MessageRow(message: SpaceMessage, grouped: Boolean, actions: ChannelActions?) {
+private fun MessageRow(
+    message: SpaceMessage, grouped: Boolean, actions: ChannelActions?, time: String, openFound: (() -> Unit)?,
+) {
     val c = MaterialTheme.colorScheme
     val type = MaterialTheme.typography
     val available = actions?.takeUnless { message.deleted }
     val reply = available?.reply?.let { start -> { start(message) } }
-    val interaction = if (available == null) Modifier else Modifier.heightIn(min = 48.dp)
+    val interaction = if (openFound != null) {
+        Modifier.heightIn(min = 48.dp).clickable(role = Role.Button, onClickLabel = "Open channel", onClick = openFound)
+    } else if (available == null) Modifier else Modifier.heightIn(min = 48.dp)
         .messageActions("Message actions", { available.openMessage(message) }, reply)
     SwipeReplyRow(message.id, reply, left = true) {
+        available?.messageBar?.takeIf { it.messageId == message.id }?.let { MessageBar(it, fromMe = false) }
         Row(Modifier.fillMaxWidth().then(interaction).padding(top = if (grouped) 4.dp else 16.dp)
             .semantics(mergeDescendants = true) { if (grouped) contentDescription = message.author },
             horizontalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -157,10 +191,11 @@ private fun MessageRow(message: SpaceMessage, grouped: Boolean, actions: Channel
                             RoundedCornerShape(8.dp)).padding(horizontal = 7.dp, vertical = 2.dp),
                             style = type.labelSmall, color = if (accent) c.onTertiaryContainer else c.onPrimaryContainer)
                     }
-                    if (message.signatureVerified) SignedTime(message.time)
-                    else Text(message.time, style = type.labelMedium, color = c.onSurfaceVariant)
+                    if (message.signatureVerified) SignedTime(time)
+                    else Text(time, style = type.labelMedium, color = c.onSurfaceVariant)
+                    message.foundIn?.let { Text("#${it.name}", style = type.labelMedium, color = c.primary) }
                 } else if (message.signatureVerified) {
-                    SignedTime(message.time)
+                    SignedTime(time)
                 }
                 SpaceMessageBody(message, actions)
             }

@@ -56,6 +56,7 @@ class GifUiTest {
             )
             val messages = HaydnFixtureMapper.toFixture(state).threadMessages
             assertEquals(listOf(true, true, false), messages.map { it.file?.isGif })
+            assertEquals(listOf(false, false, true), messages.map { it.file?.isPhoto })
         }
     }
 
@@ -99,6 +100,23 @@ class GifUiTest {
         assertTrue(entries.all { it.single() == 0.toByte() })
         assertNull(cache.copy("0"))
         assertArrayEquals(byteArrayOf(1), active)
+    }
+
+    @Test fun onlyDrawablePhotosAreShownInline() {
+        for (mime in listOf("image/jpeg", "IMAGE/PNG", "image/webp", "image/heic")) assertTrue(mime, isInlinePhotoType(mime))
+        for (mime in listOf("image/svg+xml", "image/tiff", "application/pdf", null)) assertFalse("$mime", isInlinePhotoType(mime))
+    }
+
+    @Test fun cacheStaysWithinItsByteBudgetButKeepsTheNewestImage() {
+        val cache = GifCache(maxBytes = 10)
+        cache.put("a", ByteArray(6))
+        cache.put("b", ByteArray(6))
+        assertNull(cache.copy("a"))
+        assertNotNull(cache.copy("b"))
+        cache.put("big", ByteArray(20))
+        assertNull(cache.copy("b"))
+        assertNotNull(cache.copy("big"))
+        cache.close()
     }
 
     @Test fun aLateDownloadCannotRepopulateABackgroundedCache() {

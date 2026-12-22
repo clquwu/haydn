@@ -64,6 +64,20 @@ data class PendingOutgoingInvite(
     val submitted: Boolean = false,
     /** Audit Codex R9-M03: persisted invite expiry so expired submitted invites stop polling indefinitely! */
     val expiresAtMs: Long = 0L,
+    /** Connects two members of a group, so the chat it opens stays hidden. */
+    val groupOnly: Boolean = false,
+)
+
+@Serializable
+data class HeldInviteRequest(
+    val token: String,
+    val introText: String,
+    val creatorAccount: String,
+    val offerSha256: String,
+    val strictOriginUrl: String?,
+    val groupOnly: Boolean,
+    val notBeforeSecs: Long,
+    val expiresAtMs: Long,
 )
 
 @Serializable
@@ -200,6 +214,8 @@ data class PublishedInviteOfferMeta(
     val originOperatorUrl: String = "",
     val sdkOfferExpiresSecs: Long = 0L,
     val expiresAtMs: Long = 0L,
+    /** The group member this invite was made for. Accepted without asking, and only from them. */
+    val forGroupMember: String = "",
 )
 
 @Serializable
@@ -233,6 +249,8 @@ data class PersistedBetaBundle(
     val peerStatementsJson: Map<String, String> = emptyMap(),
     val conversationMeta: Map<String, ConversationCryptoMeta> = emptyMap(),
     val pendingOutgoingInvites: Map<String, PendingOutgoingInvite> = emptyMap(),
+    /** Requests that go out once this phone's clock has caught up with the invite's, by invite token. */
+    val heldInviteRequests: Map<String, HeldInviteRequest> = emptyMap(),
     val pendingOutgoingHandles: Map<String, PendingOutgoingHandleRequest> = emptyMap(),
     val publishedInviteOffers: Map<String, PublishedInviteOfferMeta> = emptyMap(),
     val verifiedIntroductions: Map<String, VerifiedIntroductionRecord> = emptyMap(),
@@ -286,8 +304,57 @@ data class PersistedBetaBundle(
     val sealedIntroPubHex: String = "",
     /** Small encrypted groups (2..8 members) tunneled over pairwise verified Coppice PQ channels. */
     val smallGroups: Map<String, SmallGroupMeta> = emptyMap(),
+    /** Group members this phone has no chat with yet, by account. */
+    val groupIntroductions: Map<String, GroupIntroduction> = emptyMap(),
+    /** Invites between two members of a group this account owns, on their way from one to the other. */
+    val groupInvitesToPass: List<GroupInviteToPass> = emptyList(),
+    /** Group messages for members this phone cannot reach yet, by account. */
+    val waitingGroupEvents: Map<String, List<WaitingGroupEvent>> = emptyMap(),
+    /** Group messages that arrived before the owner's message that creates the group. */
+    val earlyGroupEvents: List<EarlyGroupEvent> = emptyList(),
     /** User-friendly labels for authorized linked companion devices / browsers (keyed by deviceIdHex). */
     val linkedDeviceLabels: Map<String, String> = emptyMap(),
+    /** Spaces from the recovery directory that this phone has not rejoined yet. */
+    val pendingSpaceRestores: List<RecoverySpaceEntry> = emptyList(),
+    /** Private channels to linked browsers, by device ID. */
+    val browserLinks: Map<String, BrowserLink> = emptyMap(),
+    /** SDK message rows to delete, per Coppice chat: row ID to deadline. */
+    val expiringRows: Map<String, Map<String, Long>> = emptyMap(),
+)
+
+/** The lower account ID of the two makes the one-time invite. The group's owner passes it on. */
+@Serializable
+data class GroupIntroduction(
+    val accountIdHex: String,
+    val groupIdHex: String,
+    val token: String = "",
+    val link: String = "",
+    /** The owner has the link, or the other member has this phone's request. */
+    val sent: Boolean = false,
+    val expiresAtMs: Long = 0L,
+    val nextTryAtMs: Long = 0L,
+)
+
+@Serializable
+data class GroupInviteToPass(val groupIdHex: String, val from: String, val to: String, val link: String)
+
+@Serializable
+data class WaitingGroupEvent(
+    val groupIdHex: String,
+    val eventIdHex: String,
+    val payloadHex: String,
+    val expiresAtMs: Long? = null,
+)
+
+@Serializable
+data class EarlyGroupEvent(
+    val groupIdHex: String,
+    val senderAccountIdHex: String,
+    val senderName: String,
+    val payloadHex: String,
+    val createdAtMs: Long,
+    val expiresAtMs: Long? = null,
+    val receivedAtMs: Long = 0L,
 )
 
 @Serializable
@@ -525,6 +592,7 @@ class AndroidEncryptedStateStore(context: Context) {
     private var lastCommittedGeneration: Long = 0L
     /** Audit R5-H01: set whenever witness CAS outcome is ambiguous; blocks further writes until cold load() recovers! */
     private var commitUncertain: Boolean = false
+    internal val needsReload: Boolean get() = commitUncertain
 
     private data class WitnessRecord(
         val version: ByteArray,

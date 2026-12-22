@@ -19,6 +19,7 @@ internal fun AndroidHaydnBetaController.extractLinkedDevicesFromStatement(
     statementJson: String?,
     meDeviceIdHex: String,
     labels: Map<String, String>,
+    idByPublicKey: Map<String, String>,
 ): List<LinkedDeviceInfo> {
     if (statementJson.isNullOrBlank()) {
         return if (meDeviceIdHex.isNotBlank()) {
@@ -32,10 +33,7 @@ internal fun AndroidHaydnBetaController.extractLinkedDevicesFromStatement(
         for (i in 0 until arr.length()) {
             val d = arr.optJSONObject(i) ?: continue
             val pubHex = d.optString("public_key", "").lowercase()
-            val devId = d.optString("device", "").lowercase().ifEmpty {
-                if (pubHex.isNotEmpty()) PlatformCrypto.sha256(pubHex.hexToBytes()).toHexLower() else ""
-            }
-            if (devId.isEmpty()) continue
+            val devId = idByPublicKey[pubHex] ?: continue
             val isMe = devId.equals(meDeviceIdHex, ignoreCase = true)
             val label = when {
                 isMe -> "This phone"
@@ -54,11 +52,18 @@ internal fun AndroidHaydnBetaController.extractLinkedDevicesFromStatement(
     }
 }
 
+/** Device IDs come from the SDK. Working them out here once made this phone look like a stranger to itself. */
+private fun AndroidHaydnBetaController.deviceIdsByPublicKey(accountIdHex: String, statementJson: String?): Map<String, String> =
+    if (statementJson.isNullOrBlank()) emptyMap()
+    else runCatching { verifyStatementJsonAndMeta(accountIdHex, statementJson, previousJson = null).idByPublicKey }
+        .getOrDefault(emptyMap())
+
 internal fun AndroidHaydnBetaController.syncLinkedDevicesState(b: PersistedBetaBundle): PersistedBetaBundle {
     val devices = extractLinkedDevicesFromStatement(
         statementJson = b.myLatestStatementJson,
         meDeviceIdHex = b.appState.meDeviceIdHex,
         labels = b.linkedDeviceLabels,
+        idByPublicKey = deviceIdsByPublicKey(b.appState.meAccountIdHex, b.myLatestStatementJson),
     )
     return if (devices == b.appState.linkedDevices) b
     else b.copy(appState = b.appState.copy(linkedDevices = devices))
@@ -198,13 +203,17 @@ internal suspend fun AndroidHaydnBetaController.approveDeviceLinkRequestInternal
         }
 
         val meAcct = bundle.appState.meAccountIdHex
-        verifyStatementJsonAndMeta(meAcct, newStmtJson, previousJson = latestStmtJson)
+        val verified = verifyStatementJsonAndMeta(meAcct, newStmtJson, previousJson = latestStmtJson)
+        // The ID the person compared on both screens must belong to the key being approved.
+        require(verified.idByPublicKey[compPub] == req.deviceIdHex) { "The device ID does not match its key." }
         val relay = relayClient()
         relay.publishAccountStatement(
             accountIdHex = meAcct,
             statementJson = newStmtJson,
             requireAllOperators = (relay.operatorUrls.size >= 2),
         )
+        // Saved before the SDK sees it, so being killed in between is repaired at the next start.
+        commitBundle(bundle.copy(pendingOwnAccountStatements = listOf(newStmtJson)))
         withAccount { acct ->
             decodeOk(
                 acct.call(
@@ -217,6 +226,11 @@ internal suspend fun AndroidHaydnBetaController.approveDeviceLinkRequestInternal
             )
         }
 
+        val link = BrowserLink(
+            channelKeyHex = PlatformCrypto.randomBytes(32).toHexLower(),
+            tokenHex = PlatformCrypto.randomBytes(32).toHexLower(),
+            relayUrl = session.originOperatorUrl,
+        )
         val replyBytes = DevicePairingCrypto.encryptReply(
             pairingKeyHex = session.pairingKeyHex,
             sessionIdHex = session.sessionIdHex,
@@ -226,6 +240,8 @@ internal suspend fun AndroidHaydnBetaController.approveDeviceLinkRequestInternal
                 status = "authorized",
                 accountIdHex = meAcct,
                 statementJson = newStmtJson,
+                channelKeyHex = link.channelKeyHex,
+                channelTokenHex = link.tokenHex,
             ),
         )
         runCatching {
@@ -236,7 +252,9 @@ internal suspend fun AndroidHaydnBetaController.approveDeviceLinkRequestInternal
         val updatedBundle = syncLinkedDevicesState(
             bundle.copy(
                 myLatestStatementJson = newStmtJson,
+                pendingOwnAccountStatements = emptyList(),
                 linkedDeviceLabels = nextLabels,
+                browserLinks = bundle.browserLinks + (req.deviceIdHex to link),
                 appState = bundle.appState.copy(
                     activeDeviceLinkSession = null,
                     lastSyncLabel = "${req.deviceLabel} linked (seed kept off browser)",
@@ -291,15 +309,13 @@ internal suspend fun AndroidHaydnBetaController.revokeLinkedDeviceInternal(
         val latestStmtJson = requireNotNull(bundle.myLatestStatementJson) { "Missing own AccountStatement" }
         val latestObj = JSONObject(latestStmtJson)
         val existingArr = latestObj.getJSONArray("devices")
+        val idByPublicKey = deviceIdsByPublicKey(bundle.appState.meAccountIdHex, latestStmtJson)
         val kept = JSONArray()
         var removed = false
         for (i in 0 until existingArr.length()) {
             val d = existingArr.getJSONObject(i)
             val pubHex = d.optString("public_key", "").lowercase()
-            val dId = d.optString("device", "").lowercase().ifEmpty {
-                if (pubHex.isNotEmpty()) PlatformCrypto.sha256(pubHex.hexToBytes()).toHexLower() else ""
-            }
-            if (dId == targetId) {
+            if (idByPublicKey[pubHex] == targetId) {
                 removed = true
             } else {
                 kept.put(d)
@@ -329,12 +345,25 @@ internal suspend fun AndroidHaydnBetaController.revokeLinkedDeviceInternal(
         }
         val meAcct = bundle.appState.meAccountIdHex
         verifyStatementJsonAndMeta(meAcct, newStmtJson, previousJson = latestStmtJson)
+        val removedLink = bundle.browserLinks[targetId]
+        val removedSession = browserSessions[targetId]
+        // Stop sending it chats first, whatever happens to the requests below.
+        commitBundle(bundle.copy(browserLinks = bundle.browserLinks - targetId))
+        browserSessions.remove(targetId)
         val relay = relayClient()
+        // Clears the chats from its screen, if it is open.
+        val epoch = removedSession?.epoch
+        if (removedLink != null && epoch != null) runCatching {
+            val bye = BrowserUpdate(epoch = epoch, n = removedSession.sent + 1, type = "bye", now = PlatformCrypto.nowEpochMillis())
+            relay.postCompanion("browser", removedLink.tokenHex, BrowserCompanion.sealUpdate(removedLink, bye), removedLink.relayUrl)
+        }
         relay.publishAccountStatement(
             accountIdHex = meAcct,
             statementJson = newStmtJson,
             requireAllOperators = (relay.operatorUrls.size >= 2),
         )
+        // Saved before the SDK sees it, so being killed in between is repaired at the next start.
+        commitBundle(bundle.copy(pendingOwnAccountStatements = listOf(newStmtJson)))
         withAccount { acct ->
             decodeOk(
                 acct.call(
@@ -350,6 +379,7 @@ internal suspend fun AndroidHaydnBetaController.revokeLinkedDeviceInternal(
             syncLinkedDevicesState(
                 bundle.copy(
                     myLatestStatementJson = newStmtJson,
+                    pendingOwnAccountStatements = emptyList(),
                     linkedDeviceLabels = bundle.linkedDeviceLabels - targetId,
                     appState = bundle.appState.copy(
                         lastSyncLabel = "Device removed and revoked across servers",

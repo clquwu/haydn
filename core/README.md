@@ -1,6 +1,8 @@
-# `core/` — Haydn Rust Core (P0 Gate)
+# Coppice SDK
 
-This directory will host the Rust workspace for Haydn:
-- Pinned `QuilibriumNetwork/coppice-client` dependency (record exact commit SHA & verify `engine-origin.json`).
-- `haydn-core`: encrypted event envelope, monotonic `u64` crash-safe send journal (`send_once_checked`, `FixedAccounts::direct`), Quilibrium light client (`docs/private-chat-quil-client-spec.md`), delivery conformance adapter (Dispatch vs. Coppice relay), `iroh` / Sia file transfer coordination.
-- See `docs/START-HERE.md` and `docs/HAYDN-UNIFIED-PLAN.md` §3–§4 for the exact P0 tasks and exit gates.
+- `vendor/coppice-client`: `QuilibriumNetwork/coppice-client` as a submodule, pinned in [COPPICE-PIN.md](COPPICE-PIN.md).
+- `scripts/build_android_coppice.sh` (`.ps1` on Windows): builds the Android libraries.
+- `scripts/build_web_coppice.sh`: builds the browser module into `web/vendor`.
+- `scripts/verify_coppice_pin.py`: checks the pinned commit and its files.
+
+haydn-nodes pins the same commit. **Move both pins together**, because the app and the servers exchange SDK data.

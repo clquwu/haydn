@@ -44,7 +44,6 @@ internal suspend fun AndroidHaydnBetaController.refreshOwnStatementsStrict() {
     val cachedJson = bundle.myLatestStatementJson
     val cachedInfo = cachedJson?.let { verifyStatementJsonAndMeta(me, it, previousJson = null) }
     val currentRev = cachedInfo?.revision ?: 0L
-    val prevDevices = cachedInfo?.devicePubKeys ?: emptySet()
     val relay = relayClient()
     // Audit H-02 / R3-M04 / R7-H06: check /latest against trusted local (revision, digest) even single-op,
     // and require all configured operators when >= 2 are configured to block split-view withholding!
@@ -60,16 +59,15 @@ internal suspend fun AndroidHaydnBetaController.refreshOwnStatementsStrict() {
         .getOrThrow()
     if (newer.isEmpty() && bundle.pendingOwnAccountStatements.isEmpty()) return
     var prev = cachedJson
-    var prevDevs = prevDevices
     var revocationDetected = false
     val verifiedChain = mutableListOf<String>()
     var finalMeta: VerifiedStatementInfo? = null
     for (stmtStr in newer) {
         val info = verifyStatementJsonAndMeta(me, stmtStr, previousJson = prev)
-        if (prevDevs.isNotEmpty() && !info.devicePubKeys.containsAll(prevDevs)) {
+        // Only this phone is a member of its chats, so removing a linked browser must not pause them.
+        if (bundle.appState.meDeviceIdHex !in info.deviceIds) {
             revocationDetected = true
         }
-        prevDevs = info.devicePubKeys
         prev = stmtStr
         finalMeta = info
         verifiedChain += stmtStr
@@ -205,21 +203,25 @@ internal suspend fun AndroidHaydnBetaController.refreshPeerStatementsStrict(peer
     var prevDevs = prevDevices
     var revocationDetected = false
     val verifiedChain = mutableListOf<String>()
+    var keptDeviceIds: Set<String>? = null
     for (stmtStr in newer) {
         val info = verifyStatementJsonAndMeta(peerAccount, stmtStr, previousJson = prev)
         if (prevDevs.isNotEmpty() && !info.devicePubKeys.containsAll(prevDevs)) {
             revocationDetected = true
         }
         prevDevs = info.devicePubKeys
+        keptDeviceIds = keptDeviceIds?.intersect(info.deviceIds) ?: info.deviceIds
         prev = stmtStr
         verifiedChain += stmtStr
     }
     if (prev != null && prev != cachedJson) {
         val affectedIds = bundle.conversationMeta.filterValues { it.peerAccountIdHex == peerAccount }.keys
+        // Removing a linked browser must not pause chats it was never part of.
+        val fencedIds = if (!revocationDetected) emptySet() else affectedIds.filter {
+            peerDeviceRemoved(bundle.conversationMeta[it]?.peerBindingJson, keptDeviceIds.orEmpty())
+        }.toSet()
         // Audit R4-H01: engage live in-memory fence IMMEDIATELY BEFORE disk commit!
-        if (revocationDetected) {
-            affectedIds.forEach { liveFencedConversations.add(it) }
-        }
+        fencedIds.forEach { liveFencedConversations.add(it) }
         // Audit H-01: commit statement advancement + egress fences + quarantined drafts + KEY_CHANGED atomically!
         val revokeReason = "Peer device authorization revoked. Verify contact devices."
         val updatedMetaMap = bundle.conversationMeta.mapValues { (cid, m) ->
@@ -229,13 +231,13 @@ internal suspend fun AndroidHaydnBetaController.refreshPeerStatementsStrict(peer
                 m.copy(
                     pendingEndpointStatements = m.pendingEndpointStatements +
                         (peerAccount to (existing + verifiedChain)),
-                    egressFenced = if (revocationDetected) true else m.egressFenced,
+                    egressFenced = if (cid in fencedIds) true else m.egressFenced,
                 )
             }
         }
-        val updatedOutbox = if (revocationDetected) {
+        val updatedOutbox = if (fencedIds.isNotEmpty()) {
             bundle.outboxDrafts.mapValues { (cid, drafts) ->
-                if (cid !in affectedIds) drafts
+                if (cid !in fencedIds) drafts
                 else drafts.map { d ->
                     if (d.status == "queued" || d.status == "prepared") {
                         d.copy(status = "quarantined", quarantineReason = revokeReason)
@@ -247,9 +249,9 @@ internal suspend fun AndroidHaydnBetaController.refreshPeerStatementsStrict(peer
         } else {
             bundle.outboxDrafts
         }
-        val updatedConvos = if (revocationDetected) {
+        val updatedConvos = if (fencedIds.isNotEmpty()) {
             bundle.appState.conversations.map { chat ->
-                if (chat.id in affectedIds) {
+                if (chat.id in fencedIds) {
                     chat.copy(
                         trustStatus = BetaTrustStatus.KEY_CHANGED,
                         messages = chat.messages.map { m ->
@@ -386,6 +388,8 @@ internal data class VerifiedStatementInfo(
     val digestHex: String,
     val devicePubKeys: Set<String>,
     val deviceIds: Set<String>,
+        /** The SDK's ID for each device, by lowercase public key. */
+        val idByPublicKey: Map<String, String> = emptyMap(),
 )
 
 /**
@@ -423,6 +427,7 @@ internal fun AndroidHaydnBetaController.verifyStatementJsonAndMeta(
     val devs = ok.optJSONArray("devices")
     val pubKeys = mutableSetOf<String>()
     val devIds = mutableSetOf<String>()
+    val idByPublicKey = mutableMapOf<String, String>()
     if (devs != null) {
         for (i in 0 until devs.length()) {
             val obj = devs.getJSONObject(i)
@@ -430,9 +435,10 @@ internal fun AndroidHaydnBetaController.verifyStatementJsonAndMeta(
             val id = obj.optString("id", "").lowercase()
             if (pk.isNotEmpty()) pubKeys.add(pk)
             if (id.isNotEmpty()) devIds.add(id)
+            if (id.isNotEmpty() && pk.isNotEmpty()) idByPublicKey[pk.lowercase()] = id
         }
     }
-    val info = VerifiedStatementInfo(revision = rev, digestHex = digest, devicePubKeys = pubKeys, deviceIds = devIds)
+    val info = VerifiedStatementInfo(revision = rev, digestHex = digest, devicePubKeys = pubKeys, deviceIds = devIds, idByPublicKey = idByPublicKey)
     if (cacheKey != null) {
         if (verifiedStatementCache.size >= 64) {
             val it = verifiedStatementCache.entries.iterator()

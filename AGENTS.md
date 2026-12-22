@@ -8,6 +8,8 @@ Build **Haydn**, an open-source (AGPL-3.0), post-quantum private messenger on Qu
 - **Current phase:** **P0 Technical Gate** (`coppice-client` pin + `coppice-mobile` Android `arm64-v8a` build + `haydn-core` checked DM/crash-safe outbox + Dispatch vs. Coppice-relay conformance spike).
 - **Do not jump ahead** to calls, web PWA, or cosmetic rewrites before P0 passes.
 
+- **Two repositories:** `haydn` holds the apps (`mobile/`, `web/`, `mobile-tests/`). `haydn-nodes` holds the servers. A change to the protocol between them needs both, and both pin the same `coppice-client` commit.
+
 ## 2. Hard Product & Architecture Rules
 1. **Use `QuilibriumNetwork/coppice-client` directly** (dual MIT/Apache-2.0, shipped 2026-11-27). Do NOT build custom MLS or custom parallel ML-DSA/ML-KEM account identity stacks.
 2. **One SDK writer per protected store** (serialized off the UI thread). Use official `coppice-mobile` JNI/Swift bindings and WASM worker — never wrap a second SDK instance through UniFFI.

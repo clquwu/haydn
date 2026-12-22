@@ -33,6 +33,8 @@ data class HaydnAppState(
     val pendingHandlePublishOrigins: List<String> = emptyList(),
     val pendingHandleUnpublishOrigins: List<String> = emptyList(),
     val handleDiscoveryUnknown: Boolean = false,
+    /** Members of a group are still being connected with this phone. */
+    val connectingMembers: Boolean = false,
     val meAccountIdHex: String = "",
     val meDeviceIdHex: String = "",
     val wordsSaved: Boolean = false,
@@ -50,6 +52,8 @@ data class HaydnAppState(
     val ohttpGatewayUrl: String = "",
     val hideIpFromContacts: Boolean = true,
     val genericLockscreenAlerts: Boolean = true,
+    /** Keeps checking for calls and messages while the app is closed. */
+    val stayConnected: Boolean = true,
     val showChatPrivacyBanner: Boolean = true,
     val messageBackupEnabled: Boolean = true,
     val readReceiptsEnabled: Boolean = false,
@@ -188,7 +192,7 @@ data class HaydnAppState(
         ),
         PrivacyObserverRow(
             observer = "Hiding & disappearing messages",
-            visibility = "“Hide on this phone” only hides the message here. Others can still see it. Disappearing message timers are coming in a future update.",
+            visibility = "“Hide on this phone” only hides the message here. Others can still see it. Disappearing messages are deleted from every phone in the chat when their time is up, but someone can still copy or photograph them first.",
         ),
     )
 }
@@ -212,6 +216,11 @@ data class BetaConversation(
     /** Audit Codex R11-L07: computed atomically inside publishUiState() under stateMutex. */
     val hasOlderMessages: Boolean = false,
     val messages: List<BetaMessage> = emptyList(),
+    /** Timer for messages sent from now on. 0 means off. */
+    val disappearingSeconds: Int = 0,
+    val disappearingSetAtMs: Long = 0L,
+    /** Only carries group messages between two members who have no chat of their own. Never shown. */
+    val groupOnly: Boolean = false,
 )
 
 @Serializable
@@ -254,6 +263,10 @@ data class BetaMessage(
     val timeLabel: String,
     val delivery: BetaDeliveryStatus? = null,
     val hiddenLocally: Boolean = false,
+    /** When this phone deletes the message. Null keeps it. */
+    val expiresAtMs: Long? = null,
+    /** A line about the chat itself, such as a timer change. Not something a person wrote. */
+    val isNotice: Boolean = false,
 )
 
 @Serializable

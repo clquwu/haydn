@@ -66,6 +66,11 @@ class SpacesIntegrationTest {
         }
     }
 
+    @Test fun aHubThatRepeatsAChannelDoesNotBreakTheList() {
+        val twice = space.copy(manifest = manifest.copy(channels = manifest.channels + manifest.channels))
+        assertEquals(listOf("general", "vault", "audio"), twice.toSpace(null).channels.map { it.id })
+    }
+
     @Test fun stagePreviewShowsOnlyTheFirstTwelveOfALargeAudience() {
         val audience = List(1_000) {
             SpaceVoiceParticipant("id$it", "Guest $it", muted = true, role = VoiceStageRole.LISTENER)
@@ -218,5 +223,13 @@ class SpacesIntegrationTest {
         val member = access("user")
         assertFalse(manifest.canModerateStageTarget("user", member, "other"))
         assertFalse(member.members || member.channels || member.messages || member.roles)
+    }
+
+    @Test
+    fun searchFindsPeopleAndWordsInAnyOrder() {
+        assertTrue(matchesSearch("bob piz", "Pizza tonight?", "Bob"))
+        assertTrue(matchesSearch("PIZZA", "Pizza tonight?", "Bob"))
+        assertFalse(matchesSearch("alice pizza", "Pizza tonight?", "Bob"))
+        assertFalse(matchesSearch("izza", "Pizza tonight?", "Bob"))
     }
 }

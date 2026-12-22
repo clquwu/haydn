@@ -10,15 +10,26 @@ object SyncPollingPolicy {
         relayConnected: Boolean,
         consecutiveOfflinePolls: Int,
         hasActiveEnrollment: Boolean = false,
+        enrollingPolls: Int = 0,
     ): Long = when {
         !relayConnected -> if (consecutiveOfflinePolls <= 1) 5_000L else 8_000L
-        hasActiveEnrollment -> 350L
+        hasActiveEnrollment && enrollingPolls <= MAX_FAST_ENROLLING_POLLS -> 350L
         inActiveThread || hasActiveCall || invitesSheetOpen || hasPendingWork -> 1_500L
         else -> 3_000L
     }
 
+    /** The other phone may never answer, so setting up a chat is only checked this often for a while. */
+    const val MAX_FAST_ENROLLING_POLLS = 60
+
+    /** The same while the app is closed. Slower, because every check costs battery. */
+    fun backgroundDelayMs(hasActiveCall: Boolean, consecutiveOfflinePolls: Int): Long = when {
+        hasActiveCall -> 1_500L
+        consecutiveOfflinePolls > 0 -> (consecutiveOfflinePolls * 10_000L).coerceAtMost(60_000L)
+        else -> 5_000L
+    }
+
     fun hasActiveEnrollment(state: HaydnAppState): Boolean =
-        state.conversations.any { !it.isReadOnlyArchive && !it.isLocalCoppiceBacked }
+        state.connectingMembers || state.conversations.any { !it.isReadOnlyArchive && !it.isLocalCoppiceBacked }
 
     fun hasPendingWork(state: HaydnAppState): Boolean =
         state.pendingHandlePublishOrigins.isNotEmpty() ||

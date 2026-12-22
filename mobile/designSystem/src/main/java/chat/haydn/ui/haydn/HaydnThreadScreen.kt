@@ -23,12 +23,12 @@ import androidx.compose.foundation.content.MediaType
 import androidx.compose.foundation.content.TransferableContent
 import androidx.compose.foundation.content.contentReceiver
 import androidx.compose.foundation.content.hasMediaType
-import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.relocation.BringIntoViewRequester
-import androidx.compose.foundation.relocation.bringIntoViewRequester
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -36,7 +36,6 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.input.TextFieldLineLimits
 import androidx.compose.foundation.text.input.clearText
 import androidx.compose.foundation.text.input.TextFieldState
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.Reply
@@ -81,6 +80,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.draw.clip
 import chat.haydn.ui.model.ChatMessage
 import chat.haydn.ui.model.DeliveryState
 import chat.haydn.ui.model.FixtureState
@@ -94,6 +95,7 @@ import chat.haydn.ui.variants.codex.Monogram
 import chat.haydn.ui.variants.codex.PixelFrame
 import chat.haydn.ui.variants.codex.TransferStyle
 import chat.haydn.ui.variants.codex.runShape
+import java.time.LocalDate
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import androidx.compose.runtime.rememberCoroutineScope
@@ -133,8 +135,11 @@ fun HaydnThreadScreen(
     voicePlaybackProgress: Float = 0f,
     voicePlaybackElapsedSecs: Int = 0,
     onToggleVoicePlayback: ((String) -> Unit)? = null,
+    voicePlaybackSpeed: Float = 1f,
+    onCycleVoiceSpeed: (() -> Unit)? = null,
+    messageBar: MessageBarActions? = null,
     onReplyToMessage: ((String) -> Unit)? = null,
-    gifContent: (@Composable (ChatMessage) -> Unit)? = null,
+    imageContent: (@Composable (ChatMessage) -> Unit)? = null,
     onReceiveGifUri: (suspend (Uri) -> Unit)? = null,
     composerFooter: (@Composable () -> Unit)? = null,
 ) {
@@ -203,174 +208,192 @@ fun HaydnThreadScreen(
                 )
             }
 
-            // Start at the latest message. Prepending a history page leaves the tail unchanged.
-            val scroll = remember(draftKey, initialMessageId) { ScrollState(Int.MAX_VALUE) }
-            val target = remember(draftKey, initialMessageId) { BringIntoViewRequester() }
+            // Scrolling is measured from the latest message, so 0 is the bottom. The keyboard, reactions and
+            // older history can then change the height without moving the messages above the composer.
+            val list = remember(draftKey, initialMessageId) { LazyListState() }
             var highlight by remember(draftKey, initialMessageId) { mutableStateOf(initialMessageId) }
-            val messages = fixture.threadMessages
+            // A list stops the app when two rows share an ID.
+            val messages = remember(fixture.threadMessages) { fixture.threadMessages.distinctBy { it.id } }
             val tail = messages.lastOrNull()?.id
             var previous by remember(draftKey) { mutableStateOf(messages.size to tail) }
-            val scrollSpec = MaterialTheme.motionScheme.defaultSpatialSpec<Float>()
             LaunchedEffect(draftKey, messages.size, tail) {
                 val (oldSize, oldTail) = previous
                 previous = messages.size to tail
                 if (oldTail != tail && tail != null && (messages.size > oldSize || messages.any { it.id == oldTail })) {
-                    // Wait for the new bubbles to be measured before reading maxValue.
-                    withFrameNanos { }
-                    scroll.animateScrollTo(scroll.maxValue, scrollSpec)
+                    list.animateScrollToItem(0)
                 }
             }
-            Column(
-                Modifier
-                    .fillMaxWidth()
-                    .weight(1f)
-                    .verticalScroll(scroll)
-                    .padding(horizontal = 16.dp, vertical = 10.dp),
+            val targetIndex = messages.lastIndex - messages.indexOfFirst { it.id == highlight }
+            val targetFound = targetIndex in messages.indices
+            LaunchedEffect(list, targetFound) {
+                if (!targetFound) return@LaunchedEffect
+                withFrameNanos { }
+                list.scrollToItem(targetIndex, -list.layoutInfo.viewportSize.height / 3)
+                delay(2_000)
+                highlight = null
+            }
+            val today = LocalDate.now()
+            val lastOutgoing = messages.lastOrNull { it.fromMe && !it.isNotice }
+            LazyColumn(
+                Modifier.fillMaxWidth().weight(1f),
+                state = list,
+                reverseLayout = true,
+                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.Top,
             ) {
-                HaydnReveal(showPrivacyBanner && !paused) {
-                    val privateChat = fixture.privacyClaims && !fixture.hasPreEnrollmentPlaintextIntro
-                    Row(
-                        Modifier.fillMaxWidth().padding(vertical = 4.dp),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Icon(
-                            if (privateChat) Icons.Rounded.Lock else Icons.Rounded.Info,
-                            null,
-                            Modifier.size(14.dp),
-                            tint = colors.onSurfaceVariant,
-                        )
-                        Text(
-                            when {
-                                fixture.hasPreEnrollmentPlaintextIntro -> "The username service could read the first hello"
-                                fixture.isEnrolling -> "Your messages will wait on this phone until setup finishes"
-                                !fixture.privacyClaims -> "Preview · Messages aren’t encrypted"
-                                else -> "Only people in this chat can read messages"
-                            },
-                            color = colors.onSurfaceVariant,
-                            style = type.labelMedium,
-                            textAlign = TextAlign.Center,
-                        )
-                    }
-                }
-
-                if (onLoadOlder != null) {
-                    TextButton(
-                        onClick = onLoadOlder,
-                        modifier = Modifier.align(Alignment.CenterHorizontally).heightIn(min = 48.dp),
-                    ) { Text("Load older messages") }
-                }
-                Text(
-                    "Today",
-                    Modifier.fillMaxWidth().padding(vertical = 8.dp),
-                    color = colors.onSurfaceVariant,
-                    style = type.labelMedium,
-                    textAlign = TextAlign.Center,
-                )
-
-                val lastOutgoing = fixture.threadMessages.lastOrNull { it.fromMe }
-                fixture.threadMessages.forEach { message ->
-                    val isTarget = message.id == highlight
-                    val voiceState = VoiceNoteState.forMessage(
-                        message.id == playingVoiceMessageId && message.voiceDurationSecs != null,
-                        voicePlaybackLoading, voicePlaybackPaused,
-                    )
-                    if (isTarget) {
-                        LaunchedEffect(target) {
-                            withFrameNanos { }
-                            target.bringIntoView()
-                            delay(2_000)
-                            highlight = null
-                        }
-                    }
-                    Spacer(Modifier.height(if (message.isFirstInRun) 14.dp else 4.dp))
-                    Column(
-                        Modifier.fillMaxWidth(),
-                        horizontalAlignment = if (message.fromMe) Alignment.End else Alignment.Start,
-                    ) {
-                        val open = onMessageClick?.let { show -> { show(message.id) } }
-                        val reply = onReplyToMessage?.takeUnless { paused }?.let { start -> { start(message.id) } }
-                        val edge = if (message.fromMe) Alignment.End else Alignment.Start
-                        SwipeReplyRow(
-                            message.id, reply, alignment = edge,
-                            rowModifier = Modifier.fillMaxWidth(0.88f).wrapContentWidth(edge),
-                            leading = if (message.fromMe) null else {
-                                {
-                                    if (message.isLastInRun) {
-                                        val sender = message.senderName?.trim()?.takeIf { fixture.groupMemberNames != null && it.isNotEmpty() }
-                                        Monogram(
-                                            sender?.take(1)?.uppercase() ?: initials,
-                                            modifier = Modifier.size(36.dp).clearAndSetSemantics {
-                                                if (sender != null) contentDescription = sender
-                                            },
-                                        )
-                                    } else {
-                                        Spacer(Modifier.width(36.dp))
+                itemsIndexed(messages.asReversed(), key = { _, message -> message.id }) { index, message ->
+                    val day = message.day(today)
+                    val newDay = day != messages.getOrNull(messages.lastIndex - index - 1)?.day(today)
+                    Column {
+                        if (newDay) DayHeader(dayLabel(day, today))
+                        if (message.isNotice) {
+                            Text(
+                                message.text.orEmpty(),
+                                Modifier.fillMaxWidth().padding(top = 14.dp),
+                                color = colors.onSurfaceVariant,
+                                style = type.labelMedium,
+                                textAlign = TextAlign.Center,
+                            )
+                        } else {
+                            val isTarget = message.id == highlight
+                            val voiceState = VoiceNoteState.forMessage(
+                                message.id == playingVoiceMessageId && message.voiceDurationSecs != null,
+                                voicePlaybackLoading, voicePlaybackPaused,
+                            )
+                            Spacer(Modifier.height(if (message.isFirstInRun) 14.dp else 4.dp))
+                            Column(
+                                Modifier.fillMaxWidth(),
+                                horizontalAlignment = if (message.fromMe) Alignment.End else Alignment.Start,
+                            ) {
+                                val open = onMessageClick?.let { show -> { show(message.id) } }
+                                val reply = onReplyToMessage?.takeUnless { paused }?.let { start -> { start(message.id) } }
+                                val edge = if (message.fromMe) Alignment.End else Alignment.Start
+                                SwipeReplyRow(
+                                    message.id, reply, alignment = edge,
+                                    rowModifier = Modifier.fillMaxWidth(0.88f).wrapContentWidth(edge),
+                                    leading = if (message.fromMe) null else {
+                                        {
+                                            if (message.isLastInRun) {
+                                                val sender = message.senderName?.trim()?.takeIf { fixture.groupMemberNames != null && it.isNotEmpty() }
+                                                Monogram(
+                                                    sender?.take(1)?.uppercase() ?: initials,
+                                                    modifier = Modifier.size(36.dp).clearAndSetSemantics {
+                                                        if (sender != null) contentDescription = sender
+                                                    },
+                                                )
+                                            } else {
+                                                Spacer(Modifier.width(36.dp))
+                                            }
+                                        }
+                                    },
+                                ) {
+                                    val inlineImage = imageContent != null && message.file?.let { it.isGif || it.isPhoto } == true
+                                    ReactionCorner(message, open) {
+                                        Box {
+                                            Surface(
+                                                modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                                                    .messageActions("Message options", open, reply),
+                                                border = when {
+                                                    isTarget -> BorderStroke(2.dp, colors.primary)
+                                                    voiceState == VoiceNoteState.Playing -> BorderStroke(1.dp, colors.primary)
+                                                    else -> null
+                                                },
+                                                shape = if (inlineImage) RoundedCornerShape(18.dp) else message.runShape(26),
+                                                color = if (message.fromMe) colors.primaryContainer else colors.surfaceContainerLow,
+                                            ) {
+                                                Column(
+                                                    if (inlineImage) Modifier.padding(4.dp).widthIn(max = 240.dp)
+                                                    else if (message.voiceDurationSecs != null) {
+                                                        Modifier.padding(start = 6.dp, end = 12.dp, top = 6.dp, bottom = 6.dp)
+                                                            .then(if (largeText) Modifier else Modifier.width(208.dp))
+                                                    } else if (message.replyPreview != null && message.file == null) {
+                                                        Modifier.padding(horizontal = 8.dp, vertical = 8.dp)
+                                                    } else Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+                                                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                                                ) {
+                                                    val quotedText = message.replyPreview != null && !inlineImage &&
+                                                        message.voiceDurationSecs == null && message.file == null
+                                                    if (!quotedText) message.replyPreview?.let {
+                                                        ReplyQuote(it, Modifier.fillMaxWidth(), fromMe = message.fromMe)
+                                                    }
+                                                    val time = message.timeLabel.takeIf {
+                                                        !message.fromMe && message.isLastInRun && it.isNotBlank()
+                                                    }
+                                                    if (inlineImage) {
+                                                        message.text?.let { Text(it, Modifier.padding(8.dp), style = type.bodyMedium) }
+                                                        imageContent(message)
+                                                        if (time != null) Text(
+                                                            time, Modifier.align(Alignment.End).padding(end = 8.dp),
+                                                            style = type.labelMedium, color = colors.onSurfaceVariant,
+                                                        )
+                                                    } else if (message.voiceDurationSecs != null) {
+                                                        message.text?.let { Text(it, style = type.bodyMedium) }
+                                                        VoiceNote(
+                                                            seconds = message.voiceDurationSecs,
+                                                            state = voiceState,
+                                                            progress = if (voiceState == VoiceNoteState.Idle) 0f else voicePlaybackProgress,
+                                                            elapsed = if (voiceState == VoiceNoteState.Idle) 0 else voicePlaybackElapsedSecs,
+                                                            enabled = onToggleVoicePlayback != null,
+                                                            onToggle = { onToggleVoicePlayback?.invoke(message.id) },
+                                                            time = time,
+                                                            speed = voicePlaybackSpeed,
+                                                            onSpeed = onCycleVoiceSpeed,
+                                                        )
+                                                        message.voiceCaption?.let { Text(it, style = type.bodyLarge) }
+                                                    } else {
+                                                        val content = @Composable {
+                                                            MessageContent(fixture, message, TransferStyle.Ring) { text, style ->
+                                                                if (time != null) TimestampedText(text, style, time)
+                                                                else Text(text, style = style)
+                                                            }
+                                                        }
+                                                        if (quotedText) QuotedText(message.replyPreview.orEmpty(), message.fromMe, content)
+                                                        else content()
+                                                    }
+                                                }
+                                            }
+                                            messageBar?.takeIf { it.messageId == message.id }?.let { MessageBar(it, message.fromMe) }
+                                        }
                                     }
                                 }
-                            },
-                        ) {
-                            val inlineGif = message.file?.isGif == true && gifContent != null
-                            ReactionCorner(message, open) {
-                                Surface(
-                                    modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)
-                                        .then(if (isTarget) Modifier.bringIntoViewRequester(target) else Modifier)
-                                        .messageActions("Message options", open, reply),
-                                    border = when {
-                                        isTarget -> BorderStroke(2.dp, colors.primary)
-                                        voiceState == VoiceNoteState.Playing -> BorderStroke(1.dp, colors.primary)
-                                        else -> null
-                                    },
-                                    shape = if (inlineGif) RoundedCornerShape(18.dp) else message.runShape(26),
-                                    color = if (message.fromMe) colors.primaryContainer else colors.surfaceContainerLow,
-                                ) {
-                                    Column(
-                                        if (inlineGif) Modifier.padding(4.dp).widthIn(max = 240.dp)
-                                        else Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
-                                        verticalArrangement = Arrangement.spacedBy(4.dp),
-                                    ) {
-                                        message.replyPreview?.let {
-                                            ReplyQuote(it, Modifier.fillMaxWidth(), fromMe = message.fromMe)
-                                        }
-                                        val time = message.timeLabel.takeIf {
-                                            !message.fromMe && message.isLastInRun && it.isNotBlank()
-                                        }
-                                        if (inlineGif) {
-                                            message.text?.let { Text(it, Modifier.padding(8.dp), style = type.bodyMedium) }
-                                            gifContent(message)
-                                            if (time != null) Text(
-                                                time, Modifier.align(Alignment.End).padding(end = 8.dp),
-                                                style = type.labelMedium, color = colors.onSurfaceVariant,
-                                            )
-                                        } else if (message.voiceDurationSecs != null) {
-                                            message.text?.let { Text(it, style = type.bodyMedium) }
-                                            VoiceNote(
-                                                seconds = message.voiceDurationSecs,
-                                                state = voiceState,
-                                                progress = if (voiceState == VoiceNoteState.Idle) 0f else voicePlaybackProgress,
-                                                elapsed = if (voiceState == VoiceNoteState.Idle) 0 else voicePlaybackElapsedSecs,
-                                                enabled = onToggleVoicePlayback != null,
-                                                onToggle = { onToggleVoicePlayback?.invoke(message.id) },
-                                            )
-                                            message.voiceCaption?.let { Text(it, style = type.bodyLarge) }
-                                            if (time != null) {
-                                                Text(time, Modifier.align(Alignment.End), style = type.labelMedium,
-                                                    color = colors.onSurfaceVariant)
-                                            }
-                                        } else {
-                                            MessageContent(fixture, message, TransferStyle.Ring) { text, style ->
-                                                if (time != null) TimestampedText(text, style, time)
-                                                else Text(text, style = style)
-                                            }
-                                        }
-                                    }
+
+                                val delivery = message.delivery
+                                if (message == lastOutgoing && delivery != null) {
+                                    DeliveryReceipt(delivery, message.timeLabel, trust is TrustState.KeyChanged)
                                 }
                             }
                         }
-
-                        val delivery = message.delivery
-                        if (message == lastOutgoing && delivery != null) {
-                            DeliveryReceipt(delivery, message.timeLabel, trust is TrustState.KeyChanged)
+                    }
+                }
+                if (messages.isEmpty()) item { DayHeader("Today") }
+                if (onLoadOlder != null) item {
+                    TextButton(onLoadOlder, Modifier.fillMaxWidth().wrapContentWidth().heightIn(min = 48.dp)) { Text("Load older messages") }
+                }
+                item {
+                    HaydnReveal(showPrivacyBanner && !paused) {
+                        val privateChat = fixture.privacyClaims && !fixture.hasPreEnrollmentPlaintextIntro
+                        Row(
+                            Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Icon(
+                                if (privateChat) Icons.Rounded.Lock else Icons.Rounded.Info,
+                                null,
+                                Modifier.size(14.dp),
+                                tint = colors.onSurfaceVariant,
+                            )
+                            Text(
+                                when {
+                                    fixture.hasPreEnrollmentPlaintextIntro -> "The username service could read the first hello"
+                                    fixture.isEnrolling -> "Your messages will wait on this phone until setup finishes"
+                                    !fixture.privacyClaims -> "Preview · Messages aren’t encrypted"
+                                    else -> "Only people in this chat can read messages"
+                                },
+                                color = colors.onSurfaceVariant,
+                                style = type.labelMedium,
+                                textAlign = TextAlign.Center,
+                            )
                         }
                     }
                 }
@@ -399,6 +422,8 @@ fun HaydnThreadScreen(
         }
     }
 }
+
+private fun ChatMessage.day(today: LocalDate) = if (sentAtMs > 0) dayOf(sentAtMs) else today
 
 internal val DeliveryState.receiptIcon
     get() = when (this) {
@@ -461,21 +486,40 @@ internal fun ReplyQuote(
     val background = if (fromMe) colors.outgoingQuoteColor else colors.surfaceContainerHigh
     Row(
         modifier.background(background, RoundedCornerShape(if (compact) 10.dp else 12.dp))
-            .padding(start = 6.dp, end = 10.dp, top = 6.dp, bottom = 6.dp)
+            .padding(start = 6.dp, end = 8.dp, top = 4.dp, bottom = 4.dp)
             .height(IntrinsicSize.Min).semantics(mergeDescendants = true) {},
         horizontalArrangement = Arrangement.spacedBy(6.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Spacer(Modifier.width(3.dp).fillMaxHeight().background(colors.primary, CircleShape))
-        Icon(
-            Icons.AutoMirrored.Rounded.Reply, "Replying to",
-            Modifier.size(if (compact) 14.dp else 16.dp), tint = colors.primary,
+        Spacer(
+            Modifier.width(3.dp).fillMaxHeight().background(colors.primary, CircleShape)
+                .semantics { contentDescription = "Replying to" },
         )
         Text(
-            preview, maxLines = 2, overflow = TextOverflow.Ellipsis,
+            preview, maxLines = 1, overflow = TextOverflow.Ellipsis,
             style = MaterialTheme.typography.bodySmall,
             color = if (fromMe) colors.onPrimaryContainer else colors.onSurfaceVariant,
         )
+    }
+}
+
+/** A reply is only as wide as its own text needs. A longer quote is cut short instead of stretching the bubble. */
+@Composable
+private fun QuotedText(preview: String, fromMe: Boolean, content: @Composable () -> Unit) {
+    Layout(
+        content = {
+            ReplyQuote(preview, fromMe = fromMe)
+            Box(Modifier.padding(horizontal = 8.dp), propagateMinConstraints = true) { content() }
+        },
+    ) { (quote, text), constraints ->
+        val quoteWidth = minOf(quote.maxIntrinsicWidth(Constraints.Infinity), 200.dp.roundToPx(), constraints.maxWidth)
+        val body = text.measure(constraints.copy(minWidth = quoteWidth, minHeight = 0))
+        val top = quote.measure(Constraints.fixedWidth(body.width))
+        val gap = 4.dp.roundToPx()
+        layout(body.width, top.height + gap + body.height) {
+            top.placeRelative(0, 0)
+            body.placeRelative(0, top.height + gap)
+        }
     }
 }
 
@@ -535,6 +579,15 @@ enum class VoiceNoteState(val actionLabel: String) {
 
 internal fun voiceTime(seconds: Int) = "${seconds / 60}:${(seconds % 60).toString().padStart(2, '0')}"
 
+internal fun speedLabel(speed: Float) = if (speed % 1f == 0f) "${speed.toInt()}x" else "${speed}x"
+
+/** 1x, then 1.5x, then 2x, then back. */
+fun nextVoiceSpeed(speed: Float): Float = when {
+    speed < 1.5f -> 1.5f
+    speed < 2f -> 2f
+    else -> 1f
+}
+
 @Composable
 private fun VoiceNote(
     seconds: Int,
@@ -543,27 +596,20 @@ private fun VoiceNote(
     elapsed: Int,
     enabled: Boolean,
     onToggle: () -> Unit,
+    time: String?,
+    speed: Float,
+    onSpeed: (() -> Unit)?,
 ) {
     val colors = MaterialTheme.colorScheme
     val playing = state == VoiceNoteState.Playing
     val loading = state == VoiceNoteState.Loading
-    val largeText = LocalDensity.current.fontScale > 1.3f
-    val label = @Composable {
-        val style = MaterialTheme.typography.labelLarge
-        when (state) {
-            VoiceNoteState.Idle -> Text("Voice note · ${seconds}s", style = style)
-            VoiceNoteState.Loading -> Text(state.actionLabel, style = style)
-            else -> FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text(if (playing) "Playing" else "Paused ·", style = style)
-                Text("${voiceTime(elapsed)} / ${voiceTime(seconds)}", style = style, fontFamily = Mono)
-            }
-        }
-    }
-    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+    val active = playing || state == VoiceNoteState.Paused
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
         FilledTonalIconButton(
             onClick = onToggle,
             enabled = enabled && !loading,
-            modifier = Modifier.size(48.dp),
+            // The visible circle is smaller. The touch area stays 48 dp.
+            modifier = Modifier.minimumInteractiveComponentSize().size(40.dp),
             shape = CircleShape,
             colors = IconButtonDefaults.filledTonalIconButtonColors(
                 containerColor = if (playing) colors.primary else colors.secondaryContainer,
@@ -573,18 +619,41 @@ private fun VoiceNote(
             ),
         ) {
             if (loading) {
-                CircularProgressIndicator(Modifier.size(20.dp).semantics { contentDescription = "Loading voice note" },
+                CircularProgressIndicator(Modifier.size(18.dp).semantics { contentDescription = "Loading voice note" },
                     color = colors.onSecondaryContainer, strokeWidth = 2.dp)
             } else {
                 Icon(if (playing) Icons.Rounded.Pause else Icons.Rounded.PlayArrow, state.actionLabel)
             }
         }
-        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             VoiceWaveform(state, progress)
-            if (!largeText) label()
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                val style = MaterialTheme.typography.labelMedium
+                Text(
+                    voiceTime(if (active) elapsed else seconds),
+                    Modifier.semantics {
+                        contentDescription = if (active) "${voiceTime(elapsed)} of ${voiceTime(seconds)}" else "Voice note, $seconds seconds"
+                    },
+                    style = style,
+                )
+                if (time != null) Text(time, style = style, color = colors.onSurfaceVariant)
+            }
+        }
+        if (active && onSpeed != null) {
+            Box(
+                Modifier.size(48.dp).clip(CircleShape)
+                    .clickable(role = Role.Button, onClickLabel = "Change speed", onClick = onSpeed),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    speedLabel(speed),
+                    Modifier.background(colors.secondaryContainer, CircleShape).padding(horizontal = 8.dp, vertical = 4.dp)
+                        .semantics { contentDescription = "Speed ${speedLabel(speed)}" },
+                    style = MaterialTheme.typography.labelMedium, color = colors.onSecondaryContainer, maxLines = 1,
+                )
+            }
         }
     }
-    if (largeText) label()
 }
 
 private val voiceBarHeights = intArrayOf(6, 12, 8, 18, 14, 6, 10, 16, 8, 12, 18, 10, 6, 12, 6, 14, 18, 8, 12, 6)
@@ -601,12 +670,12 @@ private fun VoiceWaveform(state: VoiceNoteState, progress: Float) {
     } else null
     val current = (progress.coerceIn(0f, 1f) * voiceBarHeights.size).toInt().coerceAtMost(voiceBarHeights.lastIndex)
     val ink = LocalContentColor.current
-    Row(Modifier.fillMaxWidth().height(24.dp), horizontalArrangement = Arrangement.SpaceBetween,
+    Row(Modifier.fillMaxWidth().height(22.dp), horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically) {
         voiceBarHeights.forEachIndexed { index, height ->
             val muted = (playing || state == VoiceNoteState.Paused) && index > current
             Spacer(
-                Modifier.size(3.dp, height.dp)
+                Modifier.size(2.5.dp, height.dp)
                     .then(
                         if (pulse != null && index == current) Modifier.graphicsLayer { scaleY = pulse.value }
                         else Modifier,
