@@ -233,7 +233,7 @@ internal fun BetaConversation.vaultMessages(query: String): List<SpaceMessage> {
             SpaceMessage(
                 author, clockTimeOf(msg.createdAtMs), msg.text ?: msg.fileName ?: msg.voiceCaption
                     ?: if (msg.voiceDurationMs != null) "Voice note" else "Attachment",
-                authorId = if (msg.fromMe) "self" else "member:$author", timestamp = msg.createdAtMs,
+                authorId = if (msg.fromMe) "self" else "member:${msg.senderAccount ?: author}", timestamp = msg.createdAtMs,
                 id = msg.eventIdHex, replyPreview = msg.replyPreviewText.takeIf { msg.replyToEventIdHex !in hidden },
                 reactions = msg.reactions.values.groupingBy { it }.eachCount().toList(),
                 delivery = with(HaydnFixtureMapper) { msg.toDeliveryState() },

@@ -42,15 +42,37 @@ internal interface DirectoryPhone {
     fun adopt(stored: StoredDirectory)
 }
 
-/** [incomplete] means that a page of it couldn't be reached, [lost] that all servers answered and none has it. */
-internal class StoredDirectory(val payload: RecoveryDirectoryPayload?, val unreached: Set<String>, val incomplete: Boolean, val lost: Boolean = false)
+/**
+ * [incomplete] means that a page of it couldn't be reached, [lost] that all servers answered and none has it. The servers
+ * in [others] have a list with something that isn't in this one, by the revision before it.
+ */
+internal class StoredDirectory(
+    val payload: RecoveryDirectoryPayload?, val unreached: Set<String>, val incomplete: Boolean, val lost: Boolean = false,
+    val others: Map<String, Long> = emptyMap(),
+)
+
+/** As many installs as fit into a few hundred bytes of the first page. */
+private const val MAX_WRITERS = 16
+
+private fun Map<String, Long>.withNewest(other: Map<String, Long>): Map<String, Long> =
+    (keys + other.keys).associateWith { maxOf(this[it] ?: 0L, other[it] ?: 0L) }
+        .entries.sortedByDescending { it.value }.take(MAX_WRITERS).associate { it.key to it.value }
+
+/** True if [other] was written by a phone that went its own way. Older apps don't say who wrote a list. */
+private fun RecoveryDirectoryPayload.misses(other: RecoveryDirectoryPayload): Boolean =
+    if (writer.isEmpty() || other.writer.isEmpty()) revision == other.revision && copy(pageSet = 0) != other.copy(pageSet = 0)
+    else other.revision > (seen[other.writer] ?: 0L)
 
 /** What the next upload still has to look at after a restore from [stored]. */
 internal fun PersistedBetaBundle.withDirectoryChecked(stored: StoredDirectory): PersistedBetaBundle {
     val revision = stored.payload?.revision ?: 0L
     val notWhole = stored.incomplete || stored.lost
     val again = if (notWhole) appState.relayUrls.map { it.trim().trimEnd('/') } else stored.unreached
-    return copy(directoryRevision = revision, directoryUnchecked = again.associateWith { if (notWhole) 0L else revision })
+    return copy(
+        directoryRevision = revision,
+        directoryUnchecked = stored.others + again.associateWith { if (notWhole) 0L else revision },
+        directorySeen = if (notWhole) directorySeen else directorySeen.withNewest(stored.payload?.seen.orEmpty()),
+    )
 }
 
 /** With those that are still waiting to be rejoined, or the next upload would erase them. */
@@ -60,7 +82,7 @@ internal fun PersistedBetaBundle.spacesToRestore(): List<RecoverySpaceEntry> =
 /** Everything that [directorySnapshot] looks at. */
 private fun PersistedBetaBundle.directorySources(): List<Any> = listOf(
     appState.conversations, conversationMeta, appState.meName, appState.relayUrls, appState.messageBackupEnabled, appState.spaces,
-    pendingSpaceRestores, sealedIntroPrivHex, sealedIntroPubHex, knownSpaceHubs,
+    pendingSpaceRestores, sealedIntroPrivHex, sealedIntroPubHex, knownSpaceHubs, oldOwnChats, directoryWriter, directorySeen,
 )
 
 /** The contact list as it is now, and a fingerprint that only changes with what is worth an upload. */
@@ -73,8 +95,8 @@ internal fun PersistedBetaBundle.directorySnapshot(): Pair<RecoveryDirectoryPayl
             conversationId = chat.id,
             peerAccountIdHex = chat.peerAccountIdHex,
             title = chat.title,
-            originOperatorUrl = meta?.originOperatorUrl.orEmpty(),
-            isOwner = meta?.isOwner == true,
+            originOperatorUrl = if (meta != null) meta.originOperatorUrl else oldOwnChats[chat.id].orEmpty(),
+            isOwner = if (meta != null) meta.isOwner else chat.id in oldOwnChats,
             archived = chat.isReadOnlyArchive,
             createdAtMs = chat.messages.firstOrNull()?.createdAtMs ?: if (chat.isGroup) 0L else now,
             isGroup = chat.isGroup,
@@ -99,13 +121,17 @@ internal fun PersistedBetaBundle.directorySnapshot(): Pair<RecoveryDirectoryPayl
         usernameKeyPrivHex = sealedIntroPrivHex,
         usernameKeyPubHex = sealedIntroPubHex,
         knownSpaceHubs = knownSpaceHubs.takeLast(MAX_RECOVERY_HUBS).asReversed().fitting(MAX_ADDRESSES_BYTES).asReversed(),
+        writer = directoryWriter,
+        seen = directorySeen,
     )
     // The time of a chat is that of the oldest message still in the state, so it moves with every new message.
-    val stable = payload.copy(updatedAtMs = 0L, contacts = contacts.map { it.copy(createdAtMs = 0L) })
+    val stable = payload.copy(updatedAtMs = 0L, contacts = contacts.map { it.copy(createdAtMs = 0L) }, writer = "", seen = emptyMap())
     // In a full list, that time also decides who is left out.
     val fits = RecoveryBackupCrypto.splitDirectory(payload).flatMapTo(HashSet()) { page -> page.contacts.map { it.conversationId } }
-    val leftOut = contacts.map { it.conversationId }.filterNot { it in fits }
-    return payload to PlatformCrypto.sha256((fingerprintJson.encodeToString(stable) + leftOut.joinToString("")).encodeToByteArray()).toHexLower()
+    val leftOut = contacts.map { it.conversationId }.filterNot { it in fits }.joinToString("")
+    // An upload also counts for the user how many Spaces are left out.
+    val spacesLeftOut = (spacesToRestore().size - payload.spaces.size).takeIf { it > 0 } ?: ""
+    return payload to PlatformCrypto.sha256((fingerprintJson.encodeToString(stable) + leftOut + spacesLeftOut).encodeToByteArray()).toHexLower()
 }
 
 private class DamagedPageException : IOException("A page of the stored contact list can’t be opened")
@@ -154,35 +180,37 @@ internal class DirectorySync(private val app: DirectoryPhone, private val dirKey
     /** The newest list on the servers in [from], with the contacts of all its pages. */
     suspend fun read(from: List<String> = own): StoredDirectory {
         val unreachable = mutableSetOf<String>()
-        suspend fun newest(slotId: String, servers: List<String>, orFail: Boolean = false): List<RecoveryDirectoryPayload> {
+        suspend fun newest(slotId: String, servers: List<String>, orFail: Boolean = false): List<Pair<String, RecoveryDirectoryPayload>> {
             val answers = coroutineScope { servers.map { server -> async { runCatching { open(server, slotId, orFail) } } }.awaitAll() }
             return servers.zip(answers).mapNotNull { (server, answer) ->
                 answer.getOrElse {
                     if (it !is Exception || it is CancellationException) throw it
                     unreachable += server
                     null
-                }
-            }.sortedByDescending { it.revision }
+                }?.let { server to it }
+            }.sortedByDescending { it.second.revision }
         }
 
-        val first = newest(slot(0), from, orFail = true).firstOrNull()
+        val lists = newest(slot(0), from, orFail = true)
+        val first = lists.firstOrNull()?.second
         val unreached = unreachable.toSet()
         if (first == null) return StoredDirectory(null, unreached, incomplete = false)
+        val others = lists.filter { first.misses(it.second) }.associate { (server, list) -> server to list.revision - 1 }
         unreachable.clear()
         var incomplete = false
         var lost = false
         val further = (1 until first.pages.coerceIn(1, RecoveryBackupCrypto.MAX_OLD_DIRECTORY_PAGES)).flatMap { page ->
-            val found = newest(slot(page, first.pageSet), own)
+            val found = newest(slot(page, first.pageSet), own).map { it.second }
             // [makeRoom] can have moved the last pages of an older app into others, which then have a higher number.
             fun List<RecoveryDirectoryPayload>.same() = firstOrNull { it.revision >= first.revision && it.updatedAtMs == first.updatedAtMs }
             // A server that missed an upload has the same list in the other set.
-            val same = found.same() ?: newest(slot(page, 1 - first.pageSet), own).same()
+            val same = found.same() ?: newest(slot(page, 1 - first.pageSet), own).map { it.second }.same()
             if (same == null && unreachable.isNotEmpty()) incomplete = true
             else if (same == null && page < RecoveryBackupCrypto.MAX_DIRECTORY_PAGES) lost = true
             // Older apps could leave pages of different lists behind. Most of the contacts are better than none.
             (same ?: found.firstOrNull())?.contacts.orEmpty()
         }
-        return StoredDirectory(first.copy(contacts = (first.contacts + further).distinctBy { it.conversationId }), unreached, incomplete, lost)
+        return StoredDirectory(first.copy(contacts = (first.contacts + further).distinctBy { it.conversationId }), unreached, incomplete, lost, others)
     }
 
     /** Most syncs change nothing, and with many contacts it takes a while. */
@@ -229,11 +257,11 @@ internal class DirectorySync(private val app: DirectoryPhone, private val dirKey
         if (wentBack.isNotEmpty()) app.commitBundle(app.bundle.copy(directoryOn = app.bundle.directoryOn - wentBack.toSet()))
         if (!force) stored -= asBefore
 
-        // Lists that a restore couldn't see. The numbers alone don't tell, because this phone went on counting by itself.
+        // Lists that a restore couldn't see, or from another phone that is in use. The numbers alone don't tell, because each
+        // phone goes on counting by itself.
         val unseen = stored.entries.filter { (server, page) ->
-            val known = app.bundle.directoryUnchecked[server]
-                ?: if (server in app.bundle.directoryOn) Long.MAX_VALUE else app.bundle.directoryRevision
-            page != null && page.revision > known
+            val known = app.bundle.directoryUnchecked[server] ?: app.bundle.directoryRevisionOn[server] ?: app.bundle.directoryRevision
+            page != null && page.revision > if (page.writer.isEmpty()) known else app.bundle.directorySeen[page.writer] ?: 0L
         }.sortedBy { it.value?.revision }
         for ((server, _) in unseen) {
             val list = read(listOf(server))
@@ -245,6 +273,7 @@ internal class DirectorySync(private val app: DirectoryPhone, private val dirKey
                 due.forEach { memory.directoryRetryAtMs[it] = memory.nowMs() + if (waits) HOUR_MS else SERVER_RETRY_MS }
                 throw IOException("The stored contact list can’t be read completely yet")
             }
+            app.commitBundle(app.bundle.copy(directorySeen = app.bundle.directorySeen.withNewest(list.payload.seen)))
         }
         if (app.bundle.directoryUnchecked.keys.any { it in stored }) {
             app.commitBundle(app.bundle.copy(directoryUnchecked = app.bundle.directoryUnchecked - stored.keys))
@@ -252,15 +281,20 @@ internal class DirectorySync(private val app: DirectoryPhone, private val dirKey
 
         val uploaded = mutableSetOf<String>()
         if (stored.isNotEmpty()) {
-            val (snapshot, newHash) = app.bundle.directorySnapshot()
             val revision = maxOf(app.bundle.directoryRevision, stored.values.maxOf { it?.revision ?: 0L }) + 1
+            val writer = app.bundle.directoryWriter.ifEmpty { PlatformCrypto.randomBytes(8).toHexLower() }
+            val next = app.bundle.copy(
+                directoryRevision = revision,
+                directoryLostSinceMs = 0L,
+                directoryWriter = writer,
+                directorySeen = app.bundle.directorySeen.withNewest(mapOf(writer to revision)),
+            )
+            val (snapshot, newHash) = next.directorySnapshot()
             val pages = RecoveryBackupCrypto.splitDirectory(snapshot.copy(revision = revision))
             // Saved first, so that an upload that is cut off never shares its number with the next one.
             app.commitBundle(
-                app.bundle.copy(
-                    directoryRevision = revision,
-                    directoryLostSinceMs = 0L,
-                    appState = app.bundle.appState.copy(
+                next.copy(
+                    appState = next.appState.copy(
                         chatsNotInBackup = snapshot.contacts.size - pages.sumOf { it.contacts.size },
                         spacesNotInBackup = app.bundle.spacesToRestore().size - snapshot.spaces.size,
                     ),
@@ -294,8 +328,18 @@ internal class DirectorySync(private val app: DirectoryPhone, private val dirKey
             } catch (e: IOException) {
                 if (before == null || page == 0 || !makeRoom(server, before, pages[page].revision)) throw e
                 app.slots(server).put(slotId, pages[page].revision, sealed)
+            } catch (e: IllegalStateException) {
+                if (page > 0 && e !is CancellationException) countPast(server, slotId)
+                throw e
             }
         }
+    }
+
+    /** The page is from an upload that was cut off, or that another phone is busy with. The next try uses a higher number. */
+    private suspend fun countPast(server: String, slotId: String) {
+        val other = open(server, slotId)?.revision
+        if (other == null) app.slots(server).delete(slotId)
+        else if (other > app.bundle.directoryRevision) app.commitBundle(app.bundle.copy(directoryRevision = other))
     }
 
     /**

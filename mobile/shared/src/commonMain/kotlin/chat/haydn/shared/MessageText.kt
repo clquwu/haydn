@@ -1,5 +1,18 @@
 package chat.haydn.shared
 
+/** About how many bytes this takes in the saved state: exact for ASCII, and at most three for any other character. */
+internal val String.savedLength: Long
+    get() {
+        var bytes = length.toLong()
+        for (c in this) bytes += when {
+            c < ' ' -> if (c in "\b\t\n\u000C\r") 1 else 5 // JSON writes the others as \u0000.
+            c == '"' || c == '\\' -> 1
+            c > '\u007f' -> 2
+            else -> 0
+        }
+        return bytes
+    }
+
 /** No message is older than Haydn itself. */
 private const val FIRST_MESSAGE_MS = 1_767_225_600_000L
 

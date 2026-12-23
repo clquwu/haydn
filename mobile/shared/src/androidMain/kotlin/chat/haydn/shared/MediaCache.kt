@@ -49,7 +49,8 @@ class MediaCache(private val folder: File, private val maxBytes: Long = MAX_BYTE
                 size = files.sumOf { it.length() }
                 if (size <= maxBytes) return@quietly
                 // A bit more than needed, so this doesn't happen again with the next picture.
-                for (old in files.sortedBy { it.lastModified() }) {
+                // Each file is asked for its time once, because sorting compares it many times.
+                for ((old) in files.map { it to it.lastModified() }.sortedBy { it.second }) {
                     if (size <= maxBytes * 9 / 10) break
                     remove(old)
                 }

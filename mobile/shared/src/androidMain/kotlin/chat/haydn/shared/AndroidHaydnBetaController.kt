@@ -401,6 +401,8 @@ class AndroidHaydnBetaController(
     internal val loadedHistoryPages = mutableSetOf<String>()
     /** Files that couldn't be read once, and chats whose rows in the SDK couldn't, see [sdkStep]. */
     internal val unreadHistoryPages = mutableSetOf<String>()
+    /** See [withReactionsInPages]. */
+    private val reactionsWaiting = mutableMapOf<String, Int>()
 
     private val shownChats = ShownChats()
 
@@ -717,7 +719,7 @@ class AndroidHaydnBetaController(
         var normalized = reconcileVaultBindings(following.copy(serverIdentities = next.identitiesInUse(serverKeyring.learned)))
         val reactions = normalized.reactionIndex
         val persisted = try {
-            normalized = normalized.withReactionsInPages(stateStore::readHistoryPage, stateStore::writeHistoryPage) { old, new ->
+            normalized = normalized.withReactionsInPages(stateStore::readHistoryPage, stateStore::writeHistoryPage, reactionsWaiting) { old, new ->
                 if (old in loadedHistoryPages) loadedHistoryPages += new
             }
             stateStore.save(normalized)
@@ -1068,7 +1070,8 @@ class AndroidHaydnBetaController(
     ): Result<Unit> = completeOnboardingInternal(
         displayName = displayName,
         restoreWords = restoreWords,
-        inviteToken = inviteToken,
+        // A restore must never send a request left in the new-account form.
+        inviteToken = inviteToken.takeIf { restoreWords == null },
         introText = introText,
         relayUrls = relayUrls,
         revokeOtherDevicesOnRestore = revokeOtherDevicesOnRestore,
@@ -3641,8 +3644,8 @@ class AndroidHaydnBetaController(
 
     override suspend fun syncRecoveryDirectoryNow(): Result<Unit> = serializedTx {
         runCatching {
-            syncRecoveryDirectoryLocked(force = true)
-            Unit
+            // False if it couldn't even start, because the connection or the key is gone.
+            check(syncRecoveryDirectoryLocked(force = true)) { "The contact list wasn’t sent" }
         }
     }
 

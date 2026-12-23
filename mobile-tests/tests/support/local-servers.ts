@@ -33,9 +33,9 @@ export function localServers(name: string) {
   const stop = async (port: number) => {
     const pid = running.get(port);
     if (!pid) return;
-    running.delete(port);
     try { process.kill(pid); } catch { /* It has ended by itself. */ }
     await expect.poll(() => listening(port), { timeout: 10_000 }).toBe(false);
+    running.delete(port);
   };
   return {
     async start(port: number, other: number) {
@@ -67,8 +67,8 @@ export function localServers(name: string) {
       routes.clear();
       // Those of the next test need these ports, so one that hangs must not keep the others.
       const stopped = await Promise.allSettled([...running.keys()].map(stop));
-      if (folder) rmSync(folder, { recursive: true, force: true });
       for (const one of stopped) if (one.status === 'rejected') throw one.reason;
+      if (folder) rmSync(folder, { recursive: true, force: true });
     },
   };
 }

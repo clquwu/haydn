@@ -205,9 +205,14 @@ class GifPagesTest {
                 val next = relay.searchGifs("cat").nextPos
                 relay.searchGifs("cat", pos = next)
                 relay.searchGifs("", pos = next)
+                relay.searchGifs("猫".repeat(43))
             }
             assertEquals(
-                listOf("/v1/gifs/search?q=cat&limit=20", "/v1/gifs/search?q=cat&limit=20&pos=a%26b", "/v1/gifs/trending?limit=20&pos=a%26b"), asked,
+                listOf(
+                    "/v1/gifs/search?q=cat&limit=20", "/v1/gifs/search?q=cat&limit=20&pos=a%26b", "/v1/gifs/trending?limit=20&pos=a%26b",
+                    "/v1/gifs/search?q=${"%E7%8C%AB".repeat(42)}&limit=20",
+                ),
+                asked,
             )
         }
     }

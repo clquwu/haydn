@@ -203,7 +203,7 @@ internal suspend fun AndroidHaydnBetaController.completeOnboardingInternal(
                                 phase = nextPhase,
                                 publicationConfirmed = if (relaysChanged) false else pendingTx.publicationConfirmed,
                                 displayName = cleanName,
-                                withInvite = !inviteToken.isNullOrBlank(),
+                                withInvite = false,
                                 relayUrls = resolvedTargetRelays,
                                 previousRelayUrls = preservedDonors,
                                 wasLockedOrCorrupted = pendingTx.wasLockedOrCorrupted || wasLockedOrCorrupted,
@@ -216,18 +216,6 @@ internal suspend fun AndroidHaydnBetaController.completeOnboardingInternal(
                         )
                         if (resumed) {
                             stateStore.saveBackupSubkeys(derived.accountIdHex, backupSubkeys.dirKey, backupSubkeys.archiveKey)
-                            if (!inviteToken.isNullOrBlank()) {
-                                val parsed = parseInviteLinkPins(inviteToken, requirePins = true)
-                                val sent = reserveInviteInternal(
-                                    token = parsed.token,
-                                    introText = introText?.takeIf { it.isNotBlank() } ?: "Hi, I'm $cleanName on Haydn!",
-                                    expectedCreatorAccount = parsed.accountPin!!,
-                                    expectedOfferSha256 = parsed.offerSha256Pin!!,
-                                    strictOriginUrl = parsed.strictOriginUrl,
-                                    atSetup = true,
-                                )
-                                if (!sent) commitBundle(bundle.copy(appState = bundle.appState.copy(requestNotSent = true)))
-                            }
                             return@runCatching
                         }
                         error(HaydnErrorCopy.SETUP_PENDING)

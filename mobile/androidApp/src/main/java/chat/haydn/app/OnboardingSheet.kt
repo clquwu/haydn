@@ -91,7 +91,8 @@ fun HaydnOnboardingScreen(
     val displayName = importedName.state
     val username = remember { TextFieldState() }
     // Audit R2-L03: keep invite tokens & intro text RAM-only (NEVER persist in SavedInstanceState!)
-    val introText = remember { TextFieldState() }
+    // A greeting is for one person, so it goes when another invite is opened.
+    val introText = remember(initialInviteToken) { TextFieldState() }
     val inviteCode = remember(initialInviteToken) { TextFieldState(initialInviteToken.orEmpty()) }
     // Audit Codex R10-H03: track whether user explicitly edited the full relay URL list so untouched
     // multi-operator restores preserve all configured operators verbatim!
@@ -262,14 +263,14 @@ fun HaydnOnboardingScreen(
                         val words = if (showRestore) {
                             RecoveryWord.findAll(restoreWordsInput.text).map { it.value }.toList()
                         } else null
-                        restoreWordsInput.clearText()
-                        importedWords = false
+                        // They stay in the form until the account is there. Nobody wants to write them twice.
                         onComplete(
                             displayName.text.toString().trim(),
                             words,
                             if (relayEdited) relayUrl.text.toString() else null,
-                            inviteCode.text.toString().ifBlank { null },
-                            introText.text.toString().ifBlank { null },
+                            // A restore sends nothing from the other form. An opened invite comes up again afterwards.
+                            if (showRestore) null else inviteCode.text.toString().ifBlank { null },
+                            if (showRestore) null else introText.text.toString().ifBlank { null },
                             showRestore && revokeOtherDevices,
                             if (showRestore) null else username.text.toString().trim().ifBlank { null },
                         )

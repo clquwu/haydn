@@ -89,13 +89,21 @@ internal fun SpacesScreenHost(
     val reading = visible && feed.query.isBlank()
     // Messages in an open channel arrive live. New channels, names and unread counts are checked for, sooner while
     // the list with them is on screen, and right away when it opens.
+    LaunchedEffect(lifecycle, controller, sid != null, visible) {
+        if (sid == null) return@LaunchedEffect
+        lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            while (isActive) {
+                controller.refreshSpacesAndDigests()
+                delay(if (visible) 20_000 else 5_000)
+            }
+        }
+    }
     LaunchedEffect(lifecycle, controller, sid, visible) {
         if (sid == null) return@LaunchedEffect
         lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
             while (isActive) {
                 val channels = controller.state.value.spaces.firstOrNull { it.id == sid }?.manifest?.channels.orEmpty()
                 if (channels.any { it.kind == SpaceChannelKind.AUDIO_STAGE }) controller.refreshSpaceVoice(sid)
-                controller.refreshSpacesAndDigests()
                 delay(if (visible) 20_000 else 5_000)
             }
         }

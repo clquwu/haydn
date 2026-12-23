@@ -14,7 +14,9 @@ import chat.haydn.shared.AndroidVoiceRecorder
 import chat.haydn.shared.HaydnAppState
 import chat.haydn.shared.VoiceDraftState
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.concurrent.Executor
 import java.util.concurrent.Executors
 
@@ -28,15 +30,25 @@ internal class Drafts : ViewModel() {
     private val texts = HashMap<Place, TextFieldState>()
     private val sending = mutableStateListOf<TextFieldState>()
 
-    /** The message of the open chat that the next one answers. */
-    var replyTargetMessageId by mutableStateOf<String?>(null)
+    private var reply by mutableStateOf<Pair<Place, String>?>(null)
+
+    /** The message that the next one in this chat answers. */
+    fun replyIn(account: String, chat: String?): String? = reply?.takeIf { it.first == Place(account, null, chat.orEmpty()) }?.second
+
+    fun startReply(account: String, chat: String, to: String) {
+        reply = Place(account, null, chat) to to
+    }
+
+    fun forgetReply() {
+        reply = null
+    }
 
     /**
      * Once anything is sent, also a file or voice note. They can't answer a message, but the text after them isn't meant to
      * either. Meanwhile the user may have chosen to answer another one.
      */
     fun endReply(to: String?) {
-        if (replyTargetMessageId == to) replyTargetMessageId = null
+        if (reply?.second == to) reply = null
     }
 
     fun inChat(account: String, chat: String) = texts.getOrPut(Place(account, null, chat)) { TextFieldState() }
@@ -54,7 +66,7 @@ internal class Drafts : ViewModel() {
     /** One that is being sent stays until that worked. */
     fun clear() {
         texts.values.retainAll { it in sending }
-        replyTargetMessageId = null
+        reply = null
     }
 
     fun isSending(draft: TextFieldState) = draft in sending
@@ -81,7 +93,13 @@ internal class VoiceNote(context: Context, worker: Executor) {
     val recorder = AndroidVoiceRecorder(context, worker)
     var sending by mutableStateOf(false)
         private set
+    private var gone = false
     val exists get() = recorder.state.value.phase != VoiceDraftState.Phase.IDLE
+
+    /** The screen can show a chat for a moment longer than it exists. Nobody would turn the microphone off again then. */
+    fun start() {
+        if (!gone) recorder.startRecording()
+    }
 
     fun send(scope: CoroutineScope, work: suspend () -> Unit) {
         if (sending) return
@@ -98,6 +116,12 @@ internal class VoiceNote(context: Context, worker: Executor) {
     /** While it is being sent nothing happens: if that fails, it has to be there for another try. */
     fun discard() {
         if (!sending) recorder.discard()
+    }
+
+    /** For good, because its chat is gone. */
+    fun end() {
+        gone = true
+        recorder.discard()
     }
 }
 
@@ -120,11 +144,17 @@ internal class VoiceNotes @JvmOverloads constructor(app: Application, private va
         it.recorder.stopReview()
     }
 
+    /** Like [pause], and returns once the microphone is free. A call needs it for itself. */
+    suspend fun letGo() {
+        pause()
+        withContext(worker.asCoroutineDispatcher()) {}
+    }
+
     /** Deletes those of chats and accounts that are gone. */
     fun keepOnly(state: HaydnAppState) {
         val chats = state.conversations.mapTo(HashSet()) { state.meAccountIdHex to it.id }
-        notes.entries.removeAll { (place, note) -> (place !in chats && !note.sending).also { if (it) note.discard() } }
+        notes.entries.removeAll { (place, note) -> (place !in chats && !note.sending).also { if (it) note.end() } }
     }
 
-    override fun onCleared() = notes.values.forEach { it.recorder.discard() }
+    override fun onCleared() = notes.values.forEach { it.end() }
 }

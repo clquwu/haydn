@@ -195,9 +195,11 @@ internal fun PersistedBetaBundle.withDirectory(directory: RecoveryDirectoryPaylo
         backupSettingAtMs = if (decides) directory.updatedAtMs else backupSettingAtMs,
         // Another server's list may have named others that couldn't be reached yet. Their hub knows if they are gone.
         pendingSpaceRestores = (directory.spaces + pendingSpaceRestores).distinctBy { it.spaceId }
-            .filter { entry -> appState.spaces.none { it.id == entry.spaceId } },
+            .filter { entry -> entry.spaceId !in removedSpaces && appState.spaces.none { it.id == entry.spaceId } },
         knownSpaceHubs = (directory.knownSpaceHubs + knownSpaceHubs).distinct(),
-        oldChatsToClose = withOldChats(directory.contacts),
+        // Once the restore is over, only another phone in use can have written a list that is new here.
+        oldChatsToClose = if (late && directoryUnchecked.isEmpty()) oldChatsToClose else withOldChats(directory.contacts),
+        oldOwnChats = oldOwnChats + oldOwnChatsIn(directory.contacts),
         // A key this install made is already published with the username.
         sealedIntroPrivHex = if (late && sealedIntroPrivHex.isNotEmpty()) sealedIntroPrivHex else directory.usernameKeyPrivHex.ifEmpty { sealedIntroPrivHex },
         sealedIntroPubHex = if (late && sealedIntroPubHex.isNotEmpty()) sealedIntroPubHex else directory.usernameKeyPubHex.ifEmpty { sealedIntroPubHex },

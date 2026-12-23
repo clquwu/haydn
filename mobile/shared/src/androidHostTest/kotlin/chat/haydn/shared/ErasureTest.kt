@@ -59,4 +59,13 @@ class ErasureTest {
         assertTrue(File(folder, "never-there").deleteInside())
         folder.deleteRecursively()
     }
+
+    /** An update moves the saved account to another name. It was ended while it wrote there. */
+    @Test
+    fun aHalfWrittenFileIsReplacedByTheWholeOne() {
+        val target = File(folder, "state.g2.00ff.enc").apply { writeText("half") }
+        target.replaceWith("the whole account".toByteArray(), beside = File(folder, "state.g2.tmp.00ff"))
+        assertEquals("the whole account", target.readText())
+        assertFalse(File(folder, "state.g2.tmp.00ff").exists())
+    }
 }

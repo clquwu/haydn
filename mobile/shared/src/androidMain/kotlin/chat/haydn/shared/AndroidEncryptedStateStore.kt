@@ -10,6 +10,7 @@ import org.coppice.client.CoppiceKeyStore
 import org.coppice.client.CoppiceStorage
 import java.io.File
 import java.io.FileOutputStream
+import java.io.IOException
 import java.io.RandomAccessFile
 
 /**
@@ -336,6 +337,9 @@ data class PersistedBetaBundle(
     val directoryRevisionOn: Map<String, Long> = emptyMap(),
     /** Servers that a restore couldn't ask, with the revision it used instead. Theirs may be newer. */
     val directoryUnchecked: Map<String, Long> = emptyMap(),
+    /** What this install calls itself in the lists it writes, and the newest list from each install that is part of its own. */
+    val directoryWriter: String = "",
+    val directorySeen: Map<String, Long> = emptyMap(),
     /** Since when a page of the stored contact list is missing on every server. */
     val directoryLostSinceMs: Long = 0L,
     /** By server in [directoryUnchecked], since when its contact list can't be opened. */
@@ -405,6 +409,8 @@ data class PersistedBetaBundle(
     val linkedDeviceLabels: Map<String, String> = emptyMap(),
     /** Spaces from the recovery directory that this phone has not rejoined yet. */
     val pendingSpaceRestores: List<RecoverySpaceEntry> = emptyList(),
+    /** Spaces that were taken off this phone. The contact list of another phone doesn't bring them back. */
+    val removedSpaces: Set<String> = emptySet(),
     /** Private channels to linked browsers, by device ID. */
     val browserLinks: Map<String, BrowserLink> = emptyMap(),
     /** SDK message rows to delete, per Coppice chat: row ID to deadline. */
@@ -415,6 +421,8 @@ data class PersistedBetaBundle(
     val oldChatsToClose: Map<String, List<String>> = emptyMap(),
     /** The restore removed the other devices. The chats in a contact list that is only found later are closed too. */
     val othersRemovedByRestore: Boolean = false,
+    /** Restored chats that this account made, with their server. A later restore may have to close them there. */
+    val oldOwnChats: Map<String, String> = emptyMap(),
     /** Older messages of chats the SDK has no history of, by chat. */
     val localHistory: Map<String, LocalHistory> = emptyMap(),
 ) {
@@ -642,6 +650,15 @@ private val STATE_FILE = Regex("state\\.g([0-9]+)(\\.[0-9a-f]+)?\\.enc")
  */
 internal fun hasLostItsWitness(files: List<String>, hasKey: Boolean): Boolean =
     hasKey && files.any { name -> (STATE_FILE.matchEntire(name)?.groupValues?.get(1)?.toLongOrNull() ?: 0L) > 2L }
+
+/** This name has either all [bytes] or what it had before, for example a copy that was cut off. [beside] is a new file in the same folder. */
+internal fun File.replaceWith(bytes: ByteArray, beside: File) {
+    FileOutputStream(beside).use {
+        it.write(bytes)
+        it.fd.sync()
+    }
+    if (!beside.renameTo(this)) throw IOException("Couldn’t save a file")
+}
 
 class AndroidEncryptedStateStore(context: Context) {
     private val appContext = context.applicationContext
@@ -889,13 +906,9 @@ class AndroidEncryptedStateStore(context: Context) {
                 }
                 expectedWitnessVersion = null
                 val migratedFile = uniqueGenerationFile(decoded.generation, actualHash)
-                if (!migratedFile.exists()) {
-                    FileOutputStream(migratedFile).use {
-                        it.write(sealed)
-                        it.fd.sync()
-                    }
-                    fsyncDir()
-                }
+                val suffix = PlatformCrypto.randomBytes(8).toHexLower()
+                migratedFile.replaceWith(sealed, beside = File(dir, "state.g${decoded.generation}.tmp.$suffix"))
+                fsyncDir()
                 writeWitnessBound(decoded.generation, actualHash)
                 legacyStateFile.delete()
                 keepFileName = migratedFile.name

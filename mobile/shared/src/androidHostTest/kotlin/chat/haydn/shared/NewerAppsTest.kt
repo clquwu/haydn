@@ -118,6 +118,8 @@ class NewerAppsTest {
         val huge = state(messages(200, 200_000)).withSpaceMessagesInRoom(HaydnAppState())
         assertTrue(huge.size() in 1_000_000..4_000_000)
         assertEquals("e200", huge.spaces.single().messagesByChannel.getValue("c0").last().eventId)
+        val controls = state(messages(200, 20_000).map { it.copy(body = "\u0000".repeat(20_000)) }).withSpaceMessagesInRoom(HaydnAppState())
+        assertTrue(json.encodeToString(controls).length < 4_500_000, "JSON writes six characters for each of these")
         val many = state(*Array(40) { messages(50, 100_000) }).withSpaceMessagesInRoom(HaydnAppState())
         assertTrue(many.size() <= 12_000_000)
         assertFalse(many.spaces.single().messagesByChannel.values.any { it.isEmpty() })

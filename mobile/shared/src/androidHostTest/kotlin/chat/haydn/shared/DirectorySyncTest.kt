@@ -102,6 +102,13 @@ class DirectorySyncTest {
         phone.commitBundle(phone.bundle.copy(pendingSpaceRestores = spaces(500)))
         phone.sync()
         assertEquals(500, phone.bundle.appState.spacesNotInBackup + phone.read().payload!!.spaces.size, "the user hears about the others")
+
+        // One more or less that isn't in the list either way.
+        for (count in listOf(501, 500)) {
+            phone.commitBundle(phone.bundle.copy(pendingSpaceRestores = spaces(count)))
+            phone.sync(force = false)
+            assertEquals(count, phone.bundle.appState.spacesNotInBackup + phone.read().payload!!.spaces.size)
+        }
     }
 
     @Test
@@ -367,6 +374,130 @@ class DirectorySyncTest {
             servers.values.forEach { it.up = it === server }
             assertEquals(setOf("Ada 1", "Ada 2", "Ada 3"), names(new))
         }
+    }
+
+    /** The second phone never saw what the first one put on B, and is lost before it could. */
+    @Test
+    fun listsThatWentTheirOwnWayAreBothRestored() {
+        for (order in listOf(arrayOf(A, B), arrayOf(B, A))) for (changes in 1..3) {
+            servers.values.forEach { it.slots.clear(); it.up = true }
+            val first = Phone(*order)
+            first.knows(listOf(chat(1)))
+            first.sync()
+            a.up = false
+            first.knows(listOf(chat(1), chat(2)))
+            first.sync()
+
+            a.up = true
+            b.up = false
+            val second = Phone(*order)
+            second.restore()
+            for (n in 1..changes) {
+                second.knows(second.bundle.appState.conversations + chat(2 + n))
+                second.sync()
+            }
+
+            b.up = true
+            val third = Phone(*order)
+            third.restore()
+            third.sync(force = false)
+            third.sync(force = false)
+            for (server in listOf(a, b)) {
+                servers.values.forEach { it.up = it === server }
+                assertEquals((1..2 + changes).map { "Ada $it" }.toSet(), names(Phone(*order)), "$changes")
+            }
+        }
+    }
+
+    /** What a phone removed stays away if the other list is only an older one of the same phone. */
+    @Test
+    fun anOlderListOnAnotherServerIsNotMixedIn() {
+        val old = Phone(A, B)
+        old.knows(listOf(chat(1), chat(2)))
+        old.sync()
+        b.up = false
+        old.knows(listOf(chat(1)))
+        old.sync()
+        for (bAnswers in listOf(true, false)) {
+            b.up = bAnswers
+            val new = Phone(A, B)
+            new.restore()
+            b.up = true
+            new.sync()
+            assertEquals(setOf("Ada 1"), names(new))
+        }
+    }
+
+    @Test
+    fun twoPhonesInUseKeepWhatTheOtherOneAdded() {
+        val one = Phone(A, B)
+        one.knows(listOf(chat(1)))
+        one.sync()
+        val two = Phone(A, B)
+        two.restore()
+        two.sync()
+        fun Phone.adds(n: Int) { knows(bundle.appState.conversations + chat(n)); sync(force = false) }
+        one.adds(2)
+        two.adds(3)
+        one.adds(4)
+        // Each of them only reaches one server.
+        b.up = false
+        two.adds(5)
+        b.up = true
+        a.up = false
+        one.adds(6)
+        a.up = true
+        val restored = Phone(A, B)
+        restored.restore()
+        restored.sync(force = false)
+        assertEquals((1..6).map { "Ada $it" }.toSet(), restored.bundle.appState.conversations.map { it.title }.toSet())
+        assertEquals((1..6).map { "Ada $it" }.toSet(), names(restored))
+    }
+
+    @Test
+    fun aSpaceThatWasRemovedHereDoesNotComeBackFromAnotherPhone() {
+        fun space(id: String) = RecoverySpaceEntry(id, "https://hub.example")
+        val one = Phone(A)
+        one.commitBundle(one.bundle.copy(pendingSpaceRestores = listOf(space("gone"), space("kept"))))
+        one.sync()
+        val two = Phone(A)
+        two.restore()
+        one.commitBundle(one.bundle.withoutSpace("gone"))
+        one.sync()
+        two.commitBundle(two.bundle.copy(pendingSpaceRestores = two.bundle.pendingSpaceRestores + space("new")))
+        two.sync()
+        one.knows(listOf(chat(1)))
+        one.sync(force = false)
+        assertEquals(setOf("kept", "new"), one.bundle.pendingSpaceRestores.map { it.spaceId }.toSet())
+        assertEquals(setOf("kept", "new"), one.read().payload!!.spaces.map { it.spaceId }.toSet())
+    }
+
+    /** B only has the first page of an old list, and further ones of a much newer list that never got its first page. */
+    @Test
+    fun anUploadThatWasCutOffLongAgoDoesNotHoldUpTheNextPhone() {
+        val chats = (1..400).map { chat(it) }
+        val old = Phone(A, B)
+        old.knows(chats)
+        old.sync()
+        b.up = false
+        old.knows(chats.take(399))
+        old.sync()
+        old.commitBundle(old.bundle.copy(directoryRevision = 510))
+        old.knows(chats + chat(500))
+        b.up = true
+        b.takesMore = 2
+        old.memory.directoryRetryAtMs.clear()
+        old.sync(force = false)
+        assertTrue(b.slots.values.any { it.first > 510 })
+        b.takesMore = Int.MAX_VALUE
+
+        a.up = false
+        val new = Phone(A, B)
+        new.restore()
+        new.knows(new.bundle.appState.conversations + chat(401))
+        var tries = 1
+        while (runCatching { new.sync() }.isFailure) assertTrue(++tries <= 4, "it counts up one by one")
+        assertEquals((1..401).map { "Ada $it" }.toSet(), names(new))
     }
 
     /** B was away during the restore. Its list is newer or older than the one from A. */

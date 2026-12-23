@@ -40,16 +40,12 @@ private const val MOST_IN_STATE = 16_000_000L
 /** What stays in the saved state, and the older messages that move to pages, oldest first. */
 internal class HistorySplit(val kept: List<BetaMessage>, val pages: List<List<BetaMessage>>)
 
-/** At most three bytes for each character that isn't ASCII. */
-private val String.savedLength: Long
-    get() {
-        var bytes = length.toLong()
-        for (c in this) if (c > '\u007f') bytes += 2
-        return bytes
-    }
-
 /** About as long as in the saved state. */
-private val BetaMessage.length get() = 500L + (text?.savedLength ?: 0) + (voiceCaption?.savedLength ?: 0) + (replyPreviewText?.savedLength ?: 0)
+private val BetaMessage.length: Long
+    get() = 500L + saved(text) + saved(voiceCaption) + saved(replyPreviewText) + saved(senderName) + saved(fileName) + saved(fileMimeType) +
+        mediaMirrors.sumOf { it.length }
+
+private fun saved(text: String?): Long = text?.savedLength ?: 0
 
 private fun List<BetaMessage>.settledLength() = sumOf { if (it.isUnderway) 0L else it.length }
 
@@ -135,11 +131,14 @@ internal fun PersistedBetaBundle.withOlderMessagesInPages(
 
 /**
  * Writes changed reactions into the pages of their messages once too many wait in the list, so that none gets lost. What is
- * left belongs to no message here, and most of that is made up, so only the newest stays.
+ * left belongs to no message here, and most of that is made up, so only the newest stays. [waiting] says how
+ * many changes of a chat were kept for a page that couldn't be read. The pages are read again after a restart or once
+ * [MAX_REACTIONS_APART] more have come, not with every save.
  */
 internal fun PersistedBetaBundle.withReactionsInPages(
     read: (conversationId: String, file: String) -> List<BetaMessage>?,
     write: (conversationId: String, messages: List<BetaMessage>) -> String,
+    waiting: MutableMap<String, Int> = mutableMapOf(),
     rewritten: (old: String, new: String) -> Unit = { _, _ -> },
 ): PersistedBetaBundle {
     var next = this
@@ -147,7 +146,7 @@ internal fun PersistedBetaBundle.withReactionsInPages(
         if (changes.size <= MAX_REACTIONS_APART) continue
         val recent = appState.conversations.firstOrNull { it.id == chat }?.messages.orEmpty().mapTo(HashSet()) { it.eventIdHex }
         val older = changes.filterKeys { it !in recent }.toMutableMap()
-        if (older.size <= MAX_REACTIONS_APART) continue
+        if (older.size <= MAX_REACTIONS_APART + (waiting[chat] ?: 0)) continue
         var allRead = true
         val history = localHistory[chat]?.let { local ->
             local.copy(
@@ -160,8 +159,9 @@ internal fun PersistedBetaBundle.withReactionsInPages(
                 },
             )
         }
-        // They may belong to a page that can be read again next time.
+        // They may belong to a page that can be read again later.
         val left = older.keys.toList().takeLast(if (allRead) MAX_REACTIONS_APART / 2 else 2 * MAX_REACTIONS_APART).toSet()
+        if (allRead) waiting -= chat else waiting[chat] = left.size
         next = next.copy(
             localHistory = if (history == null) next.localHistory else next.localHistory + (chat to history),
             reactionIndex = next.reactionIndex + (chat to changes.filterKeys { it in recent || it in left }),
@@ -209,13 +209,13 @@ internal fun expireHistoryPages(
     write: (conversationId: String, messages: List<BetaMessage>) -> String,
     rewritten: (old: String, new: String) -> Unit = { _, _ -> },
 ): Pair<Map<String, LocalHistory>, Map<String, Set<String>>> {
-    val expired = mutableMapOf<String, Set<String>>()
+    val expired = mutableMapOf<String, MutableSet<String>>()
     val next = history.mapValues { (chat, local) ->
         if (local.pages.none { it.isDue(nowMs) }) return@mapValues local
         val pages = local.pages.mapNotNull { page ->
             val messages = (if (page.isDue(nowMs)) read(chat, page.file) else null) ?: return@mapNotNull page
             val (gone, left) = messages.partition { it.isExpired(nowMs) }
-            expired[chat] = expired[chat].orEmpty() + gone.map { it.eventIdHex }
+            gone.mapTo(expired.getOrPut(chat) { mutableSetOf() }) { it.eventIdHex }
             if (left.isEmpty()) null
             else page.writtenTo(write(chat, left).also { rewritten(page.file, it) }).copy(expiresAtMs = left.firstDeadline())
         }

@@ -5,6 +5,8 @@ import { createAccount, enterPin, fill, joinSpace, openChannel, openChat, openTa
 
 // Needs Alice and Bob, with any history. Deletes Bob's account and gives his phone a new one, for the tests after this.
 const HUB = 'http://10.0.2.2:8788';
+// An account that knows this hub too makes Spaces on both. A phone asks about a hub that the link doesn't name.
+const BACKUP = 'http://10.0.2.2:8789';
 const RELAY = 'http://10.0.2.2:8787';
 const tag = Date.now().toString(36).slice(-4);
 const shared = `Garden ${tag}`;
@@ -54,7 +56,8 @@ async function createSpace(phone: Phone, name: string) {
   const id = await text(phone, /^sp-[0-9a-f]{32}$/).getText();
   const code = await text(phone, /^[0-9a-f]{24}$/).getText();
   await phone.screen.getByLabel('Close sheet').first().tap();
-  return `haydn://space/${id}?code=${code}&hub=${encodeURIComponent(HUB)}`;
+  const both = await text(phone, '2 hubs').isVisible();
+  return `haydn://space/${id}?code=${code}&hub=${encodeURIComponent(HUB)}${both ? `&hub2=${encodeURIComponent(BACKUP)}` : ''}`;
 }
 
 /** Up to the moment when the servers are asked. */

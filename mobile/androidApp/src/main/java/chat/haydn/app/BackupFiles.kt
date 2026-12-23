@@ -6,6 +6,7 @@ import android.provider.DocumentsContract
 import chat.haydn.shared.HaydnKeyBackup
 import java.io.IOException
 import java.io.InputStream
+import java.io.OutputStream
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
@@ -87,6 +88,25 @@ internal suspend fun removeUnfinishedBackup(read: suspend () -> Unit, delete: ()
     runCatching(delete).getOrDefault(false)
 } catch (_: Exception) {
     false
+}
+
+/** A file on its way to the place the user chose. */
+internal class DocumentWrite {
+    var began = false
+        private set
+
+    /** Also true when the screen closed in the meantime and [write] was cancelled at the very end. */
+    var whole = false
+        private set
+
+    suspend fun write(bytes: ByteArray, open: () -> OutputStream?) = withContext(Dispatchers.IO) {
+        (open() ?: throw IOException()).use {
+            began = true
+            it.write(bytes)
+            it.flush()
+        }
+        whole = true
+    }
 }
 
 /**

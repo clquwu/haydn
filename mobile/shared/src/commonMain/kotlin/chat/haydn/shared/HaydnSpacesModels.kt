@@ -243,12 +243,12 @@ const val MAX_SPACE_HUBS = 5
 private const val SPACE_CHANNEL_ROOM = 4_000_000
 private const val ALL_CHANNELS_ROOM = 12_000_000
 
-private val SpaceMessageInfo.room: Int
-    get() = 500 + body.length + authorName.length + authorRoleIds.sumOf { it.length } + authorSignatureHex.length +
-        reactions.entries.sumOf { (emoji, who) -> emoji.length + who.sumOf { it.length } }
+private val SpaceMessageInfo.room: Long
+    get() = 500 + body.savedLength + authorName.savedLength + authorRoleIds.sumOf { it.length } + authorSignatureHex.length +
+        reactions.entries.sumOf { (emoji, who) -> emoji.savedLength + who.sumOf { it.length } }
 
 private fun List<SpaceMessageInfo>.newestIn(room: Int): List<SpaceMessageInfo> {
-    var left = room
+    var left = room.toLong()
     val fit = size - 1 - indexOfLast { left -= it.room; left < 0 }
     return if (fit == size) this else takeLast(fit)
 }
@@ -595,7 +595,7 @@ data class BetaSpace(
 
     /** How much its messages take, by channel. Most Spaces stay as they are when a message arrives. */
     internal val roomByChannel: Map<String, Long> by lazy(LazyThreadSafetyMode.PUBLICATION) {
-        messagesByChannel.mapValues { (_, list) -> list.sumOf { it.room.toLong() } }
+        messagesByChannel.mapValues { (_, list) -> list.sumOf { it.room } }
     }
 
     /** An admin's phone brings the posts sooner. If none does, a Space must not stay on two hubs for good. */

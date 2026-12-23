@@ -140,7 +140,7 @@ internal fun ChatInfoSheet(
                                 )
                             }
                         }
-                        SheetHint("New messages are deleted from every phone in this chat after this time. Everyone here sees the change.")
+                        SheetHint("New messages are deleted from every phone in this chat after this time. A phone that is off deletes them when Haydn next runs. Everyone here sees the change.")
                     }
                 }
             }

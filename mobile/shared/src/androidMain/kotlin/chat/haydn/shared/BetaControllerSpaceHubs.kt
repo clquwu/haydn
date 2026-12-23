@@ -30,8 +30,8 @@ internal class SpaceHubUpkeep {
     val running = AtomicBoolean()
     val nextAtMs = AtomicLong()
     val copies = mutableMapOf<String, SpaceCopy>()
-    /** Spaces for which this phone has brought all its own posts of an outage to the main hub. */
-    val broughtOwnPosts = mutableSetOf<String>()
+    /** By Space, the outage of which this phone has brought all its own posts to the main hub, see [BetaSpace.leftMainAtMs]. */
+    val broughtOwnPosts = mutableMapOf<String, Long>()
     /** Hubs that still have to delete something are only asked now and then. */
     val nextCleanUpAtMs = AtomicLong()
     /** The regular copies must not work with a list of hubs that is just changing. */
@@ -168,8 +168,8 @@ private suspend fun AndroidHaydnBetaController.keepInStep(space: BetaSpace) {
         // What was sent meanwhile goes first, so nobody comes back to a gap.
         val inStep = space.isAdmin(me) && copyBetweenHubs(space, first) == space.hubs.size - 1
         // Also after the wait, because the main hub can have been away once more.
-        val hasAll = inStep || spaceClient().bringPostsTo(first, space, me, now, wholeOutage = space.id !in spaceHubUpkeep.broughtOwnPosts)
-            .also { if (it != null) spaceHubUpkeep.broughtOwnPosts += space.id } == true
+        val hasAll = inStep || spaceClient().bringPostsTo(first, space, me, now, wholeOutage = spaceHubUpkeep.broughtOwnPosts[space.id] != space.leftMainAtMs)
+            .also { if (it != null) spaceHubUpkeep.broughtOwnPosts[space.id] = space.leftMainAtMs } == true
         if (!hasAll && space.waitsForMain(now)) {
             // Looking reads a lot, so new messages don't make it look sooner.
             spaceHubUpkeep.copies[space.id] = SpaceCopy(space.copyVersion, now, complete = false)
@@ -207,6 +207,7 @@ internal suspend fun HttpSpaceClient.bringPostsTo(main: String, space: BetaSpace
     val sinceMs = space.leftMainAtMs.takeIf { it > 0L }?.minus(SpaceCopy.OVERLAP_MS)
     val channels = space.manifest.channels.filter { space.supportsHostedText(it.channelId) }.associateBy { it.channelId }
     var hasAll = true
+    var tooSoon = false
     // This phone may have been on another one before, when that one failed too.
     for (hub in (if (wholeOutage) space.hubs - main - here else emptyList()) + here) {
         val digests = channels.keys.chunked(200).flatMap { ids ->
@@ -233,14 +234,19 @@ internal suspend fun HttpSpaceClient.bringPostsTo(main: String, space: BetaSpace
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    // Otherwise it won't take this one later either.
                     val status = (e as? SpaceHttpStatusException)?.statusCode
-                    if (status !in 400..499 || status in setOf(401, 408, 429)) return null
+                    // Slow mode counts for this channel only.
+                    if (status == 429) {
+                        tooSoon = true
+                        break
+                    }
+                    // Otherwise it won't take this one later either.
+                    if (status !in 400..499 || status in setOf(401, 408)) return null
                 }
             }
         }
     }
-    return hasAll
+    return if (tooSoon) null else hasAll
 }
 
 private class MissingPosts(

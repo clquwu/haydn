@@ -17,6 +17,7 @@ import java.io.File
 import java.io.FilterInputStream
 import java.nio.file.Files
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.yield
 import org.junit.Assert.assertEquals
@@ -142,14 +143,57 @@ class DeviceAndNetworkTest {
     @Test
     fun aReplyEndsWithWhateverIsSentFirst() {
         val drafts = Drafts()
-        drafts.replyTargetMessageId = "one"
+        drafts.startReply("me", "ada", "one")
         drafts.endReply("one")
-        assertNull(drafts.replyTargetMessageId)
+        assertNull(drafts.replyIn("me", "ada"))
         // Chosen while the file was still on its way.
-        drafts.replyTargetMessageId = "two"
+        drafts.startReply("me", "ada", "two")
         drafts.endReply(null)
         drafts.endReply("one")
-        assertEquals("two", drafts.replyTargetMessageId)
+        assertEquals("two", drafts.replyIn("me", "ada"))
+    }
+
+    @Test
+    fun aReplyStaysInItsChat() {
+        val drafts = Drafts()
+        drafts.startReply("me", "ada", "one")
+        // A request was accepted, which opens its chat right away.
+        assertNull(drafts.replyIn("me", "bob"))
+        assertNull(drafts.replyIn("me", null))
+        assertNull(drafts.replyIn("another account", "ada"))
+        assertEquals("one", drafts.replyIn("me", "ada"))
+        drafts.clear()
+        assertNull("the app locked", drafts.replyIn("me", "ada"))
+    }
+
+    @Test
+    fun aCallWaitsUntilTheVoiceNoteIsSafeAndTheMicrophoneFree() = runBlocking {
+        val folder = Files.createTempDirectory("voice").toFile()
+        val app = object : Application() {
+            override fun getApplicationContext() = this
+            override fun getNoBackupFilesDir() = folder
+        }
+        val waiting = ArrayDeque<Runnable>()
+        val notes = VoiceNotes(app) { waiting += it }
+        val recorder = notes.inChat("me", "ada").recorder
+        recorder.startRecording()
+        waiting.removeFirst().run()
+        val file = File(recorder.state.value.filePath!!).apply { writeText("what was said") }
+        var atCall: VoiceDraftState.Phase? = null
+        val call = launch {
+            notes.letGo()
+            atCall = recorder.state.value.phase
+        }
+        yield()
+        assertNull("still recording", atCall)
+        while (call.isActive) {
+            waiting.removeFirstOrNull()?.run()
+            yield()
+        }
+        assertEquals(VoiceDraftState.Phase.REVIEW, atCall)
+        assertEquals("what was said", file.readText())
+        folder.deleteRecursively()
+        Unit
     }
 
     @Test
@@ -245,6 +289,13 @@ class DeviceAndNetworkTest {
         assertSame(ada, notes.inChat("me", "ada"))
         notes.keepOnly(HaydnAppState(meAccountIdHex = "me"))
         assertEquals("the chat is gone", 0, folder.walk().count { it.isFile })
+        ada.start()
+        assertFalse("its screen is still open", ada.exists)
+        val back = notes.inChat("me", "ada")
+        back.start()
+        assertTrue(back.exists)
+        notes.pause()
+        assertNotEquals("the app locks", VoiceDraftState.Phase.RECORDING, back.recorder.state.value.phase)
         folder.deleteRecursively()
         Unit
     }

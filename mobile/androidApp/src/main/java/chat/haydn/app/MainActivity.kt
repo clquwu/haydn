@@ -329,14 +329,13 @@ private fun openAppSettings(context: Context) {
 internal suspend fun HaydnBetaController.sendFileAndCheck(
     drafts: Drafts, conversationId: String, name: String, mime: String, bytes: ByteArray,
 ): String? {
-    val reply = drafts.replyTargetMessageId
+    val reply = drafts.replyIn(state.value.meAccountIdHex, conversationId)
     val target = state.value.activeConversation
     if (target?.id != conversationId || target.isReadOnlyArchive || target.trustStatus == BetaTrustStatus.KEY_CHANGED) {
         return "Sending is paused. Open the chat and check its status."
     }
-    if (mime.equals("image/gif", ignoreCase = true) && !hasGifHeader(bytes)) {
-        return "That file isn’t a GIF. Choose another GIF."
-    }
+    // The chat shows both as a GIF.
+    if (mime.equals("image/gif", ignoreCase = true) || name.endsWith(".gif", ignoreCase = true)) gifProblem(bytes)?.let { return it }
     val error = sendFile(conversationId, name, mime, bytes).exceptionOrNull()
     if (error is UncertainAdmissionException) {
         val result = reconcileUncertainSendEvent(conversationId, error.eventIdHex)
@@ -393,7 +392,7 @@ object HaydnAppControllerHolder {
     fun servers(context: android.content.Context): KnownServers? = synchronized(this) {
         if (BuildConfig.LIST_KEYS.isEmpty()) return null
         servers ?: run {
-            val builtIn = runCatching { context.assets.open("servers.json").use { it.readBytes().decodeToString() } }.getOrDefault("")
+            val builtIn = { runCatching { context.assets.open("servers.json").use { it.readBytes().decodeToString() } }.getOrDefault("") }
             KnownServers(context, get(context), BuildConfig.LIST_KEYS.split(','), builtIn, spareServers).also { servers = it }
         }
     }
@@ -422,14 +421,15 @@ private suspend fun loadAttachment(
     require(uri.scheme == "content")
     require(uri.authority?.startsWith(context.packageName, ignoreCase = true) != true)
     val resolver = context.contentResolver
-    val mime = if (keyboardGif) "image/gif" else resolver.getType(uri)?.trim()?.lowercase() ?: "application/octet-stream"
+    val announced = if (keyboardGif) "image/gif" else resolver.getType(uri)?.trim()?.lowercase() ?: "application/octet-stream"
     val displayName = if (keyboardGif) "Keyboard.gif" else runCatching {
         resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
             if (cursor.moveToFirst()) cursor.getString(0) else null
         }
     }.getOrNull()
-    val name = attachmentDisplayName(displayName ?: uri.lastPathSegment?.substringAfterLast('/'), mime)
     val bytes = (resolver.openInputStream(uri) ?: throw IOException()).use { it.readAtMost(MAX_ATTACHMENT_BYTES) }
+    val mime = bytes?.takeUnless { keyboardGif }?.let(::imageTypeOf) ?: announced
+    val name = attachmentDisplayName(displayName ?: uri.lastPathSegment?.substringAfterLast('/'), mime)
     if (bytes == null || isHeif(bytes, mime)) {
         if (bytes == null && (keyboardGif || !isInlinePhotoType(mime))) throw AttachmentReadError("That file is larger than 7 MB.")
         // Converted before the user confirms the name and the size.
@@ -547,7 +547,7 @@ private fun HaydnBetaApp(
     var recoveryAuthDialog by remember { mutableStateOf<AuthError?>(null) }
     var showRecoveryKeyBackupSheet by rememberSaveable { mutableStateOf(false) }
     var actionTargetMessageId by rememberSaveable { mutableStateOf<String?>(null) }
-    var replyTargetMessageId by activity.drafts::replyTargetMessageId
+    val replyTargetMessageId = activity.drafts.replyIn(state.meAccountIdHex, state.activeConversationId)
     var onboardingError by remember { mutableStateOf<String?>(null) }
     val protectedScreens = remember { mutableSetOf<BetaScreen>() }
     // Audit Codex R10-M17: bind invitePreview strictly to (deepLinkIntentId, deepLinkToken)!
@@ -563,6 +563,9 @@ private fun HaydnBetaApp(
     var voicePlaybackPaused by remember { mutableStateOf(false) }
     var voicePlaybackProgress by remember { mutableStateOf(0f) }
     var voicePlaybackElapsedSecs by remember { mutableStateOf(0) }
+    var startingCall by remember { mutableStateOf(false) }
+    /** Then nothing is recorded or played, also if it was asked for before. */
+    fun callHasMicrophone() = startingCall || controller.activeCall.value.phase.ongoing
     // Kept for the next voice note too, until the app closes.
     var voicePlaybackSpeed by remember { mutableStateOf(1f) }
     // Audit H-09 / M-14 / R7-M21 / R7-M22 / R7-M23 / R8-M15 / R8-M18: pin destination conversation ID,
@@ -748,7 +751,7 @@ private fun HaydnBetaApp(
 
     fun toggleVoicePlayback(convo: BetaConversation, msgId: String) {
         val convoId = convo.id
-        fun canPlay() = lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) &&
+        fun canPlay() = !callHasMicrophone() && lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) &&
             screen == BetaScreen.Thread && controller.state.value.activeConversation
                 ?.takeIf { it.id == convoId }?.messages.orEmpty().playableForMs(msgId, PlatformCrypto.nowEpochMillis()) > 0
 
@@ -868,8 +871,8 @@ private fun HaydnBetaApp(
         ActivityResultContracts.RequestPermission(),
     ) { granted ->
         // Audit H-08: only start recording if user is still on the exact pinned Thread screen!
-        if (granted && screen == BetaScreen.Thread && pendingVoiceConvoId != null && pendingVoiceConvoId == state.activeConversation?.id) {
-            voiceRecorder.startRecording()
+        if (granted && !callHasMicrophone() && screen == BetaScreen.Thread && pendingVoiceConvoId != null && pendingVoiceConvoId == state.activeConversation?.id) {
+            voiceNote.start()
         }
         // Android doesn't ask again after the second refusal, and then only the settings help.
         if (!granted) {
@@ -881,7 +884,6 @@ private fun HaydnBetaApp(
     }
 
     var pendingCall by rememberSaveable { mutableStateOf<CallAction?>(null) }
-    var startingCall by remember { mutableStateOf(false) }
     fun performCall(action: CallAction) {
         if (startingCall ||
             !action.available(controller.state.value, controller.activeCall.value, screen == BetaScreen.Thread)
@@ -895,6 +897,8 @@ private fun HaydnBetaApp(
         startingCall = true
         scope.launch {
             try {
+                releaseActiveAudio()
+                voiceNotes.letGo()
                 action.perform(controller)
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -959,8 +963,7 @@ private fun HaydnBetaApp(
         // Goes on when the phone is turned. The activity is another one then.
         val app = context.applicationContext
         activity.keyBackupExport.viewModelScope.launch {
-            var began = false
-            var exportSucceeded = false
+            val document = DocumentWrite()
             var cleanedAlready = false
             try {
                 if (controller.state.value.storageInitState == StorageInitState.INITIALIZING) {
@@ -988,21 +991,12 @@ private fun HaydnBetaApp(
                     mirrorOperators = targetMsg.mediaMirrors,
                 )
                 res.onSuccess { decrypted ->
-                    val writeRes = runCatching {
-                        withContext(Dispatchers.IO) {
-                            app.contentResolver.openOutputStream(uri, "wt")?.use { out ->
-                                began = true
-                                out.write(decrypted)
-                                out.flush()
-                            } ?: error("Could not open output destination")
-                        }
-                    }
+                    runCatching { document.write(decrypted) { app.contentResolver.openOutputStream(uri, "wt") } }
                     decrypted.fill(0)
-                    if (writeRes.isSuccess) {
-                        exportSucceeded = true
+                    if (document.whole) {
                         Toast.makeText(app, "Saved \"$fileName\"", Toast.LENGTH_SHORT).show()
                     } else {
-                        val cleaned = removeUnfinishedDocument(app, uri, began)
+                        val cleaned = removeUnfinishedDocument(app, uri, document.began)
                         cleanedAlready = true
                         val cleanupNote = if (cleaned) "" else " An incomplete file may still be in the folder."
                         Toast.makeText(
@@ -1012,7 +1006,7 @@ private fun HaydnBetaApp(
                         ).show()
                     }
                 }.onFailure { err ->
-                    val cleaned = removeUnfinishedDocument(app, uri, began)
+                    val cleaned = removeUnfinishedDocument(app, uri, document.began)
                     cleanedAlready = true
                     val cleanupNote = if (cleaned) "" else " An empty file may still be in the folder."
                     Toast.makeText(
@@ -1022,7 +1016,7 @@ private fun HaydnBetaApp(
                     ).show()
                 }
             } finally {
-                if (!exportSucceeded && !cleanedAlready) removeUnfinishedDocument(app, uri, began)
+                if (!document.whole && !cleanedAlready) removeUnfinishedDocument(app, uri, document.began)
             }
         }
     }
@@ -1323,14 +1317,14 @@ private fun HaydnBetaApp(
         controller.setForegroundThread(if (isResumed && screen == BetaScreen.Thread) state.activeConversationId else null)
         releaseActiveAudio()
         voiceNotes.pause()
-        if (screen != BetaScreen.Thread) replyTargetMessageId = null
+        if (screen != BetaScreen.Thread) activity.drafts.forgetReply()
     }
 
     // The recorder must not keep running when the composer becomes read-only.
     LaunchedEffect(readOnly) {
         if (readOnly) {
             voiceNotes.pause()
-            replyTargetMessageId = null
+            activity.drafts.forgetReply()
         }
     }
 
@@ -1477,7 +1471,7 @@ private fun HaydnBetaApp(
     }
 
     BackHandler(enabled = screen != BetaScreen.Inbox) {
-        replyTargetMessageId = null
+        activity.drafts.forgetReply()
         screen = BetaScreen.Inbox
     }
 
@@ -1680,7 +1674,7 @@ private fun HaydnBetaApp(
                                 sendEnabled = screen == BetaScreen.Thread && draft != null && !activity.drafts.isSending(draft),
                                 showPrivacyBanner = state.showChatPrivacyBanner,
                                 onBack = {
-                                    replyTargetMessageId = null
+                                    activity.drafts.forgetReply()
                                     screen = BetaScreen.Inbox
                                 },
                                 initialMessageId = searchTarget?.takeIf { it.first == activeThreadConvo?.id }?.second,
@@ -1689,7 +1683,7 @@ private fun HaydnBetaApp(
                                 onStartVideoCall = videoCall,
                                 onSendMessageConfirmed = { text, clearDraft ->
                                     if (chatId == null || draft == null) return@HaydnThreadScreen
-                                    val reply = replyTargetMessageId
+                                    val reply = activity.drafts.replyIn(state.meAccountIdHex, chatId)
                                     fun sent() {
                                         activity.drafts.endReply(reply)
                                         clearDraft()
@@ -1712,6 +1706,8 @@ private fun HaydnBetaApp(
                                 onAttachFile = { openAttachmentSheet(gifs = false) },
                                 onOpenGifPicker = { openAttachmentSheet(gifs = true) },
                                 onRecordVoiceNote = record@{
+                                    // The chat may be gone while its screen is still open.
+                                    if (callHasMicrophone() || chatId == null || state.activeConversation?.id != chatId) return@record
                                     if (voiceNote.sending) {
                                         Toast.makeText(context.applicationContext, "Your last voice note is still being sent.", Toast.LENGTH_SHORT).show()
                                         return@record
@@ -1725,7 +1721,7 @@ private fun HaydnBetaApp(
                                         Manifest.permission.RECORD_AUDIO,
                                     ) == PackageManager.PERMISSION_GRANTED
                                     if (hasMic) {
-                                        voiceRecorder.startRecording()
+                                        voiceNote.start()
                                     } else {
                                         pendingVoiceConvoId = state.activeConversation?.id
                                         micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
@@ -1734,7 +1730,7 @@ private fun HaydnBetaApp(
                                 onMessageClick = { msgId -> actionTargetMessageId = msgId },
                                 onReplyToMessage = if (readOnly || chatId == null) null else { msgId ->
                                     if (screen == BetaScreen.Thread && state.activeConversation?.id == chatId) {
-                                        replyTargetMessageId = msgId
+                                        activity.drafts.startReply(state.meAccountIdHex, chatId, msgId)
                                     }
                                 },
                                 imageContent = { message ->
@@ -1771,7 +1767,7 @@ private fun HaydnBetaApp(
                                                 }
                                             }
                                         },
-                                        onReply = if (readOnly) null else ({ replyTargetMessageId = id }),
+                                        onReply = if (readOnly) null else ({ activity.drafts.startReply(state.meAccountIdHex, activeThreadConvo.id, id) }),
                                         onSaveFile = savedName?.let { name ->
                                             {
                                                 pendingFileSaveConvoId = activeThreadConvo.id
@@ -1812,7 +1808,7 @@ private fun HaydnBetaApp(
                                                 style = MaterialTheme.typography.labelMedium,
                                                 modifier = Modifier.weight(1f),
                                             )
-                                            TextButton(onClick = { replyTargetMessageId = null }) { Text("Cancel") }
+                                            TextButton(onClick = activity.drafts::forgetReply) { Text("Cancel") }
                                         }
                                     }
                                     key(voiceRecorder) { VoiceRecorderBar(
@@ -1821,14 +1817,14 @@ private fun HaydnBetaApp(
                                         onPause = { voiceRecorder.pauseRecording() },
                                         onResume = { voiceRecorder.resumeRecording() },
                                         onStopForReview = { voiceRecorder.stopForReview() },
-                                        onToggleReviewPlay = { voiceRecorder.toggleReviewPlayback() },
+                                        onToggleReviewPlay = { if (!callHasMicrophone()) voiceRecorder.toggleReviewPlayback() },
                                         onSend = {
                                             // Audit R2-M09, H-08, R4-M15, R7-M21: read finalized bytes on Dispatchers.IO,
                                             // and discard ONLY matching recordingId!
                                             if (voiceNote.sending) return@VoiceRecorderBar
                                             val targetId = state.activeConversationId ?: return@VoiceRecorderBar
                                             val recId = voiceDraft.recordingId
-                                            val reply = replyTargetMessageId
+                                            val reply = activity.drafts.replyIn(state.meAccountIdHex, targetId)
                                             fun sent() {
                                                 activity.drafts.endReply(reply)
                                                 if (voiceRecorder.state.value.recordingId == recId) voiceRecorder.discard()
@@ -1919,7 +1915,6 @@ private fun HaydnBetaApp(
                         controller.createSmallGroup(title, ids).getOrThrow()
                         dismissInvites()
                         searchTarget = null
-                        replyTargetMessageId = null
                         screen = BetaScreen.Thread
                     }
                 },

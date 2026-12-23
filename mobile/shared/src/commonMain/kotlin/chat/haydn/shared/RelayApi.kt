@@ -39,6 +39,9 @@ data class GifSearchItem(
     val mime: String = "image/gif",
 )
 
+/** The server refuses a longer search. In UTF-8, where a Chinese character has three. */
+const val MAX_GIF_QUERY_BYTES = 128
+
 @Serializable
 data class GifSearchResponse(
     val items: List<GifSearchItem> = emptyList(),

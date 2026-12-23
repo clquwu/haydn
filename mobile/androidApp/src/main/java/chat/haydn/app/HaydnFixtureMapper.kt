@@ -176,14 +176,17 @@ object HaydnFixtureMapper {
         BetaDeliveryStatus.FAILED -> DeliveryState.Failed
     }
 
+    private fun BetaMessage.isBySameAs(other: BetaMessage) =
+        fromMe == other.fromMe && senderName == other.senderName && senderAccount == other.senderAccount
+
     private fun mapMessagesWithRuns(messages: List<BetaMessage>, hiddenIds: Set<String>): List<ChatMessage> {
         val zone = ZoneId.systemDefault()
         val days = messages.map { dayOf(it.createdAtMs, zone) }
         return messages.mapIndexed { idx, msg ->
             val prev = messages.getOrNull(idx - 1)
             val next = messages.getOrNull(idx + 1)
-            val isFirst = prev == null || prev.isNotice || prev.fromMe != msg.fromMe || prev.senderName != msg.senderName || days[idx - 1] != days[idx]
-            val isLast = next == null || next.isNotice || next.fromMe != msg.fromMe || next.senderName != msg.senderName || days[idx + 1] != days[idx]
+            val isFirst = prev == null || prev.isNotice || !prev.isBySameAs(msg) || days[idx - 1] != days[idx]
+            val isLast = next == null || next.isNotice || !next.isBySameAs(msg) || days[idx + 1] != days[idx]
 
             val renderedText = buildString {
                 if (msg.voiceDurationMs == null && !msg.text.isNullOrBlank()) {

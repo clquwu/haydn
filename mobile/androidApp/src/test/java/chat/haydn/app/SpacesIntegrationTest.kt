@@ -260,6 +260,10 @@ class SpacesIntegrationTest {
         assertEquals(listOf("🔥" to 2), row.reactions)
         fun quoted(id: String) = chat.copy(messages = chat.messages + message.copy(eventIdHex = "reply", replyToEventIdHex = id, replyPreviewText = "Private"))
             .vaultMessages("").last().replyPreview
+        val (one, other) = listOf("1", "2").map { message.copy(eventIdHex = it, fromMe = false, senderName = "Alex", senderAccount = it) }
+        val both = chat.copy(messages = listOf(one, other))
+        assertEquals("two people with one name", 2, both.vaultMessages("").distinctBy { it.authorId }.size)
+        assertEquals(listOf(true, true), HaydnFixtureMapper.thread(both).messages.map { it.isFirstInRun })
         assertEquals("Private", quoted("m"))
         assertNull(quoted("hidden"))
         assertTrue(chat.copy(isLocked = true).vaultMessages("").isEmpty())

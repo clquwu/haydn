@@ -163,6 +163,26 @@ class LocalHistoryTest {
     }
 
     @Test
+    fun theLengthOfATextIsWhatJsonMakesOfIt() {
+        for (c in '\u0000'..'\u007f') assertEquals(Json.encodeToString("$c").length - 2L, "$c".savedLength, "character ${c.code}")
+        for (text in listOf("\u738b", "\ud83d\ude00", "\u00e9")) assertTrue(text.savedLength >= text.encodeToByteArray().size)
+    }
+
+    /** What looks short here can be long once it is saved: control characters, and everything around a file. */
+    @Test
+    fun nobodyCanMakeTheStateLargerThanItLooks() {
+        val text = message(1).copy(text = "\u0000".repeat(5_000))
+        val file = message(1).copy(text = null, senderName = "\"".repeat(64), fileName = "\"".repeat(255), fileMimeType = "\u0001".repeat(128),
+            mediaMirrors = List(4) { "https://${"m".repeat(100)}$it.example" })
+        for ((long, chats, each) in listOf(Triple(text, 5, 400), Triple(file, 30, 700))) {
+            val bundle = PersistedBetaBundle(appState = HaydnAppState(conversations = List(chats) { chat ->
+                BetaConversation("$chat", "$chat", "$chat", "$chat", messages = (1..each).map { long.copy(eventIdHex = "m$it", createdAtMs = it.toLong()) })
+            })).withOlderMessagesInPages { _, _ -> "page" }
+            assertTrue(Json.encodeToString(bundle).length < 20_000_000)
+        }
+    }
+
+    @Test
     fun onlyWhatIsSettledMakesRoom() {
         val all = (1..9).map { message(it).copy(text = "x".repeat(1_000)) }
         assertEquals(listOf("m9"), splitForHistory(all, room = 10).kept.map { it.eventIdHex }, "the newest always stays")
@@ -241,12 +261,18 @@ class LocalHistoryTest {
     fun aReactionWaitsForAPageThatCannotBeReadNow() {
         val pages = mutableMapOf("a" to listOf(message(1)))
         var broken = true
+        var reads = 0
+        val waiting = mutableMapOf<String, Int>()
         fun save(bundle: PersistedBetaBundle) =
-            bundle.withReactionsInPages({ _, file -> if (broken) null else pages[file] }, { _, messages -> "b".also { pages[it] = messages } })
+            bundle.withReactionsInPages({ _, file -> reads++; if (broken) null else pages[file] }, { _, messages -> "b".also { pages[it] = messages } }, waiting)
         var bundle = PersistedBetaBundle(localHistory = mapOf("g" to LocalHistory(listOf(HistoryPage("a", 1)))))
         for (id in listOf("m1") + List(MAX_REACTIONS_APART) { "made up $it" }) bundle = bundle.withReaction("g", id, "ada", "👍", older = emptyMap())
-        bundle = save(bundle)
+        repeat(50) { bundle = save(bundle) }
+        assertEquals(1, reads, "not with every save")
+        (0..MAX_REACTIONS_APART).fold(bundle) { now, n -> save(now.withReaction("g", "more $n", "ada", "👍", older = emptyMap())) }
+        assertEquals(2, reads, "but when many more have come")
         broken = false
+        waiting.clear() // The app was started again.
         bundle = save(bundle)
         assertEquals(mapOf("ada" to "👍"), pages.getValue("b").single().reactions)
         assertEquals(MAX_REACTIONS_APART / 2, bundle.reactionIndex.getValue("g").size)

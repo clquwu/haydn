@@ -4,8 +4,13 @@ import chat.haydn.shared.HaydnKeyBackup
 import chat.haydn.shared.MessageBackupResult
 import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.io.FilterOutputStream
 import java.io.IOException
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -127,5 +132,31 @@ class BackupFilesTest {
             assertEquals(error, result.exceptionOrNull())
             assertArrayEquals(CharArray(password.length), passed)
         }
+    }
+
+    @Test
+    fun aFileThatWasWrittenToTheEndCountsAlsoWhenNobodyWaitsForItAnyMore() = runBlocking {
+        val document = DocumentWrite()
+        val target = ByteArrayOutputStream()
+        lateinit var saving: Job
+        saving = launch(start = CoroutineStart.LAZY) {
+            document.write(byteArrayOf(1, 2, 3)) {
+                object : FilterOutputStream(target) {
+                    override fun close() = super.close().also { saving.cancel() }
+                }
+            }
+        }
+        saving.join()
+        assertTrue(saving.isCancelled)
+        assertTrue(document.whole)
+        assertEquals(3, target.size())
+
+        val partial = DocumentWrite()
+        val full = object : ByteArrayOutputStream() {
+            override fun close(): Unit = throw IOException("No space left")
+        }
+        assertTrue(runCatching { partial.write(byteArrayOf(1)) { full } }.isFailure)
+        assertTrue(partial.began)
+        assertFalse(partial.whole)
     }
 }

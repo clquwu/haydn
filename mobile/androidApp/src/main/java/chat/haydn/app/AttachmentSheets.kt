@@ -48,6 +48,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
 import chat.haydn.shared.VoiceDraftState
 import chat.haydn.ui.haydn.HaydnReveal
@@ -94,49 +95,54 @@ fun VoiceRecorderBar(
             shape = RoundedCornerShape(20.dp),
             color = MaterialTheme.colorScheme.secondaryContainer,
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                IconButton(onClick = onDiscard, enabled = visible && !sendBusy) {
-                    Icon(Icons.Rounded.Delete, contentDescription = "Discard voice note")
+            // Large text has no room next to the buttons.
+            val above = LocalDensity.current.fontScale > 1.3f
+            val status = rememberExitFrame(visible, label)
+            Column {
+                if (above) {
+                    Text(status, Modifier.padding(start = 16.dp, top = 12.dp, end = 16.dp), style = MaterialTheme.typography.labelLarge)
                 }
-                Text(
-                    text = rememberExitFrame(visible, label),
-                    style = MaterialTheme.typography.labelLarge,
-                    modifier = Modifier.weight(1f),
-                )
-                when (phase) {
-                    VoiceDraftState.Phase.RECORDING -> {
-                        IconButton(onClick = onPause, enabled = visible) {
-                            Icon(Icons.Rounded.Pause, contentDescription = "Pause recording")
-                        }
-                        IconButton(onClick = onStopForReview, enabled = visible) {
-                            Icon(Icons.Rounded.Stop, contentDescription = "Review recording")
-                        }
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    IconButton(onClick = onDiscard, enabled = visible && !sendBusy) {
+                        Icon(Icons.Rounded.Delete, contentDescription = "Discard voice note")
                     }
-                    VoiceDraftState.Phase.PAUSED -> {
-                        IconButton(onClick = onResume, enabled = visible) {
-                            Icon(Icons.Rounded.PlayArrow, contentDescription = "Resume recording")
+                    if (above) Spacer(Modifier.weight(1f))
+                    else Text(status, Modifier.weight(1f), style = MaterialTheme.typography.labelLarge)
+                    when (phase) {
+                        VoiceDraftState.Phase.RECORDING -> {
+                            IconButton(onClick = onPause, enabled = visible) {
+                                Icon(Icons.Rounded.Pause, contentDescription = "Pause recording")
+                            }
+                            IconButton(onClick = onStopForReview, enabled = visible) {
+                                Icon(Icons.Rounded.Stop, contentDescription = "Review recording")
+                            }
                         }
-                        IconButton(onClick = onStopForReview, enabled = visible) {
-                            Icon(Icons.Rounded.Stop, contentDescription = "Review recording")
+                        VoiceDraftState.Phase.PAUSED -> {
+                            IconButton(onClick = onResume, enabled = visible) {
+                                Icon(Icons.Rounded.PlayArrow, contentDescription = "Resume recording")
+                            }
+                            IconButton(onClick = onStopForReview, enabled = visible) {
+                                Icon(Icons.Rounded.Stop, contentDescription = "Review recording")
+                            }
                         }
+                        VoiceDraftState.Phase.REVIEW -> {
+                            IconButton(onClick = onToggleReviewPlay, enabled = visible) {
+                                Icon(
+                                    if (draft.isPlayingReview) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                                    contentDescription = if (draft.isPlayingReview) "Pause preview" else "Play preview",
+                                )
+                            }
+                        }
+                        VoiceDraftState.Phase.IDLE -> Unit
                     }
-                    VoiceDraftState.Phase.REVIEW -> {
-                        IconButton(onClick = onToggleReviewPlay, enabled = visible) {
-                            Icon(
-                                if (draft.isPlayingReview) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                                contentDescription = if (draft.isPlayingReview) "Pause preview" else "Play preview",
-                            )
+                    if (phase != VoiceDraftState.Phase.IDLE) {
+                        IconButton(onClick = onSend, enabled = visible && !sendBusy) {
+                            Icon(Icons.AutoMirrored.Rounded.Send, contentDescription = "Send voice note")
                         }
-                    }
-                    VoiceDraftState.Phase.IDLE -> Unit
-                }
-                if (phase != VoiceDraftState.Phase.IDLE) {
-                    IconButton(onClick = onSend, enabled = visible && !sendBusy) {
-                        Icon(Icons.AutoMirrored.Rounded.Send, contentDescription = "Send voice note")
                     }
                 }
             }

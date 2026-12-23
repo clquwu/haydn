@@ -451,6 +451,7 @@ data class RecoverySpaceEntry(
     val hubUrl: String,
 )
 
+@OptIn(ExperimentalSerializationApi::class)
 @Serializable
 data class RecoveryDirectoryPayload(
     val version: Int = 1,
@@ -470,6 +471,9 @@ data class RecoveryDirectoryPayload(
     val pageSet: Int = 0,
     /** Hubs of Spaces that were left too, because deleting the account has to reach them. */
     val knownSpaceHubs: List<String> = emptyList(),
+    /** Two phones can use the same revision. This says which install wrote it, and the newest list it knew from each one. */
+    @EncodeDefault(EncodeDefault.Mode.NEVER) val writer: String = "",
+    @EncodeDefault(EncodeDefault.Mode.NEVER) val seen: Map<String, Long> = emptyMap(),
 )
 
 @OptIn(ExperimentalSerializationApi::class)

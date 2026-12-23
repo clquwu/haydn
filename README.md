@@ -29,11 +29,13 @@ $env:JAVA_HOME = "C:\Program Files\Android\Android Studio1\jbr"
 $env:PATH = "$env:JAVA_HOME\bin;$env:PATH"
 $env:ANDROID_HOME = "$env:LOCALAPPDATA\Android\Sdk"
 
-# Run WCAG AA contrast tests & Paparazzi screenshot verification
+# Run the WCAG AA contrast tests, render every screen once and compile the app
 .\gradlew.bat :designSystem:testDebugUnitTest :androidApp:compileDebugKotlin --no-daemon
 
-# Re-record Paparazzi PNG snapshots after intentional UI changes
+# To compare the screens before and after a change: record them, make the change, then verify.
+# The pictures stay on your computer.
 .\gradlew.bat :designSystem:recordPaparazziDebug --no-daemon
+.\gradlew.bat :designSystem:verifyPaparazziDebug --no-daemon
 ```
 
 ## Privacy

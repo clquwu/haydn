@@ -262,7 +262,10 @@ async function linkPhone() {
   try {
     if (await loadLink()) return location.reload();
     // The keys of earlier tries that came to nothing.
-    await eraseLink().catch(() => {});
+    await eraseLink().catch(() => {
+      // Saving a new link would forget that they still have to go.
+      throw new LinkError('This browser couldn’t delete the keys of an earlier try. Close other tabs with Haydn, reload this page, and try again.');
+    });
     const link = await pair($('linkInput').value, $('deviceLabel').value, (id) => {
       $('linkStatus').textContent = `Now approve this browser on your phone. Its ID is ${id}.`;
     });

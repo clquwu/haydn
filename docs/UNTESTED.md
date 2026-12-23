@@ -23,6 +23,7 @@ Already covered on two phones: setup, invites, text, reply, reaction, offline se
 - [ ] Remove a username (S)
 - [x] GIFs: search, favorites and sending
 - [ ] GIFs: from the phone and from the keyboard (S for media)
+- [ ] A JPEG with a name that ends in `.gif` arrives as a photo (U)
 - [ ] Turning the phone while a GIF is being sent: it is sent once. Scrolling past the first GIFs with a real provider key (N)
 - [ ] Turning the phone while the photo or file picker is open: the chosen file is offered in the same chat, also after unlocking Haydn (N)
 - [ ] Several GIFs of 4000 × 4000 pixels in one chat: they stand still, and the app stays open (N)
@@ -52,6 +53,7 @@ Already covered on two phones: setup, invites, text, reply, reaction, offline se
 - [ ] Hanging up while the server doesn't answer, then calling again at once (U)
 - [ ] A voice note that is being listened to before sending stops when the app goes to the background
 - [ ] Turning the phone while recording, reviewing or sending a voice note: it stays, and is sent once (N)
+- [ ] Record a voice note, then start a call or answer one, unlocked and from the lock screen: the note waits for review and the call has sound (U for the note)
 - [ ] Speaking in a voice channel of a Space while the app is closed and the phone locked, with “Stay connected” on and off (U)
 - [ ] Real microphones and cameras, Bluetooth and wired headsets (N)
 
@@ -73,6 +75,10 @@ Already covered on two phones: setup, invites, text, reply, reaction, offline se
 - [ ] Two phones on one account with a username: neither signs it again all the time (N)
 - [ ] Unsent text stays while switching chats and channels and turning the phone, and is gone after the app lock (U)
 - [ ] A restore that is cut off (app killed) while one of two servers is down (U)
+- [ ] One account on two phones that take turns adding contacts: a third phone then restores the contacts of both (U)
+- [ ] A restore with one of two servers off, then a second restore with both on: no contact is missing (U)
+- [ ] Paste an invite and a greeting into the new account form, then restore instead: no request goes out. An invite opened from a link comes up after the restore (N)
+- [ ] Update a very old test version whose saved state still has the old format (N)
 - [x] Notifications and background sync while the app is closed
 - [ ] Battery use of "Stay connected" on a real phone (N)
 - [ ] Upgrading from an older version with existing chats (N)

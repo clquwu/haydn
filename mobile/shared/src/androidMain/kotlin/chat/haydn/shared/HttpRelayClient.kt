@@ -224,7 +224,7 @@ class HttpRelayClient(
     suspend fun searchGifs(query: String, limit: Int = 20, pos: String? = null): GifSearchResponse =
         withContext(Dispatchers.IO) {
             val safeLimit = limit.coerceIn(1, 50)
-            val trimmed = query.trim().take(128)
+            val trimmed = query.trim().truncateUtf8Bytes(MAX_GIF_QUERY_BYTES)
             val path = if (trimmed.isEmpty()) {
                 "/v1/gifs/trending?limit=$safeLimit"
             } else {

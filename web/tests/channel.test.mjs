@@ -122,6 +122,35 @@ test('the phone’s clock counts, and a goodbye counts at any time', async () =>
   assert.ok(Math.abs(channel.now() - Date.now() - 300_000) < 1_000);
 });
 
+test('an update that arrives twice is shown once, and a gap or another update with its number starts over', async () => {
+  const link = await newLink();
+  const seen = [];
+  const channel = new PhoneChannel(link, { onUpdate: (update) => seen.push(update.id), onPhone: () => {}, onRemoved: () => {} });
+  channel.checked = Infinity;
+  let hellos = 0;
+  let updates = [];
+  globalThis.fetch = async (url) => {
+    if (!url.includes('/browser?')) { hellos++; return new Response(null, { status: 201 }); }
+    return Response.json(updates.splice(0).map((data) => ({ seq: ++link.cursor, data })));
+  };
+  const receive = async (...arriving) => {
+    updates = arriving;
+    channel.stopped = false;
+    channel.pause = async () => channel.stop();
+    await channel.run();
+  };
+  await receive();
+  const update = (n, id) => sealed(link, { type: 'sent', epoch: channel.epoch, n, id });
+  const [first, second] = [await update(1, 'a'), await update(2, 'b')];
+  await receive(first, first, second);
+  await receive(second);
+  assert.deepEqual([seen, hellos], [['a', 'b'], 1]);
+  await receive(await update(2, 'c'));
+  assert.deepEqual([seen, hellos], [['a', 'b'], 2]);
+  await receive(await update(2, 'd'));
+  assert.deepEqual([seen, hellos], [['a', 'b'], 3]);
+});
+
 test('an update that waited does not turn the phone’s clock back', async (t) => {
   mockClock(t, 1_000_000);
   globalThis.fetch = async () => new Response(null, { status: 201 });

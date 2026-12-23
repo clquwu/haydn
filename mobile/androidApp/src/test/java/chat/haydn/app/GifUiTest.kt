@@ -50,6 +50,25 @@ class GifUiTest {
         assertFalse(hasGifHeader("RIFF1234WEBP".encodeToByteArray()))
     }
 
+    @Test fun picturesAreWhatTheirContentSays() {
+        fun type(start: String) = imageTypeOf(start.toByteArray(Charsets.ISO_8859_1))
+        assertEquals("image/gif", type("GIF89a"))
+        assertEquals("image/jpeg", type("\u00FF\u00D8\u00FF\u00E0 and more"))
+        assertEquals("image/png", type("\u0089PNG\r\n\u001A\n and more"))
+        assertEquals("image/webp", type("RIFF1234WEBP"))
+        for (other in listOf("", "RIFF1234WAVE", "%PDF-1.7", "<svg/>")) assertNull(other, type(other))
+    }
+
+    @Test fun onlyGifsThatAChatCanShowAreSent() {
+        fun gif(width: Int, height: Int) =
+            "GIF89a".encodeToByteArray() + listOf(width, width shr 8, height, height shr 8).map { it.toByte() }.toByteArray()
+        assertNull(gifProblem(gif(4000, 4000)))
+        assertTrue(gifProblem(gif(4096, 4096))!!.contains("too large"))
+        assertTrue(gifProblem(gif(65535, 65535))!!.contains("too large"))
+        assertTrue(gifProblem("not a picture".encodeToByteArray())!!.contains("isn’t a GIF"))
+        assertTrue(gifProblem("GIF89a".encodeToByteArray())!!.contains("isn’t a GIF"))
+    }
+
     @Test fun mapperRecognizesMimeOrLegacyExtensionInDirectAndGroupMessages() {
         val message = BetaMessage(
             "m", fromMe = true, senderName = null, createdAtMs = 1, timeLabel = "10:00",

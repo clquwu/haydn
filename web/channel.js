@@ -292,6 +292,8 @@ export class PhoneChannel {
         for (const { seq, data } of await readJson(response)) {
           if (this.stopped) return;
           this.link.cursor = seq;
+          // The phone sends the same bytes again when it didn't hear that they had arrived.
+          if (data === this.last) continue;
           const update = await open(this.link.toBrowser, TO_BROWSER, fromBase64(data)).catch(() => null);
           // The phone says goodbye once, when it removes this browser, so it counts at any time.
           if (update?.type === 'bye') return this.onRemoved();
@@ -299,6 +301,7 @@ export class PhoneChannel {
           if (update.now) this.hearTime(update.now);
           if (update.n !== this.next) { await this.hello(); break; }
           this.next++;
+          this.last = data;
           this.heard = performance.now();
           if (update.type !== 'pong') this.busy = this.heard;
           this.onUpdate(update);

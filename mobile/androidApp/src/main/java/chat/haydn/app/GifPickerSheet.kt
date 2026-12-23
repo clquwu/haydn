@@ -32,6 +32,8 @@ import androidx.lifecycle.viewModelScope
 import chat.haydn.shared.GifSearchItem
 import chat.haydn.shared.GifSearchResponse
 import chat.haydn.shared.HaydnBetaController
+import chat.haydn.shared.MAX_GIF_QUERY_BYTES
+import chat.haydn.shared.truncateUtf8Bytes
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
@@ -91,7 +93,7 @@ internal fun GifPickerSheet(
     var error by remember { mutableStateOf<String?>(null) }
     fun searchNow() { attempt++ }
     fun changeQuery(value: String) {
-        val next = value.take(128)
+        val next = value.truncateUtf8Bytes(MAX_GIF_QUERY_BYTES)
         if (next.isBlank() && query.isNotBlank()) {
             results = GifSearchResponse()
             grid.requestScrollToItem(0)

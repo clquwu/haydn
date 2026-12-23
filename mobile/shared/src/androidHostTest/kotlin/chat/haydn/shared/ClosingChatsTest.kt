@@ -2,6 +2,8 @@ package chat.haydn.shared
 
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertTrue
 
 class ClosingChatsTest {
     private val a = "https://a.example"
@@ -48,10 +50,46 @@ class ClosingChatsTest {
 
         // The server was down until now, and there is a new chat on it.
         val later = restored.copy(conversationMeta = mapOf(new to chat(new)))
-        assertEquals(listOf(one(old)), later.closeTargets(a, emptyList()))
+        assertEquals(listOf(one(old), one("3".repeat(64))), later.closeTargets(a, emptyList()))
         assertEquals(listOf(all), later.closeTargets(b, emptyList()))
         val live = bundle(chat(old) to false).withOtherDevicesRemoved().withOldChats(contacts)
-        assertEquals(listOf(""), live[a], "the backup was read again and names a chat of this phone")
+        assertFalse(old in live.getValue(a), "the backup was read again and names a chat of this phone")
+    }
+
+    /** The old chat was on A and B. B only answers once there is a new chat on it, and the list names only A. */
+    @Test
+    fun anOldChatIsAlsoClosedOnItsSecondServer() {
+        val contacts = listOf(RecoveryContactEntry(old, "p", "Bob", originOperatorUrl = a, isOwner = true))
+        val restored = bundle().withOtherDevicesRemoved().let { it.copy(oldChatsToClose = it.withOldChats(contacts)) }
+        val later = restored.withOldChatsClosedOn(a).copy(conversationMeta = mapOf(new to chat(new, second = b)))
+        assertEquals(listOf("/v1/delivery/groups/$old/close"), later.closeTargets(b, emptyList()))
+        assertEquals(emptyMap(), later.withOldChatsClosedOn(b).oldChatsToClose)
+    }
+
+    /** The first restore leaves the other phone in use, the second one removes it. */
+    @Test
+    fun aSecondRestoreStillKnowsWhichChatsToClose() {
+        val contacts = listOf(
+            RecoveryContactEntry(old, "p", "Carol", originOperatorUrl = "$away/", isOwner = true),
+            RecoveryContactEntry(new, "p", "Dan", originOperatorUrl = away),
+        )
+        fun list(of: List<RecoveryContactEntry>) = RecoveryDirectoryPayload(revision = 1, updatedAtMs = 1, contacts = of)
+        val first = bundle().withNothingRestoredYet().withDirectory(list(contacts), late = false, nowMs = 1)
+        assertEquals(emptyMap(), first.oldChatsToClose)
+        val stored = first.directorySnapshot().first.contacts
+        assertEquals(mapOf(old to true, new to false), stored.associate { it.conversationId to it.isOwner })
+
+        val second = bundle().withNothingRestoredYet().withOtherDevicesRemoved().withDirectory(list(stored), late = false, nowMs = 1)
+        assertEquals(listOf(old), second.oldChatsToClose[away])
+        assertTrue(second.directorySnapshot().first.contacts.any { it.isOwner }, "this phone can be lost before that is done")
+        assertTrue(second.withOldChatsClosedOn(away).directorySnapshot().first.contacts.none { it.isOwner })
+    }
+
+    @Test
+    fun theChatsOfAnotherPhoneInUseAreNotClosed() {
+        val waiting = bundle().withOtherDevicesRemoved()
+        val list = RecoveryDirectoryPayload(revision = 1, updatedAtMs = 1, contacts = listOf(RecoveryContactEntry(new, "p", "Bob", originOperatorUrl = a, isOwner = true)))
+        assertEquals(waiting.oldChatsToClose, waiting.withDirectory(list, late = true, nowMs = 1).oldChatsToClose)
     }
 
     @Test

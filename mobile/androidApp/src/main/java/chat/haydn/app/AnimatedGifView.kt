@@ -32,6 +32,28 @@ import java.nio.ByteBuffer
 internal fun hasGifHeader(bytes: ByteArray): Boolean =
     bytes.size >= 6 && (bytes.decodeToString(0, 6) in setOf("GIF87a", "GIF89a"))
 
+/** What the content itself says. The name, and the app that has the file, can be wrong. Null for anything but these four. */
+internal fun imageTypeOf(bytes: ByteArray): String? {
+    val start = String(bytes, 0, minOf(bytes.size, 12), Charsets.ISO_8859_1)
+    return when {
+        hasGifHeader(bytes) -> "image/gif"
+        start.startsWith("\u00FF\u00D8\u00FF") -> "image/jpeg"
+        start.startsWith("\u0089PNG\r\n\u001A\n") -> "image/png"
+        start.startsWith("RIFF") && start.startsWith("WEBP", 8) -> "image/webp"
+        else -> null
+    }
+}
+
+/** A chat doesn't show a GIF with more, not even as a still picture. */
+private const val MAX_GIF_PIXELS = 16_000_000L
+
+/** Why a chat couldn't show this GIF, or null if it can. */
+internal fun gifProblem(bytes: ByteArray): String? {
+    if (bytes.size < 10 || !hasGifHeader(bytes)) return "That file isn’t a GIF. Choose another GIF."
+    fun side(at: Int) = (bytes[at].toLong() and 0xff) or ((bytes[at + 1].toLong() and 0xff) shl 8)
+    return if (side(6) * side(8) > MAX_GIF_PIXELS) "That GIF is too large. Choose a smaller one." else null
+}
+
 private val PHOTO_TYPES = setOf("image/jpeg", "image/jpg", "image/png", "image/webp", "image/heic", "image/heif")
 
 /** Still images Android can draw in the chat. Anything else stays a file card. */
@@ -229,7 +251,7 @@ internal fun AnimatedGifBytesView(
                         val drawable = withContext(Dispatchers.Default) {
                             val pixels = pixelsOf(bytes)
                             // A photo has the same limit here as when it was chosen for sending.
-                            require(photo || pixels <= 16_000_000L)
+                            require(photo || pixels <= MAX_GIF_PIXELS)
                             if (pixels > MAX_ANIMATED_PIXELS) {
                                 return@withContext BitmapDrawable(context.resources, requireNotNull(decodePhoto(bytes, side = 768)))
                             }

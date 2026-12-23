@@ -836,7 +836,12 @@ internal suspend fun AndroidHaydnBetaController.leaveSpaceNow(spaceId: String) =
     }
     serializedTx {
         val remaining = bundle.appState.spaces.filterNot { it.id == spaceId }
-        commitBundle(bundle.copy(appState = bundle.appState.copy(spaces = remaining).withActiveSpaceIn(remaining)))
+        commitBundle(
+            bundle.copy(
+                appState = bundle.appState.copy(spaces = remaining).withActiveSpaceIn(remaining),
+                removedSpaces = bundle.removedSpaces + spaceId,
+            ),
+        )
     }
 }
 

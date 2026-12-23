@@ -3,6 +3,7 @@ package chat.haydn.shared
 import android.content.Context
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.Serializable
@@ -12,25 +13,34 @@ import java.util.Base64
  * The signed list of servers. It comes with the app, and once a day from any server the user has. Most of [keys]
  * have to have signed it, and an older list never replaces a newer one, so no server can change it.
  */
-class KnownServers(context: Context, private val controller: AndroidHaydnBetaController, private val keys: List<String>, builtIn: String,
+class KnownServers(context: Context, private val controller: AndroidHaydnBetaController, private val keys: List<String>, builtIn: () -> String,
     /** Asked too, so that new servers can still be learned of when all of the user's own are gone. */
     private val spareServers: List<String> = emptyList(),
 ) {
     private val saved = context.applicationContext.getSharedPreferences("haydn_server_list", Context.MODE_PRIVATE)
-    private val _list: MutableStateFlow<ServerList?>
-    /** Two checks can get different lists, and the older one must not come last. */
-    private val checking = Mutex()
+    private val _list = MutableStateFlow<ServerList?>(null)
+    /** Two checks can get different lists, and the older one must not come last. The first check waits for what is here already. */
+    private val checking = Mutex(locked = true)
     val list: StateFlow<ServerList?> get() = _list
 
     init {
-        // This is in the way of the first screen, and the two are mostly the same.
-        val own = verified(builtIn)
-        val last = saved.getString(LIST, "").orEmpty()
-        _list = MutableStateFlow(listOfNotNull(if (last == builtIn) null else verified(last), own).maxByOrNull { it.version })
-        // An app that is released later could have an older list in it.
-        if (last != builtIn && own != null && own.version == _list.value?.version) saved.edit().putString(LIST, builtIn).apply()
         controller.spareServers = spareServers
-        controller.useServerList(_list.value)
+        // Not in the way of the first screen. The controller opens the account in the same queue, so only after this.
+        controller.controllerScope.launch {
+            try {
+                val text = builtIn()
+                val own = verified(text)
+                val last = saved.getString(LIST, "").orEmpty()
+                // The two are mostly the same.
+                val list = listOfNotNull(if (last == text) null else verified(last), own).maxByOrNull { it.version }
+                // An app that is released later could have an older list in it.
+                if (last != text && own != null && own.version == list?.version) saved.edit().putString(LIST, text).apply()
+                _list.value = list
+                controller.useServerList(list)
+            } finally {
+                checking.unlock()
+            }
+        }
     }
 
     /** Quiet when that fails: the list we have goes on working. */

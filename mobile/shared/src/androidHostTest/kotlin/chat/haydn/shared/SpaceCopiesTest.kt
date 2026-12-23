@@ -257,11 +257,13 @@ class SpaceCopiesTest {
             val posts = java.util.concurrent.CopyOnWriteArrayList(posts.toList())
             var closed = false
             var down = false
+            var slow = ""
             val url = localServer().onRequest { socket, head, body ->
                 when {
                     closed -> socket.reply("403 Forbidden")
                     down -> socket.reply("503 Service Unavailable")
-                    "/digests" in head -> socket.reply("200 OK", Json.encodeToString(listOf(SpaceDigestInfo("s", "general", 9, 9, latestAtMs = now))).toByteArray())
+                    slow.isNotEmpty() && head.startsWith("POST") && slow in head -> socket.reply("429 Too Many Requests")
+                    "/digests" in head -> socket.reply("200 OK", Json.encodeToString(listOf("general", "other").filter { "\"$it\"" in body }.map { SpaceDigestInfo("s", it, 9, 9, latestAtMs = now) }).toByteArray())
                     head.startsWith("GET") -> {
                         val before = head.substringAfter("before=").substringBefore("&").toLong()
                         val page = this.posts.filter { it.seq < before }.takeLast(200)
@@ -332,6 +334,14 @@ class SpaceCopiesTest {
         assertEquals(setOf("own", "on the earlier one"), main.posts.filter { it.authorAccountHex == "bob" }.map { it.eventId }.toSet())
         earlier.down = true
         assertTrue(mayGoBack(twice), "one that isn't used any more must not hold up the way back")
+
+        // Slow mode in one channel doesn't keep the others waiting.
+        val both = away.copy(manifest = away.manifest.copy(channels = channels + channels.single().copy(channelId = "other", name = "Other")))
+        main.posts.clear()
+        main.slow = "/general/"
+        assertEquals(null, client.bringPostsTo(main.url, both, "bob", now))
+        assertEquals(listOf("own"), main.posts.map { it.eventId })
+        main.slow = ""
     }
 
     @Test

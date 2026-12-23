@@ -19,6 +19,8 @@ class AttachmentNameTest {
     @Test
     fun existingExtensionsAndNonImageNamesArePreserved() {
         assertEquals("my.photo.JPEG", attachmentDisplayName("my.photo.JPEG", "image/jpeg"))
+        assertEquals("holiday.jpg", attachmentDisplayName("holiday.GIF", "image/jpeg"), "a chat would take it for a GIF")
+        assertEquals("wave.gif", attachmentDisplayName("wave.gif", "image/gif"))
         assertEquals("notes", attachmentDisplayName("notes", "text/plain"))
         assertEquals("report.pdf", attachmentDisplayName("report.pdf", "application/pdf"))
         assertEquals("attachment.bin", attachmentDisplayName("  ", "application/octet-stream"))

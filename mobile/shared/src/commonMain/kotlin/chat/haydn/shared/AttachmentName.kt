@@ -19,7 +19,8 @@ fun attachmentDisplayName(displayName: String?, mimeType: String): String {
     if (extension == null) return name.shortFileName().ifBlank { "attachment.bin" }
     val base = when {
         name.isBlank() || name.equals("attachment.bin", true) || name.equals("file.bin", true) -> "photo"
-        name.endsWith(".bin", true) -> name.dropLast(4)
+        // Everybody's chat would take it for a GIF and couldn't show it.
+        name.endsWith(".bin", true) || (extension != "gif" && name.endsWith(".gif", true)) -> name.dropLast(4).ifBlank { "photo" }
         '.' in name -> return name.shortFileName()
         else -> name
     }

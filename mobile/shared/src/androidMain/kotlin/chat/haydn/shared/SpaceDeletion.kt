@@ -70,6 +70,7 @@ internal fun PersistedBetaBundle.withoutSpace(spaceId: String): PersistedBetaBun
     return copy(
         appState = appState.copy(spaces = left).withActiveSpaceIn(left),
         pendingSpaceRestores = others,
+        removedSpaces = removedSpaces + spaceId,
         knownSpaceHubs = knownSpaceHubs - (hubs - others.map { it.hubUrl }.toSet()).toSet(),
     ).rememberingSpaceHubs()
 }

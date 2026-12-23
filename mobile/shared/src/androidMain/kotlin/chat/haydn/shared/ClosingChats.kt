@@ -41,10 +41,23 @@ internal fun PersistedBetaBundle.withOldChats(contacts: List<RecoveryContactEntr
     // The user's own servers can be done before the contact list of another one arrives.
     val moreCanCome = othersRemovedByRestore && directoryUnchecked.isNotEmpty()
     if (oldChatsToClose.isEmpty() && !moreCanCome) return oldChatsToClose
-    // Read again later, the backup also names chats that were made since.
-    val named = contacts.filter { it.isOwner && it.conversationId !in conversationMeta && it.originOperatorUrl.isNotBlank() && GROUP_ID.matches(it.conversationId) }
-        .groupBy({ clean(it.originOperatorUrl) }, { it.conversationId })
-    return (named.keys + oldChatsToClose.keys).associateWith { (oldChatsToClose[it].orEmpty() + named[it].orEmpty()).distinct() }
+    val old = oldOwnChatsIn(contacts)
+    return (old.values + oldChatsToClose.keys).distinct().associateWith { server ->
+        val before = oldChatsToClose[server].orEmpty()
+        // The list doesn't say which other server a chat was on too. That was always one of the user's own.
+        val named = if (ALL_CHATS in before) old.keys else old.filterValues { it == server }.keys
+        (before + named).distinct()
+    }
+}
+
+/** With their server. Read again later, the backup also names chats that were made since. */
+internal fun PersistedBetaBundle.oldOwnChatsIn(contacts: List<RecoveryContactEntry>): Map<String, String> =
+    contacts.filter { it.isOwner && it.conversationId !in conversationMeta && it.originOperatorUrl.isNotBlank() && GROUP_ID.matches(it.conversationId) }
+        .associate { it.conversationId to clean(it.originOperatorUrl) }
+
+internal fun PersistedBetaBundle.withOldChatsClosedOn(server: String): PersistedBetaBundle {
+    val closed = oldChatsToClose[server].orEmpty().toSet()
+    return copy(oldChatsToClose = oldChatsToClose - server, oldOwnChats = oldOwnChats.filterNot { (chat, first) -> first == server && chat in closed })
 }
 
 /** What to ask [server] to close. All at once only while it has no new chat of this account, which that would close too. */
@@ -106,8 +119,7 @@ private suspend fun AndroidHaydnBetaController.closeOn(server: String, archived:
     shareAccountWithChatServer(server)
     for (target in bundle.closeTargets(server, archived)) relay.closeChats(server, target, proofSigner("POST", target))
     commitBundle(
-        bundle.copy(
-            oldChatsToClose = bundle.oldChatsToClose - server,
+        bundle.withOldChatsClosedOn(server).copy(
             conversationMeta = bundle.conversationMeta + archived.mapNotNull(bundle.conversationMeta::get)
                 .associate { it.groupIdHex to it.copy(closedOn = it.closedOn + server) },
         ),
