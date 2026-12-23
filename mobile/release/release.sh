@@ -9,7 +9,7 @@ settings=${1:?usage: release.sh SETTINGS VERSION NOTES}
 version=${2:?usage: release.sh SETTINGS VERSION NOTES}
 notes=${3:?usage: release.sh SETTINGS VERSION NOTES}
 . "$settings"
-: "${RELEASE_KEY:?}" "${KEYSTORE:?}" "${KEY_ALIAS:?}" "${OUT:?}"
+: "${RELEASE_KEY:?}" "${KEYSTORE:?}" "${KEY_ALIAS:?}" "${OUT:?}" "${SERVER_LIST:?}" "${LIST_KEYS:?}"
 here=$(cd "$(dirname "$0")" && pwd)
 mobile=$(dirname "$here")
 tools=$(ls -d "${ANDROID_HOME:?}"/build-tools/* | sort -V | tail -1)
@@ -26,9 +26,36 @@ trap 'rm -rf "$work"' EXIT
 "$here/with-key.sh" public "$RELEASE_KEY" > "$work/public"
 public=$(sed '/^-/d' "$work/public" | tr -d '\n')
 [ -n "$public" ] || fail "The release key can't be read"
+
+# A new user gets their first servers from this list, so the app is useless without a list that it accepts.
+listed=$(python3 -I - "$SERVER_LIST" "$work" <<'P'
+import base64, json, sys
+from pathlib import Path
+file, work = json.load(open(sys.argv[1])), Path(sys.argv[2])
+text = base64.b64decode(file["list"])
+(work / "list").write_bytes(b"haydn-list-release-v1\n" + text)
+for n, signature in enumerate(file["signatures"]):
+    (work / f"list-signature-{n}").write_bytes(base64.b64decode(signature))
+print(", ".join(s["address"] for s in json.loads(text)["servers"]))
+P
+) && [ -n "$listed" ] || fail "$SERVER_LIST names no server"
+list_keys='' keys=0 signed=0
+for key in $LIST_KEYS; do
+  list_keys="$list_keys${list_keys:+,}$(sed '/^-/d' "$key" | tr -d '\n')"
+  keys=$((keys + 1))
+  for signature in "$work"/list-signature-*; do
+    openssl dgst -sha256 -verify "$key" -signature "$signature" "$work/list" > /dev/null 2>&1 && signed=$((signed + 1)) && break
+  done
+done
+[ "$signed" -ge $((keys / 2 + 1)) ] || fail "Only $signed of $keys people have signed $SERVER_LIST"
+echo "Servers in this release: $listed"
+mkdir "$work/assets"
+cp "$SERVER_LIST" "$work/assets/servers.json"
+
 type=${BUILD_TYPE:-release}
 (cd "$mobile" && sh gradlew -q ":androidApp:assemble$(printf '%s' "$type" | cut -c1 | tr a-z A-Z)$(printf '%s' "$type" | cut -c2-)" \
-  "-Phaydn.releaseKey=$public" "-Phaydn.releaseServers=${SERVERS:-}" "-Phaydn.versionCode=$code" "-Phaydn.version=$version")
+  "-Phaydn.releaseKey=$public" "-Phaydn.releaseServers=${SERVERS:-}" \
+  "-Phaydn.listKeys=$list_keys" "-Phaydn.serverList=$work/assets" "-Phaydn.versionCode=$code" "-Phaydn.version=$version")
 built=$(ls "$mobile/androidApp/build/outputs/apk/$type/"*.apk | head -1)
 "$tools/zipalign" -f -P 16 4 "$built" "$work/aligned.apk"
 apk=haydn-$code.apk

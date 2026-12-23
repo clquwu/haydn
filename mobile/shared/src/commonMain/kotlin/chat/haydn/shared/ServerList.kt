@@ -12,6 +12,8 @@ data class ListedServer(
     val country: String = "",
     /** Its identity key in hex. See `sealed.rs` in haydn-nodes. */
     val identity: String,
+    /** The same operator's server for Spaces, if there is one. */
+    val spaces: String = "",
 )
 
 /** Servers that anybody can use. A server that isn't here works just as well when it is added by hand. */
@@ -22,6 +24,16 @@ data class ServerList(
     val servers: List<ListedServer>,
 ) {
     private fun find(origin: String) = servers.find { it.address == origin }
+
+    /** For a new account: the first servers on the list, of different operators as far as there are. */
+    fun starters(): List<String> =
+        (servers.distinctBy { it.operator } + servers).distinct().take(STARTERS).map { it.address }
+
+    /** For new Spaces, in the same order. */
+    fun spaceStarters(): List<String> {
+        val hubs = servers.filter { it.spaces.isNotEmpty() }
+        return (hubs.distinctBy { it.operator } + hubs).map { it.spaces }.distinct().take(STARTERS)
+    }
 
     fun identityOf(origin: String): String? = find(origin)?.identity
 
@@ -35,6 +47,8 @@ data class ServerList(
     }
 
     companion object {
+        /** Enough to go on when one is down. Each one learns that the account exists. */
+        private const val STARTERS = 3
         private val json = Json { ignoreUnknownKeys = true }
         private val KEY = Regex("[0-9a-f]{64}")
 
@@ -43,8 +57,21 @@ data class ServerList(
             list.version > 0 && list.servers.size <= 500 && list.servers.distinctBy { it.address }.size == list.servers.size &&
                 list.servers.all {
                     it.address == OhttpRoutingPolicy.normalizeOrigin(it.address) && "://" in it.address && KEY.matches(it.identity) &&
-                        it.operator.length in 1..60 && it.country.length <= 40
+                        it.operator.length in 1..60 && it.country.length <= 40 &&
+                        (it.spaces.isEmpty() || it.spaces == OhttpRoutingPolicy.normalizeOrigin(it.spaces) && "://" in it.spaces)
                 }
         }
     }
+}
+
+private val untouched = HaydnAppState()
+
+/** Servers from the [list] where nobody has chosen any. An account keeps its own. */
+internal fun HaydnAppState.withServersFrom(list: ServerList?): HaydnAppState {
+    if (list == null) return this
+    val isNew = storageInitState == StorageInitState.FRESH && relayUrls == untouched.relayUrls
+    return copy(
+        relayUrls = if (isNew) list.starters().ifEmpty { relayUrls } else relayUrls,
+        spaceHubUrls = if (spaceHubUrls == untouched.spaceHubUrls) list.spaceStarters().ifEmpty { spaceHubUrls } else spaceHubUrls,
+    )
 }

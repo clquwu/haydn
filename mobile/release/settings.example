@@ -15,6 +15,11 @@ OUT=$HOME/haydn-releases
 # Haydn servers with our releases. The app asks the user's own servers first, then these.
 SERVERS=https://fi-relay.haydn.example,https://at-relay.haydn.example,https://pl-relay.haydn.example
 
+# The signed list of servers, and the public keys of the people who sign it. Made with list.sh from the servers'
+# repository. New users start with the first three servers on it, so keep the most reliable ones at the top.
+SERVER_LIST=$HOME/haydn-keys/servers.json
+LIST_KEYS="$HOME/haydn-keys/anna.pub $HOME/haydn-keys/ben.pub $HOME/haydn-keys/cleo.pub"
+
 # SERVER:FOLDER for ssh. Leave it out to copy the files yourself.
 # PUBLISH_TO="fi:haydn/releases at:haydn/releases pl:haydn/releases"
 

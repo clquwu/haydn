@@ -297,6 +297,9 @@ internal suspend fun AndroidHaydnBetaController.completeOnboardingInternal(
             }
         }
 
+        // Going on would start a second history of the same account, which its contacts refuse.
+        require(restoreWords == null || priorStatementJson != null) { HaydnErrorCopy.ACCOUNT_NOT_ON_SERVERS }
+
         // Audit R2-H06 & R2-H07: stage new/restored account in a FRESH namespace so a failed restore
         // NEVER wipes an existing working account namespace!
         val previousAccountNs = currentAccountNamespace()

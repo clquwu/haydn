@@ -17,7 +17,7 @@ class KnownServers(context: Context, private val controller: AndroidHaydnBetaCon
     private val _list = MutableStateFlow(listOfNotNull(verified(saved.getString(LIST, "").orEmpty()), verified(builtIn)).maxByOrNull { it.version })
     val list: StateFlow<ServerList?> = _list.asStateFlow()
 
-    init { controller.serverList = _list.value }
+    init { controller.useServerList(_list.value) }
 
     /** Quiet when that fails: the list we have goes on working. */
     suspend fun checkDaily() {
@@ -34,7 +34,7 @@ class KnownServers(context: Context, private val controller: AndroidHaydnBetaCon
         if (list.version <= (_list.value?.version ?: 0)) return
         saved.edit().putString(LIST, text).apply()
         _list.value = list
-        controller.serverList = list
+        controller.useServerList(list)
     }
 
     private fun verified(text: String): ServerList? = runCatching { verifiedServerList(text, keys) }.getOrNull()

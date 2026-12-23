@@ -13,9 +13,10 @@ object HaydnErrorCopy {
     internal const val OTHER_ACCOUNT = "Another account is still being restored. Enter that account’s 24 recovery words."
     internal const val CONFLICTING_RECORDS = "The servers disagree about your account. Haydn stopped setup to protect your account."
     internal const val CHECK_CONNECTION = "Couldn’t verify your account. Check your connection and try again."
+    internal const val ACCOUNT_NOT_ON_SERVERS = "These servers don’t know this account. Enter the servers you used before under Advanced network settings."
 
     fun account(error: Throwable, restoring: Boolean): String = when (val message = error.message) {
-        SERVER_ADDRESS, SETUP_PENDING, ACCOUNT_UNAVAILABLE, RESTORED_ELSEWHERE, DEVICE_REMOVED,
+        SERVER_ADDRESS, SETUP_PENDING, ACCOUNT_UNAVAILABLE, ACCOUNT_NOT_ON_SERVERS, RESTORED_ELSEWHERE, DEVICE_REMOVED,
         ALREADY_OPEN, STILL_OPENING, CHECK_WORDS, OTHER_ACCOUNT, CONFLICTING_RECORDS, CHECK_CONNECTION,
         HandlePolicy.FORMAT_ERROR, "Enter a display name", "Enter a shorter display name" -> message
         else -> if (restoring) {

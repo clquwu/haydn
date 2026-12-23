@@ -13,6 +13,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -188,6 +189,21 @@ class AndroidHaydnBetaController(
     /** The signed list of servers, once it was read. */
     @Volatile
     internal var serverList: ServerList? = null
+        private set
+
+    internal fun useServerList(list: ServerList?) {
+        serverList = list
+        controllerScope.launch {
+            txMutex.withLock {
+                val next = bundle.appState.withServersFrom(list)
+                // Written with the next change. Until then it follows from the list each time.
+                if (next != bundle.appState) {
+                    bundle = bundle.copy(appState = next)
+                    _state.update { it.withServersFrom(list) }
+                }
+            }
+        }
+    }
 
     private val serverKeyring = ServerKeyring({ serverList }) { bundle.serverIdentities }
     /** Which version of the user's own account record each chat server has, since the app started. */
@@ -837,7 +853,7 @@ class AndroidHaydnBetaController(
                                     storageInitState = StorageInitState.READY,
                                     hasPendingRestore = false,
                                     lastError = null,
-                                ),
+                                ).withServersFrom(serverList),
                             ),
                         ),
                     ),
@@ -876,7 +892,7 @@ class AndroidHaydnBetaController(
                         lastError = if (restoreStillPending) {
                             HaydnErrorCopy.SETUP_PENDING
                         } else restoreErrorMsg,
-                    ),
+                    ).withServersFrom(serverList),
                 )
                 _state.value = bundle.appState
             }

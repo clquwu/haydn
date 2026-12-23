@@ -24,7 +24,7 @@ android {
         buildConfigField("String", "RELEASE_KEY", "\"$releaseKey\"")
         buildConfigField("String", "RELEASE_SERVERS", "\"$releaseServers\"")
         // Public keys of the people who sign the list of servers, separated by commas. Most of them have to sign.
-        // The list itself is src/main/assets/servers.json.
+        // The list itself is servers.json in the folder haydn.serverList, see release/release.sh.
         buildConfigField("String", "LIST_KEYS", "\"${providers.gradleProperty("haydn.listKeys").getOrElse("")}\"")
         manifestPlaceholders["installPermission"] =
             if (releaseKey.isEmpty()) "android.permission.INTERNET" else "android.permission.REQUEST_INSTALL_PACKAGES"
@@ -33,6 +33,7 @@ android {
     sourceSets {
         getByName("main") {
             jniLibs.directories.add("../shared/src/androidMain/jniLibs")
+            providers.gradleProperty("haydn.serverList").orNull?.let { assets.directories.add(it) }
         }
     }
 
