@@ -184,7 +184,7 @@ class AndroidHaydnBetaController(
 
     internal var cachedRelayUrls: List<String> = emptyList()
     private var cachedChatServers: Set<String> = emptySet()
-    private val serverOutages = ServerOutages()
+    internal val serverOutages = ServerOutages()
     /** The signed list of servers, once it was read. */
     @Volatile
     internal var serverList: ServerList? = null
@@ -193,6 +193,10 @@ class AndroidHaydnBetaController(
     /** Which version of the user's own account record each chat server has, since the app started. */
     internal val sharedAccountRecords = java.util.concurrent.ConcurrentHashMap<String, String>()
     internal val chatServerRetryAtMs = java.util.concurrent.ConcurrentHashMap<String, Long>()
+    /** By chat, when to try adding its second server again. */
+    internal val secondServerRetryAtMs = java.util.concurrent.ConcurrentHashMap<String, Long>()
+    /** Read while the phone is locked: where to ask about a wake channel when the first server is down. */
+    @Volatile internal var secondWakeServers: Map<String, String> = emptyMap()
     internal var cachedRelaySocks5: String = ""
     internal var cachedRelayOhttp: String = ""
     internal var cachedRelayClient: HttpRelayClient? = null
@@ -686,7 +690,7 @@ class AndroidHaydnBetaController(
         }
     }
 
-    private val testBuild by lazy { appContext.isTestBuild() }
+    internal val testBuild by lazy { appContext.isTestBuild() }
 
     internal fun isDebuggableBuild(): Boolean = testBuild
 
@@ -1107,6 +1111,7 @@ class AndroidHaydnBetaController(
         readReceiptsEnabled: Boolean?,
         showChatPrivacyBanner: Boolean?,
         stayConnected: Boolean?,
+        keepChatsOnTwoServers: Boolean?,
     ) {
         val mustDropDirectVoice = serializedTx {
             val cur = bundle.appState
@@ -1119,6 +1124,7 @@ class AndroidHaydnBetaController(
                         readReceiptsEnabled = readReceiptsEnabled ?: cur.readReceiptsEnabled,
                         showChatPrivacyBanner = showChatPrivacyBanner ?: cur.showChatPrivacyBanner,
                         stayConnected = stayConnected ?: cur.stayConnected,
+                        keepChatsOnTwoServers = keepChatsOnTwoServers ?: cur.keepChatsOnTwoServers,
                     ),
                 ),
             )
@@ -3903,7 +3909,7 @@ class AndroidHaydnBetaController(
         }
         val strictOp = meta.originOperatorUrl.ifEmpty { null }
         if (kind == 0) {
-            relay.exchangeDeliveryBlocking(req, strictOp)
+            relay.exchangeDeliveryBlocking(req, strictOp, meta.secondOperatorUrl.ifEmpty { null })
         } else {
             // Audit M-05: NEVER reenter CoppiceAccount inside a CoppiceEndpoint transport callback!
             val (tok, base) = ownerSession

@@ -1,5 +1,6 @@
 package chat.haydn.shared
 
+import java.io.IOException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -32,7 +33,7 @@ private class Question(val server: String, val relay: HttpRelayClient, val name:
 internal suspend fun AndroidHaydnBetaController.askWhatChanged(): News? {
     val questions = serializedTx { changeQuestions() } ?: return null
     return try {
-        val answers = coroutineScope { questions.map { async { ask(it) } }.awaitAll() }
+        val answers = coroutineScope { questions.map { async { askEither(it) } }.awaitAll() }
         News(
             chats = answers.flatMap { it.chats.entries }.associate { it.key to it.value },
             account = answers.flatMap { it.account.entries }.associate { it.key to it.value },
@@ -60,6 +61,18 @@ private fun AndroidHaydnBetaController.changeQuestions(): List<Question>? {
 private fun AndroidHaydnBetaController.watchedChats(): List<ConversationCryptoMeta> {
     val archived = bundle.appState.conversations.filter { it.isReadOnlyArchive }.map { it.id }.toSet()
     return bundle.conversationMeta.values.filter { it.groupIdHex !in archived }
+}
+
+/** When a server doesn't answer, the second servers of its chats know the same. */
+private suspend fun AndroidHaydnBetaController.askEither(question: Question): News = try {
+    ask(question)
+} catch (e: IOException) {
+    val chats = question.chats.groupBy { bundle.conversationMeta[it]?.secondOperatorUrl.orEmpty() }
+    if (chats.isEmpty() || "" in chats) throw e
+    val answers = chats.map { (second, ids) ->
+        ask(Question(second, relayClientForChat(second), changeMemory.names["${bundle.appState.meAccountIdHex}|$second"], ids))
+    }
+    News(answers.flatMap { it.chats.entries }.associate { it.key to it.value }, emptyMap())
 }
 
 private suspend fun AndroidHaydnBetaController.ask(question: Question): News {
@@ -97,7 +110,8 @@ internal fun AndroidHaydnBetaController.chatsWithNews(news: News): List<String>?
     if (news.account.any { (name, mark) -> changeMemory.watch.hasNews(name, mark) }) return null
     return watchedChats().map { it.groupIdHex }.filter { chat ->
         val mark = news.chats[chat]
-        mark == null || changeMemory.watch.hasNews(chat, mark) || hasUnsent(chat) || chat in bundle.chatsWithOldName
+        mark == null || changeMemory.watch.hasNews(chat, mark) || hasUnsent(chat) || chat in bundle.chatsWithOldName ||
+            bundle.conversationMeta[chat]?.let { secondServerIsOff(it) } == true
     }
 }
 

@@ -404,6 +404,11 @@ data class ConversationCryptoMeta(
     val egressFenced: Boolean = false,
     val serverIdHex: String = "",
     val originOperatorUrl: String = "",
+    /** Keeps this chat too, see `TwoServers.kt`. Empty when there is only one. */
+    val secondOperatorUrl: String = "",
+    /** Only the owner has these: what the two servers recognise each other by, and whether all is done. */
+    val mirrorKeyHex: String = "",
+    val secondServerReady: Boolean = false,
     /** Unlinkable capability-token enrollment mailbox channels & caps (zero account IDs on wire). */
     val toOwnerMailboxChannel: String = "",
     val toOwnerMailboxCap: String = "",

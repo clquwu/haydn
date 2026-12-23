@@ -1,56 +1,13 @@
-import { execFileSync, spawn } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { connect } from 'node:net';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import { expect, test, type Phone } from './support/phones';
-import { adb, createAccount, fill, openChat, openTab, scanQr, send, servers, text } from './support/haydn';
+import { createAccount, fill, openChat, openTab, scanQr, send, servers, text } from './support/haydn';
+import { address, localServers } from './support/local-servers';
 
 test.describe.configure({ mode: 'serial' });
 
-// Two servers of its own. Phones reach them through `adb reverse`, so a phone can be cut off from one of them.
-const bin = process.env.HAYDN_BIN ?? join(__dirname, '../../../haydn-nodes/target/release');
+// Two servers of its own, so a phone can be cut off from one of them.
 const TARGET = 8797;
 const FORWARDER = 8798;
-const address = (port: number) => `http://127.0.0.1:${port}`;
-const data = mkdtempSync(join(tmpdir(), 'haydn-forwarding-'));
-const running = new Map<number, number>();
-
-const listening = (port: number) => new Promise<boolean>((done) => {
-  const socket = connect(port, '127.0.0.1', () => { socket.destroy(); done(true); }).on('error', () => done(false));
-});
-
-async function start(port: number, other: number) {
-  const server = spawn(join(bin, 'haydn-relay'), [
-    '--listen', `127.0.0.1:${port}`, '--public-origin', `127.0.0.1:${port}`, '--data-dir', join(data, `${port}`), '--operator', `Haydn-Test-${port}`,
-  ], { env: { ...process.env, HAYDN_OHTTP_ALLOWED_TARGETS: address(other) }, stdio: 'ignore', detached: true });
-  server.unref();
-  running.set(port, server.pid!);
-  await expect.poll(() => listening(port), { timeout: 20_000 }).toBe(true);
-}
-
-async function stop(port: number) {
-  const pid = running.get(port);
-  if (!pid) return;
-  running.delete(port);
-  process.kill(pid);
-  await expect.poll(() => listening(port), { timeout: 10_000 }).toBe(false);
-}
-
-// The test tool now and then drops these routes, so they are set again every second.
-const routes = new Map<Phone, Set<number>>();
-const route = (phone: Phone, port: number) => adb(phone, 'reverse', `tcp:${port}`, `tcp:${port}`);
-const keepRoutes = setInterval(() => {
-  for (const [phone, ports] of routes) for (const port of ports) try { route(phone, port); } catch { /* Next second. */ }
-}, 1_000);
-const allow = (phone: Phone, port: number) => {
-  routes.set(phone, (routes.get(phone) ?? new Set()).add(port));
-  route(phone, port);
-};
-const cutOff = (phone: Phone, port: number) => {
-  routes.get(phone)?.delete(port);
-  if (adb(phone, 'reverse', '--list').includes(`tcp:${port} `)) adb(phone, 'reverse', '--remove', `tcp:${port}`);
-};
+const { start, stop, allow, cutOff, ask, stopAll } = localServers('forwarding');
 
 async function useForwarder(phone: Phone) {
   await openTab(phone, 'You');
@@ -74,11 +31,9 @@ test.beforeAll(async ({ phones: { alice, bob } }) => {
 });
 
 test.afterAll(async ({ phones: { alice, bob } }) => {
-  clearInterval(keepRoutes);
   // Only these two: the test tool may use others.
   for (const phone of [alice, bob]) for (const port of [TARGET, FORWARDER]) cutOff(phone, port);
-  for (const port of [TARGET, FORWARDER]) await stop(port);
-  rmSync(data, { recursive: true });
+  await stopAll();
 });
 
 test('everything works on phones that can only reach the forwarding server', async ({ phones: { alice, bob } }) => {
@@ -118,8 +73,7 @@ test('nothing goes around a forwarding server that is down', async ({ phones: { 
 
 test('a server that comes back with a different key gets nothing', async ({ phones: { alice, bob } }) => {
   test.setTimeout(150_000);
-  const db = join(data, `${TARGET}`, 'haydn_relay_meta.sqlite');
-  const sql = (command: string) => execFileSync('sqlite3', [db, command], { encoding: 'utf8' }).trim();
+  const sql = (command: string) => ask(TARGET, command);
   await stop(TARGET);
   const key = sql('SELECT hex(private_key) FROM node_identity');
   sql(`UPDATE node_identity SET private_key = x'${'42'.repeat(32)}'`);

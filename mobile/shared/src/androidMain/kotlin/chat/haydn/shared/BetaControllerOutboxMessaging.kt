@@ -846,6 +846,7 @@ internal suspend fun AndroidHaydnBetaController.pollConversationMessages(meta: C
     val nowMs = PlatformCrypto.nowEpochMillis()
 
     var peerName = convo.title
+    var secondServer = liveMeta.secondOperatorUrl
 
     fun addNotice(notice: BetaMessage) {
         mutableMsgs.add(notice)
@@ -879,7 +880,7 @@ internal suspend fun AndroidHaydnBetaController.pollConversationMessages(meta: C
         if (!existingIds.add(decoded.eventIdHex)) continue
 
         // Nobody accepted a chat with this person, so only their group messages count.
-        if (convo.groupOnly && decoded.kind !is EventKind.GroupSync && decoded.kind !is EventKind.Profile) continue
+        if (convo.groupOnly && decoded.kind !is EventKind.GroupSync && decoded.kind !is EventKind.Profile && decoded.kind !is EventKind.ChatServers) continue
 
         val safeTs = decoded.createdAtMs.coerceIn(nowMs - 30L * 86_400_000L, nowMs + 600_000L)
         val msgCursor = m.optLong("cursor", 0L).takeIf { it > 0L }
@@ -1043,6 +1044,7 @@ internal suspend fun AndroidHaydnBetaController.pollConversationMessages(meta: C
                 val current = timerChange?.second ?: convo.disappearingSetAtMs
                 if (safeTs >= current) timerChange = k.seconds to safeTs
             }
+            is EventKind.ChatServers -> secondServerFrom(k, meta)?.let { secondServer = it }
             is EventKind.Profile -> if (k.displayName != peerName) {
                 if (!convo.groupOnly) mutableMsgs.add(newNameNotice(decoded.eventIdHex, peerName, k.displayName, safeTs))
                 peerName = k.displayName
@@ -1090,7 +1092,7 @@ internal suspend fun AndroidHaydnBetaController.pollConversationMessages(meta: C
     }
     commitBundle(
         bundle.copy(
-            conversationMeta = bundle.conversationMeta + (meta.groupIdHex to finalUpdatedMeta),
+            conversationMeta = bundle.conversationMeta + (meta.groupIdHex to finalUpdatedMeta.copy(secondOperatorUrl = secondServer)),
             reactionIndex = updatedReactionIndex,
             expiringRows = if (newExpiringRows.isEmpty()) bundle.expiringRows
             else bundle.expiringRows + (convo.id to bundle.expiringRows[convo.id].orEmpty() + newExpiringRows),

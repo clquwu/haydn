@@ -342,6 +342,7 @@ private suspend fun AndroidHaydnBetaController.syncChat(groupId: String, sync: S
         if (groupId in bundle.chatsWithOldName) {
             runCatching { sendNewName(latestMeta) }.onFailure { syncIssues += "sending your new name" }
         }
+        bundle.conversationMeta[groupId]?.takeIf { secondServerIsOff(it) }?.let { settleSecondServer(it) }
         // Both accounts were just checked, so a chat with nothing left to send needs no second check.
         val unsent = hasUnsent(groupId)
         val reconcileRes = runCatching {

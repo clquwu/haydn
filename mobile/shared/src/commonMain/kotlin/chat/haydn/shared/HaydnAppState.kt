@@ -51,6 +51,7 @@ data class HaydnAppState(
     /** Optional 2-hop OHTTP gateway origin URL (e.g. `https://gateway.haydn.example`). Fail-closed when set! */
     val ohttpGatewayUrl: String = "",
     val hideIpFromContacts: Boolean = true,
+    val keepChatsOnTwoServers: Boolean = true,
     val genericLockscreenAlerts: Boolean = true,
     /** Keeps checking for calls and messages while the app is closed. */
     val stayConnected: Boolean = true,

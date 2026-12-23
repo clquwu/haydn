@@ -49,7 +49,7 @@ export async function scanQr(phone: Phone) {
     const png = PNG.sync.read(await phone.screen.screenshot());
     link = jsQR(new Uint8ClampedArray(png.data), png.width, png.height)?.data;
     return link;
-  }).toMatch(/^haydn:\/\//);
+  }, { timeout: 30_000 }).toMatch(/^haydn:\/\//);
   return link!;
 }
 

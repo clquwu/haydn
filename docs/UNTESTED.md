@@ -16,11 +16,12 @@ Already covered on two phones: setup, invites, text, reply, reaction, offline se
 - [ ] Archive a chat, and start a new one with the same person (N)
 - [x] Hide a message on this phone
 - [x] Load older messages in a long chat, and jump to a search result
-- [x] Change your display name. People who already have you keep seeing the old one (the app says so)
+- [x] Change your display name, also for people who already have you
 - [ ] Change or remove a username, and pick one that is taken (S)
 - [x] GIFs: search, favorites and sending
 - [ ] GIFs: from the phone and from the keyboard (S for media)
-- [ ] A file whose server copy expired after 7 days, and a photo over 7 MB (N)
+- [ ] A file whose server copy expired, and a photo over 7 MB (N)
+- [x] iPhone photos (HEIC)
 - [x] Files close to 7 MB
 - [x] Slow networks, and networks that drop again and again
 - [ ] Changing between Wi-Fi and mobile data (N)
@@ -55,6 +56,9 @@ Already covered on two phones: setup, invites, text, reply, reaction, offline se
 - [x] Nothing goes around a proxy that is down
 - [ ] A SOCKS5 or Tor proxy that works (N)
 - [x] Two servers, and one of them going down
+- [x] A chat on two servers: each of them going down and coming back, and turning it off and on
+- [ ] A locked phone hearing about a message while the chat's first server is down (N)
+- [x] A server restored from a backup, with the phones going on
 - [x] Everything through a forwarding server that can't read the requests, without ever going around it
 - [ ] The same over real HTTPS between two real servers (N)
 - [ ] Server attestation check in the app (S)
@@ -86,13 +90,13 @@ Already covered on two phones: setup, invites, text, reply, reaction, offline se
 - [ ] Search in a Space with many channels and hundreds of thousands of messages (S for 5,000 messages in one channel)
 - [x] Two running hubs copying a Space, and phones switching when one goes down and back when it returns
 - [ ] Members or settings changed on both hubs while they were apart (N)
-- [ ] Messages copied between hubs lose their "Signed by author" label (known, not fixed)
+- [ ] Copied messages keep their "Signed by author" label, and a new owner takes over on every hub (S)
 - [ ] Large voice rooms through the LiveKit sidecar (S for tokens only)
 - [ ] Publishing Space records to Quilibrium. Never sent: this needs your approval first (S for the encoding)
 
 ## Installing a node (`haydn-node` and Space hub packages)
 - [ ] `Dockerfile`, `Dockerfile.tee`, `docker-compose.yml`, `setup.sh`, `update.sh`, `move.sh` and `harden.sh` on a real Linux server (their steps are tested with stand-ins for Docker and SSH)
-- [ ] Storing files and backups on the real Sia network (S, with a stand-in)
+- [ ] Storing files and backups on the real Sia network, and `setup.sh sia` with the real s3d (S, with stand-ins)
 - [ ] Upgrading a server that already has data (S)
 
 ## Devices

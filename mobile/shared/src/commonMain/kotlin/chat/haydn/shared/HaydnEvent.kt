@@ -104,6 +104,7 @@ data class HaydnEvent(
                 kind.displayName == kind.displayName.trim() && kind.displayName.isNotEmpty() &&
                     DisplayNamePolicy.fits(kind.displayName) && kind.displayName.none(DisplayNamePolicy::isInvisibleControl),
             ) { "invalid display name" }
+            is EventKind.ChatServers -> require(kind.servers.size in 1..2 && kind.servers.all { it.length in 8..300 }) { "invalid chat servers" }
             is EventKind.GroupSync -> {
                 val hex64 = Regex("^[0-9a-f]{64}$")
                 require(hex64.matches(kind.groupId)) { "group_id must be 64 lowercase hex chars" }
@@ -296,6 +297,11 @@ sealed class EventKind {
     @Serializable
     @SerialName("profile")
     data class Profile(@SerialName("display_name") val displayName: String) : EventKind()
+
+    /** From the chat's owner: the first server and, if there is one, the second. */
+    @Serializable
+    @SerialName("chat_servers")
+    data class ChatServers(val servers: List<String>) : EventKind()
 
     @Serializable
     @SerialName("group_sync")

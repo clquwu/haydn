@@ -1,6 +1,6 @@
 # Haydn — Feature & Roadmap Tracker
 
-> Last updated: 2026-12-22. What nobody has tried on real screens yet: [UNTESTED.md](UNTESTED.md)
+> Last updated: 2026-12-23. What nobody has tried on real screens yet: [UNTESTED.md](UNTESTED.md)
 
 A living checklist of what is built, verified, and live in Haydn today, and what is queued next.
 
@@ -19,6 +19,7 @@ A living checklist of what is built, verified, and live in Haydn today, and what
   - **Group chats:** Live encrypted **Audio-only** calls (video strictly disabled in state machine, engine, and UI).
 - [x] **Rich messaging & fixed-size bucket padding:** Replies, emoji reactions, voice notes, photos & file attachments (in-app Photo Picker + file picker, automatic EXIF/GPS stripping, SHA-256 verification). All `HaydnEvent` payloads are padded (`HPD1`) to fixed buckets (`512 B`, `2 KiB`, `8 KiB`, `32 KiB`) across Rust & Kotlin, and encrypted media blobs are padded (`HMB1`) to coarse buckets (`64 KiB`–`7.8 MB`). Long-press opens a small bar at the message, and voice notes play at 1x, 1.5x or 2x.
 - [x] **Unlinkable capability-token enrollment mailboxes:** New chats mint opaque `cap-<64hex>` channels registered via `POST /v1/mailbox/caps` and authenticated strictly via `X-Haydn-Mailbox-Cap` (zero account IDs or group IDs on mailbox POST/GET).
+- [x] **New display names reach everybody you already chat with**, encrypted in each chat, with a small note there. Spaces keep the old one.
 - [x] **Disappearing messages:** Off, 1 hour, 1 day or 7 days per chat, in private chats and groups. Everyone sees the change. Each phone deletes the message, quotes of it and its SDK row on time, also offline, and backups skip it. The encrypted file on the relay still lasts up to 7 days, but its key is gone.
 - [x] **Unified Inbox search:** Searches chats, local message history (paginated + jump-to-message), and offers 1-tap `@username` / invite-link start-chat shortcuts.
 
@@ -34,6 +35,9 @@ A living checklist of what is built, verified, and live in Haydn today, and what
 ### 4. Provable No-Log Relays, IP-Hiding Transport & Standalone `haydn-node`
 - [x] **TEE Remote Attestation (`GET /v1/attestation`):** Honest hardware enclave quote endpoint (AWS Nitro Enclave / AMD SEV-SNP / Intel TDX, or explicit `"software_unattested"` dev mode — never faked!) + client `RelayAttestationVerifier` + pinned PCR0 verification UI.
 - [x] **Hiding the IP address (two servers, sealed requests):** with two or more servers in its list, the app seals each request for the server it is meant for and hands it to another one, which can't read it (`/v1/forward` to `/v1/sealed`). If no server can pass a request on, it fails and never goes directly. A SOCKS5 proxy can be used too. It only hides something once two different operators run the servers, and the app says so.
+- [x] **A chat on two servers (on by default):** the owner's phone registers the chat on a second one of its servers, from another operator if there is one, and tells the other person inside the chat. The servers pass encrypted messages on to each other (`mirror.rs`), and the app uses the second when the first doesn’t answer. One switch in the settings turns it off.
+- [x] **New accounts cost a second of computing** (scrypt, `work.rs` and `AccountWork.kt`), against mass sign-ups. Each server sets how much.
+- [x] **Privacy notice:** [PRIVACY.md](PRIVACY.md) says what servers store and what they can still see.
 - [x] **Package for running a server (`haydn-nodes` repository, `services/haydn-node/`):** one signed release with optional parts (Spaces hub, large voice channels, backups, watching other servers), `setup.sh` for new operators, updates that go back if the new version doesn't work, and `harden.sh` for the server itself. The programs log only what went wrong, by kind.
 
 ### 5. Android UI, Security Audits, Tests & Benchmarks

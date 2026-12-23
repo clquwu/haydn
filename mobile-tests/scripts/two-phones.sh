@@ -92,7 +92,7 @@ boot() { # name port
             echo no | "$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager" create avd -n "$1" -d medium_phone -k "$image"
         fi
         nohup "$emulator" -avd "$1" -port "$2" -memory "${3:-2048}" -cores 2 -no-boot-anim -no-audio \
-            ${HAYDN_EMULATOR_ARGS:--no-window} >"$run/$1.log" 2>&1 & echo $! >"$run/$1.pid"
+            -no-snapshot ${HAYDN_EMULATOR_ARGS:--no-window} >"$run/$1.log" 2>&1 & echo $! >"$run/$1.pid"
     fi
     for _ in $(seq 1 180); do
         [ "$("$adb" -s "emulator-$2" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = 1 ] && return 0

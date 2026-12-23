@@ -16,7 +16,7 @@
 | Your account number and the public keys of your devices | Yes | As long as the account exists |
 | Your public username and the name shown with it, if you choose one | Yes, and so can anybody who types it | Until you remove it |
 | Which accounts are in a chat together, and when messages pass | Yes | As long as the chat exists |
-| Private messages | No | At least 14 days, then deleted once they aren't needed any more |
+| Private messages | No | At least 14 days, then deleted once they aren't needed any more. Each chat is on two servers, unless you turn that off |
 | Photos, files and voice notes | No, only their size | 7 days, or what the server's operator has set |
 | Invites and requests to chat | Which account sent them and when, not the name or text | Up to 30 days |
 | Message backup, if it's on | No | Until you turn it off, or a year without use |

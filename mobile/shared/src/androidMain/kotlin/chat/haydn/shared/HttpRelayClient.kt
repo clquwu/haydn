@@ -328,10 +328,36 @@ class HttpRelayClient(
      * Audit R4-H12: bind Coppice delivery RPC strictly to the conversation's recorded origin replica
      * when present so replica-local arrival cursors never drift silently across un-replicated relays!
      */
-    fun exchangeDeliveryBlocking(requestBytes: ByteArray, strictOperatorUrl: String? = null): ByteArray =
-        executePinnedOrFailoverBlocking(OperatorCapability.EDGE, strictOperatorUrl) { base ->
-            postBytes("$base/v1/delivery", requestBytes, "application/octet-stream", maxResp = MAX_RPC_BYTES)
+    fun exchangeDeliveryBlocking(requestBytes: ByteArray, strictOperatorUrl: String? = null, secondUrl: String? = null): ByteArray {
+        fun on(server: String?) = executePinnedOrFailoverBlocking(OperatorCapability.EDGE, server) { base ->
+            val (code, reply) = sendRaw("POST", "$base/v1/delivery", requestBytes, "application/octet-stream", 12_000, MAX_RPC_BYTES)
+            if (code >= 500) throw SubsystemUnavailableException(code)
+            if (code !in 200..299) throw RefusedException("POST ${safeHostLabel(base)} -> HTTP $code")
+            reply
         }
+        if (secondUrl == null) return on(strictOperatorUrl)
+        return try {
+            on(strictOperatorUrl)
+        } catch (refused: RefusedException) {
+            throw refused
+        } catch (_: IOException) {
+            // The SDK keeps its place in each server's list of messages, so it can go back and forth.
+            on(secondUrl)
+        }
+    }
+
+    /** The server did answer, but didn't want the request. Another one wouldn't either. */
+    private class RefusedException(message: String) : IOException(message)
+
+    /** Tells [server] about the other server of a chat. */
+    suspend fun putMirror(server: String, target: String, body: ByteArray, proofForOp: OperatorProofSigner) = withContext(Dispatchers.IO) {
+        val (code, _) = sendRaw("PUT", "$server$target", body, "application/json", extraHeaders = proofHeaderFor(server, proofForOp))
+        when (code) {
+            in 200..299 -> Unit
+            403, 404, 405 -> throw MirrorRefusedException(code)
+            else -> throw IOException("PUT ${safeHostLabel(server)} -> HTTP $code")
+        }
+    }
 
     /**
      * Audit M-05 / R4-H13: uses a pre-fetched short-lived `X-Haydn-Owner-Session` token on the exact

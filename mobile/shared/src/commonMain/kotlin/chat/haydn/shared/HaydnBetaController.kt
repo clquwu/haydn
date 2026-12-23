@@ -42,6 +42,7 @@ interface HaydnBetaController {
         readReceiptsEnabled: Boolean? = null,
         showChatPrivacyBanner: Boolean? = null,
         stayConnected: Boolean? = null,
+        keepChatsOnTwoServers: Boolean? = null,
     )
     suspend fun setAppLockEnabled(enabled: Boolean): Result<Unit> = Result.success(Unit)
     suspend fun setPasskeyAuthConfig(

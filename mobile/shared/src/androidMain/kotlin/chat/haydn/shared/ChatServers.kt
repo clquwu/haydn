@@ -15,7 +15,7 @@ private fun clean(url: String) = url.trim().trimEnd('/')
 internal fun PersistedBetaBundle.chatServers(includeArchived: Boolean = true): Set<String> {
     val own = appState.relayUrls.map(::clean).toSet()
     val archived = if (includeArchived) emptySet() else appState.conversations.filter { it.isReadOnlyArchive }.map { it.id }.toSet()
-    val used = conversationMeta.filterKeys { it !in archived }.values.map { it.originOperatorUrl } +
+    val used = conversationMeta.filterKeys { it !in archived }.values.flatMap { listOf(it.originOperatorUrl, it.secondOperatorUrl) } +
         pendingOutgoingInvites.values.map { it.originOperatorUrl } +
         heldInviteRequests.values.mapNotNull { it.strictOriginUrl } +
         publishedInviteOffers.values.map { it.originOperatorUrl } +
@@ -38,7 +38,11 @@ internal fun AndroidHaydnBetaController.relayClientForChat(server: String?): Htt
 internal fun AndroidHaydnBetaController.relayClientForPeer(accountIdHex: String): HttpRelayClient {
     val archived = bundle.appState.conversations.filter { it.isReadOnlyArchive }.map { it.id }.toSet()
     val (old, active) = bundle.conversationMeta.entries.filter { it.value.peerAccountIdHex == accountIdHex }.partition { it.key in archived }
-    val chats = active.ifEmpty { old }.map { it.value.originOperatorUrl }
+    val now = System.currentTimeMillis()
+    val chats = active.ifEmpty { old }.map { (_, chat) ->
+        chat.secondOperatorUrl.takeIf { it.isNotEmpty() && serverOutages.skip(OhttpRoutingPolicy.normalizeOrigin(chat.originOperatorUrl), now) }
+            ?: chat.originOperatorUrl
+    }
     return relayClientOn(
         chats.ifEmpty {
             bundle.pendingOutgoingInvites.values.filter { it.creatorAccount == accountIdHex }.map { it.originOperatorUrl } +
@@ -64,7 +68,7 @@ internal fun PersistedBetaBundle.mediaServers(conversationId: String): List<Stri
         conversationMeta.filterKeys { it !in archived }.values
             .filter { it.peerAccountIdHex in group.memberAccountIds && it.peerAccountIdHex != appState.meAccountIdHex }
     }
-    return chats.map { clean(it.originOperatorUrl) }.filter { it.isNotEmpty() }.distinct()
+    return (chats.map { it.originOperatorUrl } + chats.map { it.secondOperatorUrl }).map(::clean).filter { it.isNotEmpty() }.distinct()
 }
 
 /** Puts the user's own account record on [server], which refuses requests from accounts it doesn't know. */

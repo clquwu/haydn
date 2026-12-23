@@ -32,6 +32,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -46,6 +47,7 @@ import chat.haydn.shared.ServerList
 import chat.haydn.shared.HaydnBetaController
 import chat.haydn.shared.P0SelfTestReport
 import chat.haydn.ui.variants.codex.Monogram
+import kotlinx.coroutines.launch
 
 @Composable
 internal fun SettingsSheet(
@@ -71,6 +73,7 @@ internal fun SettingsSheet(
     onOpenRecovery: () -> Unit,
     onRunP0Check: () -> Unit,
 ) {
+    val scope = rememberCoroutineScope()
     var linkedDevices by remember { mutableStateOf(false) }
     var networkPrivacy by remember { mutableStateOf(false) }
     ModalBottomSheet(
@@ -170,6 +173,14 @@ internal fun SettingsSheet(
 
             SheetGroup("Server & network") {
                 ServerRow(state, serverList, onSaveRelayUrls)
+                SheetDivider()
+                SettingSwitchRow(
+                    title = "Keep each chat on two servers",
+                    subtitle = "If one is down, the chat goes on. Both see who chats and when, but not what you write.",
+                    checked = state.keepChatsOnTwoServers,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+                    onCheckedChange = { on -> scope.launch { controller.updatePrivacySettings(keepChatsOnTwoServers = on) } },
+                )
                 SheetDivider()
                 SheetRow("Network privacy & relay verification", Icons.Rounded.Shield, state.relayStatusLabel) {
                     networkPrivacy = true
