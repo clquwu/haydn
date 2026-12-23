@@ -228,6 +228,32 @@ class GroupDeliveryTest {
     }
 
     @Test
+    fun aMessageNeverOvertakesAnEarlierOneButDoesNotWaitForEver() = runBlocking {
+        val queue = listOf(2L, 1L, 3L).map { PersistedOutboxDraft(it, "e$it", "", "queued") }
+        val holdUps = HoldUps(mostTries = 3)
+        suspend fun round(vararg fails: String) = buildList {
+            queue.sendInOrder { draft ->
+                add(draft.eventIdHex)
+                SendTry(BetaDeliveryStatus.QUEUED_OFFLINE, "id".takeIf { draft.eventIdHex !in fails })
+                    .isNotEncrypted && holdUps.mayHold(draft.eventIdHex)
+            }
+        }
+        assertEquals(listOf("e1"), round("e1"))
+        assertEquals(listOf("e1", "e2", "e3"), round(), "encrypted ones hold nothing up, the SDK sends them in order")
+        repeat(2) { assertEquals(listOf("e1"), round("e1")) }
+        assertEquals(listOf("e1", "e2", "e3"), round("e1"), "it never works")
+        assertEquals(listOf("e1", "e2"), round("e1", "e2"), "the next one gets its own tries")
+    }
+
+    @Test
+    fun whatWaitsBehindAnotherMessageSaysSo() {
+        fun shown(status: String) = bundle(BetaDeliveryStatus.SENDING)
+            .copy(outboxDrafts = mapOf("g" to listOf(PersistedOutboxDraft(1, "m", "", status)))).withWaitingShown("g").status()
+        assertEquals(BetaDeliveryStatus.QUEUED_OFFLINE, shown("queued"))
+        assertEquals(BetaDeliveryStatus.SENDING, shown("uploaded"))
+    }
+
+    @Test
     fun aLongQueueIsNotSavedAfterEveryMessage() {
         val saves = LateSaves()
         var now = 0L

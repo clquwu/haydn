@@ -1,11 +1,8 @@
 package chat.haydn.shared
 
-import java.net.InetAddress
-import java.net.ServerSocket
 import java.net.Socket
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
-import kotlin.concurrent.thread
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -19,29 +16,13 @@ import kotlinx.coroutines.runBlocking
 class HeldQuestionsTest {
     /** One request: what it asked, and the way to answer it. */
     private class Asked(val body: String, val socket: Socket) {
-        fun answer(json: String) = socket.getOutputStream().run {
-            write("HTTP/1.1 200 OK\r\nContent-Length: ${json.length}\r\nConnection: close\r\n\r\n$json".toByteArray())
-            flush()
-        }
+        fun answer(json: String) = socket.reply("200 OK", json.toByteArray())
     }
 
     private fun withServer(test: suspend CoroutineScope.(HttpRelayClient, String, LinkedBlockingQueue<Asked>) -> Unit) {
-        ServerSocket(0, 5, InetAddress.getByName("127.0.0.1")).use { server ->
-            val asked = LinkedBlockingQueue<Asked>()
-            thread(isDaemon = true) {
-                runCatching {
-                    while (true) {
-                        val socket = server.accept()
-                        val input = socket.getInputStream()
-                        val head = StringBuilder()
-                        while (!head.endsWith("\r\n\r\n")) head.append(input.read().toChar())
-                        val length = Regex("(?i)content-length: (\\d+)").find(head)!!.groupValues[1].toInt()
-                        asked += Asked(input.readNBytes(length).decodeToString(), socket)
-                    }
-                }
-            }
-            val url = "http://127.0.0.1:${server.localPort}"
-            runBlocking { test(this, HttpRelayClient(listOf(url), autoTwoHopOhttp = false), url, asked) }
+        val asked = LinkedBlockingQueue<Asked>()
+        localServer().onRequest { socket, _, body -> asked += Asked(body, socket) }.use { server ->
+            runBlocking { test(this, HttpRelayClient(listOf(server.url), autoTwoHopOhttp = false), server.url, asked) }
         }
     }
 

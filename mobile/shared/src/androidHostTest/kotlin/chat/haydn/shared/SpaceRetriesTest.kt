@@ -4,6 +4,10 @@ import android.content.ContextWrapper
 import java.io.IOException
 import java.net.InetAddress
 import java.net.ServerSocket
+import java.net.Socket
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -101,16 +105,19 @@ class SpaceRetriesTest {
     }
 
     @Test
-    fun aSpaceIsMadeOnlyOnceWhenTheAnswerGetsLost() {
+    fun aSpaceIsMadeOnlyOnceWhenTheAnswerGetsLost() = runTest {
         fun club(id: String) = SpaceManifestInfo(id, "Club", founderAccountHex = "me")
         // Made on another phone, with the same name.
         val hub = mutableListOf(club("old"))
-        val unsure = mutableMapOf<String, Set<String>>()
+        var saved = Json.encodeToString(PersistedBetaBundle())
+        fun unsure() = Json.decodeFromString<PersistedBetaBundle>(saved).unsureSpaces["hub Club"]
+        fun note(had: Set<String>?) { saved = Json.encodeToString(PersistedBetaBundle(unsureSpaces = if (had == null) emptyMap() else mapOf("hub Club" to had))) }
         var silent = false
-        fun create(make: () -> SpaceManifestInfo) = makeOnce(
-            unsure, "hub Club", list = { if (silent) throw IOException("gone") else hub.toList() },
+        var closed = false
+        suspend fun create(make: () -> SpaceManifestInfo) = makeOnce(
+            unsure(), note = { if (!closed) note(it) }, list = { if (silent) throw IOException("gone") else hub.toList() },
             isNew = { it.isNewSpace("me", "Club", emptySet()) }, make = make,
-        ).spaceId
+        ).spaceId.also { note(null) }
         fun made(id: String) = club(id).also { hub += it }
         assertEquals("one", create { made("one") })
         assertEquals("two", create { made("two"); throw IOException("no answer") })
@@ -122,12 +129,63 @@ class SpaceRetriesTest {
         silent = false
         assertEquals("three", create { error("a second one") })
         assertEquals("four", create { made("four") })
+        // The app is closed as soon as the hub has it.
+        assertFailsWith<IOException> { create { made("five"); hub.removeLast(); closed = true; throw IOException("closed") } }
+        hub += club("five")
+        closed = false
+        assertEquals("five", create { error("a second one") })
 
         val space = SpaceManifestInfo("s", "Club", founderAccountHex = "me")
         assertTrue(space.isNewSpace("me", "Club", emptySet()))
         assertFalse(space.isNewSpace("me", "Club", setOf("s")))
         assertFalse(space.isNewSpace("other", "Club", emptySet()))
         assertFalse(space.copy(manifestRevision = 2).isNewSpace("me", "Club", emptySet()))
+    }
+
+    private fun hubs(vararg servers: ServerSocket) = HttpSpaceClient(
+        tokensByHub = ConcurrentHashMap(servers.associate { "${it.url}|me" to ("token" to Long.MAX_VALUE) }),
+    )
+
+    @Test
+    fun anInviteCodeIsNotReplacedTwiceWhenTheAnswerGetsLost() = runBlocking {
+        val changedOn = ConcurrentLinkedQueue<String>()
+        fun hub(name: String) = localServer().onRequest { socket, head, _ ->
+            if (head.startsWith("GET")) socket.reply("200 OK", "[]".toByteArray()) else { changedOn += name; socket.close() }
+        }
+        hub("first").use { first -> hub("second").use { second ->
+            assertFailsWith<IOException> { hubs(first, second).rotateInviteCode(listOf(first.url, second.url), "me", "s") }
+            assertEquals(listOf("first"), changedOn.toList())
+            first.close()
+            assertFailsWith<IOException> { hubs(first, second).rotateInviteCode(listOf(first.url, second.url), "me", "s") }
+            assertEquals(listOf("first", "second"), changedOn.toList(), "one that is down doesn't get in the way")
+        } }
+    }
+
+    @Test
+    fun whoeverGivesUpIsNotSentToTheNextHub() = runBlocking {
+        val asked = CompletableDeferred<Socket>()
+        val second = AtomicInteger()
+        localServer().onRequest { socket, _, _ -> asked.complete(socket) }.use { slow ->
+            localServer().onRequest { socket, _, _ -> second.incrementAndGet(); socket.reply("200 OK", "[]".toByteArray()) }.use { other ->
+                val asking = launch(Dispatchers.Default) { hubs(slow, other).listSpaces(listOf(slow.url, other.url), "me") }
+                val connection = asked.await()
+                asking.cancel()
+                connection.close()
+                asking.join()
+                assertEquals(0, second.get())
+            }
+        }
+    }
+
+    @Test
+    fun aRefreshAsksEachHubOnce() = runTest {
+        var asked = 0
+        val listings = SpaceListings { hub -> asked++; if (hub == "down") throw IOException("no answer") else emptyList() }
+        repeat(10) {
+            assertTrue(listings.of("up").isSuccess)
+            assertTrue(listings.of("down").isFailure)
+        }
+        assertEquals(2, asked)
     }
 
     @Test
@@ -321,8 +379,7 @@ class SpaceRetriesTest {
             accepted.await().use { connection ->
                 connection.soTimeout = 10_000
                 val input = connection.getInputStream()
-                val head = StringBuilder()
-                while (!head.endsWith("\r\n\r\n")) head.append(input.read().toChar())
+                input.readHead()
                 // Now it waits for the answer.
                 val startedAt = System.nanoTime()
                 hub.value = "second"

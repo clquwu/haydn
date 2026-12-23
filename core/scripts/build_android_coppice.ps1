@@ -37,6 +37,10 @@ $abiMap = @{
 
 foreach ($abi in $Abis) {
     if (-not $abiMap.ContainsKey($abi)) { throw "Unsupported ABI: $abi" }
+    $abiOutDir = Join-Path $OutJniLibs $abi
+    $oldDir = Join-Path (Split-Path $OutJniLibs) ".jniLibs-old-$abi"
+    # An earlier run was cut off between the two moves at the end.
+    if ((Test-Path $oldDir) -and -not (Test-Path $abiOutDir)) { Move-Item $oldDir $abiOutDir }
     $info = $abiMap[$abi]
     $target = $info.Target
     $envSuffix = $info.EnvSuffix
@@ -106,13 +110,18 @@ foreach ($abi in $Abis) {
     $lines = @($builtFrom) + @($destEngineSo, $destJniSo | ForEach-Object { (Get-FileHash -Algorithm SHA256 $_).Hash.ToLower() })
     [IO.File]::WriteAllText((Join-Path $newDir "built-from"), ($lines -join "`n") + "`n")
 
-    $abiOutDir = Join-Path $OutJniLibs $abi
     # First onto the same disk: a move that fails halfway must not cost the old ones.
     $readyDir = Join-Path (Split-Path $OutJniLibs) ".jniLibs-new-$abi-$PID"
     if (Test-Path $readyDir) { Remove-Item -Recurse -Force $readyDir }
     Copy-Item -Recurse $newDir $readyDir
-    if (Test-Path $abiOutDir) { Remove-Item -Recurse -Force $abiOutDir }
-    Move-Item $readyDir $abiOutDir
+    if (Test-Path $oldDir) { Remove-Item -Recurse -Force $oldDir }
+    if (Test-Path $abiOutDir) { Move-Item $abiOutDir $oldDir }
+    try { Move-Item $readyDir $abiOutDir }
+    catch {
+        if (Test-Path $oldDir) { Move-Item $oldDir $abiOutDir }
+        throw
+    }
+    if (Test-Path $oldDir) { Remove-Item -Recurse -Force $oldDir }
     Get-ChildItem $abiOutDir | Format-Table Name, Length -AutoSize
 }
 

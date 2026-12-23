@@ -1,8 +1,6 @@
 package chat.haydn.shared
 
-import java.net.InetAddress
-import java.net.ServerSocket
-import kotlin.concurrent.thread
+import java.io.IOException
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -81,30 +79,13 @@ class LeavingServersTest {
     }
 
     /** Answers every request with [code]. */
-    private fun serving(code: Int): ServerSocket {
-        val server = ServerSocket(0, 5, InetAddress.getByName("127.0.0.1"))
-        thread(isDaemon = true) {
-            runCatching {
-                while (true) server.accept().use { socket ->
-                    val input = socket.getInputStream()
-                    val head = StringBuilder()
-                    while (!head.endsWith("\r\n\r\n")) head.append(input.read().toChar())
-                    input.readNBytes(Regex("(?i)content-length: (\\d+)").find(head)?.groupValues?.get(1)?.toInt() ?: 0)
-                    socket.getOutputStream().run {
-                        write("HTTP/1.1 $code X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
-                        flush()
-                    }
-                }
-            }
-        }
-        return server
-    }
+    private fun serving(code: Int) = localServer().onRequest { socket, _, _ -> socket.reply("$code X") }
 
     @Test
     fun aRestoredServerThatForgotTheChatIsNoticedWhicheverItIs() {
         fun asked(first: Int, second: Int): String = serving(first).use { a ->
             serving(second).use { b ->
-                val (aUrl, bUrl) = listOf(a, b).map { "http://127.0.0.1:${it.localPort}" }
+                val (aUrl, bUrl) = listOf(a, b).map { it.url }
                 var heard = ""
                 runCatching {
                     HttpRelayClient(listOf(aUrl, bUrl), autoTwoHopOhttp = false)
@@ -118,6 +99,26 @@ class LeavingServersTest {
         assertEquals("refused", asked(400, 400))
         assertEquals("", asked(500, 500))
         assertEquals("", asked(200, 400), "the second one isn't asked")
+    }
+
+    @Test
+    fun aSecondServerThatIsDownDoesNotCostTheWakeUpsOfAnother() = runTest {
+        for (names in listOf(listOf("with b", "with c"), listOf("with c", "with b"))) {
+            suspend fun ask(vararg up: String) = askForWake("a", names + "only a", mapOf("with b" to "b", "with c" to "c")) { server, channels ->
+                if (server !in up) throw IOException("down")
+                WakeReport(5, channels.associateWith { WakeTimes(call = 4) })
+            }.map { it.server to it.channels }
+            assertEquals(listOf("b" to listOf("with b")), ask("b"))
+            assertEquals(listOf("a" to names + "only a"), ask("a", "b", "c"), "the others aren't needed")
+            assertFailsWith<IOException> { ask() }
+        }
+        // More chats than fit into one question, and only one of the questions is answered.
+        val many = (1..200).map { "$it" }
+        val answers = askForWake("a", many, many.associateWith { "b" }) { server, channels ->
+            if (server == "a" && "200" in channels) throw IOException("down")
+            WakeReport(5)
+        }
+        assertEquals(listOf("a" to many.take(128), "b" to many.drop(128)), answers.map { it.server to it.channels })
     }
 
     @Test

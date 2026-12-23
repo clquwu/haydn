@@ -15,9 +15,9 @@ internal class GroupMessages(private val group: SmallGroupMeta, private val myAc
     private val byId = messages.associateBy { it.eventIdHex }
 
     /** The ID for a message that just arrived. Null if it is here already. */
-    fun newId(sentId: String, sender: String, senderName: String): String? {
+    fun newId(sentId: String, sender: String): String? {
         val first = byId[sentId]
-        if (first != null && !first.fromMe && (first.senderAccount?.let { it == sender } ?: (first.senderName == senderName))) return null
+        if (first != null && !first.fromMe && first.senderAccount == sender) return null
         val withSender = "$sentId$SENDER_MARK$sender"
         return if (withSender in byId) null else if (first == null) sentId else withSender
     }
@@ -27,17 +27,16 @@ internal class GroupMessages(private val group: SmallGroupMeta, private val myAc
         if (sender == null) return sentId.takeIf { group.memberAccountIds.none { "$sentId$SENDER_MARK$it" in byId } }
         val withSender = "$sentId$SENDER_MARK$sender"
         if (withSender in byId) return withSender
-        return sentId.takeIf { (senderOf(sentId) ?: sender) == sender }
+        return sentId.takeIf { it !in byId || senderOf(it) == sender }
     }
 
-    /** Null if the message isn't loaded, or if an older version saved it and its sender has another name by now. */
+    /** Null if the message isn't loaded, or if an older version saved it. That only kept the name, which others can take. */
     fun senderOf(eventIdHex: String): String? {
         val message = byId[eventIdHex] ?: return null
         return when {
             SENDER_MARK in eventIdHex -> eventIdHex.substringAfter(SENDER_MARK)
             message.fromMe -> myAccount
-            message.senderAccount != null -> message.senderAccount
-            else -> group.memberDisplayNames.entries.firstOrNull { it.value == message.senderName }?.key
+            else -> message.senderAccount
         }
     }
 }

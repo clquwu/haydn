@@ -44,6 +44,14 @@ object WakeUps {
     }
 }
 
+/** Up to when each wake channel was read, by the phone's clock. [behind] are the ones where that is longer ago than [others]. */
+class ReadUpTo(private val others: Long = 0, private val behind: Map<String, Long> = emptyMap()) {
+    fun of(channel: String): Long = behind[channel] ?: others
+
+    /** After a sync that began at [startedAtMs] and read everything but the [unread] channels. */
+    fun after(startedAtMs: Long, unread: Collection<String>) = ReadUpTo(startedAtMs, unread.associateWith(::of))
+}
+
 /** What [server] said about [channels]. Channels it knows nothing about are missing from the [report]. */
 data class WakeAnswer(val server: String, val channels: List<String>, val report: WakeReport)
 
@@ -58,6 +66,8 @@ class WakeWatch(private val ringMs: Long) {
     private val seen = HashMap<Pair<String, String>, Seen>()
     /** When a channel was last asked about, on any server. */
     private val asked = HashMap<String, Long>()
+    /** When the open app itself rang for a call on a channel. A phone that locks right after doesn't ring for it again. */
+    private val rangInApp = HashMap<String, Long>()
     /** Channels with a call, and until when it rings. A server that doesn't answer for a moment doesn't end it. */
     private val ringing = HashMap<String, Long>()
     /** Channels whose call was declined, and when. Outlives unlocking, because only then the caller can be told. */
@@ -77,24 +87,30 @@ class WakeWatch(private val ringMs: Long) {
         channels.mapNotNull { declined.remove(it) }.any { nowMs - it < 60_000L }
 
     @Synchronized
+    fun rangInApp(channels: Set<String>, nowMs: Long) {
+        for (channel in channels) rangInApp[channel] = nowMs
+    }
+
+    /** The phone was unlocked, and the app reads by itself. What was alerted until then stays known. */
+    @Synchronized
     fun clear() {
         seen.clear()
-        asked.clear()
         ringing.clear()
     }
 
     /**
-     * All times are the phone's. Everything up to [upToDateAtMs] was read before it was locked. [onCall] are the channels
+     * All times are the phone's. Everything up to [readUpTo] was read before it was locked. [onCall] are the channels
      * of the call it is on, which doesn't ring again.
      */
     @Synchronized
-    fun take(answers: List<WakeAnswer>, upToDateAtMs: Long, askedAtMs: Long, nowMs: Long, onCall: Set<String> = emptySet()): WakeSignal {
+    fun take(answers: List<WakeAnswer>, readUpTo: (String) -> Long, askedAtMs: Long, nowMs: Long, onCall: Set<String> = emptySet()): WakeSignal {
         var message = false
         for (answer in answers) for (channel in answer.channels) {
             val now = answer.report.now
             val before = seen.getOrPut(answer.server to channel) {
-                val since = (now - (nowMs - (asked[channel] ?: upToDateAtMs))).coerceAtLeast(0L)
-                Seen(since, since)
+                val known = maxOf(asked[channel] ?: 0L, readUpTo(channel))
+                fun onServer(atMs: Long) = (now - (nowMs - atMs)).coerceAtLeast(0L)
+                Seen(messages = onServer(known), calls = onServer(maxOf(known, rangInApp[channel] ?: 0L)))
             }
             val times = answer.report.channels[channel] ?: WakeTimes()
             if (times.message > before.messages) message = true

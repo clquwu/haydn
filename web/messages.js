@@ -11,14 +11,14 @@ export const tooLong = (text, group) =>
 export class Outbox {
   /**
    * id -> {chat, text, at, tried, state}, where state is `waiting`, `failed` or `sent`. `sending` is true during a request,
-   * `tried` is when the last one ended, and `taken` whether the server took it then.
+   * `tried` is when the last one ended by `performance.now()`, which nobody can set back, and `taken` whether the server took it then.
    */
   #messages = new Map();
   /** Another number whenever something here looks different. */
   version = 0;
 
   add(id, chat, text, at) {
-    this.#messages.set(id, { chat, text, at, tried: 0, state: 'waiting' });
+    this.#messages.set(id, { chat, text, at, tried: -Infinity, state: 'waiting' });
     this.version++;
   }
 
@@ -27,7 +27,7 @@ export class Outbox {
 
   /** Puts back what an earlier page left behind. */
   restore(saved) {
-    for (const { id, chat, text, at, state } of saved) if (!this.#messages.has(id)) this.#messages.set(id, { chat, text, at, tried: 0, state });
+    for (const { id, chat, text, at, state } of saved) if (!this.#messages.has(id)) this.#messages.set(id, { chat, text, at, tried: -Infinity, state });
     this.version++;
   }
 
@@ -66,7 +66,7 @@ export class Outbox {
 
   retry(id) {
     const message = this.#messages.get(id);
-    if (message) Object.assign(message, { state: 'waiting', tried: 0 });
+    if (message) Object.assign(message, { state: 'waiting', tried: -Infinity });
     this.version++;
   }
 
@@ -94,7 +94,7 @@ export class Sender {
   }
 
   /** Call it whenever something may have to go out. */
-  run() { for (const id of this.#outbox.due(Date.now())) this.#send(id); }
+  run() { for (const id of this.#outbox.due(performance.now())) this.#send(id); }
 
   async #send(id) {
     const message = this.#outbox.get(id);
@@ -110,7 +110,7 @@ export class Sender {
         this.#refused();
       }
     }
-    Object.assign(message, { sending: false, tried: Date.now() });
+    Object.assign(message, { sending: false, tried: performance.now() });
     this.run();
   }
 }
@@ -124,10 +124,13 @@ export class Keeper {
   /** The outbox as of the last save, so that its messages aren't compared every few seconds. */
   #version;
   #last = Promise.resolve();
+  #restored;
 
-  constructor(outbox, store) {
+  /** `restored` is called once what an earlier page left behind is back in the outbox. */
+  constructor(outbox, store, restored = () => {}) {
     this.#outbox = outbox;
     this.#store = store;
+    this.#restored = restored;
   }
 
   #next(work) {
@@ -136,6 +139,7 @@ export class Keeper {
         const waiting = await this.#store.load();
         this.#outbox.restore(waiting);
         this.#saved = JSON.stringify(waiting);
+        this.#restored();
       }
       await work();
     });

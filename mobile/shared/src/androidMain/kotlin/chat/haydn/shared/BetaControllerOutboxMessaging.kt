@@ -265,11 +265,7 @@ internal suspend fun AndroidHaydnBetaController.transmitAdmittedDraftLocked(
     expectedAccountIdHex: String,
 ) {
     if (bundle.appState.meAccountIdHex != expectedAccountIdHex) return
-    val pendingDrafts = bundle.outboxDrafts[conversationId]
-        .orEmpty()
-        .filter { it.status == "queued" || it.status == "prepared" }
-        .sortedBy { it.sequence }
-    if (pendingDrafts.isEmpty()) return
+    if (bundle.outboxDrafts[conversationId].orEmpty().none { it.isWaiting }) return
     val currentMeta = bundle.conversationMeta[conversationId] ?: return
     if (!currentMeta.enrollmentComplete) return
 
@@ -279,22 +275,10 @@ internal suspend fun AndroidHaydnBetaController.transmitAdmittedDraftLocked(
         refreshPeerStatementsStrict(currentMeta.peerAccountIdHex)
     }.isSuccess
     if (!freshOk) {
-        // Downgrade any optimistic SENDING indicators to honest QUEUED_OFFLINE if statements couldn't refresh
-        val latestChat = bundle.appState.conversations.firstOrNull { it.id == conversationId }
-        for (d in pendingDrafts) {
-            val msg = latestChat?.messages?.firstOrNull { it.eventIdHex == d.eventIdHex }
-                ?: if (d.sequence == seq) queuedMsg else null
-            if (msg?.delivery == BetaDeliveryStatus.SENDING) {
-                updateDraftAndMessageOutcome(
-                    conversationId = conversationId,
-                    sequence = d.sequence,
-                    baseMessage = msg,
-                    delivery = BetaDeliveryStatus.QUEUED_OFFLINE,
-                    msgIdHex = d.coppiceMessageIdHex,
-                )
-            }
-        }
-        return // Safely queued offline; will reconcile once statements refresh
+        // Safely queued offline; will reconcile once statements refresh
+        val waiting = bundle.withWaitingShown(conversationId)
+        if (waiting != bundle) commitBundle(waiting)
+        return
     }
 
     if (isConversationFenced(conversationId)) {
@@ -311,56 +295,7 @@ internal suspend fun AndroidHaydnBetaController.transmitAdmittedDraftLocked(
         return
     }
 
-    // Strict FIFO sequence drain so rapid typing bursts can NEVER reorder messages under async scheduling!
-    var anySent = false
-    for (draft in pendingDrafts) {
-        val freshMeta = bundle.conversationMeta[conversationId] ?: currentMeta
-        if (isConversationFenced(conversationId)) break
-        val latestDraft = bundle.outboxDrafts[conversationId]?.firstOrNull { it.sequence == draft.sequence }
-            ?: continue
-        if (latestDraft.status != "queued" && latestDraft.status != "prepared") continue
-
-        val (finalDelivery, msgIdHex) = transmitImmutableDraft(freshMeta, latestDraft)
-        // Audit R4-H01: engage live in-memory fence BEFORE atomic commit when QUARANTINED_REVOKED!
-        if (finalDelivery == BetaDeliveryStatus.QUARANTINED_REVOKED) {
-            liveFencedConversations.add(conversationId)
-        }
-        val baseMsg = bundle.appState.conversations
-            .firstOrNull { it.id == conversationId }
-            ?.messages
-            ?.firstOrNull { it.eventIdHex == latestDraft.eventIdHex }
-            ?: if (latestDraft.sequence == seq) queuedMsg else null
-        val fenceReason = if (finalDelivery == BetaDeliveryStatus.QUARANTINED_REVOKED) {
-            "Peer device authorization failed or revoked"
-        } else null
-        if (baseMsg != null) {
-            updateDraftAndMessageOutcome(
-                conversationId = conversationId,
-                sequence = latestDraft.sequence,
-                baseMessage = baseMsg,
-                delivery = finalDelivery,
-                msgIdHex = msgIdHex,
-                fenceReason = fenceReason,
-                savedLater = true,
-            )
-        } else {
-            updateDraftStatusOnly(
-                conversationId = conversationId,
-                sequence = latestDraft.sequence,
-                delivery = finalDelivery,
-                msgIdHex = msgIdHex,
-                fenceReason = fenceReason,
-                savedLater = true,
-            )
-        }
-        if (finalDelivery == BetaDeliveryStatus.QUARANTINED_REVOKED) {
-            return
-        }
-        if (finalDelivery == BetaDeliveryStatus.SENT_TO_RELAY) {
-            anySent = true
-        }
-    }
-    saveOutcomes()
+    val anySent = sendWaiting(conversationId)
     // Audit R8-H02 / Codex R9-M01: retire resolved prefix promptly during ordinary sending;
     // surface any cleanup error in `appState.lastError` WITHOUT rolling back/duplicating the committed send!
     if (anySent) {
@@ -378,6 +313,70 @@ internal suspend fun AndroidHaydnBetaController.transmitAdmittedDraftLocked(
             }
     }
 }
+
+/** Sends what waits in a chat, oldest first, or [only] one. True if something was sent. The caller has just checked both accounts. */
+internal suspend fun AndroidHaydnBetaController.sendWaiting(conversationId: String, only: Long? = null): Boolean {
+    var anySent = false
+    val waiting = bundle.outboxDrafts[conversationId].orEmpty().filter { it.isWaiting && (only == null || it.sequence == only) }
+    waiting.sendInOrder { saved ->
+        val meta = bundle.conversationMeta[conversationId]
+        val draft = bundle.outboxDrafts[conversationId]?.firstOrNull { it.sequence == saved.sequence && it.isWaiting }
+        if (meta == null || draft == null || isConversationFenced(conversationId)) return@sendInOrder false
+        val tried = transmitImmutableDraft(meta, draft)
+        val reason = if (tried.delivery == BetaDeliveryStatus.QUARANTINED_REVOKED) "Authorization rejected while sending" else null
+        val message = bundle.appState.conversations.firstOrNull { it.id == conversationId }?.messages?.firstOrNull { it.eventIdHex == draft.eventIdHex }
+        if (message != null) {
+            updateDraftAndMessageOutcome(conversationId, draft.sequence, message, tried.delivery, tried.messageIdHex, reason, savedLater = true)
+        } else {
+            updateDraftStatusOnly(conversationId, draft.sequence, tried.delivery, tried.messageIdHex, reason, savedLater = true)
+        }
+        if (tried.delivery == BetaDeliveryStatus.SENT_TO_RELAY) anySent = true
+        tried.isNotEncrypted && holdUps.mayHold(draft.eventIdHex)
+    }
+    if (only == null) {
+        val shown = bundle.withWaitingShown(conversationId)
+        if (shown != bundle) commitBundle(shown)
+    }
+    saveOutcomes()
+    return anySent
+}
+
+/** What came of trying to send one event. */
+internal class SendTry(val delivery: BetaDeliveryStatus, val messageIdHex: String?) {
+    /** What is sent now would arrive before it. Once it is encrypted, the SDK keeps the order. */
+    val isNotEncrypted get() = delivery == BetaDeliveryStatus.QUEUED_OFFLINE && messageIdHex == null
+}
+
+/** One that never works, whatever the reason, must not hold up a chat for good. */
+internal class HoldUps(private val mostTries: Int = 10) {
+    private val tries = HashMap<String, Int>()
+    fun mayHold(eventIdHex: String): Boolean = tries.merge(eventIdHex, 1, Int::plus)!! <= mostTries
+    fun clear() = tries.clear()
+}
+
+/** [send] says whether the ones behind it have to wait. */
+internal suspend fun List<PersistedOutboxDraft>.sendInOrder(send: suspend (PersistedOutboxDraft) -> Boolean) {
+    for (draft in sortedBy { it.sequence }) if (send(draft)) return
+}
+
+/** A message that has to wait says so, instead of seeming to be on its way. */
+internal fun PersistedBetaBundle.withWaitingShown(conversationId: String): PersistedBetaBundle {
+    val waiting = outboxDrafts[conversationId].orEmpty().filter { it.isWaiting }.mapTo(HashSet()) { it.eventIdHex }
+    fun isShownAsSending(message: BetaMessage) = message.delivery == BetaDeliveryStatus.SENDING && message.eventIdHex in waiting
+    if (appState.conversations.none { it.id == conversationId && it.messages.any(::isShownAsSending) }) return this
+    return copy(appState = appState.copy(conversations = appState.conversations.map { chat ->
+        if (chat.id != conversationId) chat
+        else chat.copy(messages = chat.messages.map { if (isShownAsSending(it)) it.copy(delivery = BetaDeliveryStatus.QUEUED_OFFLINE) else it })
+    }))
+}
+
+/** These are worth nothing once a long queue is through, and their order doesn't matter. */
+private val HaydnEvent.isForCall: Boolean
+    get() = when (val k = kind) {
+        is EventKind.CallOffer, is EventKind.CallAnswer, is EventKind.CallIce, is EventKind.CallEnd -> true
+        is EventKind.GroupSync -> k.action == "call"
+        else -> false
+    }
 
 internal suspend fun AndroidHaydnBetaController.enqueueAndTransmitControlEvent(
     meta: ConversationCryptoMeta,
@@ -413,19 +412,13 @@ internal suspend fun AndroidHaydnBetaController.enqueueAndTransmitControlEvent(
         ),
     )
     if (now && nextMeta.enrollmentComplete && !isConversationFenced(freshMeta.groupIdHex)) {
-        val (delivery, msgId) = transmitImmutableDraft(nextMeta, draft)
-        if (delivery == BetaDeliveryStatus.QUARANTINED_REVOKED) {
-            liveFencedConversations.add(freshMeta.groupIdHex)
+        sendWaiting(freshMeta.groupIdHex, only = seq.takeIf { event.isForCall })
+        val delivery = when (bundle.outboxDrafts[freshMeta.groupIdHex]?.firstOrNull { it.sequence == seq }?.status) {
+            "uploaded" -> BetaDeliveryStatus.SENT_TO_RELAY
+            "quarantined" -> BetaDeliveryStatus.QUARANTINED_REVOKED
+            "abandoned" -> BetaDeliveryStatus.FAILED
+            else -> BetaDeliveryStatus.QUEUED_OFFLINE
         }
-        updateDraftStatusOnly(
-            conversationId = freshMeta.groupIdHex,
-            sequence = seq,
-            delivery = delivery,
-            msgIdHex = msgId,
-            fenceReason = if (delivery == BetaDeliveryStatus.QUARANTINED_REVOKED) {
-                "Authorization rejected on control event"
-            } else null,
-        )
         if (delivery == BetaDeliveryStatus.SENT_TO_RELAY) {
             runCatching { retireResolvedPrefixIfNeeded(freshMeta.groupIdHex, forceIfAny = false) }
                 .onFailure {
@@ -463,30 +456,8 @@ internal suspend fun AndroidHaydnBetaController.reconcileOutboxDrafts(meta: Conv
     }.isSuccess
     if (!freshOk) return false
 
-    val currentMeta = bundle.conversationMeta[meta.groupIdHex] ?: meta
     if (isConversationFenced(meta.groupIdHex)) return false
-    for (draft in drafts.sortedBy { it.sequence }) {
-        if (draft.status == "queued" || draft.status == "prepared") {
-            val (delivery, msgId) = transmitImmutableDraft(currentMeta, draft)
-            val isRevoked = delivery == BetaDeliveryStatus.QUARANTINED_REVOKED
-            if (isRevoked) liveFencedConversations.add(meta.groupIdHex)
-            val existingMsg = bundle.appState.conversations
-                .firstOrNull { it.id == meta.groupIdHex }
-                ?.messages
-                ?.firstOrNull { it.eventIdHex == draft.eventIdHex }
-            val reason = if (isRevoked) "Authorization rejected during retry" else null
-            if (existingMsg != null) {
-                updateDraftAndMessageOutcome(meta.groupIdHex, draft.sequence, existingMsg, delivery, msgId, reason, savedLater = true)
-            } else {
-                updateDraftStatusOnly(meta.groupIdHex, draft.sequence, delivery, msgId, reason, savedLater = true)
-            }
-            if (isRevoked) {
-                return false
-            }
-        }
-    }
-
-    saveOutcomes()
+    sendWaiting(meta.groupIdHex)
     // Audit R8-H02: retire contiguous resolved prefix during normal reconciliation (propagating errors!)
     retireResolvedPrefixIfNeeded(meta.groupIdHex, forceIfAny = false)
     // Fetching also sends what still waits, so it must not run over anything that is quarantined.
@@ -639,17 +610,20 @@ private fun AndroidHaydnBetaController.logSendFailure(sequence: Long, error: Thr
 internal suspend fun AndroidHaydnBetaController.transmitImmutableDraft(
     meta: ConversationCryptoMeta,
     draft: PersistedOutboxDraft,
-): Pair<BetaDeliveryStatus, String?> {
+): SendTry {
+    fun failed(code: String) =
+        if (code == "unauthorized" || code == "conflict") SendTry(BetaDeliveryStatus.QUARANTINED_REVOKED, draft.coppiceMessageIdHex)
+        else SendTry(BetaDeliveryStatus.QUEUED_OFFLINE, draft.coppiceMessageIdHex)
     if (isConversationFenced(meta.groupIdHex)) {
-        return BetaDeliveryStatus.QUARANTINED_REVOKED to draft.coppiceMessageIdHex
+        return SendTry(BetaDeliveryStatus.QUARANTINED_REVOKED, draft.coppiceMessageIdHex)
     }
     // The chat may be archived on the disk already.
-    if (stateStore.needsReload) return BetaDeliveryStatus.QUEUED_OFFLINE to draft.coppiceMessageIdHex
-    val myStmt = bundle.myLatestStatementJson ?: return BetaDeliveryStatus.QUEUED_OFFLINE to null
+    if (stateStore.needsReload) return SendTry(BetaDeliveryStatus.QUEUED_OFFLINE, draft.coppiceMessageIdHex)
+    val myStmt = bundle.myLatestStatementJson ?: return SendTry(BetaDeliveryStatus.QUEUED_OFFLINE, null)
     val peerStmt = bundle.peerStatementsJson[meta.peerAccountIdHex]
-        ?: return BetaDeliveryStatus.QUEUED_OFFLINE to null
+        ?: return SendTry(BetaDeliveryStatus.QUEUED_OFFLINE, null)
     if (meta.myOfferHex.isEmpty() || meta.peerOfferHex.isEmpty()) {
-        return BetaDeliveryStatus.QUEUED_OFFLINE to null
+        return SendTry(BetaDeliveryStatus.QUEUED_OFFLINE, null)
     }
 
     val exactEventBytes = Base64.decode(draft.eventBytesB64, Base64.DEFAULT)
@@ -724,30 +698,22 @@ internal suspend fun AndroidHaydnBetaController.transmitImmutableDraft(
             }
         }
         // Never sent, and never will be.
-        if (reply == null) return BetaDeliveryStatus.FAILED to null
+        if (reply == null) return SendTry(BetaDeliveryStatus.FAILED, null)
         val op = reply.getJSONObject("operation")
         val msgId = if (op.isNull("message_id")) null else op.optString("message_id", "").ifEmpty { null }
         val pending = op.optBoolean("upload_pending", true)
         val status = if (!pending) BetaDeliveryStatus.SENT_TO_RELAY else BetaDeliveryStatus.QUEUED_OFFLINE
         if (!pending) wakePeer(meta, exactEventBytes)
-        status to msgId
+        SendTry(status, msgId)
     } catch (cf: CoppiceFailure) {
         logSendFailure(draft.sequence, cf)
-        if (cf.code == "unauthorized" || cf.code == "conflict") {
-            BetaDeliveryStatus.QUARANTINED_REVOKED to draft.coppiceMessageIdHex
-        } else {
-            BetaDeliveryStatus.QUEUED_OFFLINE to draft.coppiceMessageIdHex
-        }
+        failed(cf.code)
     } catch (ce: CoppiceCommandError) {
         logSendFailure(draft.sequence, ce)
-        if (ce.code == "unauthorized" || ce.code == "conflict") {
-            BetaDeliveryStatus.QUARANTINED_REVOKED to draft.coppiceMessageIdHex
-        } else {
-            BetaDeliveryStatus.QUEUED_OFFLINE to draft.coppiceMessageIdHex
-        }
+        failed(ce.code)
     } catch (t: Throwable) {
         logSendFailure(draft.sequence, t)
-        BetaDeliveryStatus.QUEUED_OFFLINE to draft.coppiceMessageIdHex
+        SendTry(BetaDeliveryStatus.QUEUED_OFFLINE, draft.coppiceMessageIdHex)
     } finally {
         // Audit M-02 / R3-M02: persist cleared pendingEndpointStatements IMMEDIATELY once observed
         // (even if sendCmd threw a transient network error) so older revisions are NEVER replayed!

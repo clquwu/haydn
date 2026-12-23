@@ -28,18 +28,30 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
 import chat.haydn.shared.HaydnAppState
 import chat.haydn.shared.HaydnBetaController
 import chat.haydn.shared.HaydnKeyBackup
 import chat.haydn.shared.MessageBackupResult
 import java.text.DateFormat
 import java.util.Date
-import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 
+/** The encrypted file while the user chooses a place for it. It outlives the lock screen and a turned phone, but not the app. */
+internal class KeyBackupExport : ViewModel() {
+    var json: String? = null
+}
+
+/** Runs [clear] when the form closes, and when the app comes back after as long as the app lock allows. Until then, people can paste from other apps. */
+@Composable
+internal fun ClearSecrets(clear: () -> Unit) {
+    DisposableEffect((LocalActivity.current as MainActivity).authSession.generation) { onDispose(clear) }
+}
+
 internal class KeyBackupDocument(
-    val pending: Boolean,
     val save: EditorAction,
     val create: (String) -> Unit,
 )
@@ -48,40 +60,34 @@ internal class KeyBackupDocument(
 // Only the encrypted file and its result handler need to outlive the editor.
 @Composable
 internal fun rememberKeyBackupDocument(): KeyBackupDocument {
-    val context = LocalContext.current
+    val context = LocalContext.current.applicationContext
     val save = rememberEditorAction()
-    var pendingExport by remember { mutableStateOf<String?>(null) }
-    DisposableEffect(Unit) { onDispose { pendingExport = null } }
+    val export = (LocalActivity.current as MainActivity).keyBackupExport
 
     // Register outside the expandable content so a picker return after recreation gets feedback.
     val createDocument = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
-        val json = pendingExport
-        pendingExport = null
+        val json = export.json
+        export.json = null
         if (uri == null) return@rememberLauncherForActivityResult
-        if (json == null) {
-            Toast.makeText(context, "Backup interrupted. Export again to save a new file.", Toast.LENGTH_LONG).show()
-            return@rememberLauncherForActivityResult
-        }
-        val failure = "Couldn’t save the file. Try another location."
-        save.run("Saving backup…", failure) {
+        // Not in this screen's scope, because the lock screen may take over in a moment.
+        val saving = export.viewModelScope.async {
             try {
-                writeBackupDocument(context, uri, json)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                Toast.makeText(context, failure, Toast.LENGTH_LONG).show()
+                saveBackupDocument(context, uri, json)
+            } catch (e: BackupFileError) {
+                Toast.makeText(context, e.userMessage, Toast.LENGTH_LONG).show()
                 throw e
             }
             Toast.makeText(context, "Key backup saved.", Toast.LENGTH_SHORT).show()
             "Key backup saved."
         }
+        save.run("Saving backup…", "Couldn’t save the file. Try another location.") { saving.await() }
     }
-    return KeyBackupDocument(pendingExport != null, save) { json ->
-        pendingExport = json
+    return KeyBackupDocument(save) { json ->
+        export.json = json
         try {
             createDocument.launch("haydn-account.haydn-backup")
         } catch (e: Exception) {
-            pendingExport = null
+            export.json = null
             throw BackupFileError("Couldn’t open the file picker. Try again.")
         }
     }
@@ -115,7 +121,7 @@ internal fun KeyBackupEditor(
     if (state.realCoppiceEncryptionActive) SheetHint("Encrypted on this phone with Argon2id. Your password is never sent anywhere.")
     KeyBackupForm(
         state.wordsSaved,
-        enabled = !export.busy && !document.pending && !document.save.busy,
+        enabled = !export.busy && !document.save.busy,
         onEdit = { export.clear(); document.save.clear() },
     ) { password, words ->
         export.run("Preparing backup…", "Couldn’t prepare the backup. Check your 24 words and try again.") {
@@ -147,12 +153,10 @@ private fun KeyBackupForm(
     var password by remember { mutableStateOf("") }
     var confirmation by remember { mutableStateOf("") }
     val words = remember { TextFieldState() }
-    DisposableEffect(Unit) {
-        onDispose {
-            password = ""
-            confirmation = ""
-            words.clearText()
-        }
+    ClearSecrets {
+        password = ""
+        confirmation = ""
+        words.clearText()
     }
     val minimum = HaydnKeyBackup.MIN_PASSPHRASE_LENGTH
     val mismatch = !password.startsWith(confirmation)

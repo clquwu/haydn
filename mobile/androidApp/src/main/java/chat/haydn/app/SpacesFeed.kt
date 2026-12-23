@@ -62,7 +62,7 @@ internal fun rememberSpacesFeed(
     }
     val events = remember(recent, hosted) { space?.hostedEvents(cid, recent).orEmpty() }
     val waiting = space?.waitingPosts.orEmpty()
-    val messages = remember(events, waiting, space?.manifest, vault, query, page) {
+    val messages = remember(events, waiting, space?.manifest, vault, query, page, me, myName) {
         when {
             vault != null -> vault.vaultMessages(query)
             !hosted -> emptyList()

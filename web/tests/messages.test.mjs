@@ -105,6 +105,22 @@ test('a message is only deleted once the store has done it, and nothing is compa
   assert.deepEqual(store.kept.map((m) => m.id), ['n']);
 });
 
+test('the page is told when messages come back that could not be read at first', async () => {
+  const store = new Store();
+  store.kept = [{ id: 'm', chat: 'a', text: 'hi', at: 5, state: 'failed' }];
+  const { load } = store;
+  const outbox = new Outbox();
+  const shown = [];
+  const keeper = new Keeper(outbox, store, () => shown.push(outbox.of('a').map((m) => m.status)));
+  store.load = async () => { throw new Error('storage'); };
+  await keeper.keep();
+  assert.deepEqual(shown, []);
+  store.load = load;
+  await keeper.keep();
+  await keeper.keep();
+  assert.deepEqual(shown, [['Not sent']]);
+});
+
 test('a message is only taken once it is saved, and saved ones survive a store that fails', async () => {
   const store = new Store();
   store.kept = [{ id: 'm', chat: 'a', text: 'hi', at: 5, state: 'waiting' }];
@@ -134,7 +150,8 @@ test('a message is only taken once it is saved, and saved ones survive a store t
 
 /** An outbox whose requests end when the test says so. */
 function sending(t) {
-  t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 });
+  let now = 1_000;
+  t.mock.method(performance, 'now', () => now);
   const outbox = new Outbox();
   const open = new Map();
   const asked = [];
@@ -145,7 +162,7 @@ function sending(t) {
   });
   const sender = new Sender(outbox, post, () => {});
   const end = async (id, error) => { open.get(id)(error); await new Promise(setImmediate); };
-  const later = (ms) => { t.mock.timers.tick(ms); sender.run(); };
+  const later = (ms) => { now += ms; sender.run(); };
   return { outbox, sender, asked, end, later };
 }
 

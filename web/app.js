@@ -13,7 +13,7 @@ const outbox = new Outbox();
 const keeper = new Keeper(outbox, {
   load: () => loadWaiting(channel.link),
   save: async (messages) => { if (!channel.stopped) await saveWaiting(channel.link, messages); },
-});
+}, () => drawMessages());
 const sender = new Sender(outbox, async (message) => {
   await channel.post('send', message);
   channel.wake();
@@ -174,7 +174,10 @@ function onUpdate(update) {
 async function forget(goodbye) {
   channel.stop();
   $('app').hidden = true;
-  const [, erased] = await Promise.allSettled([goodbye && channel.post('bye', {}, 3_000), eraseLink()]);
+  const [, erased] = await Promise.allSettled([
+    goodbye && channel.post('bye', {}, 3_000),
+    navigator.locks.request('haydn-linking', () => eraseLink(channel.link)),
+  ]);
   if (erased.status === 'fulfilled') {
     otherTabs.postMessage('changed');
     return location.reload();
@@ -241,7 +244,7 @@ $('linkForm').addEventListener('submit', async (event) => {
   const button = $('linkButton');
   button.disabled = true;
   $('linkStatus').textContent = 'Getting ready…';
-  // Each try makes a device key. Another tab must not delete one that is about to be used.
+  // Each try makes a device key. Another tab must not delete one that is about to be used, so deleting takes this lock too.
   await navigator.locks.request('haydn-linking', { ifAvailable: true }, async (lock) => {
     if (lock) await linkPhone();
     else $('linkStatus').textContent = 'Another tab is linking this browser. Go on there, or close it.';
@@ -315,7 +318,7 @@ $('forgetDialog').addEventListener('close', () => {
 });
 
 try {
-  await finishErasing();
+  await navigator.locks.request('haydn-linking', { ifAvailable: true }, (lock) => lock && finishErasing());
   const link = await loadLink();
   if (link) start(link);
   else $('link').hidden = false;

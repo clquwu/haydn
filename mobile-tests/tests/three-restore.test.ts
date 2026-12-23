@@ -83,6 +83,7 @@ test('a chat goes on after the server was restored from a backup', async ({ phon
   await send(alice, 'After the backup');
   await expect(text(bob, 'After the backup')).toHaveCount(1);
   await createAccount(carol, 'Carol', undefined, ADDRESS);
+  // Within the hour this only saves what was deleted, so the restore still gets accounts and chats from before.
   run('backup', '--data-dir', data, '--once');
 
   await stop();

@@ -2,6 +2,10 @@ package chat.haydn.shared
 
 import java.io.IOException
 import java.security.MessageDigest
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 
 /** Where to look for wake-ups, by relay. Read while the phone is unlocked and kept in memory only. */
@@ -46,21 +50,43 @@ suspend fun AndroidHaydnBetaController.wakeChannels(): WakeChannels = serialized
 }
 
 /**
+ * [ask]s [server] about [channels], and the [second] servers of those that got no answer. A server that is down doesn't
+ * cost the answers of the others. Fails if none answers.
+ */
+internal suspend fun askForWake(
+    server: String, channels: List<String>, second: Map<String, String>, ask: suspend (String, List<String>) -> WakeReport,
+): List<WakeAnswer> {
+    val errors = java.util.concurrent.ConcurrentLinkedQueue<Exception>()
+    suspend fun askAll(questions: Map<String, List<String>>) = coroutineScope {
+        questions.flatMap { (at, those) -> those.chunked(WakeWatch.MOST_CHANNELS).map { at to it } }.map { (at, some) ->
+            async {
+                try {
+                    WakeAnswer(at, some, ask(at, some))
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    errors += e
+                    null
+                }
+            }
+        }.awaitAll().filterNotNull()
+    }
+    val first = askAll(mapOf(server to channels))
+    val answered = first.flatMapTo(HashSet()) { it.channels }
+    val answers = first + askAll(channels.filter { it !in answered && it in second }.groupBy { second.getValue(it) })
+    if (answers.isEmpty()) errors.peek()?.let { throw it }
+    return answers
+}
+
+/**
  * Asks one relay what happened on [channels], and ends a call that the other phone ended according to the answer. Needs no
  * key, so it also works while the phone is locked.
  */
 suspend fun AndroidHaydnBetaController.checkWake(relayUrl: String, channels: List<String>): List<WakeAnswer> {
     val relay = relayClient()
-    suspend fun ask(server: String, those: List<String>) = those.chunked(WakeWatch.MOST_CHANNELS).map { WakeAnswer(server, it, relay.checkWake(it, server)) }
     val call = activeCall.value
     val callAgeMs = call.began?.elapsedNow()?.inWholeMilliseconds
-    val answers = try {
-        ask(relayUrl, channels)
-    } catch (e: IOException) {
-        val seconds = channels.mapNotNull { channel -> secondWakeServers[channel]?.let { it to channel } }.groupBy({ it.first }, { it.second })
-        if (seconds.isEmpty()) throw e
-        seconds.flatMap { (second, those) -> ask(second, those) }
-    }
+    val answers = askForWake(relayUrl, channels, secondWakeServers) { server, those -> relay.checkWake(those, server) }
     if (callAgeMs != null) endIfOtherHungUp(call, callAgeMs, answers)
     return answers
 }

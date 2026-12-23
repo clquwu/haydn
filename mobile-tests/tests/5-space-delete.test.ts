@@ -15,7 +15,8 @@ const stored = (hub: 'space' | 'space2', id: string, message: string) =>
   spawnSync('grep', ['-rq', message, folder(hub, id)]).status === 0;
 
 test.describe.configure({ mode: 'serial' });
-test.afterAll(() => { for (const name of ['space', 'space2']) servers('resume', name); });
+// Also starts one that a test had stopped or paused.
+test.afterAll(() => servers('servers'));
 
 /** Taps something in the open sheet that may be below the visible part. */
 async function tap(phone: Phone, label: string, last = false) {
@@ -133,16 +134,18 @@ test('a hub that is away deletes the Space once it is back', async ({ phones: { 
   await addSecondHub(alice);
   await expect.poll(() => existsSync(folder('space2', second.id)), { timeout: 80_000 }).toBe(true);
   await closeSheet(alice);
-  servers('pause', 'space2');
+  // Not paused: it would carry out what it was sent meanwhile, and nobody would see whether the app asks again.
+  servers('stop', 'space2');
   await alice.screen.getByLabel('Space info and members').first().tap();
   await confirm(alice, 'Delete Space');
   await expect(text(alice, `“Away ${tag}” was deleted`)).toBeVisible({ timeout: 90_000 });
   await expect(text(alice, /haven’t confirmed it yet/)).toBeVisible();
   await expect(text(alice, new RegExp(SECOND))).toBeVisible();
   await text(alice, 'OK').tap();
-  servers('resume', 'space2');
-  // The app asks again every half hour, and soon after a start.
   adb(alice, 'shell', 'am', 'force-stop', APP);
+  servers('servers');
+  expect(existsSync(folder('space2', second.id))).toBe(true);
+  // The app asks again every half hour, and soon after a start.
   await alice.launchApp(APP);
   await expect(alice.screen.getByLabel('New chat').or(text(alice, 'Spaces')).first()).toBeVisible();
   await expect.poll(() => existsSync(folder('space2', second.id)), { timeout: 100_000 }).toBe(false);

@@ -25,6 +25,14 @@ async function sealed(link, update) {
   return Buffer.concat([iv, new Uint8Array(body)]).toString('base64');
 }
 
+/** Time only goes on with `t.mock.timers.tick`. Returns a function that sets the computer's clock by so many ms, as a person can. */
+function mockClock(t, now) {
+  t.mock.timers.enable({ apis: ['Date'], now });
+  let set = 0;
+  t.mock.method(performance, 'now', () => Date.now() - set);
+  return (ms) => { set += ms; t.mock.timers.setTime(Date.now() + ms); };
+}
+
 test('broken links are explained', () => {
   const link = `haydn://link/${'a'.repeat(32)}?r=https%3A%2F%2Frelay.example#k=${'b'.repeat(64)}&a=${'c'.repeat(64)}`;
   assert.equal(parseLink(` ${link}\n`).relay, 'https://relay.example');
@@ -100,7 +108,7 @@ test('the phone’s clock counts, and a goodbye counts at any time', async () =>
   let channel;
   await new Promise((removed) => {
     channel = new PhoneChannel(link, { onUpdate: (update) => seen.push(update.type), onPhone: () => {}, onRemoved: removed });
-    channel.checked = Date.now();
+    channel.checked = performance.now();
     globalThis.fetch = async (url) => {
       if (!url.includes('/browser?')) return new Response(null, { status: 201 });
       const updates = ++polls === 1
@@ -115,7 +123,7 @@ test('the phone’s clock counts, and a goodbye counts at any time', async () =>
 });
 
 test('an update that waited does not turn the phone’s clock back', async (t) => {
-  t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 });
+  mockClock(t, 1_000_000);
   globalThis.fetch = async () => new Response(null, { status: 201 });
   const channel = new PhoneChannel(await newLink(), {});
   const ahead = () => channel.now() - Date.now();
@@ -132,11 +140,43 @@ test('an update that waited does not turn the phone’s clock back', async (t) =
   assert.equal(ahead(), 1_000);
 });
 
+test('a computer clock that is set back stops neither the channel nor the clean-up', async (t) => {
+  const setClock = mockClock(t, 1_000_000_000);
+  const reports = [];
+  const pings = [];
+  const link = await newLink();
+  const channel = new PhoneChannel(link, { onUpdate: () => {}, onPhone: (reachable) => reports.push(reachable), onRemoved: () => {} });
+  channel.checked = Infinity;
+  let answers = true;
+  let n = 0;
+  globalThis.fetch = async (url) => {
+    if (!url.includes('/browser?')) { pings.push(performance.now()); return new Response(null, { status: 201 }); }
+    // The phone's clock doesn't change.
+    return Response.json(answers ? [{ seq: ++n, data: await sealed(link, { type: 'pong', epoch: channel.epoch, n, now: performance.now() }) }] : []);
+  };
+  const run = async (ms) => {
+    const end = performance.now() + ms;
+    channel.stopped = false;
+    channel.pause = async (pause) => { t.mock.timers.tick(pause); if (performance.now() >= end) channel.stop(); };
+    await channel.run();
+  };
+  await run(5_000);
+  setClock(-3_600_000);
+  answers = false;
+  pings.length = 0;
+  await run(40_000);
+  assert.ok(pings.length >= 3, 'it still asks the phone');
+  assert.equal(reports.at(-1), false, 'and notices that it is gone');
+  answers = true;
+  await run(5_000);
+  assert.equal(channel.now(), performance.now(), 'the phone’s time is known again');
+});
+
 test('a phone that never answers is reported soon, even if the server works', async (t) => {
-  t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 });
+  mockClock(t, 1_000_000);
   const reports = [];
   const channel = new PhoneChannel(await newLink(), { onUpdate: () => {}, onPhone: (reachable) => reports.push([Date.now() - 1_000_000, reachable]), onRemoved: () => {} });
-  channel.checked = Date.now();
+  channel.checked = performance.now();
   globalThis.fetch = async (url) => (url.includes('/browser?') ? Response.json([]) : new Response(null, { status: 201 }));
   channel.pause = async () => {
     t.mock.timers.tick(1_000);
@@ -147,7 +187,7 @@ test('a phone that never answers is reported soon, even if the server works', as
 });
 
 test('unlinking says so when the link can’t be deleted', async (t) => {
-  const transaction = { error: new Error('storage'), objectStore: () => ({ clear: () => ({}), put: () => { queueMicrotask(() => transaction.onabort()); return {}; } }) };
+  const transaction = { error: new Error('storage'), objectStore: () => ({ get: () => { queueMicrotask(() => transaction.onabort()); return {}; } }) };
   globalThis.indexedDB = { open: () => {
     const request = { result: { transaction: () => transaction, close: () => {} } };
     queueMicrotask(() => request.onsuccess());
@@ -226,6 +266,8 @@ test('unlinking only succeeds once the device key is gone, and goes on after a r
   databases.add('coppice-keyring');
   await saveLink(await newLink());
   await finishErasing();
+  await eraseLink({ token: 'of the link before' });
+  assert.ok(await loadLink(), 'a tab with an old link leaves the new one alone');
   assert.ok(databases.has('coppice-keyring'), 'the key of a new link stays');
 });
 
@@ -287,7 +329,7 @@ test('a browser linked by an older version keeps what it says it saved', async (
 });
 
 test('a quiet page asks less often, and at once when somebody uses it', async (t) => {
-  t.mock.timers.enable({ apis: ['Date'], now: 1_000_000_000 });
+  mockClock(t, 1_000_000_000);
   let hidden = false;
   let polls = 0;
   const link = await newLink();

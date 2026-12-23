@@ -12,7 +12,7 @@ async function scrollTo(phone: Phone, label: string | RegExp) {
 }
 
 test('an account can be moved with a backup file, and its messages come back', async ({ phones: { bob } }) => {
-  test.setTimeout(180_000);
+  test.setTimeout(240_000);
   const backups = () => adb(bob, 'shell', 'ls /sdcard/Download').split('\n').map((name) => name.trim()).filter((name) => name.startsWith('haydn-account'));
   const before = backups();
   await openTab(bob, 'You');
@@ -45,6 +45,19 @@ test('an account can be moved with a backup file, and its messages come back', a
   await fill(field(bob, 0), 'Bob');
   await bob.screen.keyboard.hide();
   await text(bob, 'Restore with 24 words or a backup file').tap();
+  // Typed words stay for a look into another app, but not for whoever finds the phone later.
+  const words = 'abandon ability able';
+  await scrollTo(bob, /^24 recovery words/);
+  await fill(bob.screen.getByRole('textfield').last(), words);
+  await bob.screen.keyboard.hide();
+  for (const [away, stays] of [[3_000, true], [32_000, false]] as const) {
+    await bob.screen.pressButton('HOME');
+    await new Promise((done) => setTimeout(done, away));
+    await bob.launchApp(APP);
+    await expect(text(bob, /^24 recovery words/)).toBeVisible();
+    expect(await text(bob, words).isVisible()).toBe(stays);
+  }
+  await bob.screen.swipe('down');
   await (await scrollTo(bob, 'Import .haydn-backup file')).tap();
   await text(bob, name).last().tap();
   await expect(text(bob, 'Unlock backup')).toBeVisible();

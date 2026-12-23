@@ -2,6 +2,7 @@ import { expect, test, type Phone } from './support/phones';
 import { adb, openChannel, openTab, send, text } from './support/haydn';
 
 // Needs the Space from 4-groups-spaces.test.ts, which Alice owns and Bob has joined.
+const SCREEN_BOTTOM = 2200;
 const tag = Date.now().toString(36).slice(-4);
 
 async function tap(phone: Phone, label: string | RegExp, last = false) {
@@ -9,6 +10,9 @@ async function tap(phone: Phone, label: string | RegExp, last = false) {
   if (last) await expect(text(phone, 'Cancel')).toBeVisible();
   const found = last ? text(phone, label).last() : text(phone, label).first();
   await found.scrollIntoViewIfNeeded();
+  // A tap on the last strip of the screen goes to Android's own bar.
+  const box = await found.boundingBox();
+  if (box && box.y + box.height > SCREEN_BOTTOM) await phone.screen.swipe('up');
   await found.tap();
 }
 

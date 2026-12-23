@@ -12,6 +12,7 @@ object HaydnErrorCopy {
     internal const val DEVICE_REMOVED = "This phone lost access to your account. Restore it again with your 24 recovery words."
     internal const val ALREADY_OPEN = "A Haydn account is already open on this phone."
     internal const val STILL_OPENING = "Haydn is still opening. Wait a moment and try again."
+    internal const val STILL_ERASING = "The old account isn’t fully erased yet. Close Haydn and open it again."
     internal const val CHECK_WORDS = "Check the spelling and order of all 24 recovery words."
     internal const val OTHER_ACCOUNT = "Another account is still being restored. Enter that account’s 24 recovery words."
     internal const val CONFLICTING_RECORDS = "The servers disagree about your account. Haydn stopped setup to protect your account."
@@ -23,7 +24,7 @@ object HaydnErrorCopy {
 
     fun account(error: Throwable, restoring: Boolean): String = when (val message = error.message) {
         SERVER_ADDRESS, SETUP_PENDING, ACCOUNT_UNAVAILABLE, ACCOUNT_NOT_ON_SERVERS, RESTORED_ELSEWHERE, DEVICE_REMOVED,
-        ALREADY_OPEN, STILL_OPENING, CHECK_WORDS, ACCOUNT_DELETED, OTHER_ACCOUNT, CONFLICTING_RECORDS, CHECK_CONNECTION,
+        ALREADY_OPEN, STILL_OPENING, STILL_ERASING, CHECK_WORDS, ACCOUNT_DELETED, OTHER_ACCOUNT, CONFLICTING_RECORDS, CHECK_CONNECTION,
         HandlePolicy.FORMAT_ERROR, "Enter a display name", "Enter a shorter display name" -> message
         else -> if (restoring) {
             "Couldn’t finish restoring your account. Check your connection and try again."

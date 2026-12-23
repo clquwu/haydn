@@ -325,6 +325,36 @@ class MessageBackupTest {
         assertEquals(setOf(B), phone.bundle.backupCopies.keys)
     }
 
+    /** A disk problem on A: its list is still there, but not everything on it. */
+    @Test
+    fun aBackupByHandFindsAndRepairsWhatAServerLost() {
+        val phone = phone(A, B)
+        repeat(10) { phone.write(big("m$it", it.toLong())) }
+        phone.sync()
+        val lost = phone.bundle.archivedChunkRefs.first().objectIdHex
+        a.chunks.remove(lost)
+        phone.sync()
+        assertEquals(10, restorable(a).size)
+    }
+
+    @Test
+    fun aServerIsOnlyLeftOnceTheOthersReallyHaveEverything() {
+        val phone = phone(A, B)
+        repeat(10) { phone.write(big("m$it", it.toLong())) }
+        phone.sync()
+        a.chunks.remove(phone.bundle.archivedChunkRefs.last().objectIdHex)
+        phone.memory = BackupMemory()
+        phone.use(A)
+        phone.commitBundle(phone.bundle.withServersLeavingBackup(listOf(B), gone = emptySet(), nowMs = PlatformCrypto.nowEpochMillis()))
+        repeat(2) {
+            phone.sync(now = false)
+            assertEquals(10, b.chunks.size, "A isn't fully checked yet")
+        }
+        repeat(4) { phone.sync(now = false) }
+        assertEquals(10, restorable(a).size)
+        assertTrue(b.chunks.isEmpty() && b.list == null)
+    }
+
     @Test
     fun messagesAreUploadedAgainWhenTheOldServerIsGone() {
         val phone = phone(A)
@@ -1185,14 +1215,13 @@ class MessageBackupTest {
         assertEquals(chats.toSet(), restorableMessages(a).map { it.conversationId }.toSet())
     }
 
-    /** Written out, each of these characters takes six. */
     @Test
-    fun messagesTooLongForAChunkDoNotHoldUpTheOthers() {
+    fun theLongestMessagesFitIntoAChunk() {
         val phone = phone(A)
-        phone.write(*Array(12) { message("long $it", text = "\u0001".repeat(HaydnEvent.MAX_TEXT_BODY_BYTES), at = 1L + it) }, message("short", at = 99))
-        phone.sync(now = false)
-        phone.sync(now = false)
-        assertEquals(setOf("short"), restorable(a))
+        val half = HaydnEvent.MAX_TEXT_BODY_BYTES / 2
+        phone.write(message("quotes", text = "\"\n".repeat(half), at = 1), message("invisible", text = "\u0001".repeat(half) + "\"".repeat(half), at = 2))
+        repeat(3) { phone.sync(now = false) }
+        assertEquals(mapOf("quotes" to "\"\n".repeat(half), "invisible" to "\"".repeat(half)), restorableMessages(a).associate { it.eventIdHex to it.text })
         assertEquals(MessageBackupResult(0), phone.check())
     }
 

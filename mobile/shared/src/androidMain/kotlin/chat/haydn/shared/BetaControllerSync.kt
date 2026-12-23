@@ -42,7 +42,10 @@ private class SyncRound(
     val peerFresh: Map<String, Boolean>,
     /** The chats to look at, or null for all of them and the account itself. */
     val only: List<String>? = null,
-)
+) {
+    /** Chats where something could be left on the server. */
+    val unread = mutableSetOf<String>()
+}
 
 /**
  * A full sync takes many turns with the account, one per chat. Sending, answering and hanging up only ever wait for
@@ -53,6 +56,7 @@ private class SyncRound(
  */
 internal suspend fun AndroidHaydnBetaController.syncNowInternal(): Result<Unit> = syncMutex.withLock {
     if (state.value.accountDeletion != null) return@withLock Result.success(Unit)
+    val startedAtMs = android.os.SystemClock.elapsedRealtime()
     checkIfOtherHungUp()
     val (news, mail) = coroutineScope {
         val mail = async { runCatching { readLinkedBrowsers() }.getOrDefault(emptyMap()) }
@@ -60,17 +64,19 @@ internal suspend fun AndroidHaydnBetaController.syncNowInternal(): Result<Unit> 
     }
     val sync = serializedTx {
         changeMemory.last = news
-        runCatching { beginSync(news, mail) }
+        runCatching { beginSync(news, mail, startedAtMs) }
     }.getOrElse { return@withLock Result.failure(it) }
         ?: return@withLock Result.success(Unit)
     for (groupId in sync.only ?: serializedTx { bundle.conversationMeta.keys.toList() }) {
         serializedTx {
             if (bundle.appState.meAccountIdHex == sync.accountIdHex) {
+                sync.unread += groupId
                 val finished = syncChat(groupId, sync)
                 news?.chats?.get(groupId)?.let { mark -> changeMemory.watch.looked(groupId, mark, finished) }
             }
         }
     }
+    serializedTx { if (bundle.appState.meAccountIdHex == sync.accountIdHex) noteRead(startedAtMs, sync.unread) }
     for (step in finishingSteps) {
         serializedTx { if (bundle.appState.meAccountIdHex == sync.accountIdHex) runCatching { step(sync) } }
     }
@@ -80,8 +86,13 @@ internal suspend fun AndroidHaydnBetaController.syncNowInternal(): Result<Unit> 
     }
 }
 
+/** A locked phone only alerts what came after this. Chats that still have [unread] messages stay where they were. */
+private fun AndroidHaydnBetaController.noteRead(startedAtMs: Long, unread: Collection<String>) {
+    readUpTo = readUpTo.after(startedAtMs, unread.map { wakeChannel(it, bundle.appState.meAccountIdHex) })
+}
+
 /** Everything about the account itself. Null when that was all there was to do. */
-private suspend fun AndroidHaydnBetaController.beginSync(news: News?, mail: Map<String, BrowserMail>): SyncRound? {
+private suspend fun AndroidHaydnBetaController.beginSync(news: News?, mail: Map<String, BrowserMail>, startedAtMs: Long): SyncRound? {
     // A save was cut off, for example by locking the phone. Only the disk knows whether it went through.
     if (stateStore.needsReload) {
         reloadState()
@@ -101,6 +112,7 @@ private suspend fun AndroidHaydnBetaController.beginSync(news: News?, mail: Map<
     val chats = news?.let { chatsWithNews(it) }
     if (chats != null) {
         if (chats.isEmpty()) {
+            noteRead(startedAtMs, emptyList())
             showSynced(syncedLabel())
             return null
         }
@@ -132,6 +144,7 @@ private suspend fun AndroidHaydnBetaController.beginSync(news: News?, mail: Map<
     if (canUseActiveThreadFastPath) {
         val activeId = fgId!!
         val activeMeta = fgMeta!!
+        var read = false
         val fastRes = runCatching {
             val hasDrafts = bundle.outboxDrafts[activeId].orEmpty().isNotEmpty()
             val reconcileOk = if (hasDrafts) {
@@ -148,10 +161,11 @@ private suspend fun AndroidHaydnBetaController.beginSync(news: News?, mail: Map<
             }
             val afterReconcile = bundle.conversationMeta[activeId] ?: activeMeta
             if (!isConversationFenced(activeId)) {
-                pollConversationMessages(afterReconcile)
+                read = pollConversationMessages(afterReconcile)
             }
         }
         if (fastRes.isSuccess) {
+            noteRead(startedAtMs, if (read) bundle.conversationMeta.keys - activeId else bundle.conversationMeta.keys)
             return null
         }
         // On any failure (e.g. server went offline), fall through immediately to full syncNow()
@@ -381,7 +395,7 @@ private suspend fun AndroidHaydnBetaController.syncChat(groupId: String, sync: S
         val afterReconcile = bundle.conversationMeta[groupId] ?: latestMeta
         // Audit R4-H01 / R5-H09: NEVER invoke pollConversationMessages if reconcileOutboxDrafts failed or tripped fence!
         if (reconcileOk && !isConversationFenced(groupId)) {
-            runCatching { finished = pollConversationMessages(afterReconcile) }
+            runCatching { finished = pollConversationMessages(afterReconcile); if (finished) sync.unread -= groupId }
                 .onFailure { syncIssues += "checking for new messages" }
         }
     }

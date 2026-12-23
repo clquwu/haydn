@@ -453,6 +453,16 @@ class DirectorySyncTest {
         repaired.sync(force = false)
         assertEquals(all + "Ada 401", names(repaired))
 
+        // Another server still has that page of the list before.
+        val older = Phone(B)
+        val mixed = restored()
+        b.slots.clear()
+        older.knows((1..350).map { chat(it) })
+        older.sync()
+        b.slots -= head
+        assertTrue(page in b.slots)
+        assertTrue(mixed.read().lost, "part of an older list doesn't make it whole")
+
         val waited = restored()
         waited.commitBundle(waited.bundle.copy(directoryLostSinceMs = PlatformCrypto.nowEpochMillis() - 25 * 3_600_000L))
         assertTrue(waited.sync(force = false), "new contacts don't wait for ever")

@@ -814,7 +814,7 @@ class HaydnSharedTest {
         fun gifSubBlock(payload: ByteArray): ByteArray = byteArrayOf(payload.size.toByte()) + payload
         val netscapeBlock = byteArrayOf(0x21, 0xFF.toByte(), 0x0B) +
             "NETSCAPE2.0".encodeToByteArray() +
-            byteArrayOf(0x03, 0x01, 0x00, 0x00, 0x00)
+            byteArrayOf(0x03, 0x01, 0x07, 0x00) + gifSubBlock("SECRET-LOOP".encodeToByteArray()) + byteArrayOf(0x00)
         val xmpBlock = byteArrayOf(0x21, 0xFF.toByte(), 0x0B) +
             "XMP DataXMP".encodeToByteArray() +
             gifSubBlock("SECRET-XMP-GPS".encodeToByteArray()) + byteArrayOf(0x00)
@@ -831,7 +831,8 @@ class HaydnSharedTest {
         val strippedGif = ExifStripper.stripImageMetadata(dirtyGif, declaredMimeType = "image/gif", declaredFileName = "anim.gif")
         val strippedGifLatin = strippedGif.decodeToString()
         assertTrue(strippedGifLatin.startsWith("GIF89a"))
-        assertTrue(strippedGifLatin.contains("NETSCAPE2.0"))
+        assertEquals(gifHeaderAndLsd.toList() + netscapeBlock.take(18) + 0 + gceBlock.toList() + imgBlock.toList() + 0x3B, strippedGif.toList())
+        assertFalse(strippedGifLatin.contains("SECRET-LOOP"))
         assertTrue(strippedGif.any { (it.toInt() and 0xFF) == 0xF9 })
         assertTrue(strippedGif.any { (it.toInt() and 0xFF) == 0x2C })
         assertEquals(0x3B, strippedGif.last().toInt() and 0xFF)

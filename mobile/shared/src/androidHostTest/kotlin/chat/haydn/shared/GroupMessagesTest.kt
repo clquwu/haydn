@@ -17,8 +17,8 @@ class GroupMessagesTest {
         val known get() = GroupMessages(group, "me", messages)
 
         /** The ID the message has here. */
-        fun receive(id: String, sender: String): String? = known.newId(id, sender, names.getValue(sender))?.also { here ->
-            messages += BetaMessage(here, fromMe = false, senderName = names.getValue(sender), text = "from $sender", createdAtMs = 1, timeLabel = "")
+        fun receive(id: String, sender: String): String? = known.newId(id, sender)?.also { here ->
+            messages += BetaMessage(here, fromMe = false, senderName = names.getValue(sender), senderAccount = sender, text = "from $sender", createdAtMs = 1, timeLabel = "")
         }
         /** Whose message a reply or a reaction to [wire] belongs to. */
         fun meant(wire: Pair<String, String?>) = known.meant(wire.first, wire.second)?.let { id -> messages.single { it.eventIdHex == id }.text }
@@ -55,10 +55,14 @@ class GroupMessagesTest {
         assertEquals("vera", known.senderOf("x"))
         assertEquals("x", known.meant("x", "vera"))
         assertNull(known.meant("x", "mallory"))
-        assertNull(known.newId("x", "vera", "Bea"), "the same message once more")
-        assertEquals("x:mallory", known.newId("x", "mallory", "Vera"))
-        // An older version only kept the name.
-        assertEquals("mallory", GroupMessages(now, "me", listOf(message.copy(senderAccount = null))).senderOf("x"))
+        assertNull(known.newId("x", "vera"), "the same message once more")
+        assertEquals("x:mallory", known.newId("x", "mallory"))
+        // An older version only kept the name, and Mallory has that now.
+        val older = GroupMessages(now, "me", listOf(message.copy(senderAccount = null)))
+        assertEquals("x:mallory", older.newId("x", "mallory"), "both messages stay")
+        assertNull(older.senderOf("x"))
+        assertNull(older.meant("x", "mallory"))
+        assertEquals("x", older.meant("x", null))
     }
 
     @Test
@@ -78,7 +82,7 @@ class GroupMessagesTest {
         fun PersistedBetaBundle.receive(): PersistedBetaBundle {
             val cursor = 7L
             if (conversationMeta.getValue("vera").hasSavedForGroup(cursor)) return this
-            val id = GroupMessages(group, "me", appState.conversations.single().messages).newId("m1", "vera", "Vera") ?: return this
+            val id = GroupMessages(group, "me", appState.conversations.single().messages).newId("m1", "vera") ?: return this
             val saved = withIncomingMessage("g", message(1).copy(eventIdHex = id), open = false).withGroupReadTo("vera", cursor)
                 .withOlderMessagesInPages { _, messages -> "page ${pages.size}".also { pages[it] = messages } }
             return Json.decodeFromString(Json.encodeToString(saved))

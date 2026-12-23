@@ -72,6 +72,8 @@ internal suspend fun AndroidHaydnBetaController.completeOnboardingInternal(
         if (_state.value.storageInitState == StorageInitState.INITIALIZING) {
             error(HaydnErrorCopy.STILL_OPENING)
         }
+        // The next start would erase the new account too.
+        if (erasure.unfinished) error(HaydnErrorCopy.STILL_ERASING)
         val wasLockedOrCorrupted = _state.value.storageInitState == StorageInitState.LOCKED_OR_CORRUPTED
         // Audit H-07: block accidental destructive account replacement when storage is locked/corrupted
         if (wasLockedOrCorrupted &&

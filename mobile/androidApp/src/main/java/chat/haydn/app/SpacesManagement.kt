@@ -72,6 +72,7 @@ internal fun SpaceManagement(
     }
 }
 
+/** The phone only checks that a checkpoint is about these settings. Who signed it, and whether it was sent, is the hub's word. */
 internal fun SpaceAnchorStatusInfo.checkpointLabel(manifest: SpaceManifestInfo): String {
     val checkpoint = anchor
     if (!matchesCurrentManifest || spaceId != manifest.spaceId || currentManifestRevision != manifest.manifestRevision ||
@@ -80,9 +81,9 @@ internal fun SpaceAnchorStatusInfo.checkpointLabel(manifest: SpaceManifestInfo):
     ) return "Not anchored at current revision yet"
     val status = checkpoint.quilDispatchStatus
     return when {
-        status.startsWith("quil_broadcast_confirmed:") -> "Quilibrium broadcast confirmed"
-        status == "quil_frame_ready" -> "Quilibrium frame ready (rev $currentManifestRevision)"
-        else -> "Verified local checkpoint matching rev $currentManifestRevision"
+        status.startsWith("quil_broadcast_confirmed:") -> "Its server says: sent to Quilibrium"
+        status == "quil_frame_ready" -> "Its server says: ready for Quilibrium (rev $currentManifestRevision)"
+        else -> "Its server says: signed by an admin (rev $currentManifestRevision)"
     }
 }
 
@@ -107,7 +108,7 @@ private fun SpaceAnchor(space: BetaSpace, controller: HaydnBetaController, actio
             SheetHint("Could not check the current anchor.")
             val saved = space.latestAnchor
             if (saved != null && SpaceManifestVerifier.verifyAnchor(saved, manifest)) {
-                SheetHint("Saved local checkpoint · rev ${saved.manifestRevision} · ${saved.anchorDigestHex.take(12)}")
+                SheetHint("Last one from its server · rev ${saved.manifestRevision} · ${saved.anchorDigestHex.take(12)}")
             }
             TextButton({ refresh++ }, SheetControl, enabled = !action.busy) { Text("Try again") }
         }
@@ -150,8 +151,7 @@ private fun ChannelSettings(space: BetaSpace, initial: String?, controller: Hayd
         val detail = topic.text.toString().trim()
         if (channel.needsUpdate) SheetHint(NEWER_CHANNEL) else {
             SheetTextField(name, "Channel name", singleLine = true, enabled = !action.busy)
-            SheetTextField(topic, "Topic", enabled = !action.busy, isError = detail.length > 160,
-                supportingText = { Text("${detail.length} of 160 characters") })
+            LimitedField(topic, "Topic", MAX_TOPIC, enabled = !action.busy)
         }
         if (channel.hostedText) {
             Text("Slow mode", style = MaterialTheme.typography.titleSmall)
@@ -169,8 +169,8 @@ private fun ChannelSettings(space: BetaSpace, initial: String?, controller: Hayd
                 controller.updateSpaceChannel(space.id, cid, title, detail, slow).getOrThrow()
                 "Channel settings saved."
             }
-        }, SheetControl, enabled = changed && !action.busy && title.encodeToByteArray().size in 1..48 &&
-            detail.length <= 160) { Text("Save channel") }
+        }, SheetControl, enabled = changed && !action.busy && title.isShortName &&
+            detail.characters <= MAX_TOPIC) { Text("Save channel") }
         if (cid != "general") {
             ConfirmSpaceAction("Delete channel", "Remove #${channel.name} from ${space.name} for everyone?", action) {
                 action.run("Deleting…", "Could not delete the channel.") {
@@ -189,10 +189,10 @@ private fun CreateRole(space: BetaSpace, access: SpaceAccess, controller: HaydnB
     val name = remember { TextFieldState() }
     val title = name.text.toString().trim()
     val id = title.lowercase().replace(Regex("\\s+"), "-")
-    val valid = id.matches(Regex("[a-z0-9_-]{1,64}")) && space.manifest.roles.none { it.roleId == id }
+    val valid = id.matches(Regex("[a-z0-9_-]+")) && title.isShortName && space.manifest.roles.none { it.roleId == id }
     var permissions by remember { mutableLongStateOf(3L) }
     SheetTextField(name, "New role name", enabled = !action.busy, singleLine = true,
-        supportingText = { Text("Choose a unique name using letters, numbers, spaces, hyphens or underscores.") })
+        supportingText = { Text("Choose a unique name of up to 48 letters, numbers, spaces, hyphens or underscores.") })
     SheetHint("This role can read and post messages. Choose any extra permissions.")
     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         for ((bit, label) in listOf(MANAGE_MESSAGES to "Manage messages", BAN_MEMBERS to "Moderate members",

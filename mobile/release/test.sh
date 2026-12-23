@@ -92,7 +92,7 @@ list_of https://fi.example anna ben
 cat > "$work/settings" <<S
 RELEASE_KEY=$work/key KEYSTORE=$work/none KEY_ALIAS=haydn KEYSTORE_PASSWORD=secret OUT=$work/out SERVER_LIST=$work/servers.json 
 LIST_KEYS="$work/anna.pub $work/ben.pub $work/cleo.pub"
-SERVERS=https://fi.example PUBLISH_TO="fi:. pl:."
+SERVERS="https://fi.example/, https://spare.example" PUBLISH_TO="fi:. pl:."
 S
 build_libraries() { # commit
   echo engine > "$libraries/libcoppice_mobile.so"
@@ -104,9 +104,14 @@ release() { sh "$work/mobile/release/release.sh" "$work/settings" 0.3.0 "New" > 
 # The number that a phone sees on a server
 seen() { sed 's/.*"release":"\([^"]*\)".*/\1/' "$work/$1/latest.json" | openssl base64 -d -A | sed 's/.*"version_code": \([0-9]*\).*/\1/'; }
 
+# One field of the announcement on a server
+announced() { python3 -I -c 'import base64, json, sys; print(json.loads(base64.b64decode(json.load(open(sys.argv[1]))["release"]))[sys.argv[2]])' "$work/$1/latest.json" "$2"; }
+
 release || fail "a release"
 is "$(seen fi) $(seen pl)" "1 1" "the first release"
 grep -q "haydn.versionCode=1 " "$work/fi/haydn-1.apk" || fail "the app has another number"
+unzip -p "$work/fi/haydn-1.apk" arguments | grep -q "haydn.releaseServers=https://fi.example,https://spare.example " || fail "the app has other spare servers"
+is "$(announced fi servers)" "['https://fi.example', 'https://spare.example']" "the spare servers"
 
 : > "$work/refuse"
 ! release || fail "released with a list that the app refuses"
@@ -164,8 +169,14 @@ with() { cp "$work/good-settings" "$work/settings"; echo "$1" >> "$work/settings
 with "BUILD_TYPE=debug"
 refused "a test build" "BUILD_TYPE is debug"
 export HAYDN_ALLOW_CHANGES=1
-refused "a test build to servers" "BUILD_TYPE is debug"
+refused "a test build to servers" "without PUBLISH_TO"
+cp "$work/good-settings" "$work/settings"
+echo other > "$libraries/libcoppice_mobile.so"
+refused "an app to servers that nobody checked" "without PUBLISH_TO"
+build_libraries c0ffee
 unset HAYDN_ALLOW_CHANGES
+with "SERVERS=http://fi.example"
+refused "with a spare server without encryption" "isn't with https"
 with "RELEASE_KEY=$work/anna"
 refused "with another release key" "isn't the key of the last release"
 with "LIST_KEYS='$work/anna.pub $work/anna.pub $work/anna.pub'"
@@ -228,6 +239,28 @@ echo 2 > "$work/out/last-version-code"
 mkdir "$work/kept"; mv "$work/out/"haydn-[3-9].apk "$work/kept/"
 ! release || fail "used a number again that only latest.json knows"
 grep -q "phones would ignore release 3" "$work/said" || fail "nothing said about the last announcement"
+# Nor does another Android key go unnoticed then.
+mv "$work/out/"haydn-*.apk "$work/kept/"
+echo 7 > "$work/out/last-version-code"
+echo theirs > "$work/other-signer"
+! release || fail "released with another KEYSTORE after a restore"
+grep -q "KEYSTORE isn't the one" "$work/said" || fail "nothing said about KEYSTORE after a restore"
+rm "$work/other-signer"
+# Announcements from before didn't say who signed the app.
+cp "$work/out/latest.json" "$work/kept/"
+python3 -I - "$work" <<'P'
+import base64, json, subprocess, sys
+work = sys.argv[1]
+release = json.loads(base64.b64decode(json.load(open(work + "/out/latest.json"))["release"]))
+del release["signer"]
+text = json.dumps(release).encode()
+signature = subprocess.run(["openssl", "dgst", "-sha256", "-sign", work + "/key"], input=b"haydn-app-release-v1\n" + text, capture_output=True, check=True).stdout
+json.dump({"release": base64.b64encode(text).decode(), "signature": base64.b64encode(signature).decode()}, open(work + "/out/latest.json", "w"))
+P
+release || fail "a release after one that doesn't name its signer"
+grep -q "Nobody checked that KEYSTORE" "$work/said" || fail "nothing said about the unknown signer"
+is "$(announced fi signer)" ours "the signer"
+rm "$work/out/"haydn-*.apk
 mv "$work/kept/"* "$work/out/"
 
 mkdir "$work/mobile/androidApp/build/.release-running"

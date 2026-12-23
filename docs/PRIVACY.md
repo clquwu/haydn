@@ -56,7 +56,7 @@ A Space is not a private chat. The server that hosts it can read its channels, i
 - **A Space's servers see your IP address** together with your account, because the app contacts them directly. With a proxy they see the proxy's address.
 - Voice channels in a Space aren't end-to-end encrypted: the Space's server hands out their keys, so whoever runs it could listen.
 
-Posts and edits in public channels carry a signature of their author. So whoever kept a copy can prove who wrote it, also after it was deleted.
+Posts and edits in public channels carry a signature of their author. So whoever kept a copy can prove who wrote it, also after it was deleted. The Space's servers check these signatures, your phone doesn't. So in every channel that isn't a private vault, you rely on the server for who wrote a message and what it says.
 
 What people edit or delete in a Space leaves the server's disk within a few minutes, and its backups after about 9 days.
 

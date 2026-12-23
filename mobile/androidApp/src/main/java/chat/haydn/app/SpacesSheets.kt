@@ -72,8 +72,8 @@ internal fun SpacesSheet(
                     else KeyboardOptions(autoCorrectEnabled = false, keyboardType = KeyboardType.Uri)
                 SheetTextField(name, if (create) "Space name" else "Space ID or invite link",
                     enabled = !action.busy, singleLine = true, keyboardOptions = keyboard, isError = linkInput && parsed == null)
-                SheetTextField(detail, if (create) "Description (optional)" else "Invite code",
-                    enabled = !action.busy, singleLine = !create, keyboardOptions = keyboard)
+                if (create) LimitedField(detail, "Description (optional)", MAX_DESCRIPTION, enabled = !action.busy)
+                else SheetTextField(detail, "Invite code", enabled = !action.busy, singleLine = true, keyboardOptions = keyboard)
                 SheetTextField(address, "Space hub address", enabled = !action.busy, singleLine = true,
                     isError = origin == null)
                 if (origin == null) SheetHint("Use an HTTPS address or a local test hub.")
@@ -81,7 +81,7 @@ internal fun SpacesSheet(
                 if (!create && backups.isNotEmpty()) {
                     SheetHint("If it doesn’t answer, Haydn asks ${backups.joinToString(" or ") { it.substringAfter("://") }}.")
                 }
-                val valid = if (create) id.encodeToByteArray().size in 1..64
+                val valid = if (create) id.encodeToByteArray().size in 1..64 && detail.value().characters <= MAX_DESCRIPTION
                     else id.matches(Regex("[a-zA-Z0-9_-]{1,64}")) && detail.value().isNotBlank()
                 Button(
                     onClick = {
@@ -143,6 +143,22 @@ internal fun SpacesSheet(
 
 private fun TextFieldState.value() = text.toString().trim()
 
+/** What a hub keeps of a Space's description and of a channel's topic. It would cut off the rest. */
+internal const val MAX_DESCRIPTION = 240
+internal const val MAX_TOPIC = 160
+
+/** As hubs count them: an emoji isn't two. */
+internal val String.characters: Int get() = codePointCount(0, length)
+
+/** Whether a hub takes it as the name of a channel or a role. */
+internal val String.isShortName: Boolean get() = encodeToByteArray().size in 1..48
+
+@Composable
+internal fun LimitedField(state: TextFieldState, label: String, most: Int, enabled: Boolean) {
+    val length = state.value().characters
+    SheetTextField(state, label, enabled = enabled, isError = length > most, supportingText = { Text("$length of $most characters") })
+}
+
 internal class SpaceFormFields(private val hub: String, private var invite: ParsedSpaceInvite?) {
     val name = TextFieldState(invite?.spaceId.orEmpty())
     val detail = TextFieldState(invite?.inviteCode.orEmpty())
@@ -166,10 +182,10 @@ private fun CreateChannel(spaceId: String, controller: HaydnBetaController, acti
     var kind by remember { mutableStateOf(SpaceChannelKind.TEXT) }
     var tier by remember { mutableStateOf(SpaceChannelPrivacyTier.MEMBERS_ONLY) }
     val id = name.value().lowercase().replace(Regex("\\s+"), "-")
-    val valid = id.matches(Regex("[a-z0-9_-]{1,48}")) && name.value().encodeToByteArray().size <= 48
+    val valid = id.matches(Regex("[a-z0-9_-]{1,48}")) && name.value().isShortName && topic.value().characters <= MAX_TOPIC
     SheetTextField(name, "Channel name", singleLine = true, enabled = !action.busy,
         supportingText = { Text("Use up to 48 letters, numbers, spaces, hyphens or underscores.") })
-    SheetTextField(topic, "Topic (optional)", enabled = !action.busy)
+    LimitedField(topic, "Topic (optional)", MAX_TOPIC, enabled = !action.busy)
     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         (SpaceChannelKind.entries - SpaceChannelKind.UNKNOWN).forEach { option ->
             FilterChip(kind == option, {
@@ -197,7 +213,7 @@ private fun CreateChannel(spaceId: String, controller: HaydnBetaController, acti
     when {
         tier == SpaceChannelPrivacyTier.PRIVATE_VAULT -> SheetHint("Open the vault after creating it to choose contacts.")
         kind == SpaceChannelKind.AUDIO_STAGE -> SheetHint("Audio only. People can join with their microphone.")
-        else -> SheetHint("The hosting server can read messages.")
+        else -> SheetHint("The hosting server can read messages. You also rely on it for who wrote them.")
     }
     Button({
         action.run("Creating…", "Check your permissions or try a different channel name.") {

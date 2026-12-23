@@ -25,6 +25,8 @@ class HaydnSyncWorker(
 ) : CoroutineWorker(appContext, params) {
 
     override suspend fun doWork(): Result {
+        // The keys stay closed while the phone is locked. The next turn comes soon enough, and trying again would only make it later.
+        if (applicationContext.getSystemService(KeyguardManager::class.java).isDeviceLocked) return Result.success()
         return try {
             // Audit H-08: share process-scoped single-writer controller with Activity!
             val controller = HaydnAppControllerHolder.get(applicationContext)
@@ -36,8 +38,6 @@ class HaydnSyncWorker(
                 return Result.retry()
             }
             if (!controller.state.value.isOnboarded) return Result.success()
-            // The keys stay closed while the phone is locked.
-            if (applicationContext.getSystemService(KeyguardManager::class.java).isDeviceLocked) return Result.retry()
             val syncRes = controller.syncNow()
             val call = controller.activeCall.value
             val rings = (controller.state.value.stayConnected || call.phase.ongoing) && HaydnConnectionService.start(applicationContext)

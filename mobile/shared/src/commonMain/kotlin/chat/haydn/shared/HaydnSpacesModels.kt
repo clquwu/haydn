@@ -173,6 +173,8 @@ data class DeletedSpace(
     /** Hubs that haven't confirmed it. Only the owner's phone can ask them again. */
     val waitingFor: List<String> = emptyList(),
     val seen: Boolean = false,
+    /** For a hub that missed that this account became the owner. The hubs that knew it have deleted the Space. */
+    val ownerProof: String = "",
 )
 
 /** Nobody confirmed that this account left a Space or deleted it. The user can still take it off this phone. */
@@ -182,10 +184,13 @@ class SpaceHubSilentException(userMessage: String) : NotDoneException(userMessag
 internal fun HaydnAppState.withActiveSpaceIn(spaces: List<BetaSpace>): HaydnAppState =
     if (spaces.any { it.id == activeSpaceId }) this else copy(activeSpaceId = spaces.firstOrNull()?.id)
 
-internal fun HaydnAppState.withoutDeletedSpace(spaceId: String, waitingFor: List<String> = emptyList()): HaydnAppState {
+/** If it isn't known which hubs still have to do it, those are asked that this user wanted it from. */
+internal fun HaydnAppState.withoutDeletedSpace(spaceId: String, waitingFor: List<String>? = null): HaydnAppState {
     val space = spaces.firstOrNull { it.id == spaceId } ?: return this
     val left = spaces.filterNot { it.id == spaceId }
-    val note = DeletedSpace(spaceId, space.name, byMe = space.manifest.founderAccountHex == meAccountIdHex, waitingFor)
+    val byMe = space.manifest.founderAccountHex == meAccountIdHex
+    val waiting = waitingFor ?: if (byMe && space.deletionAsked) space.hubsWithCopy else emptyList()
+    val note = DeletedSpace(spaceId, space.name, byMe, waiting, ownerProof = if (waiting.isEmpty()) "" else space.ownerProof)
     return copy(spaces = left, deletedSpaces = deletedSpaces.filterNot { it.id == spaceId } + note).withActiveSpaceIn(left)
 }
 
@@ -244,7 +249,7 @@ private val SpaceMessageInfo.room: Int
 
 private fun List<SpaceMessageInfo>.newestIn(room: Int): List<SpaceMessageInfo> {
     var left = room
-    val fit = asReversed().takeWhile { left -= it.room; left >= 0 }.size
+    val fit = size - 1 - indexOfLast { left -= it.room; left < 0 }
     return if (fit == size) this else takeLast(fit)
 }
 
@@ -253,12 +258,13 @@ internal fun HaydnAppState.withSpaceMessagesInRoom(before: HaydnAppState): Haydn
     val known = before.spaces.associateBy { it.id }
     if (spaces.all { it.messagesByChannel === known[it.id]?.messagesByChannel }) return this
     val channels = spaces.sumOf { it.messagesByChannel.size }
-    val used = spaces.sumOf { space -> space.messagesByChannel.values.sumOf { list -> list.sumOf { it.room.toLong() } } }
+    val used = spaces.sumOf { it.roomByChannel.values.sum() }
     val room = if (used <= ALL_CHANNELS_ROOM) SPACE_CHANNEL_ROOM else minOf(SPACE_CHANNEL_ROOM, (ALL_CHANNELS_ROOM - SPACE_CHANNEL_ROOM) / channels)
     return copy(spaces = spaces.map { space ->
         val fitted = space.messagesByChannel.mapValues { (id, list) ->
             // With many channels, little is left for each. The one on the screen still has to scroll.
-            list.newestIn(if (space.id == activeSpaceId && id == activeSpaceChannelId) SPACE_CHANNEL_ROOM else room)
+            val most = if (space.id == activeSpaceId && id == activeSpaceChannelId) SPACE_CHANNEL_ROOM else room
+            if (space.roomByChannel.getValue(id) <= most) list else list.newestIn(most)
         }
         if (fitted.all { (id, list) -> list === space.messagesByChannel[id] }) space else space.copy(messagesByChannel = fitted)
     })
@@ -503,7 +509,7 @@ data class BetaSpace(
     val vaultConversationIdByChannel: Map<String, String> = emptyMap(),
     /** Groups that look made for a PrivateVault channel. The user decides whether to use them. */
     val offeredVaultByChannel: Map<String, String> = emptyMap(),
-    /** Latest verified Falcon-signed Quilibrium L1 `SpaceManifestAnchor` control-plane checkpoint. */
+    /** The last checkpoint of these settings that a hub showed. The phone doesn't check who signed it. */
     val latestAnchor: SpaceManifestAnchorInfo? = null,
     /** When the last message was sent that this phone saw in a channel, before the Space went to another hub. */
     val readUntilMsByChannel: Map<String, Long> = emptyMap(),
@@ -520,10 +526,16 @@ data class BetaSpace(
     val leavingHubs: Map<String, Long> = emptyMap(),
     /** The oldest first. */
     val waitingPosts: List<WaitingPost> = emptyList(),
+    /** The user asked for its deletion. A hub may have done that although its answer got lost. */
+    val deletionAsked: Boolean = false,
+    /** See [DeletedSpace.ownerProof]. */
+    val ownerProof: String = "",
 ) {
     val id: String get() = manifest.spaceId
     /** All hubs in the Space's settings, the one everyone should use first. */
     val listedHubs: List<String> get() = SpaceHubFailoverPolicy.orderedCandidateHubs(manifest.activeHubs, emptyList())
+    /** All that may still have it, the main one first. */
+    internal val hubsWithCopy: List<String> get() = SpaceHubFailoverPolicy.orderedCandidateHubs(listedHubs + activeHubUrl + leavingHubs.keys, emptyList())
     /** Those this phone uses. */
     val hubs: List<String> get() = listedHubs.filter { agreedHubs == null || it in agreedHubs }
     /** The owner added them. Contacting them shows them this phone, so the user decides. */
@@ -572,6 +584,14 @@ data class BetaSpace(
     /** From when on messages may be missing on some of its hubs. */
     internal fun notCopiedSinceMs(me: String): Long =
         if (me == manifest.founderAccountHex && !hubsCopiedByOwner) 0L else (hubsCopiedAtMs - SpaceCopy.OVERLAP_MS).coerceAtLeast(0L)
+
+    /** Before a hub gets all of it again. If that stops halfway, nobody could tell later that the hub lacks the older messages. */
+    internal fun withNothingCopied(): BetaSpace = copy(hubsCopiedAtMs = 0L, leavingHubs = leavingHubs.mapValues { 0L })
+
+    /** How much its messages take, by channel. Most Spaces stay as they are when a message arrives. */
+    internal val roomByChannel: Map<String, Long> by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        messagesByChannel.mapValues { (_, list) -> list.sumOf { it.room.toLong() } }
+    }
 
     /** Each hub numbers messages itself, so after moving to another one the messages have to be loaded again. */
     internal fun onHub(hubUrl: String): BetaSpace =

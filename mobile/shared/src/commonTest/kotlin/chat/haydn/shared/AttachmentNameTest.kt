@@ -13,6 +13,7 @@ class AttachmentNameTest {
         assertEquals("photo.webp", attachmentDisplayName(" attachment.bin ", "IMAGE/WEBP"))
         assertEquals("holiday.jpg", attachmentDisplayName("holiday.bin", "image/jpeg; charset=binary"))
         assertEquals("a".repeat(75) + ".webp", attachmentDisplayName("a".repeat(100), "image/webp"))
+        assertEquals("a".repeat(75) + ".jpg", attachmentDisplayName("a".repeat(75) + "\uD83D\uDE00", "image/jpeg"), "no half of a smiley")
     }
 
     @Test

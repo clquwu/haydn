@@ -693,6 +693,7 @@ class AndroidHaydnBetaController(
     }
 
     internal val lateSaves = LateSaves()
+    internal val holdUps = HoldUps()
 
     /** How often the state couldn't be saved, see [skipUnlessUnsaved]. */
     private var failedSaves = 0
@@ -921,6 +922,8 @@ class AndroidHaydnBetaController(
         closeCachedAccount()
 
         try {
+            // Nothing that is left of the account may be opened before that, or it would count as damaged.
+            if (erasure.unfinished) eraseEverythingLocked()
             // Audit R5-H07 / Neon R6-M03 / R7-M01 / Codex R9-H01 / Codex R11-M01:
             // Keep ALL protected-store probes INSIDE try/catch, migrate any legacy pre-R8 blank txId first,
             // and NEVER expose an older onboarded bundle while an unresolved PendingRestoreTransaction exists!
@@ -2341,27 +2344,9 @@ class AndroidHaydnBetaController(
                     serializedTx {
                         runCatching {
                             if (bundle.appState.meAccountIdHex != expectedAcct) return@runCatching
-                            val liveDraft = bundle.outboxDrafts[targetGroupId]?.firstOrNull { it.sequence == seq }
-                                ?: return@runCatching
-                            if (liveDraft.status != "queued" && liveDraft.status != "prepared") return@runCatching
                             val liveMeta = bundle.conversationMeta[targetGroupId] ?: return@runCatching
                             if (!liveMeta.enrollmentComplete || isConversationFenced(targetGroupId)) return@runCatching
-                            val (delivery, msgId) = transmitImmutableDraft(liveMeta, liveDraft)
-                            if (delivery == BetaDeliveryStatus.QUARANTINED_REVOKED) {
-                                liveFencedConversations.add(targetGroupId)
-                            }
-                            updateDraftStatusOnly(
-                                conversationId = targetGroupId,
-                                sequence = seq,
-                                delivery = delivery,
-                                msgIdHex = msgId,
-                                fenceReason = if (delivery == BetaDeliveryStatus.QUARANTINED_REVOKED) {
-                                    "Authorization rejected on reaction event"
-                                } else null,
-                            )
-                            if (delivery == BetaDeliveryStatus.SENT_TO_RELAY) {
-                                runCatching { retireResolvedPrefixIfNeeded(targetGroupId, forceIfAny = false) }
-                            }
+                            if (sendWaiting(targetGroupId)) runCatching { retireResolvedPrefixIfNeeded(targetGroupId, forceIfAny = false) }
                         }
                     }
                 }
@@ -3635,14 +3620,12 @@ class AndroidHaydnBetaController(
             }
         }
 
-    /** When the last sync that worked began, whoever asked for it. By the clock that goes on while the phone sleeps. */
+    /** What the syncs have read, whoever asked for them. By the clock that goes on while the phone sleeps. */
     @Volatile
-    var upToDateAtMs = 0L
-        private set
+    var readUpTo = ReadUpTo()
+        internal set
 
-    override suspend fun syncNow(): Result<Unit> = android.os.SystemClock.elapsedRealtime().let { startedAtMs ->
-        syncNowInternal().onSuccess { if (state.value.relayConnected) upToDateAtMs = startedAtMs }
-    }.also {
+    override suspend fun syncNow(): Result<Unit> = syncNowInternal().also {
         if (state.value.accountDeletion != null) return@also
         runCatching { connectGroupMembers() }
         keepSpaceHubsInStep()

@@ -31,19 +31,38 @@ internal fun BetaMessage.replyTargetText(): String = summary() ?: "Message"
 internal fun <T> List<T>.firstAfterGap(olderUpToMs: Long?, timeOf: (T) -> Long): T? =
     olderUpToMs?.let { upTo -> indexOfFirst { timeOf(it) > upTo } }?.takeIf { it > 0 }?.let(::get)
 
+/** How long this voice message may still be played: 0 once it is hidden, expired or gone. */
+internal fun List<BetaMessage>.playableForMs(eventIdHex: String, nowMs: Long): Long {
+    val message = firstOrNull { it.eventIdHex == eventIdHex && !it.hiddenLocally } ?: return 0L
+    return message.expiresAtMs?.let { (it - nowMs).coerceAtLeast(0L) } ?: Long.MAX_VALUE
+}
+
 object HaydnFixtureMapper {
+    /** The open chat, ready to show. */
+    class Thread(val messages: List<ChatMessage>, val messageAfterGap: String?, val hasPreEnrollmentPlaintextIntro: Boolean)
+
+    /** With a long chat this takes a while, so the screen keeps it until the messages change. */
+    fun thread(chat: BetaConversation?): Thread {
+        val (hidden, visible) = chat?.messages.orEmpty().partition { it.hiddenLocally }
+        return Thread(
+            messages = mapMessagesWithRuns(visible, hidden.map { it.eventIdHex }.toSet()),
+            messageAfterGap = visible.firstAfterGap(chat?.olderUpToMs) { it.createdAtMs }?.eventIdHex,
+            hasPreEnrollmentPlaintextIntro = visible.any { it.isPreEnrollmentPlaintextIntro },
+        )
+    }
+
+    fun chats(conversations: List<BetaConversation>): List<ConversationItem> =
+        conversations.distinctBy { it.id }.newestFirst().map { it.toConversationItem() }
 
     fun toFixture(
         state: HaydnAppState,
         pendingRecoveryWords: List<String> = emptyList(),
+        chats: List<ConversationItem> = chats(state.conversations),
+        thread: Thread = thread(state.activeConversation),
     ): HaydnFixture {
         val meName = state.meName.ifBlank { "You" }
         val meInitials = initialsFor(meName)
-        val convos = state.conversations.distinctBy { it.id }.newestFirst().map { it.toConversationItem() }
         val active = state.activeConversation
-        val visibleMsgs = active?.messages?.filterNot { it.hiddenLocally }.orEmpty()
-        val hiddenIds = active?.messages.orEmpty().filter { it.hiddenLocally }.map { it.eventIdHex }.toSet()
-        val mappedMsgs = mapMessagesWithRuns(visibleMsgs, hiddenIds)
 
         val currentDevice = LinkedDevice(
             id = state.meDeviceIdHex.ifBlank { "this-phone" },
@@ -67,7 +86,7 @@ object HaydnFixtureMapper {
             syncStatus = if (state.relayConnected) "Connected" else "Offline",
             contactRequestsCount = state.pendingRequests.size + state.pendingHandleRequests.size,
             wordsSaved = state.wordsSaved,
-            conversations = convos,
+            conversations = chats,
             activeConversationTitle = active?.title ?: "No chats yet",
             activeConversationTrust = active?.toTrustState() ?: TrustState.Unverified,
             activeConversationDevicesLabel = if (state.realCoppiceEncryptionActive && active?.isLocalCoppiceBacked == true) {
@@ -75,8 +94,8 @@ object HaydnFixtureMapper {
             } else {
                 "Setting up chat"
             },
-            threadMessages = mappedMsgs,
-            messageAfterGap = visibleMsgs.firstAfterGap(active?.olderUpToMs) { it.createdAtMs }?.eventIdHex,
+            threadMessages = thread.messages,
+            messageAfterGap = thread.messageAfterGap,
             parkedNote = "Waiting for the other person to come online.",
             // Audit M-15: NEVER substitute fake "Saved" words when pending recovery words are absent!
             recoveryWords = pendingRecoveryWords,
@@ -94,7 +113,7 @@ object HaydnFixtureMapper {
             isReadOnlyArchive = active?.isReadOnlyArchive == true,
             archiveNote = active?.archiveDividerNote?.takeIf { it == HaydnErrorCopy.CONTACT_DELETED },
             isEnrolling = active?.isLocalCoppiceBacked == false,
-            hasPreEnrollmentPlaintextIntro = visibleMsgs.any { it.isPreEnrollmentPlaintextIntro },
+            hasPreEnrollmentPlaintextIntro = thread.hasPreEnrollmentPlaintextIntro,
         )
     }
 

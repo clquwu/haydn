@@ -95,8 +95,8 @@ test('an update is checked, downloaded and installed, and nothing is lost', asyn
   keep(release.file);
   const damaged = readFileSync(file(release.file));
   damaged[1000] ^= 1;
-  writeFileSync(file(release.file), damaged);
   try {
+    writeFileSync(file(release.file), damaged);
     await text(bob, 'Update').tap();
     await expect(text(bob, /Couldn.t download the update/)).toBeVisible({ timeout: 90_000 });
   } finally {

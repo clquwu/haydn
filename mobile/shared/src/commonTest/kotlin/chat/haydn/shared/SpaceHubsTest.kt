@@ -243,5 +243,15 @@ class SpaceHubsTest {
         assertEquals(1, seen.deletedSpaces.size)
         assertEquals(emptyList(), seen.updateDeletedSpace("s") { it.copy(waitingFor = emptyList()) }.deletedSpaces)
         assertFalse(app.copy(meAccountIdHex = "member").withoutDeletedSpace("s").deletedSpaces.single().byMe)
+
+        // A hub did it, but its answer got lost and a refresh finds out. The others may still have it.
+        fun refreshed(account: String, asked: Boolean): DeletedSpace {
+            val before = app.copy(meAccountIdHex = account, spaces = listOf(space.copy(deletionAsked = asked, ownerProof = "proof")))
+            return SpacesRefresh(before.spaces).apply { removed += "s"; deleted += "s" }.takenInto(before).deletedSpaces.single()
+        }
+        assertEquals(space.hubsWithCopy to "proof", refreshed("me", asked = true).let { it.waitingFor to it.ownerProof })
+        assertEquals(setOf(first, second), space.hubsWithCopy.toSet())
+        // Somebody else had it deleted, for example whoever runs that server.
+        for (note in listOf(refreshed("me", asked = false), refreshed("member", asked = true))) assertEquals(emptyList<String>() to "", note.waitingFor to note.ownerProof)
     }
 }

@@ -49,7 +49,13 @@ internal suspend fun AndroidHaydnBetaController.createSpaceNow(
         description = description.trim(),
         founderDisplayName = app.nameInSpaces,
         known = app.spaces.map { it.id }.toSet(),
-        unsure = spaceHubUpkeep.unsureCreations,
+        unsure = { serializedTx { bundle.unsureSpaces[it] } },
+        note = { attempt, had ->
+            serializedTx {
+                val others = bundle.unsureSpaces - attempt
+                commitBundle(bundle.copy(unsureSpaces = if (had == null) others else others + (attempt to had)))
+            }
+        },
     )
     val defaultChannel = manifest.channels.firstOrNull { it.hostedText }?.channelId ?: "general"
     val space = BetaSpace(
@@ -61,7 +67,10 @@ internal suspend fun AndroidHaydnBetaController.createSpaceNow(
     serializedTx {
         val now = bundle.appState
         require(now.spaces.none { it.id == space.id }) { "The server returned a Space you already have." }
-        commitBundle(bundle.copy(appState = now.copy(spaces = now.spaces + space, activeSpaceId = space.id, activeSpaceChannelId = defaultChannel)))
+        commitBundle(bundle.copy(
+            appState = now.copy(spaces = now.spaces + space, activeSpaceId = space.id, activeSpaceChannelId = defaultChannel),
+            unsureSpaces = bundle.unsureSpaces - creationOf(name.trim(), usedHub),
+        ))
     }
     space
 }
@@ -460,19 +469,16 @@ internal suspend fun AndroidHaydnBetaController.refreshSpacesNow() {
     val byHub = app.spaces.groupBy { it.activeHubUrl.ifBlank { app.spaceHubUrls.firstOrNull().orEmpty() } }
     val client = spaceClient()
     val refresh = SpacesRefresh(app.spaces)
+    val listings = SpaceListings { client.listSpaces(listOf(it), app.meAccountIdHex).second }
     for ((hub, hubSpaces) in byHub) {
         if (hub.isBlank()) continue
-        val listed = try {
-            client.listSpaces(listOf(hub), app.meAccountIdHex).second
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            if (e !is SpaceHttpStatusException || e.statusCode >= 500) {
-                hubSpaces.filter { it.hubs.size > 1 }.forEach { spaceHubUpkeep.unanswered.tryEmit(it.id) }
-                continue
-            }
-            null
+        val listing = listings.of(hub)
+        val failure = listing.exceptionOrNull()
+        if (failure != null && (failure !is SpaceHttpStatusException || failure.statusCode >= 500)) {
+            hubSpaces.filter { it.hubs.size > 1 }.forEach { spaceHubUpkeep.unanswered.tryEmit(it.id) }
+            continue
         }
+        val listed = listing.getOrNull()
         val manifests = listed.orEmpty().associateBy { it.spaceId }
         // Removed or banned: the hub still has the Space but no longer lists it for this account.
         // A hub that lost its data doesn't know the Space either, and that must not remove anything.
@@ -482,7 +488,7 @@ internal suspend fun AndroidHaydnBetaController.refreshSpacesNow() {
             // have deleted only that one.
             val main = space.hubs.firstOrNull() ?: hub
             val mainMisses = main == hub ||
-                runCatching { client.listSpaces(listOf(main), app.meAccountIdHex).second.none { it.spaceId == space.id } }.getOrDefault(false)
+                listings.of(main).getOrNull()?.none { it.spaceId == space.id } == true
             if (!mainMisses) return@filter false
             val has = runCatching { client.hasSpace(main, app.meAccountIdHex, space.id) }
             if (has.saysDeleted()) refresh.deleted += space.id
@@ -505,6 +511,16 @@ internal suspend fun AndroidHaydnBetaController.refreshSpacesNow() {
         val now = bundle.appState
         val next = refresh.takenInto(now)
         if (next.spaces != now.spaces) commitBundle(bundle.copy(appState = next))
+        if (next.deletedSpaces != now.deletedSpaces) spaceHubUpkeep.nextCleanUpAtMs.set(0)
+    }
+}
+
+/** What each hub lists, for one refresh. Many Spaces can be on the same hub, so it is asked once, also when it doesn't answer. */
+internal class SpaceListings(private val ask: suspend (hub: String) -> List<SpaceManifestInfo>) {
+    private val answers = mutableMapOf<String, Result<List<SpaceManifestInfo>>>()
+
+    suspend fun of(hub: String): Result<List<SpaceManifestInfo>> = answers.getOrPut(hub) {
+        try { Result.success(ask(hub)) } catch (e: CancellationException) { throw e } catch (e: Exception) { Result.failure(e) }
     }
 }
 
@@ -883,7 +899,7 @@ internal suspend fun AndroidHaydnBetaController.setSpaceVoiceRoleNow(spaceId: St
 internal suspend fun AndroidHaydnBetaController.modMuteSpaceVoiceNow(spaceId: String, channelId: String, targetAccountIdHex: String, muted: Boolean) =
     changeVoice(spaceId) { (_, hubs, me) -> modMuteStage(hubs, me, spaceId, channelId, targetAccountIdHex, muted) }
 
-/** Phase 7: Fetch and cryptographically verify a Space's Quilibrium L1 manifest anchor status. */
+/** Asks for a Space's Quilibrium checkpoint, and checks that it is about the settings here, but not who signed it. */
 internal suspend fun AndroidHaydnBetaController.refreshSpaceAnchorNow(spaceId: String): SpaceAnchorStatusInfo {
     val (asked, hubs, me) = serializedTx { candidateHubsFor(spaceId) }
     val (usedHub, status) = spaceClient().fetchSpaceAnchor(hubs, me, spaceId)

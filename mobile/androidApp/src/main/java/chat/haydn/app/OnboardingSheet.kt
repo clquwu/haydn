@@ -97,11 +97,7 @@ fun HaydnOnboardingScreen(
             importedWords = false
         }
     }
-    DisposableEffect(Unit) {
-        onDispose {
-            restoreWordsInput.clearText()
-        }
-    }
+    ClearSecrets { restoreWordsInput.clearText() }
 
     HaydnTheme(darkTheme = true) {
         Surface(

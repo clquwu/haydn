@@ -32,6 +32,10 @@ export CMAKE_TOOLCHAIN_FILE="$coppice_root/mobile/android/rust-toolchain.cmake"
 [ "$#" -gt 0 ] || set -- arm64-v8a x86_64
 
 for abi in "$@"; do
+    out="$out_jni_libs/$abi"
+    old="$(dirname "$out_jni_libs")/.jniLibs-old-$abi"
+    # An earlier run was cut off between the two moves at the end.
+    if [ -d "$old" ] && [ ! -e "$out" ]; then mv "$old" "$out"; fi
     case "$abi" in
         arm64-v8a) target=aarch64-linux-android; suffix=aarch64_linux_android; upper=AARCH64_LINUX_ANDROID ;;
         x86_64) target=x86_64-linux-android; suffix=x86_64_linux_android; upper=X86_64_LINUX_ANDROID ;;
@@ -47,7 +51,6 @@ for abi in "$@"; do
         "CARGO_TARGET_${upper}_RUSTFLAGS=-C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,-z,common-page-size=16384" \
         cargo build --manifest-path "$coppice_root/Cargo.toml" -p coppice-mobile --target "$target" --release
 
-    out="$out_jni_libs/$abi"
     # Both libraries are made here and only then replace the old ones, because the two only work together.
     new="$CARGO_TARGET_DIR/$target/release/jni-libs"
     rm -rf "$new"
@@ -76,7 +79,9 @@ for abi in "$@"; do
     ready="$(dirname "$out_jni_libs")/.jniLibs-new-$abi-$$"
     rm -rf "$ready"
     mv "$new" "$ready"
-    rm -rf "$out"
-    mv "$ready" "$out"
+    rm -rf "$old"
+    [ ! -e "$out" ] || mv "$out" "$old"
+    mv "$ready" "$out" || { [ ! -e "$old" ] || mv "$old" "$out"; exit 1; }
+    rm -rf "$old"
     ls -l "$out"
 done

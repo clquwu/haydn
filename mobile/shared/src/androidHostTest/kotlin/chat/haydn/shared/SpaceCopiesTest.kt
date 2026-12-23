@@ -1,10 +1,8 @@
 package chat.haydn.shared
 
-import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.util.concurrent.ConcurrentHashMap
-import kotlin.concurrent.thread
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -38,41 +36,33 @@ class SpaceCopiesTest {
         @Volatile var lacksMessages = false
         @Volatile var refusesUnsigned = false
         @Volatile var erased = false
-        private val server = ServerSocket(0, 5, InetAddress.getByName("127.0.0.1")).also { servers += it }
-        val url = "http://127.0.0.1:${server.localPort}"
+        /** Gives each message in a part of its own, the newest first. */
+        @Volatile var inParts = false
+        /** So many parts, then it doesn't answer. */
+        @Volatile var takes = Int.MAX_VALUE
+        val url = localServer().onRequest(::answer).also { servers += it }.url
 
-        init {
-            thread(isDaemon = true) { runCatching { while (true) server.accept().use(::answer) } }
-        }
-
-        private fun answer(socket: Socket) {
-            val input = socket.getInputStream()
-            val head = StringBuilder()
-            while (!head.endsWith("\r\n\r\n")) head.append(input.read().toChar())
-            val length = Regex("(?i)content-length: (\\d+)").find(head)?.groupValues?.get(1)?.toInt() ?: 0
-            val body = input.readNBytes(length).decodeToString()
+        private fun answer(socket: Socket, head: String, body: String) {
             val (method, path) = head.split(" ")
             val answer = when {
                 path == "/v1/spaces" -> "[$manifest]"
-                method == "GET" -> copy(path.substringAfter("since_ms=").substringBefore("&").toLong())
+                method == "GET" -> copy(path.substringAfter("since_ms=").substringBefore("&").toLong(), path.substringAfter("page=").toIntOrNull() ?: 0)
                 path.endsWith("/hubs") -> manifest.also { if (parsed(body).getValue("erase").jsonPrimitive.boolean) erased = true }
                 else -> take(parsed(body))
             }
-            val status = if (answer == null) "404 Not Found" else "200 OK"
-            val bytes = answer.orEmpty().toByteArray()
-            socket.getOutputStream().run {
-                write("HTTP/1.1 $status\r\nContent-Length: ${bytes.size}\r\nConnection: close\r\n\r\n".toByteArray() + bytes)
-                flush()
-            }
+            socket.reply(if (answer == null) "404 Not Found" else "200 OK", answer.orEmpty().toByteArray())
         }
 
-        private fun copy(sinceMs: Long): String? {
+        private fun copy(sinceMs: Long, part: Int): String? {
             if (lacksMessages && sinceMs > 0) return null
+            val all = messages.filterValues { it >= sinceMs }
+            val parts = if (inParts) all.entries.sortedByDescending { it.value }.map { mapOf(it.toPair()) } else listOf(all)
             return buildJsonObject {
+                if (part < parts.lastIndex) put("next_page", "${part + 1}")
                 put("manifest", parsed(manifest))
                 put("since_ms", sinceMs)
                 putJsonObject("channel_events") {
-                    putMessages("general", if (damaged) emptyMap() else messages.filterValues { it >= sinceMs })
+                    putMessages("general", if (damaged) emptyMap() else parts.getOrNull(part).orEmpty())
                     putMessages("deleted", List(ofDeletedChannel) { "gone$it" to 0L }.toMap())
                 }
                 if (damaged) putJsonArray("unreadable") { add("general") }
@@ -84,7 +74,7 @@ class SpaceCopiesTest {
         }
 
         private fun take(copy: JsonObject): String? {
-            if (lacksMessages && copy.getValue("since_ms").jsonPrimitive.long > 0) return null
+            if (takes-- <= 0 || lacksMessages && copy.getValue("since_ms").jsonPrimitive.long > 0) return null
             lacksMessages = false
             fun events(channel: String) = copy.getValue("channel_events").jsonObject.getValue(channel).jsonArray.map { it.jsonObject }
             val general = events("general")
@@ -129,6 +119,65 @@ class SpaceCopiesTest {
         assertTrue(clearOut(5 * hour))
         assertTrue(leaving.erased)
         assertEquals(setOf("old", "new"), main.messages.keys.toSet())
+    }
+
+    @Test
+    fun aHubThatGotOnlyAPartOfASpaceGetsTheRestBeforeTheOtherOneDeletesIt() = runBlocking {
+        val hour = SpaceCopy.OVERLAP_MS
+        val (leaving, restored) = Hub("old" to hour, "new" to 9 * hour) to Hub()
+        val client = client(leaving, restored)
+        var here = BetaSpace(
+            space.copy(activeHubs = listOf(leaving.url, restored.url)), hubsCopiedAtMs = 9 * hour, hubsCopiedByOwner = true,
+            leavingHubs = mapOf("https://earlier.example" to 5 * hour),
+        )
+        restored.lacksMessages = true
+        restored.takes = 1
+        leaving.inParts = true
+        assertEquals(0, client.copyBetween(here, leaving.url, "me") { here = here.withNothingCopied() })
+        assertEquals(setOf("new"), restored.messages.keys.toSet())
+        assertEquals(listOf(0L, 0L), here.leavingHubs.values + here.notCopiedSinceMs("me"))
+
+        restored.takes = Int.MAX_VALUE
+        assertTrue(client.clearOut(leaving.url, restored.url, "me", "s", listOf(restored.url), here.notCopiedSinceMs("me")))
+        assertTrue(leaving.erased)
+        assertEquals(setOf("old", "new"), restored.messages.keys.toSet())
+    }
+
+    @Test
+    fun aHubThatMissedTheNewOwnerLearnsItFromThePhone() = runBlocking {
+        fun member(id: String) = """"$id":{"account_id_hex":"$id","display_name":"$id","role_ids":["member"],"joined_at_ms":1,"banned":false}"""
+        fun copyWith(changes: String) = """{"manifest":$manifest,"members":{${member("me")},${member("bob")}},""" +
+            """"channel_events":{"general":[{}]},"changes":{},"origin":{"creator":"bob","salt":"s","changes":$changes},"statements":[{"of":"bob"}],"next_page":"more"}"""
+        var copy = copyWith("""[{"proof":"by bob"}]""")
+        val knowing = localServer().onRequest { socket, _, _ -> socket.reply("200 OK", copy.toByteArray()) }.also { servers += it }
+        var told: JsonObject? = null
+        val stale = localServer().onRequest { socket, head, body ->
+            if ("/replicate" in head) {
+                told = parsed(body)
+                socket.reply("200 OK", manifest.toByteArray())
+            } else socket.reply(if (told == null) "403 Forbidden" else "204 No Content")
+        }.also { servers += it }
+        val client = HttpSpaceClient(
+            proofSigner = { _, _, _, _ -> "proof" },
+            tokensByHub = ConcurrentHashMap(listOf(knowing, stale).associate { "${it.url}|me" to ("token" to Long.MAX_VALUE) }),
+        )
+        // Also when it is taken off the Space.
+        runCatching { client.clearOut(stale.url, knowing.url, "me", "s", listOf(knowing.url), 0L) }
+        assertTrue(told != null)
+        told = null
+        val proof = client.ownerProof(knowing.url, "me", "s")!!
+        copy = copyWith("[]")
+        assertEquals("", client.ownerProof(knowing.url, "me", "s"), "every hub knows who made it")
+        // It deletes the Space, so from now on only this phone knows.
+        knowing.close()
+        assertEquals(403, client.deleteSpaceOn(stale.url, "me", "s", ""))
+        assertEquals(204, client.deleteSpaceOn(stale.url, "me", "s", proof))
+        val sent = told!!
+        assertEquals(setOf("me"), sent.getValue("members").jsonObject.keys)
+        assertEquals(0, sent.getValue("channel_events").jsonObject.size)
+        assertEquals(parsed(copyWith("""[{"proof":"by bob"}]""")).let { it["origin"] to it["statements"] }, sent["origin"] to sent["statements"])
+        val me = SpaceMemberInfo("me", "me", listOf("member"))
+        assertEquals(SpaceMerkleVerifier.memberLeafHash(me).toHexLower(), sent.getValue("manifest").jsonObject.getValue("membership_root_hex").jsonPrimitive.content)
     }
 
     @Test

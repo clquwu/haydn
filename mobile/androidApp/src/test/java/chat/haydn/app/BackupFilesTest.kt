@@ -67,6 +67,21 @@ class BackupFilesTest {
     }
 
     @Test
+    fun onlyAnUnfinishedFileIsRemovedAfterAnExportThatFailed() = runBlocking {
+        var deleted = 0
+        suspend fun leftover(content: String) = removeUnfinishedBackup({ readPasswordBackup(content.byteInputStream()) }) { deleted++; true }
+        assertTrue(leftover(""))
+        assertTrue(leftover(header.dropLast(10)))
+        assertEquals(2, deleted)
+        assertTrue(leftover(header))
+        assertEquals("the older backup that it should have replaced", 2, deleted)
+        // Nobody knows what is in it, so the user is told.
+        assertFalse(removeUnfinishedBackup({ throw IOException() }) { deleted++; true })
+        assertEquals(2, deleted)
+        assertFalse(removeUnfinishedBackup({ readPasswordBackup("".byteInputStream()) }) { throw SecurityException() })
+    }
+
+    @Test
     fun clearsCallerPasswordOnSuccessFailureAndCancellation() {
         val password = "test password"
         for (error in listOf(null, IOException(), CancellationException())) {

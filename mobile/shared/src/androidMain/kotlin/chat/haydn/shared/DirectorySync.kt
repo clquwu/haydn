@@ -144,10 +144,10 @@ internal class DirectorySync(private val app: DirectoryPhone, private val dirKey
         var lost = false
         val further = (1 until first.pages.coerceIn(1, RecoveryBackupCrypto.MAX_OLD_DIRECTORY_PAGES)).flatMap { page ->
             val found = newest(slot(page, first.pageSet), own)
-            val same = found.firstOrNull { it.revision == first.revision && it.updatedAtMs == first.updatedAtMs }
+            // [makeRoom] can have moved the last pages of an older app into others, which then have a higher number.
+            val same = found.firstOrNull { it.revision >= first.revision && it.updatedAtMs == first.updatedAtMs }
             if (same == null && unreachable.isNotEmpty()) incomplete = true
-            // [makeRoom] can have moved the last pages of an older app into others.
-            if (found.isEmpty() && unreachable.isEmpty() && page < RecoveryBackupCrypto.MAX_DIRECTORY_PAGES) lost = true
+            else if (same == null && page < RecoveryBackupCrypto.MAX_DIRECTORY_PAGES) lost = true
             // Older apps could leave pages of different lists behind. Most of the contacts are better than none.
             (same ?: found.firstOrNull())?.contacts.orEmpty()
         }

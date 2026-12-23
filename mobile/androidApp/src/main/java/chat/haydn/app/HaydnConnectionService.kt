@@ -196,8 +196,10 @@ class HaydnConnectionService : Service() {
                 stopRinging()
                 when (phase) {
                     CallPhase.INCOMING_RINGING -> {
+                        val cameOver = controller.wakeChannelsOf(controller.activeCall.value)
+                        watch.rangInApp(cameOver, SystemClock.elapsedRealtime())
                         // Already turned away on the lock screen, which couldn't tell the caller.
-                        if (watch.takeDeclined(controller.wakeChannelsOf(controller.activeCall.value), SystemClock.elapsedRealtime())) {
+                        if (watch.takeDeclined(cameOver, SystemClock.elapsedRealtime())) {
                             controller.endActiveCall("hangup", callId)
                             return@collectLatest
                         }
@@ -241,9 +243,11 @@ class HaydnConnectionService : Service() {
                 appInFront.first { !it }
                 // Chats that were made meanwhile. The phone may be locked by now, and this only reads memory.
                 channels = controller.wakeChannels()
+                watch.clear()
             }
-            // The open app syncs too, and what came before that was seen there.
-            val upToDateAtMs = maxOf(startedAtMs, controller.upToDateAtMs)
+            // The open app syncs too, and what it read was seen there.
+            val read = controller.readUpTo
+            val readUpTo = { channel: String -> maxOf(startedAtMs, read.of(channel)) }
             val lockChange = lockChanges.value
             val returns = NetworkWatch.returns.value
             val locked = keyguard.isDeviceLocked
@@ -256,12 +260,12 @@ class HaydnConnectionService : Service() {
                 appInFront.filter { it },
             )
             if (locked && !controller.activeCall.value.phase.ongoing && !lockedCall.value && channels.isNotEmpty()) {
-                watchWhileLocked(controller, channels, upToDateAtMs, merge(interruptions(CallPhase.IDLE), lockedCall.filter { it }))
+                watchWhileLocked(controller, channels, readUpTo, merge(interruptions(CallPhase.IDLE), lockedCall.filter { it }))
                 continue
             }
             val reached = try {
                 if (locked) {
-                    checkWhileLocked(controller, channels, upToDateAtMs)
+                    checkWhileLocked(controller, channels, readUpTo)
                 } else {
                     lockedCall.value = false
                     watch.clear()
@@ -292,7 +296,7 @@ class HaydnConnectionService : Service() {
 
     /** Asks every server what is new and lets it wait with the answer, until there is an [interruption]. */
     private suspend fun watchWhileLocked(
-        controller: AndroidHaydnBetaController, channels: WakeChannels, upToDateAtMs: Long, interruption: Flow<Any>,
+        controller: AndroidHaydnBetaController, channels: WakeChannels, readUpTo: (String) -> Long, interruption: Flow<Any>,
     ) = coroutineScope {
         for ((relay, names) in channels) for (some in names.chunked(WakeWatch.MOST_CHANNELS)) launch {
             var last: WakeAnswer? = null
@@ -309,7 +313,7 @@ class HaydnConnectionService : Service() {
                 }
                 last = answers.singleOrNull()?.takeIf { it.server == relay }
                 offline = if (answers.isEmpty()) offline + 1 else 0
-                if (answers.isNotEmpty()) alertAbout(controller, answers, upToDateAtMs, askedAtMs)
+                if (answers.isNotEmpty()) alertAbout(controller, answers, readUpTo, askedAtMs)
                 if (last?.report?.waits != true || hurried.isTooOften(askedAtMs)) {
                     // Not all phones at once, for example after the server was restarted.
                     delay(SyncPollingPolicy.backgroundDelayMs(hasActiveCall = false, offline) + Random.nextLong(1_000L))
@@ -332,7 +336,7 @@ class HaydnConnectionService : Service() {
 
     /** A locked phone can't open its keys, so it can't read what arrived. The relay only says that something did. */
     private suspend fun checkWhileLocked(
-        controller: AndroidHaydnBetaController, channels: WakeChannels, upToDateAtMs: Long,
+        controller: AndroidHaydnBetaController, channels: WakeChannels, readUpTo: (String) -> Long,
     ): Boolean {
         val askedAtMs = SystemClock.elapsedRealtime()
         // At once, so that a server that is down doesn't hold up hearing that a call is over.
@@ -350,14 +354,14 @@ class HaydnConnectionService : Service() {
             }.awaitAll().flatten()
         }
         if (answers.isEmpty()) return channels.isEmpty()
-        alertAbout(controller, answers, upToDateAtMs, askedAtMs)
+        alertAbout(controller, answers, readUpTo, askedAtMs)
         return true
     }
 
     @Synchronized
-    private fun alertAbout(controller: AndroidHaydnBetaController, answers: List<WakeAnswer>, upToDateAtMs: Long, askedAtMs: Long) {
+    private fun alertAbout(controller: AndroidHaydnBetaController, answers: List<WakeAnswer>, readUpTo: (String) -> Long, askedAtMs: Long) {
         val onCall = controller.wakeChannelsOf(controller.activeCall.value)
-        val signal = watch.take(answers, upToDateAtMs, askedAtMs, SystemClock.elapsedRealtime(), onCall)
+        val signal = watch.take(answers, readUpTo, askedAtMs, SystemClock.elapsedRealtime(), onCall)
         // Also for a call that rang and wasn't answered.
         if (signal.message || (lockedCall.value && !signal.ringing)) HaydnAlerts.post(this)
         lockedCall.value = signal.ringing

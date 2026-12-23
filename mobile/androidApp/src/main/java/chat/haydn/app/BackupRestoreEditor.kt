@@ -38,6 +38,8 @@ internal fun BackupRestoreEditor(
     }
 
     DisposableEffect(Unit) { onDispose { clearImport() } }
+    // The chosen file stays, so that somebody can take their time to look up the password.
+    ClearSecrets { password = "" }
 
     val openDocument = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult

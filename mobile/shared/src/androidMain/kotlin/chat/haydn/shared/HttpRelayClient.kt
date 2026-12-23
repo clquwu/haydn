@@ -3,6 +3,7 @@ package chat.haydn.shared
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
@@ -233,6 +234,7 @@ class HttpRelayClient(
             val from = pos?.let { "&pos=" + java.net.URLEncoder.encode(it, "UTF-8") }.orEmpty()
             var lastError: Throwable? = null
             for (op in failoverPool.orderedFor(OperatorCapability.EDGE, System.currentTimeMillis())) {
+                ensureActive()
                 val base = op.trim().trimEnd('/')
                 try {
                     val (code, body) = getRaw("$base$path$from", MAX_JSON_BYTES)
@@ -257,6 +259,7 @@ class HttpRelayClient(
                 ?: throw SecurityException("Refusing non-relay GIF URL")
             var lastError: Throwable? = null
             for (op in failoverPool.orderedFor(OperatorCapability.EDGE, System.currentTimeMillis())) {
+                ensureActive()
                 val base = op.trim().trimEnd('/')
                 try {
                     val (code, body) = getRaw("$base$relPath", MAX_GIF_BYTES)
@@ -1109,6 +1112,7 @@ class HttpRelayClient(
             var lastErr: Throwable? = null
             var sawNotFound = false
             for (base in candidates) {
+                ensureActive()
                 try {
                     val (code, body) = getRaw("$base/v1/invites/$token", MAX_JSON_BYTES)
                     when (code) {
@@ -1183,6 +1187,7 @@ class HttpRelayClient(
         val failed = linkedSetOf<String>()
         var lastErr: Throwable? = null
         for (base in operators) {
+            ensureActive()
             try {
                 val (code, body) = getRaw(
                     "$base/v1/invites/inbox/$creatorAccount",
@@ -1331,6 +1336,7 @@ class HttpRelayClient(
             // Each server gives out names by itself, so all of them are asked.
             val found = mutableListOf<ExactHandleLookup>()
             for (base in operators) {
+                ensureActive()
                 try {
                     val (code, body) = getRaw("$base/v1/handles/$clean", MAX_JSON_BYTES)
                     when (code) {
@@ -1454,6 +1460,7 @@ class HttpRelayClient(
         val failed = linkedSetOf<String>()
         var lastErr: Throwable? = null
         for (base in operators) {
+            ensureActive()
             try {
                 val (code, body) = getRaw(
                     "$base/v1/handles/inbox/$accountIdHex",
@@ -1717,6 +1724,7 @@ class HttpRelayClient(
         )
         var lastError: Throwable? = null
         while (true) {
+            ensureActive()
             val base = placement.next() ?: break
             try {
                 val (code, _) = sendRaw(
@@ -1774,6 +1782,7 @@ class HttpRelayClient(
         var hadCorrupted = false
 
         for (base in candidates) {
+            ensureActive()
             try {
                 val (code, body) = getRaw("$base/v1/blobs/$objectIdHex", MAX_BLOB_BYTES)
                 when (code) {
@@ -1882,6 +1891,7 @@ class HttpRelayClient(
         val candidates = mutableListOf<Pair<Long, ByteArray>>()
         val now = System.currentTimeMillis()
         for (base in operators) {
+            ensureActive()
             try {
                 val proof = proofForOp(originAuthority(base))
                 var revision = 0L
@@ -1987,6 +1997,7 @@ class HttpRelayClient(
         val operators = failoverPool.orderedFor(OperatorCapability.SIA, System.currentTimeMillis())
         val now = System.currentTimeMillis()
         for (base in operators) {
+            ensureActive()
             try {
                 val proof = proofForOp(originAuthority(base))
                 val (code, body) = getRaw(

@@ -93,6 +93,7 @@ import chat.haydn.shared.NetworkWatch
 import chat.haydn.shared.KnownServers
 import chat.haydn.shared.BetaConversation
 import chat.haydn.shared.BetaTrustStatus
+import chat.haydn.shared.PlatformCrypto
 import chat.haydn.shared.CallPhase
 import chat.haydn.shared.ChatInput
 import chat.haydn.shared.HandlePolicy
@@ -156,6 +157,7 @@ class MainActivity : FragmentActivity() {
     internal val authSession by viewModels<AuthSession>()
     internal val drafts by viewModels<Drafts>()
     internal val voiceNote by viewModels<VoiceNoteDraft>()
+    internal val keyBackupExport by viewModels<KeyBackupExport>()
     private var sensitiveScreen = false
     /** No longer in front. Android can take its picture for the list of recent apps from here on. */
     private var stopped = false
@@ -359,7 +361,7 @@ object HaydnAppControllerHolder {
             }
         }
 
-    private val spareServers = BuildConfig.RELEASE_SERVERS.split(',').map { it.trim() }.filter { it.isNotEmpty() }
+    private val spareServers = BuildConfig.RELEASE_SERVERS.split(',').map { it.trim().trimEnd('/') }.filter { it.isNotEmpty() }
     private var updates: AppUpdates? = null
 
     /** Null in a build without the updater. Only used on the main thread. */
@@ -421,7 +423,8 @@ private suspend fun loadAttachment(
     val preview = if (!keyboardGif && mime.startsWith("image/")) {
         decodePhoto(bytes, side = 512) ?: run {
             bytes.fill(0)
-            throw AttachmentReadError("Couldn’t read that photo.")
+            // Sending would refuse it too, because Haydn can't remove what may be hidden in it.
+            throw AttachmentReadError(if (isInlinePhotoType(mime)) "Couldn’t read that photo." else "Haydn can’t send this kind of picture. Choose a JPEG, PNG or GIF.")
         }
     } else null
     return PendingAttachmentConfirm(conversationId, conversationTitle, name, mime, bytes, preview)
@@ -717,10 +720,11 @@ private fun HaydnBetaApp(
 
     fun toggleVoicePlayback(convo: BetaConversation, msgId: String) {
         val convoId = convo.id
-        fun inForeground() = lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) &&
-            screen == BetaScreen.Thread && controller.state.value.activeConversationId == convoId
+        fun canPlay() = lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) &&
+            screen == BetaScreen.Thread && controller.state.value.activeConversation
+                ?.takeIf { it.id == convoId }?.messages.orEmpty().playableForMs(msgId, PlatformCrypto.nowEpochMillis()) > 0
 
-        if (!inForeground()) return
+        if (!canPlay()) return
         if (activeVoiceMessageId == msgId) {
             if (voicePlaybackLoading) return
             val player = activeAudioPlayer ?: return playbackFailed()
@@ -752,7 +756,7 @@ private fun HaydnBetaApp(
                     expectedSha256Hex = sha,
                     mirrorOperators = message.mediaMirrors,
                 ).getOrThrow()
-                if (myGen != audioPlaybackGen || !isActive || !inForeground()) {
+                if (myGen != audioPlaybackGen || !isActive || !canPlay()) {
                     decryptedAudio.fill(0)
                     if (myGen == audioPlaybackGen) releaseActiveAudio()
                     return@launch
@@ -767,7 +771,7 @@ private fun HaydnBetaApp(
                 player.setDataSource(source)
                 player.setOnPreparedListener {
                     if (!isCurrent()) return@setOnPreparedListener
-                    if (!inForeground()) {
+                    if (!canPlay()) {
                         releaseActiveAudio()
                         return@setOnPreparedListener
                     }
@@ -787,11 +791,18 @@ private fun HaydnBetaApp(
                 player.prepareAsync()
             } catch (e: Exception) {
                 if (myGen == audioPlaybackGen) {
-                    if (isActive && inForeground()) playbackFailed() else releaseActiveAudio()
+                    if (isActive && canPlay()) playbackFailed() else releaseActiveAudio()
                 }
                 if (e is CancellationException) throw e
             }
         }
+    }
+
+    // Stops with its message, also when that expires or is hidden meanwhile.
+    LaunchedEffect(activeVoiceMessageId, state.activeConversation?.messages) {
+        val playing = activeVoiceMessageId ?: return@LaunchedEffect
+        delay(state.activeConversation?.messages.orEmpty().playableForMs(playing, PlatformCrypto.nowEpochMillis()))
+        releaseActiveAudio()
     }
 
     LaunchedEffect(activeVoiceMessageId, voicePlaybackPaused, voicePlaybackLoading) {
@@ -1431,10 +1442,13 @@ private fun HaydnBetaApp(
         screen = BetaScreen.Inbox
     }
 
-    // What happens in Spaces changes nothing in it, and a long chat takes a while.
+    val openChat = state.activeConversation
+    val thread = remember(openChat?.messages, openChat?.olderUpToMs) { HaydnFixtureMapper.thread(openChat) }
+    val chats = remember(state.conversations) { HaydnFixtureMapper.chats(state.conversations) }
+    // What happens in Spaces changes nothing in it.
     val chatState = state.copy(spaces = emptyList())
     val fixture = remember(chatState, pendingRecoveryWords) {
-        HaydnFixtureMapper.toFixture(chatState, pendingRecoveryWords)
+        HaydnFixtureMapper.toFixture(chatState, pendingRecoveryWords, chats, thread)
     }
 
     HaydnTheme(darkTheme = true) {
@@ -1953,7 +1967,7 @@ private fun HaydnBetaApp(
             val export = rememberEditorAction()
             EditorSheet(
                 title = if (fixture.privacyClaims) "Export encrypted backup" else "Export backup",
-                busy = export.busy || backupDocument.pending || backupDocument.save.busy,
+                busy = export.busy || backupDocument.save.busy,
                 onDismiss = { showRecoveryKeyBackupSheet = false },
             ) {
                 KeyBackupEditor(state, controller, backupDocument, export)

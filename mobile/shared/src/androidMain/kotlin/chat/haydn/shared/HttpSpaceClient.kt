@@ -1,6 +1,7 @@
 package chat.haydn.shared
 
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerialName
@@ -46,17 +47,19 @@ internal class SpaceHttpStatusException(
 internal fun SpaceManifestInfo.isNewSpace(me: String, name: String, known: Set<String>): Boolean =
     founderAccountHex == me && this.name == name && manifestRevision == 1L && spaceId !in known
 
+/** How a try to make a Space is saved. */
+internal fun creationOf(name: String, hub: String): String = "$hub $name"
+
 /**
  * A hub may have made a Space although its answer got lost. Asking another hub, or asking again, would make a second one.
- * The one it made is new in the [list]: another Space can have the same name. If the hub doesn't even say what it has,
- * [unsure] keeps what it had before under [attempt], for when the user tries again.
+ * The one it made is new in the [list]: another Space can have the same name. So what the hub had [before] an earlier try
+ * is saved with [note] first, and stays until it is certain that the hub made none, or until the Space is saved here.
  */
-internal fun makeOnce(
-    unsure: MutableMap<String, Set<String>>, attempt: String,
+internal suspend fun makeOnce(
+    before: Set<String>?, note: suspend (Set<String>?) -> Unit,
     list: () -> List<SpaceManifestInfo>, isNew: (SpaceManifestInfo) -> Boolean, make: () -> SpaceManifestInfo,
 ): SpaceManifestInfo {
     fun unclear() = NotDoneException("The server didn’t say whether it made the Space. Check your connection and try again.")
-    val before = unsure[attempt]
     val now = try {
         list()
     } catch (e: IOException) {
@@ -66,20 +69,18 @@ internal fun makeOnce(
     }
     val had = before ?: now.map { it.spaceId }.toSet()
     fun made(spaces: List<SpaceManifestInfo>) = spaces.firstOrNull { it.spaceId !in had && isNew(it) }
-    val space = (if (before == null) null else made(now)) ?: try {
+    if (before != null) made(now)?.let { return it }
+    // Also when the app is closed before the answer comes.
+    note(had)
+    return try {
         make()
     } catch (e: Exception) {
-        if (e is SpaceHttpStatusException && e.statusCode in 400..499) throw e
-        val after = try {
-            list()
-        } catch (_: Exception) {
-            unsure[attempt] = had
-            throw unclear()
-        }
-        made(after) ?: throw e
+        val refused = e is SpaceHttpStatusException && e.statusCode in 400..499
+        val after = if (refused) emptyList() else try { list() } catch (_: Exception) { throw unclear() }
+        made(after)?.let { return it }
+        note(null)
+        throw e
     }
-    unsure -= attempt
-    return space
 }
 
 /** A search cut short would find something else than what was asked for. */
@@ -292,17 +293,20 @@ class HttpSpaceClient(
 
     private suspend fun <T> withHubFailover(
         hubs: List<String>,
-        block: (hub: String) -> T,
+        block: suspend (hub: String) -> T,
     ): Pair<String, T> = withContext(Dispatchers.IO) {
         var lastErr: Throwable? = null
         for (rawHub in hubs) {
             val hub = rawHub.trim().trimEnd('/')
             if (hub.isEmpty()) continue
+            // Whoever gave up doesn't want it from another hub either.
+            ensureActive()
             try {
                 return@withContext hub to block(hub)
             } catch (e: SpaceHttpStatusException) {
                 // Audit H-10: on 401, token was evicted; retry ONCE on the same hub with a fresh Falcon session!
                 if (e.statusCode == 401) {
+                    ensureActive()
                     try {
                         return@withContext hub to block(hub)
                     } catch (retryErr: SpaceHttpStatusException) {
@@ -336,8 +340,9 @@ class HttpSpaceClient(
         founderDisplayName: String,
         /** The Spaces that are on this phone. */
         known: Set<String>,
-        /** See [makeOnce]. */
-        unsure: MutableMap<String, Set<String>>,
+        /** Read and save what a hub had before a try, see [makeOnce]. */
+        unsure: suspend (attempt: String) -> Set<String>?,
+        note: suspend (attempt: String, had: Set<String>?) -> Unit,
     ): Pair<String, SpaceManifestInfo> = withHubFailover(hubs) { hub ->
         // The one that has it comes first, because the others get their copy from there.
         val body = JSONObject()
@@ -346,8 +351,9 @@ class HttpSpaceClient(
             .put("founder_display_name", founderDisplayName)
             .put("active_hubs", JSONArray(listOf(hub) + (hubs - hub)))
             .toString()
+        val attempt = creationOf(name, hub)
         makeOnce(
-            unsure, attempt = "$hub $name",
+            unsure(attempt), note = { note(attempt, it) },
             list = { spacesOn(hub, accountIdHex) },
             isNew = { it.isNewSpace(accountIdHex, name, known) },
             make = { json.decodeFromString<SpaceManifestInfo>(requestJson("POST", "$hub/v1/spaces", body, sessionTokenFor(hub, accountIdHex))) },
@@ -380,7 +386,9 @@ class HttpSpaceClient(
         spaceId: String,
     ): Pair<String, SpaceManifestInfo> {
         val safeSpaceId = requireSafeId(spaceId, "spaceId")
-        return withHubFailover(hubs) { hub ->
+        // If the answer gets lost, a second hub must not make another code: only one of the two would stay.
+        val answering = listSpaces(hubs, accountIdHex).first
+        return withHubFailover(listOf(answering)) { hub ->
             val tok = sessionTokenFor(hub, accountIdHex)
             val raw = requestJson("POST", "$hub/v1/spaces/$safeSpaceId/invite/rotate", "{}", tok)
             json.decodeFromString<SpaceManifestInfo>(raw)

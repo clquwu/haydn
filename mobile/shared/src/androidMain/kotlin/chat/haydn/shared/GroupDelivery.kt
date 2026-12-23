@@ -46,9 +46,7 @@ internal fun PersistedBetaBundle.archivedGroups(): Set<String> = appState.conver
 internal fun PersistedBetaBundle.copiesToStop(conversationId: String, nowMs: Long = PlatformCrypto.nowEpochMillis()): List<PersistedOutboxDraft> {
     val archived = archivedGroups()
     return outboxDrafts[conversationId].orEmpty().filter { draft ->
-        draft.disappearedWaiting(nowMs) || archived.isNotEmpty() && draft.isWaiting &&
-            runCatching { HaydnEvent.decode(Base64.getDecoder().decode(draft.eventBytesB64)).kind as? EventKind.GroupSync }.getOrNull()
-                ?.let { it.groupId in archived && (it.action == "message" || it.action == GROUP_CREATE) } == true
+        draft.disappearedWaiting(nowMs) || archived.isNotEmpty() && draft.isWaiting && draft.bringsGroup in archived
     }
 }
 

@@ -12,6 +12,7 @@ captures/
 target/
 **/*.rs.bk
 mobile/shared/src/androidMain/jniLibs/
+mobile/shared/src/androidMain/.jniLibs-*/
 
 # Node / Web
 node_modules/

@@ -231,7 +231,13 @@ data class PersistedOutboxDraft(
     val quarantineReason: String? = null,
     /** From then on the event isn't kept here any longer than it has to be. */
     val expiresAtMs: Long? = null,
-)
+) {
+    /** The group this brings a message or an invite of. Every send asks this of all that waits, and it takes a while to read. */
+    internal val bringsGroup: String? by lazy {
+        val copy = runCatching { HaydnEvent.decode(java.util.Base64.getDecoder().decode(eventBytesB64)).kind }.getOrNull() as? EventKind.GroupSync
+        copy?.groupId?.takeIf { copy.action == "message" || copy.action == GROUP_CREATE }
+    }
+}
 
 @Serializable
 data class VerifiedContactRecord(
@@ -270,6 +276,8 @@ data class PersistedBetaBundle(
     val conversationMeta: Map<String, ConversationCryptoMeta> = emptyMap(),
     /** Chats where the other person hasn't got this account's new display name yet. */
     val chatsWithOldName: Set<String> = emptySet(),
+    /** Creations of a Space that nobody confirmed, see [makeOnce]. */
+    val unsureSpaces: Map<String, Set<String>> = emptyMap(),
     /** Servers that haven't answered since then, while others did. */
     val serversDownSinceMs: Map<String, Long> = emptyMap(),
     val pendingOutgoingInvites: Map<String, PendingOutgoingInvite> = emptyMap(),

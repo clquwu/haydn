@@ -17,9 +17,12 @@ tools=$(ls -d "${ANDROID_HOME:?}"/build-tools/* | sort -V | tail -1)
 fail() { echo "$*" >&2; exit 1; }
 case $version in *[!0-9.]* | '') fail "The version must look like 0.3.0" ;; esac
 
-# A test build can be opened up by anybody who holds the phone, so it never goes to a server.
-[ "$type" = release ] || [ -n "${HAYDN_ALLOW_CHANGES:-}" ] && [ "$type" = release -o -z "${PUBLISH_TO:-}" ] ||
+# A test build can be opened up by anybody who holds the phone, and with HAYDN_ALLOW_CHANGES nobody checks what the app
+# is made from. Neither ever goes to a server.
+[ "$type" = release ] || [ -n "${HAYDN_ALLOW_CHANGES:-}" ] ||
   fail "BUILD_TYPE is $type. Only for a test on your own computer: with HAYDN_ALLOW_CHANGES=1 and without PUBLISH_TO"
+[ -z "${HAYDN_ALLOW_CHANGES:-}" ] || [ -z "${PUBLISH_TO:-}" ] ||
+  fail "HAYDN_ALLOW_CHANGES is set. Only for a test on your own computer, without PUBLISH_TO"
 
 mkdir -p "$OUT"
 work=$(mktemp -d)
@@ -73,7 +76,10 @@ from pathlib import Path
 file, work = json.load(open(sys.argv[1])), Path(sys.argv[2])
 (work / "last").write_bytes(b"haydn-app-release-v1\n" + base64.b64decode(file["release"]))
 (work / "last-signature").write_bytes(base64.b64decode(file["signature"]))
-(work / "last-number").write_text(str(json.loads(base64.b64decode(file["release"]))["version_code"]))
+release = json.loads(base64.b64decode(file["release"]))
+(work / "last-number").write_text(str(release["version_code"]))
+# Older releases don't say it.
+(work / "last-signer").write_text(release.get("signer", ""))
 P
   openssl dgst -sha256 -verify "$work/public" -signature "$work/last-signature" "$work/last" > /dev/null 2>&1 ||
     fail "RELEASE_KEY isn't the key of the last release in $OUT. $other_key"
@@ -128,7 +134,12 @@ done
 [ "$signed" -ge $((keys / 2 + 1)) ] || fail "Only $signed of $keys people have signed $SERVER_LIST"
 echo "Servers in this release: $listed"
 # Phones that lose all their servers find updates and new servers only here, and it can't be changed on them later.
-[ -n "${SERVERS:-}" ] || fail "SERVERS is empty. Name the servers that every phone can ask for updates"
+# Without a / at the end, as the app compares them.
+SERVERS=$(printf '%s\n' "${SERVERS:-}" | tr ',' '\n' | sed -e 's/^[[:space:]]*//' -e 's:[/[:space:]]*$::' -e '/^$/d' | paste -s -d , -)
+[ -n "$SERVERS" ] || fail "SERVERS is empty. Name the servers that every phone can ask for updates"
+for server in $(printf '%s' "$SERVERS" | tr ',' ' '); do
+  case $server in https://?*) ;; *) [ "$type" != release ] || fail "SERVERS names one that isn't with https://: $server" ;; esac
+done
 mkdir "$work/assets"
 cp "$work/servers.json" "$work/assets/servers.json"
 # The app's own code has the last word.
@@ -148,7 +159,7 @@ mv "$OUT/last-version-code.part" "$OUT/last-version-code"
 # An app from an earlier build must not be taken for the new one.
 rm -f "$mobile/androidApp/build/outputs/apk/$type/"*.apk
 (cd "$mobile" && sh gradlew -q ":androidApp:assemble$(printf '%s' "$type" | cut -c1 | tr a-z A-Z)$(printf '%s' "$type" | cut -c2-)" \
-  "-Phaydn.releaseKey=$public" "-Phaydn.releaseServers=${SERVERS:-}" \
+  "-Phaydn.releaseKey=$public" "-Phaydn.releaseServers=$SERVERS" \
   -Phaydn.updater=true -Phaydn.linkedBrowser=false "-Phaydn.listKeys=$list_keys" "-Phaydn.serverList=$work/assets" "-Phaydn.versionCode=$code" "-Phaydn.version=$version")
 set -- "$mobile/androidApp/build/outputs/apk/$type/"*.apk
 [ $# = 1 ] && [ -e "$1" ] || fail "Gradle made no app, or more than one: $*"
@@ -173,24 +184,33 @@ apk=haydn-$code.apk
 "$tools/apksigner" sign --ks "$KEYSTORE" --ks-key-alias "$KEY_ALIAS" ${KEYSTORE_PASSWORD:+--ks-pass env:KEYSTORE_PASSWORD} \
   --v4-signing-enabled false --out "$work/$apk" "$work/aligned.apk"
 "$tools/apksigner" verify --min-sdk-version 28 "$work/$apk"
+signer_of() { # app
+  "$tools/apksigner" verify --min-sdk-version 28 --print-certs "$1" | sed -n 's/.*certificate SHA-256 digest: *//p' | sort -u | paste -s -d ' ' -
+}
+signer=$(signer_of "$work/$apk")
+[ -n "$signer" ] || fail "The certificate of the new app can't be read"
+# The last app may be missing after a restore, but its announcement says who signed it.
+last_signer=$(cat "$work/last-signer" 2> /dev/null || :)
 if [ -e "$OUT/haydn-$highest.apk" ]; then
-  for signed_app in "$OUT/haydn-$highest.apk" "$work/$apk"; do
-    "$tools/apksigner" verify --min-sdk-version 28 --print-certs "$signed_app" | grep 'certificate SHA-256' > "$work/$(basename "$signed_app").certificate" ||
-      fail "The certificate of $signed_app can't be read"
-  done
-  cmp -s "$work/haydn-$highest.apk.certificate" "$work/$apk.certificate" || fail "KEYSTORE isn't the one of the last release in $OUT. $other_key"
+  last_signer=$(signer_of "$OUT/haydn-$highest.apk")
+  [ -n "$last_signer" ] || fail "The certificate of $OUT/haydn-$highest.apk can't be read"
+fi
+if [ -n "$last_signer" ]; then
+  [ "$signer" = "$last_signer" ] || fail "KEYSTORE isn't the one of the last release in $OUT. $other_key"
+elif [ -e "$OUT/latest.json" ]; then
+  echo "Nobody checked that KEYSTORE is the one of the last release, because its app isn't in $OUT. Try this update on a phone first" >&2
 fi
 [ "$(wc -c < "$work/$apk")" -le $((400 * 1024 * 1024)) ] || fail "The app is bigger than the 400 MB that phones accept"
 
-python3 -I - "$code" "$version" "${MIN_VERSION_CODE:-0}" "$apk" "$work/$apk" "$notes" "${SERVERS:-}" > "$work/release.json" <<'P'
+python3 -I - "$code" "$version" "${MIN_VERSION_CODE:-0}" "$apk" "$work/$apk" "$notes" "$SERVERS" "$signer" > "$work/release.json" <<'P'
 import hashlib, json, os, sys, time
-code, version, oldest, name, path, notes, servers = sys.argv[1:]
+code, version, oldest, name, path, notes, servers, signer = sys.argv[1:]
 with open(path, "rb") as f:
     digest = hashlib.file_digest(f, "sha256").hexdigest() if hasattr(hashlib, "file_digest") else hashlib.sha256(f.read()).hexdigest()
 print(json.dumps({
     "version_code": int(code), "version": version, "min_version_code": int(oldest), "made_at_ms": int(time.time() * 1000),
     "file": name, "size": os.path.getsize(path), "sha256": digest, "notes": notes,
-    "servers": [s.strip() for s in servers.split(",") if s.strip()],
+    "servers": servers.split(","), "signer": signer,
 }))
 P
 { printf 'haydn-app-release-v1\n'; cat "$work/release.json"; } > "$work/text"

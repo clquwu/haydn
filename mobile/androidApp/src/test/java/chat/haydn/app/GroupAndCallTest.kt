@@ -134,6 +134,15 @@ class GroupAndCallTest {
     }
 
     @Test
+    fun aVoiceNoteStopsWithItsMessage() {
+        val note = BetaMessage("v", fromMe = false, senderName = "Ada", text = null, voiceDurationMs = 60_000, createdAtMs = 1, timeLabel = "")
+        fun left(vararg messages: BetaMessage) = messages.toList().playableForMs("v", nowMs = 100)
+        assertEquals(Long.MAX_VALUE, left(note))
+        assertEquals(listOf(50L, 0L), listOf(left(note.copy(expiresAtMs = 150)), left(note.copy(expiresAtMs = 90))))
+        assertEquals(listOf(0L, 0L), listOf(left(note.copy(hiddenLocally = true)), left()))
+    }
+
+    @Test
     fun aGapInTheThreadIsWhereMessagesAreNotLoadedYet() {
         fun gap(upToMs: Long?) = HaydnFixtureMapper.toFixture(state.copy(conversations = listOf(dm.copy(
             hasOlderMessages = true, olderUpToMs = upToMs,

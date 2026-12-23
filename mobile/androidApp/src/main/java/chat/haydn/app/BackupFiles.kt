@@ -2,10 +2,13 @@ package chat.haydn.app
 
 import android.content.Context
 import android.net.Uri
+import android.provider.DocumentsContract
 import chat.haydn.shared.HaydnKeyBackup
 import java.io.IOException
 import java.io.InputStream
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
@@ -56,7 +59,36 @@ internal suspend fun readPasswordBackup(stream: InputStream): String {
     }
 }
 
-internal suspend fun writeBackupDocument(context: Context, uri: Uri, json: String) = withContext(Dispatchers.IO) {
+/** Fails with what to tell the user, and leaves no unfinished file behind if it can. [json] is null if Android closed the app meanwhile. */
+internal suspend fun saveBackupDocument(context: Context, uri: Uri, json: String?) {
+    var problem = "Backup interrupted. Export again to save a new file."
+    var cancelled: CancellationException? = null
+    if (json != null) {
+        try {
+            return writeBackupDocument(context, uri, json)
+        } catch (e: CancellationException) {
+            cancelled = e
+        } catch (_: Exception) {
+            problem = "Couldn’t save the file. Try another location."
+        }
+    }
+    val removed = withContext(NonCancellable + Dispatchers.IO) {
+        removeUnfinishedBackup({ readBackupDocument(context, uri) }) { DocumentsContract.deleteDocument(context.contentResolver, uri) }
+    }
+    throw cancelled ?: BackupFileError(if (removed) problem else "$problem An unusable file may still be in the folder.")
+}
+
+/** The user may have chosen to replace an older backup. While that one is whole, it stays. False if an unfinished file may be left. */
+internal suspend fun removeUnfinishedBackup(read: suspend () -> Unit, delete: () -> Boolean): Boolean = try {
+    read()
+    true
+} catch (_: IllegalArgumentException) {
+    runCatching(delete).getOrDefault(false)
+} catch (_: Exception) {
+    false
+}
+
+private suspend fun writeBackupDocument(context: Context, uri: Uri, json: String) = withContext(Dispatchers.IO) {
     context.checkBackupDocument(uri)
     val bytes = json.encodeToByteArray()
     try {

@@ -318,7 +318,7 @@ internal suspend fun AndroidHaydnBetaController.handleIncomingGroupSync(
             if (expiresAt != null && expiresAt <= nowMs) return
             val known = groupMessages(gid) ?: return
             // Null if this message is here already.
-            val messageId = known.newId(innerEvent.eventIdHex, senderAccountIdHex, senderLabel)
+            val messageId = known.newId(innerEvent.eventIdHex, senderAccountIdHex)
             fun show(message: BetaMessage) = addIncomingMessage(gid, message.copy(senderAccount = senderAccountIdHex), alongside)
 
             when (val k = innerEvent.kind) {

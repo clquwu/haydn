@@ -236,7 +236,7 @@ fun HaydnThreadScreen(
             LaunchedEffect(list) {
                 snapshotFlow { list.firstVisibleItemIndex }.collect { if (it == 0) newBelow = false }
             }
-            val targetIndex = messages.lastIndex - messages.indexOfFirst { it.id == highlight }
+            val targetIndex = highlight?.let { id -> messages.lastIndex - messages.indexOfFirst { it.id == id } } ?: -1
             val targetFound = targetIndex in messages.indices
             LaunchedEffect(list, targetFound) {
                 if (!targetFound) return@LaunchedEffect

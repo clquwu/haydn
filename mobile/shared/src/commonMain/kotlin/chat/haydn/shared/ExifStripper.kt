@@ -575,11 +575,15 @@ object ExifStripper {
                                 ""
                             }
                             val keepApp = appId == "NETSCAPE2.0" || appId == "ANIMEXTS1.0"
-                            if (keepApp) {
-                                bytes.copyInto(out, outLen, i, idStart + headerLen)
-                                outLen += 3 + headerLen
+                            val start = idStart + headerLen
+                            val end = copySubBlocks(start, copy = false)
+                            // Only how often it plays. Anything can stand in further blocks.
+                            if (keepApp && bytes[start].toInt() == 3 && bytes[start + 1].toInt() == 1) {
+                                bytes.copyInto(out, outLen, i, start + 4)
+                                outLen += start + 4 - i
+                                out[outLen++] = 0
                             }
-                            i = copySubBlocks(idStart + headerLen, copy = keepApp)
+                            i = end
                         }
                         else -> {
                             // Strip Comment (0xFE), Plain Text (0x01), and all other unknown extensions

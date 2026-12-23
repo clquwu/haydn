@@ -1,7 +1,10 @@
 package chat.haydn.shared
 
 import java.io.File
+import java.io.FileOutputStream
 import java.io.IOException
+import java.nio.channels.FileChannel
+import java.nio.file.StandardOpenOption
 import java.security.KeyStore
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.sync.withLock
@@ -223,15 +226,33 @@ internal suspend fun AndroidHaydnBetaController.eraseThisPhoneNow() {
     runCatching { leaveSpaceVoice() }
     runCatching { endActiveCall() }
     serializedTx {
-        // From here on the next start goes on with it.
-        commitBundle(bundle.copy(appState = bundle.appState.copy(accountDeletion = bundle.appState.accountDeletion?.copy(erasing = true))))
+        // From here on the next start goes on with it. After a try that failed, there may be nothing left to save it in.
+        if (!erasure.unfinished) commitBundle(bundle.copy(appState = bundle.appState.copy(accountDeletion = bundle.appState.accountDeletion?.copy(erasing = true))))
         eraseEverythingLocked()
     }
     initialize()
 }
 
+/**
+ * Erasing goes on with the next start until all of it worked. The saved state can't say so, because it is erased too, so an
+ * empty file does. It exists before anything is erased, and is deleted last.
+ */
+internal class Erasure(private val marker: File) {
+    val unfinished: Boolean get() = marker.exists()
+
+    fun run(erase: () -> Unit) {
+        FileOutputStream(marker).use { it.fd.sync() }
+        // A new file is only safe once its folder is saved too.
+        FileChannel.open(marker.absoluteFile.parentFile!!.toPath(), StandardOpenOption.READ).use { it.force(true) }
+        erase()
+        if (!marker.delete()) throw IOException("The phone isn’t erased yet")
+    }
+}
+
+internal val AndroidHaydnBetaController.erasure get() = Erasure(File(appContext.noBackupFilesDir, "haydn-erasing"))
+
 /** Keys first, so that whatever is left after an interruption can't be read any more. */
-internal fun AndroidHaydnBetaController.eraseEverythingLocked() {
+internal fun AndroidHaydnBetaController.eraseEverythingLocked() = erasure.run {
     closeCachedEndpoint()
     closeCachedAccount()
     clearCachedKeyStores()
@@ -247,6 +268,7 @@ internal fun AndroidHaydnBetaController.eraseEverythingLocked() {
     // An update of the app may be there, which has nothing to do with the account.
     appContext.cacheDir.listFiles().orEmpty().filter { it.name != "update" }.forEach { it.deleteRecursively() }
     stateStore.wipeAll()
+    check(!stateStore.hasExistingEncryptedState()) { "The saved state is still there" }
     appContext.getSystemService(android.app.NotificationManager::class.java)?.cancelAll()
 
     liveFencedConversations.clear()
@@ -257,6 +279,7 @@ internal fun AndroidHaydnBetaController.eraseEverythingLocked() {
     browserSessions.clear()
     browserChats.clear()
     unsavedMissedCalls.clear()
+    holdUps.clear()
     spaceSessionTokens.clear()
     sharedAccountRecords.clear()
     chatServerRetryAtMs.clear()

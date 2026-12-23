@@ -23,7 +23,7 @@ fun attachmentDisplayName(displayName: String?, mimeType: String): String {
         '.' in name -> return name.shortFileName()
         else -> name
     }
-    return base.take(79 - extension.length) + "." + extension
+    return "$base.$extension".shortFileName()
 }
 
 /** At most 80 characters. The ending stays, or the file wouldn't open any more. */

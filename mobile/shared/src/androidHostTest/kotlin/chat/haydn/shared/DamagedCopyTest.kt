@@ -1,35 +1,20 @@
 package chat.haydn.shared
 
-import java.net.InetAddress
-import java.net.ServerSocket
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
-import kotlin.concurrent.thread
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertNull
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 
 class DamagedCopyTest {
     /** Answers everything with [body]. */
-    private fun serve(body: ByteArray, code: () -> Int = { 200 }): ServerSocket {
-        val server = ServerSocket(0, 5, InetAddress.getByName("127.0.0.1"))
-        thread(isDaemon = true) {
-            runCatching {
-                while (true) server.accept().use { socket ->
-                    val input = socket.getInputStream()
-                    val head = StringBuilder()
-                    while (!head.endsWith("\r\n\r\n")) head.append(input.read().toChar())
-                    socket.getOutputStream().run {
-                        write("HTTP/1.1 ${code()} OK\r\nContent-Length: ${body.size}\r\nConnection: close\r\n\r\n".toByteArray() + body)
-                        flush()
-                    }
-                }
-            }
-        }
-        return server
-    }
+    private fun serve(body: ByteArray, code: () -> Int = { 200 }) =
+        localServer().onRequest { socket, _, _ -> socket.reply("${code()} OK", body) }
 
     @Test
     fun aDamagedBackupChunkIsFetchedFromTheNextServer() {
@@ -37,7 +22,7 @@ class DamagedCopyTest {
         val hash = PlatformCrypto.sha256(whole).toHexLower()
         serve(ByteArray(500) { 2 }).use { bad ->
             serve(whole).use { good ->
-                val (badUrl, goodUrl) = listOf(bad, good).map { "http://127.0.0.1:${it.localPort}" }
+                val (badUrl, goodUrl) = listOf(bad, good).map { it.url }
                 val failed = mutableListOf<String>()
                 val found = mutableListOf<String>()
                 fun fetch(vararg servers: String) = runBlocking {
@@ -53,6 +38,26 @@ class DamagedCopyTest {
     }
 
     @Test
+    fun noOtherServerIsAskedOnceNobodyWaits() {
+        val stalled = CountDownLatch(1)
+        val left = CountDownLatch(1)
+        val asked = AtomicInteger()
+        localServer().onRequest { socket, _, _ -> stalled.countDown(); left.await(5, TimeUnit.SECONDS); socket.close() }.use { first ->
+            serve(byteArrayOf(1)) { asked.incrementAndGet(); 200 }.use { second ->
+                val relay = HttpRelayClient(listOf(first.url, second.url), autoTwoHopOhttp = false)
+                runBlocking {
+                    val waiting = launch(Dispatchers.IO) { relay.getEncryptedBlobChecked("ab".repeat(32), emptyList(), null) }
+                    stalled.await(5, TimeUnit.SECONDS)
+                    waiting.cancel()
+                    left.countDown()
+                    waiting.join()
+                }
+                assertEquals(0, asked.get())
+            }
+        }
+    }
+
+    @Test
     fun allServersAreAskedForARecordAtTheSameTime() {
         val both = CountDownLatch(2)
         // Each of them only answers once the other was asked too.
@@ -60,7 +65,7 @@ class DamagedCopyTest {
         val record = """{"revision":1}""".toByteArray()
         serve(record, together).use { one ->
             serve(record, together).use { two ->
-                val relay = HttpRelayClient(listOf(one, two).map { "http://127.0.0.1:${it.localPort}" }, autoTwoHopOhttp = false)
+                val relay = HttpRelayClient(listOf(one, two).map { it.url }, autoTwoHopOhttp = false)
                 runBlocking { relay.fetchAccountStatementsFromChecked("ab".repeat(32), 2, { _, _ -> "digest" }, true, 1, "digest", false) }
                 assertEquals(0, both.count)
             }

@@ -127,13 +127,13 @@ class SpacesIntegrationTest {
             quilDispatchStatus = "local_verified_checkpoint")
         val status = SpaceAnchorStatusInfo(space.id, currentManifestRevision = 1, currentAnchorDigestHex = digest,
             matchesCurrentManifest = true, anchor = local)
-        assertEquals("Verified local checkpoint matching rev 1", status.checkpointLabel(manifest))
+        assertEquals("Its server says: signed by an admin (rev 1)", status.checkpointLabel(manifest))
         val ready = status.copy(anchor = local.copy(quilDispatchStatus = "quil_frame_ready"))
-        assertEquals("Quilibrium frame ready (rev 1)", ready.checkpointLabel(manifest))
+        assertEquals("Its server says: ready for Quilibrium (rev 1)", ready.checkpointLabel(manifest))
         val confirmed = status.copy(anchor = local.copy(quilDispatchStatus = "quil_broadcast_confirmed:receipt"))
-        assertEquals("Quilibrium broadcast confirmed", confirmed.checkpointLabel(manifest))
+        assertEquals("Its server says: sent to Quilibrium", confirmed.checkpointLabel(manifest))
         val unconfirmed = status.copy(anchor = local.copy(quilDispatchStatus = "quil_broadcast_confirmed"))
-        assertEquals("Verified local checkpoint matching rev 1", unconfirmed.checkpointLabel(manifest))
+        assertEquals("Its server says: signed by an admin (rev 1)", unconfirmed.checkpointLabel(manifest))
         val pending = "Not anchored at current revision yet"
         assertEquals(pending, confirmed.copy(matchesCurrentManifest = false).checkpointLabel(manifest))
         assertEquals(pending, ready.copy(matchesCurrentManifest = false).checkpointLabel(manifest))
@@ -257,12 +257,24 @@ class SpacesIntegrationTest {
         assertEquals("You", row.author)
         assertEquals("Private", row.body)
         assertEquals(listOf("🔥" to 2), row.reactions)
+        fun quoted(id: String) = chat.copy(messages = chat.messages + message.copy(eventIdHex = "reply", replyToEventIdHex = id, replyPreviewText = "Private"))
+            .vaultMessages("").last().replyPreview
+        assertEquals("Private", quoted("m"))
+        assertNull(quoted("hidden"))
         assertTrue(chat.copy(isLocked = true).vaultMessages("").isEmpty())
         assertTrue(chat.copy(isLocalCoppiceBacked = false).vaultMessages("").isEmpty())
         assertTrue(space.hostedEvents("vault", listOf(event.copy(channelId = "vault"))).isEmpty())
         assertEquals(listOf(event), space.hostedEvents("general", listOf(
             event.copy(privacyTier = SpaceChannelPrivacyTier.PRIVATE_VAULT), event.copy(spaceId = "other"),
             event.copy(channelId = "vault"), event, event)))
+    }
+
+    @Test fun lengthsAreCountedAsHubsCountThem() {
+        assertEquals(160, "👍".repeat(160).characters)
+        assertTrue("a".repeat(48).isShortName)
+        assertFalse("a".repeat(49).isShortName)
+        assertFalse("é".repeat(25).isShortName)
+        assertFalse("".isShortName)
     }
 
     @Test fun aVaultSaysWhenAMessageDidNotReachEverybody() {

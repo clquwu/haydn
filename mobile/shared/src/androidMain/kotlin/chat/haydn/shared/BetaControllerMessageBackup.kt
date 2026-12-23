@@ -37,6 +37,8 @@ internal class BackupMemory {
     val wholeBackup = Mutex()
     val serverRetryAtMs = mutableMapOf<String, Long>()
     val listReadAtMs = mutableMapOf<String, Long>()
+    /** By server, the chunks it took or gave back since its list was read. */
+    val chunksSeen = mutableMapOf<String, MutableSet<String>>()
     /** The same as [serverRetryAtMs] for the contact list. */
     val directoryRetryAtMs = mutableMapOf<String, Long>()
     val directoryReadAtMs = mutableMapOf<String, Long>()
@@ -302,6 +304,7 @@ internal class ArchiveSync(
                 atServer(server) { readList(server) }
             }
         }
+        if (now) for (server in own) checkChunks(server)
         fetchMissing()
         var added = publish()
         // What an upload that was cut off left behind would fill up the server.
@@ -333,7 +336,7 @@ internal class ArchiveSync(
         }
         if (app.bundle.pendingBackup != null) throw IOException("No server has the whole message backup yet")
         deleteUnused()
-        step { leaveOldServers() }
+        leaveOldServers()
         val notReached = own.count { it in memory.serverRetryAtMs }
         if (now && notReached == own.size) throw IOException("No backup server answered")
         return MessageBackupResult(added, notReached, unreadHistory, changesWait)
@@ -378,7 +381,45 @@ internal class ArchiveSync(
         // Usually nothing is new, and every save writes the whole state.
         if (next != app.bundle) app.commitBundle(next)
         memory.listReadAtMs[server] = memory.nowMs()
+        memory.chunksSeen.remove(server)
     }
+
+    private fun seenOn(server: String) = memory.chunksSeen.getOrPut(server) { mutableSetOf() }
+
+    private suspend fun upload(server: String, id: String, sealed: ByteArray) {
+        app.server(server).putChunk(id, sealed)
+        seenOn(server) += id
+    }
+
+    /** Chunks that [server] is said to have, but that nobody saw there lately. */
+    private fun chunksToCheck(server: String) = app.bundle.backupList.filter {
+        it.objectIdHex in app.bundle.backupCopies[server]?.chunks.orEmpty() && it.objectIdHex !in seenOn(server)
+    }
+
+    /** Reads them back, because a server can lose some and still have the list. The next [publish] copies what is missing. */
+    private suspend fun checkChunks(server: String) {
+        val unanswered = mutableSetOf<String>()
+        fun next() = if (memory.nowMs() < (memory.serverRetryAtMs[server] ?: 0L)) emptyList()
+            else chunksToCheck(server).filter { it.objectIdHex !in unanswered }.take(CHUNKS_PER_SYNC)
+        while (next().isNotEmpty()) {
+            step {
+                val lost = mutableSetOf<String>()
+                for (ref in next()) {
+                    val id = ref.objectIdHex
+                    val answer = runCatching { app.server(server).chunk(id) }.onFailure { if (it is CancellationException) throw it }
+                    if (answer.isFailure) unanswered += id
+                    else if (answer.getOrNull()?.let { ref.matches(it) } == true) seenOn(server) += id
+                    else lost += id
+                    if (app.othersWait()) break
+                }
+                if (lost.isNotEmpty()) app.commitBundle(app.bundle.withBackupCopy(server) { it.copy(chunks = it.chunks - lost) })
+            }
+            // In the background all of it is one turn, so the next sync does the rest.
+            if (!now) return
+        }
+    }
+
+    private fun ArchiveChunkRef.matches(bytes: ByteArray) = PlatformCrypto.sha256(bytes).toHexLower().equals(sha256Hex, ignoreCase = true)
 
     /** [gone] means that every server was asked and none has it. */
     private class Found(val bytes: ByteArray?, val gone: Boolean)
@@ -393,7 +434,7 @@ internal class ArchiveSync(
         for (server in (listOfNotNull(first) + sources).distinct()) {
             val answer = runCatching { app.server(server).chunk(id) }.onFailure { if (it is CancellationException) throw it }
             val bytes = answer.getOrNull()
-            if (bytes != null && PlatformCrypto.sha256(bytes).toHexLower().equals(ref.sha256Hex, ignoreCase = true)) {
+            if (bytes != null && ref.matches(bytes)) {
                 if (id !in copies[server]?.chunks.orEmpty()) {
                     app.commitBundle(app.bundle.withBackupCopy(server) { it.copy(chunks = it.chunks + id, unsure = it.unsure - id) })
                 }
@@ -485,7 +526,7 @@ internal class ArchiveSync(
                     found.bytes
                 } ?: if (id in lost) continue else throw IOException("A part of the backup can’t be reached")
                 if (id in app.bundle.backupCopies[server]?.chunks.orEmpty()) continue
-                app.server(server).putChunk(id, bytes)
+                upload(server, id, bytes)
                 copied += id
                 if (app.someoneWaits()) break
             }
@@ -648,7 +689,7 @@ internal class ArchiveSync(
             if (app.someoneWaits() && placed.values.none { it.isEmpty() }) break
             atServer(server) { for ((id, servers) in placed) {
                 val sealed = fresh.getValue(id)
-                app.server(server).putChunk(id, sealed)
+                upload(server, id, sealed)
                 servers += server
             } }
         }
@@ -660,6 +701,7 @@ internal class ArchiveSync(
             app.commitBundle(uploaded)
             throw IOException("Failed to upload encrypted archive chunk")
         }
+        val kept = plan.kept.ids()
         val chunkText = plan.batches.zip(new) { batch, ref -> ref.objectIdHex to batch.textByChat() }
         app.commitBundle(
             uploaded.withMessagesLeaving(until).copy(
@@ -674,7 +716,7 @@ internal class ArchiveSync(
                 hiddenInBackup = stillHidden,
                 hiddenWhileUnchecked = hiddenWhileUnchecked,
                 partlySentInBackup = partlySent,
-                backupChunkText = uploaded.backupChunkText.filterKeys { it in plan.kept.ids() } + chunkText,
+                backupChunkText = uploaded.backupChunkText.filterKeys { it in kept } + chunkText,
             ),
         )
         new.lastOrNull()?.let { memory.lastChunk = it.objectIdHex to plan.batches.last() }
@@ -830,17 +872,24 @@ internal class ArchiveSync(
     }
 
     /** Once everything is on the user's own servers, the ones they left can go. */
-    private fun leaveOldServers() {
+    private suspend fun leaveOldServers() {
+        fun left() = app.bundle.backupCopies.filter { (server, copy) -> server !in own && !copy.wipe }.keys
+        fun hasAll(server: String) = app.bundle.isBackupCurrentOn(server) && chunksToCheck(server).isEmpty()
         // One of them may have the only copy of what is missing. They stay until it is found, or until the user stops waiting.
-        if (app.bundle.missingBackupChunks.isNotEmpty() || own.none { app.bundle.isBackupCurrentOn(it) }) return
-        val left = app.bundle.backupCopies.filter { (server, copy) -> server !in own && !copy.wipe }
-        if (left.isEmpty()) return
-        val listed = app.bundle.archivedChunkRefs.ids()
-        app.commitBundle(
-            left.keys.fold(app.bundle) { next, server ->
-                next.withBackupCopy(server) { BackupCopy(chunks = it.chunks + it.unsure + listed, wipe = true, sinceMs = time()) }
-            },
-        )
+        if (left().isEmpty() || app.bundle.missingBackupChunks.isNotEmpty()) return
+        for (server in own) {
+            if (own.any(::hasAll)) break
+            if (app.bundle.isBackupCurrentOn(server)) checkChunks(server)
+        }
+        step {
+            if (app.bundle.missingBackupChunks.isNotEmpty() || own.none(::hasAll)) return@step
+            val listed = app.bundle.archivedChunkRefs.ids()
+            app.commitBundle(
+                left().fold(app.bundle) { next, server ->
+                    next.withBackupCopy(server) { BackupCopy(chunks = it.chunks + it.unsure + listed, wipe = true, sinceMs = time()) }
+                },
+            )
+        }
     }
 }
 
@@ -854,7 +903,8 @@ internal fun BetaMessage.toArchive(conversationId: String, disappearing: Set<Str
         eventIdHex = eventIdHex,
         fromMe = fromMe,
         senderName = senderName,
-        text = text?.takeIf { it.isNotBlank() } ?: return null,
+        // Written out, each invisible control character takes six, and the longest message has to fit into a chunk.
+        text = text?.filterNot { it < ' ' && it !in "\n\r\t" }?.takeIf { it.isNotBlank() } ?: return null,
         replyToEventIdHex = replyToEventIdHex,
         replyPreviewText = replyPreviewText.takeUnless { replyToEventIdHex in disappearing || replyExpiresAtMs != null },
         createdAtMs = createdAtMs,
