@@ -2,6 +2,7 @@ package chat.haydn.shared
 
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.Transient
 import kotlin.time.TimeMark
 import kotlin.time.TimeSource
 
@@ -15,6 +16,8 @@ data class TurnCredentials(
     val username: String,
     val credential: String,
     @SerialName("ttl_seconds") val ttlSeconds: Long,
+    /** By this phone's clock. Set when the server gives them out. */
+    @Transient val goodUntilMs: Long = 0L,
 )
 
 enum class CallPhase {

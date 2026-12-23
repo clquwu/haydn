@@ -35,7 +35,7 @@ class HaydnSyncWorker(
             }
             // Audit R5-M13: if protected storage failed to unlock/initialize, retry later instead of reporting success!
             if (controller.state.value.storageInitState == StorageInitState.LOCKED_OR_CORRUPTED) {
-                return Result.retry()
+                return againSoon()
             }
             if (!controller.state.value.isOnboarded) return Result.success()
             val syncRes = controller.syncNow()
@@ -48,14 +48,20 @@ class HaydnSyncWorker(
             HaydnAlerts.postUnread(applicationContext, controller)
             // Audit R4 §2: retry background sync if partial/full sync failed!
             if (syncRes.isFailure || controller.state.value.lastError != null) {
-                Result.retry()
+                againSoon()
             } else {
                 Result.success()
             }
         } catch (_: Throwable) {
-            Result.retry()
+            againSoon()
         }
     }
+
+    /**
+     * Android waits twice as long after each try, for up to five hours, and not for the regular 15 minutes. So a server that
+     * stays down must not count as a failure for ever, or news from the others would come just as rarely.
+     */
+    private fun againSoon(): Result = if (runAttemptCount < 3) Result.retry() else Result.success()
 
     companion object {
         private const val WORK_NAME = "haydn_periodic_catchup"

@@ -9,6 +9,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
+import kotlinx.serialization.json.Json
 
 class GroupDeliveryTest {
     private val event = WaitingGroupEvent("g", "m", "00")
@@ -243,6 +244,25 @@ class GroupDeliveryTest {
         repeat(3) { assertEquals(listOf("e1"), round("e1")) }
         assertEquals(listOf("e1", "e2", "e3"), round("e1"), "it never works")
         assertEquals(listOf("e1", "e2"), round("e1", "e2"), "the next one gets its own tries")
+        holdUps.keepOnly { setOf("e2") }
+        assertEquals(1, holdUps.size, "e1 disappeared")
+    }
+
+    @Test
+    fun aLongQueueLeavesRoomForOthersAndKeepsItsOrder() = runBlocking {
+        val queue = (1L..25L).map { PersistedOutboxDraft(it, "e$it", "", "queued") }.shuffled()
+        val turns = mutableListOf<List<Long>>()
+        var after: Long? = null
+        // Those that wait although they were tried are not in the way of the next turn.
+        do {
+            val turn = mutableListOf<Long>()
+            after = queue.sendInOrder(after) { turn += it.sequence; false }
+            turns += turn
+        } while (after != null)
+        assertEquals(listOf(10, 10, 5), turns.map { it.size })
+        assertEquals((1L..25L).toList(), turns.flatten())
+        assertEquals(null, queue.sendInOrder { it.sequence == 10L }, "the others have to wait for it")
+        assertEquals(null, queue.take(10).sendInOrder { false })
     }
 
     @Test
@@ -480,6 +500,29 @@ class GroupDeliveryTest {
         assertEquals(listOf("connect", "deliver"), steps(group))
         assertEquals(listOf("deliver"), steps(group.copy(isReadOnlyArchive = true)))
         assertEquals(emptyList(), steps(BetaConversation(dm, dm, "Ada", "ada")))
+    }
+
+    @Test
+    fun aGroupThatIsOneTooManyAppearsOnceThereIsRoom() {
+        fun group(id: String) = SmallGroupMeta(id, "Group $id", "ada", listOf("ada", "me"), mapOf("ada" to "Ada", "me" to "Me"), answered = false)
+        val ada = BetaConversation(dm, dm, "Ada", "ada")
+        val empty = PersistedBetaBundle(appState = HaydnAppState(conversations = listOf(ada)))
+        val full = (1..20).fold(empty) { state, n -> state.withNewGroup(group("g$n")) }
+        assertEquals(20 to 0, full.smallGroups.size to full.heldGroups.size)
+        val held = full.withNewGroup(group("g21"))
+        assertEquals(full.copy(heldGroups = listOf(group("g21"))), held)
+        val json = Json { ignoreUnknownKeys = true }
+        assertEquals(held.heldGroups, json.decodeFromString<PersistedBetaBundle>(json.encodeToString(held)).heldGroups)
+        assertEquals(held, held.withHeldGroupsThatFit())
+
+        val archived = held.withArchivedChat("g3").withHeldGroupsThatFit()
+        assertEquals(emptyList(), archived.heldGroups)
+        assertEquals("Group g21" to listOf("Ada", "Me"), archived.appState.conversations.first().let { it.title to it.memberNames })
+        val mine = BetaMessage("mine", fromMe = true, senderName = null, text = "Hi", createdAtMs = 1, timeLabel = "")
+        assertTrue("g21" in held.withOwnGroupMessage("g3", mine).withHeldGroupsThatFit().smallGroups)
+        val gone = held.withArchivedChat(dm).withArchivedChat("g3").withHeldGroupsThatFit()
+        assertEquals(20 to 0, gone.smallGroups.size to gone.heldGroups.size, "its owner is no contact any more")
+        assertEquals(20, (21..50).fold(full) { state, n -> state.withNewGroup(group("g$n")) }.heldGroups.size)
     }
 
     @Test

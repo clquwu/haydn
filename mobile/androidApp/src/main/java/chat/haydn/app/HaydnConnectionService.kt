@@ -116,6 +116,9 @@ class HaydnConnectionService : Service() {
     private val lockedCall = MutableStateFlow(false)
     private val watch = WakeWatch(RING_MS)
 
+    /** Everything that the servers told the locked phone was alerted. */
+    @Volatile private var alertedWhileLocked = false
+
     /** As of the last check. The phone can lock a while after its screen went off, and nothing tells the app. */
     private val deviceLocked = MutableStateFlow(false)
     /** Locked, and there are no chats that could wake it. */
@@ -260,6 +263,7 @@ class HaydnConnectionService : Service() {
                 // Chats that were made meanwhile. The phone may be locked by now, and this only reads memory.
                 channels = controller.wakeChannels()
                 watch.clear()
+                alertedWhileLocked = false
             }
             // The open app syncs too, and what it read was seen there.
             val read = controller.readUpTo
@@ -284,10 +288,15 @@ class HaydnConnectionService : Service() {
                     checkWhileLocked(controller, channels, readUpTo)
                 } else {
                     lockedCall.value = false
-                    watch.clear()
-                    controller.syncNow()
-                    channels = controller.wakeChannels()
-                    HaydnAlerts.postUnread(this, controller)
+                    val watched = channels
+                    try {
+                        controller.syncNow()
+                        channels = controller.wakeChannels()
+                        HaydnAlerts.postUnread(this, controller) { alertedWhileLocked && nothingSince(controller, watched, readUpTo) }
+                    } finally {
+                        watch.clear()
+                        alertedWhileLocked = false
+                    }
                     controller.state.value.relayConnected
                 }
             } catch (e: CancellationException) {
@@ -355,8 +364,21 @@ class HaydnConnectionService : Service() {
         controller: AndroidHaydnBetaController, channels: WakeChannels, readUpTo: (String) -> Long,
     ): Boolean {
         val askedAtMs = SystemClock.elapsedRealtime()
-        // At once, so that a server that is down doesn't hold up hearing that a call is over.
-        val answers = coroutineScope {
+        val answers = askAll(controller, channels)
+        if (answers.isEmpty()) return channels.isEmpty()
+        alertAbout(controller, answers, readUpTo, askedAtMs)
+        return true
+    }
+
+    /** Whether the locked phone already alerted about all that is on the servers. If one doesn't answer, nobody knows. */
+    private suspend fun nothingSince(controller: AndroidHaydnBetaController, channels: WakeChannels, readUpTo: (String) -> Long): Boolean {
+        val askedAtMs = SystemClock.elapsedRealtime()
+        return watch.nothingSince(channels.values.flatten(), askAll(controller, channels), readUpTo, askedAtMs, SystemClock.elapsedRealtime())
+    }
+
+    /** At once, so that a server that is down doesn't hold up hearing that a call is over. */
+    private suspend fun askAll(controller: AndroidHaydnBetaController, channels: WakeChannels): List<WakeAnswer> =
+        coroutineScope {
             channels.map { (relay, names) ->
                 async {
                     try {
@@ -369,17 +391,13 @@ class HaydnConnectionService : Service() {
                 }
             }.awaitAll().flatten()
         }
-        if (answers.isEmpty()) return channels.isEmpty()
-        alertAbout(controller, answers, readUpTo, askedAtMs)
-        return true
-    }
 
     @Synchronized
     private fun alertAbout(controller: AndroidHaydnBetaController, answers: List<WakeAnswer>, readUpTo: (String) -> Long, askedAtMs: Long) {
         val onCall = controller.wakeChannelsOf(controller.activeCall.value)
         val signal = watch.take(answers, readUpTo, askedAtMs, SystemClock.elapsedRealtime(), onCall)
         // Also for a call that rang and wasn't answered.
-        if (signal.message || (lockedCall.value && !signal.ringing)) HaydnAlerts.post(this)
+        if (signal.message || (lockedCall.value && !signal.ringing)) alertedWhileLocked = HaydnAlerts.post(this)
         lockedCall.value = signal.ringing
     }
 
@@ -394,7 +412,7 @@ class HaydnConnectionService : Service() {
         val notification = when {
             lockedCall && !call.phase.ongoing && !appInFront -> ringing(ActiveCallState(), "Haydn", locked = true)
             // The app shows its own call screen.
-            !ongoing || appInFront -> quiet(if (ongoing) "Call in progress" else if (inVoiceChannel) "In a voice channel" else "Connected")
+            !ongoing || appInFront -> quiet(if (ongoing) "Call in progress" else if (inVoiceChannel && !hide) "In a voice channel" else "Connected")
             call.phase == CallPhase.INCOMING_RINGING -> ringing(call, name, locked)
             else -> inCall(call, name, keyguard.isDeviceLocked)
         }
@@ -553,12 +571,19 @@ internal object HaydnAlerts {
         PendingIntent.FLAG_IMMUTABLE,
     )
 
-    /** Alerts about anything new, and marks it as alerted only once the notification is really up. */
-    suspend fun postUnread(context: Context, controller: AndroidHaydnBetaController): Unit = posting.withLock {
+    /**
+     * Alerts about anything new, and marks it as alerted only once the notification is really up. [alreadyAlerted]: the
+     * locked phone, which couldn't read them, has already alerted about all messages.
+     */
+    suspend fun postUnread(
+        context: Context, controller: AndroidHaydnBetaController, alreadyAlerted: suspend () -> Boolean = { false },
+    ): Unit = posting.withLock {
         val keys = controller.peekUnnotifiedIncomingKeys()
         // Saving can fail, for example if the phone was just locked. That must not repeat the alert.
         if (!alerted.containsAll(keys)) {
-            if (!post(context)) return@withLock
+            // Requests to chat don't wake a locked phone.
+            val known = keys.all { it.startsWith("msg|") } && alreadyAlerted()
+            if (!known && !post(context)) return@withLock
             alerted = keys.toSet()
         }
         if (keys.isNotEmpty()) controller.acknowledgeNotifiedIncomingKeys(keys)

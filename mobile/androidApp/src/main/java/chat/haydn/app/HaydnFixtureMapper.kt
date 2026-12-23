@@ -136,7 +136,7 @@ object HaydnFixtureMapper {
         val preview = when {
             isReadOnlyArchive -> archiveDividerNote ?: "Archived · Read only"
             last == null -> "Say hello"
-            lastVoiceDur != null -> "Voice note (${lastVoiceDur / 1000}s)"
+            lastVoiceDur != null -> "Voice note (${voiceSeconds(lastVoiceDur)}s)"
             last.fileName != null -> last.imageLabel() ?: "File: ${last.fileName}"
             else -> last.text.orEmpty()
         }
@@ -219,7 +219,7 @@ object HaydnFixtureMapper {
                 isFirstInRun = isFirst,
                 isLastInRun = isLast,
                 reactions = msg.reactions.values.groupingBy { it }.eachCount().toList(),
-                voiceDurationSecs = msg.voiceDurationMs?.let { (it / 1000).coerceAtLeast(1) },
+                voiceDurationSecs = msg.voiceDurationMs?.let(::voiceSeconds),
                 voiceCaption = msg.voiceCaption?.takeIf { it.isNotBlank() },
             )
         }

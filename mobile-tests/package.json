@@ -2,7 +2,7 @@
   "name": "haydn-mobile-tests",
   "version": "1.0.0",
   "scripts": {
-    "test": "mobilewright test"
+    "test": "bash scripts/all.sh"
   },
   "license": "AGPL-3.0-only",
   "description": "Two-phone Haydn tests driven by Mobilewright",

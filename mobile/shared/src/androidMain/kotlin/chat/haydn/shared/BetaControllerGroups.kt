@@ -85,17 +85,20 @@ internal suspend fun AndroidHaydnBetaController.createSmallGroupInternal(
         )
         // The invites are saved together with the group. One that can't go out now goes out with a later sync.
         val invite = WaitingGroupEvent(groupIdHex, PlatformCrypto.randomBytes(16).toHexLower(), payloadHex = "", action = GROUP_CREATE)
-        commitBundle(
-            bundle.withWaiting(allAccounts - meAcct, invite).copy(
-                smallGroups = bundle.smallGroups + (groupIdHex to groupMeta),
-                appState = bundle.appState.copy(
-                    conversations = listOf(groupConvo) + bundle.appState.conversations,
-                    activeConversationId = groupIdHex,
-                    realCoppiceEncryptionActive = true,
-                    lastSyncLabel = "Group \"$cleanTitle\" created (${allAccounts.size} people)",
-                    lastError = null,
-                ),
-            ).alongside(groupIdHex),
+        val next = bundle.withWaiting(allAccounts - meAcct, invite).copy(
+            smallGroups = bundle.smallGroups + (groupIdHex to groupMeta),
+            appState = bundle.appState.copy(
+                conversations = listOf(groupConvo) + bundle.appState.conversations,
+                activeConversationId = groupIdHex,
+                realCoppiceEncryptionActive = true,
+                lastSyncLabel = "Group \"$cleanTitle\" created (${allAccounts.size} people)",
+                lastError = null,
+            ),
+        ).alongside(groupIdHex)
+        saveOrReload(
+            save = { commitBundle(next) },
+            reload = { runCatching { reloadState() }.onFailure { throw NotDoneException(HaydnErrorCopy.GROUP_UNKNOWN) } },
+            isSaved = { groupIdHex in bundle.smallGroups },
         )
 
         // Fan out authenticated GroupSync("create") over each member's verified Coppice PQ 1:1 channel!
@@ -213,7 +216,9 @@ internal fun AndroidHaydnBetaController.markSmallGroupOwnerLostReadOnly(groupIdH
 internal fun PersistedBetaBundle.hasEnoughGroupsFrom(owner: String): Boolean = unansweredGroupsFrom(owner).size >= MAX_UNANSWERED_GROUPS
 
 private fun PersistedBetaBundle.unansweredGroupsFrom(owner: String): List<SmallGroupMeta> = appState.conversations.mapNotNull { chat ->
-    smallGroups[chat.id]?.takeIf { group -> group.ownerAccountIdHex == owner && group.answered != true && chat.messages.none { it.fromMe } }
+    smallGroups[chat.id]?.takeIf { group ->
+        !chat.isReadOnlyArchive && group.ownerAccountIdHex == owner && group.answered != true && chat.messages.none { it.fromMe }
+    }
 }
 
 /** Looks once through the older messages of the groups from [owner] where an earlier version didn't note whether the user wrote. */
@@ -233,7 +238,42 @@ internal fun PersistedBetaBundle.withAnswersFromHistory(
     return copy(smallGroups = smallGroups + looked)
 }
 
-private const val MAX_UNANSWERED_GROUPS = 20
+internal const val MAX_UNANSWERED_GROUPS = 20
+
+/** Adds a [group] that somebody else made, or keeps it for later if there are enough from its owner. */
+internal fun PersistedBetaBundle.withNewGroup(group: SmallGroupMeta): PersistedBetaBundle {
+    val held = heldGroups.filter { it.groupIdHex != group.groupIdHex }
+    if (hasEnoughGroupsFrom(group.ownerAccountIdHex)) {
+        val (same, others) = (held + group).partition { it.ownerAccountIdHex == group.ownerAccountIdHex }
+        return copy(heldGroups = others + same.takeLast(MAX_UNANSWERED_GROUPS))
+    }
+    val chat = BetaConversation(
+        id = group.groupIdHex,
+        coppiceGroupIdHex = group.groupIdHex,
+        title = group.title,
+        peerAccountIdHex = "",
+        isGroup = true,
+        memberNames = group.memberAccountIds.map { group.memberDisplayNames[it] ?: "Member" },
+        trustStatus = BetaTrustStatus.UNVERIFIED,
+        isLocalCoppiceBacked = true,
+    )
+    return copy(
+        heldGroups = held,
+        smallGroups = smallGroups + (group.groupIdHex to group),
+        appState = appState.copy(conversations = listOf(chat) + appState.conversations),
+    )
+}
+
+/** Adds the held groups that have room now, because the user wrote in another one or archived it. */
+internal fun PersistedBetaBundle.withHeldGroupsThatFit(): PersistedBetaBundle = heldGroups.fold(this) { next, group ->
+    when {
+        // Without a chat with its owner, a group would be read-only right away.
+        appState.conversations.none { !it.isGroup && !it.isReadOnlyArchive && it.peerAccountIdHex == group.ownerAccountIdHex } ->
+            next.copy(heldGroups = next.heldGroups - group)
+        next.hasEnoughGroupsFrom(group.ownerAccountIdHex) -> next
+        else -> next.withNewGroup(group)
+    }
+}
 
 /** Process an authenticated incoming `EventKind.GroupSync` received over a verified 1:1 Coppice PQ channel. */
 internal suspend fun AndroidHaydnBetaController.handleIncomingGroupSync(
@@ -256,12 +296,12 @@ internal suspend fun AndroidHaydnBetaController.handleIncomingGroupSync(
             val title = DisplayNamePolicy.clean(syncEvent.title.orEmpty()) ?: return
             // The sender picks the ID, so it must never take the place of a chat that is already here.
             if (gid in bundle.smallGroups || gid in bundle.conversationMeta || bundle.appState.conversations.any { it.id == gid }) return
+            if (bundle.heldGroups.any { it.groupIdHex == gid }) return
             // Someone met only through another group can't start groups here.
             if (bundle.appState.conversations.none { !it.isGroup && !it.groupOnly && it.peerAccountIdHex == senderAccountIdHex }) return
             if (bundle.hasEnoughGroupsFrom(senderAccountIdHex)) {
                 val looked = bundle.withAnswersFromHistory(senderAccountIdHex, stateStore::readHistoryPage)
                 if (looked != bundle) commitBundle(looked)
-                if (bundle.hasEnoughGroupsFrom(senderAccountIdHex)) return
             }
             // The owner only names the members this phone doesn't know.
             val memberNames = DisplayNamePolicy.distinct(
@@ -280,25 +320,8 @@ internal suspend fun AndroidHaydnBetaController.handleIncomingGroupSync(
                 createdAtMs = createdAtMs,
                 answered = false,
             )
-            val convo = BetaConversation(
-                id = gid,
-                coppiceGroupIdHex = gid,
-                title = title,
-                peerAccountIdHex = "",
-                isGroup = true,
-                memberNames = memberNames,
-                trustStatus = BetaTrustStatus.UNVERIFIED,
-                isLocalCoppiceBacked = true,
-            )
-            commitBundle(
-                bundle.copy(
-                    smallGroups = bundle.smallGroups + (gid to meta),
-                    appState = bundle.appState.copy(
-                        conversations = listOf(convo) + bundle.appState.conversations.filterNot { it.id == gid },
-                    ),
-                ),
-            )
-            showEarlyMessages(meta)
+            commitBundle(bundle.withNewGroup(meta))
+            if (gid in bundle.smallGroups) showEarlyMessages(meta)
         }
         "introduce" -> receiveIntroduction(senderAccountIdHex, syncEvent)
         "message", "call", "call_join" -> {
@@ -388,7 +411,7 @@ internal suspend fun AndroidHaydnBetaController.handleIncomingGroupSync(
                         fileName = sanitizeAttachmentName(k.displayName),
                         fileMimeType = k.mimeType,
                         fileSizeLabel = formatBytes(k.sizeBytes),
-                        isSmallPhoto = hasNoPreview(k.sizeBytes),
+                        isSmallPhoto = k.hasNoPreview(),
                         fileObjectIdHex = k.objectRef.objectId,
                         fileKeyHex = k.objectRef.keyHex,
                         fileSha256Hex = k.objectRef.ciphertextSha256Hex,

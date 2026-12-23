@@ -126,9 +126,9 @@ internal fun ColumnScope.ChannelChat(
         LaunchedEffect(newest) {
             // The list stays on the post it showed, so with several new ones the old bottom has moved up.
             withFrameNanos { }
-            val oldBottom = messages.lastIndex - messages.indexOfFirst { it.id == followed }
+            val follow = followsNewest(messages, followed, list.firstVisibleItemIndex)
             followed = newest
-            if (list.firstVisibleItemIndex <= oldBottom + 1) list.scrollToItem(0)
+            if (follow) list.scrollToItem(0)
         }
         val today = rememberToday()
         LazyColumn(Modifier.weight(1f).fillMaxWidth(), state = list, reverseLayout = true,
@@ -145,7 +145,7 @@ internal fun ColumnScope.ChannelChat(
                     if (newDay && day != null) DayHeader(dayLabel(day, today), Modifier.padding(top = 12.dp))
                     val found = message.foundIn
                     MessageRow(
-                        message, grouped, actions.channel.takeIf { (channel.canChat || message.waiting) && found == null },
+                        message, grouped, actions.channel.takeIf { (channel.canReact || message.waiting) && found == null },
                         time = if (day == null || day == today) message.time else "${dayLabel(day, today)}, ${message.time}",
                         openFound = found?.let { { actions.selectChannel(it.id) } },
                     )
@@ -164,6 +164,12 @@ internal fun ColumnScope.ChannelChat(
             sendEnabled = !sending, onSendMessageConfirmed = actions.send,
         )
     }
+}
+
+/** Whether the reader was at the bottom, where [followed] was the newest message. It can be gone, and then nothing has moved. */
+internal fun followsNewest(messages: List<SpaceMessage>, followed: String, firstVisible: Int): Boolean {
+    val at = messages.indexOfFirst { it.id == followed }
+    return firstVisible <= (if (at < 0) 0 else messages.lastIndex - at) + 1
 }
 
 @Composable

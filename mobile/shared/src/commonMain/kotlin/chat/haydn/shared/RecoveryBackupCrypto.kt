@@ -395,6 +395,11 @@ object RecoveryBackupCrypto {
         return decoded
     }
 
+    /** How much of a chunk [messageBytes] can fill. Some is left for the JSON around them. */
+    const val ARCHIVE_CHUNK_ROOM: Int = ARCHIVE_CHUNK_BUCKET_BYTES - 1024 - 64
+
+    fun messageBytes(messages: List<ArchivedTextMessage>): Int = messages.sumOf { json.encodeToString(it).encodeToByteArray().size + 2 }
+
     /** Pack text messages into 64 KiB-safe batches without exceeding bucket capacity. */
     fun batchMessagesForChunks(messages: List<ArchivedTextMessage>): List<List<ArchivedTextMessage>> {
         if (messages.isEmpty()) return emptyList()

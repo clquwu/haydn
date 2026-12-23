@@ -248,4 +248,20 @@ class NewerAppTest {
         // Older apps would refuse a field they don't know, so it is only there when it is needed.
         assertEquals(false, "important" in HaydnEvent(eventIdHex = "d".repeat(32), createdAtMs = 1, kind = EventKind.Text("x")).encode().decodeToString())
     }
+
+    @Test
+    fun aUsernameOnAServerThatWasLeftWhileItWasDownIsNotForgotten() {
+        val down = "https://down.example"
+        val up = "https://up.example"
+        val bundle = PersistedBetaBundle(
+            publishedHandleBindings = listOf(PublishedHandleBinding("alice", down, 1L), PublishedHandleBinding("alice", up, 1L)),
+            pendingHandleRemovals = listOf(PendingHandleRemoval("old.name", down, 1L)),
+        )
+        val left = bundle.usernamesLeftBehindOn(setOf(down), listOf(up), nowMs = 5L)
+        assertEquals(listOf("alice" to 5L, "old.name" to 5L), left.map { it.handle to it.requestedAtMs })
+        assertTrue(left.all { it.originOperatorUrl == down })
+        val later = bundle.copy(usernamesLeftBehind = left)
+        assertEquals(left, later.usernamesLeftBehindOn(emptySet(), listOf(up), nowMs = 9L))
+        assertTrue(later.usernamesLeftBehindOn(emptySet(), listOf(up, down), nowMs = 9L).isEmpty(), "it is used again")
+    }
 }

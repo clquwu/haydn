@@ -9,6 +9,8 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import chat.haydn.shared.*
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
 
 @Composable
 internal fun SpaceManagement(
@@ -174,9 +176,12 @@ private fun ChannelSettings(space: BetaSpace, initial: String?, controller: Hayd
         if (cid != "general") {
             ConfirmSpaceAction("Delete channel", "Remove #${channel.name} from ${space.name} for everyone?", action) {
                 action.run("Deleting…", "Could not delete the channel.") {
-                    val voice = controller.activeSpaceVoice.value
-                    if (voice?.spaceId == space.id && voice.channelId == cid) controller.leaveSpaceVoice()
-                    controller.deleteSpaceChannel(space.id, cid).getOrThrow()
+                    // This sheet can close as soon as the channel is gone.
+                    withContext(NonCancellable) {
+                        controller.deleteSpaceChannel(space.id, cid).getOrThrow()
+                        val voice = controller.activeSpaceVoice.value
+                        if (voice?.spaceId == space.id && voice.channelId == cid) controller.leaveSpaceVoice()
+                    }
                     "Channel deleted."
                 }
             }

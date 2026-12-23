@@ -25,6 +25,7 @@ internal fun EditSpaceMessage(
     Button({
         action.run("Saving…", "Could not update this message. Check your connection and permissions.") {
             controller.editSpaceMessage(space.id, cid, message.id, text).getOrThrow()
+            feed.refresh()
             close()
             null
         }
@@ -33,7 +34,7 @@ internal fun EditSpaceMessage(
     }
 }
 
-/** What the held message's bar offers: everyone can react and reply, authors can edit, moderators can pin. */
+/** What the held message's bar offers: everyone can react, whoever may write can reply and edit, moderators can pin. */
 @Composable
 internal fun spaceMessageBar(
     space: BetaSpace?, cid: String?, me: String, controller: HaydnBetaController, feed: SpacesFeed,
@@ -60,12 +61,13 @@ internal fun spaceMessageBar(
     val hosted = space.supportsHostedText(cid)
     val moderate = hosted && access.messages
     val own = hosted && me.isNotBlank() && message.authorId == me
+    val canWrite = feed.actions?.reply != null
     return MessageBarActions(
         messageId = message.id,
         onDismiss = dismiss,
         onReact = { emoji -> feed.change("Could not update your reaction.") { feed.react(message, emoji) } },
-        onReply = { feed.reply(message) },
-        onEdit = if (own) ({ edit(message.id) }) else null,
+        onReply = if (canWrite) ({ feed.reply(message) }) else null,
+        onEdit = if (own && canWrite) ({ edit(message.id) }) else null,
         pinned = message.pinned,
         onPin = if (moderate) ({
             feed.change("Could not update the pin.") {

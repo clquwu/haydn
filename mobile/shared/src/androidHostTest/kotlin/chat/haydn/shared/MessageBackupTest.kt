@@ -146,6 +146,8 @@ class MessageBackupTest {
         val phone = phone(A, B)
         phone.write(message("one"))
         phone.sync()
+        // Notes once a day what it checked.
+        phone.sync(now = false)
         phone.memory = BackupMemory()
         phone.saves = 0
         phone.sync(now = false)
@@ -360,14 +362,109 @@ class MessageBackupTest {
         phone.sync()
         // Each day, others are looked at.
         val today = (PlatformCrypto.nowEpochMillis() / (24 * 3_600_000L) % 30).toInt()
-        a.chunks.remove(phone.bundle.archivedChunkRefs[today].objectIdHex)
+        val lost = phone.bundle.archivedChunkRefs[today].objectIdHex
+        val chunk = a.chunks.getValue(lost)
+        a.chunks.remove(lost)
         phone.memory = BackupMemory()
+        a.broken += lost
+        phone.sync(now = false)
         a.requests = 0
         phone.sync(now = false)
-        assertEquals(31, restorable(a).size)
+        assertEquals(0, a.requests, "a server that has trouble isn't asked with every sync")
+        a.broken.clear()
+        phone.memory = BackupMemory()
+        phone.sync(now = false)
+        assertEquals(31, restorable(a).size, "the day only counts once the server answered")
+        assertTrue(chunk.contentEquals(a.chunks[lost]))
         a.requests = 0
-        repeat(5) { phone.sync(now = false) }
-        assertEquals(0, a.requests, "once a day is enough")
+        repeat(5) {
+            phone.memory = BackupMemory()
+            phone.sync(now = false)
+        }
+        assertEquals(5, a.requests, "only the list, also when the app was closed in between")
+    }
+
+    @Test
+    fun aRepairLetsOthersIn() {
+        for (now in listOf(true, false)) {
+            servers.values.forEach { it.list = null; it.chunks.clear() }
+            val phone = phone(A)
+            repeat(20) { phone.write(big("m$it", it + 1L)) }
+            phone.sync()
+            val lost = phone.bundle.archivedChunkRefs[0].objectIdHex
+            a.chunks.remove(lost)
+            phone.commitBundle(phone.bundle.withBackupCopy(A) { it.copy(chunks = it.chunks - lost) })
+            phone.memory = BackupMemory()
+            phone.waits = true
+            var most = 0
+            repeat(if (now) 2 else 40) {
+                phone.check(now) { turn ->
+                    a.requests = 0
+                    turn()
+                    most = maxOf(most, a.requests)
+                }
+            }
+            assertTrue(most < 12, "$most requests in one turn")
+            phone.waits = false
+            repeat(2) { phone.sync(now) }
+            assertEquals(20, restorable(a).size, "$now")
+        }
+    }
+
+    /** Few messages in a chunk don't mean that it has room. */
+    @Test
+    fun fullChunksAreNotReadAgainForEachNewMessage() {
+        val phone = phone(A)
+        repeat(50) { phone.write(big("m$it", it + 1L)) }
+        phone.sync()
+        // As from an older version, which didn't note how full they are.
+        phone.commitBundle(phone.bundle.copy(backupChunkBytes = emptyMap()))
+        fun requests(n: Int): Int {
+            a.requests = 0
+            phone.write(message("new $n", at = 100L + n))
+            phone.check(now = false)
+            return a.requests
+        }
+        repeat(8) { assertTrue(requests(it) < 25) }
+        val later = requests(9)
+        assertTrue(later < 8, "$later requests for one message")
+        assertEquals(59, restorable(a).size)
+    }
+
+    /** The server never takes another list with the same number. */
+    @Test
+    fun aDamagedListOfThisPhoneIsReplacedAtOnce() {
+        for (now in listOf(true, false)) {
+            a.list = null
+            a.chunks.clear()
+            val phone = phone(A)
+            phone.write(message("one"))
+            phone.sync()
+            a.list = a.list!!.first to ByteArray(64)
+            phone.memory = BackupMemory()
+            phone.sync(now)
+            assertEquals(setOf("one"), restorable(a))
+        }
+    }
+
+    /** One part is lost, another one can't be read, and nobody writes anything. */
+    @Test
+    fun aRepairDoesNotWaitForANewMessage() {
+        val phone = phone(A)
+        repeat(3) { phone.write(big("m$it", it + 1L)) }
+        phone.sync()
+        a.chunks.remove(phone.bundle.archivedChunkRefs[0].objectIdHex)
+        a.broken += phone.bundle.archivedChunkRefs[1].objectIdHex
+        assertFailsWith<IOException> { phone.sync() }
+        phone.memory = BackupMemory()
+        phone.sync(now = false)
+        // It ended without a failure, but A doesn't have everything.
+        phone.commitBundle(phone.bundle.withBackupTried(ended = true, PlatformCrypto.nowEpochMillis() - 25 * 3_600_000L)!!)
+        phone.memory = BackupMemory()
+        repeat(2) { phone.sync(now = false) }
+        a.broken.clear()
+        assertEquals(setOf("m0", "m1", "m2"), restorable(a).map { it.take(2) }.toSet())
+        assertEquals(0, phone.bundle.withBackupTried(ended = true, 9)!!.appState.messageBackupFailsSinceMs)
     }
 
     /** One part is lost, and another one can't be read just then. */
@@ -746,6 +843,86 @@ class MessageBackupTest {
         assertEquals(setOf("two", "three"), restorable(b))
     }
 
+    /** B has a full backup and comes back after the restore. Its oldest messages don't fit on the list at first. */
+    @Test
+    fun aFullBackupOnAServerThatWasAwayIsReadBeforeAnythingLeaves() {
+        for (now in listOf(true, false)) {
+            servers.values.forEach { it.up = true; it.list = null; it.chunks.clear(); it.broken.clear() }
+            val old = phone(B)
+            repeat(64) { old.write(big("m$it", it + 1L)) }
+            old.sync()
+            assertEquals(64, b.chunks.size)
+            val chunks = b.chunks.toMap()
+            val list = b.list
+            val oldest = old.bundle.archivedChunkRefs.minBy { it.maxCreatedAtMs }.objectIdHex
+
+            b.up = false
+            val new = phone(A, B)
+            new.commitBundle(new.bundle.withNothingRestoredYet())
+            new.write(message("new", at = 100))
+            new.sync()
+            b.up = true
+            b.broken += oldest
+            fun messages() = new.bundle.appState.conversations.single().messages.map { it.eventIdHex.take(3).trimEnd('x') }.toSet()
+            fun syncs(times: Int) = repeat(times) {
+                // As if the app was closed each time.
+                new.memory = BackupMemory()
+                new.sync(now)
+                new.write(message("later $it $now ${a.uploads}", at = 200L + a.uploads))
+            }
+            syncs(if (now) 2 else 12)
+            assertEquals(chunks.keys, b.chunks.keys.intersect(chunks.keys), "nobody has read the oldest one")
+            assertEquals(list, b.list, "and only this list names it")
+            assertTrue(oldest in new.bundle.missingBackupChunks && new.bundle.appState.restoringMessages)
+
+            // Another phone finds it too, should this one be lost now.
+            b.broken.clear()
+            val before = servers.values.map { Triple(it, it.list, it.chunks.toMap()) }
+            val another = restored(A, B)
+            repeat(3) { another.sync() }
+            assertTrue(another.bundle.appState.conversations.single().messages.any { it.eventIdHex == "m0" })
+            for ((server, itsList, itsChunks) in before) {
+                server.list = itsList
+                server.chunks.clear()
+                server.chunks += itsChunks
+            }
+
+            val all = (0..63).map { "m$it" }.toSet() + "new"
+            syncs(if (now) 2 else 12)
+            assertTrue(messages().containsAll(all.map { it.take(3) }), "$now")
+            assertTrue(new.bundle.missingBackupChunks.isEmpty() && new.bundle.chunksOverLimit.isEmpty())
+            for (server in listOf(a, b)) assertTrue(restorable(server).containsAll(all), "$now")
+            assertTrue(restored(A, B).bundle.appState.conversations.single().messages.map { it.eventIdHex }.containsAll(all))
+        }
+    }
+
+    /** One old chunk that never comes must not keep new messages out of the backup for ever. */
+    @Test
+    fun afterADayTheBackupGoesOnWithoutAChunkThatFoundNoRoom() {
+        val old = phone(B)
+        repeat(64) { old.write(big("m$it", it + 1L)) }
+        old.sync()
+        val oldest = old.bundle.archivedChunkRefs.minBy { it.maxCreatedAtMs }.objectIdHex
+        b.up = false
+        val new = phone(A, B)
+        new.commitBundle(new.bundle.withNothingRestoredYet())
+        new.write(message("new", at = 100))
+        new.sync()
+        new.use(B)
+        b.up = true
+        b.broken += oldest
+        repeat(2) { runCatching { new.sync() } }
+        assertTrue(oldest in new.bundle.missingBackupChunks)
+        assertFalse("new" in restorable(b), "its name is only on the old list")
+        new.commitBundle(new.bundle.copy(missingBackupChunks = new.bundle.missingBackupChunks.mapValues { it.value - 25 * 60 * 60 * 1000L }))
+        repeat(2) { new.sync() }
+        assertTrue("new" in restorable(b))
+        assertTrue(oldest in b.chunks && oldest in new.bundle.missingBackupChunks, "it stays all the same")
+        b.broken.clear()
+        repeat(2) { new.sync() }
+        assertTrue(new.bundle.appState.conversations.single().messages.any { it.eventIdHex == "m0" })
+    }
+
     /** The other server has the restored list, or a newer one with the same message in another chunk. */
     @Test
     fun whatIsHiddenAfterARestoreDoesNotComeBackFromAServerThatWasAway() {
@@ -1035,11 +1212,11 @@ class MessageBackupTest {
     @Test
     fun aBackupThatNoServerTakesIsNotedOnce() {
         val phone = phone(A)
-        assertNull(phone.bundle.withBackupTried(worked = true, 5))
-        val failing = phone.bundle.withBackupTried(worked = false, 5)!!
+        assertNull(phone.bundle.withBackupTried(ended = true, 5))
+        val failing = phone.bundle.withBackupTried(ended = false, 5)!!
         assertEquals(5, failing.appState.messageBackupFailsSinceMs)
-        assertNull(failing.withBackupTried(worked = false, 9))
-        assertEquals(0, failing.withBackupTried(worked = true, 9)!!.appState.messageBackupFailsSinceMs)
+        assertNull(failing.withBackupTried(ended = false, 9))
+        assertEquals(0, failing.withBackupTried(ended = true, 9)!!.appState.messageBackupFailsSinceMs)
         assertEquals(0, failing.withoutMessageBackup(listOf(A), 9).appState.messageBackupFailsSinceMs)
     }
 

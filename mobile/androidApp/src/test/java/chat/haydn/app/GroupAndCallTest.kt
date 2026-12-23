@@ -214,7 +214,9 @@ class GroupAndCallTest {
     fun answerCannotCrossCallsOrEnableGroupVideoEvenIfTheVideoFlagIsSet() {
         val ringing = ActiveCallState(callIdHex = "a", phase = CallPhase.INCOMING_RINGING, videoEnabled = true)
         val groupCall = ringing.copy(isGroupCall = true)
-        val answer = CallAction.Answer("a", true)
+        // Android keeps it like this while the permission dialog is open and the phone is turned.
+        val kept = java.io.ByteArrayOutputStream().also { java.io.ObjectOutputStream(it).writeObject(CallAction.Answer("a", true)) }.toByteArray()
+        val answer = java.io.ObjectInputStream(kept.inputStream()).readObject() as CallAction.Answer
         assertTrue(answer.available(state, ringing, false))
         assertFalse(answer.available(state, ringing.copy(callIdHex = "b"), false))
         assertFalse(answer.available(state, ringing.copy(phase = CallPhase.ENDED), false))

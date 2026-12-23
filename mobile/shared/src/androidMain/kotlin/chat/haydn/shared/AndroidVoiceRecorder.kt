@@ -207,12 +207,8 @@ class AndroidVoiceRecorder(context: Context) {
         )
     }
 
-    /** Stops playing the draft, which stays. */
-    fun pauseReview() {
-        synchronized(stateLock) {
-            if (_state.value.isPlayingReview) toggleReviewPlayback()
-        }
-    }
+    /** Stops playing the draft, which stays. It never starts, also when the end was reached a moment ago. */
+    fun stopReview() = synchronized(stateLock) { stopPlayback() }
 
     fun toggleReviewPlayback() {
         synchronized(stateLock) {
@@ -221,18 +217,14 @@ class AndroidVoiceRecorder(context: Context) {
             var createdMp: MediaPlayer? = null
             try {
                 val currentPlayer = player
-                if (currentPlayer != null && currentPlayer.isPlaying) {
+                if (currentPlayer != null && _state.value.isPlayingReview) {
                     currentPlayer.pause()
                     _state.value = _state.value.copy(isPlayingReview = false)
                     return
                 }
                 val mp = currentPlayer ?: MediaPlayer().also { createdMp = it }.apply {
                     setDataSource(file.absolutePath)
-                    setOnCompletionListener {
-                        synchronized(stateLock) {
-                            _state.value = _state.value.copy(isPlayingReview = false)
-                        }
-                    }
+                    setOnCompletionListener { done -> synchronized(stateLock) { if (player === done) stopPlayback() } }
                     prepare()
                 }
                 // Audit Codex R11-L04: start() BEFORE assigning `player`, and keep `isPlaying`/`pause()` inside try/catch!

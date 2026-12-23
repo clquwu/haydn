@@ -61,10 +61,12 @@ Already covered on two phones: setup, invites, text, reply, reaction, offline se
 - [x] Backup file: export and import with a password
 - [ ] Backup file with a passkey (U)
 - [ ] Message backup on, off, and "erase from server" (S)
-- [ ] Fingerprint lock on open, the 30 second rule, and the second passkey step (U)
+- [ ] Screen lock on open, with the fingerprint and with the PIN, the 30 second rule, and the second passkey step (U)
 - [ ] With the passkey and the app lock on, add a fingerprint to the phone: Haydn says why it stays locked, and the 24 words turn the passkey off
 - [ ] Restore an account with a username, then another person sends a request to that username
 - [ ] With the app lock on, choose a photo for longer than 30 seconds, and a place for “Save file”: Haydn says that it was locked meanwhile (U)
+- [ ] Turn the phone while “Save file” downloads and writes a large file: one whole file is saved (N)
+- [ ] Get a message on a locked phone, unlock it without opening Haydn: no second alert. The next message alerts again (U)
 - [ ] Two phones on one account with a username: neither signs it again all the time (N)
 - [ ] Unsent text stays while switching chats and channels and turning the phone, and is gone after the app lock (U)
 - [ ] A restore that is cut off (app killed) while one of two servers is down (U)

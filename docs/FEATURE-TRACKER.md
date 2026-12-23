@@ -29,7 +29,7 @@ A living checklist of what is built, verified, and live in Haydn today, and what
 
 ### 3. 3-Layer Privacy-Preserving Backup & Restore
 - [x] **Layer 1 — `.haydn-backup` Identity Key Backup:** Pure KMP RFC 9106 Argon2id (32 MiB) + AES-256-GCM export/import + Passkey-PRF hook, SAF UI, and RAM zeroization.
-- [x] **Layer 2 — Zero-Knowledge Encrypted Recovery Directory:** HKDF-derived `dirKey` + deterministic slot ID, fixed 16 KiB padded contact/chat locator on `/v1/backup/slots/{slot_id}` with monotonic anti-rollback protection.
+- [x] **Layer 2 — Zero-Knowledge Encrypted Recovery Directory:** HKDF-derived `dirKey` + deterministic slot ID, padded contact/chat locator on `/v1/backup/slots/{slot_id}` with monotonic anti-rollback protection. The first page always has 16 KiB. A long list goes on in up to three further pages of 32,740 bytes each. When all are full, the oldest groups and archived chats are left out, and the backup settings say how many.
 - [x] **Layer 3 — Encrypted Message Archive (Default ON, opt-out in Settings):** Fixed 64 KiB padded text chunks with random object IDs on strictly owner-only `/v1/backup/chunks/{object_id}`, full server wipe on toggle OFF, and automatic restore on recovery.
 
 ### 4. Provable No-Log Relays, IP-Hiding Transport & Standalone `haydn-node`
@@ -42,7 +42,7 @@ A living checklist of what is built, verified, and live in Haydn today, and what
 - [x] **Package for running a server (`haydn-nodes` repository, `services/haydn-node/`):** one signed release with optional parts (Spaces hub, large voice channels, backups, watching other servers), `setup.sh` for new operators, updates that go back if the new version doesn't work, and `harden.sh` for the server itself. The programs log only what went wrong, by kind.
 
 ### 5. Android UI, Security Audits, Tests & Benchmarks
-- [x] **Fingerprint + Optional Hardware Passkey Gate:** Real `BiometricPrompt` fingerprint unlock (plus optional `AndroidKeyStore` ECDSA P-256 hardware passkey second step under **Settings -> Passkey for login & linking**) required for app unlock (cold start + >30s background), account restore, and all device/browser linking actions (start link, approve, revoke), with fail-closed lock screen (`FLAG_SECURE`) and zero em dashes in app copy.
+- [x] **Screen Lock + Optional Hardware Passkey Gate:** Real `BiometricPrompt` unlock with fingerprint, PIN, pattern or password (plus optional `AndroidKeyStore` ECDSA P-256 hardware passkey second step, which only takes a fingerprint, under **Settings -> Passkey for login & linking**) required for app unlock (cold start + >30s background), account restore, and all device/browser linking actions (start link, approve, revoke), with fail-closed lock screen (`FLAG_SECURE`) and zero em dashes in app copy.
 - [x] **Material 3 Expressive (`1.5.0`)** + Android 12+ Dynamic Phone Color, `DM Sans` + `JetBrains Mono`, WCAG AA contrast, 200% font-scale reflow, `FLAG_SECURE` on secret/pairing/lock screens, updated `"Who can see what?"` transparency notice.
 - [x] **17 rounds of parallel security audits:** Zero Critical/High findings remaining across Haydn + upstream `coppice-client` fixes.
 - [x] **Automated test & benchmark coverage (168 tests passing):**

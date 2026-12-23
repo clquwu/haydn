@@ -255,6 +255,7 @@ sealed class EventKind {
         val caption: String? = null,
     ) : EventKind()
 
+    @OptIn(ExperimentalSerializationApi::class)
     @Serializable
     @SerialName("file_card")
     data class FileCard(
@@ -262,6 +263,8 @@ sealed class EventKind {
         @SerialName("mime_type") val mimeType: String,
         @SerialName("size_bytes") val sizeBytes: Long,
         @SerialName("object_ref") val objectRef: EncryptedMediaRef,
+        /** A photo whose preview isn't on any server, so nobody needs to look for it. */
+        @SerialName("no_preview") @EncodeDefault(EncodeDefault.Mode.NEVER) val noPreview: Boolean = false,
     ) : EventKind()
 
     @Serializable

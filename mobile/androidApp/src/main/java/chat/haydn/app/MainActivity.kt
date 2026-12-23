@@ -102,6 +102,7 @@ import chat.haydn.shared.photoThatFits
 import chat.haydn.shared.HaydnBetaController
 import chat.haydn.shared.HaydnErrorCopy
 import chat.haydn.shared.InvitePreview
+import chat.haydn.shared.NotDoneException
 import chat.haydn.shared.OtherServerException
 import chat.haydn.shared.P0SelfTestReport
 import chat.haydn.shared.ParsedSpaceInvite
@@ -663,6 +664,7 @@ private fun HaydnBetaApp(
                         error.message?.startsWith("No account found") == true -> "No one uses that username. Check the spelling."
                         else -> fallback
                     }
+                    is NotDoneException -> error.userMessage
                     else -> if (error.message == HandlePolicy.CANNOT_SEAL) HandlePolicy.CANNOT_SEAL else fallback
                 }
             } finally {
@@ -843,7 +845,7 @@ private fun HaydnBetaApp(
         pendingVoiceConvoId = null
     }
 
-    var pendingCall by remember { mutableStateOf<CallAction?>(null) }
+    var pendingCall by rememberSaveable { mutableStateOf<CallAction?>(null) }
     var startingCall by remember { mutableStateOf(false) }
     fun performCall(action: CallAction) {
         if (startingCall ||
@@ -923,7 +925,9 @@ private fun HaydnBetaApp(
             }
             return@rememberLauncherForActivityResult
         }
-        scope.launch {
+        // Goes on when the phone is turned. The activity is another one then.
+        val app = context.applicationContext
+        activity.keyBackupExport.viewModelScope.launch {
             var exportSucceeded = false
             var cleanedAlready = false
             try {
@@ -941,7 +945,7 @@ private fun HaydnBetaApp(
                 val shaHex = targetMsg?.fileSha256Hex
                 val fileName = targetMsg?.fileName
                 if (convo == null || objId.isNullOrBlank() || keyHex.isNullOrBlank() || shaHex.isNullOrBlank() || fileName.isNullOrBlank()) {
-                    Toast.makeText(context, "Couldn’t find the file details. Open the chat and try again.", Toast.LENGTH_LONG).show()
+                    Toast.makeText(app, "Couldn’t find the file details. Open the chat and try again.", Toast.LENGTH_LONG).show()
                     return@launch
                 }
                 val res = controller.downloadAndDecryptMedia(
@@ -954,7 +958,7 @@ private fun HaydnBetaApp(
                 res.onSuccess { decrypted ->
                     val writeRes = runCatching {
                         withContext(Dispatchers.IO) {
-                            context.contentResolver.openOutputStream(uri, "wt")?.use { out ->
+                            app.contentResolver.openOutputStream(uri, "wt")?.use { out ->
                                 out.write(decrypted)
                                 out.flush()
                             } ?: error("Could not open output destination")
@@ -963,27 +967,27 @@ private fun HaydnBetaApp(
                     decrypted.fill(0)
                     if (writeRes.isSuccess) {
                         exportSucceeded = true
-                        Toast.makeText(context, "Saved \"$fileName\"", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(app, "Saved \"$fileName\"", Toast.LENGTH_SHORT).show()
                     } else {
                         val cleaned = withContext(NonCancellable + Dispatchers.IO) {
-                            runCatching { DocumentsContract.deleteDocument(context.contentResolver, uri) }.getOrDefault(false)
+                            runCatching { DocumentsContract.deleteDocument(app.contentResolver, uri) }.getOrDefault(false)
                         }
                         cleanedAlready = true
                         val cleanupNote = if (cleaned) "" else " An incomplete file may still be in the folder."
                         Toast.makeText(
-                            context,
+                            app,
                             "Couldn’t save the file. Check your free space or choose another folder.$cleanupNote",
                             Toast.LENGTH_LONG,
                         ).show()
                     }
                 }.onFailure { err ->
                     val cleaned = withContext(NonCancellable + Dispatchers.IO) {
-                        runCatching { DocumentsContract.deleteDocument(context.contentResolver, uri) }.getOrDefault(false)
+                        runCatching { DocumentsContract.deleteDocument(app.contentResolver, uri) }.getOrDefault(false)
                     }
                     cleanedAlready = true
                     val cleanupNote = if (cleaned) "" else " An empty file may still be in the folder."
                     Toast.makeText(
-                        context,
+                        app,
                         HaydnErrorCopy.download(err) + cleanupNote,
                         Toast.LENGTH_LONG,
                     ).show()
@@ -991,7 +995,7 @@ private fun HaydnBetaApp(
             } finally {
                 if (!exportSucceeded && !cleanedAlready) {
                     withContext(NonCancellable + Dispatchers.IO) {
-                        runCatching { DocumentsContract.deleteDocument(context.contentResolver, uri) }
+                        runCatching { DocumentsContract.deleteDocument(app.contentResolver, uri) }
                     }
                 }
             }
@@ -1182,7 +1186,14 @@ private fun HaydnBetaApp(
 
     LaunchedEffect(screen) {
         if (screen == BetaScreen.Recovery) {
-            val words = controller.readPendingRecoveryWords()
+            // The phone can lock at any moment, and then nothing can be read. The screen says so.
+            val words = try {
+                controller.readPendingRecoveryWords()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                emptyList()
+            }
             if (screen == BetaScreen.Recovery && state.sameAuthAs(controller.state.value)) pendingRecoveryWords = words
         } else {
             showRecoveryKeyBackupSheet = false
@@ -1447,7 +1458,7 @@ private fun HaydnBetaApp(
     val chats = remember(state.conversations, zone) { HaydnFixtureMapper.chats(state.conversations) }
     // What happens in Spaces changes nothing in it.
     val chatState = state.copy(spaces = emptyList())
-    val fixture = remember(chatState, pendingRecoveryWords) {
+    val fixture = remember(chatState, pendingRecoveryWords, chats, thread) {
         HaydnFixtureMapper.toFixture(chatState, pendingRecoveryWords, chats, thread)
     }
 

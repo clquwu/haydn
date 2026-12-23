@@ -73,7 +73,9 @@ export async function startOver(...phones: Phone[]) {
 /** Opens the chat with `name`, from the chat list or if it is already open. */
 export async function openChat(phone: Phone, name: string) {
   const composer = phone.screen.getByLabel('Attach photo or file');
-  if (await composer.isVisible() && await text(phone, name).isVisible()) return;
+  // The name at the top. A message in another chat can have it too.
+  if (await composer.isVisible() && ((await text(phone, name).first().boundingBox().catch(() => null))?.y ?? 9_999) < 300) return;
+  if (await composer.isVisible()) await openTab(phone, 'Chats');
   await text(phone, name).first().tap();
   await expect(composer).toBeVisible();
 }

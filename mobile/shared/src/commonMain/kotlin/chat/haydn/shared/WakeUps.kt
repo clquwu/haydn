@@ -133,6 +133,11 @@ class WakeWatch(private val ringMs: Long) {
         return WakeSignal(message, ringing.isNotEmpty())
     }
 
+    /** Whether nothing came to [channels] since the last alert. False if there is no answer about one of them. */
+    fun nothingSince(channels: Collection<String>, answers: List<WakeAnswer>, readUpTo: (String) -> Long, askedAtMs: Long, nowMs: Long): Boolean =
+        answers.flatMapTo(HashSet()) { it.channels }.containsAll(channels) &&
+            take(answers, readUpTo, askedAtMs, nowMs).let { !it.message && !it.ringing }
+
     companion object {
         /** A server only takes this many in one question. */
         const val MOST_CHANNELS = 128

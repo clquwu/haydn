@@ -130,6 +130,14 @@ class HaydnBackupCryptoTest {
     }
 
     @Test
+    fun aDamagedBackupFileLeavesNoKeyBehind() {
+        val key = ByteArray(32) { 5 }
+        val file = HaydnKeyBackup.KeyBackupEnvelope(kdf = "x", saltHex = "00".repeat(16), ciphertextHex = "not hex")
+        assertFailsWith<IllegalArgumentException> { HaydnKeyBackup.decryptWithKek(file, key) }
+        assertContentEquals(ByteArray(32), key)
+    }
+
+    @Test
     fun layer2RecoveryDirectoryFixed16KiBSizeAadBindingAndSubkeyDeterminism() {
         val seed = ByteArray(64) { (it * 3 + 1).toByte() }
         val keys1 = RecoveryBackupCrypto.deriveSubkeys(seed)

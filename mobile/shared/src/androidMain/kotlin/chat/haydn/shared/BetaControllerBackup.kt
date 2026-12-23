@@ -263,6 +263,7 @@ private suspend fun AndroidHaydnBetaController.restoreMessages(subkeys: Recovery
     val messages = mutableListOf<ArchivedTextMessage>()
     val missing = mutableMapOf<String, Long>()
     val chunkText = mutableMapOf<String, Map<String, Int>>()
+    val chunkBytes = mutableMapOf<String, Int>()
     // What was just read from a server doesn't have to be looked for there again.
     val copies = mutableMapOf<String, BackupCopy>()
     for (some in manifest?.chunks.orEmpty().chunked(4)) {
@@ -290,6 +291,7 @@ private suspend fun AndroidHaydnBetaController.restoreMessages(subkeys: Recovery
             if (opened == null) missing[id] = PlatformCrypto.nowEpochMillis() else {
                 messages += opened
                 chunkText[id] = opened.textByChat()
+                chunkBytes[id] = RecoveryBackupCrypto.messageBytes(opened)
             }
         }
     }
@@ -302,6 +304,7 @@ private suspend fun AndroidHaydnBetaController.restoreMessages(subkeys: Recovery
             archivedChunkRefs = manifest?.chunks.orEmpty(),
             archivedMessageEventIds = ids,
             backupChunkText = chunkText,
+            backupChunkBytes = chunkBytes,
             backupCopies = bundle.backupCopies + copies,
             restoredBackupRevision = lists.completeUpTo,
             missingBackupChunks = missing,

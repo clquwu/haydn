@@ -74,8 +74,9 @@ foreach ($abi in $Abis) {
     $engineSo = Join-Path $env:CARGO_TARGET_DIR "$target\$Profile\libcoppice_mobile.so"
     if (-not (Test-Path $engineSo)) { throw "Expected built library missing: $engineSo" }
 
-    # Both libraries are made here and only then replace the old ones, because the two only work together.
-    $newDir = Join-Path $env:CARGO_TARGET_DIR "$target\$Profile\jni-libs"
+    # Both libraries are made here and only then replace the old ones, because the two only work together. On the same
+    # disk, so that a move that fails halfway can't cost the old ones, and in a folder that no other run uses.
+    $newDir = Join-Path (Split-Path $OutJniLibs) ".jniLibs-new-$abi-$PID"
     if (Test-Path $newDir) { Remove-Item -Recurse -Force $newDir }
     New-Item -ItemType Directory -Force -Path $newDir, $OutJniLibs | Out-Null
 
@@ -112,13 +113,9 @@ foreach ($abi in $Abis) {
     $lines = @($builtFrom) + @($destEngineSo, $destJniSo | ForEach-Object { (Get-FileHash -Algorithm SHA256 $_).Hash.ToLower() })
     [IO.File]::WriteAllText((Join-Path $newDir "built-from"), ($lines -join "`n") + "`n")
 
-    # First onto the same disk: a move that fails halfway must not cost the old ones.
-    $readyDir = Join-Path (Split-Path $OutJniLibs) ".jniLibs-new-$abi-$PID"
-    if (Test-Path $readyDir) { Remove-Item -Recurse -Force $readyDir }
-    Copy-Item -Recurse $newDir $readyDir
     if (Test-Path $oldDir) { Remove-Item -Recurse -Force $oldDir }
     if (Test-Path $abiOutDir) { Move-Item $abiOutDir $oldDir }
-    try { Move-Item $readyDir $abiOutDir }
+    try { Move-Item $newDir $abiOutDir }
     catch {
         if (Test-Path $oldDir) { Move-Item $oldDir $abiOutDir }
         throw

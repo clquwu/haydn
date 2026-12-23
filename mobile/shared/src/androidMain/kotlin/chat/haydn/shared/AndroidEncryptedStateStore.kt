@@ -317,6 +317,8 @@ data class PersistedBetaBundle(
     val publishedHandleBindings: List<PublishedHandleBinding> = emptyList(),
     val pendingHandlePublications: List<PendingHandlePublication> = emptyList(),
     val pendingHandleRemovals: List<PendingHandleRemoval> = emptyList(),
+    /** Usernames on servers that the user left while they didn't answer. See [removeUsernamesLeftBehind]. */
+    val usernamesLeftBehind: List<PendingHandleRemoval> = emptyList(),
     val handleDiscoveryReconciled: Boolean = true,
     /** Audit Neon R13-H02 / Codex R13-H04: exact operator origins authoritatively checked via GET /v1/handles/account/{id}. */
     val reconciledHandleDiscoveryOrigins: List<String> = emptyList(),
@@ -338,6 +340,8 @@ data class PersistedBetaBundle(
     val directoryLostSinceMs: Long = 0L,
     /** By server in [directoryUnchecked], since when its contact list can't be opened. */
     val directoryDamagedSinceMs: Map<String, Long> = emptyMap(),
+    /** By server, the day on which one of the further pages was last looked at. */
+    val directoryPageSeenOn: Map<String, Long> = emptyMap(),
     /**
      * When the contact list or backup was written that says whether the message backup is on. 0 if a restore found none,
      * [CHOSEN_HERE] once the user chose on this phone.
@@ -359,6 +363,8 @@ data class PersistedBetaBundle(
     val backupKeepsSince: Map<String, Long> = emptyMap(),
     /** How much text of which chat is in a chunk, by chunk. Not known for chunks from an older version. */
     val backupChunkText: Map<String, Map<String, Int>> = emptyMap(),
+    /** How full each chunk is, by [RecoveryBackupCrypto.messageBytes]. Not known for chunks from an older version. */
+    val backupChunkBytes: Map<String, Int> = emptyMap(),
     /** Up to which list the restored one had everything. An older one on another server may still have what was hidden since. */
     val restoredBackupRevision: Long = 0L,
     /** Every hub that was ever used, because an account that is deleted has to be deleted there too. */
@@ -368,6 +374,8 @@ data class PersistedBetaBundle(
     val pendingBackup: PendingBackup? = null,
     /** Chunks a restore couldn't get yet, and since when. */
     val missingBackupChunks: Map<String, Long> = emptyMap(),
+    /** Chunks from another server's list that found no room on this one yet. No server may lose them before that. */
+    val chunksOverLimit: List<ArchiveChunkRef> = emptyList(),
     /** Servers that couldn't be asked for a message backup during the restore. */
     val backupUnchecked: List<String> = emptyList(),
     /** Messages that were taken out of the backup since. Those servers can still have them, under chunks this phone doesn't know. */
@@ -377,6 +385,8 @@ data class PersistedBetaBundle(
     val sealedIntroPubHex: String = "",
     /** Small encrypted groups (2..8 members) tunneled over pairwise verified Coppice PQ channels. */
     val smallGroups: Map<String, SmallGroupMeta> = emptyMap(),
+    /** New groups from contacts who already have [MAX_UNANSWERED_GROUPS] here. They appear once there is room. */
+    val heldGroups: List<SmallGroupMeta> = emptyList(),
     /** Group members this phone has no chat with yet, by account. */
     val groupIntroductions: Map<String, GroupIntroduction> = emptyMap(),
     /** Invites between two members of a group this account owns, on their way from one to the other. */

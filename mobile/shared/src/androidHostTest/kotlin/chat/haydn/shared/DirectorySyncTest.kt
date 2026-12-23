@@ -1,7 +1,10 @@
 package chat.haydn.shared
 
 import java.io.IOException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.currentTime
+import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlin.test.Test
@@ -23,7 +26,13 @@ class DirectorySyncTest {
         var up = true
         var takesMore = Int.MAX_VALUE
 
-        override suspend fun get(slotId: String) = if (up) slots[slotId] else throw IOException("down")
+        val asked = mutableListOf<String>()
+        var delayMs = 0L
+        override suspend fun get(slotId: String): Pair<Long, ByteArray>? {
+            asked += slotId
+            delay(delayMs)
+            return if (up) slots[slotId] else throw IOException("down")
+        }
         override suspend fun put(slotId: String, revision: Long, sealed: ByteArray) {
             if (!up || takesMore <= 0) throw IOException("down")
             // The message backup's list has the eighth.
@@ -316,6 +325,15 @@ class DirectorySyncTest {
     }
 
     @Test
+    fun serversThatDoNotAnswerAreNotWaitedForOneAfterTheOther() = runTest {
+        val phone = Phone(A, B)
+        phone.knows(listOf(chat(1)))
+        servers.values.forEach { it.delayMs = 10_000 }
+        assertTrue(DirectorySync(phone, key, phone.memory).run(force = false))
+        assertEquals(10_000, currentTime)
+    }
+
+    @Test
     fun noServerIsAFailure() {
         val phone = Phone(A, B)
         phone.knows(listOf(chat(1)))
@@ -564,6 +582,14 @@ class DirectorySyncTest {
         phone.memory.directoryReadAtMs.clear()
         assertTrue(phone.sync(force = false))
         assertEquals(chats.map { it.title }.toSet(), names(phone))
+
+        // Only once a day, also when the app was closed in between.
+        repeat(2) {
+            a.asked.clear()
+            phone.memory.directoryReadAtMs.clear()
+            assertFalse(phone.sync(force = false))
+            assertEquals(if (it == 0) 2 else 1, a.asked.size)
+        }
     }
 
     @Test

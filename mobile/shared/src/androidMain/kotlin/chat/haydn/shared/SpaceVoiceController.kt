@@ -62,21 +62,23 @@ internal class VoiceOffers(
 internal class RoomTurnServers(private val nowMs: () -> Long = System::currentTimeMillis, private val fetch: suspend () -> List<TurnCredentials>) {
     private val lock = Mutex()
     private var held = emptyList<TurnCredentials>()
-    private var heldSinceMs = 0L
     private var askAgainAtMs = 0L
 
     suspend fun current(): List<TurnCredentials> = lock.withLock {
         if (nowMs() >= askAgainAtMs) {
             val new = runCatching { fetch() }.getOrDefault(emptyList())
             currentCoroutineContext().ensureActive()
-            if (new.isNotEmpty()) {
-                held = new
-                heldSinceMs = nowMs()
-                askAgainAtMs = nowMs() + new.minOf { it.ttlSeconds } * 1000 / 4
-            }
+            if (new.isNotEmpty()) held = new
+            // If nothing came, everybody in the room would ask again right away, one after the other.
+            askAgainAtMs = nowMs() + if (new.isEmpty()) ASK_AGAIN_MS else new.minOf { it.ttlSeconds } * 1000 / 4
         }
-        // Old ones are better than none, but not once they surely expired.
-        held.filter { nowMs() < heldSinceMs + it.ttlSeconds * 1000 }
+        // Old ones are better than none, but not once they expired.
+        held.filter { nowMs() < it.goodUntilMs }
+    }
+
+    private companion object {
+        /** Less than the time between two offers. */
+        const val ASK_AGAIN_MS = 10_000L
     }
 }
 

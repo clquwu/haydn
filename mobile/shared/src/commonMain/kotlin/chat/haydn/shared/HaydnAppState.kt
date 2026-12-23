@@ -1,5 +1,8 @@
 package chat.haydn.shared
 
+import kotlinx.serialization.EncodeDefault
+import kotlinx.serialization.EncodeDefault.Mode.NEVER
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.Serializable
 
 const val WAITING_FOR_USERNAME = "Waiting for username to be set"
@@ -244,6 +247,8 @@ enum class BetaTrustStatus {
     KEY_CHANGED,
 }
 
+/** Every change saves all recent messages again, so what is usually empty isn't written. */
+@OptIn(ExperimentalSerializationApi::class)
 @Serializable
 data class BetaMessage(
     val eventIdHex: String,
@@ -260,7 +265,7 @@ data class BetaMessage(
     val replyPreviewText: String? = null,
     /** When the quoted message disappears, and [replyPreviewText] with it. */
     val replyExpiresAtMs: Long? = null,
-    val reactions: Map<String, String> = emptyMap(),
+    @EncodeDefault(NEVER) val reactions: Map<String, String> = emptyMap(),
     val voiceDurationMs: Int? = null,
     val voiceObjectIdHex: String? = null,
     val voiceKeyHex: String? = null,
@@ -270,29 +275,29 @@ data class BetaMessage(
     val fileName: String? = null,
     val fileMimeType: String? = null,
     val fileSizeLabel: String? = null,
-    /** A photo that is small anyway, so it has no preview. */
-    val isSmallPhoto: Boolean = false,
+    /** A photo without a preview, mostly because it is small anyway. */
+    @EncodeDefault(NEVER) val isSmallPhoto: Boolean = false,
     val fileObjectIdHex: String? = null,
     val fileKeyHex: String? = null,
     val fileSha256Hex: String? = null,
     /** Audit R7-M20: authenticated mirror operator URLs carried inside encrypted event ref. */
-    val mediaMirrors: List<String> = emptyList(),
+    @EncodeDefault(NEVER) val mediaMirrors: List<String> = emptyList(),
     /** Audit R7-M17: distinguishes pre-enrollment relay-visible handle introductions from Coppice E2EE chat messages. */
-    val isPreEnrollmentPlaintextIntro: Boolean = false,
+    @EncodeDefault(NEVER) val isPreEnrollmentPlaintextIntro: Boolean = false,
     val createdAtMs: Long,
     val timeLabel: String,
     val delivery: BetaDeliveryStatus? = null,
     /** Accounts of the group members who don't have a copy of this message yet. */
-    val notSentTo: List<String> = emptyList(),
+    @EncodeDefault(NEVER) val notSentTo: List<String> = emptyList(),
     /** Some already have it, and the copies for others are still on their way. */
-    val copiesWaiting: Boolean = false,
+    @EncodeDefault(NEVER) val copiesWaiting: Boolean = false,
     /** Their names, only filled in for the screen. */
-    val notSentToNames: List<String> = emptyList(),
-    val hiddenLocally: Boolean = false,
+    @EncodeDefault(NEVER) val notSentToNames: List<String> = emptyList(),
+    @EncodeDefault(NEVER) val hiddenLocally: Boolean = false,
     /** When this phone deletes the message. Null keeps it. */
     val expiresAtMs: Long? = null,
     /** A line about the chat itself, such as a timer change. Not something a person wrote. */
-    val isNotice: Boolean = false,
+    @EncodeDefault(NEVER) val isNotice: Boolean = false,
 )
 
 @Serializable

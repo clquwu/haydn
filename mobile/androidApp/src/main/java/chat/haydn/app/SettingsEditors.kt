@@ -51,7 +51,7 @@ internal fun PasskeyRow(state: HaydnAppState, controller: HaydnBetaController, i
     var isLost by remember(state.passkeyEnabled) { mutableStateOf(false) }
     SettingSwitchRow(
         title = "Passkey for login & linking",
-        subtitle = "Confirm twice with your fingerprint. Your passkey stays on this phone.",
+        subtitle = "Asks for your fingerprint as a second step. Your passkey stays on this phone.",
         checked = state.passkeyEnabled,
         enabled = !action.busy,
         modifier = inset,
@@ -77,8 +77,8 @@ internal fun AppLockRow(state: HaydnAppState, controller: HaydnBetaController, i
     val activity = LocalActivity.current as MainActivity
     val action = rememberEditorAction()
     SettingSwitchRow(
-        title = "Fingerprint lock on app open",
-        subtitle = "Use your fingerprint and, if enabled, your passkey when opening Haydn or returning after 30 seconds. Off by default.",
+        title = "Screen lock for Haydn",
+        subtitle = "Asks for your fingerprint, PIN, pattern or password when you open Haydn or come back after 30 seconds. With a passkey, it asks for that too.",
         checked = state.appLockEnabled,
         enabled = !action.busy,
         modifier = inset,
@@ -86,7 +86,7 @@ internal fun AppLockRow(state: HaydnAppState, controller: HaydnBetaController, i
         action.run("Confirm your identity…", "Couldn’t change the app lock. Try again.") {
             authenticateForLoginOrLinking(
                 activity, state, AuthAction.SECURITY_SETTINGS,
-                if (enable) "Turn on fingerprint lock" else "Turn off fingerprint lock",
+                if (enable) "Turn on screen lock for Haydn" else "Turn off screen lock for Haydn",
                 "Confirm your identity to change how you open Haydn.",
             ).getOrThrow()
             // This check covers the current session, even if the state flow updates before the save returns.

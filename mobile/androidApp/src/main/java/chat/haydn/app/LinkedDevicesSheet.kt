@@ -66,8 +66,8 @@ internal fun LinkedDevicesSheet(state: HaydnAppState, controller: HaydnBetaContr
     EditorSheet(DEVICES_TITLE, action.busy, onDismiss, page) {
         action.Feedback()
         SheetHint(
-            if (state.passkeyEnabled) "Linking, approving or removing a device requires your fingerprint and device passkey."
-            else "Use your fingerprint to link, approve or remove a device.",
+            if (state.passkeyEnabled) "Linking, approving or removing a device needs your phone’s screen lock and your passkey."
+            else "Use your phone’s screen lock to link, approve or remove a device.",
         )
         when {
             removing != null -> {

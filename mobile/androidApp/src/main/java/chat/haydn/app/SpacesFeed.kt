@@ -2,6 +2,7 @@ package chat.haydn.app
 
 import androidx.compose.runtime.*
 import chat.haydn.shared.*
+import chat.haydn.ui.haydn.rememberZone
 import chat.haydn.ui.haydn.spaces.*
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -21,6 +22,8 @@ internal class SpacesFeed(
     val react: suspend (SpaceMessage, String) -> Unit,
     /** Runs a change to a message and shows the given text in the channel if it fails. */
     val change: (String, suspend () -> Unit) -> Unit,
+    /** Searches again after a change. Found messages are only here as long as the search is. */
+    val refresh: () -> Unit,
 )
 
 @Composable
@@ -62,7 +65,8 @@ internal fun rememberSpacesFeed(
     }
     val events = remember(recent, hosted) { space?.hostedEvents(cid, recent).orEmpty() }
     val waiting = space?.waitingPosts.orEmpty()
-    val messages = remember(events, waiting, space?.manifest, vault, query, page, me, myName) {
+    val zone = rememberZone()
+    val messages = remember(events, waiting, space?.manifest, vault, query, page, me, myName, zone) {
         when {
             vault != null -> vault.vaultMessages(query)
             !hosted -> emptyList()
@@ -118,7 +122,7 @@ internal fun rememberSpacesFeed(
         }
     }
     val react: suspend (SpaceMessage, String) -> Unit = { message, emoji ->
-        check(active && !message.deleted)
+        check(browsing && channel?.canReact == true && !message.deleted)
         if (vault != null) {
             val current = vault.messages.first { it.eventIdHex == message.id }.reactions[me]
             controller.sendReaction(vault.id, message.id, emoji.takeUnless { current == emoji }).getOrThrow()
@@ -136,11 +140,11 @@ internal fun rememberSpacesFeed(
             replyNumber++
         }
     }
+    val refresh: () -> Unit = { if (query.isNotBlank()) changes++ }
     val change: (String, suspend () -> Unit) -> Unit = { failure, work ->
         scope.launch {
             feedback = null
-            // Found messages are only here as long as the search is.
-            runCatching { work() }.onSuccess { if (query.isNotBlank()) changes++ }.onFailure {
+            runCatching { work() }.onSuccess { refresh() }.onFailure {
                 ensureActive()
                 feedback = failure
             }
@@ -175,6 +179,6 @@ internal fun rememberSpacesFeed(
             replyNumber = replyNumber,
             messageAfterGap = messages.firstAfterGap(vault?.olderUpToMs) { it.timestamp }?.id,
         ),
-        reply = startReply, react = react, change = change,
+        reply = startReply, react = react, change = change, refresh = refresh,
     )
 }

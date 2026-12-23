@@ -45,11 +45,13 @@ private class SyncRound(
 ) {
     /** Chats where something could be left on the server. */
     val unread = mutableSetOf<String>()
+    /** Set while the current chat has more to send than fits into one turn. */
+    var goOnAfter: Long? = null
 }
 
 /**
- * A full sync takes many turns with the account, one per chat. Sending, answering and hanging up only ever wait for
- * the current turn, not for all of them.
+ * A full sync takes many turns with the account, one per chat, or more where a lot waits to be sent. Sending,
+ * answering and hanging up only ever wait for the current turn, not for all of them.
  *
  * Keep the steps separate functions as well: Android mishandles errors in a function of more than 65,536
  * instructions, and never compiles one half that size.
@@ -68,13 +70,15 @@ internal suspend fun AndroidHaydnBetaController.syncNowInternal(): Result<Unit> 
     }.getOrElse { return@withLock Result.failure(it) }
         ?: return@withLock Result.success(Unit)
     for (groupId in sync.only ?: serializedTx { bundle.conversationMeta.keys.toList() }) {
-        serializedTx {
+        do serializedTx {
+            val after = sync.goOnAfter
+            sync.goOnAfter = null
             if (bundle.appState.meAccountIdHex == sync.accountIdHex) {
                 sync.unread += groupId
-                val finished = syncChat(groupId, sync)
-                news?.chats?.get(groupId)?.let { mark -> changeMemory.watch.looked(groupId, mark, finished) }
+                val finished = syncChat(groupId, sync, after)
+                if (sync.goOnAfter == null) news?.chats?.get(groupId)?.let { mark -> changeMemory.watch.looked(groupId, mark, finished) }
             }
-        }
+        } while (sync.goOnAfter != null)
     }
     serializedTx { if (bundle.appState.meAccountIdHex == sync.accountIdHex) noteRead(startedAtMs, sync.unread) }
     for (step in finishingSteps) {
@@ -102,6 +106,7 @@ private suspend fun AndroidHaydnBetaController.beginSync(news: News?, mail: Map<
     settleRinging()
     // First, so messages also disappear on time while offline.
     runCatching { purgeExpiredMessagesLocked(PlatformCrypto.nowEpochMillis()) }
+    holdUps.keepOnly { bundle.outboxDrafts.values.flatMapTo(HashSet()) { drafts -> drafts.filter { it.isWaiting }.map { it.eventIdHex } } }
     serveLinkedBrowsersLocked(mail)
 
     val chats = news?.let { chatsWithNews(it) }
@@ -349,7 +354,7 @@ internal fun AndroidHaydnBetaController.hasUnfinishedRequests(nowMs: Long): Bool
  * statement freshness succeeded for BOTH self & peer AND the conversation is unfenced (Audit R4-H01 / R5-M13)!
  * True when nothing is left to do until something changes.
  */
-private suspend fun AndroidHaydnBetaController.syncChat(groupId: String, sync: SyncRound): Boolean {
+private suspend fun AndroidHaydnBetaController.syncChat(groupId: String, sync: SyncRound, after: Long?): Boolean {
     val syncIssues = sync.issues
     // Gone when the chat was deleted since the sync began.
     val liveMeta = bundle.conversationMeta[groupId] ?: return true
@@ -381,9 +386,11 @@ private suspend fun AndroidHaydnBetaController.syncChat(groupId: String, sync: S
         // Both accounts were just checked, so a chat with nothing left to send needs no second check.
         val unsent = hasUnsent(groupId)
         val reconcileRes = runCatching {
-            if (unsent) reconcileOutboxDrafts(latestMeta) else { retireResolvedPrefixIfNeeded(groupId, forceIfAny = false); true }
+            if (unsent) reconcileOutboxDrafts(latestMeta, after) { sync.goOnAfter = it } else { retireResolvedPrefixIfNeeded(groupId, forceIfAny = false); true }
         }
         val reconcileOk = reconcileRes.getOrDefault(false)
+        if (!reconcileOk) sync.goOnAfter = null
+        if (sync.goOnAfter != null) return false
         if (!reconcileOk || hasUnsent(groupId)) {
             syncIssues += "sending queued messages"
         }
@@ -552,6 +559,7 @@ private suspend fun AndroidHaydnBetaController.publishAccountChanges(
             syncIssues += WAITING_TO_REMOVE_USERNAME
         }
     }
+    removeUsernamesLeftBehind()
     // Audit Neon R13-H02 / Codex R13-H04 / Codex R14-H01 / Neon R15-L02:
     // Refresh authenticated account-scoped self-discovery across ALL configured operators on EVERY sync
     // (preserving `publishedAtMs` for unchanged bindings so idle foreground ticks don't rewrite state!).

@@ -150,9 +150,15 @@ internal fun AndroidHaydnBetaController.receiveIntroduction(sender: String, even
 }
 
 /** Runs after each sync. Does nothing once every member of every group has a chat with this phone. */
-internal suspend fun AndroidHaydnBetaController.connectGroupMembers() = state.value.conversations.tendGroups(::introduceMembers) {
-    val (me, waiting) = serializedTx { bundle.appState.meAccountIdHex to bundle.waitingGroupEvents.keys.toList() }
-    deliverWaitingEvents(me, waiting)
+internal suspend fun AndroidHaydnBetaController.connectGroupMembers() {
+    serializedTx {
+        val next = bundle.withHeldGroupsThatFit()
+        if (next != bundle) commitBundle(next)
+    }
+    state.value.conversations.tendGroups(::introduceMembers) {
+        val (me, waiting) = serializedTx { bundle.appState.meAccountIdHex to bundle.waitingGroupEvents.keys.toList() }
+        deliverWaitingEvents(me, waiting)
+    }
 }
 
 private suspend fun AndroidHaydnBetaController.introduceMembers() {

@@ -51,6 +51,9 @@ private fun decodePhoto(source: ImageDecoder.Source, side: Int): Bitmap? = runCa
 
 internal fun hasNoPreview(photoBytes: Long): Boolean = photoBytes < PREVIEW_FROM_BYTES
 
+/** Older apps don't say when a preview is missing. Then it is looked for once. */
+internal fun EventKind.FileCard.hasNoPreview(): Boolean = noPreview || hasNoPreview(sizeBytes)
+
 /** A copy of about 50 KB. Null for a photo that is small anyway, or can't be read. */
 internal fun photoPreview(photo: ByteArray): ByteArray? {
     if (hasNoPreview(photo.size.toLong())) return null

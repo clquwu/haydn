@@ -10,7 +10,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Fingerprint
+import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -78,9 +78,9 @@ internal fun HaydnAuthLockScreen(
     var attempt by remember { mutableIntStateOf(0) }
     var failure by remember { mutableStateOf<AuthError?>(null) }
     val description = if (state.passkeyEnabled) {
-        "Confirm your fingerprint, then confirm your device passkey."
+        "Use your phone’s screen lock, then your fingerprint for your passkey."
     } else {
-        "Use your fingerprint to open Haydn."
+        "Use your fingerprint, PIN, pattern or password to open Haydn."
     }
     LaunchedEffect(attempt) {
         activity.lifecycle.withResumed { }
@@ -97,7 +97,7 @@ internal fun HaydnAuthLockScreen(
                 verticalArrangement = Arrangement.spacedBy(20.dp, Alignment.CenterVertically),
             ) {
                 Surface(shape = MaterialTheme.shapes.extraLarge, color = MaterialTheme.colorScheme.primaryContainer) {
-                    Icon(Icons.Rounded.Fingerprint, null, Modifier.padding(20.dp).size(48.dp))
+                    Icon(Icons.Rounded.Lock, null, Modifier.padding(20.dp).size(48.dp))
                 }
                 Text(
                     "Haydn is locked", Modifier.semantics { heading() },
@@ -117,10 +117,7 @@ internal fun HaydnAuthLockScreen(
                     modifier = control,
                     enabled = failure != null,
                 ) {
-                    Text(
-                        if (state.passkeyEnabled) "Unlock with fingerprint and passkey" else "Unlock with fingerprint",
-                        textAlign = TextAlign.Center,
-                    )
+                    Text("Unlock Haydn", textAlign = TextAlign.Center)
                 }
                 if (failure?.passkeyLost == true) {
                     Column(
@@ -132,7 +129,7 @@ internal fun HaydnAuthLockScreen(
                     OutlinedButton(
                         onClick = {
                             if (!openSecuritySettings(activity)) {
-                                failure = AuthError("Open Security in your phone’s settings to set up a fingerprint.", true)
+                                failure = AuthError("Open Security in your phone’s settings to set up a screen lock.", true)
                             }
                         },
                         modifier = control,

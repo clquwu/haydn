@@ -227,18 +227,17 @@ internal fun AnimatedGifBytesView(
                     onClaim()
                     try {
                         val drawable = withContext(Dispatchers.Default) {
-                            if (!photo) {
-                                val pixels = pixelsOf(bytes)
-                                require(pixels <= 16_000_000L)
-                                if (pixels > MAX_ANIMATED_PIXELS) {
-                                    return@withContext BitmapDrawable(context.resources, requireNotNull(decodePhoto(bytes, side = 768)))
-                                }
+                            val pixels = pixelsOf(bytes)
+                            // A photo has the same limit here as when it was chosen for sending.
+                            require(photo || pixels <= 16_000_000L)
+                            if (pixels > MAX_ANIMATED_PIXELS) {
+                                return@withContext BitmapDrawable(context.resources, requireNotNull(decodePhoto(bytes, side = 768)))
                             }
                             val source = ImageDecoder.createSource(ByteBuffer.wrap(bytes))
                             ImageDecoder.decodeDrawable(source) { decoder, info, _ ->
                                 require(if (photo) isInlinePhotoType(info.mimeType) else info.mimeType == "image/gif")
                                 val size = info.size
-                                require(size.width.toLong() * size.height <= if (photo) 64_000_000L else MAX_ANIMATED_PIXELS)
+                                require(size.width.toLong() * size.height <= MAX_ANIMATED_PIXELS)
                                 val longest = maxOf(size.width, size.height)
                                 if (longest > 768) decoder.setTargetSampleSize((longest + 767) / 768)
                             }

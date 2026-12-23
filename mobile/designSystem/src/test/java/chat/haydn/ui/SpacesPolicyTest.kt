@@ -6,6 +6,7 @@ import chat.haydn.ui.haydn.HaydnFallbackDarkColorScheme
 import chat.haydn.ui.haydn.HaydnWallpaperWarmPreviewScheme
 import chat.haydn.ui.haydn.spaces.ChannelKind
 import chat.haydn.ui.haydn.spaces.ChannelSection
+import chat.haydn.ui.haydn.spaces.followsNewest
 import chat.haydn.ui.haydn.spaces.notice
 import org.junit.Assert.*
 import org.junit.Test
@@ -41,6 +42,17 @@ class SpacesPolicyTest {
         val unavailable = vault.copy(privacyClaims = false)
         assertFalse(unavailable.canChat)
         assertFalse(unavailable.notice.toString().contains("encrypted", ignoreCase = true))
+        val changed = unavailable.copy(readOnly = true)
+        assertEquals("A member’s device changed. Sending is paused in this vault.", changed.notice.detail)
+    }
+
+    @Test fun onlyAReaderAtTheBottomFollowsNewMessages() {
+        val messages = List(40) { SpacesSample.messages.first().copy(id = "$it") }
+        assertTrue(followsNewest(messages, followed = "38", firstVisible = 1))
+        assertFalse(followsNewest(messages, followed = "38", firstVisible = 30))
+        // The newest one was deleted.
+        assertTrue(followsNewest(messages, followed = "gone", firstVisible = 0))
+        assertFalse(followsNewest(messages, followed = "gone", firstVisible = 30))
     }
 
     @Test fun spacesCopyAndControlsRespectPolicy() {

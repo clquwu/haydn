@@ -75,7 +75,11 @@ data class SpaceChannel(
         ChannelKind.Stage, ChannelKind.Newer -> false
     }
     val canChat get() = canBrowse && !readOnly
-    internal val notice get() = kind.notice(privacyClaims)
+    /** Whoever reads a channel of a hub can also react and delete their own messages, even if they can't write there. */
+    val canReact get() = canBrowse && (canReadHosted || !readOnly)
+    internal val notice get() = if (kind == ChannelKind.Vault && readOnly && !privacyClaims) {
+        ChannelNotice("Private vault", "A member’s device changed. Sending is paused in this vault.")
+    } else kind.notice(privacyClaims)
 }
 
 data class Space(

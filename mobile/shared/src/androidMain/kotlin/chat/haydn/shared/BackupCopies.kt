@@ -50,6 +50,8 @@ data class BackupCopy(
     val seenAtMs: Long = 0L,
     /** Since when the list can't be opened, for a server in [PersistedBetaBundle.backupUnchecked]. */
     val damagedSinceMs: Long = 0L,
+    /** The day whose chunks were all checked in the background. */
+    val checkedOnDay: Long = 0L,
 )
 
 /** A new list that no server has confirmed yet. Until then the old one counts. */
@@ -132,8 +134,12 @@ internal class RestoredLists(own: List<String>, answers: Map<String, ArchiveMani
     }
 }
 
-/** Null when that says nothing new, so it isn't saved each time. */
-internal fun PersistedBetaBundle.withBackupTried(worked: Boolean, nowMs: Long): PersistedBetaBundle? {
+/**
+ * [ended] without a failure, which can also mean that a part of the backup is out of reach and no server has all of it. Null
+ * when that says nothing new, so it isn't saved each time.
+ */
+internal fun PersistedBetaBundle.withBackupTried(ended: Boolean, nowMs: Long): PersistedBetaBundle? {
+    val worked = ended && (backupList.isEmpty() || appState.relayUrls.any { isBackupCurrentOn(it.trim().trimEnd('/')) })
     val sinceMs = appState.messageBackupFailsSinceMs
     if (!appState.messageBackupEnabled || worked == (sinceMs == 0L)) return null
     return copy(appState = appState.copy(messageBackupFailsSinceMs = if (worked) 0L else nowMs))
@@ -144,6 +150,7 @@ internal fun PersistedBetaBundle.withoutMissingChunks(): PersistedBetaBundle {
     val next = pendingBackup ?: PendingBackup(archiveManifestRevision, archivedChunkRefs)
     return copy(
         pendingBackup = next.copy(revision = next.revision + 1, chunks = next.chunks.filterNot { it.objectIdHex in missingBackupChunks }),
+        chunksOverLimit = chunksOverLimit.filterNot { it.objectIdHex in missingBackupChunks },
         missingBackupChunks = emptyMap(),
         appState = appState.copy(restoringMessages = false),
     )
@@ -164,7 +171,7 @@ internal fun PersistedBetaBundle.withStoredList(
     val mine = pendingBackup?.revision ?: archiveManifestRevision
     // No list at all has the number 0, but there can be one without chunks.
     if (revision == mine && revision > 0 && stored.ids() == list.ids()) return withListOn(server)
-    val known = list.ids() + backupCopies.values.flatMap { it.chunks + it.unsure }
+    val known = list.ids() + chunksOverLimit.ids() + backupCopies.values.flatMap { it.chunks + it.unsure }
     val unknown = stored.filter { it.objectIdHex !in known }
     // The restored list and those before it only have chunks that were replaced since, with what the user hid. If it isn't
     // complete, it is from another restore that didn't know the other servers, so the numbers say nothing.
@@ -176,7 +183,9 @@ internal fun PersistedBetaBundle.withStoredList(
         val there = if (wentBack) it.chunks intersect stored.ids() else it.chunks
         it.copy(revision = 0L, chunks = there, unsure = it.unsure + it.chunks + stored.ids() - there)
     }.withBackupChecked(server)
-    val merged = if (adopt) newestChunks(unknown + list) else list
+    // Nobody has read the unknown ones here, so what doesn't fit waits until there is room. See [ArchiveSync.pack].
+    val fitting = if (adopt) unknown.sortedByDescending { it.maxCreatedAtMs }.take((MAX_ARCHIVE_CHUNKS - list.size).coerceAtLeast(0)).toSet() else emptySet()
+    val merged = unknown.filter { it in fitting } + list
     return when {
         merged.isEmpty() -> next.copy(
             archiveManifestRevision = maxOf(mine, revision),
@@ -188,6 +197,7 @@ internal fun PersistedBetaBundle.withStoredList(
         !adopt && revision < mine -> next
         else -> next.copy(
             pendingBackup = (pendingBackup ?: PendingBackup(0L, merged)).copy(revision = maxOf(mine, revision) + 1, chunks = merged),
+            chunksOverLimit = if (adopt) chunksOverLimit + (unknown - fitting) else chunksOverLimit,
             missingBackupChunks = if (adopt) missingBackupChunks + unknown.associate { it.objectIdHex to nowMs } else missingBackupChunks,
             // They can also have what was hidden in the meantime.
             hiddenInBackup = if (adopt) (hiddenInBackup.keys + hiddenWhileUnchecked).associateWith { 0L } else hiddenInBackup,
@@ -202,6 +212,7 @@ internal fun PersistedBetaBundle.withoutLostChunks(lost: Set<String>, archivedId
         revision = maxOf(pendingBackup?.revision ?: 0L, archiveManifestRevision) + 1,
         chunks = backupList.filterNot { it.objectIdHex in lost },
     ),
+    chunksOverLimit = chunksOverLimit.filterNot { it.objectIdHex in lost },
     archivedMessageEventIds = archivedIds,
     localHistory = localHistory.withPagesToBackUp(),
     historyInBackup = emptyMap(),
@@ -230,9 +241,11 @@ internal fun PersistedBetaBundle.withoutMessageBackup(servers: List<String>, now
         hiddenInBackup = emptyMap(),
         backupKeepsSince = emptyMap(),
         backupChunkText = emptyMap(),
+        backupChunkBytes = emptyMap(),
         restoredBackupRevision = 0L,
         pendingBackup = null,
         missingBackupChunks = emptyMap(),
+        chunksOverLimit = emptyList(),
         backupUnchecked = emptyList(),
         hiddenWhileUnchecked = emptySet(),
         localHistory = localHistory.withPagesToBackUp(),
@@ -246,12 +259,6 @@ internal fun PersistedBetaBundle.withoutMessageBackup(servers: List<String>, now
  */
 internal fun PersistedBetaBundle.withBackupFoundOff(servers: List<String>, nowMs: Long): PersistedBetaBundle =
     withoutMessageBackup(servers, nowMs).copy(backupUnchecked = backupUnchecked, restoredBackupRevision = restoredBackupRevision)
-
-/** The chunks with the newest messages, in the order they had. */
-internal fun newestChunks(chunks: List<ArchiveChunkRef>): List<ArchiveChunkRef> {
-    val dropped = chunks.sortedBy { it.maxCreatedAtMs }.dropLast(MAX_ARCHIVE_CHUNKS).ids()
-    return chunks.filterNot { it.objectIdHex in dropped }
-}
 
 internal fun List<ArchivedTextMessage>.without(hidden: Set<String>): List<ArchivedTextMessage> {
     if (hidden.isEmpty()) return this
@@ -314,10 +321,13 @@ internal class ChunkPlan(val kept: List<ArchiveChunkRef>, val batches: List<List
         return CrowdedChunk(person, oldest.ref, oldest.messages)
     }
 
-    /** Lets go of the oldest chunks, whoever they are from. Also returns up to when. */
-    fun withoutOldest(): Pair<ChunkPlan, Long> {
-        val newestIn = kept.map { ref -> ref.maxCreatedAtMs to ref } + batches.map { batch -> batch.maxOf { it.createdAtMs } to batch }
-        val dropped = newestIn.sortedBy { it.first }.dropLast(MAX_ARCHIVE_CHUNKS)
+    /** Lets go of the oldest chunks, whoever they are from, but not of [unread] ones. Also returns up to when. Null if that isn't enough. */
+    fun withoutOldest(unread: Set<String>): Pair<ChunkPlan, Long>? {
+        val newestIn = kept.filterNot { it.objectIdHex in unread }.map { ref -> ref.maxCreatedAtMs to ref } +
+            batches.map { batch -> batch.maxOf { it.createdAtMs } to batch }
+        val tooMany = kept.size + batches.size - MAX_ARCHIVE_CHUNKS
+        if (newestIn.size < tooMany) return null
+        val dropped = newestIn.sortedBy { it.first }.take(tooMany)
         val chunks = dropped.map { it.second }
         return ChunkPlan(kept.filterNot { it in chunks }, batches.filterNot { it in chunks }) to dropped.maxOf { it.first }
     }

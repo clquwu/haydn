@@ -2,7 +2,7 @@ import { android } from 'mobilewright';
 import { APP, expect, test as twoPhones, type Phone } from './phones';
 import { createAccount, openTab, inviteLink, servers, text } from './haydn';
 
-// A third phone is needed: `HAYDN_PHONE_C=haydn_c scripts/two-phones.sh third`.
+// A third phone is needed: `export HAYDN_PHONE_C=haydn_c`, then `scripts/two-phones.sh third` and the tests in the same shell.
 const third = process.env.HAYDN_PHONE_C;
 export const test = twoPhones.extend<{}, { carol: Phone }>({
   // After `phones`, whose first connection starts the server all three share.

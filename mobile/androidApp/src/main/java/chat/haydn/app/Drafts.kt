@@ -104,7 +104,7 @@ internal class VoiceNotes(app: Application) : AndroidViewModel(app) {
     fun pause() = notes.values.forEach {
         if (!it.exists) it.discard()
         it.recorder.stopForReview()
-        it.recorder.pauseReview()
+        it.recorder.stopReview()
     }
 
     /** Deletes those of chats and accounts that are gone. */

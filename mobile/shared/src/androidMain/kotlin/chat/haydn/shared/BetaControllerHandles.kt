@@ -227,6 +227,33 @@ internal suspend fun AndroidHaydnBetaController.drainPendingHandleRemovalsIntern
 }
 
 
+private const val LEFT_BEHIND_EVERY_MS = 3_600_000L
+private const val LEFT_BEHIND_FOR_MS = 90 * 24 * 3_600_000L
+
+/** Everything under a username of this account that one of the [gone] servers may still show, once it is back. */
+internal fun PersistedBetaBundle.usernamesLeftBehindOn(gone: Set<String>, stay: List<String>, nowMs: Long): List<PendingHandleRemoval> {
+    val there = publishedHandleBindings.map { it.handle to it.originOperatorUrl } +
+        pendingHandlePublications.map { it.handle to it.originOperatorUrl } + pendingHandleRemovals.map { it.handle to it.originOperatorUrl }
+    val new = there.filter { (_, server) -> server.trim().trimEnd('/') in gone }.map { (handle, server) -> PendingHandleRemoval(handle, server, nowMs) }
+    // The regular check looks after a server that is used again.
+    return (usernamesLeftBehind + new).distinctBy { it.handle to it.originOperatorUrl }.filterNot { it.originOperatorUrl.trim().trimEnd('/') in stay }
+}
+
+/** Asks once an hour, and gives up after 90 days. Most of these servers never come back, so nothing on the screen speaks of it. */
+internal suspend fun AndroidHaydnBetaController.removeUsernamesLeftBehind() {
+    val left = bundle.usernamesLeftBehind
+    val now = PlatformCrypto.nowEpochMillis()
+    if (left.isEmpty() || now - usernamesLeftBehindAskedAtMs in 0 until LEFT_BEHIND_EVERY_MS) return
+    usernamesLeftBehindAskedAtMs = now
+    val removed = left.groupBy { it.handle }.flatMap { (handle, entries) ->
+        runCatching {
+            relayClient().deleteExactHandleOnOperators(handle, entries.map { it.originOperatorUrl }, proofSigner("DELETE", "/v1/handles/$handle")).first
+        }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }.getOrDefault(emptyList()).map { handle to it }
+    }.toSet()
+    val next = left.filterNot { (it.handle to it.originOperatorUrl) in removed || now - it.requestedAtMs > LEFT_BEHIND_FOR_MS }
+    if (next != left) commitBundle(bundle.copy(usernamesLeftBehind = next))
+}
+
 /** Ensure this account has a hardware-sealed X25519 keypair for E2E encrypted username requests. */
 internal fun AndroidHaydnBetaController.ensureSealedIntroKeypair(): Pair<String, String> {
     if (bundle.sealedIntroPrivHex.length == 64 && bundle.sealedIntroPubHex.length == 64) {

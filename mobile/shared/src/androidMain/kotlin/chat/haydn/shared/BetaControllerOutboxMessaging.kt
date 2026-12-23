@@ -314,11 +314,19 @@ internal suspend fun AndroidHaydnBetaController.transmitAdmittedDraftLocked(
     }
 }
 
-/** Sends what waits in a chat, oldest first, or [only] one. True if something was sent. The caller has just checked both accounts. */
-internal suspend fun AndroidHaydnBetaController.sendWaiting(conversationId: String, only: Long? = null): Boolean {
+/**
+ * Sends what waits in a chat, oldest first, or [only] one. True if something was sent. The caller has just checked both accounts.
+ * A long queue takes several turns: [onMore] gets what the next one has to pass as [after]. Without it, the next sync goes on.
+ */
+internal suspend fun AndroidHaydnBetaController.sendWaiting(
+    conversationId: String,
+    only: Long? = null,
+    after: Long? = null,
+    onMore: (Long) -> Unit = {},
+): Boolean {
     var anySent = false
     val waiting = bundle.outboxDrafts[conversationId].orEmpty().filter { it.isWaiting && (only == null || it.sequence == only) }
-    waiting.sendInOrder { saved ->
+    val goOnAfter = waiting.sendInOrder(after) { saved ->
         val meta = bundle.conversationMeta[conversationId]
         val draft = bundle.outboxDrafts[conversationId]?.firstOrNull { it.sequence == saved.sequence && it.isWaiting }
         if (meta == null || draft == null || isConversationFenced(conversationId)) return@sendInOrder false
@@ -338,6 +346,7 @@ internal suspend fun AndroidHaydnBetaController.sendWaiting(conversationId: Stri
         if (shown != bundle) commitBundle(shown)
     }
     saveOutcomes()
+    goOnAfter?.let(onMore)
     return anySent
 }
 
@@ -357,12 +366,22 @@ internal class HoldUps(private val mostTries: Int = 10) {
         return waits && tries.merge(eventIdHex, 1, Int::plus)!! <= mostTries
     }
 
+    /** A message can also disappear or be archived while it waits. */
+    fun keepOnly(waiting: () -> Set<String>) {
+        if (tries.isNotEmpty()) tries.keys.retainAll(waiting())
+    }
+
     fun clear() = tries.clear()
 }
 
-/** [send] says whether the ones behind it have to wait. */
-internal suspend fun List<PersistedOutboxDraft>.sendInOrder(send: suspend (PersistedOutboxDraft) -> Boolean) {
-    for (draft in sortedBy { it.sequence }) if (send(draft)) return
+/** Whatever else the user does has to wait for one turn. */
+private const val SENT_PER_TURN = 10
+
+/** [send] says whether the ones behind it have to wait. If only the turn is over, this returns what the next one goes on [after]. */
+internal suspend fun List<PersistedOutboxDraft>.sendInOrder(after: Long? = null, send: suspend (PersistedOutboxDraft) -> Boolean): Long? {
+    val left = sortedBy { it.sequence }.filter { after == null || it.sequence > after }
+    for (draft in left.take(SENT_PER_TURN)) if (send(draft)) return null
+    return if (left.size > SENT_PER_TURN) left[SENT_PER_TURN - 1].sequence else null
 }
 
 /** A message that has to wait says so, instead of seeming to be on its way. */
@@ -450,7 +469,11 @@ internal suspend fun AndroidHaydnBetaController.enqueueAndTransmitControlEvent(
  * contiguous resolved prefix! Returns `true` ONLY when freshness succeeded and fence remains clear: then new messages may
  * be fetched, also while a server doesn't take ours yet.
  */
-internal suspend fun AndroidHaydnBetaController.reconcileOutboxDrafts(meta: ConversationCryptoMeta): Boolean {
+internal suspend fun AndroidHaydnBetaController.reconcileOutboxDrafts(
+    meta: ConversationCryptoMeta,
+    after: Long? = null,
+    onMore: (Long) -> Unit = {},
+): Boolean {
     if (isConversationFenced(meta.groupIdHex)) return false
     val drafts = bundle.outboxDrafts[meta.groupIdHex].orEmpty()
     if (drafts.isEmpty()) return true
@@ -463,7 +486,7 @@ internal suspend fun AndroidHaydnBetaController.reconcileOutboxDrafts(meta: Conv
     if (!freshOk) return false
 
     if (isConversationFenced(meta.groupIdHex)) return false
-    sendWaiting(meta.groupIdHex)
+    sendWaiting(meta.groupIdHex, after = after, onMore = onMore)
     // Audit R8-H02: retire contiguous resolved prefix during normal reconciliation (propagating errors!)
     retireResolvedPrefixIfNeeded(meta.groupIdHex, forceIfAny = false)
     // Fetching also sends what still waits, so it must not run over anything that is quarantined.
@@ -953,7 +976,7 @@ internal suspend fun AndroidHaydnBetaController.pollConversationMessages(meta: C
                         fileName = sanitizeAttachmentName(k.displayName),
                         fileMimeType = k.mimeType,
                         fileSizeLabel = formatBytes(k.sizeBytes),
-                        isSmallPhoto = hasNoPreview(k.sizeBytes),
+                        isSmallPhoto = k.hasNoPreview(),
                         fileObjectIdHex = k.objectRef.objectId,
                         fileKeyHex = k.objectRef.keyHex,
                         fileSha256Hex = k.objectRef.ciphertextSha256Hex,
@@ -1045,6 +1068,16 @@ internal suspend fun AndroidHaydnBetaController.pollConversationMessages(meta: C
                     }
                 } catch (e: Throwable) {
                     stoppedBy = e
+                }
+                val held = bundle.heldGroups.firstOrNull { k.action == GROUP_CREATE && it.groupIdHex == k.groupId && it.ownerAccountIdHex == meta.peerAccountIdHex }
+                if (held != null && stoppedBy == null) {
+                    addNotice(
+                        BetaMessage(
+                            eventIdHex = decoded.eventIdHex, fromMe = false, senderName = null,
+                            text = "$peerName added you to the group “${held.title}”. It appears here once you write in one of their other groups or archive one.",
+                            createdAtMs = safeTs, timeLabel = formatTime(safeTs), isNotice = true,
+                        ),
+                    )
                 }
             }
             else -> Unit

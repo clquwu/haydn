@@ -122,25 +122,32 @@ internal class DirectorySync(private val app: DirectoryPhone, private val dirKey
                 .getOrElse { if (orFail) throw DamagedPageException() else null }
         }
 
+    /** The first page on a server, and whether the one further page that is looked at today is there. Null if none is. */
+    private class Look(val first: RecoveryDirectoryPayload?, val further: Boolean?)
+
+    private suspend fun look(server: String, further: Boolean): Look {
+        val first = open(server, slot(0), orFail = server in app.bundle.directoryUnchecked)
+        return Look(first, if (further && first != null) hasPageOfToday(server, first) else null)
+    }
+
     /** What a restore hasn't seen yet can be the only copy, so it is only replaced once it couldn't be opened for a day. */
-    private suspend fun firstPage(server: String): RecoveryDirectoryPayload? = try {
-        open(server, slot(0), orFail = server in app.bundle.directoryUnchecked)
-    } catch (e: DamagedPageException) {
+    private suspend fun giveUpDamaged(server: String, e: DamagedPageException) {
         val now = PlatformCrypto.nowEpochMillis()
         val since = app.bundle.directoryDamagedSinceMs
         if (server !in since) app.commitBundle(app.bundle.copy(directoryDamagedSinceMs = since + (server to now)))
         if (now - (since[server] ?: now) < DAY_MS) throw e
         // Its number can be higher than any that this phone would use.
         app.slots(server).delete(slot(0))
-        null
     }
 
     /** Looks at one of the further pages, each day at another one, because a server can lose some and still have the first. */
-    private suspend fun hasPageOfToday(server: String, first: RecoveryDirectoryPayload): Boolean {
-        if (first.pages < 2) return true
-        val page = 1 + (PlatformCrypto.nowEpochMillis() / DAY_MS % (first.pages - 1)).toInt()
+    private suspend fun hasPageOfToday(server: String, first: RecoveryDirectoryPayload): Boolean? {
+        if (first.pages < 2 || app.bundle.directoryPageSeenOn[server] == today()) return null
+        val page = 1 + (today() % (first.pages - 1)).toInt()
         return open(server, slot(page, first.pageSet))?.revision == first.revision
     }
+
+    private fun today() = PlatformCrypto.nowEpochMillis() / DAY_MS
 
     private fun slot(page: Int, set: Int = 0) = RecoveryBackupCrypto.directoryPageSlotId(dirKey, page, set)
 
@@ -198,14 +205,24 @@ internal class DirectorySync(private val app: DirectoryPhone, private val dirKey
         val stored = mutableMapOf<String, RecoveryDirectoryPayload?>()
         // A server that was restored from its own backup can miss what it once confirmed.
         val asBefore = mutableSetOf<String>()
-        for (server in due) {
+        // All at once, because one that is down takes its time. What they say is noted one after the other.
+        val looks = coroutineScope { due.map { async { it to runCatching { look(it, further = !force && it in current) } } }.awaitAll() }
+        for ((server, answer) in looks) {
             memory.directoryReadAtMs[server] = memory.nowMs()
             atServer(server) {
-                val first = firstPage(server)
-                if (server in current && first != null && first.revision == app.bundle.directoryRevisionOn[server] &&
-                    (force || hasPageOfToday(server, first))
-                ) asBefore += server
-                stored[server] = first
+                val look = try {
+                    answer.getOrThrow()
+                } catch (e: DamagedPageException) {
+                    giveUpDamaged(server, e)
+                    Look(null, null)
+                }
+                if (look.further == true) {
+                    app.commitBundle(app.bundle.copy(directoryPageSeenOn = app.bundle.directoryPageSeenOn.filterKeys { it in own } + (server to today())))
+                }
+                if (server in current && look.first != null && look.first.revision == app.bundle.directoryRevisionOn[server] && look.further != false) {
+                    asBefore += server
+                }
+                stored[server] = look.first
             }
         }
         val wentBack = current.filter { it in stored && it !in asBefore }

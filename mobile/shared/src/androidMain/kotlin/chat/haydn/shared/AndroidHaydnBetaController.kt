@@ -193,6 +193,7 @@ class AndroidHaydnBetaController(
     internal val syncMutex = Mutex()
 
     internal var bundle: PersistedBetaBundle = PersistedBetaBundle()
+    internal var usernamesLeftBehindAskedAtMs = 0L
     /** Only touched while holding [callSm]. */
     internal var callOver: CallOver? = null
     /** One question at a time. */
@@ -1201,6 +1202,7 @@ class AndroidHaydnBetaController(
                         publishedHandleBindings = bundle.publishedHandleBindings.filterNot { it.originOperatorUrl.trim().trimEnd('/') in gone },
                         pendingHandlePublications = bundle.pendingHandlePublications.filterNot { it.originOperatorUrl.trim().trimEnd('/') in gone },
                         pendingHandleRemovals = bundle.pendingHandleRemovals.filterNot { it.originOperatorUrl.trim().trimEnd('/') in gone },
+                        usernamesLeftBehind = bundle.usernamesLeftBehindOn(gone, cleaned, PlatformCrypto.nowEpochMillis()),
                         pendingOutgoingHandles = bundle.pendingOutgoingHandles.filterValues { it.originOperatorUrl.trim().trimEnd('/') !in gone },
                         // The user's own chats leave it too.
                         serversDownSinceMs = bundle.serversDownSinceMs - cleaned.toSet() +
@@ -1299,7 +1301,7 @@ class AndroidHaydnBetaController(
                         passkeyEnabled = enabled,
                         passkeyLabel = cleanLabel,
                         passkeyPublicKeyHex = if (enabled) cleanPub else "",
-                        lastSyncLabel = if (enabled) "Passkey required with fingerprint" else "Fingerprint only enabled",
+                        lastSyncLabel = if (enabled) "Passkey turned on" else "Passkey turned off",
                         lastError = null,
                     ),
                 ),
@@ -2620,9 +2622,9 @@ class AndroidHaydnBetaController(
 
                 // Not inside serializedTx: a large upload would hold up every message and call.
                 val recipients = bundle.mediaRecipients(conversationId)
-                val stored = coroutineScope {
-                    if (preview != null) launch {
-                        runCatching {
+                val (stored, previewStored) = coroutineScope {
+                    val previewStored = async {
+                        preview != null && runCatching {
                             relayClient().putEncryptedBlob(
                                 objectIdHex = preview.idHex,
                                 ciphertext = preview.sealed,
@@ -2631,7 +2633,7 @@ class AndroidHaydnBetaController(
                                 recipients = recipients,
                             )
                             stateStore.mediaCache.put("file:${preview.idHex}", preview.sealed, cacheTurn)
-                        }.onFailure { if (it is CancellationException) throw it }
+                        }.onFailure { if (it is CancellationException) throw it }.isSuccess
                     }
                     relayClient().putEncryptedBlob(
                         objectIdHex = objectId,
@@ -2639,8 +2641,9 @@ class AndroidHaydnBetaController(
                         proofForOp = proofSigner("PUT", "/v1/blobs/$objectId", ciphertext),
                         mirrorAllHealthy = ciphertext.size <= 512 * 1024,
                         recipients = recipients,
-                    )
+                    ) to previewStored.await()
                 }
+                val noPreview = !previewStored && safeMime.startsWith("image/") && safeMime != "image/gif"
                 // The sender's own chat shows it without downloading it again.
                 stateStore.mediaCache.put("file:$objectId", ciphertext, cacheTurn)
                 // Audit Neon R8-M04 / R8-M13 / Codex R9-M14: apply explicit shareable media-mirror eligibility policy!
@@ -2667,6 +2670,7 @@ class AndroidHaydnBetaController(
                                 expiresAtMs = now + 7L * 24 * 60 * 60 * 1000,
                                 mirrors = wireMirrors,
                             ),
+                            noPreview = noPreview,
                         ),
                     )
                     if (conversationId in bundle.smallGroups) {
@@ -2683,7 +2687,7 @@ class AndroidHaydnBetaController(
                                     fileName = safeName,
                                     fileMimeType = safeMime,
                                     fileSizeLabel = sizeLabel,
-                                    isSmallPhoto = hasNoPreview(sanitizedSize),
+                                    isSmallPhoto = noPreview,
                                     fileObjectIdHex = objectId,
                                     fileKeyHex = mediaKeyHex,
                                     fileSha256Hex = shaHex,
@@ -2709,7 +2713,7 @@ class AndroidHaydnBetaController(
                                     fileName = safeName,
                                     fileMimeType = safeMime,
                                     fileSizeLabel = sizeLabel,
-                                    isSmallPhoto = hasNoPreview(sanitizedSize),
+                                    isSmallPhoto = noPreview,
                                     fileObjectIdHex = objectId,
                                     fileKeyHex = mediaKeyHex,
                                     fileSha256Hex = shaHex,
@@ -3556,7 +3560,7 @@ class AndroidHaydnBetaController(
                     fileName = sanitizeAttachmentName(k.displayName),
                     fileMimeType = k.mimeType,
                     fileSizeLabel = formatBytes(k.sizeBytes),
-                    isSmallPhoto = hasNoPreview(k.sizeBytes),
+                    isSmallPhoto = k.hasNoPreview(),
                     fileObjectIdHex = k.objectRef.objectId,
                     fileKeyHex = k.objectRef.keyHex,
                     fileSha256Hex = k.objectRef.ciphertextSha256Hex,

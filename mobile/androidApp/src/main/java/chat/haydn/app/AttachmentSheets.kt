@@ -53,6 +53,9 @@ import chat.haydn.shared.VoiceDraftState
 import chat.haydn.ui.haydn.HaydnReveal
 import chat.haydn.ui.haydn.quickReactions
 
+/** A finished voice note is never 0 seconds long. */
+internal fun voiceSeconds(durationMs: Int): Int = (durationMs / 1000).coerceAtLeast(1)
+
 /** Accessible tap-to-record voice note bar (no hold required). */
 @Composable
 fun VoiceRecorderBar(
@@ -83,7 +86,7 @@ fun VoiceRecorderBar(
         val label = draft.error ?: when (draft.phase) {
             VoiceDraftState.Phase.RECORDING -> "Recording · ${secs}s"
             VoiceDraftState.Phase.PAUSED -> "Paused · ${secs}s"
-            VoiceDraftState.Phase.REVIEW -> "Review voice note · ${secs}s"
+            VoiceDraftState.Phase.REVIEW -> "Review voice note · ${voiceSeconds(draft.elapsedMs)}s"
             VoiceDraftState.Phase.IDLE -> ""
         }
         Surface(

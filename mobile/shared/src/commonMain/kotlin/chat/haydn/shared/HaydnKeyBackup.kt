@@ -237,12 +237,11 @@ object HaydnKeyBackup {
         return decryptWithKek(env, kek)
     }
 
-    private fun decryptWithKek(env: KeyBackupEnvelope, kek: ByteArray): DecryptedKeyBackup {
-        val ct = env.ciphertextHex.hexToBytes()
+    internal fun decryptWithKek(env: KeyBackupEnvelope, kek: ByteArray): DecryptedKeyBackup {
         val plainBytes = try {
             PlatformCrypto.aes256GcmDecrypt(
                 key32 = kek,
-                nonceAndCiphertext = ct,
+                nonceAndCiphertext = env.ciphertextHex.hexToBytes(),
                 aad = aadFor(env),
             )
         } catch (_: Throwable) {

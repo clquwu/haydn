@@ -15,7 +15,7 @@
 | What | Can the server read it? | How long |
 | :--- | :--- | :--- |
 | Your account number and the public keys of your devices | Yes | As long as the account exists |
-| Your public username and the name shown with it, if you choose one | Yes, and so can anybody who types it | Until you remove it. The server notes the name for about 10 days more, or as long as it has a backup from before, so that a restored backup doesn't bring it back. The same goes for people you block |
+| Your public username, if you choose one. Your display name isn't shown with it | Yes, and so can anybody who types it | Until you remove it. The server notes the username for about 10 days more, or as long as it has a backup from before, so that a restored backup doesn't bring it back. The same goes for people you block |
 | Which accounts are in a chat together, when messages pass, and when a call starts and ends | Yes | As long as the chat exists |
 | Private messages | No | At least 14 days, then deleted once they aren't needed any more. Each chat is on two servers, unless that is turned off. In each chat, the person who accepted the request decides this for both |
 | Photos, files and voice notes | No, only their size | 7 days, or what the server's operator has set |

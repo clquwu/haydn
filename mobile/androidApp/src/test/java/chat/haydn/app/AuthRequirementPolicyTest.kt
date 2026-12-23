@@ -18,8 +18,8 @@ class AuthRequirementPolicyTest {
     private val ready = HaydnAppState(
         meAccountIdHex = "account", isOnboarded = true, storageInitState = StorageInitState.READY,
     )
-    private val fingerprint = listOf(AuthStep.FINGERPRINT)
-    private val both = listOf(AuthStep.FINGERPRINT, AuthStep.PASSKEY)
+    private val screenLock = listOf(AuthStep.SCREEN_LOCK)
+    private val both = listOf(AuthStep.SCREEN_LOCK, AuthStep.PASSKEY)
 
     @Test
     fun appOpenIsOptInEvenWithAPasskey() {
@@ -28,7 +28,7 @@ class AuthRequirementPolicyTest {
             val off = ready.copy(passkeyEnabled = passkey)
             val on = off.copy(appLockEnabled = true)
             assertEquals(emptyList<AuthStep>(), AuthRequirementPolicy.requiredSteps(AuthAction.APP_OPEN, off))
-            assertEquals(if (passkey) both else fingerprint, AuthRequirementPolicy.requiredSteps(AuthAction.APP_OPEN, on))
+            assertEquals(if (passkey) both else screenLock, AuthRequirementPolicy.requiredSteps(AuthAction.APP_OPEN, on))
         }
     }
 
@@ -53,7 +53,7 @@ class AuthRequirementPolicyTest {
         val fresh = HaydnAppState(storageInitState = StorageInitState.FRESH)
         for (action in actions) {
             for (state in listOf(ready, ready.copy(appLockEnabled = true), fresh)) {
-                assertEquals(action.name, fingerprint, AuthRequirementPolicy.requiredSteps(action, state))
+                assertEquals(action.name, screenLock, AuthRequirementPolicy.requiredSteps(action, state))
                 assertEquals(action.name, both, AuthRequirementPolicy.requiredSteps(action, state.copy(passkeyEnabled = true)))
             }
         }

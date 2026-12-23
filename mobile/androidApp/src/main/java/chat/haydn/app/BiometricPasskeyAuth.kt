@@ -37,7 +37,7 @@ import java.security.spec.X509EncodedKeySpec
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
-internal enum class AuthStep { FINGERPRINT, PASSKEY }
+internal enum class AuthStep { SCREEN_LOCK, PASSKEY }
 internal enum class AuthAction { APP_OPEN, LOGIN_RESTORE, LINK_DEVICE, RECOVERY_WORDS, BACKUP_ACCESS, SECURITY_SETTINGS }
 
 internal object AuthRequirementPolicy {
@@ -46,8 +46,8 @@ internal object AuthRequirementPolicy {
 
     fun requiredSteps(action: AuthAction, state: HaydnAppState): List<AuthStep> = when {
         action == AuthAction.APP_OPEN && !requiresAppLock(state) -> emptyList()
-        state.passkeyEnabled -> listOf(AuthStep.FINGERPRINT, AuthStep.PASSKEY)
-        else -> listOf(AuthStep.FINGERPRINT)
+        state.passkeyEnabled -> listOf(AuthStep.SCREEN_LOCK, AuthStep.PASSKEY)
+        else -> listOf(AuthStep.SCREEN_LOCK)
     }
 
     fun identityCheckError(status: Int, legacyDeviceSecure: Boolean): AuthError? = when {
@@ -147,7 +147,7 @@ private suspend fun prompt(
     }
 }
 
-private suspend fun confirmFingerprint(activity: FragmentActivity, title: String, subtitle: String) {
+private suspend fun confirmScreenLock(activity: FragmentActivity, title: String, subtitle: String) {
     val legacy = Build.VERSION.SDK_INT < 30
     val status = BiometricManager.from(activity).canAuthenticate(if (legacy) BIOMETRIC_STRONG else SCREEN_LOCK)
     val legacyDeviceSecure = legacy && activity.getSystemService(KeyguardManager::class.java)?.isDeviceSecure == true
@@ -232,7 +232,7 @@ internal suspend fun verifyHardwarePasskey(
             throw lost
         }
     }
-    prompt(activity, "Confirm with passkey", "Use your fingerprint again to confirm your device passkey.", signature = signer)
+    prompt(activity, "Confirm with passkey", "Use your fingerprint to confirm your device passkey.", signature = signer)
     withContext(Dispatchers.IO) {
         val challenge = ByteArray(32).also { SecureRandom().nextBytes(it) }
         signer.update(challenge)
@@ -305,7 +305,7 @@ internal suspend fun authenticateForLoginOrLinking(
     check(steps.isNotEmpty())
     for (step in steps) {
         when (step) {
-            AuthStep.FINGERPRINT -> confirmFingerprint(activity, actionTitle, actionSubtitle)
+            AuthStep.SCREEN_LOCK -> confirmScreenLock(activity, actionTitle, actionSubtitle)
             AuthStep.PASSKEY -> verifyHardwarePasskey(activity, state.meAccountIdHex, state.passkeyPublicKeyHex).getOrThrow()
         }
         activity.lifecycle.withResumed {

@@ -87,7 +87,7 @@ class HttpRelayClient(
         sendRaw("POST", "$server/v1/accounts/$accountIdHex/delete", ByteArray(0), null, readTimeoutMs = 30_000, extraHeaders = headers).first
     }
 
-    private val cachedTurn = ConcurrentHashMap<String, Pair<TurnCredentials, Long>>()
+    private val cachedTurn = ConcurrentHashMap<String, TurnCredentials>()
 
     private fun resolveProxy(): Proxy? {
         val trimmed = socks5ProxyAddress.trim()
@@ -1544,7 +1544,7 @@ class HttpRelayClient(
             val results = firstAnswers(callServers(accountIdHex, failoverPool, now), SERVERS_PER_CALL) { base ->
                 // The relay issues only a few credentials per account in each lifetime, so reuse one
                 // across calls while at least half of its lifetime is left.
-                val held = cachedTurn[base]?.takeIf { (_, reuseUntil) -> now < reuseUntil }?.first
+                val held = cachedTurn[base]?.takeIf { now < it.goodUntilMs - it.ttlSeconds * 1000 / 2 }
                 if (held != null) return@firstAnswers held
                 runCatching {
                     // Signing uses the account, which only one thread at a time may.
@@ -1553,9 +1553,10 @@ class HttpRelayClient(
                     when (code) {
                         200 -> {
                             val creds = json.decodeFromString<TurnCredentials>(body.toString(Charsets.UTF_8))
+                                .let { it.copy(goodUntilMs = now + it.ttlSeconds * 1000) }
                             if (creds.urls.isNotEmpty()) {
                                 failoverPool.recordSuccess(base, OperatorCapability.TURN)
-                                cachedTurn[base] = creds to now + creds.ttlSeconds * 1000 / 2
+                                cachedTurn[base] = creds
                                 return@firstAnswers creds
                             }
                         }

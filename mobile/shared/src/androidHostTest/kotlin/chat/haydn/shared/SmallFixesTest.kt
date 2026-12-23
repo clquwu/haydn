@@ -172,8 +172,13 @@ class SavedSizeTest {
         val written = short.encodeToString(bundle)
         assertEquals(bundle, short.decodeFromString(written))
         assertEquals(bundle, short.decodeFromString(full.encodeToString(bundle)), "saved by an older app")
-        println("500 messages: ${full.encodeToString(bundle).length} characters before, ${written.length} now")
         assertTrue(written.length * 10 < full.encodeToString(bundle).length * 7)
+        val older = written.replace("\"text\":", """"reactions":{},"isSmallPhoto":false,"mediaMirrors":[],"isPreEnrollmentPlaintextIntro":false,"notSentTo":[],"copiesWaiting":false,"notSentToNames":[],"hiddenLocally":false,"isNotice":false,"text":""")
+        assertEquals(bundle, short.decodeFromString(older), "saved by the last version")
+        println("500 messages: ${older.length} characters before, ${written.length} now")
+        assertTrue(written.length * 2 < older.length)
+        val filled = message.copy(reactions = mapOf("b" to "x"), mediaMirrors = listOf("s"), notSentTo = listOf("b"), copiesWaiting = true, hiddenLocally = true, isNotice = true, isSmallPhoto = true)
+        assertEquals(filled, short.decodeFromString<BetaMessage>(short.encodeToString(filled)))
         assertFalse("null" in written)
     }
 }

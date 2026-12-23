@@ -33,9 +33,15 @@ cargo run --release -p haydn-relay -- --listen 127.0.0.1:8788 --public-origin 10
 
 ## 2. Build Native `coppice-mobile` Android Libraries (if not already built)
 
+It needs Rust and Android's NDK.
+
 ```powershell
+git submodule update --init
+rustup target add aarch64-linux-android x86_64-linux-android
 pwsh -NoProfile -ExecutionPolicy Bypass -File core\scripts\build_android_coppice.ps1
 ```
+
+On macOS and Linux, run `core/scripts/build_android_coppice.sh` instead of the last line.
 
 Outputs `libcoppice_mobile.so` + `libcoppice_mobile_jni.so` (16 KiB ELF aligned, API 28+) for `arm64-v8a` and `x86_64`. Releases only contain `arm64-v8a`. Test builds also contain `x86_64` if it was built, for emulators on Intel and AMD computers.
 

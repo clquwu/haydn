@@ -7,8 +7,8 @@ import chat.haydn.shared.CallPhase
 import chat.haydn.shared.HaydnAppState
 import chat.haydn.shared.HaydnBetaController
 
-/** Recheck the target after Android returns from the permission dialog. */
-internal sealed class CallAction(val video: Boolean) {
+/** Recheck the target after Android returns from the permission dialog. Turning the phone meanwhile saves and restores it. */
+internal sealed class CallAction(val video: Boolean) : java.io.Serializable {
     class Start(val conversationId: String, video: Boolean) : CallAction(video)
     class Answer(val callId: String, video: Boolean) : CallAction(video)
     class ResumeVideo(val callId: String) : CallAction(true)

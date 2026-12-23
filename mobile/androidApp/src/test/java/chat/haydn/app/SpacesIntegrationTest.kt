@@ -185,7 +185,7 @@ class SpacesIntegrationTest {
         assertFalse(vault.privacyClaims)
         assertTrue(vault.readOnly)
         assertTrue(vault.canBrowse)
-        assertFalse(vault.canChat)
+        assertFalse(vault.canChat || vault.canReact)
         val archived = space.toSpace(null, listOf(group.copy(isReadOnlyArchive = true))).channel("vault")!!
         assertTrue(archived.canBrowse && !archived.canChat)
         assertFalse(space.toSpace(null, emptyList()).channel("vault")!!.canBrowse)
@@ -208,6 +208,7 @@ class SpacesIntegrationTest {
         assertTrue(member.channel("announcements")!!.readOnly)
         assertTrue(member.channel("announcements")!!.canBrowse)
         assertFalse(member.channel("announcements")!!.canChat)
+        assertTrue("reacting only needs reading", member.channel("announcements")!!.canReact)
         assertTrue(member.channel("staff")!!.readOnly)
         assertTrue(member.channel("staff")!!.canBrowse)
         assertFalse(member.channels.single { it.id == "audio" }.canBrowse)

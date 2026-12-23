@@ -5,6 +5,8 @@ import { createAccount, openChat, inviteLink, send, setOffline, text } from './s
 test.describe.configure({ mode: 'serial' });
 
 test('Bob replies to an invite within two minutes', async ({ phones: { alice, bob } }) => {
+  // Longer than the limit that it checks.
+  test.setTimeout(150_000);
   const started = Date.now();
   await createAccount(alice, 'Alice');
   await alice.screen.getByLabel('New chat').tap();
@@ -38,9 +40,17 @@ test('messages arrive once and in order, both ways', async ({ phones: { alice, b
   for (let i = 1; i <= 8; i++) await send(alice, `Burst ${i}`);
   await expect(text(bob, 'Burst 8')).toBeVisible();
   for (let i = 4; i <= 8; i++) await expect(text(bob, `Burst ${i}`)).toHaveCount(1);
-  const tops: number[] = [];
-  for (let i = 4; i <= 8; i++) tops.push((await text(bob, `Burst ${i}`).boundingBox())!.y);
-  expect(tops).toEqual([...tops].sort((a, b) => a - b));
+  const inOrder = async (from: number, to: number) => {
+    const tops: number[] = [];
+    for (let i = from; i <= to; i++) tops.push((await text(bob, `Burst ${i}`).boundingBox())!.y);
+    expect(tops).toEqual([...tops].sort((a, b) => a - b));
+  };
+  await inOrder(4, 8);
+  // The first ones don't fit on a small screen.
+  await bob.screen.keyboard.hide();
+  if (!(await text(bob, 'Hello Bob').isVisible())) await bob.screen.swipe('down');
+  for (let i = 1; i <= 4; i++) await expect(text(bob, `Burst ${i}`)).toHaveCount(1);
+  await inOrder(1, 4);
   await send(bob, 'Got all eight');
   await expect(text(alice, 'Got all eight')).toBeVisible();
 });

@@ -51,8 +51,10 @@ for abi in "$@"; do
         "CARGO_TARGET_${upper}_RUSTFLAGS=-C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,-z,common-page-size=16384" \
         cargo build --manifest-path "$coppice_root/Cargo.toml" -p coppice-mobile --target "$target" --release
 
-    # Both libraries are made here and only then replace the old ones, because the two only work together.
-    new="$CARGO_TARGET_DIR/$target/release/jni-libs"
+    # Both libraries are made here and only then replace the old ones, because the two only work together. On the same
+    # disk, so that a move that fails halfway can't cost the old ones, and in a folder that no other run uses.
+    new="$(dirname "$out_jni_libs")/.jniLibs-new-$abi-$$"
+    trap 'rm -rf "$new"' EXIT
     rm -rf "$new"
     mkdir -p "$new" "$out_jni_libs"
     cp "$CARGO_TARGET_DIR/$target/release/libcoppice_mobile.so" "$new/"
@@ -76,13 +78,9 @@ for abi in "$@"; do
             openssl dgst -sha256 -r "$new/$library" | cut -d' ' -f1
         done
     } >"$new/built-from"
-    # First onto the same disk: a move that fails halfway must not cost the old ones.
-    ready="$(dirname "$out_jni_libs")/.jniLibs-new-$abi-$$"
-    rm -rf "$ready"
-    mv "$new" "$ready"
     rm -rf "$old"
     [ ! -e "$out" ] || mv "$out" "$old"
-    mv "$ready" "$out" || { [ ! -e "$old" ] || mv "$old" "$out"; exit 1; }
+    mv "$new" "$out" || { [ ! -e "$old" ] || mv "$old" "$out"; exit 1; }
     rm -rf "$old"
     ls -l "$out"
 done

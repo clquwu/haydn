@@ -285,21 +285,26 @@ class SpaceRetriesTest {
     fun aNewConnectionInARoomGetsCredentialsThatAreStillGood() = runTest {
         var now = 0L
         var asked = 0
+        var tried = 0
         var reachable = true
         val servers = RoomTurnServers({ now }) {
+            tried++
             if (!reachable) throw IOException("no network")
-            listOf(TurnCredentials(listOf("turn:a.example"), "user${++asked}", "secret", ttlSeconds = 600))
+            // The first ones were given out for a call before.
+            listOf(TurnCredentials(listOf("turn:a.example"), "user${++asked}", "secret", ttlSeconds = 600, goodUntilMs = if (asked == 1) 310_000 else now + 600_000))
         }
         suspend fun user() = servers.current().single().username
         assertEquals("user1", user())
         now = 100_000
         assertEquals("user1", user())
-        now = 599_000
+        now = 309_000
         reachable = false
         assertEquals("user1", user(), "better than none")
-        now = 600_000
-        assertEquals(emptyList(), servers.current(), "nothing takes them any more")
+        now = 310_000
+        repeat(8) { assertEquals(emptyList(), servers.current(), "nothing takes them any more") }
+        assertEquals(2, tried, "not everybody in the room asks")
         reachable = true
+        now = 319_000
         assertEquals("user2", user())
     }
 

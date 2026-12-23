@@ -88,10 +88,13 @@ test('a request sent while the phone is lost survives a restore from 24 words', 
   await text(alice, 'Accept').tap();
   await send(alice, 'Back on a new phone');
   await expect.poll(signedBy, { timeout: 60_000 }).not.toBe(oldPhone);
-  // In the list, the note about Alice's new name can come after it.
-  await openTab(bob, 'Chats');
-  await text(bob, 'Alice').first().tap();
-  await expect(text(bob, 'Back on a new phone').first()).toBeVisible();
+  // Not in the list, where the note about Alice's new name can come after it. Until the new chat is there, the old one is on top.
+  await expect.poll(async () => {
+    await openTab(bob, 'Chats');
+    await text(bob, 'Alice').first().tap();
+    await new Promise((done) => setTimeout(done, 1_500));
+    return text(bob, 'Back on a new phone').first().isVisible();
+  }, { timeout: 60_000 }).toBe(true);
 });
 
 test('Bob’s old chat pauses once the lost phone is removed', async ({ phones: { bob } }) => {
