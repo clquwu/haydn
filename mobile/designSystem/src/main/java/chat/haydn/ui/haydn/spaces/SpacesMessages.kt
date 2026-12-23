@@ -130,6 +130,14 @@ internal fun ColumnScope.ChannelChat(
             followed = newest
             if (follow) list.scrollToItem(0)
         }
+        val target = actions.goTo?.let { id -> messages.lastIndex - messages.indexOfFirst { it.id == id } } ?: -1
+        val targetFound = target in messages.indices
+        LaunchedEffect(targetFound) {
+            if (!targetFound) return@LaunchedEffect
+            withFrameNanos { }
+            list.scrollToItem(target, -list.layoutInfo.viewportSize.height / 3)
+            actions.wentTo()
+        }
         val today = rememberToday()
         LazyColumn(Modifier.weight(1f).fillMaxWidth(), state = list, reverseLayout = true,
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
@@ -147,7 +155,7 @@ internal fun ColumnScope.ChannelChat(
                     MessageRow(
                         message, grouped, actions.channel.takeIf { (channel.canReact || message.waiting) && found == null },
                         time = if (day == null || day == today) message.time else "${dayLabel(day, today)}, ${message.time}",
-                        openFound = found?.let { { actions.selectChannel(it.id) } },
+                        openFound = found?.let { { actions.openFound(it.id, message.id) } },
                     )
                 }
             }

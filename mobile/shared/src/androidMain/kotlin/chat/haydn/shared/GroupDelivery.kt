@@ -150,7 +150,9 @@ internal fun PersistedBetaBundle.withSettledGroupMessages(): PersistedBetaBundle
             }
         }
     }
-    fun isOpen(message: BetaMessage) = message.isUndelivered && message.notSentTo.isNotEmpty()
+    // One that some got and nothing waits for any more stays as it is.
+    fun isOpen(message: BetaMessage) = message.isUndelivered && message.notSentTo.isNotEmpty() &&
+        (message.delivery != BetaDeliveryStatus.SENT_TO_SOME || message.copiesWaiting)
     // Every sync comes by here, and mostly there is nothing to settle.
     val open = appState.conversations.filter { it.id in smallGroups && it.messages.any(::isOpen) }.map { it.id }
     if (open.isEmpty()) return this
@@ -198,7 +200,7 @@ private fun PersistedBetaBundle.mapGroupMessages(groupIdHex: String, change: (Be
 
 /** A paused or archived chat gets nothing any more, so messages stop waiting for it. */
 internal fun AndroidHaydnBetaController.settleGroupMessages() {
-    val gone = bundle.waitingGroupEvents.keys.filter { findActiveDmMetaForAccount(it) == null && !isStillConnecting(it) }
+    val gone = bundle.waitingGroupEvents.keys.filterNot(::canGetCopies)
     val next = bundle.copy(waitingGroupEvents = bundle.waitingGroupEvents - gone.toSet()).withSettledGroupMessages()
     if (next != bundle) commitBundle(next)
 }

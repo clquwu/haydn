@@ -90,6 +90,9 @@ internal class VoiceRefused(val why: String, val fromHub: Boolean = false) : IOE
 /** In a room that this phone was in, a missing answer can just be the network. A no from the hub is one: kicked, for example. */
 internal fun VoiceRefused.isFinal(wasIn: Boolean) = fromHub || !wasIn
 
+/** Whether the others may hear this phone. Without the hub nobody knows who is still in the room, so not while it is away. */
+internal val ActiveSpaceVoiceState.isHeard: Boolean get() = transportLive && !muted
+
 /** Ends [stream] if nobody [isIn] a while after it asked: a hub doesn't always answer somebody it keeps out. */
 internal suspend fun whileLetIn(
     isIn: () -> Boolean, afterMs: Long = 20_000L, stream: suspend (asked: () -> Unit) -> Unit,
@@ -196,7 +199,10 @@ internal class SpaceVoiceController(
                 statusLabel = label,
             )
         }
+        if (transportLive != null) applyMute()
     }
+
+    private fun applyMute() = synchronized(stateLock) { rtc.setMuted(_activeVoice.value?.isHeard != true) }
 
     private fun sendSignal(spaceId: String, channelId: String, toAccount: String, kind: String, payload: String) {
         val cmd = JSONObject()
@@ -545,16 +551,10 @@ internal class SpaceVoiceController(
                         updateVoiceState { it.copy(muted = true, myRole = VoiceStageRole.LISTENER, transportLive = false, statusLabel = e.why) }
                         break
                     }
-                    if (sessionGen.get() == gen) {
-                        updateVoiceState {
-                            it.copy(
-                                transportLive = false,
-                                statusLabel = "Reconnecting audio...",
-                            )
-                        }
-                    }
                 }
                 if (sessionGen.get() != gen) break
+                updateVoiceState { it.copy(transportLive = false, statusLabel = "Reconnecting audio...") }
+                applyMute()
                 delay(backoffMs)
                 backoffMs = (backoffMs * 2L).coerceAtMost(10_000L)
             }
@@ -571,8 +571,8 @@ internal class SpaceVoiceController(
                 return
             }
             nextMuted = !cur.muted
-            rtc.setMuted(nextMuted)
             _activeVoice.value = cur.copy(muted = nextMuted)
+            applyMute()
         }
         outgoingCmds?.trySend(
             JSONObject()

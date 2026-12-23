@@ -141,8 +141,14 @@ class AppUpdates(
 
     private suspend fun downloadAndOpen() {
         // There may be a newer one by now, and servers don't keep the old ones forever.
+        val (shown, offered) = _state.value.run { release to offered }
         val problem = runCatching { check() }.onFailure { if (it is CancellationException) throw it }.exceptionOrNull()
         val release = _state.value.release ?: return
+        if (release.versionCode != shown?.versionCode) {
+            // Its size and notes are on the screen from now on, also if it isn't this phone's turn yet.
+            _state.value = _state.value.copy(offered = offered)
+            throw UpdateProblem("Version ${release.version} is out now. Tap Update to get it.")
+        }
         val apk = try { download(release) } catch (e: IOException) { throw if (problem is NobodyAnswered) problem else e }
         _state.value = _state.value.copy(progress = null)
         openInstaller(apk, release)

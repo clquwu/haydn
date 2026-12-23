@@ -407,13 +407,30 @@ class SpacesIntegrationTest {
     @Test
     fun aFoundMessageShowsItsLatestTextWhereverThatIs() {
         val edited = event.copy(body = "Edited", editedAtMs = 5)
-        assertEquals(edited, newerOf(found = edited, here = event))
-        assertEquals(edited, newerOf(found = event, here = edited))
-        assertEquals(event, newerOf(found = event, here = null))
+        assertEquals(edited, newerOf(found = edited, here = event, asked = event))
+        assertEquals(edited, newerOf(found = event, here = edited, asked = event))
+        assertEquals(event, newerOf(found = event, here = null, asked = null))
         val deleted = edited.copy(deleted = true, editedAtMs = null)
-        assertEquals(deleted, newerOf(found = edited, here = deleted))
-        assertEquals(deleted, newerOf(found = deleted, here = edited))
+        assertEquals(deleted, newerOf(found = edited, here = deleted, asked = deleted))
+        assertEquals(deleted, newerOf(found = deleted, here = edited, asked = edited))
         val pinned = edited.copy(pinned = true)
-        assertEquals("what arrived live since the search", pinned, newerOf(found = edited, here = pinned))
+        assertEquals("what arrived live since the search", pinned, newerOf(found = edited, here = pinned, asked = edited))
+        assertEquals("what the hub knew before this phone did", pinned, newerOf(found = pinned, here = edited, asked = edited))
+    }
+
+    @Test
+    fun aFoundMessageIsLoadedFromFurtherBack() = runBlocking {
+        fun at(seq: Long) = event.copy(seq = seq, eventId = "e$seq")
+        var held = listOf(at(900))
+        val load: suspend (Long) -> Result<Int> = { before ->
+            val older = (maxOf(1, before - 200) until before).map(::at)
+            held = older + held
+            Result.success(older.size)
+        }
+        assertTrue(loadUntilFound("e450", { held }, load))
+        assertEquals(300L, held.first().seq)
+        assertFalse("it was deleted meanwhile", loadUntilFound("gone", { held }, load))
+        assertFalse(loadUntilFound("e1", { emptyList() }, load))
+        assertFalse(loadUntilFound("gone", { held }) { Result.failure(java.io.IOException()) })
     }
 }

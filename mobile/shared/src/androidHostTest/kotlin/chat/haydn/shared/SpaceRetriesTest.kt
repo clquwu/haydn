@@ -36,6 +36,14 @@ import kotlinx.serialization.json.Json
 @OptIn(ExperimentalCoroutinesApi::class)
 class SpaceRetriesTest {
     @Test
+    fun nobodyHearsAPhoneThatLostTheRoom() {
+        val speaking = ActiveSpaceVoiceState("s", "voice", "Voice", muted = false, transportLive = true)
+        assertTrue(speaking.isHeard)
+        assertFalse(speaking.copy(transportLive = false).isHeard)
+        assertFalse(speaking.copy(muted = true).isHeard)
+    }
+
+    @Test
     fun oneTapIsOnePostAndTwoTapsAreTwo() = runTest {
         var space = BetaSpace(SpaceManifestInfo("s", "Club", channels = listOf(SpaceChannelInfo("general", "General"))))
         /** Keeps one post per ID, as the hub does. */
@@ -343,8 +351,10 @@ class SpaceRetriesTest {
         assertEquals(true, space.wantsReaction("general", "old", "👍", "me", found))
         val mine = found.copy(reactions = mapOf("👍" to listOf("a", "me")))
         assertEquals(false, space.wantsReaction("general", "old", "👍", "me", mine))
-        // What is loaded is newer.
-        assertEquals(false, space.copy(messagesByChannel = mapOf("general" to listOf(mine))).wantsReaction("general", "old", "👍", "me", found))
+        // A search can show more than what is loaded.
+        val loaded = space.copy(messagesByChannel = mapOf("general" to listOf(mine)))
+        assertEquals(true, loaded.wantsReaction("general", "old", "👍", "me", found))
+        assertEquals(false, loaded.wantsReaction("general", "old", "👍", "me", null))
     }
 
     @Test

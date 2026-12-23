@@ -69,6 +69,21 @@ class GroupDeliveryTest {
     }
 
     @Test
+    fun aSettledMessageDoesNotReadTheOutboxAgain() {
+        class Unread : Map<String, List<PersistedOutboxDraft>> by emptyMap() {
+            override fun get(key: String): List<PersistedOutboxDraft>? = error("The outbox was read")
+        }
+        val bob = ConversationCryptoMeta(groupIdHex = "dm", isOwner = true, ownerContactHex = "", ownerPublicKeyHex = "", peerAccountIdHex = "bob")
+        fun settle(waiting: Boolean) = bundle(BetaDeliveryStatus.SENDING, "ada", "bob").withGroupCopySent("g", "m", "ada").let { b ->
+            val chat = b.appState.conversations.single()
+            val message = chat.messages.single().copy(delivery = BetaDeliveryStatus.SENT_TO_SOME, copiesWaiting = waiting)
+            b.copy(conversationMeta = mapOf("dm" to bob), outboxDrafts = Unread(), appState = b.appState.copy(conversations = listOf(chat.copy(messages = listOf(message)))))
+        }.withSettledGroupMessages()
+        assertEquals(BetaDeliveryStatus.SENT_TO_SOME, settle(waiting = false).status())
+        assertFailsWith<IllegalStateException> { settle(waiting = true) }
+    }
+
+    @Test
     fun aGroupOnlyLosesItsOwnerWhenNoOtherChatWithThemIsLeft() {
         fun chat(id: String, archived: Boolean = false) = BetaConversation(id, id, "Ada", "ada", isReadOnlyArchive = archived)
         fun lost(vararg chats: BetaConversation) =

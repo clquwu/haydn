@@ -26,6 +26,8 @@ class MessageBackupTest {
         val chunks = linkedMapOf<String, ByteArray>()
         val broken = mutableSetOf<String>()
         var uploads = 0
+        /** Also of what it has already. */
+        var sent = 0
         /** Chunks it has room for, and how many more it takes before it breaks. */
         var room = Int.MAX_VALUE
         var takesMore = Int.MAX_VALUE
@@ -53,6 +55,7 @@ class MessageBackupTest {
         /** Like the real one, which never replaces a chunk. */
         override suspend fun putChunk(id: String, sealed: ByteArray): Boolean {
             check()
+            sent++
             if (!takesChunks || takesMore <= 0 || (chunks.size >= room && id !in chunks)) throw IOException("503")
             chunks[id]?.let { return it.contentEquals(sealed) }
             takesMore--
@@ -1170,6 +1173,36 @@ class MessageBackupTest {
     }
 
     @Test
+    fun whatAServerStillHasIsNotedTogether() {
+        val phone = phone(A)
+        repeat(16) { phone.write(big("m$it", it + 1L)) }
+        phone.sync()
+        phone.commitBundle(phone.bundle.withBackupCopy(A) { it.copy(chunks = emptySet(), unsure = it.chunks) })
+        phone.saves = 0
+        phone.sync()
+        assertEquals(phone.listed(), phone.bundle.backupCopies.getValue(A).chunks)
+        assertTrue(phone.saves < 8, "${phone.saves} saves for 16 chunks")
+    }
+
+    /** A restore reads each chunk from one server only. */
+    @Test
+    fun aServerWithTheSameBackupGetsOnlyWhatItLost() {
+        for (lost in listOf(0, 1)) {
+            servers.values.forEach { it.list = null; it.chunks.clear() }
+            val phone = phone(A, B)
+            repeat(12) { phone.write(big("m$it", it + 1L)) }
+            phone.sync()
+            phone.commitBundle(phone.bundle.copy(backupCopies = mapOf(A to BackupCopy(chunks = phone.listed()))))
+            phone.memory = BackupMemory()
+            b.chunks.keys.take(lost).forEach { b.chunks.remove(it) }
+            servers.values.forEach { it.sent = 0 }
+            repeat(3) { phone.sync() }
+            assertEquals(0 to lost, a.sent to b.sent)
+            assertEquals(12, restorable(b).size)
+        }
+    }
+
+    @Test
     fun aServerThatWasAwayAlsoLosesTheLastMessageThatWasHidden() {
         val phone = phone(A, B)
         phone.write(message("one"))
@@ -1563,6 +1596,68 @@ class MessageBackupTest {
         phone.sdkReads = 0
         assertEquals(0, phone.sync())
         assertEquals(0, phone.sdkReads)
+    }
+
+    /** A page is only looked at once, and the SDK has the same messages. */
+    @Test
+    fun whatAPageHadDoesNotComeAgainFromTheSdk() {
+        val phone = phone(A)
+        val all = (1..400).map { message("m$it", at = it.toLong()) }
+        phone.sdk = all
+        fun read(count: Int, inPages: Int, sdkUpTo: Long) = phone.commitBundle(
+            phone.bundle.copy(
+                conversationMeta = mapOf("c" to ConversationCryptoMeta("c", true, "", "", "bb", messageCursor = count.toLong(), enrollmentComplete = true)),
+                localHistory = mapOf("c" to (phone.bundle.localHistory["c"] ?: LocalHistory(listOf(HistoryPage("p", inPages.toLong())), sdkUpTo = sdkUpTo))),
+                appState = phone.bundle.appState.copy(conversations = phone.bundle.appState.conversations.map { it.copy(messages = all.subList(inPages, count)) }),
+            ),
+        )
+        // An earlier version left the first 20 only in the SDK.
+        phone.pages["p"] = all.subList(20, 80)
+        read(100, inPages = 80, sdkUpTo = 20)
+        repeat(3) { phone.sync(now = false) }
+        // So the first chunk is full, and nobody opens it again.
+        for (id in listOf("large", "larger")) {
+            phone.write(big(id, 1_000))
+            phone.sync()
+        }
+        read(400, inPages = 80, sdkUpTo = 20)
+        repeat(12) { phone.sync(now = false) }
+        assertEquals((all.map { it.eventIdHex } + "large" + "larger").sorted(), restorableMessages(a).map { it.eventIdHex }.sorted(), "none is lost, none is there twice")
+    }
+
+    @Test
+    fun theSdkHelpsWithADamagedPage() {
+        val phone = phone(A)
+        val all = (1..400).map { message("m$it", at = it.toLong()) }
+        phone.sdk = all
+        phone.commitBundle(
+            phone.bundle.copy(
+                conversationMeta = mapOf("c" to ConversationCryptoMeta("c", true, "", "", "bb", messageCursor = 400, enrollmentComplete = true)),
+                localHistory = mapOf("c" to LocalHistory(listOf(HistoryPage("damaged", 100)))),
+            ),
+        )
+        phone.write(*all.drop(100).toTypedArray())
+        repeat(12) { phone.sync(now = false) }
+        assertEquals(all.map { it.eventIdHex }.sorted(), restorableMessages(a).map { it.eventIdHex }.sorted())
+    }
+
+    @Test
+    fun olderMessagesThatCannotBeReadAreNoted() {
+        val phone = phone(A)
+        fun sinceMs() = phone.bundle.appState.olderMessagesUnreadSinceMs
+        phone.commitBundle(phone.bundle.copy(localHistory = mapOf("c" to LocalHistory(listOf(HistoryPage("p", 2))))))
+        phone.write(message("new", at = 3))
+        phone.sync(now = false)
+        val noted = sinceMs()
+        assertTrue(noted > 0L)
+        assertEquals(0L, phone.bundle.appState.messageBackupFailsSinceMs, "the rest is in the backup")
+        phone.memory = BackupMemory()
+        phone.sync(now = false)
+        phone.check(now = false, rested = false)
+        assertEquals(noted, sinceMs(), "also while nobody looks, and after a restart")
+        phone.pages["p"] = listOf(message("old", at = 1))
+        phone.sync(now = false)
+        assertEquals(0L, sinceMs())
     }
 
     @Test

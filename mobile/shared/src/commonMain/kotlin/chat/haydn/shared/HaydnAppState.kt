@@ -64,6 +64,8 @@ data class HaydnAppState(
     val messageBackupKeepsSinceMs: Long = 0L,
     /** Since when no server takes the message backup. 0 when it works. */
     val messageBackupFailsSinceMs: Long = 0L,
+    /** Since when some older messages on this phone can't be read for the backup. */
+    val olderMessagesUnreadSinceMs: Long = 0L,
     /** A restore still waits for some of the messages. */
     val restoringMessages: Boolean = false,
     /** Servers that still have the message backup after it was turned off. */
@@ -125,6 +127,9 @@ data class HaydnAppState(
 
     fun searchVisibleMessages(query: String): List<LocalSearchHit> = conversations.searchVisible(query, enough = Int.MAX_VALUE).first
 
+    /** Nobody else can use the invite [token] any more, so it isn't shown any more. A newer one stays. */
+    fun withoutInvite(token: String): HaydnAppState = if (activeInviteCode == token) copy(activeInviteCode = null, activeInviteLink = null) else this
+
     /** Plain-language "Who can see what?" rows reflecting actual active settings. */
     fun privacyTransparencyRows(list: ServerList? = null): List<PrivacyObserverRow> = listOf(
         PrivacyObserverRow(
@@ -144,6 +149,8 @@ data class HaydnAppState(
             }) + (when {
                 socks5ProxyAddress.isNotBlank() ->
                     "Your IP address is routed through your SOCKS5 proxy. Servers can still see account and device IDs on signed requests, group registration, and message timing."
+                relayUrls.any { OhttpRoutingPolicy.hasNoWay(it, relayUrls, ohttpGatewayUrl) } ->
+                    "Your gateway is also your only server, so nobody can hide your IP address from it. Haydn sends it nothing until you add another server or remove the gateway."
                 OhttpRoutingPolicy.isAutoTwoHopActive(relayUrls, ohttpGatewayUrl) ->
                     "Your requests go through a second server, which sees your IP address but can’t read them. The server that reads them doesn’t see your IP address. If the same operator runs both, it could still link your IP address to your account. " +
                         (if (list?.hasSeveralOperators != true) "Haydn runs all of its own servers today. " else "Settings shows who runs each server. ") +

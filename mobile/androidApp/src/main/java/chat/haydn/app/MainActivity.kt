@@ -98,6 +98,8 @@ import chat.haydn.shared.CallPhase
 import chat.haydn.shared.ChatInput
 import chat.haydn.shared.HandlePolicy
 import chat.haydn.shared.decodePhoto
+import chat.haydn.shared.heifToJpeg
+import chat.haydn.shared.isHeif
 import chat.haydn.shared.photoThatFits
 import chat.haydn.shared.HaydnBetaController
 import chat.haydn.shared.HaydnErrorCopy
@@ -428,9 +430,11 @@ private suspend fun loadAttachment(
     }.getOrNull()
     val name = attachmentDisplayName(displayName ?: uri.lastPathSegment?.substringAfterLast('/'), mime)
     val bytes = (resolver.openInputStream(uri) ?: throw IOException()).use { it.readAtMost(MAX_ATTACHMENT_BYTES) }
-    if (bytes == null) {
-        if (keyboardGif || !isInlinePhotoType(mime)) throw AttachmentReadError("That file is larger than 7 MB.")
-        val smaller = runCatching { photoThatFits(resolver, uri, MAX_ATTACHMENT_BYTES) }.getOrNull() ?: throw AttachmentReadError("Couldn’t read that photo.")
+    if (bytes == null || isHeif(bytes, mime)) {
+        if (bytes == null && (keyboardGif || !isInlinePhotoType(mime))) throw AttachmentReadError("That file is larger than 7 MB.")
+        // Converted before the user confirms the name and the size.
+        val smaller = runCatching { if (bytes == null) photoThatFits(resolver, uri, MAX_ATTACHMENT_BYTES) else heifToJpeg(bytes, MAX_ATTACHMENT_BYTES) }
+            .getOrNull() ?: throw AttachmentReadError("Couldn’t read that photo.")
         val preview = decodePhoto(smaller, side = 512) ?: throw AttachmentReadError("Couldn’t read that photo.")
         return PendingAttachmentConfirm(conversationId, conversationTitle, "${name.substringBeforeLast('.')}.jpg", "image/jpeg", smaller, preview)
     }
@@ -1483,14 +1487,14 @@ private fun HaydnBetaApp(
         screen = BetaScreen.Inbox
     }
 
-    val openChat = state.activeConversation
     val zone = rememberZone()
-    val thread = remember(openChat?.messages, openChat?.olderUpToMs, zone) { HaydnFixtureMapper.thread(openChat) }
     val chats = remember(state.conversations, zone) { HaydnFixtureMapper.chats(state.conversations) }
     // What happens in Spaces changes nothing in it.
     val chatState = state.copy(spaces = emptyList())
-    val fixture = remember(chatState, pendingRecoveryWords, chats, thread) {
-        HaydnFixtureMapper.toFixture(chatState, pendingRecoveryWords, chats, thread)
+    // Without the messages of the open chat, which only its own screen needs.
+    val noThread = remember { HaydnFixtureMapper.thread(null) }
+    val mainFixture = remember(chatState, pendingRecoveryWords, chats) {
+        HaydnFixtureMapper.toFixture(chatState, pendingRecoveryWords, chats, noThread)
     }
 
     HaydnTheme(darkTheme = true) {
@@ -1558,7 +1562,7 @@ private fun HaydnBetaApp(
                     }
                     when (destination) {
                         BetaScreen.Inbox -> HaydnInboxScreen(
-                            fixture = fixture,
+                            fixture = mainFixture,
                             modifier = Modifier.fillMaxSize(),
                             onOpenConversation = { id -> openChat(id) },
                             onSearchMessages = { query, resume ->
@@ -1580,7 +1584,7 @@ private fun HaydnBetaApp(
                             onOpenSpaces = { screen = BetaScreen.Spaces },
                             spacesUnreadCount = state.unreadInSpaces(),
                             onSelectContacts = {
-                                inviteSheet = if (fixture.contactRequestsCount > 0) InviteTab.Requests else InviteTab.Invite
+                                inviteSheet = if (mainFixture.contactRequestsCount > 0) InviteTab.Requests else InviteTab.Invite
                             },
                             normalizeStartChatInput = { ChatInput.classify(it)?.prefill },
                             onStartChatWithInput = ::openJoin,
@@ -1601,6 +1605,12 @@ private fun HaydnBetaApp(
 
                         BetaScreen.Thread -> {
                             val activeThreadConvo = state.activeConversation
+                            val thread = remember(activeThreadConvo?.messages, activeThreadConvo?.olderUpToMs, zone) {
+                                HaydnFixtureMapper.thread(activeThreadConvo)
+                            }
+                            val fixture = remember(chatState, pendingRecoveryWords, chats, thread) {
+                                HaydnFixtureMapper.toFixture(chatState, pendingRecoveryWords, chats, thread)
+                            }
                             val chatId = activeThreadConvo?.id
                             var showChatInfo by remember(chatId) { mutableStateOf(false) }
                             fun startAction(video: Boolean): (() -> Unit)? {
@@ -1855,7 +1865,7 @@ private fun HaydnBetaApp(
                         }
 
                         BetaScreen.Recovery -> HaydnRecoveryScreen(
-                            fixture = fixture,
+                            fixture = mainFixture,
                             modifier = Modifier.fillMaxSize(),
                             initialRevealedCount = 0, // Audit M-03: tap-to-reveal only!
                             opensMessages = state.messageBackupEnabled,
@@ -1879,7 +1889,7 @@ private fun HaydnBetaApp(
                         )
 
                         BetaScreen.Devices -> HaydnContactDevicesScreen(
-                            fixture = fixture,
+                            fixture = mainFixture,
                             modifier = Modifier.fillMaxSize(),
                             onClose = { screen = BetaScreen.Inbox },
                             onShareInvite = { inviteSheet = InviteTab.Invite },
@@ -2007,7 +2017,7 @@ private fun HaydnBetaApp(
         if (showRecoveryKeyBackupSheet && screen == BetaScreen.Recovery) {
             val export = rememberEditorAction()
             EditorSheet(
-                title = if (fixture.privacyClaims) "Export encrypted backup" else "Export backup",
+                title = if (mainFixture.privacyClaims) "Export encrypted backup" else "Export backup",
                 busy = export.busy || backupDocument.save.busy,
                 onDismiss = { showRecoveryKeyBackupSheet = false },
             ) {
@@ -2094,7 +2104,7 @@ private fun HaydnBetaApp(
                 controller = controller,
                 updates = updates,
                 serverList = serverList,
-                initials = fixture.meInitials,
+                initials = mainFixture.meInitials,
                 onOpenDevices = {
                     showSettingsSheet = false
                     screen = BetaScreen.Devices

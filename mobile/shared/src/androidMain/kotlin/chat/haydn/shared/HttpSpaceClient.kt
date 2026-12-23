@@ -367,14 +367,16 @@ class HttpSpaceClient(
         spaceId: String,
         inviteCode: String,
         displayName: String,
+        beforeAsking: suspend (hub: String) -> Unit,
     ): Triple<String, SpaceManifestInfo, SpaceMerkleProof> {
         val safeSpaceId = requireSafeId(spaceId, "spaceId")
         val (hub, resp) = withHubFailover(hubs) { h ->
             val tok = sessionTokenFor(h, accountIdHex)
-            val body = JSONObject()
-                .put("invite_code", inviteCode)
-                .put("display_name", displayName)
-                .toString()
+            beforeAsking(h)
+            val body = buildJsonObject {
+                put("invite_code", inviteCode)
+                put("display_name", displayName)
+            }.toString()
             val raw = requestJson("POST", "$h/v1/spaces/$safeSpaceId/join", body, tok)
             json.decodeFromString<JoinResponseWire>(raw)
         }

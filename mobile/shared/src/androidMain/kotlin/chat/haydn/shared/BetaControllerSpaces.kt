@@ -75,14 +75,15 @@ internal suspend fun AndroidHaydnBetaController.createSpaceNow(
     space
 }
 
-/** What a hub said when it let this account in, and the Space if it was here before. */
-private class JoinedSpace(val held: BetaSpace?, val hub: String, val manifest: SpaceManifestInfo, val channelId: String, val newest: SpaceEventsPage?) {
+/** What a hub said when it let this account in, the Space if it was here before, and the hubs that could be [asked]. */
+internal class JoinedSpace(val held: BetaSpace?, val asked: List<String>, val hub: String, val manifest: SpaceManifestInfo, val channelId: String, val newest: SpaceEventsPage?) {
     /** [existing] is the Space as it is here by now. */
     fun space(existing: BetaSpace?): BetaSpace {
         // Messages that came meanwhile are newer.
         val page = newest?.takeIf { existing?.messagesByChannel == held?.messagesByChannel }
         // Audit M03: preserve existing local vault links & channel caches when re-joining an already-joined Space.
-        return (existing ?: BetaSpace(manifest = manifest)).onHub(hub).copy(
+        // The Space may be on more hubs than the invite says. The user decides about those.
+        return (existing ?: BetaSpace(manifest = manifest, agreedHubs = asked)).onHub(hub).copy(
             manifest = manifest,
             activeChannelId = channelId,
             membershipVerified = true,
@@ -102,6 +103,8 @@ internal suspend fun AndroidHaydnBetaController.reopenSpace(entry: RecoverySpace
     val app = serializedTx { bundle.appState.takeIf { entry in bundle.pendingSpaceRestores } } ?: return@inTurn
     val space = if (listed == null || app.spaces.any { it.id == entry.spaceId }) null else try {
         askToJoin(app, entry.spaceId, listed.inviteCode, entry.hubUrl, emptyList()).space(null)
+            // The owner chose all of them.
+            .let { if (it.manifest.founderAccountHex == app.meAccountIdHex) it.copy(agreedHubs = null) else it }
     } catch (e: NotDoneException) {
         if (e.userMessage != HaydnErrorCopy.SPACE_MOVED) throw e
         // It moved since the backup. The user decides about hubs this phone doesn't know.
@@ -151,6 +154,10 @@ private suspend fun AndroidHaydnBetaController.askToJoin(
             spaceId = requestedSpaceId,
             inviteCode = inviteCode.trim(),
             displayName = app.nameInSpaces,
+            // The answer can get lost, and deleting the account has to reach this hub all the same.
+            beforeAsking = { hub ->
+                serializedTx { if (hub !in bundle.knownSpaceHubs) commitBundle(bundle.copy(knownSpaceHubs = bundle.knownSpaceHubs + hub)) }
+            },
         )
     } catch (e: SpaceHttpStatusException) {
         throw when (e.statusCode) {
@@ -176,7 +183,7 @@ private suspend fun AndroidHaydnBetaController.askToJoin(
     val initial = runCatching {
         spaceClient().fetchEventsBefore(listOf(usedHub), app.meAccountIdHex, manifest.spaceId, defaultChannel, Long.MAX_VALUE).second
     }.getOrNull()
-    return JoinedSpace(held, usedHub, manifest, defaultChannel, initial)
+    return JoinedSpace(held, hubs, usedHub, manifest, defaultChannel, initial)
 }
 
 private fun AndroidHaydnBetaController.saveJoinedLocked(joined: JoinedSpace): BetaSpace {
@@ -783,9 +790,9 @@ internal suspend fun AndroidHaydnBetaController.toggleSpaceMessageReactionNow(
         reactMessage(hubs, me, spaceId, channelId, eventId, emoji, on = space.wantsReaction(channelId, eventId, emoji, me, found))
     }
 
-/** What is on the screen decides, so that asking twice doesn't undo it. [found] is what a search shows of an older message. */
+/** What is on the screen decides, so that asking twice doesn't undo it. [found] is what a search shows. */
 internal fun BetaSpace.wantsReaction(channelId: String, eventId: String, emoji: String, me: String, found: SpaceMessageInfo?): Boolean? {
-    val shown = messagesByChannel[channelId]?.firstOrNull { it.eventId == eventId } ?: found
+    val shown = found ?: messagesByChannel[channelId]?.firstOrNull { it.eventId == eventId }
     return shown?.let { me !in it.reactions[emoji].orEmpty() }
 }
 

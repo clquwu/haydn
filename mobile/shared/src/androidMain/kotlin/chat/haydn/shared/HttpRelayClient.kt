@@ -2105,18 +2105,27 @@ class HttpRelayClient(
         if (outages.skip(server, System.currentTimeMillis())) throw IOException("${safeHostLabel(server)} didn't answer a moment ago")
     }
 
+    private fun forwardersFor(url: String): List<String> {
+        val forwarders = OhttpRoutingPolicy.resolveGatewaysForTarget(
+            targetUrl = url,
+            configuredRelayUrls = routingUrls,
+            explicitGatewayUrl = ohttpGatewayUrl,
+            autoTwoHopEnabled = autoTwoHopOhttp,
+        )
+        // Never directly instead. Only a proxy hides the IP address as well.
+        if (forwarders.isEmpty() && ohttpGatewayUrl.isNotBlank() && socks5ProxyAddress.isBlank()) {
+            throw IOException("No other server can pass requests on to the gateway ${safeHostLabel(url)}.")
+        }
+        return forwarders
+    }
+
     private fun getRaw(
         url: String,
         maxResp: Int,
         extraHeaders: Map<String, String> = emptyMap(),
         onBackupRevision: (Long) -> Unit = {},
     ): Pair<Int, ByteArray> {
-        val gateways = OhttpRoutingPolicy.resolveGatewaysForTarget(
-            targetUrl = url,
-            configuredRelayUrls = routingUrls,
-            explicitGatewayUrl = ohttpGatewayUrl,
-            autoTwoHopEnabled = autoTwoHopOhttp,
-        )
+        val gateways = forwardersFor(url)
         if (gateways.isNotEmpty()) {
             return sendSealed(gateways, "GET", url, null, null, readTimeoutFor(url, 10_000), maxResp, extraHeaders, onBackupRevision)
         }
@@ -2181,12 +2190,7 @@ class HttpRelayClient(
         extraHeaders: Map<String, String> = emptyMap(),
         held: HeldQuestion? = null,
     ): Pair<Int, ByteArray> {
-        val gateways = OhttpRoutingPolicy.resolveGatewaysForTarget(
-            targetUrl = url,
-            configuredRelayUrls = routingUrls,
-            explicitGatewayUrl = ohttpGatewayUrl,
-            autoTwoHopEnabled = autoTwoHopOhttp,
-        )
+        val gateways = forwardersFor(url)
         if (gateways.isNotEmpty()) {
             return sendSealed(gateways, method, url, body, contentType, readTimeoutFor(url, readTimeoutMs), maxResp, extraHeaders, held = held)
         }

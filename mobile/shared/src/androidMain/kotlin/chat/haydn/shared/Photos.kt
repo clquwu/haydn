@@ -68,11 +68,11 @@ internal fun photoPreview(photo: ByteArray): ByteArray? {
 }
 
 /** Some phones save photos as HEIC. Not everybody's phone can show it, and its hidden details can't be removed safely. */
-internal fun isHeif(bytes: ByteArray, mimeType: String): Boolean =
+fun isHeif(bytes: ByteArray, mimeType: String): Boolean =
     mimeType.lowercase() in setOf("image/heic", "image/heif", "image/avif") && bytes.size >= 12 && bytes.copyOfRange(4, 8).decodeToString() == "ftyp"
 
 /** The same photo as a JPEG with nothing but the picture in it. */
-internal fun heifToJpeg(bytes: ByteArray, maxBytes: Int): ByteArray =
+fun heifToJpeg(bytes: ByteArray, maxBytes: Int): ByteArray =
     toJpeg(ImageDecoder.createSource(ByteBuffer.wrap(bytes)), maxBytes)
 
 /** Large cameras make photos that are too large to send. This one fits, and still fills any screen. */

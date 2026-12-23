@@ -17,6 +17,8 @@ import kotlinx.serialization.json.Json
  */
 object HaydnKeyBackup {
     const val MAGIC: String = "haydn.keybackup.v1"
+    /** Files with a password have this version since December 2026. Those before used Argon2id with another order of addresses. */
+    private const val PASSWORD_VERSION = 2
     const val KDF_ARGON2ID: String = "argon2id-v1"
     const val KDF_PASSKEY_PRF: String = "passkey-prf-v1"
     const val MIN_PASSPHRASE_LENGTH: Int = 10
@@ -93,7 +95,7 @@ object HaydnKeyBackup {
         }
         val headerShell = KeyBackupEnvelope(
             magic = MAGIC,
-            version = 1,
+            version = PASSWORD_VERSION,
             kdf = KDF_ARGON2ID,
             memoryKiB = memoryKiB,
             iterations = iterations,
@@ -173,7 +175,7 @@ object HaydnKeyBackup {
             "Backup file is too large."
         }
         val env = json.decodeFromString<KeyBackupEnvelope>(rawJson.trim())
-        require(env.magic == MAGIC && env.version == 1) {
+        require(env.magic == MAGIC && env.version in 1..PASSWORD_VERSION) {
             "This file isn’t a supported Haydn backup."
         }
         require(env.kdf == KDF_ARGON2ID || env.kdf == KDF_PASSKEY_PRF) {
@@ -206,6 +208,7 @@ object HaydnKeyBackup {
                 iterations = env.iterations,
                 parallelism = env.parallelism,
                 outputLength = 32,
+                addressesOfOldFiles = env.version < PASSWORD_VERSION,
             )
         } finally {
             passBytes.fill(0)

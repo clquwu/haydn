@@ -10,6 +10,7 @@
 4. Build the encryption library, which isn't in the repository. It needs Rust and Android's NDK. Do it again whenever `core/vendor/coppice-client` has changed:
 
        git submodule update --init
+       rustup target add aarch64-linux-android
        core/scripts/build_android_coppice.sh arm64-v8a
 
    The script notes what the library was built from in the file `built-from` next to it. The release script stops if that isn't `core/vendor/coppice-client` as it is now, or if the library was changed since.

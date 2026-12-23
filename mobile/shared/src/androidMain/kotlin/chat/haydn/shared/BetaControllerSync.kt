@@ -39,10 +39,11 @@ private class SyncRound(
     val accountIdHex: String,
     val issues: MutableList<String>,
     val ownFresh: Boolean,
-    val peerFresh: Map<String, Boolean>,
     /** The chats to look at, or null for all of them and the account itself. */
     val only: List<String>? = null,
 ) {
+    /** Which contacts' accounts were checked in this sync, and whether that worked. */
+    val peerFresh = mutableMapOf<String, Boolean>()
     /** Chats where something could be left on the server. */
     val unread = mutableSetOf<String>()
     /** Set while the current chat has more to send than fits into one turn. */
@@ -243,10 +244,6 @@ private suspend fun AndroidHaydnBetaController.beginSync(news: News?, mail: Map<
     val ownFreshOk = ownFresh
         .onFailure { syncIssues += if (relay.saysDeleted(app.meAccountIdHex)) "this account was deleted" else "checking your account for changes" }
         .isSuccess
-    val peerFreshOk = mutableMapOf<String, Boolean>()
-    for (peerAcct in bundle.peerStatementsJson.keys.toList()) {
-        peerFreshOk[peerAcct] = isUpToDate(peerAcct, syncIssues)
-    }
 
     for (held in bundle.heldInviteRequests.values.filter { it.notBeforeSecs <= PlatformCrypto.nowEpochMillis() / 1000L }) {
         val tried = runCatching {
@@ -317,17 +314,14 @@ private suspend fun AndroidHaydnBetaController.beginSync(news: News?, mail: Map<
             ),
         )
     }
-    return SyncRound(app.meAccountIdHex, syncIssues, ownFreshOk, peerFreshOk)
+    return SyncRound(app.meAccountIdHex, syncIssues, ownFreshOk)
 }
 
-/** Only for [chats]. As before every look at a chat, both accounts are checked first. */
+/** Only for [chats]. */
 private suspend fun AndroidHaydnBetaController.beginShortSync(chats: List<String>): SyncRound {
     val issues = mutableListOf<String>()
     val ownFresh = runCatching { refreshOwnStatementsStrict() }.onFailure { issues += "checking your account for changes" }.isSuccess
-    val peerFresh = chats.mapNotNull { bundle.conversationMeta[it]?.peerAccountIdHex }.distinct().associateWith { peer ->
-        isUpToDate(peer, issues)
-    }
-    return SyncRound(bundle.appState.meAccountIdHex, issues, ownFresh, peerFresh, only = chats)
+    return SyncRound(bundle.appState.meAccountIdHex, issues, ownFresh, only = chats)
 }
 
 /** Also when the account was deleted: its chats are closed then, and there is nothing more to check. */
@@ -360,9 +354,13 @@ internal fun AndroidHaydnBetaController.hasUnfinishedRequests(nowMs: Long): Bool
 private suspend fun AndroidHaydnBetaController.syncChat(groupId: String, sync: SyncRound, after: Long?): Boolean {
     val syncIssues = sync.issues
     // Gone when the chat was deleted since the sync began.
+    val peer = bundle.conversationMeta[groupId]?.peerAccountIdHex ?: return true
+    // Nothing happens in an archived chat any more, so nobody has to ask its server, which may be gone.
+    if (isConversationFenced(groupId) && bundle.appState.conversations.any { it.id == groupId && it.isReadOnlyArchive }) return true
+    // In the turn of the chat, because checking all contacts in one would hold up every message and call.
+    if (!sync.ownFresh || !sync.peerFresh.getOrPut(peer) { isUpToDate(peer, syncIssues) }) return false
+    // Read after the check, which can change or stop the chat.
     val liveMeta = bundle.conversationMeta[groupId] ?: return true
-    val statementsFresh = sync.ownFresh && sync.peerFresh[liveMeta.peerAccountIdHex] == true
-    if (!statementsFresh) return false
     if (isConversationFenced(groupId)) return true
     val issuesBefore = syncIssues.size
     var finished = false
@@ -999,7 +997,18 @@ private suspend fun AndroidHaydnBetaController.advanceOutgoingInvites(
     syncIssues: MutableList<String>,
 ) {
     // 4a. Retry any unsubmitted outgoing invite reservations idempotently (R7-H05), then advance decisions!
-    for ((token, pinned) in bundle.pendingOutgoingInvites.toMap()) {
+    for ((token, saved) in bundle.pendingOutgoingInvites.toMap()) {
+        fun keep(invite: PendingOutgoingInvite) = commitBundle(bundle.copy(pendingOutgoingInvites = bundle.pendingOutgoingInvites + (token to invite)))
+        // Older versions didn't note when it ends.
+        val pinned = if (saved.expiresAtMs > 0L) saved else saved.copy(expiresAtMs = nowMs + 7L * 86_400_000L).also(::keep)
+        fun dropIfOver() {
+            if (pinned.isOver(nowMs)) commitBundle(bundle.copy(pendingOutgoingInvites = bundle.pendingOutgoingInvites - token))
+        }
+        // Its server may be gone for good.
+        fun noAnswer(issue: String) {
+            dropIfOver()
+            if (!pinned.isExpired(nowMs)) syncIssues += issue
+        }
         if (!pinned.submitted && pinned.sealedIntroJson.isNotBlank()) {
             val bodyBytes = JSONObject()
                 .put("joiner_account", app.meAccountIdHex)
@@ -1017,7 +1026,7 @@ private suspend fun AndroidHaydnBetaController.advanceOutgoingInvites(
                 )
             }
             if (retryRes.isFailure) {
-                syncIssues += "sending an invite request"
+                noAnswer("sending an invite request")
                 continue
             }
             val (ok, originOp) = retryRes.getOrThrow()
@@ -1041,7 +1050,7 @@ private suspend fun AndroidHaydnBetaController.advanceOutgoingInvites(
                     )
                 }
                 if (decisionCheckRes.isFailure) {
-                    syncIssues += "checking replies to invites"
+                    noAnswer("checking replies to invites")
                     continue
                 }
                 val decisionCheck = decisionCheckRes.getOrNull()
@@ -1069,7 +1078,7 @@ private suspend fun AndroidHaydnBetaController.advanceOutgoingInvites(
             )
         }
         if (decisionFetchRes.isFailure) {
-            syncIssues += "checking replies to invites"
+            noAnswer("checking replies to invites")
             continue
         }
         val decisionResp = decisionFetchRes.getOrNull()
@@ -1077,20 +1086,7 @@ private suspend fun AndroidHaydnBetaController.advanceOutgoingInvites(
             // Audit Codex R9-M03 / Codex R10-M04 / Codex R11-L02 / Codex R12-H03:
             // Relay retains accepted invite decisions for 30 days past acceptance; keep polling
             // submitted invites through expiresAtMs + 30d before pruning on authoritative 404!
-            if (livePinned.submitted || livePinned.sealedIntroJson.isBlank()) {
-                if (livePinned.expiresAtMs <= 0L) {
-                    val migratedDeadline = nowMs + 7L * 86_400_000L
-                    commitBundle(
-                        bundle.copy(
-                            pendingOutgoingInvites = bundle.pendingOutgoingInvites + (
-                                token to livePinned.copy(expiresAtMs = migratedDeadline)
-                            ),
-                        ),
-                    )
-                } else if (nowMs > livePinned.expiresAtMs + 30L * 86_400_000L + 60_000L) {
-                    commitBundle(bundle.copy(pendingOutgoingInvites = bundle.pendingOutgoingInvites - token))
-                }
-            }
+            dropIfOver()
             continue
         }
         if (decisionResp.status == "accepted" && !decisionResp.decisionPayload.isNullOrBlank()) {

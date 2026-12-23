@@ -311,6 +311,9 @@ internal fun MessageBackupRow(state: HaydnAppState, controller: HaydnBetaControl
                     val date = DateFormat.getDateInstance(DateFormat.MEDIUM).format(Date(state.messageBackupFailsSinceMs))
                     SheetHint("Your messages haven’t been backed up since $date. Haydn keeps trying.")
                 }
+                if (state.olderMessagesUnreadSinceMs > 0L && System.currentTimeMillis() - state.olderMessagesUnreadSinceMs > 24 * 3_600_000L) {
+                    SheetHint("Some older messages on this phone can’t be read, so they may be missing from your backup. Haydn keeps trying.")
+                }
                 if (state.messageBackupKeepsSinceMs > 0L) {
                     val date = DateFormat.getDateInstance(DateFormat.MEDIUM).format(Date(state.messageBackupKeepsSinceMs))
                     SheetHint("Your message backup is full. In your largest chats, messages from before $date aren’t backed up any more. They stay on this phone.")

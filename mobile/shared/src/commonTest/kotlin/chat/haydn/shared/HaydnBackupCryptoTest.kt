@@ -35,6 +35,36 @@ class HaydnBackupCryptoTest {
         )
     }
 
+    /** Made with `openssl kdf ... ARGON2ID`. The one in the RFC has only two blocks in each segment. */
+    @Test
+    fun longerSegmentsAreTheSameInOpenSsl() {
+        fun hash(memoryKiB: Int, iterations: Int, lanes: Int, old: Boolean = false) = Argon2id.deriveKey(
+            "password".encodeToByteArray(), "somesaltsomesalt".encodeToByteArray(), memoryKiB, iterations, lanes, addressesOfOldFiles = old,
+        ).toHexLower()
+        assertEquals("da0c28b45ad7774fb300526a8770c76839c0c5c52953c86b03fc2147d6b42ecd", hash(4_096, 1, 1))
+        assertEquals("06fb80ed27de6ec202ddfe204b2eff122d6cebe86c11f68eb8264c6e5ff2fd28", hash(4_096, 3, 1))
+        assertEquals("caf28acc48c75a149b51051279ab7a77215fa3272ed53e4eff36a186662e18bc", hash(4_096, 3, 4))
+        assertEquals("994fcb6c81c052a09cff76b839be33a01140c1dc92ce13f5be8cf806a0bc977c", hash(8_192, 2, 3))
+        assertEquals("c8513179dc66d3299882a851407944645a779baa8ff4f0c2eb8d17c2169781e4", hash(32_768, 3, 1))
+        assertFalse(hash(4_096, 1, 1) == hash(4_096, 1, 1, old = true))
+    }
+
+    /** Written by the app before it followed the standard. */
+    @Test
+    fun aFileFromBeforeCanStillBeOpened() {
+        val file = """{ "magic": "haydn.keybackup.v1", "version": 1, "kdf": "argon2id-v1", "memoryKiB": 4096, "iterations": 2, "parallelism": 2, "saltHex": "3fc03848c76909a39c73ea5c52647d3a", "ciphertextHex": "ae51348cd4342ee2622efd997787e7e23be0a1f11f50188fcb2dd4df6118c2037a8659630ef530d30a92e8efb9ccfcc9a568bcb060dc9682b4a24180375c97b3a73f79ca34bc178f6d8090b7887fd547a3499c1a53fdc518c6e3ad1631d639a89ecce43b66c651af70726be94448ec1085d98a02caf27366c6b2068243cc042d5537a49744da506d9482d9dac1df7b8eca72e71444a54936c4ccdf82fd7e6aadaa76215155915cb462f238cb19e6a374aefe59b88b2df0deea6c0717a9ce7d120453db0f38e699d48c120cb5322b80cdd01076b42a4ed52021ce8da4c727d1797d0032f7fdf557804733e2879d1ab96b0e4c59a6471bdfc03e0dc26f0ba41c6d8666967af2a3051f05d20d8519576fc473f97e080680d8eb569c5cb96fd1b0cd90039ddc791e20317ace244792e8453e9a561a34b90339248b6b3c5d9d7cefa449a5c2f8ed6ac458ce1ff08aee5d4caa0086597ecc3290d2734d0045d77dc6fb155884ad000b040ac03c4cf732971666369403c192a262e5b455e76ab232e0d2c443b58b4868ee101bb31162d509ffb93063afa9b92b9aaa2567a8ea93e8e37a0ba5c43c628e291c303c271c1b5b5705cf032705fc435dd67e1a7878e9145a4265a8d9f8027618dbc143cd5ba8b51c353770a2a90416ac4cf8e27905e9c3956ded19053cc692445c8b0699cea6e1c1521c47011664997a187aa537db4244f2eccf7bc2b953e87f327ddf492dc96a9f996e077879a7ee4e1526f80dc668a3f50467c9e2c8d7515ef71020bc7c954dfa57ede29057085e2b3dd617d7bd5f28a56346" }"""
+        val opened = HaydnKeyBackup.importWithPassword(file, "an older password".toCharArray())
+        assertEquals(Bip39.entropyToMnemonic(ByteArray(32) { it.toByte() }), opened.words)
+        assertEquals("Ada" to listOf("https://a.example"), opened.displayName to opened.servers)
+
+        val new = HaydnKeyBackup.exportWithPassword(opened.words, "a newer password".toCharArray(), memoryKiB = 4_096, iterations = 1)
+        assertEquals(2, HaydnKeyBackup.inspectEnvelope(new).version)
+        // The way of the older files must not open it.
+        assertFailsWith<IllegalArgumentException> {
+            HaydnKeyBackup.importWithPassword(new.replace("\"version\": 2", "\"version\": 1"), "a newer password".toCharArray())
+        }
+    }
+
     @Test
     fun rfc5869AppendixA1HkdfSha256VectorExactMatch() {
         val okm = RecoveryBackupCrypto.hkdfSha256(

@@ -1084,6 +1084,7 @@ class AndroidHaydnBetaController(
             // stage new operator(s), backfill complete verified statement history & verify exact head agreement
             // BEFORE committing the new relay list (preserving previous working config on failure)!
             val cleaned = canonicalizeConfiguredRelayUrls(urls)
+            bundle.appState.run { requireWayTo(cleaned, ohttpGatewayUrl, socks5ProxyAddress) }
             // Audit Neon H-09 / R2-H07: NEVER write state.enc before onboarding finishes!
             if (!bundle.appState.isOnboarded || bundle.appState.storageInitState != StorageInitState.READY) {
                 bundle = bundle.copy(appState = bundle.appState.copy(relayUrls = cleaned, lastError = null))
@@ -1097,44 +1098,9 @@ class AndroidHaydnBetaController(
             // A server that is gone can't give a username back, and must not keep anybody from leaving it.
             val gone = bundle.appState.relayUrls.map { it.trim().trimEnd('/') }
                 .filter { it !in cleaned && (isGivenUp(it) || doesNotAnswer(it, askedThrough = cleaned)) }.toSet()
-            // A request to somebody on a server of their own doesn't depend on this list.
             val old = bundle.appState.relayUrls.map { it.trim().trimEnd('/').lowercase() }.toSet()
             fun leaves(origin: String) = origin in old && origin !in newSet && origin !in gone.map { it.lowercase() }
-            val dependentOrigins = buildList {
-                bundle.pendingOutgoingHandles.values.forEach { h ->
-                    val orig = h.originOperatorUrl.trim().trimEnd('/').lowercase()
-                    if (leaves(orig)) add("pending handle @${h.handle} ($orig)")
-                }
-                bundle.appState.pendingHandleRequests.forEach { hreq ->
-                    val orig = hreq.originOperatorUrl.trim().trimEnd('/').lowercase()
-                    if (leaves(orig)) add("incoming handle request #${hreq.id} ($orig)")
-                }
-                // Audit Codex R11-H04 / R12-H04 / Neon R14-M01: prohibit dropping an operator while our public
-                // handle is published, pending publication/removal, OR still unreconciled after restore!
-                bundle.publishedHandleBindings.forEach { hb ->
-                    val orig = hb.originOperatorUrl.trim().trimEnd('/').lowercase()
-                    if (leaves(orig)) add("published handle @${hb.handle} ($orig)")
-                }
-                bundle.pendingHandlePublications.forEach { hp ->
-                    val orig = hp.originOperatorUrl.trim().trimEnd('/').lowercase()
-                    if (leaves(orig)) add(WAITING_FOR_USERNAME)
-                }
-                bundle.pendingHandleRemovals.forEach { hr ->
-                    val orig = hr.originOperatorUrl.trim().trimEnd('/').lowercase()
-                    if (leaves(orig)) add(WAITING_TO_REMOVE_USERNAME)
-                }
-                if (!bundle.handleDiscoveryReconciled) {
-                    val reconciledNorm = bundle.reconciledHandleDiscoveryOrigins
-                        .map { it.trim().trimEnd('/').lowercase() }
-                        .toSet()
-                    bundle.appState.relayUrls.forEach { oldOp ->
-                        val orig = oldOp.trim().trimEnd('/').lowercase()
-                        if (leaves(orig) && orig !in reconciledNorm) {
-                            add(CHECKING_USERNAME)
-                        }
-                    }
-                }
-            }
+            val dependentOrigins = bundle.usernameWorkOn(::leaves)
             require(dependentOrigins.isEmpty()) {
                 if (dependentOrigins.all { it == CHECKING_USERNAME }) {
                     "Haydn is still checking whether you have a username on this server. Try again in a minute."
@@ -1221,6 +1187,12 @@ class AndroidHaydnBetaController(
         }
     }
 
+    private fun requireWayTo(servers: List<String>, gateway: String, proxy: String) {
+        if (proxy.isBlank() && servers.any { OhttpRoutingPolicy.hasNoWay(it, servers, gateway) }) {
+            throw NotDoneException("This gateway would be your only server, so nobody could hide your IP address from it. Use another gateway, or add a server.")
+        }
+    }
+
     override suspend fun updateNetworkPrivacyConfig(
         socks5ProxyAddress: String?,
         ohttpGatewayUrl: String?,
@@ -1239,6 +1211,7 @@ class AndroidHaydnBetaController(
                 canonicalizeOperatorOriginUrl(cleanOhttpRaw, allowLanHttp = isDebuggableBuild())
                     ?: throw IllegalArgumentException("Enter a valid HTTPS OHTTP gateway URL.")
             } else ""
+            requireWayTo(cur.relayUrls, cleanOhttp, cleanSocks)
             val cleanPins = (pinnedTeeMeasurements ?: cur.pinnedTeeMeasurements)
                 .map { it.trim().lowercase() }
                 .filter { it.isNotEmpty() }
@@ -1759,7 +1732,7 @@ class AndroidHaydnBetaController(
                 pendingGroupRegistrations = bundle.pendingGroupRegistrations - declineKey,
                 pendingSlotRetirements = nextRetirements,
                 unnotifiedIncomingKeys = bundle.unnotifiedIncomingKeys.filterNot { it == "inv|$cleanToken" },
-                appState = bundle.appState.copy(
+                appState = bundle.appState.withoutInvite(cleanToken).copy(
                     pendingRequests = bundle.appState.pendingRequests.filterNot { it.token == cleanToken },
                     lastSyncLabel = "Request declined",
                 ),
@@ -1942,53 +1915,39 @@ class AndroidHaydnBetaController(
                 val address = requireNotNull(HandlePolicy.parseAddress(rawHandle)) { "Invalid username format" }
                 val clean = address.handle
                 val server = address.host?.let { otherServerOf(it, allowServer) }
-                // The same name can be somebody else on another server.
-                val pendingKey = if (server == null) clean else address.toString()
                 val typed = introText.trim().truncateUtf8Bytes(HaydnConstants.MAX_INTRO_TEXT_BYTES)
                 require(typed.isNotEmpty()) { "Write a short hello first." }
                 val relay = if (server == null) relayClient() else relayClientForChat(server)
                 val found = if (server == null) relay.lookupExactHandle(clean) else relay.lookupExactHandleOnOperator(clean, server)
                 val lookup = requireNotNull(found) { "No account found for exact username @$address." }
-                // Audit Neon H-01 / Codex H-11 / R5-M08 / R7-H05: reuse existing unsubmitted requestId if retrying
-                // after an ambiguous error, persist BEFORE submission, retain on ambiguous I/O error, and reconcile
-                // authoritative `request_id` returned by the relay!
-                val existingReq = bundle.pendingOutgoingHandles[pendingKey]?.takeIf { it.targetAccount == lookup.accountId }
-                // The server keeps the first hello, so a new one can't replace it any more.
-                val alreadySent = existingReq?.takeIf { it.submitted }
-                val trimmed = alreadySent?.introText?.ifEmpty { null } ?: typed
-                val requestId = existingReq?.requestId?.takeIf { Regex("^[0-9a-f]{64}$").matches(it) }
-                    ?: PlatformCrypto.randomBytes(32).toHexLower()
                 val nowMs = PlatformCrypto.nowEpochMillis()
-                val request = alreadySent?.takeIf { it.sealedRequestJson.isNotBlank() }
-                    ?.let { SealedUsernameRequest(it.sealedRequestJson, signUsernameRequest(clean, lookup.accountId, requestId, it.sealedRequestJson)) }
-                    ?: sealUsernameRequest(relay, clean, lookup, requestId, trimmed)
+                // The same name can be somebody else on another server.
+                val (pendingKey, asked) = bundle.requestTo(if (server == null) clean else address.toString(), lookup, typed, nowMs)
+                val existingReq = bundle.pendingOutgoingHandles[pendingKey]
+                val requestId = asked.requestId
+                val request = asked.sealedRequestJson.takeIf { it.isNotBlank() }
+                    ?.let { SealedUsernameRequest(it, signUsernameRequest(clean, lookup.accountId, requestId, it)) }
+                    ?: sealUsernameRequest(relay, clean, lookup, requestId, asked.introText)
                 val bodyJson = request.body(requestId)
                 val target = "/v1/handles/$clean/request"
                 val bodyBytes = bodyJson.toByteArray(Charsets.UTF_8)
-                val pendingPre = PendingOutgoingHandleRequest(
-                    handle = clean,
-                    targetAccount = lookup.accountId,
-                    targetDisplayName = "@$pendingKey",
-                    requestId = requestId,
-                    originOperatorUrl = lookup.originOperatorUrl,
-                    createdAtMs = existingReq?.createdAtMs ?: nowMs,
-                    introText = trimmed,
-                    sealedRequestJson = request.sealedJson,
-                    introProofJson = request.proofJson,
-                    submitted = existingReq?.submitted == true,
-                )
+                // Saved before it is sent, because the answer can get lost.
+                val pendingPre = asked.copy(sealedRequestJson = request.sealedJson, introProofJson = request.proofJson)
                 commitBundle(bundle.copy(pendingOutgoingHandles = bundle.pendingOutgoingHandles + (pendingKey to pendingPre)))
                 // A server refuses requests from accounts it doesn't know.
                 if (server != null) shareAccountWithChatServer(server)
-                // Audit Codex R10-M05: handle typed Accepted / NotFound / RateLimited explicitly (NEVER discard on 429!)
-                when (
-                    val submitRes = relay.submitHandleRequest(
+                val sent = runCatching {
+                    relay.submitHandleRequest(
                         clean,
                         bodyBytes,
                         proofSigner("POST", target, bodyBytes),
-                        strictOperatorUrl = lookup.originOperatorUrl.ifEmpty { null },
+                        strictOperatorUrl = pendingPre.originOperatorUrl.ifEmpty { null },
                     )
-                ) {
+                }
+                // That server took it before, so it doesn't have to answer now.
+                val isThere = asked.submitted && (sent.exceptionOrNull() is IOException || sent.getOrNull() is HandleSubmitResult.NotFound)
+                // Audit Codex R10-M05: handle typed Accepted / NotFound / RateLimited explicitly (NEVER discard on 429!)
+                when (val submitRes = if (isThere) HandleSubmitResult.Accepted(pendingPre.originOperatorUrl, requestId) else sent.getOrThrow()) {
                     is HandleSubmitResult.Accepted -> {
                         val finalReqId = submitRes.requestId
                             .takeIf { Regex("^[0-9a-f]{64}$").matches(it) } ?: requestId
@@ -2003,7 +1962,7 @@ class AndroidHaydnBetaController(
                                     )
                                 ),
                                 appState = bundle.appState.copy(
-                                    lastSyncLabel = if (alreadySent == null) "Request sent to @$address" else HaydnErrorCopy.ALREADY_ASKED,
+                                    lastSyncLabel = if (!asked.submitted && asked.introText == typed) "Request sent to @$address" else HaydnErrorCopy.ALREADY_ASKED,
                                     lastError = null,
                                 ),
                             ),
@@ -2378,7 +2337,7 @@ class AndroidHaydnBetaController(
                 // Generate the REAL non-zero 16-byte eventId BEFORE prototype validation (reusing it in the final
                 // event!) and cap worstCaseMirrors to at most 2 (matching HttpRelayClient.putEncryptedBlob & validate() <= 4)!
                 require(audioBytes.isNotEmpty()) { HaydnErrorCopy.EMPTY_RECORDING }
-                requireOpenGroup(conversationId)
+                requireGroupForFile(conversationId)
                 require(audioBytes.size <= 7 * 1024 * 1024) { HaydnErrorCopy.LONG_RECORDING }
                 val safeDurationMs = durationMs.coerceAtLeast(500)
                 val safeWaveform = waveform.ifEmpty { listOf(20, 45, 70, 50, 35) }.take(256)
@@ -2551,7 +2510,7 @@ class AndroidHaydnBetaController(
                 // validate the complete prototype FileCard event with worst-case shareable mirror URLs BEFORE
                 // encrypting or uploading any blob to relay storage!
                 require(rawBytes.isNotEmpty()) { HaydnErrorCopy.EMPTY_FILE }
-                requireOpenGroup(conversationId)
+                requireGroupForFile(conversationId)
                 require(rawBytes.size <= MAX_FILE_BYTES) { HaydnErrorCopy.LARGE_FILE }
                 val givenMime = mimeType.trim().filter { it.code in 0x20..0x7E }.take(128).ifEmpty { "application/octet-stream" }
                 val heif = isHeif(rawBytes, givenMime)

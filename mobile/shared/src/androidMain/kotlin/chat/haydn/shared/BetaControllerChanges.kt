@@ -208,12 +208,18 @@ internal fun AndroidHaydnBetaController.hasUnsent(chat: String): Boolean =
 /** Something about the account or a new chat that this phone itself still has to do. An answer from others is news. */
 private fun AndroidHaydnBetaController.hasAccountWork(nowMs: Long): Boolean =
     hasUnfinishedRequests(nowMs) ||
-        bundle.pendingOutgoingInvites.values.any { !it.submitted } ||
+        bundle.pendingOutgoingInvites.values.any { !it.submitted && !it.isExpired(nowMs) } ||
         bundle.heldInviteRequests.values.any { it.notBeforeSecs <= nowMs / 1000L } ||
         bundle.pendingOutgoingHandles.values.any { it.isToSend(nowMs) } ||
         bundle.appState.activeDeviceLinkSession != null
 
-private const val SEND_REQUEST_FOR_MS = 30L * 86_400_000L
+/** Nobody can accept it any more, but an answer from before that can still be there. */
+internal fun PendingOutgoingInvite.isExpired(nowMs: Long): Boolean = expiresAtMs in 1..nowMs
+
+/** By then a server has deleted the answer too. */
+internal fun PendingOutgoingInvite.isOver(nowMs: Long): Boolean = expiresAtMs > 0L && nowMs > expiresAtMs + 30L * 86_400_000L + 60_000L
+
+internal const val SEND_REQUEST_FOR_MS = 30L * 86_400_000L
 private val REQUEST_ID = Regex("^[0-9a-f]{64}$")
 
 /** A server keeps a request by username for 30 days, so after that there is no use in sending it. */

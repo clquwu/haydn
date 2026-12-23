@@ -29,7 +29,9 @@ internal class SpacesFeed(
 @Composable
 internal fun rememberSpacesFeed(
     space: BetaSpace?, channel: SpaceChannel?, vault: BetaConversation?, controller: HaydnBetaController,
-    drafts: Drafts, me: String, myName: String, visible: Boolean, openMessage: (SpaceMessage) -> Unit,
+    drafts: Drafts, me: String, myName: String, visible: Boolean,
+    /** A found message to go to, and what to call if it can't be shown. */
+    goTo: String?, notShown: () -> Unit, openMessage: (SpaceMessage) -> Unit,
 ): SpacesFeed = key(space?.id, channel?.id, channel?.kind, vault?.id, channel?.readOnly, channel?.canBrowse) {
     val scope = rememberCoroutineScope()
     var query by remember { mutableStateOf("") }
@@ -52,28 +54,32 @@ internal fun rememberSpacesFeed(
     val searchable = space?.manifest?.channels.orEmpty().count { it.hostedText && space?.supportsHostedText(it.channelId) == true }
     var everywhere by remember { mutableStateOf(false) }
     var page by remember(query, everywhere) { mutableStateOf<SpaceSearchPage?>(null) }
+    /** What was here of this channel when the hub was asked. */
+    var heldThen by remember(query, everywhere) { mutableStateOf(emptyMap<String, SpaceMessageInfo>()) }
     var searchError by remember(query, everywhere) { mutableStateOf<String?>(null) }
+    fun held() = controller.state.value.spaces.firstOrNull { it.id == sid }?.messagesByChannel?.get(cid).orEmpty()
 
     // New messages don't repeat the search, so a busy channel costs the hub nothing extra.
     LaunchedEffect(controller, browsing, hosted, query, everywhere, changes) {
         if (!browsing || !hosted || query.trim().length < 2) return@LaunchedEffect
         delay(500)
+        val before = held().associateBy { it.eventId }
         val result = controller.searchSpace(sid, cid.takeUnless { everywhere }, query.trim())
         ensureActive()
-        result.onSuccess { page = it; searchError = null }
+        result.onSuccess { page = it; heldThen = before; searchError = null }
             .onFailure { searchError = (it as? NotDoneException)?.userMessage ?: if (everywhere) "Could not search this Space." else "Could not search this channel." }
     }
     val events = remember(recent, hosted) { space?.hostedEvents(cid, recent).orEmpty() }
     val waiting = space?.waitingPosts.orEmpty()
     val zone = rememberZone()
-    val messages = remember(events, waiting, space?.manifest, vault, query, page, me, myName, zone) {
+    val messages = remember(events, waiting, space?.manifest, vault, query, page, heldThen, me, myName, zone) {
         when {
             vault != null -> vault.vaultMessages(query)
             !hosted -> emptyList()
             else -> {
                 val rows = if (query.isBlank()) events else space.searchHits(page?.events.orEmpty())
                 val here = events.associateBy { it.eventId }
-                val byId = if (query.isBlank()) here else here + rows.associate { it.eventId to newerOf(it, here[it.eventId]) }
+                val byId = if (query.isBlank()) here else here + rows.associate { it.eventId to newerOf(it, here[it.eventId], heldThen[it.eventId]) }
                 rows.map { row ->
                     (byId[row.eventId] ?: row).toMessage(space.manifest, byId).copy(
                         foundIn = if (row.channelId == cid) null
@@ -121,6 +127,18 @@ internal fun rememberSpacesFeed(
             }
         }
     }
+    LaunchedEffect(goTo, browsing, hosted, recent.isEmpty()) {
+        if (goTo == null || !browsing || !hosted || recent.isEmpty() || held().any { it.eventId == goTo }) return@LaunchedEffect
+        loading = true
+        try {
+            if (!loadUntilFound(goTo, ::held) { before -> controller.loadOlderSpaceMessages(sid, cid, before, 200) }) {
+                feedback = "Couldn’t go to that message. It may be too far back."
+                notShown()
+            }
+        } finally {
+            loading = false
+        }
+    }
     val react: suspend (SpaceMessage, String) -> Unit = { message, emoji ->
         check(browsing && channel?.canReact == true && !message.deleted)
         if (vault != null) {
@@ -129,6 +147,7 @@ internal fun rememberSpacesFeed(
         } else {
             check(hosted)
             val found = page?.events?.firstOrNull { it.eventId == message.id }
+                ?.let { found -> newerOf(found, held().firstOrNull { it.eventId == found.eventId }, heldThen[found.eventId]) }
             val now = controller.toggleSpaceMessageReaction(sid, cid, message.id, emoji, found).getOrThrow()
             page = page?.run { copy(events = events.map { if (it.eventId == now.eventId) now else it }) }
         }

@@ -36,6 +36,11 @@ class SpaceCopiesTest {
         @Volatile var lacksMessages = false
         @Volatile var refusesUnsigned = false
         @Volatile var erased = false
+        /** Nobody brought the Space here yet. */
+        @Volatile var isNew = false
+        /** Where its own copy says that the Space is, if that matters. */
+        @Volatile var listed: List<String>? = null
+        @Volatile var refusesCopies = false
         /** Gives each message in a part of its own, the newest first. */
         @Volatile var inParts = false
         /** So many parts, then it doesn't answer. */
@@ -45,7 +50,16 @@ class SpaceCopiesTest {
         private fun answer(socket: Socket, head: String, body: String) {
             val (method, path) = head.split(" ")
             val answer = when {
-                path == "/v1/spaces" -> "[$manifest]"
+                path == "/v1/spaces" -> if (isNew) "[]" else "[${Json.encodeToString(space.copy(activeHubs = listed.orEmpty()))}]"
+                path.endsWith("/hubs") && listed != null -> {
+                    val request = parsed(body)
+                    val leaving = request["leaving"]?.jsonPrimitive?.content
+                    if (leaving != null && leaving !in listed!!) return socket.reply("400 Bad Request")
+                    if (request.getValue("erase").jsonPrimitive.boolean) erased = true
+                    if (leaving == null) listed = request.getValue("active_hubs").jsonArray.map { it.jsonPrimitive.content }
+                    manifest
+                }
+                refusesCopies && method == "POST" -> return socket.reply("409 Conflict")
                 method == "GET" -> copy(path.substringAfter("since_ms=").substringBefore("&").toLong(), path.substringAfter("page=").toIntOrNull() ?: 0)
                 path.endsWith("/hubs") -> manifest.also { if (parsed(body).getValue("erase").jsonPrimitive.boolean) erased = true }
                 else -> take(parsed(body))
@@ -74,6 +88,7 @@ class SpaceCopiesTest {
         }
 
         private fun take(copy: JsonObject): String? {
+            isNew = false
             if (takes-- <= 0 || lacksMessages && copy.getValue("since_ms").jsonPrimitive.long > 0) return null
             lacksMessages = false
             fun events(channel: String) = copy.getValue("channel_events").jsonObject.getValue(channel).jsonArray.map { it.jsonObject }
@@ -144,6 +159,56 @@ class SpaceCopiesTest {
     }
 
     @Test
+    fun aNewHubIsNotedBeforeItGetsACopyAndCanDeleteItAgain() = runBlocking {
+        val (main, new) = Hub("a" to SpaceCopy.OVERLAP_MS) to Hub()
+        new.isNew = true
+        val client = client(main, new)
+        var noted = 0
+        suspend fun give() = client.copyToNew(main.url, new.url, "me", "s") {
+            assertTrue(new.messages.isEmpty())
+            noted++
+        }
+        assertEquals(true, give())
+        assertEquals(setOf("a"), new.messages.keys.toSet())
+
+        // The main hub refused the new list, so the copy says that the Space is only there.
+        new.listed = listOf(main.url)
+        assertTrue(client.clearOut(new.url, main.url, "me", "s", listOf(main.url), 0L))
+        assertTrue(new.erased)
+
+        // It takes the Space again, but not before it is in the list.
+        new.listed = listOf(main.url)
+        new.refusesCopies = true
+        assertEquals(null, give())
+        new.listed = listOf(main.url, new.url)
+        assertTrue(runCatching { give() }.isFailure)
+        assertEquals(1, noted, "a Space that was there already may be the same one under another address")
+    }
+
+    @Test
+    fun joiningOnlyAllowsTheHubsOfTheInvite() {
+        val listed = space.copy(activeHubs = listOf("https://a.example", "https://b.example", "https://spy.example"))
+        fun joined(held: BetaSpace?) =
+            JoinedSpace(held, listOf("https://a.example", "https://b.example"), "https://a.example", listed, "general", null).space(held)
+        val new = joined(null).followingOwner(null) { false }
+        assertEquals(listOf("https://a.example", "https://b.example"), new.hubs)
+        assertEquals(listOf("https://spy.example"), new.offeredHubs)
+        val agreed = new.copy(agreedHubs = listed.activeHubs)
+        assertEquals(listed.activeHubs, joined(agreed).followingOwner(agreed) { false }.hubs)
+    }
+
+    @Test
+    fun aHubIsNotedBeforeItLetsSomebodyIn() = runBlocking {
+        val asked = java.util.concurrent.CopyOnWriteArrayList<String>()
+        var known = false
+        // Its answer gets lost.
+        val hub = localServer().onRequest { socket, _, _ -> known = asked.isNotEmpty(); socket.close() }.also { servers += it }
+        val client = HttpSpaceClient(tokensByHub = ConcurrentHashMap(mapOf("${hub.url}|bob" to ("token" to Long.MAX_VALUE))))
+        assertTrue(runCatching { client.joinSpace(listOf(hub.url), "bob", "s", "code", "Bob") { asked += it } }.isFailure)
+        assertTrue(known)
+    }
+
+    @Test
     fun aHubThatMissedTheNewOwnerLearnsItFromThePhone() = runBlocking {
         fun member(id: String) = """"$id":{"account_id_hex":"$id","display_name":"$id","role_ids":["member"],"joined_at_ms":1,"banned":false}"""
         fun copyWith(changes: String) = """{"manifest":$manifest,"members":{${member("me")},${member("bob")}},""" +
@@ -188,11 +253,17 @@ class SpaceCopiesTest {
         class Posts(vararg posts: SpaceMessageInfo) {
             val posts = java.util.concurrent.CopyOnWriteArrayList(posts.toList())
             var closed = false
+            var down = false
             val url = localServer().onRequest { socket, head, body ->
                 when {
                     closed -> socket.reply("403 Forbidden")
+                    down -> socket.reply("503 Service Unavailable")
                     "/digests" in head -> socket.reply("200 OK", Json.encodeToString(listOf(SpaceDigestInfo("s", "general", 9, 9, latestAtMs = now))).toByteArray())
-                    head.startsWith("GET") -> socket.reply("200 OK", Json.encodeToString(SpaceEventsPage(this.posts.toList(), latestSeq = 9)).toByteArray())
+                    head.startsWith("GET") -> {
+                        val before = head.substringAfter("before=").substringBefore("&").toLong()
+                        val page = this.posts.filter { it.seq < before }.takeLast(200)
+                        socket.reply("200 OK", Json.encodeToString(SpaceEventsPage(page, latestSeq = 9)).toByteArray())
+                    }
                     else -> {
                         val sent = parsed(body)
                         val new = post(sent.getValue("client_event_id").jsonPrimitive.content, "bob", 9, sent.getValue("body").jsonPrimitive.content)
@@ -227,6 +298,21 @@ class SpaceCopiesTest {
         assertFalse(mayGoBack())
         main.closed = true
         assertTrue(mayGoBack())
+        main.closed = false
+
+        // The only copy may be on a backup hub that fails for a moment.
+        backup.down = true
+        assertFalse(mayGoBack())
+        backup.down = false
+
+        // Several pages, the newest of which somebody else's phone has brought in part.
+        val (bobs, anns) = List(450) { post("bob$it", "bob", 1L + it) } to List(50) { post("ann$it", "ann", 451L + it) }
+        backup.posts.clear()
+        backup.posts += bobs + anns
+        main.posts.clear()
+        main.posts += anns.mapIndexed { i, it -> it.copy(seq = 1L + i) }
+        assertTrue(mayGoBack())
+        assertEquals(500, main.posts.map { it.eventId }.toSet().size)
     }
 
     @Test

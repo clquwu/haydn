@@ -171,12 +171,16 @@ class HaydnConnectionService : Service() {
 
     private suspend fun run(controller: AndroidHaydnBetaController) {
         // Nothing can be opened on a locked phone, for example right after it restarted.
+        var failed = 0
         while (controller.state.value.storageInitState != StorageInitState.READY) {
             val change = lockChanges.value
-            if (!keyguard.isDeviceLocked) controller.initialize()
+            val locked = keyguard.isDeviceLocked
+            if (!locked) controller.initialize()
             // No account yet, for example after a restart. Setting one up starts this again.
             if (controller.state.value.storageInitState == StorageInitState.FRESH) return stopSelf()
             if (controller.state.value.storageInitState == StorageInitState.READY) break
+            // Waiting doesn't help then. Opening the app or the 15-minute check starts this again once it works.
+            if (!locked && ++failed == 3) return stopSelf()
             withTimeoutOrNull(60_000L) { lockChanges.first { it != change } }
         }
         val inVoiceChannel = controller.activeSpaceVoice.map { it.isIn }.distinctUntilChanged()
@@ -410,6 +414,8 @@ class HaydnConnectionService : Service() {
         val hide = (locked || screenOff) && HaydnAppControllerHolder.get(this).state.value.genericLockscreenAlerts
         val name = if (hide) "Haydn" else call.peerName.ifBlank { "Haydn" }
         val notification = when {
+            HaydnAppControllerHolder.get(this).state.value.storageInitState != StorageInitState.READY ->
+                quiet(if (keyguard.isDeviceLocked) "Unlock your phone to connect" else "Starting")
             lockedCall && !call.phase.ongoing && !appInFront -> ringing(ActiveCallState(), "Haydn", locked = true)
             // The app shows its own call screen.
             !ongoing || appInFront -> quiet(if (ongoing) "Call in progress" else if (inVoiceChannel && !hide) "In a voice channel" else "Connected")

@@ -93,7 +93,7 @@ object RelayAttestationVerifier {
 
 /**
  * Pure-KMP 2-hop OHTTP routing policy:
- * - Explicit `ohttpGatewayUrl`: strictly fail-closed via that pinned gateway.
+ * - Explicit `ohttpGatewayUrl`: strictly fail-closed via that pinned gateway. Requests to the gateway itself need another server.
  * - Production default (2+ distinct HTTPS nodes configured, no explicit override):
  *   automatically routes Node A -> Node B and Node B -> Node A (fail-closed once active).
  * - Single-node / local HTTP dev setups with no explicit gateway: connects directly.
@@ -151,9 +151,13 @@ object OhttpRoutingPolicy {
             .map(::normalizeOrigin)
             .filter(::isProductionHttpsOrigin)
             .distinct()
-        if (distinctProd.size < 2) return emptyList()
+        if (distinctProd.size < 2 && explicit.isEmpty()) return emptyList()
         return distinctProd.filter { it != targetOrigin }
     }
+
+    /** The user wants every request to go through a gateway, but nobody can pass on the ones to [targetUrl]. */
+    fun hasNoWay(targetUrl: String, configuredRelayUrls: List<String>, explicitGatewayUrl: String): Boolean =
+        explicitGatewayUrl.isNotBlank() && resolveGatewaysForTarget(targetUrl, configuredRelayUrls, explicitGatewayUrl).isEmpty()
 
     /**
      * Somebody else to pass a request on when none of the user's [own] servers answered. Only one, because without a

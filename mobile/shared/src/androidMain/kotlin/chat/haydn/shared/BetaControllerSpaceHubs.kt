@@ -165,7 +165,9 @@ private suspend fun AndroidHaydnBetaController.keepInStep(space: BetaSpace) {
         if (space.mainBackSinceMs != 0L && spaceHubUpkeep.copies[space.id]?.isDue(space.copyVersion, now) == false) return
         // What was sent meanwhile goes first, so nobody comes back to a gap.
         val inStep = space.isAdmin(me) && copyBetweenHubs(space, first) == space.hubs.size - 1
-        if (!inStep && space.waitsForMain(now) && !spaceClient().bringPostsTo(first, space, me, now)) {
+        // Also after the wait, because the main hub can have been away once more.
+        val hasAll = inStep || spaceClient().bringPostsTo(first, space, me, now)
+        if (!hasAll && space.waitsForMain(now)) {
             spaceHubUpkeep.copies[space.id] = SpaceCopy(space.copyVersion, now, complete = true)
             if (space.mainBackSinceMs == 0L) serializedTx {
                 changeSpaceLocked(space.id) { if (it.activeHubUrl == space.activeHubUrl) it.copy(mainBackSinceMs = now) else it }
@@ -187,6 +189,9 @@ private suspend fun AndroidHaydnBetaController.keepInStep(space: BetaSpace) {
 /** Channels without a message for longer than this were settled in earlier outages. */
 private const val OUTAGE_POSTS_MS = 7 * 24 * 60 * 60_000L
 
+/** How far back one try looks in a channel, in pages of 200 posts. */
+private const val OUTAGE_PAGES = 10
+
 /**
  * Returns whether [main] has the newest posts of the hub that a Space is on. Only an admin's phone can bring those of
  * others, but everybody can send their own again: a post keeps its ID, so it stays one post.
@@ -194,23 +199,21 @@ private const val OUTAGE_POSTS_MS = 7 * 24 * 60 * 60_000L
 internal suspend fun HttpSpaceClient.bringPostsTo(main: String, space: BetaSpace, me: String, nowMs: Long): Boolean {
     val here = space.activeHubUrl
     val channels = space.manifest.channels.filter { space.supportsHostedText(it.channelId) }.associateBy { it.channelId }
-    // A hub that doesn't answer shows nobody anything either.
-    val digests = channels.keys.chunked(200).flatMap { ids -> quietly { fetchDigests(here, me, ids.map { Triple(space.id, it, 0L) }) } ?: return true }
+    // A hub that fails may only do so for a moment, and still have the only copy of something. The wait ends after a day anyway.
+    val digests = channels.keys.chunked(200).flatMap { ids -> quietly { fetchDigests(here, me, ids.map { Triple(space.id, it, 0L) }) } ?: return false }
     var hasAll = true
     for (id in digests.filter { it.latestAtMs > nowMs - OUTAGE_POSTS_MS }.map { it.channelId }) {
         val channel = channels[id] ?: continue
-        suspend fun newest(hub: String) = fetchEventsBefore(listOf(hub), me, space.id, id, Long.MAX_VALUE, limit = 200).second.events
-        val posts = quietly { newest(here) } ?: return true
-        val there = try {
-            newest(main)
+        val missing = try {
+            missingPosts(here, main, me, space.id, id)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            // Deleted or closed there meanwhile.
+            // Deleted or closed meanwhile.
             if ((e as? SpaceHttpStatusException)?.statusCode in setOf(403, 404)) continue
             return false
         }
-        for (post in posts.missingIn(there)) {
+        for (post in missing) {
             val sent = post.authorAccountHex == me && try {
                 postMessage(listOf(main), me, space.id, id, post.eventId, post.body, channel.privacyTier, post.replyToEventId)
                 true
@@ -226,7 +229,30 @@ internal suspend fun HttpSpaceClient.bringPostsTo(main: String, space: BetaSpace
     return hasAll
 }
 
-/** Those that [there], the newest page of another hub, should have. What is older than that page may still be there. */
+/** The posts of a channel that [here] has and [main] doesn't, the oldest first. Goes back until a whole page is on both. */
+private suspend fun HttpSpaceClient.missingPosts(here: String, main: String, me: String, spaceId: String, channelId: String): List<SpaceMessageInfo> {
+    suspend fun page(hub: String, before: Long) = fetchEventsBefore(listOf(hub), me, spaceId, channelId, before, limit = 200).second.events
+    var there = page(main, Long.MAX_VALUE)
+    var before = Long.MAX_VALUE
+    var missing = emptyList<SpaceMessageInfo>()
+    repeat(OUTAGE_PAGES) {
+        val posts = page(here, before)
+        val oldest = posts.firstOrNull() ?: return missing
+        var more = OUTAGE_PAGES
+        while (there.isNotEmpty() && there.first().seq > 1 && there.first().createdAtMs > oldest.createdAtMs && more-- > 0) {
+            val older = page(main, there.first().seq)
+            if (older.isEmpty()) break
+            there = older + there
+        }
+        val new = posts.missingIn(there)
+        missing = new + missing
+        if (new.isEmpty() || oldest.seq <= 1) return missing
+        before = oldest.seq
+    }
+    return missing
+}
+
+/** Those that [there], the newest posts of another hub, should have. What is older than those may still be there. */
 private fun List<SpaceMessageInfo>.missingIn(there: List<SpaceMessageInfo>): List<SpaceMessageInfo> {
     val known = there.mapTo(HashSet()) { it.eventId }
     val sinceMs = there.firstOrNull()?.takeIf { it.seq > 1 }?.createdAtMs ?: 0L
@@ -357,21 +383,40 @@ internal suspend fun AndroidHaydnBetaController.changeSpaceHubsNow(spaceId: Stri
         val now = state.value.spaces.firstOrNull { it.id == spaceId } ?: throw NotDoneException("This Space is gone.")
         val sinceMs = minOf(space.notCopiedSinceMs(me), now.notCopiedSinceMs(me))
         var complete = true
+        val returning = mutableSetOf<String>()
+        val startedAtMs = System.currentTimeMillis()
         for (hub in hubs - before.toSet()) {
-            val copied = quietly { client.copy(source, hub, me, spaceId, 0L) { true } }
-                ?: throw NotDoneException("$hub didn’t take the Space. Nothing was changed.")
-            if (!copied.hasAll(byOwner = true)) complete = false
+            val copied = try {
+                client.copyToNew(source, hub, me, spaceId) {
+                    // Whatever happens next, the upkeep has it delete its copy unless it got into the list.
+                    val noted = mapOf(hub to startedAtMs - SpaceCopy.OVERLAP_MS)
+                    serializedTx { changeSpace(spaceId) { it.copy(leavingHubs = noted + it.leavingHubs) } }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                spaceHubUpkeep.nextCleanUpAtMs.set(0)
+                throw NotDoneException("$hub didn’t take the Space. Nothing was changed.")
+            }
+            if (copied == null) returning += hub
+            if (copied != true) complete = false
         }
         // If the first one had a damaged channel, the others bring all they have.
         val removed = (before - hubs.toSet()).associateWith { if (complete) sinceMs else 0L }
-        if (removed.isNotEmpty()) serializedTx { changeSpace(spaceId) { it.copy(leavingHubs = it.leavingHubs + removed) } }
+        var noted = emptyMap<String, Long>()
+        serializedTx {
+            changeSpace(spaceId) {
+                noted = it.leavingHubs
+                it.copy(leavingHubs = noted + removed)
+            }
+        }
         val manifest = try {
             client.changeHubs(source, me, spaceId, hubs, leaving = source.takeIf { it !in hubs })
         } catch (e: IOException) {
             val status = (e as? SpaceHttpStatusException)?.statusCode
-            if (status in 400..499) serializedTx { changeSpace(spaceId) { it.copy(leavingHubs = now.leavingHubs) } }
-            // It may have done it.
-            else spaceHubUpkeep.nextCleanUpAtMs.set(0)
+            // Otherwise it may have done it, and the upkeep finds out.
+            if (status in 400..499) serializedTx { changeSpace(spaceId) { it.copy(leavingHubs = noted) } }
+            spaceHubUpkeep.nextCleanUpAtMs.set(0)
             throw if (status == 404) NotDoneException("This Space’s server is too old for this. Nothing was changed.") else e
         }
         serializedTx {
@@ -382,26 +427,46 @@ internal suspend fun AndroidHaydnBetaController.changeSpaceHubsNow(spaceId: Stri
                 ).onHub(hubs.first())
             }
         }
-        for (hub in hubs - source) quietly { client.copy(source, hub, me, spaceId, sinceMs) { true } }
+        for (hub in hubs - source) quietly { client.copy(source, hub, me, spaceId, if (hub in returning) 0L else sinceMs) { true } }
         finishLeaving(spaceId)
     }
 }
 
-/** The phone stopped, or got no answer, while it changed the list of hubs. Finds out whether that happened. */
-private suspend fun AndroidHaydnBetaController.settleInterruptedChange(space: BetaSpace) {
+/**
+ * Gives a new hub all of a Space, and returns whether everything arrived. Null if the Space was taken off that hub before:
+ * it only opens it again once it is in the list. [beforeCopying] is called if the hub hasn't got the Space yet.
+ */
+internal suspend fun HttpSpaceClient.copyToNew(source: String, hub: String, me: String, spaceId: String, beforeCopying: suspend () -> Unit): Boolean? {
+    // If it is there, this may be another address of the same hub, which must not delete it.
+    val there = listSpaces(listOf(hub), me).second.firstOrNull { it.spaceId == spaceId }
+    if (there == null) beforeCopying()
+    return try {
+        copy(source, hub, me, spaceId, 0L) { true }.hasAll(byOwner = true)
+    } catch (e: SpaceHttpStatusException) {
+        if (e.statusCode != 409 || there == null || hub in BetaSpace(there).listedHubs) throw e
+        null
+    }
+}
+
+/**
+ * The phone may have stopped, or got no answer, while it changed the list of hubs. Finds out whether that happened.
+ * False if no hub answered.
+ */
+private suspend fun AndroidHaydnBetaController.settleInterruptedChange(space: BetaSpace): Boolean {
     val me = state.value.meAccountIdHex
     val asked = space.listedHubs
-    val answers = asked.mapNotNull { hub ->
-        quietly { spaceClient().listSpaces(listOf(hub), me).second.firstOrNull { it.spaceId == space.id && it.founderAccountHex == me } }
-    }
+    val lists = asked.mapNotNull { hub -> quietly { spaceClient().listSpaces(listOf(hub), me).second } }
+    val answers = lists.mapNotNull { list -> list.firstOrNull { it.spaceId == space.id && it.founderAccountHex == me } }
     if (answers.isNotEmpty()) serializedTx { changeSpace(space.id) { it.afterInterruptedChange(answers, all = answers.size == asked.size) } }
+    return lists.isNotEmpty()
 }
 
 /** Collects the last messages from hubs that were taken off a Space, and has them delete their copy. */
 private suspend fun AndroidHaydnBetaController.finishLeaving(spaceId: String) {
     val me = state.value.meAccountIdHex
     fun current() = state.value.spaces.firstOrNull { it.id == spaceId && it.manifest.founderAccountHex == me }
-    current()?.takeIf { it.interruptedHubs.isNotEmpty() }?.let { settleInterruptedChange(it) }
+    // A hub that was just added is among them too, and must not delete its copy if it got into the list.
+    if (current()?.takeIf { it.leavingHubs.isNotEmpty() }?.let { settleInterruptedChange(it) } != true) return
     val space = current() ?: return
     val hubs = space.listedHubs
     val main = hubs.firstOrNull() ?: return
@@ -425,9 +490,13 @@ internal suspend fun HttpSpaceClient.clearOut(hub: String, main: String, me: Str
     try {
         changeHubs(hub, me, spaceId, hubs, leaving = hub)
     } catch (e: SpaceHttpStatusException) {
-        if (e.statusCode != 403) throw e
-        // It was away when this account became the owner.
-        applyReplicationSnapshot(hub, me, spaceId, ownerProof(main, me, spaceId)?.ifEmpty { null } ?: throw e)
+        when (e.statusCode) {
+            // It was away when this account became the owner.
+            403 -> applyReplicationSnapshot(hub, me, spaceId, ownerProof(main, me, spaceId)?.ifEmpty { null } ?: throw e)
+            // It got a copy, but the change that adds it was refused. A hub can only leave a list that it is in.
+            400 -> changeHubs(hub, me, spaceId, listOf(hub))
+            else -> throw e
+        }
         changeHubs(hub, me, spaceId, hubs, leaving = hub)
     }
     val since = try {

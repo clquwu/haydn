@@ -3,7 +3,7 @@ package chat.haydn.shared
 /**
  * Pure Kotlin Multiplatform RFC 7693 BLAKE2b and RFC 9106 Argon2id (v1.3) key derivation.
  *
- * Verified against the official RFC 9106 Section 5.3 Argon2id test vector.
+ * Verified against the official RFC 9106 Section 5.3 Argon2id test vector, and against OpenSSL with longer segments.
  * Zeroes all intermediate working memory blocks in `finally` before returning.
  */
 object Argon2id {
@@ -32,6 +32,8 @@ object Argon2id {
         outputLength: Int = 32,
         secret: ByteArray = ByteArray(0),
         associatedData: ByteArray = ByteArray(0),
+        /** As in backup files from before December 2026: the first segment took its addresses two places too early. */
+        addressesOfOldFiles: Boolean = false,
     ): ByteArray {
         require(parallelism in 1..255) { "Invalid Argon2id parallelism: $parallelism" }
         require(iterations >= 1) { "Invalid Argon2id iterations: $iterations" }
@@ -106,7 +108,6 @@ object Argon2id {
                     val dataIndependent = (pass == 0 && slice < 2)
                     for (lane in 0 until laneCount) {
                         var addrCounter = 0L
-                        var addrIdx = 128
                         if (dataIndependent) {
                             addrInput.fill(0L)
                             addrInput[0] = pass.toLong()
@@ -125,14 +126,14 @@ object Argon2id {
                             val prevBlockPos = (lane * laneLength + prevOffset) * 128
 
                             val pseudoRand: Long = if (dataIndependent) {
-                                if (addrIdx >= 128) {
+                                val place = if (addressesOfOldFiles) index - startIndex else index
+                                if (addrCounter == 0L || place % 128 == 0) {
                                     addrCounter++
                                     addrInput[6] = addrCounter
                                     compress(zeroBlock, 0, addrInput, 0, addrBlock, 0, tmpR, tmpZ, xorDst = false)
                                     compress(zeroBlock, 0, addrBlock, 0, addrBlock, 0, tmpR, tmpZ, xorDst = false)
-                                    addrIdx = 0
                                 }
-                                addrBlock[addrIdx++]
+                                addrBlock[place % 128]
                             } else {
                                 memory[prevBlockPos]
                             }

@@ -381,6 +381,45 @@ internal suspend fun AndroidHaydnBetaController.declineOnServer(relay: HttpRelay
     relay.decideHandleRequest(request.id, body, proofSigner("POST", target, body), strictOperatorUrl = request.originOperatorUrl.ifEmpty { null })
 }
 
+/**
+ * What to ask [found] for a chat with, and its name in the list. Someone who was asked before may have accepted already, on
+ * the server that got the request, and that server keeps the first hello. So another try is the same request to the same
+ * server. Whoever had the username [name] before keeps their own.
+ */
+internal fun PersistedBetaBundle.requestTo(name: String, found: ExactHandleLookup, hello: String, nowMs: Long): Pair<String, PendingOutgoingHandleRequest> {
+    val another = "$name ${found.accountId}"
+    val key = listOf(name, another).firstOrNull { pendingOutgoingHandles[it]?.targetAccount == found.accountId }
+    val before = pendingOutgoingHandles[key]
+    // After that, the server only knows it if it was accepted.
+    val first = before?.takeIf { nowMs - it.createdAtMs <= SEND_REQUEST_FOR_MS }
+    return (key ?: if (name in pendingOutgoingHandles) another else name) to PendingOutgoingHandleRequest(
+        handle = name.substringBefore('@'),
+        targetAccount = found.accountId,
+        targetDisplayName = "@$name",
+        requestId = before?.requestId?.takeIf { Regex("^[0-9a-f]{64}$").matches(it) } ?: PlatformCrypto.randomBytes(32).toHexLower(),
+        originOperatorUrl = before?.originOperatorUrl?.ifEmpty { null } ?: found.originOperatorUrl,
+        createdAtMs = first?.createdAtMs ?: nowMs,
+        introText = first?.introText?.ifEmpty { null } ?: hello,
+        sealedRequestJson = first?.sealedRequestJson.orEmpty(),
+        submitted = first?.submitted == true,
+    )
+}
+
+/** What this account still has to do about usernames on servers where [isLeft]. Answers to its own requests can also come from another server. */
+internal fun PersistedBetaBundle.usernameWorkOn(isLeft: (origin: String) -> Boolean): List<String> = buildList {
+    fun leaves(server: String) = isLeft(server.trim().trimEnd('/').lowercase())
+    appState.pendingHandleRequests.filter { leaves(it.originOperatorUrl) }.forEach { add("incoming handle request #${it.id}") }
+    // Audit Codex R11-H04 / R12-H04 / Neon R14-M01: prohibit dropping an operator while our public
+    // handle is published, pending publication/removal, OR still unreconciled after restore!
+    publishedHandleBindings.filter { leaves(it.originOperatorUrl) }.forEach { add("published handle @${it.handle}") }
+    if (pendingHandlePublications.any { leaves(it.originOperatorUrl) }) add(WAITING_FOR_USERNAME)
+    if (pendingHandleRemovals.any { leaves(it.originOperatorUrl) }) add(WAITING_TO_REMOVE_USERNAME)
+    if (!handleDiscoveryReconciled) {
+        val reconciled = reconciledHandleDiscoveryOrigins.map { it.trim().trimEnd('/').lowercase() }
+        if (appState.relayUrls.any { leaves(it) && it.trim().trimEnd('/').lowercase() !in reconciled }) add(CHECKING_USERNAME)
+    }
+}
+
 /** What the signature in a request covers. Older apps sent requests that their server could read. */
 internal val PendingHandleRequest.proofScope: String
     get() = if (sealedRequestJson.isNotBlank()) "haydn.handle.intro.v4" else "haydn.handle.intro.v3"

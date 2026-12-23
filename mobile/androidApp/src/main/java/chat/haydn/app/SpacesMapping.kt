@@ -163,11 +163,25 @@ internal fun BetaSpace.searchHits(events: List<SpaceMessageInfo>): List<SpaceMes
         .distinctBy { it.eventId }.sortedWith(compareBy({ it.createdAtMs }, { it.seq }))
 }
 
-/** Whichever knows more: the hub's answer to a search can hold an edit that hasn't arrived here yet, and the other way round. */
-internal fun newerOf(found: SpaceMessageInfo, here: SpaceMessageInfo?): SpaceMessageInfo = when {
-    here == null || (found.deleted && !here.deleted) -> found
-    here.deleted -> here
-    else -> if ((found.editedAtMs ?: 0L) > (here.editedAtMs ?: 0L)) found else here
+/**
+ * Whichever knows more: the hub's answer to a search can hold a change that hasn't arrived here yet, and the other way round.
+ * [asked] is what was here when the hub was asked. Pins and reactions have no time.
+ */
+internal fun newerOf(found: SpaceMessageInfo, here: SpaceMessageInfo?, asked: SpaceMessageInfo?): SpaceMessageInfo {
+    if (here == null || (found.deleted && !here.deleted)) return found
+    if (here.deleted) return here
+    val later = (found.editedAtMs ?: 0L).compareTo(here.editedAtMs ?: 0L)
+    return if (later > 0 || later == 0 && here == asked) found else here
+}
+
+/** Loads older messages until the one with this [id] is there. False if it is too far back, or not there any more. */
+internal suspend fun loadUntilFound(id: String, held: () -> List<SpaceMessageInfo>, load: suspend (beforeSeq: Long) -> Result<Int>): Boolean {
+    repeat(10) {
+        val messages = held()
+        if (messages.any { it.eventId == id }) return true
+        if (load(messages.firstOrNull()?.seq ?: return false).getOrDefault(0) == 0) return false
+    }
+    return held().any { it.eventId == id }
 }
 
 /** The same rule as the hub's search: every word starts a word of the text or of the author's name. */

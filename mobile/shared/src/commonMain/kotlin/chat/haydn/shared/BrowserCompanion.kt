@@ -170,14 +170,15 @@ object BrowserCompanion {
         )
     }
 
-    /** Splits changed chats into updates small enough for one relay message each. Every update also names all chats in [ids]. */
-    fun batches(chats: List<BrowserChat>, ids: List<String> = emptyList()): List<List<BrowserChat>> {
+    /** Splits changed chats into updates small enough for one relay message each, and stops after [most]. Every update also names all chats in [ids]. */
+    fun batches(chats: List<BrowserChat>, ids: List<String> = emptyList(), most: Int = Int.MAX_VALUE): List<List<BrowserChat>> {
         val room = minOf(MAX_CHAT_BYTES, MAX_UPDATE_BYTES - 2_000 - json.encodeToString(ids).length)
         val out = mutableListOf<MutableList<BrowserChat>>()
         var size = 0
         for (chat in chats) {
             val bytes = json.encodeToString(chat).encodeToByteArray().size + 1
             if (out.isEmpty() || size + bytes > room) {
+                if (out.size == most) break
                 out += mutableListOf<BrowserChat>()
                 size = 0
             }

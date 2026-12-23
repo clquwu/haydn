@@ -34,6 +34,10 @@ internal fun AndroidHaydnBetaController.isStillConnecting(account: String): Bool
     }
 }
 
+/** A group message for this member goes out now, or once the chat with them is there. */
+internal fun AndroidHaydnBetaController.canGetCopies(account: String): Boolean =
+    findActiveDmMetaForAccount(account) != null || isStillConnecting(account)
+
 internal fun AndroidHaydnBetaController.keepEarlyGroupEvent(
     sender: String,
     senderName: String,

@@ -12,7 +12,7 @@ private const val CHUNKS_PER_SYNC = 8
 private const val ROUND_BYTES = 4 * RecoveryBackupCrypto.ARCHIVE_CHUNK_BUCKET_BYTES
 private const val SDK_PAGE = 32
 private const val SDK_PAGES_PER_ROUND = 8
-/** The state always has more of the newest messages of a chat than this, so older history can wait until there is enough. */
+/** Without pages, the state always has more of the newest messages of a chat than this, so older history can wait until there is enough. */
 private const val IN_STATE_ANYWAY = 250L
 private const val COMPACT_ARCHIVE_AT = 48
 private const val SMALL_ARCHIVE_CHUNK = 16
@@ -498,14 +498,19 @@ internal class ArchiveSync(
     /** [gone] means that every server was asked and none has it. */
     private class Found(val bytes: ByteArray?, val gone: Boolean)
 
-    /** Looks for a chunk on [first], then on the user's servers and the ones that are being left. */
-    private suspend fun find(ref: ArchiveChunkRef, first: String? = null): Found {
+    private suspend fun isOn(server: String, ref: ArchiveChunkRef): Boolean {
+        val answer = runCatching { app.server(server).chunk(ref.objectIdHex) }.onFailure { if (it is CancellationException) throw it }
+        return (answer.getOrNull()?.let { ref.matches(it) } == true).also { if (it) seenOn(server) += ref.objectIdHex }
+    }
+
+    /** Looks for a chunk on the user's servers and the ones that are being left. */
+    private suspend fun find(ref: ArchiveChunkRef): Found {
         val id = ref.objectIdHex
         val copies = app.bundle.backupCopies
         val sources = (own + copies.keys.filter { it !in own && copies.getValue(it).wipe.not() })
             .sortedByDescending { id in copies[it]?.chunks.orEmpty() }
         var gone = true
-        for (server in (listOfNotNull(first) + sources).distinct()) {
+        for (server in sources) {
             val answer = runCatching { app.server(server).chunk(id) }.onFailure { if (it is CancellationException) throw it }
             val bytes = answer.getOrNull()
             if (bytes != null && ref.matches(bytes)) {
@@ -615,7 +620,11 @@ internal class ArchiveSync(
         try {
             for (ref in wanted) {
                 val id = ref.objectIdHex
-                val bytes = fresh[id] ?: find(ref, first = server.takeIf { id in noted }).let { found ->
+                if (id in noted && id !in fresh && isOn(server, ref)) {
+                    copied += id
+                    continue
+                }
+                val bytes = fresh[id] ?: find(ref).let { found ->
                     if (found.gone) lost += id
                     found.bytes
                 } ?: if (id in lost) continue else throw IOException("A part of the backup can’t be reached")
@@ -738,6 +747,7 @@ internal class ArchiveSync(
         changesWait = false
         memory.newMessagesWait = false
         val found = collectNew()
+        noteUnread(lookedAtAll = !found.hasMore)
         val hidden = app.bundle.hiddenInBackup
         val missing = app.bundle.missingBackupChunks
         val (unread, arrived) = app.bundle.chunksOverLimit.partition { it.objectIdHex in missing }
@@ -864,6 +874,14 @@ internal class ArchiveSync(
         return hasMore
     }
 
+    /** Whether [collectNew] couldn't read something. After one that didn't get to everything, nobody knows if the rest is fine again. */
+    private fun noteUnread(lookedAtAll: Boolean) {
+        val state = app.bundle.appState
+        val before = state.olderMessagesUnreadSinceMs
+        val sinceMs = if (unreadHistory) before.takeIf { it > 0L } ?: time() else if (lookedAtAll) 0L else before
+        if (sinceMs != before) app.commitBundle(app.bundle.copy(appState = state.copy(olderMessagesUnreadSinceMs = sinceMs)))
+    }
+
     private fun List<ArchivedTextMessage>.ids() = map { it.backupId }.toSet()
 
     private class NewMessages(
@@ -895,6 +913,7 @@ internal class ArchiveSync(
         var room = ROUND_BYTES
         var hasMore = false
         var allRead = true
+        val withDamagedPage = HashSet<String>()
 
         fun add(chat: BetaConversation, messages: List<BetaMessage>, cut: Boolean = false) {
             val hidden = bundle.hiddenMessageIds(chat.id)
@@ -934,6 +953,7 @@ internal class ArchiveSync(
             if (messages == null) {
                 allRead = false
                 unreadHistory = true
+                withDamagedPage += chat.id
             } else {
                 val before = changed.size
                 add(chat, messages)
@@ -954,7 +974,9 @@ internal class ArchiveSync(
                 .mapTo(HashSet()) { it.eventIdHex }
             val inState = chat.messages.mapTo(HashSet()) { it.eventIdHex }
             var at = bundle.historyInBackup[chat.id] ?: 0L
-            while (meta.messageCursor - at > IN_STATE_ANYWAY) {
+            // What came later is in the state or in a page, so it was looked at above. Only from a damaged page, the SDK may have it.
+            val upTo = bundle.localHistory[chat.id]?.sdkUpTo?.takeIf { chat.id !in withDamagedPage } ?: (meta.messageCursor - IN_STATE_ANYWAY)
+            while (at < upTo) {
                 if (room <= 0 || reads-- <= 0) {
                     hasMore = true
                     memory.historyFrom = chat.id

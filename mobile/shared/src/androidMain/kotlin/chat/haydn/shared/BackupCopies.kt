@@ -170,7 +170,10 @@ internal fun PersistedBetaBundle.withStoredList(
     val list = backupList
     val mine = pendingBackup?.revision ?: archiveManifestRevision
     // No list at all has the number 0, but there can be one without chunks.
-    if (revision == mine && revision > 0 && stored.ids() == list.ids()) return withListOn(server)
+    if (revision == mine && revision > 0 && stored.ids() == list.ids()) {
+        // It should have them all, so it is asked before anything is uploaded again.
+        return withListOn(server).withBackupCopy(server) { it.copy(unsure = it.unsure + (stored.ids() - it.chunks)) }
+    }
     val known = list.ids() + chunksOverLimit.ids() + backupCopies.values.flatMap { it.chunks + it.unsure }
     val unknown = stored.filter { it.objectIdHex !in known }
     // The restored list and those before it only have chunks that were replaced since, with what the user hid. If it isn't
@@ -249,7 +252,7 @@ internal fun PersistedBetaBundle.withoutMessageBackup(servers: List<String>, now
         backupUnchecked = emptyList(),
         hiddenWhileUnchecked = emptySet(),
         localHistory = localHistory.withPagesToBackUp(),
-        appState = appState.copy(messageBackupEnabled = false, messageBackupKeepsSinceMs = 0L, messageBackupFailsSinceMs = 0L, restoringMessages = false),
+        appState = appState.copy(messageBackupEnabled = false, messageBackupKeepsSinceMs = 0L, messageBackupFailsSinceMs = 0L, olderMessagesUnreadSinceMs = 0L, restoringMessages = false),
     )
 }
 

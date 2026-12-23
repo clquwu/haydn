@@ -1311,6 +1311,15 @@ class HaydnSharedTest {
                 explicitGatewayUrl = "https://op2.haydn.example",
             ),
         )
+        // Without another server, nobody can pass on what is meant for the gateway itself, and the app doesn't claim it.
+        val only = "https://op2.haydn.example"
+        assertTrue(OhttpRoutingPolicy.hasNoWay("$only/v1/health", listOf(only), explicitGatewayUrl = "$only:443/"))
+        assertFalse(OhttpRoutingPolicy.hasNoWay("$only/v1/health", listOf("https://op1.haydn.example"), explicitGatewayUrl = only))
+        assertFalse(OhttpRoutingPolicy.hasNoWay("$only/v1/health", listOf(only), explicitGatewayUrl = ""))
+        fun row(gateway: String) = HaydnAppState(relayUrls = listOf(only), ohttpGatewayUrl = gateway, realCoppiceEncryptionActive = true)
+            .privacyTransparencyRows().first { it.observer == "Servers that deliver your messages" }.visibility
+        assertTrue("sends it nothing" in row(only) && "second server" !in row(only))
+        assertTrue("second server" in row("https://op1.haydn.example"))
     }
 
     @Test

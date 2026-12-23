@@ -521,7 +521,8 @@ data class BetaSpace(
     val agreedHubs: List<String>? = null,
     /**
      * Hubs its owner took off that haven't deleted their copy yet, and since when their messages may be missing elsewhere.
-     * Saved before the first hub is asked, so one that is still listed shows a change that was interrupted.
+     * Saved before the first hub is asked, so one that is still listed shows a change that was interrupted. New hubs are
+     * here too, from before they get their copy until they are in the list.
      */
     val leavingHubs: Map<String, Long> = emptyMap(),
     /** The oldest first. */
@@ -619,7 +620,13 @@ data class BetaSpace(
     /** Goes on with an interrupted change if one of the [answers] of its hubs shows it, and forgets it if none of them [all] does. */
     internal fun afterInterruptedChange(answers: List<SpaceManifestInfo>, all: Boolean): BetaSpace {
         val changed = answers.filter { it.manifestRevision > manifest.manifestRevision }.maxByOrNull { it.manifestRevision }
-            ?.let { copy(manifest = it) }?.takeIf { it.interruptedHubs.size < interruptedHubs.size }
+            ?.let { copy(manifest = it) }
+            // Hubs that were being added are in the list now. They may still lack something.
+            ?.let { next ->
+                val added = leavingHubs.keys.intersect((next.listedHubs - listedHubs.toSet()).toSet())
+                if (added.isEmpty()) next else next.copy(leavingHubs = leavingHubs - added, hubsCopiedAtMs = 0L)
+            }
+            ?.takeIf { it.leavingHubs != leavingHubs || it.interruptedHubs.size < interruptedHubs.size }
         if (changed == null) return if (all) copy(leavingHubs = leavingHubs - interruptedHubs) else this
         val hubs = changed.listedHubs
         return changed.copy(agreedHubs = hubs).let { if (activeHubUrl in hubs) it else it.onHub(hubs.first()) }

@@ -250,7 +250,7 @@ internal fun ServerRow(state: HaydnAppState, list: ServerList?, onSave: suspend 
             isError = outcome?.isFailure == true,
         )
         if (list != null) ListedServers(state.relayUrls, list, enabled = !saving) {
-            val wanted = state.relayUrls + it.address
+            val wanted = (urls + it.address).distinct()
             field.setTextAndPlaceCursorAtEnd(wanted.joinToString(", "))
             save(wanted)
         }

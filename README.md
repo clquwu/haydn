@@ -21,7 +21,7 @@ expect it next to this folder (`../haydn-nodes`), or set `HAYDN_BIN` to the fold
 
 ## Building & Testing the Android UI
 
-Requires **JDK 21** (Android Studio JBR) and Android SDK Platform 37.0:
+Requires **JDK 21** (Android Studio JBR), Android SDK Platform 37.0 and the Coppice SDK (`git submodule update --init`):
 
 ```powershell
 cd mobile

@@ -599,7 +599,7 @@ private fun isValidIpv6Literal(addr: String): Boolean = parseIpv6Groups(addr) !=
  * Coarse fixed-size bucket padding for client-encrypted media blobs (voice notes & files)
  * so relays/Sia operators cannot fingerprint exact attachment lengths.
  * Wire format: `"HMB1"` (4B) || big-endian plaintext length (4B) || plaintext || zero-padding.
- * Legacy unpadded blobs without the `"HMB1"` prefix pass through unchanged on unpad.
+ * Legacy unpadded blobs pass through unchanged on unpad, also when they begin with the same letters.
  */
 object MediaBlobPadding {
     val MAGIC: ByteArray = byteArrayOf(0x48, 0x4D, 0x42, 0x31) // "HMB1"
@@ -638,12 +638,9 @@ object MediaBlobPadding {
                 ((bytes[5].toInt() and 0xFF) shl 16) or
                 ((bytes[6].toInt() and 0xFF) shl 8) or
                 (bytes[7].toInt() and 0xFF)
-            val end = 8 + len
-            require(len >= 0 && end <= bytes.size) { "Malformed padded media blob length" }
-            for (i in end until bytes.size) {
-                require(bytes[i] == 0.toByte()) { "Non-zero media blob padding" }
+            if (len in 0..bytes.size - 8 && (8 + len until bytes.size).all { bytes[it] == 0.toByte() }) {
+                return bytes.copyOfRange(8, 8 + len)
             }
-            return bytes.copyOfRange(8, end)
         }
         return bytes
     }

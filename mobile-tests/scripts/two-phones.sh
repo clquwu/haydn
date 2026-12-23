@@ -176,7 +176,7 @@ reset_apps() {
 }
 
 case "${1:-}" in
-    up) both boot; start_servers; both prepare; "$adb" devices ;;
+    up) both boot; for p in "${ports[@]}"; do is_ours "$p"; done; start_servers; both prepare; "$adb" devices ;;
     boot) both boot; for p in "${ports[@]}"; do is_ours "$p"; unlock "emulator-$p"; done ;;
     servers) start_servers keep ;;
     stop) case "${2:-}" in relay|relay2|space|space2) stop_pid "$2" ;; *) echo "Stop which server?" >&2; exit 2 ;; esac ;;
@@ -186,6 +186,7 @@ case "${1:-}" in
         if [ "$1" = pause ]; then kill -STOP "$(cat "$run/$2.pid")"; else kill -CONT "$(cat "$run/$2.pid")"; fi ;;
     third) boot "$third" "$third_port" 1536; prepare "$third_port" ;;
     reset)
+        for p in "${ports[@]}"; do is_ours "$p"; done
         start_servers; reset_apps ;;
     apps) reset_apps ;;
     down)

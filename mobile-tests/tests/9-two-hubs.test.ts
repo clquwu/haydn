@@ -40,7 +40,8 @@ test('a Space keeps working when its first hub goes down', async ({ phones: { al
   id = await text(alice, /^sp-[0-9a-f]{32}$/).getText();
   const code = await text(alice, /^[0-9a-f]{24}$/).getText();
   await alice.screen.getByLabel('Close sheet').first().tap();
-  await joinSpace(bob, space, `haydn://space/${id}?code=${code}&hub=${encodeURIComponent(hubs[0])}`);
+  // Without the second hub in the link, Bob's phone would ask him before it uses that one.
+  await joinSpace(bob, space, `haydn://space/${id}?code=${code}&hub=${encodeURIComponent(hubs[0])}&hub2=${encodeURIComponent(hubs[1])}`);
   await expect(text(alice, '2 hubs')).toBeVisible();
   await openChannel(alice, 'general');
   await openChannel(bob, 'general');

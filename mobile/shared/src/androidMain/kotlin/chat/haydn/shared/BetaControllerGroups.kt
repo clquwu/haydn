@@ -107,7 +107,15 @@ internal suspend fun AndroidHaydnBetaController.createSmallGroupInternal(
     }
 }
 
+private const val NOBODY_REACHABLE = "No active encrypted member chats are reachable for this group."
+
 /** Before a file is prepared and uploaded for nothing. [sendGroupInnerEvent] checks it again. */
+internal fun AndroidHaydnBetaController.requireGroupForFile(conversationId: String) {
+    requireOpenGroup(conversationId)
+    val group = bundle.smallGroups[conversationId] ?: return
+    require(group.memberAccountIds.any { it != bundle.appState.meAccountIdHex && canGetCopies(it) }) { NOBODY_REACHABLE }
+}
+
 internal fun AndroidHaydnBetaController.requireOpenGroup(conversationId: String) {
     val group = bundle.smallGroups[conversationId] ?: return
     require(!group.ownerLostReadOnly) { "This group is read-only because the group owner’s device is no longer active." }
@@ -150,7 +158,7 @@ internal suspend fun AndroidHaydnBetaController.sendGroupInnerEvent(
     }
     // A call can't wait for members who are still being connected.
     val peerMetas = recipients.mapNotNull { acct -> findActiveDmMetaForAccount(acct) }
-    require(peerMetas.isNotEmpty()) { "No active encrypted member chats are reachable for this group." }
+    require(peerMetas.isNotEmpty()) { NOBODY_REACHABLE }
     val reached = peerMetas.count { dmMeta ->
         val wrapped = HaydnEvent(
             eventIdHex = PlatformCrypto.randomBytes(16).toHexLower(),
@@ -179,8 +187,8 @@ private suspend fun AndroidHaydnBetaController.sendGroupMessage(
     alongside: (PersistedBetaBundle) -> PersistedBetaBundle,
     preview: BetaMessage?,
 ) {
-    val canGetIt = recipients.filter { it !in outOfReach && (findActiveDmMetaForAccount(it) != null || isStillConnecting(it)) }
-    require(canGetIt.isNotEmpty()) { "No active encrypted member chats are reachable for this group." }
+    val canGetIt = recipients.filter { it !in outOfReach && canGetCopies(it) }
+    require(canGetIt.isNotEmpty()) { NOBODY_REACHABLE }
     val waiting = bundle.withWaiting(canGetIt, WaitingGroupEvent(groupIdHex, event.eventIdHex, payloadHex, event.expiresAtMs))
     val next = alongside(
         if (preview == null) waiting

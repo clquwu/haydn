@@ -82,6 +82,7 @@ class BrowserCompanionTest {
         assertEquals("m200", chats.first().messages.last().id)
         assertTrue(chats.all { c -> c.messages.sumOf { it.text.length } <= BrowserCompanion.MAX_CHAT_BYTES })
         val batches = BrowserCompanion.batches(chats)
+        assertEquals(batches.take(2), BrowserCompanion.batches(chats, most = 2))
         assertEquals(chats, batches.flatten())
         for (batch in batches) {
             val bytes = BrowserCompanion.sealUpdate(link, BrowserUpdate(epoch = epoch, n = 1, type = "chats", chats = batch))

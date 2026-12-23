@@ -139,6 +139,15 @@ class SpaceHubsTest {
         assertEquals(mapOf(first to 5L), moved.leavingHubs)
         assertEquals(emptySet(), moved.interruptedHubs)
         assertEquals(saved, moving.afterInterruptedChange(listOf(old, old), all = true))
+        // A new hub that got in keeps its copy. One that didn't has to delete it.
+        val third = "https://three.example"
+        val adding = moving.copy(leavingHubs = mapOf(first to 5L, third to 6L), hubsCopiedAtMs = 7)
+        val added = adding.afterInterruptedChange(listOf(new.copy(activeHubs = listOf(third))), all = false)
+        assertEquals(listOf(third) to setOf(first), added.hubs to added.leavingHubs.keys)
+        assertEquals(0L, added.hubsCopiedAtMs)
+        assertEquals(mapOf(third to 6L), adding.afterInterruptedChange(listOf(old, old), all = true).leavingHubs)
+        val backup = saved.copy(leavingHubs = mapOf(third to 6L))
+        assertEquals(emptyMap(), backup.afterInterruptedChange(listOf(new.copy(activeHubs = old.activeHubs + third)), all = false).leavingHubs)
         // The hub that didn't answer may be the one that knows.
         assertEquals(moving, moving.afterInterruptedChange(listOf(old), all = false))
     }

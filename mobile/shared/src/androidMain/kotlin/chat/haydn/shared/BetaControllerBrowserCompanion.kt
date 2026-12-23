@@ -193,7 +193,9 @@ private suspend fun AndroidHaydnBetaController.answerBrowserLocked(
         upToDate()
         return updates
     }
-    val batches = BrowserCompanion.batches(changed.map { it.first }, order + locked).ifEmpty { listOf(emptyList()) }
+    // One more than goes out now, to know whether something is left.
+    val batches = BrowserCompanion.batches(changed.map { it.first }, order + locked, most = BrowserCompanion.MAX_UPDATES_AT_ONCE + 1)
+        .ifEmpty { listOf(emptyList()) }
     val digests = changed.associate { (chat, digest) -> chat.id to digest }
     for (batch in batches.take(BrowserCompanion.MAX_UPDATES_AT_ONCE)) {
         reply { n ->

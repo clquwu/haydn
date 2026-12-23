@@ -8,6 +8,7 @@ import java.net.URL
 import java.util.Collections
 import java.util.Locale
 import java.util.TimeZone
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.concurrent.thread
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -327,5 +328,90 @@ class SpacesToDeleteTest {
         assertNull(state.spacesNotAgreedTo(null, setOf("a", "b")))
         assertTrue(state.spacesNotAgreedTo(null, setOf("c")) != null)
         assertNull(state.copy(accountDeletion = AccountDeletion(begun = true)).spacesNotAgreedTo(null, setOf("c")))
+    }
+}
+
+class AskingByUsernameTest {
+    private val now = 1_800_000_000_000L
+    private val day = 86_400_000L
+    private fun found(server: String, account: String = "b0") = ExactHandleLookup("bob", account, "", originOperatorUrl = server)
+    private fun PersistedBetaBundle.after(asked: Pair<String, PendingOutgoingHandleRequest>, change: PendingOutgoingHandleRequest.() -> PendingOutgoingHandleRequest) =
+        copy(pendingOutgoingHandles = pendingOutgoingHandles + (asked.first to asked.second.copy(sealedRequestJson = "sealed").change()))
+
+    @Test
+    fun anotherTryIsTheSameRequestToTheSameServer() {
+        val first = PersistedBetaBundle().requestTo("bob", found("https://a.example"), "at four", now)
+        assertEquals("bob", first.first)
+        for (submitted in listOf(true, false)) {
+            val waiting = PersistedBetaBundle().after(first) { copy(submitted = submitted) }
+            // Bob is on both servers, and the first one doesn't answer now.
+            val (key, again) = waiting.requestTo("bob", found("https://b.example"), "at five", now + day)
+            assertEquals(waiting.pendingOutgoingHandles, mapOf(key to again), "the same hello too, because the server may have it")
+        }
+    }
+
+    @Test
+    fun aRequestThatTheServerForgotIsSentAnew() {
+        val first = PersistedBetaBundle().requestTo("bob", found("https://a.example"), "at four", now)
+        val (key, again) = PersistedBetaBundle().after(first) { copy(submitted = true) }.requestTo("bob", found("https://b.example"), "at five", now + 31 * day)
+        assertEquals("bob" to first.second.copy(createdAtMs = now + 31 * day, introText = "at five"), key to again)
+    }
+
+    @Test
+    fun aUsernameThatChangedHandsKeepsBothRequests() {
+        val waiting = PersistedBetaBundle().let { it.after(it.requestTo("bob", found("https://a.example"), "hi", now)) { copy(submitted = true) } }
+        val other = waiting.requestTo("bob", found("https://a.example", account = "c0"), "hello", now)
+        val both = waiting.after(other) { copy(submitted = true) }
+        assertEquals(listOf("b0", "c0"), both.pendingOutgoingHandles.values.map { it.targetAccount })
+        assertEquals(listOf("bob"), both.pendingOutgoingHandles.values.map { it.handle }.distinct())
+        for (account in listOf("b0", "c0")) {
+            assertEquals(both.pendingOutgoingHandles.values.single { it.targetAccount == account }, both.requestTo("bob", found("https://a.example", account), "hi again", now).second)
+        }
+    }
+
+    /** The server never says that a request was turned down. */
+    @Test
+    fun aRequestDoesNotKeepAServerInTheList() {
+        val asked = PersistedBetaBundle(appState = HaydnAppState(relayUrls = listOf("https://a.example", "https://b.example")), handleDiscoveryReconciled = true)
+            .let { it.after(it.requestTo("bob", found("https://a.example"), "hi", now)) { copy(submitted = true) } }
+        assertEquals(emptyList(), asked.usernameWorkOn { it == "https://a.example" })
+        val without = asked.copy(appState = asked.appState.copy(relayUrls = listOf("https://b.example")))
+        assertEquals(setOf("https://a.example"), without.chatServers(), "its answer is still fetched")
+        assertEquals(listOf(CHECKING_USERNAME), asked.copy(handleDiscoveryReconciled = false).usernameWorkOn { it == "https://a.example" })
+    }
+}
+
+class InvitesThatEndTest {
+    @Test
+    fun nobodyWaitsForeverForAServerThatIsGone() {
+        val invite = PendingOutgoingInvite("t", "b0", "Bob", "", "", expiresAtMs = 1_000L)
+        val day = 86_400_000L
+        assertFalse(invite.isExpired(999) || invite.isOver(20 * day))
+        assertTrue(invite.isExpired(1_000) && invite.isOver(31 * day))
+        // Older versions didn't note when it ends.
+        assertFalse(invite.copy(expiresAtMs = 0).run { isExpired(day) || isOver(100 * day) })
+    }
+
+    @Test
+    fun aDeclinedInviteIsNotSharedAgain() {
+        val state = HaydnAppState(activeInviteCode = "a", activeInviteLink = "link")
+        assertEquals(null to null, state.withoutInvite("a").run { activeInviteCode to activeInviteLink })
+        assertEquals(state, state.withoutInvite("b"))
+    }
+}
+
+class OnlyServerIsTheGatewayTest {
+    @Test
+    fun nothingIsSentDirectlyInstead() {
+        val requests = AtomicInteger()
+        localServer().onRequest { socket, _, _ -> requests.incrementAndGet(); socket.reply("200 OK") }.use { server ->
+            fun ask(gateway: String) = runBlocking {
+                val relay = HttpRelayClient(listOf(server.url), ohttpGatewayUrl = gateway)
+                relay.accountStatus(server.url, "aa".repeat(32)) to runCatching { relay.deleteAccount(server.url, "aa".repeat(32)) { "proof" } }.getOrNull()
+            }
+            assertEquals(null to null, ask(server.url))
+            assertEquals(0, requests.get())
+            assertEquals(200 to 200, ask(""))
+        }
     }
 }

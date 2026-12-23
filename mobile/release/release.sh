@@ -138,6 +138,7 @@ echo "Servers in this release: $listed"
 # Without a / at the end, as the app compares them.
 SERVERS=$(printf '%s\n' "${SERVERS:-}" | tr ',' '\n' | sed -e 's/^[[:space:]]*//' -e 's:[/[:space:]]*$::' -e '/^$/d' | paste -s -d , -)
 [ -n "$SERVERS" ] || fail "SERVERS is empty. Name the servers that every phone can ask for updates"
+case $SERVERS in *[[:space:]]*) fail "SERVERS needs a comma between two servers: $SERVERS" ;; esac
 for server in $(printf '%s' "$SERVERS" | tr ',' ' '); do
   case $server in https://?*) ;; *) [ "$type" != release ] || fail "SERVERS names one that isn't with https://: $server" ;; esac
   # The app adds its own path.
