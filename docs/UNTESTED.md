@@ -33,6 +33,9 @@ Already covered on two phones: setup, invites, text, reply, reaction, offline se
 - [x] Slow networks, and networks that drop again and again
 - [ ] Changing between Wi-Fi and mobile data (N)
 - [ ] A disappearing timer reaching a phone that was offline past the deadline (U)
+- [ ] A chat left open without a connection past a message's deadline: the message goes from the screen (U)
+- [ ] Many long messages waiting for somebody who then restores on a new phone: messages to others still go out (U)
+- [ ] Saving a file over an existing one while Haydn is closed: the existing file stays (U)
 
 ## App: calls
 - [x] Mute, speaker, and a short loss of network during a call
@@ -103,6 +106,8 @@ Already covered on two phones: setup, invites, text, reply, reaction, offline se
 - [ ] The app closed while a private vault is being made: there is one group, and the channel uses it (N)
 - [ ] A voice channel that somebody joins after more than ten minutes, through the relay only (U)
 - [ ] Removing a hub while the Space's main hub has a damaged channel, with real servers (U)
+- [ ] Two hubs of a Space failing in a row: what you wrote on the second and third is there once the first is back (U)
+- [ ] Sending a message while a full sync waits for a slow server: it goes out at once (N)
 - [ ] A restored Space whose server is gone: "Try again" and "Remove from this phone" under **Add** (U)
 - [ ] A long chat with a gap in its older messages: the second "Load older messages" button fills it (U)
 - [ ] A copied post without its author's signature says "Not signed by the author" (U, S)

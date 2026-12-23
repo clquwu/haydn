@@ -70,21 +70,30 @@ class WakeWatch(private val ringMs: Long) {
     private val rangInApp = HashMap<String, Long>()
     /** Channels with a call, and until when it rings. A server that doesn't answer for a moment doesn't end it. */
     private val ringing = HashMap<String, Long>()
-    /** Channels whose call was declined, and when. Outlives unlocking, because only then the caller can be told. */
-    private val declined = HashMap<String, Long>()
+    /** A call that began at [beganMs] and was declined at [atMs]. */
+    private class Declined(val beganMs: Long, val atMs: Long) {
+        /**
+         * Whether this is the call that another server tells about. It may have heard of it a little later. Whoever calls
+         * again has ended the first call before.
+         */
+        fun covers(callMs: Long, lastEndMs: Long) = callMs <= if (lastEndMs > beganMs) atMs else atMs + LATER_ELSEWHERE_MS
+    }
+
+    /** By channel. Outlives unlocking, because only then the caller can be told. */
+    private val declined = HashMap<String, Declined>()
 
     /** Stops the calls that ring now. Another call rings again, also on the same channel. */
     @Synchronized
     fun decline(nowMs: Long) {
         for ((place, before) in seen) if (place.second in ringing) before.calls = maxOf(before.calls, before.ringing)
-        for (channel in ringing.keys) declined[channel] = nowMs
+        for ((channel, until) in ringing) declined[channel] = Declined(beganMs = until - ringMs, atMs = nowMs)
         ringing.clear()
     }
 
     /** True once for a call that came over one of [channels] and was declined. The caller gives up after a minute. */
     @Synchronized
     fun takeDeclined(channels: Set<String>, nowMs: Long): Boolean =
-        channels.mapNotNull { declined.remove(it) }.any { nowMs - it < 60_000L }
+        channels.mapNotNull { declined.remove(it) }.any { nowMs - it.atMs < 60_000L }
 
     @Synchronized
     fun rangInApp(channels: Set<String>, nowMs: Long) {
@@ -115,6 +124,8 @@ class WakeWatch(private val ringMs: Long) {
             val times = answer.report.channels[channel] ?: WakeTimes()
             if (times.message > before.messages) message = true
             before.messages = now
+            fun onPhone(serverMs: Long) = nowMs - (now - serverMs)
+            if (declined[channel]?.covers(onPhone(times.call), onPhone(times.callEnd)) == true) before.calls = maxOf(before.calls, times.call)
             if (channel !in onCall && times.call > before.calls && times.call > times.callEnd && now - times.call < ringMs) {
                 // It counts as new until it stops ringing.
                 ringing[channel] = nowMs + ringMs - (now - times.call)
@@ -141,5 +152,6 @@ class WakeWatch(private val ringMs: Long) {
     companion object {
         /** A server only takes this many in one question. */
         const val MOST_CHANNELS = 128
+        private const val LATER_ELSEWHERE_MS = 5_000L
     }
 }

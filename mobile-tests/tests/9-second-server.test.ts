@@ -7,7 +7,7 @@ test.describe.configure({ mode: 'serial' });
 // Both phones use both servers. The invite's server becomes the chat's first one, and the app adds the other.
 const ONE = 8797;
 const TWO = 8798;
-const { start, stop, allow, cutOff, ask, stopAll } = localServers('second');
+const { start, stop, allow, ask, stopAll } = localServers('second');
 const kept = () => [ONE, TWO].map((port) => ask(port, 'SELECT COUNT(*) FROM mirrors')).join(' ');
 
 test.beforeAll(({ phones: { alice, bob } }) => startOver(alice, bob));
@@ -16,10 +16,7 @@ test.beforeAll(async ({ phones: { alice, bob } }) => {
   await start(TWO, ONE);
   for (const phone of [alice, bob]) for (const port of [ONE, TWO]) allow(phone, port);
 });
-test.afterAll(async ({ phones: { alice, bob } }) => {
-  for (const phone of [alice, bob]) for (const port of [ONE, TWO]) cutOff(phone, port);
-  await stopAll();
-});
+test.afterAll(stopAll);
 
 test('a new chat is soon on both servers', async ({ phones: { alice, bob } }) => {
   test.setTimeout(240_000);

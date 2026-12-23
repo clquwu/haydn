@@ -86,17 +86,14 @@ class AppUpdates(
         }
     }
 
-    suspend fun checkNow() = run("Couldn’t check for updates. Try again later.") { check() }
+    suspend fun checkNow() = run(NOT_CHECKED) { check() }
 
     /** Only when the user asks for it: a spare server then sees the IP address of this phone, or of its proxy. */
-    suspend fun askSpareServer() {
+    suspend fun askSpareServer() = run(NOT_CHECKED) {
         spareMayInstall = true
         askingSpare {
-            try {
-                checkServers()
-            } finally {
-                checkNow()
-            }
+            checkServers()
+            check()
         }
     }
 
@@ -283,6 +280,7 @@ class AppUpdates(
     private class NobodyAnswered : IOException()
 
     private companion object {
+        const val NOT_CHECKED = "Couldn’t check for updates. Try again later."
         const val DAY_MS = 24 * 3_600_000L
         const val RELEASE = "release"
         const val CHECKED = "checked_at_ms"

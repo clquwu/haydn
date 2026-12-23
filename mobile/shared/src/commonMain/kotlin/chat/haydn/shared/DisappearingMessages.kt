@@ -58,6 +58,12 @@ internal fun BetaConversation.withoutExpired(nowMs: Long): BetaConversation? {
         .withoutUnread(messages.filter { it.isExpired(nowMs) }.mapTo(HashSet()) { it.eventIdHex })
 }
 
+/** When the next message or quote in it disappears, or [Long.MAX_VALUE]. */
+internal val BetaConversation.nextDeadlineMs: Long
+    get() = messages.minOfOrNull {
+        minOf(it.expiresAtMs ?: Long.MAX_VALUE, it.replyExpiresAtMs.takeIf { _ -> it.replyPreviewText != null } ?: Long.MAX_VALUE)
+    } ?: Long.MAX_VALUE
+
 /** [gone] may also be in an older page of the chat. */
 internal fun BetaConversation.withoutUnread(gone: Set<String>): BetaConversation {
     val unread = unreadIds.filterNot { it in gone }

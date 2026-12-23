@@ -1,10 +1,12 @@
 package chat.haydn.shared
 
+import java.io.IOException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
@@ -34,13 +36,25 @@ internal class BrowserSession {
         if (updates.isEmpty()) return
         sending = scope.launch {
             try {
-                updates.forEach { post(it) }
+                updates.forEach { postPatiently(it, post) }
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
                 failed()
             }
         }
+    }
+
+    /** A server that is full has room again once the browser has read some. Starting over would send everything again. */
+    private suspend fun postPatiently(update: ByteArray, post: suspend (ByteArray) -> Unit) {
+        for (waitMs in listOf(2_000L, 4_000L, 8_000L)) {
+            try {
+                return post(update)
+            } catch (_: IOException) {
+                delay(waitMs)
+            }
+        }
+        post(update)
     }
 
     fun stop() {

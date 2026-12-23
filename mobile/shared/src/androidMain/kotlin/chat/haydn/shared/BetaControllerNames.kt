@@ -79,8 +79,7 @@ internal fun PersistedBetaBundle.withCleanNames(): PersistedBetaBundle {
 internal fun PersistedBetaBundle.withNameInGroups(account: String, newName: String, notice: ((before: String, now: String) -> BetaMessage)? = null): PersistedBetaBundle {
     val groups = smallGroups.mapValues { (_, group) ->
         if (account !in group.memberAccountIds) return@mapValues group
-        val name = if (account == appState.meAccountIdHex) newName
-        else DisplayNamePolicy.distinctFrom(newName, (group.memberDisplayNames - account).values)
+        val name = DisplayNamePolicy.distinctFrom(newName, (group.memberDisplayNames - account).values)
         group.copy(memberDisplayNames = group.memberDisplayNames + (account to name))
     }
     val chats = appState.conversations.map { chat ->

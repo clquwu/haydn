@@ -7,10 +7,13 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.yield
 import kotlinx.serialization.json.Json
 
@@ -139,16 +142,35 @@ class LocalHistoryTest {
         assertTrue(files.size - before <= 1, "${files.size - before} pages")
     }
 
-    /** Fifty of the longest messages stay in each chat. With many such chats, a new message must not write a page every time. */
+    /** No chat is long, but together they are many times what a phone can hold in memory. */
     @Test
-    fun aChatKeepsItsNewestMessagesHoweverLongTheyAre() {
-        val all = (1..99).map { message(it).copy(text = "x".repeat(1_000)) }
-        assertTrue(splitForHistory(all, room = 10).pages.isEmpty())
-        val split = splitForHistory(all + message(100), room = 10)
-        assertEquals(listOf(50), split.pages.map { it.size })
-        assertEquals(50, split.kept.size)
-        val waiting = (all + message(100)).map { if (it.eventIdHex == "m2") it.copy(delivery = BetaDeliveryStatus.QUEUED_OFFLINE) else it } + message(101)
-        assertTrue("m2" in splitForHistory(waiting, room = 10).kept.map { it.eventIdHex })
+    fun manyShortChatsWithLongMessagesDoNotMakeTheStateTooLarge() {
+        val files = mutableMapOf<String, List<BetaMessage>>()
+        fun save(bundle: PersistedBetaBundle) = bundle.withOlderMessagesInPages { chat, messages -> "$chat ${files.size}".also { files[it] = messages } }
+        // As many bytes as there can be in one message.
+        val long = "\u738b".repeat(28 * 1024 / 3)
+        val chats = List(50) { chat -> BetaConversation("$chat", "$chat", "$chat", "$chat", messages = (1..90).map { message(it).copy(text = long) }) }
+        var bundle = save(PersistedBetaBundle(appState = HaydnAppState(conversations = chats)))
+        assertTrue(Json.encodeToString(bundle).encodeToByteArray().size < 20_000_000)
+        for (chat in chats) {
+            val kept = bundle.appState.conversations.first { it.id == chat.id }.messages
+            assertTrue(kept.isNotEmpty())
+            assertEquals(chat.messages, bundle.localHistory[chat.id]?.pages.orEmpty().flatMap { files.getValue(it.file) } + kept)
+        }
+        val before = files.size
+        bundle = save(bundle.copy(appState = bundle.appState.copy(conversations = bundle.appState.conversations.map { it.copy(messages = it.messages + message(91).copy(text = long)) })))
+        assertEquals(before, files.size, "a new message doesn't write a page every time")
+    }
+
+    @Test
+    fun onlyWhatIsSettledMakesRoom() {
+        val all = (1..9).map { message(it).copy(text = "x".repeat(1_000)) }
+        assertEquals(listOf("m9"), splitForHistory(all, room = 10).kept.map { it.eventIdHex }, "the newest always stays")
+        fun kept(second: BetaMessage) = splitForHistory(listOf(all[0], second) + all.drop(2), room = 10).kept.map { it.eventIdHex }
+        val stopped = all[1].copy(delivery = BetaDeliveryStatus.QUARANTINED_REVOKED)
+        assertEquals(listOf("m2", "m9"), kept(all[1].copy(delivery = BetaDeliveryStatus.QUEUED_OFFLINE)))
+        assertEquals(listOf("m2", "m9"), kept(stopped.copy(notSentTo = listOf("bob"))))
+        assertEquals(listOf("m9"), kept(stopped), "nothing changes any more in a stopped chat")
     }
 
     @Test
@@ -342,6 +364,40 @@ class LocalHistoryTest {
         page = listOf(message(1))
         assertEquals(page, read())
         assertTrue(unread.isEmpty())
+    }
+
+    @Test
+    fun aSearchGetsPastRowsThatTheSdkCannotRead() = runBlocking {
+        val unread = mutableSetOf<String>()
+        val broken = 32L until 96L
+        val found = mutableListOf<String>()
+        var incomplete = false
+        suspend fun search(start: Long) = readInSteps(start, 64, { false }, { at, _ ->
+            if (at >= 200) null
+            else sdkStep("dm", at, upTo = 200, unread) {
+                if (at in broken) error("damaged")
+                val rows = (at + 1..minOf(at + SDK_ROWS, 150L)).map { message(it.toInt()) }
+                rows to (rows.lastOrNull()?.createdAtMs ?: at)
+            }.also { incomplete = incomplete || it.incomplete }
+        }) { part -> found += part.map { it.eventIdHex } }
+        assertEquals(32L, search(0), "it is tried once more")
+        assertFalse(incomplete)
+        assertNull(search(32))
+        assertTrue(incomplete)
+        assertEquals(((1..32) + (97..150)).map { "m$it" }, found)
+    }
+
+    @Test
+    fun messagesDisappearFromTheScreenWithoutASync() = runBlocking {
+        val now = PlatformCrypto.nowEpochMillis()
+        val messages = listOf(message(1).copy(expiresAtMs = now + 200), message(2).copy(replyToEventIdHex = "m1", replyPreviewText = "Text 1", replyExpiresAtMs = now + 200),
+            message(3).copy(replyToEventIdHex = "old", replyPreviewText = "Old", replyExpiresAtMs = now + 300), message(4).copy(expiresAtMs = now + 60_000))
+        val state = MutableStateFlow(HaydnAppState(conversations = listOf(BetaConversation("dm", "dm", "Ada", "ada", messages = messages))))
+        val hiding = launch { state.hideExpired() }
+        val shown = withTimeout(10_000) { state.first { app -> app.conversations.single().messages.none { it.replyPreviewText != null } } }
+        hiding.cancel()
+        assertEquals(listOf("m2", "m3", "m4"), shown.conversations.single().messages.map { it.eventIdHex })
+        assertTrue(PlatformCrypto.nowEpochMillis() >= now + 300)
     }
 
     @Test

@@ -62,17 +62,18 @@ internal suspend fun readPasswordBackup(stream: InputStream): String {
 /** Fails with what to tell the user, and leaves no unfinished file behind if it can. [json] is null if Android closed the app meanwhile. */
 internal suspend fun saveBackupDocument(context: Context, uri: Uri, json: String?) {
     var problem = "Backup interrupted. Export again to save a new file."
+    var began = false
     var cancelled: CancellationException? = null
     if (json != null) {
         try {
-            return writeBackupDocument(context, uri, json)
+            return writeBackupDocument(context, uri, json) { began = true }
         } catch (e: CancellationException) {
             cancelled = e
         } catch (_: Exception) {
             problem = "Couldn’t save the file. Try another location."
         }
     }
-    val removed = withContext(NonCancellable + Dispatchers.IO) {
+    val removed = if (!began) removeUnfinishedDocument(context, uri, began = false) else withContext(NonCancellable + Dispatchers.IO) {
         removeUnfinishedBackup({ readBackupDocument(context, uri) }) { DocumentsContract.deleteDocument(context.contentResolver, uri) }
     }
     throw cancelled ?: BackupFileError(if (removed) problem else "$problem An unusable file may still be in the folder.")
@@ -88,11 +89,27 @@ internal suspend fun removeUnfinishedBackup(read: suspend () -> Unit, delete: ()
     false
 }
 
-private suspend fun writeBackupDocument(context: Context, uri: Uri, json: String) = withContext(Dispatchers.IO) {
+/**
+ * After saving to [uri] failed. The user may have chosen to replace a file, and until writing [began] that one is still whole, so
+ * only an empty one is removed. False if an unfinished file may be left.
+ */
+internal suspend fun removeUnfinishedDocument(context: Context, uri: Uri, began: Boolean): Boolean = withContext(NonCancellable + Dispatchers.IO) {
+    removeUnfinishedDocument(began, { context.contentResolver.openInputStream(uri) }) { DocumentsContract.deleteDocument(context.contentResolver, uri) }
+}
+
+internal fun removeUnfinishedDocument(began: Boolean, open: () -> InputStream?, delete: () -> Boolean): Boolean = runCatching {
+    val isOlderFile = !began && (open() ?: throw IOException()).use { it.read() } != -1
+    isOlderFile || delete()
+}.getOrDefault(false)
+
+private suspend fun writeBackupDocument(context: Context, uri: Uri, json: String, onBegin: () -> Unit) = withContext(Dispatchers.IO) {
     context.checkBackupDocument(uri)
     val bytes = json.encodeToByteArray()
     try {
-        context.contentResolver.openOutputStream(uri, "wt")?.use { it.write(bytes) } ?: throw IOException()
+        context.contentResolver.openOutputStream(uri, "wt")?.use {
+            onBegin()
+            it.write(bytes)
+        } ?: throw IOException()
     } finally {
         bytes.fill(0)
     }

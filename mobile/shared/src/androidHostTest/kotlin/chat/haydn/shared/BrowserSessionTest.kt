@@ -56,6 +56,14 @@ class BrowserSessionTest {
         assertEquals(listOf<Byte>(0, 1), sent, "nothing follows what got lost")
         assertEquals(1, failures)
 
+        // Full until the browser has read some of it.
+        sent.clear()
+        var refused = 0
+        send { if (it[0] == 2.toByte() && refused++ < 2) throw IOException("HTTP 429") }
+        advanceUntilIdle()
+        assertEquals(List(8) { it.toByte() }, sent)
+        assertEquals(1, failures, "nothing is sent twice")
+
         // Removed on the phone.
         sent.clear()
         send { delay(1_000) }

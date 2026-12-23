@@ -43,6 +43,10 @@ class NewNameTest {
         assertEquals(listOf<String?>("Bob is now carol (2)"), told.appState.conversations[0].messages.map { it.text })
         assertEquals(emptyList(), told.appState.conversations[1].messages)
         assertEquals(emptyList(), before.withNameInGroups("bob", "Bob", ::notice).appState.conversations[0].messages)
+        val same = before.copy(appState = before.appState.copy(meAccountIdHex = "me")).withNameInGroups("me", "BOB")
+        assertEquals(listOf("BOB (2)", "Bob", "Carol"), same.appState.conversations[0].memberNames, "not even the user's own")
+        assertEquals("BOB (2)", same.smallGroups.getValue("with").memberDisplayNames["me"])
+        assertEquals("BOB", same.smallGroups.getValue("without").memberDisplayNames["me"])
     }
 
     @Test

@@ -35,6 +35,10 @@ class SpaceHubsTest {
         assertFalse(seen.waitsForMain(99 * hour), "the clock was set back")
         // The next outage starts from the beginning.
         assertTrue(seen.onHub(first).onHub(second).waitsForMain(200 * hour))
+        // The outage began when the phone left the main hub, not when it went on to the next one.
+        val outage = space.onHub(second, 7).onHub("https://three.example", 9)
+        assertEquals(7, outage.leftMainAtMs)
+        assertEquals(0, outage.onHub(first).leftMainAtMs)
     }
 
     @Test
@@ -228,7 +232,7 @@ class SpaceHubsTest {
         val gone = message.copy(body = "", deleted = true)
         assertEquals(gone, space.with(both).withAnswer(space, first, gone, onScreen = true).shown())
         // Another hub answered, so its messages have to be loaded. But not if the Space has moved on by itself.
-        assertEquals(space.onHub(second), space.withAnswer(space, second, mine, onScreen = true))
+        assertEquals(space.onHub(second, 0), space.withAnswer(space, second, mine, onScreen = true).copy(leftMainAtMs = 0))
         val moved = space.onHub("https://three.example")
         assertEquals(moved, moved.withAnswer(space, second, mine, onScreen = true))
 
@@ -237,8 +241,10 @@ class SpaceHubsTest {
         assertEquals("Mine", space.withAnswer(space, first, settings(2, "Mine")).name)
         assertEquals("Renamed", renamed.withAnswer(space, first, settings(2, "Mine")).name)
         assertEquals("Mine", renamed.withAnswer(space, first, settings(4, "Mine")).name)
-        assertEquals(space.onHub(second).copy(manifest = settings(2, "Mine")), space.withAnswer(space, second, settings(2, "Mine")))
+        assertEquals(space.onHub(second, 0).copy(manifest = settings(2, "Mine")), space.withAnswer(space, second, settings(2, "Mine")).copy(leftMainAtMs = 0))
         assertEquals(moved, moved.withAnswer(space, second, settings(2, "Mine")))
+        val behind = renamed.withAnswer(renamed, second, settings(2, "Mine"))
+        assertEquals("Renamed" to second, behind.name to behind.activeHubUrl)
     }
 
     @Test

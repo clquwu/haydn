@@ -38,8 +38,7 @@ import java.util.Date
 
 /**
  * Local sendability check (no network I/O) so offline drafts can be durably persisted first (Audit R2-M04 / R8-H02).
- * Excludes permanently archived read-only chats' already-uploaded drafts from the active outbox byte budget,
- * and checks projected aggregate bytes INCLUDING [candidateDraftB64Len].
+ * Checks projected aggregate bytes INCLUDING [candidateDraftB64Len].
  */
 internal fun AndroidHaydnBetaController.ensureConversationLocallySendable(
     conversationId: String,
@@ -63,11 +62,7 @@ internal fun AndroidHaydnBetaController.ensureConversationLocallySendable(
     require(chatDrafts.size < ANDROID_MAX_DRAFTS_PER_CHAT && chatDrafts.size < HaydnConstants.MAX_UNRETIRED_SENDS) {
         HaydnErrorCopy.FULL_QUEUE
     }
-    val archivedIds = bundle.appState.conversations.filter { it.isReadOnlyArchive }.map { it.id }.toSet()
-    val totalActiveOutboxBytes = bundle.outboxDrafts.entries.sumOf { (cid, list) ->
-        if (cid in archivedIds) 0 else list.sumOf { it.eventBytesB64.length }
-    }
-    require(totalActiveOutboxBytes + candidateDraftB64Len <= ANDROID_MAX_OUTBOX_BYTES) {
+    require(totalActiveOutboxBytes() + candidateDraftB64Len <= ANDROID_MAX_OUTBOX_BYTES) {
         HaydnErrorCopy.FULL_QUEUE
     }
     return meta
@@ -123,6 +118,7 @@ internal suspend fun AndroidHaydnBetaController.retireResolvedPrefixIfNeeded(
     )
 }
 
+/** What waits in a stopped chat doesn't count, see [withoutStoppedText]. */
 internal fun AndroidHaydnBetaController.totalActiveOutboxBytes(): Int {
     val archivedIds = bundle.appState.conversations.filter { it.isReadOnlyArchive }.map { it.id }.toSet()
     return bundle.outboxDrafts.entries.sumOf { (cid, list) ->
@@ -322,6 +318,8 @@ internal suspend fun AndroidHaydnBetaController.sendWaiting(
     conversationId: String,
     only: Long? = null,
     after: Long? = null,
+    /** False if [saveOutcomes] follows later. Any other save includes them too. */
+    saveNow: Boolean = true,
     onMore: (Long) -> Unit = {},
 ): Boolean {
     var anySent = false
@@ -345,7 +343,7 @@ internal suspend fun AndroidHaydnBetaController.sendWaiting(
         val shown = bundle.withWaitingShown(conversationId)
         if (shown != bundle) commitBundle(shown)
     }
-    saveOutcomes()
+    if (saveNow) saveOutcomes()
     goOnAfter?.let(onMore)
     return anySent
 }
@@ -408,6 +406,8 @@ internal suspend fun AndroidHaydnBetaController.enqueueAndTransmitControlEvent(
     event: HaydnEvent,
     /** Otherwise it waits for [reconcileOutboxDrafts]. */
     now: Boolean = true,
+    /** See [sendWaiting]. */
+    saveNow: Boolean = true,
     /** Saved in the same step that puts the event into the outbox. */
     alongside: (PersistedBetaBundle) -> PersistedBetaBundle = { it },
 ): BetaDeliveryStatus {
@@ -437,7 +437,7 @@ internal suspend fun AndroidHaydnBetaController.enqueueAndTransmitControlEvent(
         ),
     )
     if (now && nextMeta.enrollmentComplete && !isConversationFenced(freshMeta.groupIdHex)) {
-        sendWaiting(freshMeta.groupIdHex, only = seq.takeIf { event.isForCall })
+        sendWaiting(freshMeta.groupIdHex, only = seq.takeIf { event.isForCall }, saveNow = saveNow)
         val delivery = when (bundle.outboxDrafts[freshMeta.groupIdHex]?.firstOrNull { it.sequence == seq }?.status) {
             "uploaded" -> BetaDeliveryStatus.SENT_TO_RELAY
             "quarantined" -> BetaDeliveryStatus.QUARANTINED_REVOKED
@@ -1173,7 +1173,7 @@ internal fun AndroidHaydnBetaController.keepOutcome(next: PersistedBetaBundle, s
 }
 
 /** Saves what [keepOutcome] left for later. */
-private fun AndroidHaydnBetaController.saveOutcomes() {
+internal fun AndroidHaydnBetaController.saveOutcomes() {
     if (lateSaves.isDue) commitBundle(bundle)
 }
 

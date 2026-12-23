@@ -1,5 +1,11 @@
 package chat.haydn.shared
 
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.withContext
 import org.coppice.client.CoppiceEndpoint
 import org.json.JSONObject
 
@@ -147,6 +153,17 @@ internal suspend fun AndroidHaydnBetaController.purgeExpiredMessagesLocked(nowMs
     }
 }
 
+/** While the app is in front. The next sync deletes for good what this hides, but it can hang on a slow connection. */
+suspend fun AndroidHaydnBetaController.hideExpiredMessages() = withContext(Dispatchers.Default) { _state.hideExpired() }
+
+internal suspend fun MutableStateFlow<HaydnAppState>.hideExpired() = collectLatest { shown ->
+    val deadline = shown.conversations.minOfOrNull { it.nextDeadlineMs } ?: Long.MAX_VALUE
+    if (deadline == Long.MAX_VALUE) return@collectLatest
+    while (PlatformCrypto.nowEpochMillis() < deadline) delay(deadline - PlatformCrypto.nowEpochMillis())
+    val nowMs = PlatformCrypto.nowEpochMillis()
+    update { state -> state.copy(conversations = state.conversations.map { it.withoutExpired(nowMs) ?: it }) }
+}
+
 private fun <T> AndroidHaydnBetaController.withEndpointOffline(meta: ConversationCryptoMeta, block: (CoppiceEndpoint) -> T): T {
     val epNs = endpointNs(meta.groupIdHex, meta.endpointAttempt)
     val offline = makeEndpointTransport(meta, relayClient(), allowEgress = false, ownerSession = null)
@@ -170,6 +187,13 @@ private fun AndroidHaydnBetaController.stopDisappearedSends(nowMs: Long) {
 internal val PersistedOutboxDraft.isWaiting: Boolean get() = status == "queued" || status == "prepared"
 
 internal fun PersistedOutboxDraft.disappearedWaiting(nowMs: Long): Boolean = isWaiting && expiresAtMs != null && expiresAtMs <= nowMs
+
+/** A stopped chat never sends anything again, so what waited in it must not take up the room of others. Its messages stay as not sent. */
+internal fun PersistedBetaBundle.withoutStoppedText(): PersistedBetaBundle {
+    val stopped = outboxDrafts.filter { (chat, drafts) -> conversationMeta[chat]?.egressFenced == true && drafts.any { it.eventBytesB64.isNotEmpty() } }
+    if (stopped.isEmpty()) return this
+    return copy(outboxDrafts = outboxDrafts + stopped.mapValues { (_, drafts) -> drafts.map { it.copy(eventBytesB64 = "") } })
+}
 
 /** Their numbers are never used again, and the SDK forgets them together with the ones after them. */
 internal fun PersistedBetaBundle.withoutSends(conversationId: String, stopped: List<PersistedOutboxDraft>): PersistedBetaBundle {

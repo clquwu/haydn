@@ -533,6 +533,8 @@ data class BetaSpace(
     val ownerProof: String = "",
     /** When the main hub was first seen to answer again without the posts from the meantime. 0 if it wasn't. */
     val mainBackSinceMs: Long = 0L,
+    /** Since when this phone uses other hubs than the main one. 0 if it does, or if nobody noted it. */
+    val leftMainAtMs: Long = 0L,
 ) {
     val id: String get() = manifest.spaceId
     /** All hubs in the Space's settings, the one everyone should use first. */
@@ -600,7 +602,7 @@ data class BetaSpace(
     internal fun waitsForMain(nowMs: Long): Boolean = mainBackSinceMs == 0L || nowMs - mainBackSinceMs in 0..<SpaceCopy.WAIT_FOR_MAIN_MS
 
     /** Each hub numbers messages itself, so after moving to another one the messages have to be loaded again. */
-    internal fun onHub(hubUrl: String): BetaSpace =
+    internal fun onHub(hubUrl: String, nowMs: Long = PlatformCrypto.nowEpochMillis()): BetaSpace =
         if (activeHubUrl.isBlank() || activeHubUrl == hubUrl) copy(activeHubUrl = hubUrl)
         else copy(
             activeHubUrl = hubUrl,
@@ -608,6 +610,11 @@ data class BetaSpace(
             seenSeqByChannel = emptyMap(),
             seenChangeByChannel = emptyMap(),
             mainBackSinceMs = 0L,
+            leftMainAtMs = when (listedHubs.firstOrNull()) {
+                hubUrl -> 0L
+                activeHubUrl -> nowMs
+                else -> leftMainAtMs
+            },
             readUntilMsByChannel = readUntilMsByChannel + messagesByChannel.mapNotNull { (id, list) ->
                 val seen = seenSeqByChannel[id] ?: 0L
                 list.filter { it.seq <= seen }.maxOfOrNull { it.createdAtMs }?.let { id to it }
@@ -696,10 +703,11 @@ data class BetaSpace(
     }
 
     /** With the settings that [hub] answered, unless newer ones came since this Space was [asked] about. */
-    internal fun withAnswer(asked: BetaSpace, hub: String, manifest: SpaceManifestInfo): BetaSpace = when {
-        activeHubUrl == hub -> if (manifest.manifestRevision < this.manifest.manifestRevision) this else copy(manifest = manifest)
-        activeHubUrl == asked.activeHubUrl -> copy(manifest = manifest).onHub(hub)
-        else -> this
+    internal fun withAnswer(asked: BetaSpace, hub: String, manifest: SpaceManifestInfo): BetaSpace {
+        if (activeHubUrl != hub && activeHubUrl != asked.activeHubUrl) return this
+        // A backup hub can be behind.
+        val newest = if (manifest.manifestRevision < this.manifest.manifestRevision) this else copy(manifest = manifest)
+        return newest.onHub(hub)
     }
 
     val name: String get() = manifest.name

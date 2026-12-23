@@ -26,7 +26,7 @@
 
 Servers keep encrypted backups of all this for about 8 days, and of message backups a day longer. If no newer backup could be made, the last one stays. Before an update or a restore, a server also keeps a copy of its data on its own disk for up to 7 days. Unused files can move to Sia, a storage network of many independent hosts. They are encrypted before they leave your phone.
 
-**Servers don't keep a log of requests or IP addresses.** While a request is being answered, a server has to know the address it came from. Its firewall also counts new connections per address for a short time, to stop attacks. The server also counts open downloads, waiting questions, new accounts and linking attempts per address, only in memory.
+**Servers don't keep a log of requests or IP addresses.** While a request is being answered, a server has to know the address it came from. Its firewall also counts new connections per address for a short time, to stop attacks. The server also counts open downloads, waiting questions, new accounts, GIF requests and linking attempts per address, only in memory.
 
 ## Your IP address
 
@@ -82,6 +82,8 @@ Haydn doesn't use Google's notification service. The app asks its servers itself
 ## On your phone
 
 Messages and keys are stored encrypted, and Android leaves them out of its cloud backups. A voice note that you haven't sent yet is an ordinary file in Haydn's own storage, which other apps can't open. It stays there while Haydn is locked, and goes when you send or delete it or when the app starts again. The 24 recovery words open your account, so whoever has them has everything in it. We can't restore them.
+
+**Disappearing messages** are deleted by each phone itself, by its own clock. A phone that is off, or has closed Haydn, still has them until Haydn runs again.
 
 ## What we can't do yet
 

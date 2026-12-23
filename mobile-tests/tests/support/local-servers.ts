@@ -65,8 +65,10 @@ export function localServers(name: string) {
       clearInterval(keepRoutes);
       for (const [phone, ports] of routes) for (const port of ports) try { adb(phone, 'reverse', '--remove', `tcp:${port}`); } catch { /* Gone already. */ }
       routes.clear();
-      for (const port of [...running.keys()]) await stop(port);
+      // Those of the next test need these ports, so one that hangs must not keep the others.
+      const stopped = await Promise.allSettled([...running.keys()].map(stop));
       if (folder) rmSync(folder, { recursive: true, force: true });
+      for (const one of stopped) if (one.status === 'rejected') throw one.reason;
     },
   };
 }

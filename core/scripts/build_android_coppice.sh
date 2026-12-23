@@ -18,7 +18,7 @@ esac
 export ANDROID_HOME="${ANDROID_HOME:-$default_sdk}"
 ndk_root="${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}"
 if [ -z "$ndk_root" ]; then
-    ndk_root="$(find "$ANDROID_HOME/ndk" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | sort -V | tail -1)"
+    ndk_root="$(find "$ANDROID_HOME/ndk" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | sort -V | tail -1 || true)"
 fi
 [ -n "$ndk_root" ] || { echo "No Android NDK found under $ANDROID_HOME/ndk" >&2; exit 1; }
 

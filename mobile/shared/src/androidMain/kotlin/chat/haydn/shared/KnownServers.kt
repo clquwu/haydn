@@ -3,6 +3,8 @@ package chat.haydn.shared
 import android.content.Context
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.Serializable
 import java.util.Base64
 
@@ -16,6 +18,8 @@ class KnownServers(context: Context, private val controller: AndroidHaydnBetaCon
 ) {
     private val saved = context.applicationContext.getSharedPreferences("haydn_server_list", Context.MODE_PRIVATE)
     private val _list: MutableStateFlow<ServerList?>
+    /** Two checks can get different lists, and the older one must not come last. */
+    private val checking = Mutex()
     val list: StateFlow<ServerList?> get() = _list
 
     init {
@@ -34,13 +38,13 @@ class KnownServers(context: Context, private val controller: AndroidHaydnBetaCon
         if (System.currentTimeMillis() - saved.getLong(CHECKED, 0) !in 0..DAY_MS) checkNow()
     }
 
-    suspend fun checkNow() {
+    suspend fun checkNow() = checking.withLock {
         val servers = (controller.state.value.relayUrls + spareServers).map { it.trim().trimEnd('/') }.distinct()
         // Only a list with our signatures counts as an answer. Otherwise the next check doesn't wait a day.
         val (list, text) = controller.releaseFileFromEach(servers, "servers.json")
-            .mapNotNull { text -> verified(text)?.let { it to text } }.maxByOrNull { it.first.version } ?: return
+            .mapNotNull { text -> verified(text)?.let { it to text } }.maxByOrNull { it.first.version } ?: return@withLock
         saved.edit().putLong(CHECKED, System.currentTimeMillis()).apply()
-        if (list.version <= (_list.value?.version ?: 0)) return
+        if (list.version <= (_list.value?.version ?: 0)) return@withLock
         saved.edit().putString(LIST, text).apply()
         _list.value = list
         controller.useServerList(list)

@@ -14,7 +14,6 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
-import android.provider.DocumentsContract
 import android.provider.OpenableColumns
 import android.view.WindowManager
 import android.widget.Toast
@@ -99,6 +98,7 @@ import chat.haydn.shared.ChatInput
 import chat.haydn.shared.HandlePolicy
 import chat.haydn.shared.decodePhoto
 import chat.haydn.shared.heifToJpeg
+import chat.haydn.shared.hideExpiredMessages
 import chat.haydn.shared.isHeif
 import chat.haydn.shared.photoThatFits
 import chat.haydn.shared.HaydnBetaController
@@ -947,13 +947,9 @@ private fun HaydnBetaApp(
         if (uri == null) return@rememberLauncherForActivityResult
         val locked = session.requiresUnlock(controller.state.value)
         if (convoId == null || msgId == null || locked) {
-            // Audit Codex R11-L05 / R12-L02: if Activity state lost (convoId, msgId) while SAF created a placeholder URI,
-            // clean up the empty SAF destination immediately and inform user if deletion failed!
             // The lock screen ends `scope`.
             activity.lifecycleScope.launch {
-                val cleaned = withContext(NonCancellable + Dispatchers.IO) {
-                    runCatching { DocumentsContract.deleteDocument(context.contentResolver, uri) }.getOrDefault(false)
-                }
+                val cleaned = removeUnfinishedDocument(context, uri, began = false)
                 val suffix = if (cleaned) "" else " An empty file may still be in the folder."
                 val why = if (locked) "Haydn was locked meanwhile, so the file wasn’t saved." else "Couldn’t finish saving."
                 Toast.makeText(context, "$why Tap “Save file” again.$suffix", Toast.LENGTH_LONG).show()
@@ -963,6 +959,7 @@ private fun HaydnBetaApp(
         // Goes on when the phone is turned. The activity is another one then.
         val app = context.applicationContext
         activity.keyBackupExport.viewModelScope.launch {
+            var began = false
             var exportSucceeded = false
             var cleanedAlready = false
             try {
@@ -994,6 +991,7 @@ private fun HaydnBetaApp(
                     val writeRes = runCatching {
                         withContext(Dispatchers.IO) {
                             app.contentResolver.openOutputStream(uri, "wt")?.use { out ->
+                                began = true
                                 out.write(decrypted)
                                 out.flush()
                             } ?: error("Could not open output destination")
@@ -1004,9 +1002,7 @@ private fun HaydnBetaApp(
                         exportSucceeded = true
                         Toast.makeText(app, "Saved \"$fileName\"", Toast.LENGTH_SHORT).show()
                     } else {
-                        val cleaned = withContext(NonCancellable + Dispatchers.IO) {
-                            runCatching { DocumentsContract.deleteDocument(app.contentResolver, uri) }.getOrDefault(false)
-                        }
+                        val cleaned = removeUnfinishedDocument(app, uri, began)
                         cleanedAlready = true
                         val cleanupNote = if (cleaned) "" else " An incomplete file may still be in the folder."
                         Toast.makeText(
@@ -1016,9 +1012,7 @@ private fun HaydnBetaApp(
                         ).show()
                     }
                 }.onFailure { err ->
-                    val cleaned = withContext(NonCancellable + Dispatchers.IO) {
-                        runCatching { DocumentsContract.deleteDocument(app.contentResolver, uri) }.getOrDefault(false)
-                    }
+                    val cleaned = removeUnfinishedDocument(app, uri, began)
                     cleanedAlready = true
                     val cleanupNote = if (cleaned) "" else " An empty file may still be in the folder."
                     Toast.makeText(
@@ -1028,11 +1022,7 @@ private fun HaydnBetaApp(
                     ).show()
                 }
             } finally {
-                if (!exportSucceeded && !cleanedAlready) {
-                    withContext(NonCancellable + Dispatchers.IO) {
-                        runCatching { DocumentsContract.deleteDocument(app.contentResolver, uri) }
-                    }
-                }
+                if (!exportSucceeded && !cleanedAlready) removeUnfinishedDocument(app, uri, began)
             }
         }
     }
@@ -1270,6 +1260,10 @@ private fun HaydnBetaApp(
             controller.activeCall.first { it.phase == CallPhase.INCOMING_RINGING && (callId.isEmpty() || it.callIdHex == callId) }
         }
         if (onConsumeAnsweredCall() && call != null) requestCall(CallAction.Answer(call.callIdHex, call.videoEnabled))
+    }
+
+    LaunchedEffect(lifecycleOwner) {
+        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) { controller.hideExpiredMessages() }
     }
 
     // Audit R8-M14: run foreground polling STRICTLY inside Lifecycle.State.RESUMED so stopped/backgrounded
@@ -1782,7 +1776,13 @@ private fun HaydnBetaApp(
                                             {
                                                 pendingFileSaveConvoId = activeThreadConvo.id
                                                 pendingFileSaveMsgId = id
-                                                saveFileLauncher.launch(name)
+                                                try {
+                                                    saveFileLauncher.launch(name)
+                                                } catch (_: ActivityNotFoundException) {
+                                                    pendingFileSaveConvoId = null
+                                                    pendingFileSaveMsgId = null
+                                                    Toast.makeText(context, "Couldn’t open the picker.", Toast.LENGTH_SHORT).show()
+                                                }
                                             }
                                         },
                                         onHide = {

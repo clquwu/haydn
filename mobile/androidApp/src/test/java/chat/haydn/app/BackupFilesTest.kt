@@ -2,6 +2,7 @@ package chat.haydn.app
 
 import chat.haydn.shared.HaydnKeyBackup
 import chat.haydn.shared.MessageBackupResult
+import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import java.io.ByteArrayInputStream
 import java.io.IOException
 import kotlinx.coroutines.CancellationException
@@ -79,6 +80,34 @@ class BackupFilesTest {
         assertFalse(removeUnfinishedBackup({ throw IOException() }) { deleted++; true })
         assertEquals(2, deleted)
         assertFalse(removeUnfinishedBackup({ readPasswordBackup("".byteInputStream()) }) { throw SecurityException() })
+    }
+
+    @Test
+    fun aFileThatWasThereBeforeStaysUntilItIsWrittenTo() {
+        var deleted = 0
+        fun leftover(began: Boolean, content: String) = removeUnfinishedDocument(began, { content.byteInputStream() }) { deleted++; true }
+        assertTrue("nothing of ours is left", leftover(began = false, content = "an older file"))
+        assertEquals(0, deleted)
+        assertTrue(leftover(began = false, content = ""))
+        assertTrue(leftover(began = true, content = "half of the new"))
+        assertEquals(2, deleted)
+        // Nobody knows what is in it.
+        assertFalse(removeUnfinishedDocument(false, { throw SecurityException() }) { deleted++; true })
+        assertFalse(removeUnfinishedDocument(false, { null }) { deleted++; true })
+        assertEquals(2, deleted)
+    }
+
+    @Test
+    fun theNextBackupReplacesOnlyWhatTheLastOneFilledIn() {
+        val servers = ImportedField("https://default.example")
+        fun after(value: String?) = servers.run { fill(value); state.text.toString() }
+        assertEquals("https://a.example", after("https://a.example"))
+        assertEquals("https://b.example", after("https://b.example"))
+        assertEquals("a backup without servers, or none any more", "https://default.example", after(null))
+        after("https://a.example")
+        servers.state.setTextAndPlaceCursorAtEnd("https://mine.example")
+        assertEquals("https://mine.example", after("https://b.example"))
+        assertEquals("https://mine.example", after(null))
     }
 
     @Test

@@ -74,6 +74,7 @@ start_servers() { # [keep]
             --no-tls --log-file=stdout --pidfile="$run/turnserver.pid" >"$run/turn.log" 2>&1 & echo $! >"$run/turn.pid"
         # The relay checks the TURN server once at startup and then only every 30 seconds.
         for _ in $(seq 1 50); do nc -z 127.0.0.1 3478 2>/dev/null && break; sleep 0.1; done
+        nc -z 127.0.0.1 3478 2>/dev/null || { echo "The TURN server didn't start, so calls would not connect. See $run/turn.log" >&2; exit 1; }
     else
         echo "No turnserver found, so calls will not connect. Install it with: brew install coturn" >&2
     fi

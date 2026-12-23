@@ -390,14 +390,14 @@ internal fun PersistedBetaBundle.requestTo(name: String, found: ExactHandleLooku
     val another = "$name ${found.accountId}"
     val key = listOf(name, another).firstOrNull { pendingOutgoingHandles[it]?.targetAccount == found.accountId }
     val before = pendingOutgoingHandles[key]
-    // After that, the server only knows it if it was accepted.
+    // After that, the server only knows it if it was accepted, and may be gone itself.
     val first = before?.takeIf { nowMs - it.createdAtMs <= SEND_REQUEST_FOR_MS }
     return (key ?: if (name in pendingOutgoingHandles) another else name) to PendingOutgoingHandleRequest(
         handle = name.substringBefore('@'),
         targetAccount = found.accountId,
         targetDisplayName = "@$name",
         requestId = before?.requestId?.takeIf { Regex("^[0-9a-f]{64}$").matches(it) } ?: PlatformCrypto.randomBytes(32).toHexLower(),
-        originOperatorUrl = before?.originOperatorUrl?.ifEmpty { null } ?: found.originOperatorUrl,
+        originOperatorUrl = first?.originOperatorUrl?.ifEmpty { null } ?: found.originOperatorUrl,
         createdAtMs = first?.createdAtMs ?: nowMs,
         introText = first?.introText?.ifEmpty { null } ?: hello,
         sealedRequestJson = first?.sealedRequestJson.orEmpty(),

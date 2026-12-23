@@ -7,7 +7,7 @@ test.describe.configure({ mode: 'serial' });
 // Alice uses both servers, Bob only one. Alice's app wants the chat on both, but only Bob decides whom his phone contacts.
 const ONE = 8797;
 const TWO = 8798;
-const { start, stop, allow, cutOff, ask, stopAll } = localServers('asked');
+const { start, stop, allow, ask, stopAll } = localServers('asked');
 /** New chats are spread over Alice's servers. Bob uses the one that her invite names. */
 let [shared, hers] = [ONE, TWO];
 const bobIsOn = (port: number) => ask(port, 'SELECT COUNT(DISTINCT account_id) FROM account_statements');
@@ -18,10 +18,7 @@ test.beforeAll(async ({ phones: { alice, bob } }) => {
   await start(TWO, ONE);
   for (const phone of [alice, bob]) for (const port of [ONE, TWO]) allow(phone, port);
 });
-test.afterAll(async ({ phones: { alice, bob } }) => {
-  for (const phone of [alice, bob]) for (const port of [ONE, TWO]) cutOff(phone, port);
-  await stopAll();
-});
+test.afterAll(stopAll);
 
 test('a phone asks before it uses a server that somebody else chose', async ({ phones: { alice, bob } }) => {
   test.setTimeout(240_000);

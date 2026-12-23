@@ -29,11 +29,7 @@ test.beforeAll(async ({ phones: { alice, bob } }) => {
   for (const phone of [alice, bob]) for (const port of [TARGET, FORWARDER]) allow(phone, port);
 });
 
-test.afterAll(async ({ phones: { alice, bob } }) => {
-  // Only these two: the test tool may use others.
-  for (const phone of [alice, bob]) for (const port of [TARGET, FORWARDER]) cutOff(phone, port);
-  await stopAll();
-});
+test.afterAll(stopAll);
 
 test('everything works on phones that can only reach the forwarding server', async ({ phones: { alice, bob } }) => {
   test.setTimeout(240_000);

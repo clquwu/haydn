@@ -5,12 +5,10 @@ import { address, localServers } from './support/local-servers';
 // Needs Alice from 7-account.test.ts, whose account has had more than one phone: a new server only takes an account with its
 // whole history, and here the only server that had it is gone. Her chats don't come along, so nothing that needs them can follow.
 const NEW = 8797;
-const { start, allow, ask, cutOff, stopAll } = localServers('new');
+const { start, allow, ask, stopAll } = localServers('new');
 
-test.afterAll(async ({ phones: { alice } }) => {
-  servers('resume', 'relay');
-  cutOff(alice, NEW);
-  await stopAll();
+test.afterAll(async () => {
+  try { servers('resume', 'relay'); } finally { await stopAll(); }
 });
 
 test('an account moves to a new server after its only one is gone', async ({ phones: { alice } }) => {

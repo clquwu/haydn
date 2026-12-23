@@ -354,7 +354,13 @@ class AskingByUsernameTest {
     fun aRequestThatTheServerForgotIsSentAnew() {
         val first = PersistedBetaBundle().requestTo("bob", found("https://a.example"), "at four", now)
         val (key, again) = PersistedBetaBundle().after(first) { copy(submitted = true) }.requestTo("bob", found("https://b.example"), "at five", now + 31 * day)
-        assertEquals("bob" to first.second.copy(createdAtMs = now + 31 * day, introText = "at five"), key to again)
+        assertEquals("bob" to first.second.copy(createdAtMs = now + 31 * day, introText = "at five", originOperatorUrl = "https://b.example"), key to again)
+    }
+
+    @Test
+    fun onlyNewRequestsOfOneKindAreAlerted() {
+        val waiting = listOf("inv|seen", "inv|gone", "hreq|a", "msg|x|m")
+        assertEquals(listOf("inv|seen", "hreq|a", "msg|x|m", "inv|new"), waiting.withRequests("inv|", listOf("seen", "new", "known"), setOf("seen", "gone", "known")))
     }
 
     @Test

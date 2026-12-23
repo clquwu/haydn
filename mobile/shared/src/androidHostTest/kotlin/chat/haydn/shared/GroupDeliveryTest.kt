@@ -230,6 +230,26 @@ class GroupDeliveryTest {
         assertEquals(listOf("", "", "text", "text", "text"), drafts.withoutExpiredText(10).getValue("c").map { it.eventBytesB64 })
     }
 
+    /** Otherwise nothing could be sent to anybody once a contact with many waiting messages has a new phone. */
+    @Test
+    fun aStoppedChatTakesNoRoomInTheOutbox() {
+        fun drafts(status: String) = (1L..3L).map { PersistedOutboxDraft(it, "e$it", "text", if (it == 1L) "uploaded" else status) }
+        fun meta(id: String, stopped: Boolean) = ConversationCryptoMeta(id, true, "", "", id, egressFenced = stopped)
+        val chat = BetaConversation("bob", "bob", "Bob", "bob", messages = listOf(
+            BetaMessage("e2", fromMe = true, senderName = null, text = "Hi", createdAtMs = 1, timeLabel = "", delivery = BetaDeliveryStatus.QUARANTINED_REVOKED),
+        ))
+        val state = PersistedBetaBundle(
+            conversationMeta = mapOf("bob" to meta("bob", stopped = true), "carol" to meta("carol", stopped = false)),
+            outboxDrafts = mapOf("bob" to drafts("quarantined"), "carol" to drafts("queued")),
+            appState = HaydnAppState(conversations = listOf(chat)),
+        )
+        val next = state.withoutStoppedText()
+        assertEquals(drafts("quarantined").map { it.copy(eventBytesB64 = "") }, next.outboxDrafts["bob"])
+        assertEquals(drafts("queued"), next.outboxDrafts["carol"])
+        assertEquals(state.appState, next.appState, "the user still sees what wasn't sent")
+        assertEquals(next, next.withoutStoppedText())
+    }
+
     @Test
     fun whatDisappearedBeforeItWasSentLeavesTheOutbox() {
         fun draft(n: Long, status: String, expires: Long?) = PersistedOutboxDraft(n, "e$n", "text", status, expiresAtMs = expires)

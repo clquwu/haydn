@@ -171,8 +171,11 @@ class SpaceCopiesTest {
         assertEquals(true, give())
         assertEquals(setOf("a"), new.messages.keys.toSet())
 
-        // The main hub refused the new list, so the copy says that the Space is only there.
+        // The main hub refused the new list, so the copy says that the Space is only there. Until every hub has said so, it
+        // may also have accepted it.
         new.listed = listOf(main.url)
+        assertTrue(runCatching { client.clearOut(new.url, main.url, "me", "s", listOf(main.url), 0L, isSettled = false) }.isFailure)
+        assertEquals(listOf(main.url), new.listed)
         assertTrue(client.clearOut(new.url, main.url, "me", "s", listOf(main.url), 0L))
         assertTrue(new.erased)
 
@@ -276,10 +279,11 @@ class SpaceCopiesTest {
         val before = post("before", "me", 1)
         val main = Posts(before)
         val backup = Posts(before, post("bobs", "bob", 2, "Mine"), post("hers", "ann", 3), post("gone", "ann", 4).copy(deleted = true))
-        val client = HttpSpaceClient(tokensByHub = ConcurrentHashMap(listOf(main, backup).associate { "${it.url}|bob" to ("token" to Long.MAX_VALUE) }))
+        val tokens = ConcurrentHashMap(listOf(main, backup).associate { "${it.url}|bob" to ("token" to Long.MAX_VALUE) })
+        val client = HttpSpaceClient(tokensByHub = tokens)
         val channels = listOf(SpaceChannelInfo("general", "General", privacyTier = SpaceChannelPrivacyTier.MEMBERS_ONLY))
         val away = BetaSpace(space.copy(channels = channels, activeHubs = listOf(main.url, backup.url)), activeHubUrl = backup.url)
-        suspend fun mayGoBack() = client.bringPostsTo(main.url, away, "bob", now)
+        suspend fun mayGoBack(from: BetaSpace = away, wholeOutage: Boolean = true) = client.bringPostsTo(main.url, from, "bob", now, wholeOutage) == true
 
         // Nobody has brought Ann's post yet. Bob's own one goes there from his phone, once.
         assertFalse(mayGoBack())
@@ -313,6 +317,21 @@ class SpaceCopiesTest {
         main.posts += anns.mapIndexed { i, it -> it.copy(seq = 1L + i) }
         assertTrue(mayGoBack())
         assertEquals(500, main.posts.map { it.eventId }.toSet().size)
+
+        // Bob's own post is behind many that others have brought, and one is on the hub he used before that one failed too.
+        val earlier = Posts(post("on the earlier one", "bob", 1))
+        backup.posts.clear()
+        backup.posts += listOf(post("own", "bob", 1)) + List(400) { post("ann$it", "ann", 2L + it) }
+        main.posts.clear()
+        main.posts += List(400) { post("ann$it", "ann", 2L + it).copy(seq = 1L + it) }
+        val twice = away.copy(manifest = away.manifest.copy(activeHubs = listOf(main.url, earlier.url, backup.url)), leftMainAtMs = now)
+        tokens["${earlier.url}|bob"] = "token" to Long.MAX_VALUE
+        assertTrue(mayGoBack(twice, wholeOutage = false))
+        assertEquals(400, main.posts.size)
+        assertTrue(mayGoBack(twice))
+        assertEquals(setOf("own", "on the earlier one"), main.posts.filter { it.authorAccountHex == "bob" }.map { it.eventId }.toSet())
+        earlier.down = true
+        assertTrue(mayGoBack(twice), "one that isn't used any more must not hold up the way back")
     }
 
     @Test

@@ -207,7 +207,7 @@ data class HaydnAppState(
         ),
         PrivacyObserverRow(
             observer = "Hiding & disappearing messages",
-            visibility = "“Hide on this phone” only hides the message here. Others can still see it. Disappearing messages are deleted from every phone in the chat when their time is up, but someone can still copy or photograph them first.",
+            visibility = "“Hide on this phone” only hides the message here. Others can still see it. Disappearing messages are deleted from every phone in the chat when their time is up. A phone that is off, or has closed Haydn, deletes them the next time Haydn runs. Someone can still copy or photograph them first.",
         ),
     )
 }

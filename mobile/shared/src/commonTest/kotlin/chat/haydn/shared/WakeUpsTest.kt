@@ -85,6 +85,30 @@ class WakeUpsTest {
     }
 
     @Test
+    fun aDeclinedCallDoesNotRingAgainThroughAnotherServer() {
+        // The clock of the second server is far behind. It was asked before, and knows the end of an earlier call.
+        take(1_000, answer("t", "a", 6_000))
+        assertEquals(ringing, take(60_000, answer("s", "a", 160_000, WakeTimes(call = 159_500))))
+        watch.decline(nowMs = 61_000)
+        // The first server is down now. The second one heard of the call two seconds later than the first.
+        val same = WakeTimes(call = 66_500, callEnd = 40_000)
+        assertEquals(nothing, take(63_000, answer("t", "a", 68_000, same)))
+        assertEquals(nothing, take(64_000, answer("t", "a", 69_000, same)))
+        // The same person hangs up and calls again at once.
+        assertEquals(ringing, take(65_000, answer("t", "a", 70_000, WakeTimes(call = 69_500, callEnd = 68_500))), "a new call")
+        assertFalse(watch.takeDeclined(setOf("a"), nowMs = 65_000))
+    }
+
+    @Test
+    fun theCallerHearsOfADeclineAlsoAfterAnotherServerAnswered() {
+        take(1_000, answer("t", "a", 6_000))
+        take(60_000, answer("s", "a", 160_000, WakeTimes(call = 159_500)))
+        watch.decline(nowMs = 61_000)
+        take(63_000, answer("t", "a", 68_000, WakeTimes(call = 64_600, callEnd = 40_000)))
+        assertTrue(watch.takeDeclined(setOf("a"), nowMs = 64_000))
+    }
+
+    @Test
     fun aMessageAlertsOnceAlsoWhileACallRings() {
         val both = WakeTimes(message = 100_800, call = 100_500)
         assertEquals(WakeSignal(message = true, ringing = true), take(1_000, answer("s", "a", 101_000, both)))

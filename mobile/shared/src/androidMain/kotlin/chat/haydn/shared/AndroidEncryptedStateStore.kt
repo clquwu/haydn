@@ -913,7 +913,7 @@ class AndroidEncryptedStateStore(context: Context) {
             commitUncertain = false
             // Clean up any abandoned uncommitted generation files from interrupted saves
             folder.keepOnly(keepFileName, decoded.historyFiles)
-            decoded.withCleanNames()
+            decoded.withCleanNames().withoutStoppedText()
         } finally {
             key.fill(0)
             plain?.fill(0)
@@ -957,7 +957,7 @@ class AndroidEncryptedStateStore(context: Context) {
         }
         var pageKey: ByteArray? = null
         val nextBundle = try {
-            bundle.copy(generation = nextGen).withOlderMessagesInPages { chat, messages ->
+            bundle.copy(generation = nextGen).withoutStoppedText().withOlderMessagesInPages { chat, messages ->
                 folder.mayHoldOthers()
                 historyPages.write(pageKey ?: getOrCreateKey().also { pageKey = it }, chat, messages)
             }

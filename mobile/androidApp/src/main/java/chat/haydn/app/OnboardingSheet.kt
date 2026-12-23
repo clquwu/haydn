@@ -44,6 +44,20 @@ import chat.haydn.ui.haydn.HaydnReveal
 import chat.haydn.ui.haydn.HaydnTheme
 import chat.haydn.ui.haydn.haydnFadeScale
 
+/** A field that an imported backup fills in, unless the user wrote something else there. */
+internal class ImportedField(private val initial: String = "") {
+    val state = TextFieldState(initial)
+    private var filledIn = initial
+
+    /** With what the next backup says. Null if it says nothing, or if there is no backup any more. */
+    fun fill(value: String?) {
+        val now = state.text.toString().trim()
+        if (now.isNotEmpty() && now != filledIn.trim()) return
+        filledIn = value ?: initial
+        state.setTextAndPlaceCursorAtEnd(filledIn)
+    }
+}
+
 /**
  * Invitation-first Android Beta onboarding (`plan-stepup-codex.md` §2).
  * Audit M-03 hardened:
@@ -73,14 +87,16 @@ fun HaydnOnboardingScreen(
         publicUsername: String?,
     ) -> Unit,
 ) {
-    val displayName = remember { TextFieldState() }
+    val importedName = remember { ImportedField() }
+    val displayName = importedName.state
     val username = remember { TextFieldState() }
     // Audit R2-L03: keep invite tokens & intro text RAM-only (NEVER persist in SavedInstanceState!)
     val introText = remember { TextFieldState() }
     val inviteCode = remember(initialInviteToken) { TextFieldState(initialInviteToken.orEmpty()) }
     // Audit Codex R10-H03: track whether user explicitly edited the full relay URL list so untouched
     // multi-operator restores preserve all configured operators verbatim!
-    val relayUrl = remember(defaultRelayUrl) { TextFieldState(defaultRelayUrl) }
+    val importedServers = remember(defaultRelayUrl) { ImportedField(defaultRelayUrl) }
+    val relayUrl = importedServers.state
     val relayEdited = relayUrl.text.toString().trim() != defaultRelayUrl.trim()
     var showRestore by remember { mutableStateOf(false) }
     val usernameInvalid = !showRestore && !HandlePolicy.isValidOptional(username.text.toString())
@@ -91,12 +107,14 @@ fun HaydnOnboardingScreen(
     var revokeOtherDevices by remember { mutableStateOf(true) }
     var showRelayAdvanced by rememberSaveable { mutableStateOf(false) }
 
-    LifecycleEventEffect(Lifecycle.Event.ON_STOP) {
-        if (importedWords) {
-            restoreWordsInput.clearText()
-            importedWords = false
-        }
+    fun forgetBackup() {
+        restoreWordsInput.clearText()
+        importedWords = false
+        importedName.fill(null)
+        importedServers.fill(null)
     }
+
+    LifecycleEventEffect(Lifecycle.Event.ON_STOP) { if (importedWords) forgetBackup() }
     ClearSecrets { restoreWordsInput.clearText() }
 
     HaydnTheme(darkTheme = true) {
@@ -154,11 +172,8 @@ fun HaydnOnboardingScreen(
                             ) { backup ->
                                 restoreWordsInput.setTextAndPlaceCursorAtEnd(backup.words.joinToString(" "))
                                 importedWords = true
-                                if (!relayEdited && backup.servers.isNotEmpty()) relayUrl.setTextAndPlaceCursorAtEnd(backup.servers.joinToString(", "))
-                                val name = backup.displayName.trim()
-                                if (displayName.text.isBlank() && name.isNotEmpty() && DisplayNamePolicy.fits(name)) {
-                                    displayName.setTextAndPlaceCursorAtEnd(name)
-                                }
+                                importedServers.fill(backup.servers.joinToString(", ").ifEmpty { null })
+                                importedName.fill(backup.displayName.trim().takeIf(DisplayNamePolicy::fits))
                             }
                             if (!importPending) {
                                 SheetTextField(
@@ -277,10 +292,7 @@ fun HaydnOnboardingScreen(
 
                 OutlinedButton(
                     onClick = {
-                        if (showRestore) {
-                            restoreWordsInput.clearText()
-                            importedWords = false
-                        }
+                        if (showRestore) forgetBackup()
                         showRestore = !showRestore
                     },
                     enabled = !busy && !importPending,

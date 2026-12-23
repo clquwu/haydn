@@ -51,7 +51,8 @@ mkdir "$building" || fail "Another release is being built here. If that isn't so
 trap 'rm -rf "$work" "$OUT/.running" "$building"' EXIT
 last=0
 [ ! -e "$OUT/last-version-code" ] || last=$(cat "$OUT/last-version-code")
-case $last in '' | *[!0-9]*) fail "$OUT/last-version-code is damaged. Write the highest number into it that a file haydn-NUMBER.apk in $OUT has" ;; esac
+# With a zero in front, the shell would read it as another number.
+case $last in '' | *[!0-9]* | 0?*) fail "$OUT/last-version-code is damaged. Write the highest number into it that a file haydn-NUMBER.apk in $OUT has" ;; esac
 # After a restore, the number can be older than the files. Phones ignore an app with a number they already have.
 highest=0
 for built in "$OUT"/haydn-*.apk; do
@@ -61,9 +62,10 @@ for built in "$OUT"/haydn-*.apk; do
   [ "$number" -le "$highest" ] || highest=$number
 done
 [ "$highest" -le "$last" ] || fail "$OUT/last-version-code says $last, but haydn-$highest.apk is there. Write $highest into it"
+case ${FIRST_VERSION_CODE:-1} in *[!0-9]* | 0*) fail "FIRST_VERSION_CODE must be a number from 1" ;; esac
 code=$((last > ${FIRST_VERSION_CODE:-1} - 1 ? last + 1 : ${FIRST_VERSION_CODE:-1}))
 # Phones refuse a release that breaks these rules, see AppRelease.kt. Nobody would get the update.
-case ${MIN_VERSION_CODE:-0} in *[!0-9]*) fail "MIN_VERSION_CODE must be a number" ;; esac
+case ${MIN_VERSION_CODE:-0} in *[!0-9]* | 0?*) fail "MIN_VERSION_CODE must be a number" ;; esac
 [ "${MIN_VERSION_CODE:-0}" -le "$code" ] || fail "MIN_VERSION_CODE is ${MIN_VERSION_CODE:-0}, but this release is only $code"
 "$here/with-key.sh" public "$RELEASE_KEY" > "$work/public"
 public=$(sed '/^-/d' "$work/public" | tr -d '\n')

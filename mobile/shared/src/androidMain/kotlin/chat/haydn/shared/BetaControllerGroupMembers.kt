@@ -302,7 +302,10 @@ private suspend fun AndroidHaydnBetaController.deliverWaitingEvents(me: String, 
     sendInTurns(accounts) { account ->
         serializedTx { bundle.appState.meAccountIdHex == me && sendNextWaitingEvent(account) }
     }
-    serializedTx { settleGroupMessages() }
+    serializedTx {
+        settleGroupMessages()
+        if (bundle.appState.meAccountIdHex == me) saveOutcomes()
+    }
 }
 
 /** False when nothing more can go to [account] now. */
@@ -315,8 +318,9 @@ private suspend fun AndroidHaydnBetaController.sendNextWaitingEvent(account: Str
         commitBundle(bundle.withoutWaiting(account, event))
         return true
     }
-    // It marks the message as sent to this member. If that has to wait, the outbox does so once it gets through.
-    val delivery = enqueueAndTransmitControlEvent(ensureConversationAuthorizedForSend(chat.groupIdHex), wrapped) {
+    // It marks the message as sent to this member. If that has to wait, the outbox does so once it gets through. The next
+    // member's copy is saved before it is sent, and what came of this one with it.
+    val delivery = enqueueAndTransmitControlEvent(ensureConversationAuthorizedForSend(chat.groupIdHex), wrapped, saveNow = false) {
         it.withoutWaiting(account, event)
     }
     return delivery != BetaDeliveryStatus.QUARANTINED_REVOKED

@@ -25,9 +25,14 @@ export async function createAccount(phone: Phone, name: string, invite?: { hello
   await fill(field(phone, 0), name);
   if (invite) await fill(field(phone, 3), invite.hello);
   await phone.screen.keyboard.hide();
-  await tapAfterScroll(phone, 'Advanced network settings');
-  // Until the section has opened, the last field is a different one.
-  await expect(text(phone, 'Server addresses (comma-separated)')).toHaveCount(1);
+  // Until the section has opened, the last field is a different one. A tap right after scrolling can get lost.
+  await expect.poll(async () => {
+    const opened = () => text(phone, 'Server addresses (comma-separated)').count();
+    if (await opened()) return 1;
+    await tapAfterScroll(phone, 'Advanced network settings');
+    for (let i = 0; i < 6 && !(await opened()); i++) await new Promise((next) => setTimeout(next, 500));
+    return opened();
+  }, { timeout: 30_000 }).toBe(1);
   await phone.screen.getByRole('textfield').last().scrollIntoViewIfNeeded();
   await fill(phone.screen.getByRole('textfield').last(), relays);
   await phone.screen.keyboard.hide();
@@ -142,8 +147,9 @@ export function setOffline(phone: Phone, offline: boolean) {
 export const servers = (...command: string[]) =>
   execFileSync(join(__dirname, '../../scripts/two-phones.sh'), command, { stdio: ['ignore', 'ignore', 'inherit'] });
 
+/** Gives up after a minute: while it waits for an emulator that is gone, not even the time limit of the test counts. */
 export const adb = (phone: Phone, ...args: string[]) =>
-  execFileSync('adb', ['-s', serial(phone), ...args], { encoding: 'utf8' });
+  execFileSync('adb', ['-s', serial(phone), ...args], { encoding: 'utf8', timeout: 60_000 });
 
 /** Puts a file from tests/fixtures on a phone, where the photo and file pickers can find it. */
 export const pushFixture = (phone: Phone, name: string, target: string) => pushFile(phone, join(__dirname, '../fixtures', name), target);

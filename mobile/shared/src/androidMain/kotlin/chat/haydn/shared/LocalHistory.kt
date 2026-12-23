@@ -36,32 +36,41 @@ internal const val KEPT_IN_STATE = 500
 private const val HISTORY_PAGE_SIZE = 250
 /** All chats together. The whole state is in memory several times while it is saved. */
 private const val MOST_IN_STATE = 16_000_000L
-/** However long the newest messages of a chat are, so many stay. */
-private const val LEAST_KEPT_IN_STATE = 50
 
 /** What stays in the saved state, and the older messages that move to pages, oldest first. */
 internal class HistorySplit(val kept: List<BetaMessage>, val pages: List<List<BetaMessage>>)
 
+/** At most three bytes for each character that isn't ASCII. */
+private val String.savedLength: Long
+    get() {
+        var bytes = length.toLong()
+        for (c in this) if (c > '\u007f') bytes += 2
+        return bytes
+    }
+
 /** About as long as in the saved state. */
-private val BetaMessage.length get() = 500L + (text?.length ?: 0) + (replyPreviewText?.length ?: 0)
+private val BetaMessage.length get() = 500L + (text?.savedLength ?: 0) + (voiceCaption?.savedLength ?: 0) + (replyPreviewText?.savedLength ?: 0)
 
 private fun List<BetaMessage>.settledLength() = sumOf { if (it.isUnderway) 0L else it.length }
 
 /** How long each chat can be, so that all of them fit into [most]. Only the longest have to give something up. */
 private fun roomForEach(chats: List<BetaConversation>, most: Long): Long {
     val lengths = chats.map { it.messages.settledLength() }
+    if (lengths.sum() <= most) return Long.MAX_VALUE
     var room = most
     while (lengths.sumOf { minOf(it, room) } > most) room /= 2
     return room
 }
 
-/** The oldest messages of a chat that is longer than [room]. It gets well below that, so the next save has nothing to do. */
+/**
+ * The oldest messages of a chat that is longer than [room]. It gets well below that, so the next save has nothing to do. The
+ * newest message always stays.
+ */
 private fun tooLong(messages: List<BetaMessage>, room: Long): Set<String> {
-    if (messages.size < 2 * LEAST_KEPT_IN_STATE || messages.settledLength() <= room) return emptySet()
+    if (room == Long.MAX_VALUE || messages.settledLength() <= room) return emptySet()
     val settled = messages.filterNot { it.isUnderway }.sortedBy { it.createdAtMs }
-    if (settled.size < 2 * LEAST_KEPT_IN_STATE) return emptySet()
     var length = 0L
-    val kept = settled.reversed().withIndex().takeWhile { (i, message) -> length += message.length; i < LEAST_KEPT_IN_STATE || length <= room / 2 }.size
+    val kept = settled.reversed().withIndex().takeWhile { (i, message) -> length += message.length; i == 0 || length <= room / 2 }.size
     return settled.dropLast(kept).mapTo(HashSet()) { it.eventIdHex }
 }
 
@@ -220,7 +229,8 @@ private fun HistoryPage.isDue(nowMs: Long) = expiresAtMs?.let { it <= nowMs } ==
 internal val BetaMessage.isUnderway: Boolean
     get() = fromMe && (delivery == BetaDeliveryStatus.QUEUED_OFFLINE ||
         delivery == BetaDeliveryStatus.SENDING ||
-        delivery == BetaDeliveryStatus.QUARANTINED_REVOKED || copiesWaiting)
+        // A copy for somebody in a group can still turn out to be sent.
+        delivery == BetaDeliveryStatus.QUARANTINED_REVOKED && notSentTo.isNotEmpty() || copiesWaiting)
 
 /** Encrypted files next to the saved state. Each is bound to its chat and its own name. */
 internal class HistoryPageFiles(private val dir: File, private val namespace: String) {
@@ -313,8 +323,7 @@ internal class ShownChats {
     private fun entry(from: List<Any?>, built: BetaConversation, nowMs: Long): Entry {
         // Never show an expired message, even before the next sync deletes it.
         val shown = built.withoutExpired(nowMs) ?: built
-        val untilMs = shown.messages.minOfOrNull { minOf(it.expiresAtMs ?: Long.MAX_VALUE, it.replyExpiresAtMs?.takeIf { at -> at > nowMs } ?: Long.MAX_VALUE) }
-        return Entry(from, shown, untilMs ?: Long.MAX_VALUE)
+        return Entry(from, shown, shown.nextDeadlineMs)
     }
 
     fun clear() {
@@ -328,6 +337,23 @@ internal class ShownChats {
  */
 internal fun readOrSkip(file: String, unread: MutableSet<String>, read: (file: String) -> List<BetaMessage>?): List<BetaMessage>? =
     read(file)?.also { unread -= file } ?: if (unread.add(file)) null else emptyList()
+
+/** How many rows one step of a search reads from the SDK. */
+internal const val SDK_ROWS = 32
+
+/**
+ * For a search: up to [SDK_ROWS] messages after [cursor] that only the SDK has, up to the row [upTo]. [read] also returns where
+ * the next ones begin, and throws when it can't. Like a page, they are tried once more and then skipped. [SearchStep.next] is a row.
+ */
+internal fun sdkStep(chat: String, cursor: Long, upTo: Long, unread: MutableSet<String>, read: () -> Pair<List<BetaMessage>, Long>): SearchStep {
+    val key = "sdk|$chat"
+    var next = cursor + SDK_ROWS
+    val messages = readOrSkip(key, unread) {
+        // Without any progress, the last rows are gone.
+        runCatching(read).getOrNull()?.also { next = if (it.second > cursor) it.second else upTo }?.first
+    } ?: return SearchStep(null, cursor)
+    return SearchStep(messages, next, incomplete = key in unread)
+}
 
 /** The pages a search reads next: the first one after [at], and any others that end at the same time. */
 internal fun List<HistoryPage>.nextAfter(at: Long): List<HistoryPage> {

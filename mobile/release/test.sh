@@ -242,6 +242,12 @@ for old in 2 none; do
   ! release || fail "used a number again"
   grep -q "haydn-7.apk is there" "$work/said" || fail "nothing said about the number"
 done
+# A zero in front would make it another number: 010 is 8 for the shell.
+for old in 008 010; do
+  echo "$old" > "$work/out/last-version-code"
+  ! release || fail "took $old for a number"
+  grep -q "last-version-code is damaged" "$work/said" || fail "nothing said about $old"
+done
 # After a restore the apps may be missing, but the last announcement still knows its number.
 echo 2 > "$work/out/last-version-code"
 mkdir "$work/kept"; mv "$work/out/"haydn-[3-9].apk "$work/kept/"

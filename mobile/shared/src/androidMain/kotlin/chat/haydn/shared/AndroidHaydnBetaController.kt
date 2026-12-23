@@ -399,7 +399,7 @@ class AndroidHaydnBetaController(
     internal val hydratedEarliestCursor = mutableMapOf<String, Long>()
     /** Files of [LocalHistory] that are in [hydratedOlderMessages]. */
     internal val loadedHistoryPages = mutableSetOf<String>()
-    /** Files that couldn't be read once. */
+    /** Files that couldn't be read once, and chats whose rows in the SDK couldn't, see [sdkStep]. */
     internal val unreadHistoryPages = mutableSetOf<String>()
 
     private val shownChats = ShownChats()
@@ -732,11 +732,13 @@ class AndroidHaydnBetaController(
         // Audit Codex R11-M09: whenever stateStore.save() compacts a >500-message chat while older history
         // is already hydrated for that chat, retain any displaced messages in hydratedOlderMessages so ZERO
         // gap ever opens between hydrated older pages and the compacted recent tail!
-        if (hydratedOlderMessages.isNotEmpty() || hydratedEarliestCursor.isNotEmpty()) {
+        // The same for the chat on the screen, whose messages must not vanish from it.
+        val open = foregroundThreadConversationId
+        if (hydratedOlderMessages.isNotEmpty() || hydratedEarliestCursor.isNotEmpty() || open != null) {
             val persistedById = persisted.appState.conversations.associateBy { it.id }
             for (preChat in next.appState.conversations) {
                 val cid = preChat.id
-                if (!hydratedOlderMessages.containsKey(cid) && !hydratedEarliestCursor.containsKey(cid)) continue
+                if (cid != open && !hydratedOlderMessages.containsKey(cid) && !hydratedEarliestCursor.containsKey(cid)) continue
                 val postChat = persistedById[cid] ?: continue
                 if (preChat.messages.size > postChat.messages.size) {
                     val keptIds = postChat.messages.map { it.eventIdHex }.toSet()
@@ -3362,9 +3364,9 @@ class AndroidHaydnBetaController(
         val cursor = (at - SDK_PART).coerceAtLeast(0L)
         if (!meta.enrollmentComplete || cursor >= upTo) return null
         if (isNew && cursor == 0L && local == null && earliestDisplayedCursorFor(chat.id, meta, chat) <= 0L) return null
-        val range = if (read) runCatching { fetchCanonicalMessagesRange(meta, chat, afterCursor = cursor, limit = 32) }.getOrNull() else null
-        val (messages, next) = range ?: return SearchStep(null, at)
-        return SearchStep(messages.filterNot { it.eventIdHex in hidden }, SDK_PART + next)
+        if (!read) return SearchStep(null, at)
+        val step = sdkStep(chat.id, cursor, upTo, unreadHistoryPages) { fetchCanonicalMessagesRange(meta, chat, afterCursor = cursor, limit = SDK_ROWS) }
+        return SearchStep(step.messages?.filterNot { it.eventIdHex in hidden }, if (step.messages == null) at else SDK_PART + step.next, step.incomplete)
     }
 
     /**
