@@ -23,6 +23,6 @@ Before it builds, it lets the app's own code check the list of servers. Every tr
 
 `mobile/release/test.sh` tests the script itself in a few seconds. It builds and sends nothing.
 
-**Try the shrunk app before every release.** Shrinking can remove code that is only reached by name, and that only shows on a phone. `-Phaydn.shrinkDebug=true` shrinks the test build in the same way, so the tests in `mobile-tests` can run on it.
+**Try the shrunk app before every release.** Shrinking can remove code that is only reached by name, and that only shows on a phone. `-Phaydn.shrinkDebug=true` shrinks the test build in the same way, so the tests in `mobile-tests` can run on it, all but `9-update`, which has to change the app's files.
 
 For Google Play, build with `-Phaydn.updater=false`. The app then never looks for updates and doesn't ask for the permission to install apps.

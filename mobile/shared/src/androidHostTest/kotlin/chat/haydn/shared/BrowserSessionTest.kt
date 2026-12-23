@@ -24,13 +24,14 @@ class BrowserSessionTest {
     @Test
     fun aNewNameAloneIsNewsForTheBrowser() {
         val session = BrowserSession()
-        assertFalse(session.has(emptyList(), "Ada"), "an account without chats has a name too")
+        assertFalse(session.has(emptyList(), emptyList(), "Ada"), "an account without chats has a name too")
         session.order = listOf("chat")
         session.me = "Ada"
-        assertTrue(session.has(listOf("chat"), "Ada"))
-        assertFalse(session.has(listOf("chat"), "Grace"))
+        assertTrue(session.has(listOf("chat"), emptyList(), "Ada"))
+        assertFalse(session.has(listOf("chat"), listOf("secret"), "Ada"), "a chat was locked")
+        assertFalse(session.has(listOf("chat"), emptyList(), "Grace"))
         session.restart("epoch")
-        assertFalse(session.has(emptyList(), "Ada"))
+        assertFalse(session.has(emptyList(), emptyList(), "Ada"))
     }
 
     @Test

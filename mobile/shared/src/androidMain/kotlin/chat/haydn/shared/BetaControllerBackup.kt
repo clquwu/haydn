@@ -265,8 +265,8 @@ private suspend fun AndroidHaydnBetaController.restoreMessages(subkeys: Recovery
     val chunkText = mutableMapOf<String, Map<String, Int>>()
     // What was just read from a server doesn't have to be looked for there again.
     val copies = mutableMapOf<String, BackupCopy>()
-    val fetched = manifest?.chunks.orEmpty().chunked(4).flatMap { some ->
-        coroutineScope {
+    for (some in manifest?.chunks.orEmpty().chunked(4)) {
+        val fetched = coroutineScope {
             some.map { ref ->
                 async {
                     val id = ref.objectIdHex
@@ -280,17 +280,17 @@ private suspend fun AndroidHaydnBetaController.restoreMessages(subkeys: Recovery
                 }
             }.awaitAll()
         }
-    }
-    for ((ref, found) in fetched) {
-        val id = ref.objectIdHex
-        val opened = runCatching {
-            val (server, ct) = requireNotNull(found)
-            RecoveryBackupCrypto.openArchiveChunk(subkeys.archiveKey, account, id, ref.sha256Hex, ct).messages
-                .also { copies[server] = (copies[server] ?: BackupCopy()).let { it.copy(chunks = it.chunks + id) } }
-        }.getOrNull()
-        if (opened == null) missing[id] = PlatformCrypto.nowEpochMillis() else {
-            messages += opened
-            chunkText[id] = opened.textByChat()
+        for ((ref, found) in fetched) {
+            val id = ref.objectIdHex
+            val opened = runCatching {
+                val (server, ct) = requireNotNull(found)
+                RecoveryBackupCrypto.openArchiveChunk(subkeys.archiveKey, account, id, ref.sha256Hex, ct).messages
+                    .also { copies[server] = (copies[server] ?: BackupCopy()).let { it.copy(chunks = it.chunks + id) } }
+            }.getOrNull()
+            if (opened == null) missing[id] = PlatformCrypto.nowEpochMillis() else {
+                messages += opened
+                chunkText[id] = opened.textByChat()
+            }
         }
     }
     val ids = messages.map { it.backupId }.distinct()

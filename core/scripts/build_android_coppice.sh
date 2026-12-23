@@ -67,10 +67,11 @@ for abi in "$@"; do
         -L "$new" -lcoppice_mobile \
         -o "$new/libcoppice_mobile_jni.so"
     # What they were built from and their hashes, for mobile/release/release.sh.
-    changed=""
-    [ -z "$(git -C "$coppice_root" status --porcelain)" ] || changed="-changed"
+    # On lines of their own, because only there a failure of Git ends the script.
+    commit="$(git -C "$coppice_root" rev-parse HEAD)"
+    changes="$(git -C "$coppice_root" status --porcelain)"
     {
-        echo "$(git -C "$coppice_root" rev-parse HEAD)$changed"
+        echo "$commit${changes:+-changed}"
         for library in libcoppice_mobile.so libcoppice_mobile_jni.so; do
             openssl dgst -sha256 -r "$new/$library" | cut -d' ' -f1
         done

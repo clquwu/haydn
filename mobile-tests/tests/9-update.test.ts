@@ -27,8 +27,19 @@ const KEPT = '.kept';
 const keep = (name: string) => copyFileSync(file(name), file(name + KEPT));
 const putBack = (name: string) => { if (existsSync(file(name + KEPT))) renameSync(file(name + KEPT), file(name)); };
 
-test.beforeEach(() => {
+/** An app that is shrunk like a release lets nobody into its files, so these tests can't start over there. */
+function letsUsIn(phone: Phone) {
+  try {
+    adb(phone, 'shell', 'run-as', APP, 'true');
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+test.beforeEach(({ phones: { bob } }) => {
   test.skip(!folder, 'HAYDN_RELEASES is not set');
+  test.skip(!letsUsIn(bob), 'the app on Bob’s phone is not a debug build, or was built with haydn.shrinkDebug');
   putBack('latest.json');
   putBack(JSON.parse(Buffer.from(JSON.parse(readFileSync(file('latest.json'), 'utf8')).release, 'base64').toString()).file);
 });

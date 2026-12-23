@@ -105,7 +105,9 @@ foreach ($abi in $Abis) {
     # What they were built from and their hashes, for mobile/release/release.sh.
     $builtFrom = "$(git -C $CoppiceRoot rev-parse HEAD)"
     if ($LASTEXITCODE -ne 0) { throw "git can't read $CoppiceRoot" }
-    if (git -C $CoppiceRoot status --porcelain) { $builtFrom += "-changed" }
+    $changes = git -C $CoppiceRoot status --porcelain
+    if ($LASTEXITCODE -ne 0) { throw "git can't read the changes in $CoppiceRoot" }
+    if ($changes) { $builtFrom += "-changed" }
     if ($Profile -ne "release") { $builtFrom += "-$Profile" }
     $lines = @($builtFrom) + @($destEngineSo, $destJniSo | ForEach-Object { (Get-FileHash -Algorithm SHA256 $_).Hash.ToLower() })
     [IO.File]::WriteAllText((Join-Path $newDir "built-from"), ($lines -join "`n") + "`n")

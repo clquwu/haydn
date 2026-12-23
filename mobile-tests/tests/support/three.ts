@@ -1,6 +1,6 @@
 import { android } from 'mobilewright';
 import { APP, expect, test as twoPhones, type Phone } from './phones';
-import { createAccount, openTab, scanQr, servers, text } from './haydn';
+import { createAccount, openTab, inviteLink, servers, text } from './haydn';
 
 // A third phone is needed: `HAYDN_PHONE_C=haydn_c scripts/two-phones.sh third`.
 const third = process.env.HAYDN_PHONE_C;
@@ -25,7 +25,7 @@ export async function befriend(alice: Phone, guest: Phone, name: string) {
   await alice.screen.getByLabel('New chat').tap();
   await text(alice, 'Create one-time invite').tap();
   await expect(text(alice, 'Copy link')).toBeVisible();
-  await guest.openUrl(await scanQr(alice));
+  await guest.openUrl(await inviteLink(alice));
   await expect(text(guest, 'Continue & send hello')).toBeVisible();
   await createAccount(guest, name, { hello: `Hi, it is ${name}` });
   await text(alice, 'Requests (1)').tap({ timeout: 45_000 });

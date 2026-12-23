@@ -28,7 +28,8 @@ mkdir -p "$OUT"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 if [ -z "${HAYDN_ALLOW_CHANGES:-}" ]; then
-  [ -z "$(git -C "$mobile" status --porcelain)" ] || fail "Commit your changes first, so the release can be traced to its source"
+  changes=$(git -C "$mobile" status --porcelain) || fail "Git can't say whether everything is committed. Look at the message above"
+  [ -z "$changes" ] || fail "Commit your changes first, so the release can be traced to its source"
   # The libraries aren't in the repository, so nobody would notice old or foreign ones.
   core=$mobile/../core
   libraries=$mobile/shared/src/androidMain/jniLibs/arm64-v8a

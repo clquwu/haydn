@@ -62,6 +62,7 @@ internal class VoiceOffers(
 internal class RoomTurnServers(private val nowMs: () -> Long = System::currentTimeMillis, private val fetch: suspend () -> List<TurnCredentials>) {
     private val lock = Mutex()
     private var held = emptyList<TurnCredentials>()
+    private var heldSinceMs = 0L
     private var askAgainAtMs = 0L
 
     suspend fun current(): List<TurnCredentials> = lock.withLock {
@@ -70,10 +71,12 @@ internal class RoomTurnServers(private val nowMs: () -> Long = System::currentTi
             currentCoroutineContext().ensureActive()
             if (new.isNotEmpty()) {
                 held = new
+                heldSinceMs = nowMs()
                 askAgainAtMs = nowMs() + new.minOf { it.ttlSeconds } * 1000 / 4
             }
         }
-        held
+        // Old ones are better than none, but not once they surely expired.
+        held.filter { nowMs() < heldSinceMs + it.ttlSeconds * 1000 }
     }
 }
 
@@ -255,6 +258,10 @@ internal class SpaceVoiceController(
         require(me.isNotBlank()) { "Finish account setup before joining voice." }
 
         val turnServers = RoomTurnServers(fetch = turnCredsProvider)
+        // With the IP address hidden, no connection can come about without them. It is tried again later.
+        suspend fun serversFor(mode: IceTransportMode) = turnServers.current().also {
+            check(it.isNotEmpty() || mode != IceTransportMode.RELAY_ONLY) { "No call server can be used right now." }
+        }
         // Ends here if the person left the screen meanwhile.
         val hasTurn = turnServers.current().isNotEmpty()
         // Audit H-K2: revalidate `hideIpProvider()` AFTER suspending TURN fetch so mid-join privacy toggle fails closed!
@@ -443,7 +450,7 @@ internal class SpaceVoiceController(
                                 for (p in meshPeers) {
                                     val peerId = p.accountIdHex
                                     if (me < peerId && peerId !in peers && peers.size < MAX_MESH_PEERS) offers.start(peerId) {
-                                        val servers = turnServers.current()
+                                        val servers = serversFor(iceMode)
                                         if (sessionGen.get() != gen) return@start
                                         val offerSdp = rtc.createOutgoingOfferSdp(
                                             callIdHex = callId,
@@ -477,7 +484,7 @@ internal class SpaceVoiceController(
                                     if (connectedPeers.remove(sig.fromAccount)) updateConnectedCount()
                                     launch {
                                         runCatching {
-                                            val servers = turnServers.current()
+                                            val servers = serversFor(iceMode)
                                             if (sessionGen.get() != gen) return@launch
                                             val answerSdp = rtc.acceptIncomingOfferSdp(
                                                 callIdHex = callId,

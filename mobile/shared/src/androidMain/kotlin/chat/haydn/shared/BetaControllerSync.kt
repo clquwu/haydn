@@ -99,12 +99,7 @@ private suspend fun AndroidHaydnBetaController.beginSync(news: News?, mail: Map<
     }
     val app = bundle.appState
     if (!app.isOnboarded || app.storageInitState != StorageInitState.READY) return null
-    while (unsavedMissedCalls.isNotEmpty()) {
-        val (chat, notice) = unsavedMissedCalls.first()
-        val saved = bundle.appState.conversations.any { c -> c.id == chat && c.messages.any { it.eventIdHex == notice.eventIdHex } }
-        if (!saved && runCatching { addIncomingMessage(chat, notice) }.isFailure) break
-        unsavedMissedCalls.removeAt(0)
-    }
+    settleRinging()
     // First, so messages also disappear on time while offline.
     runCatching { purgeExpiredMessagesLocked(PlatformCrypto.nowEpochMillis()) }
     serveLinkedBrowsersLocked(mail)

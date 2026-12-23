@@ -169,6 +169,21 @@ class LocalHistoryTest {
     }
 
     @Test
+    fun aReactionWaitsForAPageThatCannotBeReadNow() {
+        val pages = mutableMapOf("a" to listOf(message(1)))
+        var broken = true
+        fun save(bundle: PersistedBetaBundle) =
+            bundle.withReactionsInPages({ _, file -> if (broken) null else pages[file] }, { _, messages -> "b".also { pages[it] = messages } })
+        var bundle = PersistedBetaBundle(localHistory = mapOf("g" to LocalHistory(listOf(HistoryPage("a", 1)))))
+        for (id in listOf("m1") + List(MAX_REACTIONS_APART) { "made up $it" }) bundle = bundle.withReaction("g", id, "ada", "👍", older = emptyMap())
+        bundle = save(bundle)
+        broken = false
+        bundle = save(bundle)
+        assertEquals(mapOf("ada" to "👍"), pages.getValue("b").single().reactions)
+        assertEquals(MAX_REACTIONS_APART / 2, bundle.reactionIndex.getValue("g").size)
+    }
+
+    @Test
     fun aReplyQuotesALoadedOlderMessage() {
         val chat = BetaConversation("dm", "dm", "Ada", "ada", messages = listOf(message(9)))
         val bundle = PersistedBetaBundle(appState = HaydnAppState(conversations = listOf(chat)), localHistory = mapOf("dm" to LocalHistory(hiddenEventIds = listOf("m2"))))
@@ -227,6 +242,16 @@ class LocalHistoryTest {
             add("state.g4.dd.enc", "history.c.enc")
             folder.keepOnly("state.g4.dd.enc", setOf("history.c.enc"))
             assertEquals(setOf("state.lock", "other.tmp", "state.g4.dd.enc", "history.c.enc"), left(), "a page that was replaced goes too")
+
+            // Something in a folder keeps it from being deleted, as a full or damaged disk would.
+            val stuck = File(dir, "state.g4.old.enc").apply { mkdir() }
+            File(stuck, "x").writeText("x")
+            folder.mayHoldOthers()
+            folder.keepOnly("state.g4.dd.enc", setOf("history.c.enc"))
+            assertTrue(stuck.exists())
+            File(stuck, "x").delete()
+            folder.keepOnly("state.g4.dd.enc", setOf("history.c.enc"))
+            assertTrue(!stuck.exists(), "what couldn't be deleted is tried again")
         } finally {
             dir.deleteRecursively()
         }

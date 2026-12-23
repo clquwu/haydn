@@ -318,8 +318,8 @@ internal fun AndroidHaydnBetaController.changeSpaceLocked(spaceId: String, chang
 
 /** Sends what waits in a Space. The hub is asked without the transaction lock, so a slow one holds up nothing else. */
 internal fun AndroidHaydnBetaController.sendWaitingPosts(spaceId: String) = controllerScope.launch {
-    spaceHubUpkeep.sending.computeIfAbsent(spaceId) { Mutex() }.withLock {
-        quietly {
+    spaceHubUpkeep.sending.computeIfAbsent(spaceId) { PostSender() }.send {
+        true == quietly {
             sendInOrder(
                 next = { serializedTx { bundle.appState.spaces.firstOrNull { it.id == spaceId }?.waitingPosts?.firstOrNull { it.problem == null } } },
                 send = { post ->
@@ -358,28 +358,28 @@ internal fun AndroidHaydnBetaController.sendAllWaitingPosts() {
     val waiting = state.value.spaces.filter { space -> space.waitingPosts.any { it.problem == null } }
     if (waiting.isEmpty() || now < spaceHubUpkeep.nextSendAtMs.get()) return
     spaceHubUpkeep.nextSendAtMs.set(now + SEND_AGAIN_MS)
-    for (space in waiting) if (spaceHubUpkeep.sending[space.id]?.isLocked != true) sendWaitingPosts(space.id)
+    for (space in waiting) if (spaceHubUpkeep.sending[space.id]?.isBusy != true) sendWaitingPosts(space.id)
 }
 
 private const val SEND_AGAIN_MS = 10_000L
 
-/** Sends one post after the other until all are through or no hub answers. What a hub turned down doesn't hold up the others. */
+/** Sends one post after the other until all are through, or returns false if no hub answers. What a hub turned down doesn't hold up the others. */
 internal suspend fun sendInOrder(
     next: suspend () -> WaitingPost?,
     send: suspend (WaitingPost) -> Unit,
     refuse: suspend (WaitingPost, why: String) -> Unit,
-) {
+): Boolean {
     while (true) {
-        val post = next() ?: return
+        val post = next() ?: return true
         try {
             send(post)
         } catch (e: SpaceHttpStatusException) {
             when (e.statusCode) {
                 429 -> refuse(post, HaydnErrorCopy.SLOW_MODE)
                 403 -> refuse(post, HaydnErrorCopy.NO_POSTING)
-                401, 408 -> return
+                401, 408 -> return false
                 in 400..499 -> refuse(post, HaydnErrorCopy.NOT_POSTED)
-                else -> return
+                else -> return false
             }
         }
     }

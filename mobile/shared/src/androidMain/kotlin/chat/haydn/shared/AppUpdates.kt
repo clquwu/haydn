@@ -153,7 +153,8 @@ class AppUpdates(
         folder().listFiles().orEmpty().filter { it != apk }.forEach { it.delete() }
         if (apk.length() == release.size && apk.sha256() == release.sha256) return@withContext apk
         if (apk.length() >= release.size) apk.delete()
-        if (folder().usableSpace < release.size * 2) throw UpdateProblem("There isn’t enough free space for the update.")
+        // For the rest of it, and for the copy that Android's installer makes.
+        if (folder().usableSpace < release.size * 2 - apk.length()) throw UpdateProblem("There isn’t enough free space for the update.")
         val complete = fetchRelease(release, apk, servers(release)) { server, from ->
             _state.value = _state.value.copy(progress = from.toFloat() / release.size)
             controller.releasePiece(server, release.file, from)

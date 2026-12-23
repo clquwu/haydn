@@ -278,7 +278,7 @@ internal fun AndroidHaydnBetaController.eraseEverythingLocked() = erasure.run {
     browserSessions.values.forEach { it.stop() }
     browserSessions.clear()
     browserChats.clear()
-    unsavedMissedCalls.clear()
+    callOver = null
     holdUps.clear()
     spaceSessionTokens.clear()
     sharedAccountRecords.clear()

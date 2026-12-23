@@ -191,7 +191,7 @@ class HaydnSharedTest {
         sm.onIncomingOffer("a", "chat", "Amara", video = true, peerRequestsRelayOnly = false, localHideIp = false, sdp = "v=0")
         sm.endCall("hangup")
         val idle = sm.resetToIdle()
-        for (tapped in listOf(sm.toggleMute(), sm.toggleSpeaker(), sm.toggleVideo(), sm.toggleCameraFacing())) assertEquals(idle, tapped)
+        for (tapped in listOf(sm.toggleMute(), sm.toggleSpeaker(), sm.toggleVideo(), sm.onCameraFacing("", false), sm.onCameraFailed(""))) assertEquals(idle, tapped)
     }
 
     @Test

@@ -508,9 +508,62 @@ class DirectorySyncTest {
         new.restore()
         assertEquals(setOf("Ada 1"), new.bundle.appState.conversations.map { it.title }.toSet())
         assertEquals(setOf(A), new.bundle.directoryUnchecked.keys)
-        a.slots[first] = whole
         new.sync()
-        assertEquals(setOf("Ada 1", "Ada 2"), names(new))
+        assertTrue(new.bundle.directoryUnchecked.containsKey(A) && a.slots[first]!!.second.size == 64, "nobody knows what was in it")
+        a.slots[first] = whole
+        repeat(2) { new.sync() }
+        assertEquals(setOf("Ada 1", "Ada 2"), new.bundle.appState.conversations.map { it.title }.toSet())
+        for (server in listOf(a, b)) {
+            servers.values.forEach { it.up = it === server }
+            assertEquals(setOf("Ada 1", "Ada 2"), names(new))
+        }
+    }
+
+    @Test
+    fun aListThatStaysDamagedIsReplacedAfterADay() {
+        val old = Phone(A)
+        old.knows(listOf(chat(1)))
+        old.sync()
+        val first = RecoveryBackupCrypto.directoryPageSlotId(key, 0)
+        a.slots[first] = 50L to ByteArray(64)
+        val new = Phone(A)
+        new.restore()
+        new.knows(listOf(chat(2)))
+        assertFailsWith<IOException> { new.sync(force = false) }
+        new.memory.directoryRetryAtMs.clear()
+        new.commitBundle(new.bundle.copy(directoryDamagedSinceMs = new.bundle.directoryDamagedSinceMs.mapValues { it.value - 25 * 3_600_000L }))
+        assertTrue(new.sync(force = false))
+        assertEquals(setOf("Ada 2"), names(new))
+    }
+
+    /** B missed an upload, so the same list is in the other set there. */
+    @Test
+    fun aPageThatOneServerLostComesFromTheOther() {
+        val phone = Phone(A, B)
+        fun upload(name: String) { phone.knows((1..400).map { chat(it, name) }); phone.sync() }
+        upload("Ada")
+        b.up = false
+        upload("Bob")
+        b.up = true
+        upload("Eve")
+        a.slots -= RecoveryBackupCrypto.directoryPageSlotId(key, 1)
+        val stored = Phone(A, B).read()
+        assertFalse(stored.lost)
+        assertEquals((1..400).map { "Eve $it" }.toSet(), stored.payload!!.contacts.map { it.title }.toSet())
+    }
+
+    @Test
+    fun aLostPageIsNoticedInTheBackground() {
+        val phone = Phone(A)
+        val chats = (1..400).map { chat(it) }
+        phone.knows(chats)
+        phone.sync()
+        // Which one is looked at depends on the day.
+        a.slots.keys.retainAll(setOf(RecoveryBackupCrypto.directoryPageSlotId(key, 0)))
+        assertFalse(phone.sync(force = false), "not every time")
+        phone.memory.directoryReadAtMs.clear()
+        assertTrue(phone.sync(force = false))
+        assertEquals(chats.map { it.title }.toSet(), names(phone))
     }
 
     @Test

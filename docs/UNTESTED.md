@@ -24,6 +24,9 @@ Already covered on two phones: setup, invites, text, reply, reaction, offline se
 - [x] GIFs: search, favorites and sending
 - [ ] GIFs: from the phone and from the keyboard (S for media)
 - [ ] Turning the phone while a GIF is being sent: it is sent once. Scrolling past the first GIFs with a real provider key (N)
+- [ ] Turning the phone while the photo or file picker is open: the chosen file is offered in the same chat, also after unlocking Haydn (N)
+- [ ] Several GIFs of 4000 × 4000 pixels in one chat: they stand still, and the app stays open (N)
+- [ ] Changing the phone's time zone while a chat is open: its times follow within a minute (N)
 - [ ] A file whose server copy expired, and a photo over 7 MB (N)
 - [x] iPhone photos (HEIC)
 - [x] Files close to 7 MB

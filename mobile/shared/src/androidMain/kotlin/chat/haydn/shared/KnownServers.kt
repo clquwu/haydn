@@ -3,7 +3,6 @@ package chat.haydn.shared
 import android.content.Context
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.serialization.Serializable
 import java.util.Base64
 
@@ -16,12 +15,16 @@ class KnownServers(context: Context, private val controller: AndroidHaydnBetaCon
     private val spareServers: List<String> = emptyList(),
 ) {
     private val saved = context.applicationContext.getSharedPreferences("haydn_server_list", Context.MODE_PRIVATE)
-    private val _list = MutableStateFlow(listOfNotNull(verified(saved.getString(LIST, "").orEmpty()), verified(builtIn)).maxByOrNull { it.version })
-    val list: StateFlow<ServerList?> = _list.asStateFlow()
+    private val _list: MutableStateFlow<ServerList?>
+    val list: StateFlow<ServerList?> get() = _list
 
     init {
+        // This is in the way of the first screen, and the two are mostly the same.
+        val own = verified(builtIn)
+        val last = saved.getString(LIST, "").orEmpty()
+        _list = MutableStateFlow(listOfNotNull(if (last == builtIn) null else verified(last), own).maxByOrNull { it.version })
         // An app that is released later could have an older list in it.
-        if (verified(builtIn)?.let { it.version == _list.value?.version } == true) saved.edit().putString(LIST, builtIn).apply()
+        if (last != builtIn && own != null && own.version == _list.value?.version) saved.edit().putString(LIST, builtIn).apply()
         controller.spareServers = spareServers
         controller.useServerList(_list.value)
     }

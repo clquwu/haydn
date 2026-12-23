@@ -8,6 +8,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -53,6 +56,14 @@ internal fun newAccountState(
     relayUrls = relayUrls,
     lastSyncLabel = if (restored) "Account restored" else "Account ready",
 ).withServersFrom(list)
+
+private fun RecoveryBackupCrypto.RecoverySubkeys.hex() = (dirKey + archiveKey).toHexLower()
+
+/** Which of the [servers] know an account, by what they answer to [status], and whether some gave no clear answer. */
+internal suspend fun findAccount(servers: List<String>, status: suspend (String) -> Int?): Pair<List<String>, Boolean> {
+    val answers = servers.chunked(8).flatMap { some -> coroutineScope { some.map { async { it to status(it) } }.awaitAll() } }
+    return answers.filter { it.second == 200 }.map { it.first } to answers.any { it.second !in listOf(200, 404, 410) }
+}
 
 internal suspend fun AndroidHaydnBetaController.completeOnboardingInternal(
     displayName: String,
@@ -152,46 +163,52 @@ internal suspend fun AndroidHaydnBetaController.completeOnboardingInternal(
                         existingPendingTx.accountIdHex,
                         existingPendingTx.deviceIdHex,
                     )
+                // From here on, the setup can also be finished without the words.
+                val pendingTx = if (!sameAccountRestore || existingPendingTx.backupKeysHex.isNotEmpty()) existingPendingTx
+                    else stateStore.savePendingRestoreTransaction(
+                        existingPendingTx.copy(backupKeysHex = backupSubkeys.hex()), expectedExistingTxId = existingPendingTx.txId,
+                    )
                 val matchesIntent = sameAccountRestore &&
-                    existingPendingTx.revokeOtherDevices == revokeOtherDevicesOnRestore
+                    pendingTx.revokeOtherDevices == revokeOtherDevicesOnRestore
                 val resolvedTargetRelays = if (!relayUrls.isNullOrEmpty()) {
                     canonicalizeConfiguredRelayUrls(relayUrls)
                 } else {
-                    canonicalizeConfiguredRelayUrls(existingPendingTx.relayUrls)
+                    canonicalizeConfiguredRelayUrls(pendingTx.relayUrls)
                 }
                 if (sameAccountRestore) {
                     // Audit Codex R14-H02 / R15-H02: check unanimous supersession INCLUDING any explicitly
                     // selected replacement operators (`resolvedTargetRelays`) BEFORE deciding whether to
                     // resume the old proposal or transition to durable `SUPERSEDED_CLEANUP`!
                     val supersededCleanupTx = checkAndMaybeAbandonSupersededRestore(
-                        tx = existingPendingTx,
+                        tx = pendingTx,
                         extraTargetRelays = resolvedTargetRelays,
                         allowAbandon = true,
                     )
                     if (supersededCleanupTx != null) {
                         replacementParentTx = supersededCleanupTx
                     } else if (matchesIntent) {
-                        val relaysChanged = existingPendingTx.relayUrls != resolvedTargetRelays
-                        val nextPhase = if (relaysChanged && existingPendingTx.phase >= RestorePhase.CONFIRMED) {
+                        val relaysChanged = pendingTx.relayUrls != resolvedTargetRelays
+                        val nextPhase = if (relaysChanged && pendingTx.phase >= RestorePhase.CONFIRMED) {
                             RestorePhase.PUBLISHING
                         } else {
-                            existingPendingTx.phase
+                            pendingTx.phase
                         }
                         val preservedDonors = if (relaysChanged) {
-                            (existingPendingTx.previousRelayUrls + existingPendingTx.relayUrls).distinct()
+                            (pendingTx.previousRelayUrls + pendingTx.relayUrls).distinct()
                         } else {
-                            existingPendingTx.previousRelayUrls
+                            pendingTx.previousRelayUrls
                         }
                         val updatedTx = stateStore.savePendingRestoreTransaction(
-                            existingPendingTx.copy(
+                            pendingTx.copy(
                                 phase = nextPhase,
-                                publicationConfirmed = if (relaysChanged) false else existingPendingTx.publicationConfirmed,
+                                publicationConfirmed = if (relaysChanged) false else pendingTx.publicationConfirmed,
                                 displayName = cleanName,
+                                withInvite = !inviteToken.isNullOrBlank(),
                                 relayUrls = resolvedTargetRelays,
                                 previousRelayUrls = preservedDonors,
-                                wasLockedOrCorrupted = existingPendingTx.wasLockedOrCorrupted || wasLockedOrCorrupted,
+                                wasLockedOrCorrupted = pendingTx.wasLockedOrCorrupted || wasLockedOrCorrupted,
                             ),
-                            expectedExistingTxId = existingPendingTx.txId,
+                            expectedExistingTxId = pendingTx.txId,
                         )
                         val resumed = resumePendingRestoreTransaction(
                             updatedTx,
@@ -207,6 +224,7 @@ internal suspend fun AndroidHaydnBetaController.completeOnboardingInternal(
                                     expectedCreatorAccount = parsed.accountPin!!,
                                     expectedOfferSha256 = parsed.offerSha256Pin!!,
                                     strictOriginUrl = parsed.strictOriginUrl,
+                                    atSetup = true,
                                 )
                                 if (!sent) commitBundle(bundle.copy(appState = bundle.appState.copy(requestNotSent = true)))
                             }
@@ -238,6 +256,7 @@ internal suspend fun AndroidHaydnBetaController.completeOnboardingInternal(
             canonicalizeConfiguredRelayUrls(bundle.appState.relayUrls)
         }
         var onboardingRelay = relayClientFor(effectiveRelayUrls)
+        var someDidNotAnswer = false
 
         val priorStatementJson: String? = if (replacementParentTx != null) {
             // Audit Codex R15-H02: MANDATORY continuity from the durably preserved superseded checkpoint!
@@ -314,7 +333,8 @@ internal suspend fun AndroidHaydnBetaController.completeOnboardingInternal(
             if (restoreWords != null && relayUrls.isNullOrEmpty() && remoteCheck is StatementFetchResult.NotFound) {
                 // The app may have come with other servers when the account was made.
                 val others = serverList?.servers.orEmpty().map { it.address.trim().trimEnd('/') } - effectiveRelayUrls.toSet()
-                val there = others.filter { onboardingRelay.accountStatus(it, derived.accountIdHex) == 200 }
+                val (there, silent) = findAccount(others) { onboardingRelay.accountStatus(it, derived.accountIdHex) }
+                someDidNotAnswer = silent
                 if (there.isNotEmpty()) {
                     effectiveRelayUrls = canonicalizeConfiguredRelayUrls(there)
                     onboardingRelay = relayClientFor(effectiveRelayUrls)
@@ -341,7 +361,9 @@ internal suspend fun AndroidHaydnBetaController.completeOnboardingInternal(
         }
 
         // Going on would start a second history of the same account, which its contacts refuse.
-        require(restoreWords == null || priorStatementJson != null) { HaydnErrorCopy.ACCOUNT_NOT_ON_SERVERS }
+        require(restoreWords == null || priorStatementJson != null) {
+            if (someDidNotAnswer) HaydnErrorCopy.ACCOUNT_NOT_FOUND_YET else HaydnErrorCopy.ACCOUNT_NOT_ON_SERVERS
+        }
 
         // Audit R2-H06 & R2-H07: stage new/restored account in a FRESH namespace so a failed restore
         // NEVER wipes an existing working account namespace!
@@ -432,8 +454,9 @@ internal suspend fun AndroidHaydnBetaController.completeOnboardingInternal(
                             phase = RestorePhase.PUBLISHING,
                             isFreshCreate = (restoreWords == null),
                             publicUsername = chosenHandle,
+                            withInvite = !inviteToken.isNullOrBlank(),
                             // A setup that is interrupted from here on is finished without the words.
-                            backupKeysHex = (backupSubkeys.dirKey + backupSubkeys.archiveKey).toHexLower(),
+                            backupKeysHex = backupSubkeys.hex(),
                             stagedNamespace = stagedNs,
                             accountIdHex = derived.accountIdHex,
                             deviceIdHex = deviceId,
@@ -559,9 +582,10 @@ internal suspend fun AndroidHaydnBetaController.completeOnboardingInternal(
         val pendingPubJson = if (restoreWords == null && !freshPubConfirmedNow) statementJson else null
 
         // Audit H-04: construct a BRAND-NEW account-scoped PersistedBetaBundle (NEVER retain prior account data!)
+        // The request counts as not sent until it is saved, because the app can be ended before.
         val freshApp = newAccountState(
             cleanName, chosenHandle, derived.accountIdHex, deviceId, effectiveRelayUrls, restored = restoreWords != null, serverList,
-        )
+        ).copy(requestNotSent = !inviteToken.isNullOrBlank())
         val freshBundle = syncHandleDiscoveryFields(
             PersistedBetaBundle(
                 generation = 1L,
@@ -624,6 +648,7 @@ internal suspend fun AndroidHaydnBetaController.completeOnboardingInternal(
                     expectedCreatorAccount = parsed.accountPin!!,
                     expectedOfferSha256 = parsed.offerSha256Pin!!,
                     strictOriginUrl = parsed.strictOriginUrl,
+                    atSetup = true,
                 )
                 if (!reserved) {
                     error("Invitation was already used or expired")
@@ -634,6 +659,7 @@ internal suspend fun AndroidHaydnBetaController.completeOnboardingInternal(
                 commitBundle(
                     bundle.copy(
                         appState = bundle.appState.copy(
+                            requestNotSent = false,
                             lastError = if (it is OtherServerException) {
                                 "Your account is ready. This invite uses another server. Send your request again to see which one."
                             } else {

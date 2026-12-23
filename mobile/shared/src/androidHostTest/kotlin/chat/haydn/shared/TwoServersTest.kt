@@ -4,8 +4,10 @@ import java.io.IOException
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertSame
+import kotlin.test.assertTrue
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.test.currentTime
@@ -143,7 +145,7 @@ class LeavingServersTest {
         val waiting = mutableListOf<() -> Unit>()
         val camera = CameraSwitch(start = { log += "start" }, stop = { log += "stop" }, later = { _, action -> waiting += action })
         fun wait() = waiting.toList().also { waiting.clear() }.forEach { it() }
-        camera.set(true)
+        camera.ready()
         camera.set(false)
         assertEquals(listOf("start"), log)
         wait()
@@ -157,6 +159,22 @@ class LeavingServersTest {
         camera.end()
         wait()
         assertEquals(listOf("start", "stop", "start", "stop"), log)
+    }
+
+    @Test
+    fun theCameraStaysOffWhenTheUserWasFasterAndCanBeTriedAgain() {
+        val log = mutableListOf<String>()
+        val camera = CameraSwitch(start = { log += "start" }, stop = { log += "stop" }, later = { _, action -> action() })
+        camera.set(false)
+        camera.ready()
+        assertEquals(emptyList<String>() to false, log to camera.isOn)
+        camera.set(true)
+        camera.failed()
+        assertFalse(camera.isOn)
+        camera.set(true)
+        assertEquals(listOf("start", "start"), log, "another app had it the first time")
+        camera.end()
+        assertTrue(camera.isOn, "the next call")
     }
 }
 

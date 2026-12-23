@@ -1904,6 +1904,9 @@ class HttpRelayClient(
                         failoverPool.recordSuccess(base, OperatorCapability.SIA)
                         if (revision >= 1L && body.isNotEmpty()) {
                             candidates += revision to body
+                        } else {
+                            // It has something, but what it sent is of no use.
+                            onUnreachable(base)
                         }
                     }
                     404 -> failoverPool.recordSuccess(base, OperatorCapability.SIA)
@@ -1956,6 +1959,7 @@ class HttpRelayClient(
         require(operators.isNotEmpty()) { "No backup operators configured" }
         val succeeded = mutableListOf<String>()
         var lastErr: Throwable? = null
+        var conflict: IllegalStateException? = null
         val now = System.currentTimeMillis()
         for (base in operators) {
             try {
@@ -1972,6 +1976,9 @@ class HttpRelayClient(
                 if (code in 200..299) {
                     failoverPool.recordSuccess(base, OperatorCapability.SIA)
                     succeeded += base
+                } else if (code == 409) {
+                    failoverPool.recordSuccess(base, OperatorCapability.SIA)
+                    conflict = IllegalStateException("${safeHostLabel(base)} has another backup chunk with this name")
                 } else {
                     throw IOException("PUT backup chunk -> HTTP $code")
                 }
@@ -1981,7 +1988,7 @@ class HttpRelayClient(
             }
         }
         if (succeeded.isEmpty()) {
-            throw (lastErr ?: IOException("Failed to upload encrypted archive chunk"))
+            throw (conflict ?: lastErr ?: IOException("Failed to upload encrypted archive chunk"))
         }
         succeeded
     }

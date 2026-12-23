@@ -168,6 +168,8 @@ data class PendingRestoreTransaction(
     val agreedOperatorUrls: List<String> = emptyList(),
     /** Explicit opt-in only for an interrupted fresh account creation. */
     val publicUsername: String? = null,
+    /** The user also entered an invite. It isn't kept, so if this is interrupted they have to open it again. */
+    val withInvite: Boolean = false,
     /** Both backup keys. Only the 24 words could bring them back, and a storage that is wiped loses the others. */
     val backupKeysHex: String = "",
 )
@@ -232,10 +234,10 @@ data class PersistedOutboxDraft(
     /** From then on the event isn't kept here any longer than it has to be. */
     val expiresAtMs: Long? = null,
 ) {
-    /** The group this brings a message or an invite of. Every send asks this of all that waits, and it takes a while to read. */
+    /** The group this brings a message or an invite of, or an introduction for. Every send asks this of all that waits, and it takes a while to read. */
     internal val bringsGroup: String? by lazy {
         val copy = runCatching { HaydnEvent.decode(java.util.Base64.getDecoder().decode(eventBytesB64)).kind }.getOrNull() as? EventKind.GroupSync
-        copy?.groupId?.takeIf { copy.action == "message" || copy.action == GROUP_CREATE }
+        copy?.groupId?.takeIf { copy.action == "message" || copy.action == GROUP_CREATE || copy.action == "introduce" }
     }
 }
 
@@ -281,6 +283,8 @@ data class PersistedBetaBundle(
     /** Servers that haven't answered since then, while others did. */
     val serversDownSinceMs: Map<String, Long> = emptyMap(),
     val pendingOutgoingInvites: Map<String, PendingOutgoingInvite> = emptyMap(),
+    /** The incoming call that rings, see [withRingingSettled]. */
+    val ringing: RingingCall? = null,
     /** The key that identifies each server, by address. See [ServerKeyring]. */
     val serverIdentities: Map<String, String> = emptyMap(),
     /** Requests that go out once this phone's clock has caught up with the invite's, by invite token. */
@@ -332,6 +336,8 @@ data class PersistedBetaBundle(
     val directoryUnchecked: Map<String, Long> = emptyMap(),
     /** Since when a page of the stored contact list is missing on every server. */
     val directoryLostSinceMs: Long = 0L,
+    /** By server in [directoryUnchecked], since when its contact list can't be opened. */
+    val directoryDamagedSinceMs: Map<String, Long> = emptyMap(),
     /**
      * When the contact list or backup was written that says whether the message backup is on. 0 if a restore found none,
      * [CHOSEN_HERE] once the user chose on this phone.
@@ -401,6 +407,10 @@ data class PersistedBetaBundle(
     /** Every request needs them, and finding them takes a look at every chat. */
     internal val allChatServers: Set<String> by lazy { findChatServers(includeArchived = true) }
 }
+
+/** An incoming call, with the message that says it was missed. */
+@Serializable
+data class RingingCall(val callIdHex: String, val conversationId: String, val notice: BetaMessage)
 
 /** The lower account ID of the two makes the one-time invite. The group's owner passes it on. */
 @Serializable
@@ -592,15 +602,17 @@ internal class StateFolder(private val dir: File, private val pages: HistoryPage
     fun keepOnly(state: String, usedPages: Set<String>) {
         val before = only
         only = null
-        if (before != null && before.second == usedPages) {
-            if (before.first != state) File(dir, before.first).delete()
+        val old = if (before != null && before.second == usedPages) {
+            listOf(before.first).filter { it != state }
         } else {
-            dir.list()?.forEach { name ->
+            dir.list()?.filter { name ->
                 val oldState = name.startsWith("state.g") && name.endsWith(".enc") && name != state
-                if (oldState || CUT_OFF_SAVE.matches(name) || pages.isLeftOver(name, usedPages)) File(dir, name).delete()
-            }
+                oldState || CUT_OFF_SAVE.matches(name) || pages.isLeftOver(name, usedPages)
+            } ?: return
         }
-        only = state to usedPages
+        for (name in old) File(dir, name).delete()
+        // What can't be deleted now is looked for again with the next save.
+        if (old.none { File(dir, it).exists() }) only = state to usedPages
     }
 
     private companion object {

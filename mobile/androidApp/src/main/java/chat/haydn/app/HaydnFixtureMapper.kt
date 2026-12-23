@@ -11,6 +11,7 @@ import chat.haydn.shared.imageLabel
 import chat.haydn.shared.isGif
 import chat.haydn.shared.sentToSomeLabel
 import chat.haydn.shared.summary
+import chat.haydn.ui.haydn.dayOf
 import chat.haydn.ui.model.ChatMessage
 import chat.haydn.ui.model.ConversationItem
 import chat.haydn.ui.model.DeliveryState
@@ -20,6 +21,7 @@ import chat.haydn.ui.model.HaydnFixture
 import chat.haydn.ui.model.LinkedDevice
 import chat.haydn.ui.model.TrustState
 import chat.haydn.ui.model.firstLetter
+import java.time.ZoneId
 
 internal fun BetaMessage.replyTargetText(): String = summary() ?: "Message"
 
@@ -173,12 +175,14 @@ object HaydnFixtureMapper {
         BetaDeliveryStatus.FAILED -> DeliveryState.Failed
     }
 
-    private fun mapMessagesWithRuns(messages: List<BetaMessage>, hiddenIds: Set<String>): List<ChatMessage> =
-        messages.mapIndexed { idx, msg ->
+    private fun mapMessagesWithRuns(messages: List<BetaMessage>, hiddenIds: Set<String>): List<ChatMessage> {
+        val zone = ZoneId.systemDefault()
+        val days = messages.map { dayOf(it.createdAtMs, zone) }
+        return messages.mapIndexed { idx, msg ->
             val prev = messages.getOrNull(idx - 1)
             val next = messages.getOrNull(idx + 1)
-            val isFirst = prev == null || prev.isNotice || prev.fromMe != msg.fromMe || prev.senderName != msg.senderName
-            val isLast = next == null || next.isNotice || next.fromMe != msg.fromMe || next.senderName != msg.senderName
+            val isFirst = prev == null || prev.isNotice || prev.fromMe != msg.fromMe || prev.senderName != msg.senderName || days[idx - 1] != days[idx]
+            val isLast = next == null || next.isNotice || next.fromMe != msg.fromMe || next.senderName != msg.senderName || days[idx + 1] != days[idx]
 
             val renderedText = buildString {
                 if (msg.voiceDurationMs == null && !msg.text.isNullOrBlank()) {
@@ -219,6 +223,7 @@ object HaydnFixtureMapper {
                 voiceCaption = msg.voiceCaption?.takeIf { it.isNotBlank() },
             )
         }
+    }
 
     private fun initialsFor(name: String): String =
         name.trim().split(Regex("\\s+")).take(2)

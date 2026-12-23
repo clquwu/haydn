@@ -1,8 +1,6 @@
 import { expect } from '@mobilewright/test';
 import { execFileSync } from 'node:child_process';
 import { join } from 'node:path';
-import jsQR from 'jsqr';
-import { PNG } from 'pngjs';
 import { APP, serial, type Phone } from './phones';
 
 const RELAY = process.env.HAYDN_RELAY_URL ?? 'http://10.0.2.2:8787';
@@ -42,15 +40,15 @@ async function tapAfterScroll(phone: Phone, label: string) {
   await text(phone, label).tap();
 }
 
-/** Reads the QR code shown on a phone, as a friend's camera would. */
-export async function scanQr(phone: Phone) {
-  let link: string | undefined;
-  await expect.poll(async () => {
-    const png = PNG.sync.read(await phone.screen.screenshot());
-    link = jsQR(new Uint8ClampedArray(png.data), png.width, png.height)?.data;
-    return link;
-  }, { timeout: 30_000 }).toMatch(/^haydn:\/\//);
-  return link!;
+/** Reads the invite that a phone shows. Haydn blocks screenshots there, so copy the link and paste it in the next tab. */
+export async function inviteLink(phone: Phone) {
+  await expect(text(phone, 'Copy link')).toBeVisible();
+  await text(phone, 'Copy link').tap();
+  await text(phone, 'Join').first().tap();
+  await phone.screen.getByLabel('Paste').tap();
+  const link = (await text(phone, /^haydn:\/\//).first().getText()).trim();
+  await text(phone, 'Invite').first().tap();
+  return link;
 }
 
 export async function send(phone: Phone, message: string) {

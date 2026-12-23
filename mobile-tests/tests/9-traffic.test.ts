@@ -1,6 +1,6 @@
 import { createServer, request, type Server } from 'node:http';
 import { expect, test } from './support/phones';
-import { adb, createAccount, lock, openTab, scanQr, send, servers, text, unlock } from './support/haydn';
+import { adb, createAccount, lock, openTab, inviteLink, send, servers, text, unlock } from './support/haydn';
 
 // Counts what the app asks a server for. Starts over with two new accounts, and needs a relay on port HAYDN_COUNTED
 // that was started with `--public-origin 10.0.2.2:8796`. Everything passes through a counter on port 8796.
@@ -47,7 +47,7 @@ test('a phone with nothing to do asks for little', async ({ phones: { alice, bob
   await createAccount(alice, 'Alice', undefined, relay);
   await alice.screen.getByLabel('New chat').tap();
   await text(alice, 'Create one-time invite').tap();
-  await bob.openUrl(await scanQr(alice));
+  await bob.openUrl(await inviteLink(alice));
   await expect(text(bob, 'Continue & send hello')).toBeVisible();
   await createAccount(bob, 'Bob', { hello: 'Hi Alice' }, relay);
   await text(alice, 'Requests (1)').tap();

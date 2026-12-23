@@ -46,6 +46,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.ModalBottomSheetProperties
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Text
@@ -77,6 +78,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.SecureFlagPolicy
 import chat.haydn.shared.ChatInput
 import chat.haydn.shared.HaydnAppState
 import chat.haydn.shared.PendingHandleRequest
@@ -157,6 +159,8 @@ fun InvitesAndRequestsSheet(
         onDismissRequest = onDismiss,
         containerColor = colors.surfaceContainerLow,
         sheetState = rememberBottomSheetState(SheetValue.Hidden, setOf(SheetValue.Hidden, SheetValue.Expanded)),
+        // Whoever has a picture of the QR code can use the invite.
+        properties = ModalBottomSheetProperties(securePolicy = SecureFlagPolicy.SecureOn),
     ) {
         Column(
             Modifier.fillMaxWidth().navigationBarsPadding().verticalScroll(scroll)

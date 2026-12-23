@@ -103,17 +103,20 @@ internal fun PersistedBetaBundle.withReactionsInPages(
         val recent = appState.conversations.firstOrNull { it.id == chat }?.messages.orEmpty().mapTo(HashSet()) { it.eventIdHex }
         val older = changes.filterKeys { it !in recent }.toMutableMap()
         if (older.size <= MAX_REACTIONS_APART) continue
+        var allRead = true
         val history = localHistory[chat]?.let { local ->
             local.copy(
                 pages = local.pages.map { page ->
                     val messages = read(chat, page.file)
+                    if (messages == null) allRead = false
                     if (messages == null || messages.none { it.eventIdHex in older }) return@map page
                     val changed = messages.map { it.copy(reactions = it.reactions.changedBy(older.remove(it.eventIdHex))) }
                     page.writtenTo(write(chat, changed).also { rewritten(page.file, it) })
                 },
             )
         }
-        val left = older.keys.toList().takeLast(MAX_REACTIONS_APART / 2).toSet()
+        // They may belong to a page that can be read again next time.
+        val left = older.keys.toList().takeLast(if (allRead) MAX_REACTIONS_APART / 2 else 2 * MAX_REACTIONS_APART).toSet()
         next = next.copy(
             localHistory = if (history == null) next.localHistory else next.localHistory + (chat to history),
             reactionIndex = next.reactionIndex + (chat to changes.filterKeys { it in recent || it in left }),

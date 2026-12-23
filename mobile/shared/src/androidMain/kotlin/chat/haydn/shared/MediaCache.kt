@@ -11,6 +11,11 @@ class MediaCache(private val folder: File, private val maxBytes: Long = MAX_BYTE
     private var secret: ByteArray? = null
     private var size = -1L
 
+    /** Another number after [clear]. */
+    @Volatile
+    var turn = 0
+        private set
+
     @Synchronized
     fun get(id: String): ByteArray? = quietly { secret ->
         val file = file(id, secret).takeIf { it.isFile } ?: return@quietly null
@@ -23,8 +28,10 @@ class MediaCache(private val folder: File, private val maxBytes: Long = MAX_BYTE
     @Synchronized
     fun has(id: String): Boolean = quietly { file(id, it).isFile } == true
 
+    /** [since] is the [turn] when the download or upload began. Nothing of a wiped account comes back here. */
     @Synchronized
-    fun put(id: String, content: ByteArray) {
+    fun put(id: String, content: ByteArray, since: Int = turn) {
+        if (since != turn) return
         quietly { secret ->
             if (content.size > maxBytes / 4) return@quietly
             val file = file(id, secret)
@@ -58,6 +65,7 @@ class MediaCache(private val folder: File, private val maxBytes: Long = MAX_BYTE
     /** For a wiped account. The next one gets another key. */
     @Synchronized
     fun clear() {
+        turn++
         folder.deleteRecursively()
         secret?.fill(0)
         secret = null

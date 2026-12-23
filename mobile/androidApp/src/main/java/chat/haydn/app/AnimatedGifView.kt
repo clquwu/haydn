@@ -1,7 +1,9 @@
 package chat.haydn.app
 
+import android.graphics.BitmapFactory
 import android.graphics.ImageDecoder
 import android.graphics.drawable.AnimatedImageDrawable
+import android.graphics.drawable.BitmapDrawable
 import android.widget.ImageView
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -22,6 +24,7 @@ import androidx.lifecycle.compose.LifecycleStartEffect
 import chat.haydn.shared.BetaConversation
 import chat.haydn.shared.BetaMessage
 import chat.haydn.shared.HaydnBetaController
+import chat.haydn.shared.decodePhoto
 import chat.haydn.shared.isGif
 import kotlinx.coroutines.*
 import java.nio.ByteBuffer
@@ -33,6 +36,18 @@ private val PHOTO_TYPES = setOf("image/jpeg", "image/jpg", "image/png", "image/w
 
 /** Still images Android can draw in the chat. Anything else stays a file card. */
 internal fun isInlinePhotoType(mime: String?): Boolean = mime?.trim()?.lowercase() in PHOTO_TYPES
+
+/**
+ * Android decodes an animation at full size, whatever sample size is set, and keeps several frames of it. So a small file can
+ * take a lot of memory, and a larger one than this stands still.
+ */
+private const val MAX_ANIMATED_PIXELS = 1_000_000L
+
+private fun pixelsOf(image: ByteArray): Long {
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeByteArray(image, 0, image.size, bounds)
+    return bounds.outWidth.toLong() * bounds.outHeight
+}
 
 private const val MAX_CACHED_BYTES = 24 * 1024 * 1024
 
@@ -212,12 +227,18 @@ internal fun AnimatedGifBytesView(
                     onClaim()
                     try {
                         val drawable = withContext(Dispatchers.Default) {
+                            if (!photo) {
+                                val pixels = pixelsOf(bytes)
+                                require(pixels <= 16_000_000L)
+                                if (pixels > MAX_ANIMATED_PIXELS) {
+                                    return@withContext BitmapDrawable(context.resources, requireNotNull(decodePhoto(bytes, side = 768)))
+                                }
+                            }
                             val source = ImageDecoder.createSource(ByteBuffer.wrap(bytes))
                             ImageDecoder.decodeDrawable(source) { decoder, info, _ ->
                                 require(if (photo) isInlinePhotoType(info.mimeType) else info.mimeType == "image/gif")
                                 val size = info.size
-                                // Animated images are decoded at full size, whatever sample size is set.
-                                require(size.width.toLong() * size.height <= if (photo) 64_000_000L else 16_000_000L)
+                                require(size.width.toLong() * size.height <= if (photo) 64_000_000L else MAX_ANIMATED_PIXELS)
                                 val longest = maxOf(size.width, size.height)
                                 if (longest > 768) decoder.setTargetSampleSize((longest + 767) / 768)
                             }

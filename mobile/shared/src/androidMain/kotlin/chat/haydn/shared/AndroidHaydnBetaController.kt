@@ -150,6 +150,8 @@ class AndroidHaydnBetaController(
                     if (ended != null) webRtcEngine.endSession(callIdHex)
                 }
             },
+            onCameraFacing = { callIdHex, front -> synchronized(callSm) { _activeCall.value = callSm.onCameraFacing(callIdHex, front) } },
+            onCameraFailed = { callIdHex -> synchronized(callSm) { _activeCall.value = callSm.onCameraFailed(callIdHex) } },
         )
     }
 
@@ -191,8 +193,8 @@ class AndroidHaydnBetaController(
     internal val syncMutex = Mutex()
 
     internal var bundle: PersistedBetaBundle = PersistedBetaBundle()
-    /** Only touched inside [serializedTx]. The next sync saves them. */
-    internal val unsavedMissedCalls = mutableListOf<Pair<String, BetaMessage>>()
+    /** Only touched while holding [callSm]. */
+    internal var callOver: CallOver? = null
     /** One question at a time. */
     internal val askingIfHungUp = Mutex()
     internal val browserSessions = mutableMapOf<String, BrowserSession>()
@@ -1456,8 +1458,11 @@ class AndroidHaydnBetaController(
         strictOriginUrl: String? = null,
         groupOnly: Boolean = false,
         creatorName: String = "",
+        /** Once the request is saved, the note that it wasn't sent goes. */
+        atSetup: Boolean = false,
     ): Boolean {
         val app = bundle.appState
+        fun PersistedBetaBundle.requestSaved() = if (atSetup) copy(appState = appState.copy(requestNotSent = false)) else this
         val trimmed = introText.trim().truncateUtf8Bytes(HaydnConstants.MAX_INTRO_TEXT_BYTES)
         require(trimmed.isNotEmpty()) { "Write a short hello first." }
         val relay = relayClientForChat(strictOriginUrl)
@@ -1505,7 +1510,7 @@ class AndroidHaydnBetaController(
                 bundle.copy(
                     heldInviteRequests = bundle.heldInviteRequests + (token to held),
                     appState = if (groupOnly) bundle.appState else bundle.appState.copy(lastSyncLabel = "Sending your request…", lastError = null),
-                ),
+                ).requestSaved(),
             )
             return true
         }
@@ -1552,7 +1557,7 @@ class AndroidHaydnBetaController(
             expiresAtMs = resolvedExpiry,
             groupOnly = groupOnly,
         )
-        commitBundle(bundle.copy(pendingOutgoingInvites = bundle.pendingOutgoingInvites + (token to prePinned)))
+        commitBundle(bundle.copy(pendingOutgoingInvites = bundle.pendingOutgoingInvites + (token to prePinned)).requestSaved())
 
         val bodyObj = JSONObject()
             .put("joiner_account", app.meAccountIdHex)
@@ -2366,6 +2371,7 @@ class AndroidHaydnBetaController(
         try {
             runCatching {
                 val account = bundle.appState.meAccountIdHex
+                val cacheTurn = stateStore.mediaCache.turn
                 // Audit M-06 & H-01 & Codex R10-M09 & Codex R11-M07 & Neon/Codex R12-H01:
                 // Generate the REAL non-zero 16-byte eventId BEFORE prototype validation (reusing it in the final
                 // event!) and cap worstCaseMirrors to at most 2 (matching HttpRelayClient.putEncryptedBlob & validate() <= 4)!
@@ -2429,7 +2435,7 @@ class AndroidHaydnBetaController(
                     recipients = bundle.mediaRecipients(conversationId),
                 )
                 // The sender's own chat shows it without downloading it again.
-                stateStore.mediaCache.put("file:$objectId", ciphertext)
+                stateStore.mediaCache.put("file:$objectId", ciphertext, cacheTurn)
                 // Audit Neon R8-M04 / R8-M13 / Codex R9-M14: apply explicit shareable media-mirror eligibility policy!
                 val wireMirrors = stored.servers.filter { isShareableMediaMirrorUrl(it, allowDebugLoopback = isDebuggableBuild()) }
 
@@ -2538,6 +2544,7 @@ class AndroidHaydnBetaController(
         try {
             runCatching {
                 val account = bundle.appState.meAccountIdHex
+                val cacheTurn = stateStore.mediaCache.turn
                 // Audit M-06 & H-01 & Codex R10-M09 & Codex R11-M07: sanitize & validate non-empty attachment AND
                 // validate the complete prototype FileCard event with worst-case shareable mirror URLs BEFORE
                 // encrypting or uploading any blob to relay storage!
@@ -2623,7 +2630,7 @@ class AndroidHaydnBetaController(
                                 mirrorAllHealthy = true,
                                 recipients = recipients,
                             )
-                            stateStore.mediaCache.put("file:${preview.idHex}", preview.sealed)
+                            stateStore.mediaCache.put("file:${preview.idHex}", preview.sealed, cacheTurn)
                         }.onFailure { if (it is CancellationException) throw it }
                     }
                     relayClient().putEncryptedBlob(
@@ -2635,7 +2642,7 @@ class AndroidHaydnBetaController(
                     )
                 }
                 // The sender's own chat shows it without downloading it again.
-                stateStore.mediaCache.put("file:$objectId", ciphertext)
+                stateStore.mediaCache.put("file:$objectId", ciphertext, cacheTurn)
                 // Audit Neon R8-M04 / R8-M13 / Codex R9-M14: apply explicit shareable media-mirror eligibility policy!
                 val wireMirrors = stored.servers.filter { isShareableMediaMirrorUrl(it, allowDebugLoopback = isDebuggableBuild()) }
 
@@ -2758,6 +2765,7 @@ class AndroidHaydnBetaController(
         val address = PreviewAddress(photoKey)
         try {
             val cache = stateStore.mediaCache
+            val cacheTurn = cache.turn
             val name = "file:${address.idHex}"
             val kept = withContext(Dispatchers.IO) { cache.get(name) }
             // Nothing to save when the whole photo is here already.
@@ -2765,7 +2773,7 @@ class AndroidHaydnBetaController(
             val sealed = kept ?: (relayClient().getEncryptedBlobChecked(address.idHex, servers, null) as? MediaDownloadResult.Ok)?.bytes ?: return null
             if (PreviewAddress.photoIdHex(photoKey, sealed) != photoIdHex) return null
             val padded = PlatformCrypto.aes256GcmDecrypt(address.key, sealed, mediaAad(groupIdHex, address.idHex))
-            if (kept == null) withContext(Dispatchers.IO) { cache.put(name, sealed) }
+            if (kept == null) withContext(Dispatchers.IO) { cache.put(name, sealed, cacheTurn) }
             return MediaBlobPadding.unpad(padded)
         } finally {
             address.key.fill(0)
@@ -2787,6 +2795,7 @@ class AndroidHaydnBetaController(
             require(Regex("^[0-9a-f]{64}$").matches(expectedShaLower)) {
                 "Missing or invalid media SHA-256 commitment. Refusing unauthenticated blob."
             }
+            val cacheTurn = stateStore.mediaCache.turn
             val cached = withContext(Dispatchers.IO) { stateStore.mediaCache.get("file:$objectIdHex") }
                 ?.takeIf { PlatformCrypto.sha256(it).toHexLower() == expectedShaLower }
             val ciphertext = cached ?: when (
@@ -2812,7 +2821,7 @@ class AndroidHaydnBetaController(
                 key.fill(0)
             }
             // Only what could be opened is worth keeping.
-            if (cached == null) withContext(Dispatchers.IO) { stateStore.mediaCache.put("file:$objectIdHex", ciphertext) }
+            if (cached == null) withContext(Dispatchers.IO) { stateStore.mediaCache.put("file:$objectIdHex", ciphertext, cacheTurn) }
             MediaBlobPadding.unpad(decrypted)
         }
     }
@@ -2832,10 +2841,11 @@ class AndroidHaydnBetaController(
 
     override suspend fun downloadRelayGif(pathOrUrl: String, again: Boolean): Result<ByteArray> =
         runCatching {
+            val cacheTurn = stateStore.mediaCache.turn
             if (again) withContext(Dispatchers.IO) { stateStore.mediaCache.forget("gif:$pathOrUrl") }
             withContext(Dispatchers.IO) { stateStore.mediaCache.get("gif:$pathOrUrl") }
                 ?: relayClient().downloadRelayGif(pathOrUrl).also { gif ->
-                    withContext(Dispatchers.IO) { stateStore.mediaCache.put("gif:$pathOrUrl", gif) }
+                    withContext(Dispatchers.IO) { stateStore.mediaCache.put("gif:$pathOrUrl", gif, cacheTurn) }
                 }
         }
 
@@ -2872,6 +2882,7 @@ class AndroidHaydnBetaController(
                     error("Group calls support audio only.")
                 }
                 val effectiveVideo = if (isGroup) false else video
+                requireOpenGroup(conversationId)
                 val groupMeta = if (isGroup) bundle.smallGroups[conversationId] else null
                 val dmMeta = if (!isGroup) {
                     val m = ensureConversationAuthorizedForSend(conversationId)
@@ -2983,6 +2994,7 @@ class AndroidHaydnBetaController(
                 val cur = synchronized(callSm) { callSm.state }
                 val convId = cur.conversationId
                 val isGroup = cur.isGroupCall || convId in bundle.smallGroups
+                requireOpenGroup(convId)
                 val effectiveVideo = if (isGroup) false else withVideo
                 val dmMeta = if (!isGroup) {
                     val m = ensureConversationAuthorizedForSend(convId)
@@ -2999,6 +3011,8 @@ class AndroidHaydnBetaController(
                     callSm.acceptIncomingMultiTurn(effectiveVideo, turnServers, callIdHex).getOrThrow().also { _activeCall.value = it }
                 }
                 answering = accepted
+                // From here on it can't become a missed call.
+                if (bundle.ringing?.callIdHex == callIdHex) commitBundle(bundle.copy(ringing = null))
 
                 val peerKey = if (isGroup) accepted.callerAccountIdHex else dmMeta!!.peerAccountIdHex
                 val remoteSdp = accepted.remoteOfferSdp.orEmpty()
@@ -3056,6 +3070,7 @@ class AndroidHaydnBetaController(
             val cur = callSm.state
             if (cur.phase == CallPhase.IDLE || (callIdHex != null && cur.callIdHex != callIdHex)) return
             _endingCalls.update { it + 1 }
+            callOver = CallOver(cur.callIdHex, missed = cur.phase == CallPhase.INCOMING_RINGING && reason == CALL_NOT_ANSWERED)
             callSm.endCall(reason)
             _activeCall.value = callSm.resetToIdle()
             cur
@@ -3076,9 +3091,7 @@ class AndroidHaydnBetaController(
 
     private suspend fun tellCallEnded(cur: ActiveCallState, reason: String) {
         if (groupCall.isIn(cur.callIdHex)) groupCall.endCall()
-        if (reason == CALL_NOT_ANSWERED && cur.phase == CallPhase.INCOMING_RINGING) {
-            noteMissedCall(cur)
-        }
+        settleRinging()
         if (cur.callIdHex.isNotEmpty() && cur.conversationId.isNotEmpty()) {
             val endEvent = HaydnEvent(
                 eventIdHex = PlatformCrypto.randomBytes(16).toHexLower(),
@@ -3106,7 +3119,9 @@ class AndroidHaydnBetaController(
 
     override fun toggleCallVideo() = changeCall({ toggleVideo() }) { setVideoEnabled(it.videoEnabled) }
 
-    override fun toggleCallCamera() = changeCall({ toggleCameraFacing() }) { switchCamera() }
+    override fun toggleCallCamera() {
+        if (activeCall.value.videoEnabled) webRtcEngine.switchCamera()
+    }
 
     /** In one step, or a call that ends meanwhile would come back on the screen, or leave its sound settings behind. */
     private inline fun changeCall(change: CallStateMachine.() -> ActiveCallState, apply: AndroidWebRtcEngine.(ActiveCallState) -> Unit) {

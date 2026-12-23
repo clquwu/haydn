@@ -1,5 +1,5 @@
 import { APP, expect, test } from './support/phones';
-import { createAccount, openChat, scanQr, send, startOver, text } from './support/haydn';
+import { createAccount, openChat, inviteLink, send, startOver, text } from './support/haydn';
 import { address, localServers } from './support/local-servers';
 
 test.describe.configure({ mode: 'serial' });
@@ -28,7 +28,7 @@ test('a phone asks before it uses a server that somebody else chose', async ({ p
   await createAccount(alice, 'Alice', undefined, `${address(ONE)}, ${address(TWO)}`);
   await alice.screen.getByLabel('New chat').tap();
   await text(alice, 'Create one-time invite').tap();
-  const link = await scanQr(alice);
+  const link = await inviteLink(alice);
   if (new URL(link).searchParams.get('r')!.endsWith(`:${TWO}`)) [shared, hers] = [TWO, ONE];
   await bob.openUrl(link);
   await expect(text(bob, 'Continue & send hello')).toBeVisible();

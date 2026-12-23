@@ -9,9 +9,7 @@
   "private": true,
   "devDependencies": {
     "@mobilewright/test": "^1.3.0",
-    "jsqr": "^1.4.0",
     "mobilewright": "^1.3.0",
-    "playwright": "^1.66.1",
-    "pngjs": "^7.0.0"
+    "playwright": "^1.66.1"
   }
 }

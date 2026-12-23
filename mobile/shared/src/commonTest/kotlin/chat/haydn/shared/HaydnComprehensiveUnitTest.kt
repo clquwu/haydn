@@ -192,7 +192,9 @@ class HaydnComprehensiveUnitTest {
         assertFalse(sm.state.speakerOn)
         sm.toggleVideo()
         assertFalse(sm.state.videoEnabled)
-        sm.toggleCameraFacing()
+        sm.onCameraFacing("another call", front = false)
+        assertTrue(sm.state.frontCamera)
+        sm.onCameraFacing(sm.state.callIdHex, front = false)
         assertFalse(sm.state.frontCamera)
 
         sm.endCall("hangup")

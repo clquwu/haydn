@@ -12,16 +12,10 @@ import kotlinx.coroutines.launch
 internal fun AndroidHaydnBetaController.joinOthersInCall(call: ActiveCallState, early: Map<String, GroupCallPeers.Offer>) {
     val group = bundle.smallGroups[call.conversationId] ?: return
     val others = group.memberAccountIds.filter { it != bundle.appState.meAccountIdHex && it != call.callerAccountIdHex }
-    for (account in others.sortedByDescending { it in early }) {
-        controllerScope.launch {
-            serializedTx {
-                val offer = early[account]
-                when {
-                    offer != null -> answerIfWanted(call.callIdHex, account, offer)
-                    groupCall.isIn(call.callIdHex) && groupCall.needsOffer(account) -> offerConnection(account)
-                }
-            }
-        }
+    val (joined, silent) = others.partition { it in early }
+    for (account in joined) answerIfWanted(call.callIdHex, account, early.getValue(account))
+    for (account in silent) controllerScope.launch {
+        serializedTx { if (groupCall.isIn(call.callIdHex) && groupCall.needsOffer(account)) offerConnection(account) }
     }
 }
 
@@ -29,9 +23,7 @@ internal fun AndroidHaydnBetaController.joinOthersInCall(call: ActiveCallState, 
 internal fun AndroidHaydnBetaController.memberJoinedCall(groupIdHex: String, account: String, offer: EventKind.CallOffer) {
     val call = synchronized(callSm) { callSm.state }
     if (groupCall.isIn(offer.callIdHex) && call.conversationId != groupIdHex) return
-    controllerScope.launch {
-        serializedTx { answerIfWanted(offer.callIdHex, account, GroupCallPeers.Offer(offer.sdp, offer.relayOnly)) }
-    }
+    answerIfWanted(offer.callIdHex, account, GroupCallPeers.Offer(offer.sdp, offer.relayOnly))
 }
 
 internal suspend fun AndroidHaydnBetaController.memberAnsweredCall(account: String, answer: EventKind.CallAnswer) {
@@ -58,8 +50,15 @@ internal fun AndroidHaydnBetaController.groupCallPeerLeft(callIdHex: String, acc
     }
 }
 
-private suspend fun AndroidHaydnBetaController.answerIfWanted(callIdHex: String, account: String, offer: GroupCallPeers.Offer) {
-    if (!groupCall.onOffer(callIdHex, bundle.appState.meAccountIdHex, account, offer)) return
+/** Notes at once that [account] is in the call, in the order in which things arrive. Only connecting comes later. */
+private fun AndroidHaydnBetaController.answerIfWanted(callIdHex: String, account: String, offer: GroupCallPeers.Offer) {
+    if (groupCall.onOffer(callIdHex, bundle.appState.meAccountIdHex, account, offer)) {
+        controllerScope.launch { serializedTx { answerMember(callIdHex, account, offer) } }
+    }
+}
+
+private suspend fun AndroidHaydnBetaController.answerMember(callIdHex: String, account: String, offer: GroupCallPeers.Offer) {
+    if (!groupCall.stillWants(callIdHex, account, offer)) return
     val call = synchronized(callSm) { callSm.state }
     // Hung up, and the others are told next.
     if (call.callIdHex != callIdHex) return

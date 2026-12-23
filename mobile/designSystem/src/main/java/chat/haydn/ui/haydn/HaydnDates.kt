@@ -26,20 +26,27 @@ import kotlinx.coroutines.delay
 private val thisYear = DateTimeFormatter.ofPattern("EEE d MMM", Locale.ENGLISH)
 private val otherYear = DateTimeFormatter.ofPattern("EEE d MMM yyyy", Locale.ENGLISH)
 
-internal fun dayOf(timestampMs: Long, zone: ZoneId = ZoneId.systemDefault()): LocalDate =
+fun dayOf(timestampMs: Long, zone: ZoneId = ZoneId.systemDefault()): LocalDate =
     Instant.ofEpochMilli(timestampMs).atZone(zone).toLocalDate()
 
 /** Also right when a chat stays open past midnight or the phone gets another time zone. */
 @Composable
-internal fun rememberToday(): LocalDate {
-    var today by remember { mutableStateOf(LocalDate.now()) }
+internal fun rememberToday(): LocalDate = lookEveryMinute { LocalDate.now() }
+
+/** The phone's time zone, also after it changes. */
+@Composable
+fun rememberZone(): ZoneId = lookEveryMinute { ZoneId.systemDefault() }
+
+@Composable
+private fun <T> lookEveryMinute(look: () -> T): T {
+    var value by remember { mutableStateOf(look()) }
     LaunchedEffect(Unit) {
         while (true) {
-            today = LocalDate.now()
+            value = look()
             delay(60_000)
         }
     }
-    return today
+    return value
 }
 
 internal fun dayLabel(day: LocalDate, today: LocalDate): String = when {

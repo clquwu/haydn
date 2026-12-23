@@ -47,6 +47,21 @@ class GroupCallPeersTest {
     }
 
     @Test
+    fun someoneWhoLeavesBeforeTheyAreConnectedIsNotAnswered() {
+        val carol = GroupCallPeers().apply { answerCall("call", "alice") }
+        assertTrue(carol.onOffer("call", me = "carol", from = "bob", offer))
+        assertTrue(carol.stillWants("call", "bob", offer))
+        carol.left("call", "bob")
+        carol.left("call", "alice")
+        assertFalse(carol.stillWants("call", "bob", offer))
+        assertFalse(carol.hasJoined())
+        val again = offer.copy()
+        assertTrue(carol.onOffer("call", me = "carol", from = "bob", again))
+        assertFalse(carol.stillWants("call", "bob", offer), "only the newer one counts")
+        assertTrue(carol.stillWants("call", "bob", again))
+    }
+
+    @Test
     fun whenBothOfferAtOnceExactlyOneOfThemAnswers() {
         val bob = GroupCallPeers().apply { answerCall("call", "alice"); offered("carol") }
         val carol = GroupCallPeers().apply { answerCall("call", "alice"); offered("bob") }

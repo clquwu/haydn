@@ -110,6 +110,22 @@ class SignedFilesTest {
     }
 
     @Test
+    fun aDownloadThatEndsAfterTheAccountWasDeletedIsNotKept() {
+        val folder = kotlin.io.path.createTempDirectory().toFile()
+        try {
+            val cache = MediaCache(File(folder, "media")) { ByteArray(32) { 5 } }
+            val before = cache.turn
+            cache.clear()
+            cache.put("a", ByteArray(100), before)
+            assertNull(cache.get("a"))
+            cache.put("a", ByteArray(100), cache.turn)
+            assertNotNull(cache.get("a"))
+        } finally {
+            folder.deleteRecursively()
+        }
+    }
+
+    @Test
     fun picturesAreKeptEncryptedAndTheOldestGoFirst() {
         val folder = kotlin.io.path.createTempDirectory().toFile()
         try {

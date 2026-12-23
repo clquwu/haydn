@@ -135,6 +135,31 @@ class NewAccountTest {
     }
 }
 
+class RingingCallTest {
+    private val notice = BetaMessage("offer", fromMe = false, senderName = null, text = "Missed audio call", createdAtMs = 1, timeLabel = "", isNotice = true)
+    private val rings = PersistedBetaBundle(
+        ringing = RingingCall("call", "c", notice),
+        appState = HaydnAppState(conversations = listOf(BetaConversation("c", "c", "Ada", "ada"))),
+    )
+    private fun PersistedBetaBundle.after(over: CallOver?, current: String = "") = withRingingSettled(current, over) { false }
+    private fun PersistedBetaBundle.missed() = appState.conversations.single().messages
+
+    @Test
+    fun aCallThatRangIsMissedOnceUnlessItWasDeclined() {
+        assertSame(rings, rings.after(null, current = "call"), "it still rings")
+        val json = Json { ignoreUnknownKeys = true }
+        val restarted = json.decodeFromString<PersistedBetaBundle>(json.encodeToString(rings)).after(null)
+        assertEquals(listOf(notice) to null, restarted.missed() to restarted.ringing, "the app was ended while it rang")
+        assertEquals(1, restarted.appState.conversations.single().unreadCount)
+        assertSame(restarted, restarted.after(null))
+        assertEquals(listOf(notice), rings.after(CallOver("call", missed = true)).missed())
+        assertEquals(1, restarted.copy(ringing = rings.ringing).after(null).missed().size, "its offer was read twice")
+        val declined = rings.after(CallOver("call", missed = false))
+        assertEquals(emptyList<BetaMessage>() to null, declined.missed() to declined.ringing)
+        assertEquals(listOf(notice), rings.after(CallOver("another call", missed = false)).missed())
+    }
+}
+
 class SavedSizeTest {
     @Test
     fun emptyFieldsAreNotWrittenAndComeBackTheSame() {

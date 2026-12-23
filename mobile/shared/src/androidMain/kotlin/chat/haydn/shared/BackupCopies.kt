@@ -48,6 +48,8 @@ data class BackupCopy(
     val sinceMs: Long = 0L,
     /** When it was last used, give or take a month. */
     val seenAtMs: Long = 0L,
+    /** Since when the list can't be opened, for a server in [PersistedBetaBundle.backupUnchecked]. */
+    val damagedSinceMs: Long = 0L,
 )
 
 /** A new list that no server has confirmed yet. Until then the old one counts. */

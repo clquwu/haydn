@@ -105,6 +105,33 @@ class SpaceRetriesTest {
     }
 
     @Test
+    fun postsWrittenWhileAHubFailsDoNotAllTryAtOnce() = runTest {
+        val waiting = ArrayDeque<Int>()
+        val arrived = mutableListOf<Int>()
+        val sender = PostSender()
+        var tries = 0
+        var works = false
+        suspend fun send() = sender.send {
+            tries++
+            delay(1_000)
+            if (works) { arrived += waiting; waiting.clear() }
+            works
+        }
+        repeat(20) { waiting += it; launch { send() } }
+        advanceTimeBy(60_000)
+        assertEquals(1, tries)
+        works = true
+        send()
+        assertEquals(2, tries)
+        assertEquals(List(20) { it }, arrived)
+
+        // While it works, everybody who comes gets their turn, because their post may be too late for the one before.
+        repeat(3) { launch { send() } }
+        advanceTimeBy(60_000)
+        assertEquals(5, tries)
+    }
+
+    @Test
     fun aSpaceIsMadeOnlyOnceWhenTheAnswerGetsLost() = runTest {
         fun club(id: String) = SpaceManifestInfo(id, "Club", founderAccountHex = "me")
         // Made on another phone, with the same name.
@@ -267,9 +294,11 @@ class SpaceRetriesTest {
         assertEquals("user1", user())
         now = 100_000
         assertEquals("user1", user())
-        now = 600_000
+        now = 599_000
         reachable = false
         assertEquals("user1", user(), "better than none")
+        now = 600_000
+        assertEquals(emptyList(), servers.current(), "nothing takes them any more")
         reachable = true
         assertEquals("user2", user())
     }

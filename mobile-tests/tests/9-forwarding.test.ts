@@ -1,5 +1,5 @@
 import { expect, test, type Phone } from './support/phones';
-import { createAccount, fill, openChat, openTab, scanQr, send, startOver, text } from './support/haydn';
+import { createAccount, fill, openChat, openTab, inviteLink, send, startOver, text } from './support/haydn';
 import { address, localServers } from './support/local-servers';
 
 test.describe.configure({ mode: 'serial' });
@@ -46,7 +46,7 @@ test('everything works on phones that can only reach the forwarding server', asy
   await alice.screen.getByLabel('New chat').tap();
   await text(alice, 'Create one-time invite').tap();
   await expect(text(alice, 'Copy link')).toBeVisible();
-  await bob.openUrl(await scanQr(alice));
+  await bob.openUrl(await inviteLink(alice));
   await expect(text(bob, /^Send (private )?request$/)).toBeVisible();
   await bob.screen.keyboard.hide();
   await text(bob, /^Send (private )?request$/).tap();

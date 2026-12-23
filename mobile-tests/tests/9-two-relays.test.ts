@@ -1,5 +1,5 @@
 import { expect, test } from './support/phones';
-import { createAccount, openChat, openTab, scanQr, send, servers, startOver, text } from './support/haydn';
+import { createAccount, openChat, openTab, inviteLink, send, servers, startOver, text } from './support/haydn';
 
 // Starts over with two new accounts that both use two relays. Runs last.
 // Real relays also hide IP addresses by passing requests on to each other. That needs HTTPS, so it is not covered here.
@@ -18,7 +18,7 @@ test('two people with two relays can chat', async ({ phones: { alice, bob } }) =
   await createAccount(alice, 'Alice', undefined, relays);
   await alice.screen.getByLabel('New chat').tap();
   await text(alice, 'Create one-time invite').tap();
-  const link = await scanQr(alice);
+  const link = await inviteLink(alice);
   if (new URL(link).searchParams.get('r')!.endsWith(':8791')) [own, other] = [other, own];
   await bob.openUrl(link);
   await expect(text(bob, 'Continue & send hello')).toBeVisible();

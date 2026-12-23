@@ -1,5 +1,5 @@
 import { expect, test } from './support/phones';
-import { createAccount, openChat, openTab, scanQr, send, startOver, text } from './support/haydn';
+import { createAccount, openChat, openTab, inviteLink, send, startOver, text } from './support/haydn';
 import { address, localServers } from './support/local-servers';
 
 test.describe.configure({ mode: 'serial' });
@@ -27,7 +27,7 @@ test('a new chat is soon on both servers', async ({ phones: { alice, bob } }) =>
   await createAccount(alice, 'Alice', undefined, both);
   await alice.screen.getByLabel('New chat').tap();
   await text(alice, 'Create one-time invite').tap();
-  await bob.openUrl(await scanQr(alice));
+  await bob.openUrl(await inviteLink(alice));
   await expect(text(bob, 'Continue & send hello')).toBeVisible();
   await createAccount(bob, 'Bob', { hello: 'Hi Alice' }, both);
   await text(alice, 'Requests (1)').tap();

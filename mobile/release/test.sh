@@ -43,7 +43,7 @@ S
 cat > "$work/bin/git" <<'S'
 #!/bin/sh
 case "$*" in
-*"status --porcelain") cat "$WORK/changes" 2>/dev/null || : ;;
+*"status --porcelain") [ ! -e "$WORK/no-status" ] || exit 128; cat "$WORK/changes" 2>/dev/null || : ;;
 *"coppice-client rev-parse HEAD") echo c0ffee ;;
 *) exit 1 ;;
 esac
@@ -162,6 +162,9 @@ rm "$work/other-pin"
 echo " M app.kt" > "$work/changes"
 refused "with changes" "Commit your changes"
 rm "$work/changes"
+: > "$work/no-status"
+refused "without knowing the changes" "Git can't say"
+rm "$work/no-status"
 
 # Settings that phones would refuse, or that would let one person decide alone
 cp "$work/settings" "$work/good-settings"

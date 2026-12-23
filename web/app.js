@@ -95,14 +95,18 @@ function messageItem(chat, message) {
       return button;
     };
     const { id } = message;
-    const again = action('Try again', () => { outbox.retry(id); keeper.keep(); drawMessages(); sender.run(); });
-    const remove = action('Delete', async () => {
-      // Sending it in the meantime would leave the phone with a message that is gone here.
+    // One at a time: sending a message while it is deleted would leave the phone with one that is gone here.
+    const change = async (work, problem) => {
       again.disabled = remove.disabled = true;
-      await keeper.remove(id).catch(() => { $('problem').textContent = 'This browser couldn’t delete the message. Try again.'; });
+      await work.catch(() => { $('problem').textContent = problem; });
       again.disabled = remove.disabled = false;
       drawMessages();
+    };
+    const again = action('Try again', async () => {
+      await change(keeper.retry(id), 'This browser couldn’t save the message, so it wasn’t sent. Try again.');
+      sender.run();
     });
+    const remove = action('Delete', () => change(keeper.remove(id), 'This browser couldn’t delete the message. Try again.'));
     item.append(again, remove);
   }
   return item;
@@ -157,11 +161,13 @@ function onUpdate(update) {
     $('me').textContent = update.me || 'Haydn';
     order = update.order;
     for (const chat of update.chats) chats.set(chat.id, chat);
-    outbox.update(update.chats, order);
+    outbox.update(update.chats, order, update.locked);
     keeper.keep();
     const existing = new Set(order);
     for (const id of chats.keys()) if (!existing.has(id)) chats.delete(id);
-    nextExpiry = dropExpired(chats.values(), channel.now());
+    const now = channel.now();
+    // Until something is due, only the new chats can change when that is.
+    nextExpiry = now < nextExpiry ? Math.min(nextExpiry, dropExpired(update.chats, now)) : dropExpired(chats.values(), now);
     if (current && !chats.has(current)) show(null);
     for (const id of drafts.keys()) if (!existing.has(id)) drafts.delete(id);
     drawChats();

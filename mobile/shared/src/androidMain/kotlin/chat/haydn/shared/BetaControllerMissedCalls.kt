@@ -13,11 +13,42 @@ internal fun AndroidHaydnBetaController.missedCallNotice(eventIdHex: String, vid
     isNotice = true,
 )
 
-/** [call] rang here and nobody answered. */
-internal fun AndroidHaydnBetaController.noteMissedCall(call: ActiveCallState) {
-    val notice = missedCallNotice(PlatformCrypto.randomBytes(16).toHexLower(), call.videoEnabled, PlatformCrypto.nowEpochMillis())
-    // The phone may have locked while it rang. Nothing can be saved until it is unlocked.
-    runCatching { addIncomingMessage(call.conversationId, notice) }.onFailure { unsavedMissedCalls += call.conversationId to notice }
+/** The last call that was over on this phone. It is [missed] if it rang until then and nobody declined it. */
+internal class CallOver(val callIdHex: String, val missed: Boolean)
+
+/**
+ * After a failed save the same offer is read again. Null if this phone didn't ring for the call yet, false if it did and
+ * the call was missed, true if it still rings, was answered or was declined.
+ */
+internal fun AndroidHaydnBetaController.dealtWith(callIdHex: String): Boolean? =
+    synchronized(callSm) { if (callSm.state.callIdHex == callIdHex) true else callOver?.takeIf { it.callIdHex == callIdHex }?.let { !it.missed } }
+
+/** [call] if it still rings here. */
+internal fun AndroidHaydnBetaController.ifRinging(call: RingingCall): RingingCall? =
+    synchronized(callSm) { call.takeIf { callSm.state.callIdHex == it.callIdHex && callSm.state.phase == CallPhase.INCOMING_RINGING } }
+
+/** [next] with the missed call in its chat, once the call that rang is over. */
+internal fun AndroidHaydnBetaController.settled(next: PersistedBetaBundle): PersistedBetaBundle = synchronized(callSm) {
+    next.withRingingSettled(callSm.state.callIdHex, callOver) { it == foregroundThreadConversationId }
+}
+
+/**
+ * A call that rings is saved together with its offer, and answering it deletes it. So one that is still there when
+ * nothing rings was missed, also if the app was ended or the phone was locked. Only one that was declined was not.
+ */
+internal fun PersistedBetaBundle.withRingingSettled(current: String, over: CallOver?, isOpen: (String) -> Boolean): PersistedBetaBundle {
+    val call = ringing?.takeIf { it.callIdHex != current } ?: return this
+    val settled = copy(ringing = null)
+    val declined = over != null && over.callIdHex == call.callIdHex && !over.missed
+    val chat = appState.conversations.firstOrNull { it.id == call.conversationId }
+    return if (declined || chat == null || chat.messages.any { it.eventIdHex == call.notice.eventIdHex }) settled
+    else settled.withIncomingMessage(call.conversationId, call.notice, isOpen(call.conversationId))
+}
+
+/** While the phone is locked nothing can be saved. Then the next sync does it. */
+internal fun AndroidHaydnBetaController.settleRinging() {
+    val next = settled(bundle)
+    if (next !== bundle) runCatching { commitBundle(next) }
 }
 
 /** Adds something new from someone else to a chat, and saves it together with what [alongside] changes. */
@@ -48,6 +79,7 @@ internal fun PersistedBetaBundle.withIncomingMessage(conversationId: String, mes
 internal fun AndroidHaydnBetaController.endCallFromPeer(end: EventKind.CallEnd): ActiveCallState? {
     val current = synchronized(callSm) {
         val current = callSm.endOnly(end.callIdHex, end.reason) ?: return null
+        callOver = CallOver(current.callIdHex, missed = current.phase == CallPhase.INCOMING_RINGING)
         _activeCall.value = callSm.resetToIdle()
         current
     }

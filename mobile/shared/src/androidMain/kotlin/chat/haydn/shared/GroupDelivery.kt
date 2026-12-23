@@ -62,6 +62,7 @@ internal fun PersistedBetaBundle.withArchivedChat(id: String): PersistedBetaBund
     val title = appState.conversations.firstOrNull { it.id == id }?.title.orEmpty()
     return copy(
         waitingGroupEvents = waitingGroupEvents.mapValues { (_, events) -> events.filter { it.groupIdHex != id } }.filterValues { it.isNotEmpty() },
+        groupInvitesToPass = groupInvitesToPass.filter { it.groupIdHex != id },
         conversationMeta = conversationMeta[id]?.let { conversationMeta + (id to it.copy(egressFenced = true)) } ?: conversationMeta,
         outboxDrafts = outboxDrafts[id]?.let { drafts ->
             outboxDrafts + (id to drafts.map { d ->

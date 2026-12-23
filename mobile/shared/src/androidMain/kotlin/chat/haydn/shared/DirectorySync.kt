@@ -108,6 +108,8 @@ internal fun PersistedBetaBundle.directorySnapshot(): Pair<RecoveryDirectoryPayl
     return payload to PlatformCrypto.sha256((fingerprintJson.encodeToString(stable) + leftOut.joinToString("")).encodeToByteArray()).toHexLower()
 }
 
+private class DamagedPageException : IOException("A page of the stored contact list can’t be opened")
+
 internal class DirectorySync(private val app: DirectoryPhone, private val dirKey: ByteArray, private val memory: BackupMemory) {
     private val account = app.bundle.appState.meAccountIdHex
     private val own = app.bundle.appState.relayUrls.map { it.trim().trimEnd('/') }.distinct()
@@ -116,9 +118,29 @@ internal class DirectorySync(private val app: DirectoryPhone, private val dirKey
     private suspend fun open(server: String, slotId: String, orFail: Boolean = false): RecoveryDirectoryPayload? =
         app.slots(server).get(slotId)?.let { (revision, sealed) ->
             // The number is only true if the page opens. A server could make up one that leaves no room for the next.
-            val opened = runCatching { RecoveryBackupCrypto.openDirectory(dirKey, account, slotId, revision, sealed) }
-            if (orFail) opened.getOrThrow() else opened.getOrNull()
+            runCatching { RecoveryBackupCrypto.openDirectory(dirKey, account, slotId, revision, sealed) }
+                .getOrElse { if (orFail) throw DamagedPageException() else null }
         }
+
+    /** What a restore hasn't seen yet can be the only copy, so it is only replaced once it couldn't be opened for a day. */
+    private suspend fun firstPage(server: String): RecoveryDirectoryPayload? = try {
+        open(server, slot(0), orFail = server in app.bundle.directoryUnchecked)
+    } catch (e: DamagedPageException) {
+        val now = PlatformCrypto.nowEpochMillis()
+        val since = app.bundle.directoryDamagedSinceMs
+        if (server !in since) app.commitBundle(app.bundle.copy(directoryDamagedSinceMs = since + (server to now)))
+        if (now - (since[server] ?: now) < DAY_MS) throw e
+        // Its number can be higher than any that this phone would use.
+        app.slots(server).delete(slot(0))
+        null
+    }
+
+    /** Looks at one of the further pages, each day at another one, because a server can lose some and still have the first. */
+    private suspend fun hasPageOfToday(server: String, first: RecoveryDirectoryPayload): Boolean {
+        if (first.pages < 2) return true
+        val page = 1 + (PlatformCrypto.nowEpochMillis() / DAY_MS % (first.pages - 1)).toInt()
+        return open(server, slot(page, first.pageSet))?.revision == first.revision
+    }
 
     private fun slot(page: Int, set: Int = 0) = RecoveryBackupCrypto.directoryPageSlotId(dirKey, page, set)
 
@@ -145,7 +167,9 @@ internal class DirectorySync(private val app: DirectoryPhone, private val dirKey
         val further = (1 until first.pages.coerceIn(1, RecoveryBackupCrypto.MAX_OLD_DIRECTORY_PAGES)).flatMap { page ->
             val found = newest(slot(page, first.pageSet), own)
             // [makeRoom] can have moved the last pages of an older app into others, which then have a higher number.
-            val same = found.firstOrNull { it.revision >= first.revision && it.updatedAtMs == first.updatedAtMs }
+            fun List<RecoveryDirectoryPayload>.same() = firstOrNull { it.revision >= first.revision && it.updatedAtMs == first.updatedAtMs }
+            // A server that missed an upload has the same list in the other set.
+            val same = found.same() ?: newest(slot(page, 1 - first.pageSet), own).same()
             if (same == null && unreachable.isNotEmpty()) incomplete = true
             else if (same == null && page < RecoveryBackupCrypto.MAX_DIRECTORY_PAGES) lost = true
             // Older apps could leave pages of different lists behind. Most of the contacts are better than none.
@@ -172,14 +196,21 @@ internal class DirectorySync(private val app: DirectoryPhone, private val dirKey
         }
         if (due.isEmpty()) return false
         val stored = mutableMapOf<String, RecoveryDirectoryPayload?>()
+        // A server that was restored from its own backup can miss what it once confirmed.
+        val asBefore = mutableSetOf<String>()
         for (server in due) {
             memory.directoryReadAtMs[server] = memory.nowMs()
-            atServer(server) { stored[server] = open(server, slot(0)) }
+            atServer(server) {
+                val first = firstPage(server)
+                if (server in current && first != null && first.revision == app.bundle.directoryRevisionOn[server] &&
+                    (force || hasPageOfToday(server, first))
+                ) asBefore += server
+                stored[server] = first
+            }
         }
-        // A server that was restored from its own backup can miss what it once confirmed.
-        val (asBefore, wentBack) = current.filter { it in stored }.partition { stored[it]?.revision == app.bundle.directoryRevisionOn[it] }
+        val wentBack = current.filter { it in stored && it !in asBefore }
         if (wentBack.isNotEmpty()) app.commitBundle(app.bundle.copy(directoryOn = app.bundle.directoryOn - wentBack.toSet()))
-        if (!force) stored -= asBefore.toSet()
+        if (!force) stored -= asBefore
 
         // Lists that a restore couldn't see. The numbers alone don't tell, because this phone went on counting by itself.
         val unseen = stored.entries.filter { (server, page) ->
@@ -278,8 +309,8 @@ internal class DirectorySync(private val app: DirectoryPhone, private val dirKey
             memory.directoryRetryAtMs.remove(server)
         } catch (e: CancellationException) {
             throw e
-        } catch (_: Exception) {
-            memory.directoryRetryAtMs[server] = memory.nowMs() + SERVER_RETRY_MS
+        } catch (e: Exception) {
+            memory.directoryRetryAtMs[server] = memory.nowMs() + if (e is DamagedPageException) HOUR_MS else SERVER_RETRY_MS
         }
     }
 }

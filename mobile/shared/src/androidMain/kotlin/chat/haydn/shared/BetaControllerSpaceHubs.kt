@@ -12,6 +12,19 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
+/** Sends what waits in one Space, for one caller at a time. */
+internal class PostSender {
+    private val lock = Mutex()
+    @Volatile private var failures = 0
+    val isBusy: Boolean get() = lock.isLocked
+
+    /** [work] says whether everything got through. If not, whoever came meanwhile doesn't try again at once: the next sync does. */
+    suspend fun send(work: suspend () -> Boolean) {
+        val before = failures
+        lock.withLock { if (failures == before && !work()) failures++ }
+    }
+}
+
 /** What this session knows about keeping Spaces on several hubs in step. */
 internal class SpaceHubUpkeep {
     val running = AtomicBoolean()
@@ -22,7 +35,7 @@ internal class SpaceHubUpkeep {
     /** The regular copies must not work with a list of hubs that is just changing. */
     val lock = Mutex()
     /** One sender per Space, so that posts keep their order. */
-    val sending = ConcurrentHashMap<String, Mutex>()
+    val sending = ConcurrentHashMap<String, PostSender>()
     val nextSendAtMs = AtomicLong()
     private val changing = ConcurrentHashMap<String, Mutex>()
     private val shown = AtomicReference<Pair<String, String>?>()

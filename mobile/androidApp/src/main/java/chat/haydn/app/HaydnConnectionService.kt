@@ -56,6 +56,8 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -65,6 +67,8 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.merge
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.random.Random
@@ -83,6 +87,18 @@ internal fun mediaTypes(call: ActiveCallState, inVoiceChannel: Boolean, allowed:
     val camera = talking && call.videoEnabled && allowed(Manifest.permission.CAMERA)
     return (if (microphone) ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE else 0) or
         (if (camera) ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA else 0)
+}
+
+/** The screens that check for messages themselves. While the phone is turned, the old one can still be closing. Main thread only. */
+internal class ScreensInFront {
+    private var count = 0
+    private val _any = MutableStateFlow(false)
+    val any = _any.asStateFlow()
+
+    suspend fun whileInFront(work: suspend () -> Unit) {
+        _any.value = ++count > 0
+        try { work() } finally { _any.value = --count > 0 }
+    }
 }
 
 /**
@@ -485,8 +501,10 @@ class HaydnConnectionService : Service() {
         /** Other apps can open the main screen too. Only an intent carrying this may answer a call. */
         private val answerKey: String by lazy { PlatformCrypto.randomBytes(16).joinToString("") { "%02x".format(it) } }
 
+        internal val screens = ScreensInFront()
+
         /** True while the app is open, unlocked and checking for messages itself. */
-        internal val appInFront = MutableStateFlow(false)
+        internal val appInFront: StateFlow<Boolean> get() = screens.any
 
         /** Android can refuse this while the app is closed. Then it returns false, and the 15-minute check tries again. */
         fun start(context: Context): Boolean = runCatching {
@@ -536,17 +554,18 @@ internal object HaydnAlerts {
     )
 
     /** Alerts about anything new, and marks it as alerted only once the notification is really up. */
-    suspend fun postUnread(context: Context, controller: AndroidHaydnBetaController) {
+    suspend fun postUnread(context: Context, controller: AndroidHaydnBetaController): Unit = posting.withLock {
         val keys = controller.peekUnnotifiedIncomingKeys()
         // Saving can fail, for example if the phone was just locked. That must not repeat the alert.
         if (!alerted.containsAll(keys)) {
-            if (!post(context)) return
+            if (!post(context)) return@withLock
             alerted = keys.toSet()
         }
         if (keys.isNotEmpty()) controller.acknowledgeNotifiedIncomingKeys(keys)
     }
 
-    @Volatile
+    /** The service and the regular check would otherwise both alert about the same messages. */
+    private val posting = Mutex()
     private var alerted = emptySet<String>()
 
     fun clearUnread(context: Context) {

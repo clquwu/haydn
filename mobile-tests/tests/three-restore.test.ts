@@ -4,7 +4,7 @@ import { connect } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, type Phone } from './support/phones';
-import { createAccount, openChat, openTab, scanQr, send, text } from './support/haydn';
+import { createAccount, openChat, openTab, inviteLink, send, text } from './support/haydn';
 import { startOver, test } from './support/three';
 
 startOver();
@@ -49,7 +49,7 @@ async function startChat(host: Phone, guest: Phone, name: string) {
   await host.screen.getByLabel('New chat').tap();
   await text(host, 'Create one-time invite').tap();
   await expect(text(host, 'Copy link')).toBeVisible();
-  await guest.openUrl(await scanQr(host));
+  await guest.openUrl(await inviteLink(host));
   await expect(text(guest, /^Send (private )?request$/)).toBeVisible();
   await guest.screen.keyboard.hide();
   await text(guest, /^Send (private )?request$/).tap();

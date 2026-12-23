@@ -15,6 +15,9 @@ internal class GroupCallPeers(private val maxCalls: Int = 4) {
     private val joined = mutableSetOf<String>()
     private val offered = mutableSetOf<String>()
 
+    /** The offers that this phone answers, until their senders leave. Connecting takes a while. */
+    private val toAnswer = mutableMapOf<String, Offer>()
+
     /** Offers from members who joined before this phone answered. */
     private val early = LinkedHashMap<String, MutableMap<String, Offer>>()
 
@@ -61,8 +64,12 @@ internal class GroupCallPeers(private val maxCalls: Int = 4) {
         offered -= from
         ringing -= from
         joined += from
+        toAnswer[from] = offer
         return true
     }
+
+    /** False once [from] left or offered again. */
+    fun stillWants(callIdHex: String, from: String, offer: Offer): Boolean = isIn(callIdHex) && toAnswer[from] === offer
 
     fun left(callIdHex: String, account: String) {
         early[callIdHex]?.remove(account)
@@ -70,6 +77,7 @@ internal class GroupCallPeers(private val maxCalls: Int = 4) {
         ringing -= account
         offered -= account
         joined -= account
+        toAnswer -= account
     }
 
     /** True once there is nobody to talk to: everyone who joined left again, or everyone called declined. */
@@ -84,5 +92,6 @@ internal class GroupCallPeers(private val maxCalls: Int = 4) {
         ringing.clear()
         joined.clear()
         offered.clear()
+        toAnswer.clear()
     }
 }

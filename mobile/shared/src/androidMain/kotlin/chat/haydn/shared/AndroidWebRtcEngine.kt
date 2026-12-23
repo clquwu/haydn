@@ -45,6 +45,9 @@ class AndroidWebRtcEngine(
     private val onLocalIceCandidate: (callIdHex: String, peerKey: String, sdpMid: String, sdpMLineIndex: Int, candidateSdp: String) -> Unit,
     private val onPeerConnected: (callIdHex: String, peerKey: String) -> Unit,
     private val onPeerDisconnected: (callIdHex: String, peerKey: String, reason: String) -> Unit,
+    private val onCameraFacing: (callIdHex: String, front: Boolean) -> Unit = { _, _ -> },
+    /** The camera stopped or never started, for example because another app has it. */
+    private val onCameraFailed: (callIdHex: String) -> Unit = {},
 ) {
     private val lock = Any()
     /** WebRTC calls back on the thread that most calls into it wait for. Waiting for a lock there can hang the app. */
@@ -70,7 +73,14 @@ class AndroidWebRtcEngine(
     private var videoSource: VideoSource? = null
     private var localVideoTrack: VideoTrack? = null
     private var videoCapturer: CameraVideoCapturer? = null
-    private var camera: CameraSwitch? = null
+    private val camera: CameraSwitch = CameraSwitch(
+        start = {
+            val callId = activeCallId
+            runCatching { videoCapturer?.startCapture(640, 480, 24) }.onFailure { cameraFailed(callId) }
+        },
+        stop = { runCatching { videoCapturer?.stopCapture() } },
+        later = ::later,
+    )
     private var surfaceTextureHelper: SurfaceTextureHelper? = null
 
     private val peerConnections = ConcurrentHashMap<String, PeerConnection>()
@@ -147,23 +157,29 @@ class AndroidWebRtcEngine(
             val deviceName = enumerator.deviceNames.firstOrNull { enumerator.isFrontFacing(it) }
                 ?: enumerator.deviceNames.firstOrNull()
             if (deviceName != null) {
-                val capturer = enumerator.createCapturer(deviceName, null)
+                val callId = activeCallId
+                val capturer = enumerator.createCapturer(deviceName, object : CameraVideoCapturer.CameraEventsHandler {
+                    override fun onCameraError(error: String?) = cameraFailed(callId)
+                    override fun onCameraDisconnected() = cameraFailed(callId)
+                    override fun onCameraFreezed(error: String?) = Unit
+                    override fun onCameraOpening(camera: String?) = Unit
+                    override fun onFirstFrameAvailable() = Unit
+                    override fun onCameraClosed() = Unit
+                })
                 if (capturer != null) {
                     val vSrc = f.createVideoSource(capturer.isScreencast)
                     val helper = SurfaceTextureHelper.create("HaydnCaptureThread", eglBase!!.eglBaseContext)
                     capturer.initialize(helper, appContext, vSrc.capturerObserver)
-                    camera = CameraSwitch(
-                        start = { runCatching { capturer.startCapture(640, 480, 24) } },
-                        stop = { runCatching { capturer.stopCapture() } },
-                        later = ::later,
-                    ).also { it.set(true) }
                     videoSource = vSrc
                     videoCapturer = capturer
                     surfaceTextureHelper = helper
                     localVideoTrack = f.createVideoTrack("haydn-video-0", vSrc).apply {
-                        setEnabled(true)
+                        setEnabled(camera.isOn)
                         localSink?.let { addSink(it) }
                     }
+                    camera.ready()
+                    val front = enumerator.isFrontFacing(deviceName)
+                    callbacks.execute { onCameraFacing(callId, front) }
                 }
             }
         }
@@ -403,8 +419,18 @@ class AndroidWebRtcEngine(
         synchronized(lock) {
             if (activeIsGroup) return
             localVideoTrack?.setEnabled(enabled)
-            camera?.set(enabled)
+            camera.set(enabled)
         }
+    }
+
+    /** Afterwards the user can turn it on again. */
+    private fun cameraFailed(callId: String): Unit = callbacks.execute {
+        synchronized(lock) {
+            if (activeCallId != callId) return@execute
+            localVideoTrack?.setEnabled(false)
+            camera.failed()
+        }
+        onCameraFailed(callId)
     }
 
     private fun later(delayMs: Long, action: () -> Unit) {
@@ -414,7 +440,11 @@ class AndroidWebRtcEngine(
     fun switchCamera() {
         synchronized(lock) {
             if (activeIsGroup) return
-            videoCapturer?.switchCamera(null)
+            val callId = activeCallId
+            videoCapturer?.switchCamera(object : CameraVideoCapturer.CameraSwitchHandler {
+                override fun onCameraSwitchDone(front: Boolean) = callbacks.execute { onCameraFacing(callId, front) }
+                override fun onCameraSwitchError(error: String?) = Unit
+            })
         }
     }
 
@@ -458,8 +488,7 @@ class AndroidWebRtcEngine(
         pendingRemoteIce.clear()
         remoteDescSet.clear()
         iceModes.clear()
-        camera?.end()
-        camera = null
+        camera.end()
         runCatching { videoCapturer?.dispose() }
         videoCapturer = null
         runCatching { surfaceTextureHelper?.dispose() }
@@ -578,17 +607,40 @@ internal class CameraSwitch(
 ) {
     private var changes = 0
     private var running = false
+    private var ready = false
+    /** What the user wants, who can turn the video off before the camera is there. */
+    var isOn = true
+        private set
+
+    fun ready() {
+        ready = true
+        set(isOn)
+    }
 
     fun set(on: Boolean) {
+        isOn = on
         val change = ++changes
-        if (!on) later(BLACK_PICTURES_MS) { if (change == changes) end() }
+        if (!ready) return
+        if (!on) later(BLACK_PICTURES_MS) { if (change == changes) halt() }
         else if (!running) {
             running = true
             start()
         }
     }
 
+    fun failed() {
+        isOn = false
+        running = false
+    }
+
+    /** The next call starts with video on. */
     fun end() {
+        halt()
+        ready = false
+        isOn = true
+    }
+
+    private fun halt() {
         if (running) stop()
         running = false
     }

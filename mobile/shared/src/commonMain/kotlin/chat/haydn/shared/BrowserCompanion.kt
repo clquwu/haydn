@@ -43,8 +43,10 @@ data class BrowserUpdate(
     /** chats, sent, pong or bye. */
     val type: String,
     val me: String = "",
-    /** Every chat that still exists, newest first. */
+    /** Every chat that the browser may see, newest first. */
     val order: List<String> = emptyList(),
+    /** Only the IDs of the other chats that still exist, so the browser keeps what waits for them. */
+    val locked: List<String> = emptyList(),
     /** Only the chats that changed. Each one replaces the browser's copy. */
     val chats: List<BrowserChat> = emptyList(),
     val id: String = "",
@@ -168,9 +170,9 @@ object BrowserCompanion {
         )
     }
 
-    /** Splits changed chats into updates small enough for one relay message each. Every update also names all chats in [order]. */
-    fun batches(chats: List<BrowserChat>, order: List<String> = emptyList()): List<List<BrowserChat>> {
-        val room = minOf(MAX_CHAT_BYTES, MAX_UPDATE_BYTES - 2_000 - json.encodeToString(order).length)
+    /** Splits changed chats into updates small enough for one relay message each. Every update also names all chats in [ids]. */
+    fun batches(chats: List<BrowserChat>, ids: List<String> = emptyList()): List<List<BrowserChat>> {
+        val room = minOf(MAX_CHAT_BYTES, MAX_UPDATE_BYTES - 2_000 - json.encodeToString(ids).length)
         val out = mutableListOf<MutableList<BrowserChat>>()
         var size = 0
         for (chat in chats) {

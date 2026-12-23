@@ -16,7 +16,10 @@ let profile: string;
 let browser: BrowserContext;
 let page: Page;
 
-test.beforeAll(async () => {
+test.beforeAll(async ({ phones: { alice } }) => {
+  await openTab(alice, 'You');
+  await expect(text(alice, 'My card')).toBeVisible();
+  test.skip(!(await text(alice, 'Linked devices & browsers').first().isVisible()), 'the app was built without haydn.linkedBrowser=true');
   expect(await fetch(`http://localhost:${PORT}/`).then(() => true, () => false), `port ${PORT} is in use`).toBe(false);
   server = spawn('python3', ['-m', 'http.server', String(PORT), '--bind', '127.0.0.1', '--directory', join(__dirname, '../../web')], { stdio: 'ignore' });
   profile = mkdtempSync(join(tmpdir(), 'haydn-browser-'));

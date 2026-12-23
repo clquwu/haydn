@@ -367,6 +367,20 @@ internal suspend fun AndroidHaydnBetaController.checkAndMaybeAbandonSupersededRe
     return cleanupTx
 }
 
+/**
+ * The backup keys of an account whose setup was interrupted. Older versions of the app didn't keep them with the transaction.
+ * Without them, a restored account would never get its chats back, so its restore waits until the user enters the words again.
+ */
+internal fun PendingRestoreTransaction.backupKeys(
+    saved: () -> Pair<ByteArray, ByteArray>?,
+    words: () -> List<String>?,
+): Pair<ByteArray, ByteArray>? {
+    val keys = backupKeysHex.takeIf { it.isNotEmpty() }?.hexToBytes()?.let { it.copyOf(32) to it.copyOfRange(32, 64) }
+        ?: saved() ?: words()?.let { RecoveryBackupCrypto.deriveSubkeys(Bip39.toSeed64(it)).run { dirKey to archiveKey } }
+    check(keys != null || isFreshCreate) { HaydnErrorCopy.ACCOUNT_UNAVAILABLE }
+    return keys
+}
+
 internal suspend fun AndroidHaydnBetaController.resumePendingRestoreTransaction(
     initialTx: PendingRestoreTransaction,
     allowAbandonSuperseded: Boolean = false,
@@ -591,9 +605,10 @@ internal suspend fun AndroidHaydnBetaController.resumePendingRestoreTransaction(
 
     val cleanName = DisplayNamePolicy.requireValid(tx.displayName)
     // Audit R8-H03 / Neon R8-H01 / Neon R9-H01 / Codex R15-M01:
-    // Older versions of the app didn't keep the backup keys with the transaction.
-    val backupKeys = tx.backupKeysHex.takeIf { it.isNotEmpty() }?.hexToBytes()?.let { it.copyOf(32) to it.copyOfRange(32, 64) }
-        ?: runCatching { stateStore.readBackupSubkeys(tx.accountIdHex) }.getOrNull()
+    val backupKeys = tx.backupKeys(
+        saved = { runCatching { stateStore.readBackupSubkeys(tx.accountIdHex) }.getOrNull() },
+        words = { runCatching { stateStore.readPendingRecoveryWords(tx.accountIdHex) }.getOrNull() },
+    )
     // If an interrupted pre-PROMOTED promotion already wrote an active bundle matching `tx.stagedNamespace`
     // (and remote reconciliation above confirmed it is NOT revoked!), preserve its committed `generation` so
     // `commitBundle` cleanly writes `generation + 1` instead of colliding on `generation = 1`!
@@ -630,7 +645,7 @@ internal suspend fun AndroidHaydnBetaController.resumePendingRestoreTransaction(
                 activeAccountNamespace = tx.stagedNamespace,
                 appState = newAccountState(
                     cleanName, chosenHandle, tx.accountIdHex, tx.deviceIdHex, tx.relayUrls, restored = !tx.isFreshCreate, serverList,
-                ),
+                ).copy(requestNotSent = tx.withInvite),
                 myLatestStatementJson = tx.statementJson,
                 // Audit Neon R9-H01 / Codex R9-H03: check independent `publicationConfirmed` flag (NEVER `phase < CONFIRMED`)!
                 pendingStatementPublicationJson = if (tx.isFreshCreate && !tx.publicationConfirmed) tx.statementJson else null,

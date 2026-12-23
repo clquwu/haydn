@@ -1,6 +1,6 @@
 import { expect, type Phone } from './support/phones';
 import { APP } from './support/phones';
-import { adb, createAccount, field, fill, openChat, openTab, scanQr, send, text } from './support/haydn';
+import { adb, createAccount, field, fill, openChat, openTab, inviteLink, send, text } from './support/haydn';
 import { befriend, startOver, test } from './support/three';
 
 startOver();
@@ -77,7 +77,7 @@ test('an invite link works for one person only', async ({ phones: { alice, bob }
   await bob.screen.getByLabel('New chat').tap();
   await text(bob, 'Create one-time invite').tap();
   await expect(text(bob, 'Copy link')).toBeVisible();
-  const link = await scanQr(bob);
+  const link = await inviteLink(bob);
   await openTab(bob, 'Chats');
   await carol.openUrl(link);
   await text(carol, /^Send (private )?request$/).tap();
@@ -126,7 +126,7 @@ test('a chat can be archived and started again with the same person', async ({ p
   await alice.screen.getByLabel('New chat').tap();
   await text(alice, 'Create one-time invite').tap();
   await expect(text(alice, 'Copy link')).toBeVisible();
-  await bob.openUrl(await scanQr(alice));
+  await bob.openUrl(await inviteLink(alice));
   await text(bob, /^Send (private )?request$/).tap();
   await text(alice, 'Requests (1)').tap({ timeout: 45_000 });
   await text(alice, 'Accept').tap();

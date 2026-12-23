@@ -50,12 +50,15 @@ class MessageBackupTest {
             if (id in broken) throw IOException("503")
             return chunks[id]
         }
-        override suspend fun putChunk(id: String, sealed: ByteArray) {
+        /** Like the real one, which never replaces a chunk. */
+        override suspend fun putChunk(id: String, sealed: ByteArray): Boolean {
             check()
             if (!takesChunks || takesMore <= 0 || (chunks.size >= room && id !in chunks)) throw IOException("503")
+            chunks[id]?.let { return it.contentEquals(sealed) }
             takesMore--
             chunks[id] = sealed
             uploads++
+            return true
         }
         override suspend fun deleteChunk(id: String) { check(); chunks.remove(id) }
     }
@@ -335,6 +338,76 @@ class MessageBackupTest {
         a.chunks.remove(lost)
         phone.sync()
         assertEquals(10, restorable(a).size)
+    }
+
+    @Test
+    fun aDamagedPartIsReplacedByAGoodOne() {
+        val phone = phone(A, B)
+        repeat(3) { phone.write(big("m$it", it.toLong())) }
+        phone.sync()
+        val damaged = phone.listed().first()
+        a.chunks[damaged] = ByteArray(64)
+        phone.sync()
+        assertEquals(phone.listed(), a.chunks.keys)
+        assertEquals(3, restorable(a).size)
+        assertEquals(3, restorable(b).size)
+    }
+
+    @Test
+    fun aLostPartIsNoticedInTheBackground() {
+        val phone = phone(A, B)
+        repeat(31) { phone.write(big("m$it", it + 1L)) }
+        phone.sync()
+        // Each day, others are looked at.
+        val today = (PlatformCrypto.nowEpochMillis() / (24 * 3_600_000L) % 30).toInt()
+        a.chunks.remove(phone.bundle.archivedChunkRefs[today].objectIdHex)
+        phone.memory = BackupMemory()
+        a.requests = 0
+        phone.sync(now = false)
+        assertEquals(31, restorable(a).size)
+        a.requests = 0
+        repeat(5) { phone.sync(now = false) }
+        assertEquals(0, a.requests, "once a day is enough")
+    }
+
+    /** One part is lost, and another one can't be read just then. */
+    @Test
+    fun aRepairDoesNotBackUpOtherMessagesTwice() {
+        fun lose(phone: Phone): FakeServer {
+            a.list = null
+            a.chunks.clear()
+            repeat(3) { phone.write(big("m$it", it + 1L)) }
+            phone.sync()
+            a.chunks.remove(phone.bundle.archivedChunkRefs[0].objectIdHex)
+            a.broken += phone.bundle.archivedChunkRefs[1].objectIdHex
+            phone.write(message("new", at = 9))
+            repeat(2) { assertFailsWith<IOException> { phone.sync() } }
+            return a
+        }
+        val phone = phone(A)
+        lose(phone).broken.clear()
+        repeat(2) { phone.sync() }
+        assertEquals(listOf("m0", "m1", "m2", "new"), restorableMessages(a).map { it.eventIdHex }.sorted())
+
+        val waited = phone(A)
+        lose(waited)
+        waited.commitBundle(waited.bundle.copy(appState = waited.bundle.appState.copy(messageBackupFailsSinceMs = 1)))
+        waited.sync()
+        a.broken.clear()
+        assertEquals(setOf("m0", "m1", "m2", "new"), restorable(a), "new messages don't wait for ever")
+    }
+
+    @Test
+    fun aBackupByHandSaysThatAServerDoesNotGiveItBack() {
+        val phone = phone(A)
+        repeat(10) { phone.write(big("m$it", it.toLong())) }
+        phone.sync()
+        a.broken += a.chunks.keys
+        a.requests = 0
+        assertEquals(MessageBackupResult(0, unreadHistory = true), phone.check())
+        assertTrue(a.requests < 8, "asked ${a.requests} times")
+        a.broken.clear()
+        assertEquals(MessageBackupResult(0), phone.check())
     }
 
     @Test
@@ -747,6 +820,61 @@ class MessageBackupTest {
             assertEquals(listOf("one"), new.bundle.appState.conversations.single().messages.map { it.eventIdHex })
             assertEquals(setOf("one"), restorable(a))
             assertEquals(setOf("one"), restorable(b))
+        }
+    }
+
+    /** The setting that was found is old. The newer backup says so, but its list arrives damaged at first. */
+    @Test
+    fun nothingIsDeletedWhileTheListCannotBeOpened() {
+        val now = PlatformCrypto.nowEpochMillis()
+        val old = phone(B)
+        old.write(message("one"))
+        old.sync()
+        val list = b.list!!
+        b.list = list.first to ByteArray(64)
+        val chunks = b.chunks.keys.toSet()
+
+        val new = phone(A, B)
+        new.commitBundle(new.bundle.withNothingRestoredYet().withDirectory(setting(on = false, atMs = now - 60_000L), late = true, now))
+        repeat(3) { new.sync() }
+        assertTrue(b.list != null && b.chunks.keys == chunks)
+
+        b.list = list
+        repeat(2) { new.sync() }
+        assertTrue(new.bundle.appState.messageBackupEnabled)
+        assertEquals(listOf("one"), new.bundle.appState.conversations.single().messages.map { it.eventIdHex })
+        assertEquals(setOf("one"), restorable(a))
+    }
+
+    /** Only A has the newest messages, and nobody could look at its list during the restore. */
+    @Test
+    fun aListThatARestoreHasNotSeenIsNotReplacedWhileItIsDamaged() {
+        for (repaired in listOf(true, false)) {
+            servers.values.forEach { it.up = true; it.list = null; it.chunks.clear() }
+            val old = phone(A, B)
+            old.write(message("one", at = 1))
+            old.sync()
+            b.up = false
+            old.write(message("two", at = 2))
+            old.sync()
+            a.up = false
+            b.up = true
+            val new = restored(A, B)
+            a.up = true
+            val list = a.list!!
+            val damaged = list.first to ByteArray(64)
+            a.list = damaged
+            for (n in 3..5) {
+                new.write(message("$n", at = n.toLong()))
+                new.sync()
+            }
+            assertEquals(damaged, a.list)
+            assertEquals(setOf("one", "3", "4", "5"), restorable(b))
+            new.memory = BackupMemory()
+            if (repaired) a.list = list
+            else new.commitBundle(new.bundle.copy(backupCopies = new.bundle.backupCopies.mapValues { it.value.copy(damagedSinceMs = 1) }))
+            repeat(2) { new.sync() }
+            for (server in listOf(a, b)) assertEquals(setOf("one", "3", "4", "5") + if (repaired) setOf("two") else emptySet(), restorable(server))
         }
     }
 
@@ -1293,6 +1421,32 @@ class MessageBackupTest {
             it.change("one") { m -> m.copy(hiddenLocally = true) }
             it.commitBundle(it.bundle.copy(hiddenInBackup = mapOf("one" to 1L)))
         })
+    }
+
+    /** By the time its chunk can be read again, the message has moved to an older page. */
+    @Test
+    fun aCorrectionWaitsInAnOlderPageToo() {
+        val phone = phone(A)
+        phone.write(message("one", at = 1), message("two", at = 2, mine = true).copy(delivery = BetaDeliveryStatus.SENT_TO_SOME))
+        phone.sync()
+        phone.pages["p"] = listOf(message("one", at = 1), message("two", at = 2, mine = true))
+        phone.commitBundle(
+            phone.bundle.copy(
+                localHistory = mapOf("c" to LocalHistory(listOf(HistoryPage("p", 2)))),
+                appState = phone.bundle.appState.copy(conversations = phone.bundle.appState.conversations.map { it.copy(messages = emptyList()) }),
+            ),
+        )
+        a.broken += a.chunks.keys
+        for (n in 3..5) {
+            phone.memory = BackupMemory()
+            phone.write(message("$n", at = n.toLong()))
+            phone.check(now = false)
+        }
+        a.broken.clear()
+        repeat(2) { phone.check(now = false) }
+        assertEquals(listOf("3", "4", "5", "one", "two"), restorableMessages(a).map { it.eventIdHex }.sorted(), "none is there twice")
+        assertTrue(restorableMessages(a).none { it.sentToSome })
+        assertTrue(phone.bundle.localHistory.getValue("c").pages.single().inBackup && phone.bundle.partlySentInBackup.isEmpty())
     }
 
     @Test

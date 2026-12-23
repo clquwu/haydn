@@ -1,5 +1,6 @@
 package chat.haydn.app
 
+import android.app.Application
 import androidx.compose.foundation.text.input.clearText
 import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import chat.haydn.shared.AppUpdateState
@@ -10,14 +11,19 @@ import chat.haydn.shared.HaydnAppState
 import chat.haydn.shared.LinkedDeviceInfo
 import chat.haydn.shared.HandlePolicy
 import chat.haydn.shared.RelayAttestationStatus
+import chat.haydn.shared.VoiceDraftState
 import java.io.ByteArrayInputStream
+import java.io.File
 import java.io.FilterInputStream
+import java.nio.file.Files
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.yield
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -178,6 +184,47 @@ class DeviceAndNetworkTest {
         while (drafts.isSending(drafts.inChat("me", "one"))) yield()
         assertEquals(1, sent)
         assertEquals("", drafts.inChat("me", "one").text.toString())
+    }
+
+    @Test
+    fun aVoiceNoteStaysWithItsChatUntilItIsSentOrDeleted() = runBlocking {
+        val folder = Files.createTempDirectory("voice").toFile()
+        val notes = VoiceNotes(object : Application() {
+            override fun getApplicationContext() = this
+            override fun getNoBackupFilesDir() = folder
+        })
+        val ada = notes.inChat("me", "ada")
+        val bob = notes.inChat("me", "bob")
+        fun VoiceNote.record() = recorder.startRecording().also { File(recorder.state.value.filePath!!).writeText("what was said") }
+        ada.record()
+        val recording = ada.recorder.state.value
+        ada.recorder.startRecording()
+        assertEquals("another tap on the microphone", recording, ada.recorder.state.value)
+        notes.pause()
+        assertEquals("another chat is open now", VoiceDraftState.Phase.REVIEW, ada.recorder.state.value.phase)
+        ada.recorder.startRecording()
+        assertEquals(recording.filePath, ada.recorder.state.value.filePath)
+        assertFalse(bob.exists)
+        bob.record()
+        assertNotEquals("made in the same moment", recording.filePath, bob.recorder.state.value.filePath)
+        bob.discard()
+
+        val answer = CompletableDeferred<Unit>()
+        ada.send(this) { answer.await() }
+        yield()
+        ada.discard()
+        notes.keepOnly(HaydnAppState(meAccountIdHex = "me"))
+        assertTrue("it may still fail", ada.exists)
+        answer.complete(Unit)
+        while (ada.sending) yield()
+        val chat = BetaConversation("ada", "ada", "Ada", "ada")
+        notes.keepOnly(HaydnAppState(meAccountIdHex = "me", conversations = listOf(chat)))
+        assertEquals("what was said", File(recording.filePath!!).readText())
+        assertSame(ada, notes.inChat("me", "ada"))
+        notes.keepOnly(HaydnAppState(meAccountIdHex = "me"))
+        assertEquals("the chat is gone", 0, folder.walk().count { it.isFile })
+        folder.deleteRecursively()
+        Unit
     }
 
     @Test

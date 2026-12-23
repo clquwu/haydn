@@ -47,6 +47,21 @@ test('unconfirmed messages survive a reload with their ID, and go when their cha
   assert.deepEqual(after.toSave(), []);
 });
 
+test('a message for a chat that is locked on the phone waits until it is unlocked', () => {
+  const before = new Outbox();
+  before.add('m', 'a', 'hi', 5);
+  before.update([], ['b'], ['a']);
+  assert.deepEqual(before.due(60_000), []);
+  const after = new Outbox();
+  after.restore(before.toSave());
+  after.update([], ['b'], ['a']);
+  assert.deepEqual(after.due(60_000), []);
+  after.update([chat('a')], ['a', 'b'], []);
+  assert.deepEqual(after.due(60_000), ['m']);
+  after.update([], ['b'], []);
+  assert.deepEqual(after.toSave(), [], 'deleted on the phone');
+});
+
 /** What one browser keeps over several openings of the page. */
 class Store {
   kept = [];
@@ -103,6 +118,22 @@ test('a message is only deleted once the store has done it, and nothing is compa
   store.save = save;
   await keeper.keep();
   assert.deepEqual(store.kept.map((m) => m.id), ['n']);
+});
+
+test('a failed message only goes out again once that is saved', async () => {
+  const store = new Store();
+  store.kept = [{ id: 'm', chat: 'a', text: 'hi', at: 5, state: 'failed' }];
+  const outbox = new Outbox();
+  const keeper = new Keeper(outbox, store);
+  await keeper.keep();
+  const { save } = store;
+  store.save = async () => { throw new Error('storage'); };
+  await assert.rejects(keeper.retry('m'), /storage/);
+  assert.deepEqual(outbox.due(60_000), []);
+  store.save = save;
+  await keeper.retry('m');
+  assert.equal(store.kept[0].state, 'waiting');
+  assert.deepEqual(outbox.due(60_000), ['m']);
 });
 
 test('the page is told when messages come back that could not be read at first', async () => {

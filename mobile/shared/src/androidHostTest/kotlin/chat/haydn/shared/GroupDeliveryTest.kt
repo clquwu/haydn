@@ -234,15 +234,21 @@ class GroupDeliveryTest {
         suspend fun round(vararg fails: String) = buildList {
             queue.sendInOrder { draft ->
                 add(draft.eventIdHex)
-                SendTry(BetaDeliveryStatus.QUEUED_OFFLINE, "id".takeIf { draft.eventIdHex !in fails })
-                    .isNotEncrypted && holdUps.mayHold(draft.eventIdHex)
+                holdUps.holds(draft.eventIdHex, SendTry(BetaDeliveryStatus.QUEUED_OFFLINE, "id".takeIf { draft.eventIdHex !in fails }).isNotEncrypted)
             }
         }
         assertEquals(listOf("e1"), round("e1"))
         assertEquals(listOf("e1", "e2", "e3"), round(), "encrypted ones hold nothing up, the SDK sends them in order")
-        repeat(2) { assertEquals(listOf("e1"), round("e1")) }
+        assertEquals(0, holdUps.size, "nothing is remembered about what got through")
+        repeat(3) { assertEquals(listOf("e1"), round("e1")) }
         assertEquals(listOf("e1", "e2", "e3"), round("e1"), "it never works")
         assertEquals(listOf("e1", "e2"), round("e1", "e2"), "the next one gets its own tries")
+    }
+
+    @Test
+    fun onlyCallsOvertakeWhatWaits() {
+        fun overtakes(action: String) = HaydnEvent(eventIdHex = "ab", createdAtMs = 1, kind = EventKind.GroupSync("g", action)).isForCall
+        assertEquals(listOf("call", "call_join"), listOf("create", "message", "call", "call_join", "introduce", "leave").filter(::overtakes))
     }
 
     @Test
@@ -369,6 +375,43 @@ class GroupDeliveryTest {
         assertEquals(listOf(3L), state.withArchivedChat(groupId).copiesToStop(dm).map { it.sequence })
         val ownerLost = state.withArchivedChat(groupId).let { it.copy(smallGroups = it.smallGroups.mapValues { (_, g) -> g.copy(ownerLostReadOnly = true) }) }
         assertEquals(emptyList(), ownerLost.copiesToStop(dm), "a message sent before the owner was lost still arrives")
+    }
+
+    @Test
+    fun anArchivedGroupIntroducesNobody() {
+        val introduction = draft(1, HaydnEvent(
+            eventIdHex = messageId, createdAtMs = 1, kind = EventKind.GroupSync(groupId, "introduce", memberAccounts = listOf("aa".repeat(32), "bb".repeat(32)), payloadJson = "link"),
+        ).encode())
+        val other = GroupInviteToPass("other group", "ada", "bob", "link")
+        val state = statesWhileSending()[1].let {
+            it.copy(outboxDrafts = mapOf(dm to listOf(introduction)), groupInvitesToPass = listOf(other.copy(groupIdHex = groupId), other))
+        }
+        assertEquals(emptyList(), state.copiesToStop(dm))
+        val archived = state.withArchivedChat(groupId)
+        assertEquals(listOf(introduction), archived.copiesToStop(dm))
+        assertEquals(listOf(other), archived.groupInvitesToPass)
+    }
+
+    @Test
+    fun membersAreIntroducedThroughAGroupWhoseOwnerCanDoIt() {
+        val groups = listOf("one" to "olga", "two" to "otto").associate { (id, owner) -> id to SmallGroupMeta(id, id, owner, listOf(owner, "me", "ada", "zoe"), emptyMap(), 1) }
+        val state = PersistedBetaBundle(
+            smallGroups = groups,
+            appState = HaydnAppState(meAccountIdHex = "me", conversations = groups.keys.map { BetaConversation(it, it, it, "", isGroup = true) }),
+            groupIntroductions = mapOf(
+                "ada" to GroupIntroduction("ada", "one", link = "from ada", sent = true),
+                "zoe" to GroupIntroduction("zoe", "one", token = "t", link = "for zoe", sent = true),
+            ),
+        )
+        fun PersistedBetaBundle.missing(vararg reachable: String) = missingMembers({ it in reachable }, { it == "olga" || it == "otto" })
+        assertEquals(state.groupIntroductions, state.missing("olga", "otto"))
+        val viaOtto = mapOf(
+            "ada" to GroupIntroduction("ada", "two", link = "from ada", sent = true),
+            "zoe" to GroupIntroduction("zoe", "two", token = "t", link = "for zoe", sent = false),
+        )
+        assertEquals(viaOtto, state.missing("otto"), "the same invites, sent through the other owner")
+        assertEquals(viaOtto, state.withArchivedChat("one").missing("olga", "otto"))
+        assertEquals(emptyMap(), state.withArchivedChat("one").missing("olga"))
     }
 
     @Test

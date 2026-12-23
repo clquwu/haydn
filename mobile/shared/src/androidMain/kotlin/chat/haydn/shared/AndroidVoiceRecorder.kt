@@ -65,10 +65,11 @@ class AndroidVoiceRecorder(context: Context) {
 
     fun startRecording() {
         synchronized(stateLock) {
-            discardUnlocked()
-            val outFile = File(draftDir, "draft-${System.currentTimeMillis()}.m4a")
+            if (_state.value.phase != VoiceDraftState.Phase.IDLE) return
+            var outFile: File? = null
             var mr: MediaRecorder? = null
             try {
+                outFile = File.createTempFile("draft-", ".m4a", draftDir)
                 mr = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                     MediaRecorder(appContext)
                 } else {
@@ -92,8 +93,11 @@ class AndroidVoiceRecorder(context: Context) {
                 }
                 mr.setOnErrorListener { _, _, _ ->
                     synchronized(stateLock) {
-                        discardUnlocked()
-                        _state.value = VoiceDraftState(error = "Recording stopped. Check your microphone and try again.")
+                        // What was recorded until then can often still be saved.
+                        stopForReviewUnlocked()
+                        if (_state.value.phase == VoiceDraftState.Phase.REVIEW) {
+                            _state.value = _state.value.copy(error = "Recording stopped early. Listen to it before you send it.")
+                        }
                     }
                 }
                 mr.setOutputFile(outFile.absolutePath)
@@ -113,7 +117,7 @@ class AndroidVoiceRecorder(context: Context) {
             } catch (t: Throwable) {
                 runCatching { mr?.release() }
                 recorder = null
-                outFile.delete()
+                outFile?.delete()
                 _state.value = VoiceDraftState(error = "Can’t record. Check microphone access.")
             }
         }

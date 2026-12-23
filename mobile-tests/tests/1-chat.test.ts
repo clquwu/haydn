@@ -1,5 +1,5 @@
 import { APP, expect, test } from './support/phones';
-import { createAccount, openChat, scanQr, send, setOffline, text } from './support/haydn';
+import { createAccount, openChat, inviteLink, send, setOffline, text } from './support/haydn';
 
 // One conversation from first launch onwards. Start from `scripts/two-phones.sh up` or `reset`.
 test.describe.configure({ mode: 'serial' });
@@ -11,7 +11,7 @@ test('Bob replies to an invite within two minutes', async ({ phones: { alice, bo
   await text(alice, 'Create one-time invite').tap();
   await expect(text(alice, 'Copy link')).toBeVisible();
 
-  await bob.openUrl(await scanQr(alice));
+  await bob.openUrl(await inviteLink(alice));
   // No "Chat with Alice" preview here: the invite's server is only known once Bob's setup adds it.
   // On an emulator that has just started, the first field is selected and the keyboard covers the button.
   await bob.screen.keyboard.hide();

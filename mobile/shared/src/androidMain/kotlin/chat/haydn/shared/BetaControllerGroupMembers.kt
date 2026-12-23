@@ -121,7 +121,7 @@ private suspend fun AndroidHaydnBetaController.replayEarlyGroupEvents(groupIdHex
 
 /** An invite between two members: to pass on if this account owns the group, to use if it is for this account. */
 internal fun AndroidHaydnBetaController.receiveIntroduction(sender: String, event: EventKind.GroupSync) {
-    val group = bundle.smallGroups[event.groupId] ?: return
+    val group = bundle.smallGroups[event.groupId]?.takeIf { it.groupIdHex !in bundle.archivedGroups() } ?: return
     val me = bundle.appState.meAccountIdHex
     val (from, to) = event.memberAccounts.takeIf { it.size == 2 } ?: return
     val link = event.payloadJson?.takeIf { it.length <= MAX_LINK_BYTES } ?: return
@@ -208,13 +208,25 @@ private suspend fun AndroidHaydnBetaController.sendIntroduction(
 )
 
 private fun AndroidHaydnBetaController.noteMissingMembers() {
-    val me = bundle.appState.meAccountIdHex
-    val missing = bundle.smallGroups.values
-        .filter { !it.ownerLostReadOnly && it.ownerAccountIdHex != me && findActiveDmMetaForAccount(it.ownerAccountIdHex) != null }
-        .flatMap { group -> group.memberAccountIds.map { it to group.groupIdHex } }
-        .filter { (account, _) -> account != me && chatsWith(account).isEmpty() }
-        .associate { (account, groupId) -> account to (bundle.groupIntroductions[account] ?: GroupIntroduction(account, groupId)) }
+    val missing = bundle.missingMembers(canReach = { findActiveDmMetaForAccount(it) != null }, isKnown = { chatsWith(it).isNotEmpty() })
     if (missing != bundle.groupIntroductions) commitBundle(bundle.copy(groupIntroductions = missing))
+}
+
+/** Who still has to be introduced, each through a group whose owner can do it now. */
+internal fun PersistedBetaBundle.missingMembers(canReach: (String) -> Boolean, isKnown: (String) -> Boolean): Map<String, GroupIntroduction> {
+    val me = appState.meAccountIdHex
+    val archived = archivedGroups()
+    return smallGroups.values
+        .filter { !it.ownerLostReadOnly && it.groupIdHex !in archived && it.ownerAccountIdHex != me && canReach(it.ownerAccountIdHex) }
+        .flatMap { group -> group.memberAccountIds.map { it to group.groupIdHex } }
+        .filter { (account, _) -> account != me && !isKnown(account) }
+        .groupBy({ it.first }, { it.second })
+        .mapValues { (account, groups) ->
+            val begun = groupIntroductions[account] ?: GroupIntroduction(account, groups.last())
+            if (begun.groupIdHex in groups) begun
+            // An invite from here has to go out again, through the other owner. One that this phone used is on its way already.
+            else begun.copy(groupIdHex = groups.last(), sent = begun.sent && me > account)
+        }
 }
 
 private suspend fun AndroidHaydnBetaController.advance(introduction: GroupIntroduction) {

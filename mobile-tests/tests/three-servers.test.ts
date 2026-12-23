@@ -1,5 +1,5 @@
 import { APP, expect, type Phone } from './support/phones';
-import { adb, createAccount, fill, openActions, openChat, openTab, pushFixture, scanQr, send, text } from './support/haydn';
+import { adb, createAccount, fill, openActions, openChat, openTab, pushFixture, inviteLink, send, text } from './support/haydn';
 import { startOver, test } from './support/three';
 
 startOver();
@@ -14,7 +14,7 @@ async function accept(alice: Phone, guest: Phone, name: string) {
   await alice.screen.getByLabel('New chat').tap();
   await text(alice, 'Create one-time invite').tap();
   await expect(text(alice, 'Copy link')).toBeVisible();
-  await guest.openUrl(await scanQr(alice));
+  await guest.openUrl(await inviteLink(alice));
   const request = text(guest, /^Send (private )?request$/);
   await expect(request).toBeVisible();
   await guest.screen.keyboard.hide();

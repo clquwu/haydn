@@ -124,8 +124,8 @@ private fun AndroidHaydnBetaController.endIfOtherHungUp(call: ActiveCallState, c
     controllerScope.launch {
         runCatching {
             serializedTx {
-                val ended = endCallFromPeer(EventKind.CallEnd(call.callIdHex, "hangup"))
-                if (ended?.phase == CallPhase.INCOMING_RINGING) noteMissedCall(ended)
+                endCallFromPeer(EventKind.CallEnd(call.callIdHex, "hangup"))
+                settleRinging()
             }
         }
     }

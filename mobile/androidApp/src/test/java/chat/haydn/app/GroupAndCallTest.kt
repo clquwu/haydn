@@ -11,6 +11,13 @@ import chat.haydn.shared.CallPhase
 import chat.haydn.shared.HaydnAppState
 import chat.haydn.shared.ParsedSpaceInvite
 import chat.haydn.shared.VOICE_ROOM_FULL
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.yield
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -81,6 +88,41 @@ class GroupAndCallTest {
         } finally {
             java.util.TimeZone.setDefault(zone)
         }
+    }
+
+    @Test
+    fun aRunOfMessagesEndsAtMidnight() {
+        val zone = java.util.TimeZone.getDefault()
+        try {
+            java.util.TimeZone.setDefault(java.util.TimeZone.getTimeZone("UTC"))
+            val midnight = 86_400_000L
+            val messages = listOf(midnight - 120_000, midnight - 60_000, midnight + 60_000).map {
+                BetaMessage("m$it", fromMe = false, senderName = "Ada", text = "Hi", createdAtMs = it, timeLabel = "")
+            }
+            val chat = group.copy(messages = messages)
+            val thread = HaydnFixtureMapper.toFixture(state.copy(activeConversationId = chat.id, conversations = listOf(chat))).threadMessages
+            assertEquals(listOf(true, false, true), thread.map { it.isFirstInRun })
+            assertEquals(listOf(false, true, true), thread.map { it.isLastInRun })
+        } finally {
+            java.util.TimeZone.setDefault(zone)
+        }
+    }
+
+    @Test
+    fun aScreenThatIsStillClosingDoesNotHideTheNewOne() = runBlocking {
+        val screens = ScreensInFront()
+        val slowSync = CompletableDeferred<Unit>()
+        val old = launch { screens.whileInFront { withContext(NonCancellable) { slowSync.await() } } }
+        yield()
+        old.cancel()
+        val new = launch { screens.whileInFront { awaitCancellation() } }
+        yield()
+        slowSync.complete(Unit)
+        old.join()
+        assertTrue(screens.any.value)
+        new.cancel()
+        new.join()
+        assertFalse(screens.any.value)
     }
 
     @Test

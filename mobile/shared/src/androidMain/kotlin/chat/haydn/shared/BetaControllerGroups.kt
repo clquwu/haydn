@@ -316,14 +316,15 @@ internal suspend fun AndroidHaydnBetaController.handleIncomingGroupSync(
             val safeTs = messageTime(innerEvent.createdAtMs, nowMs)
             val expiresAt = DisappearingMessages.localDeadline(innerEvent, nowMs)
             if (expiresAt != null && expiresAt <= nowMs) return
-            val known = groupMessages(gid) ?: return
-            // Null if this message is here already.
-            val messageId = known.newId(innerEvent.eventIdHex, senderAccountIdHex)
+            // Goes through every loaded message, and most of what a call sends doesn't need it.
+            val known by lazy { GroupMessages(group, meAcct, hydratedOlderMessages[gid].orEmpty() + groupConvo.messages) }
+            /** Null if this message is here already. */
+            fun newId() = known.newId(innerEvent.eventIdHex, senderAccountIdHex)
             fun show(message: BetaMessage) = addIncomingMessage(gid, message.copy(senderAccount = senderAccountIdHex), alongside)
 
             when (val k = innerEvent.kind) {
                 is EventKind.Text -> {
-                    if (messageId == null) return
+                    val messageId = newId() ?: return
                     val replyTo = k.replyToHex?.let { known.meant(it, k.replyToSender) }
                     val quoted = bundle.quotedMessage(gid, replyTo, hydratedOlderMessages, nowMs)
                     val msg = BetaMessage(
@@ -340,11 +341,11 @@ internal suspend fun AndroidHaydnBetaController.handleIncomingGroupSync(
                     )
                     show(msg)
                 }
-                is EventKind.Unknown -> if (innerEvent.important && messageId != null) {
-                    show(updateNeededNotice(messageId, senderLabel, safeTs))
+                is EventKind.Unknown -> if (innerEvent.important) {
+                    newId()?.let { show(updateNeededNotice(it, senderLabel, safeTs)) }
                 }
                 is EventKind.DisappearingTimer -> {
-                    if (messageId == null) return
+                    val messageId = newId() ?: return
                     val notice = timerNotice(messageId, senderLabel, k.seconds, minOf(safeTs, nowMs)).copy(senderAccount = senderAccountIdHex)
                     commitBundle(
                         bundle.copy(
@@ -361,7 +362,7 @@ internal suspend fun AndroidHaydnBetaController.handleIncomingGroupSync(
                     commitBundle(bundle.withReaction(gid, target, senderAccountIdHex, k.emoji, hydratedOlderMessages))
                 }
                 is EventKind.VoiceNote -> {
-                    if (messageId == null) return
+                    val messageId = newId() ?: return
                     val msg = BetaMessage(
                         eventIdHex = messageId,
                         fromMe = false,
@@ -379,7 +380,7 @@ internal suspend fun AndroidHaydnBetaController.handleIncomingGroupSync(
                     show(msg)
                 }
                 is EventKind.FileCard -> {
-                    if (messageId == null) return
+                    val messageId = newId() ?: return
                     val msg = BetaMessage(
                         eventIdHex = messageId,
                         fromMe = false,
@@ -403,9 +404,15 @@ internal suspend fun AndroidHaydnBetaController.handleIncomingGroupSync(
                         if (innerEvent.isCurrentCall(nowMs)) memberJoinedCall(gid, senderAccountIdHex, k)
                         return
                     }
+                    val messageId = newId() ?: return
+                    val notice = missedCallNotice(messageId, video = false, atMs = safeTs).copy(senderName = senderLabel, senderAccount = senderAccountIdHex)
+                    val before = dealtWith(k.callIdHex)
+                    // Nobody could answer in a group that is read-only here.
+                    val open = !group.ownerLostReadOnly && gid !in bundle.archivedGroups() &&
+                        (group.ownerAccountIdHex == meAcct || !bundle.isOwnerLost(group.ownerAccountIdHex, ::isConversationFenced))
                     // Group calls are strictly AUDIO ONLY (ignore any video=true flag)!
-                    if (innerEvent.isCurrentCall(nowMs)) {
-                        val incoming = synchronized(callSm) {
+                    val incoming = if (before != null || !open || !innerEvent.isCurrentCall(nowMs)) null else {
+                        synchronized(callSm) {
                             callSm.onIncomingOffer(
                                 callIdHex = k.callIdHex,
                                 conversationId = gid,
@@ -419,12 +426,10 @@ internal suspend fun AndroidHaydnBetaController.handleIncomingGroupSync(
                                 callerAccountIdHex = senderAccountIdHex,
                             )?.also { _activeCall.value = it }
                         }
-                        if (incoming != null) return
                     }
-                    // Too late, or on another call.
-                    if (messageId != null) {
-                        show(missedCallNotice(messageId, video = false, atMs = safeTs).copy(senderName = senderLabel))
-                    }
+                    // Otherwise too late, or on another call.
+                    if (incoming == null && before != true) return show(notice)
+                    ifRinging(RingingCall(k.callIdHex, gid, notice))?.let { commitBundle(alongside(settled(bundle).copy(ringing = it))) }
                 }
                 is EventKind.CallAnswer -> memberAnsweredCall(senderAccountIdHex, k)
                 is EventKind.CallIce -> {
@@ -446,9 +451,7 @@ internal suspend fun AndroidHaydnBetaController.handleIncomingGroupSync(
                     // It keeps ringing when another member declines.
                     if (senderAccountIdHex == call.callerAccountIdHex) {
                         endCallFromPeer(k)
-                        if (messageId != null) {
-                            show(missedCallNotice(messageId, video = false, atMs = safeTs).copy(senderName = senderLabel))
-                        }
+                        settleRinging()
                     }
                 }
                 else -> Unit

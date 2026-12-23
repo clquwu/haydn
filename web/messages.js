@@ -14,6 +14,8 @@ export class Outbox {
    * `tried` is when the last one ended by `performance.now()`, which nobody can set back, and `taken` whether the server took it then.
    */
   #messages = new Map();
+  /** Chats that are locked on the phone. What waits for them goes out once they are unlocked. */
+  #locked = new Set();
   /** Another number whenever something here looks different. */
   version = 0;
 
@@ -47,7 +49,7 @@ export class Outbox {
     const ids = [];
     const held = new Set();
     for (const [id, m] of this.#messages) {
-      if (m.state !== 'waiting' || held.has(m.chat)) continue;
+      if (m.state !== 'waiting' || held.has(m.chat) || this.#locked.has(m.chat)) continue;
       const pausing = now - m.tried <= RETRY_MS;
       // The phone still has time to answer.
       if (m.taken && pausing) continue;
@@ -70,11 +72,12 @@ export class Outbox {
     this.version++;
   }
 
-  /** The phone sent `chats`, and `order` names every chat there still is. */
-  update(chats, order) {
+  /** The phone sent `chats`. `order` and `locked` together name every chat there still is. */
+  update(chats, order, locked = []) {
+    this.#locked = new Set(locked);
     const shown = new Set(chats.flatMap((chat) => chat.messages.map((message) => message.id)));
     const fresh = new Set(chats.map((chat) => chat.id));
-    const existing = new Set(order);
+    const existing = new Set([...order, ...locked]);
     for (const [id, m] of this.#messages) {
       if (shown.has(id) || !existing.has(m.chat) || (m.state === 'sent' && fresh.has(m.chat))) this.delete(id);
     }
@@ -172,10 +175,18 @@ export class Keeper {
     }).catch(() => {});
   }
 
+  /** Lets a failed message go out again, but only once that is saved. Otherwise a reload could offer to send it a second time. */
+  retry(id) {
+    return this.#next(async () => {
+      if (this.#outbox.get(id)?.state !== 'failed') return;
+      await this.#save(this.#outbox.toSave().map((message) => (message.id === id ? { ...message, state: 'waiting' } : message)));
+      this.#outbox.retry(id);
+    });
+  }
+
   /** Deletes a message here only once it's gone from the store too, or a reload would bring it back. */
   remove(id) {
     return this.#next(async () => {
-      // Somebody may just have chosen to send it again.
       if (this.#outbox.get(id)?.state !== 'failed') return;
       await this.#save(this.#outbox.toSave().filter((message) => message.id !== id));
       this.#outbox.delete(id);

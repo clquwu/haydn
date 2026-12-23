@@ -331,7 +331,7 @@ internal suspend fun AndroidHaydnBetaController.sendWaiting(conversationId: Stri
             updateDraftStatusOnly(conversationId, draft.sequence, tried.delivery, tried.messageIdHex, reason, savedLater = true)
         }
         if (tried.delivery == BetaDeliveryStatus.SENT_TO_RELAY) anySent = true
-        tried.isNotEncrypted && holdUps.mayHold(draft.eventIdHex)
+        holdUps.holds(draft.eventIdHex, waits = tried.isNotEncrypted)
     }
     if (only == null) {
         val shown = bundle.withWaitingShown(conversationId)
@@ -350,7 +350,13 @@ internal class SendTry(val delivery: BetaDeliveryStatus, val messageIdHex: Strin
 /** One that never works, whatever the reason, must not hold up a chat for good. */
 internal class HoldUps(private val mostTries: Int = 10) {
     private val tries = HashMap<String, Int>()
-    fun mayHold(eventIdHex: String): Boolean = tries.merge(eventIdHex, 1, Int::plus)!! <= mostTries
+    val size get() = tries.size
+
+    fun holds(eventIdHex: String, waits: Boolean): Boolean {
+        if (!waits) tries -= eventIdHex
+        return waits && tries.merge(eventIdHex, 1, Int::plus)!! <= mostTries
+    }
+
     fun clear() = tries.clear()
 }
 
@@ -371,10 +377,10 @@ internal fun PersistedBetaBundle.withWaitingShown(conversationId: String): Persi
 }
 
 /** These are worth nothing once a long queue is through, and their order doesn't matter. */
-private val HaydnEvent.isForCall: Boolean
+internal val HaydnEvent.isForCall: Boolean
     get() = when (val k = kind) {
         is EventKind.CallOffer, is EventKind.CallAnswer, is EventKind.CallIce, is EventKind.CallEnd -> true
-        is EventKind.GroupSync -> k.action == "call"
+        is EventKind.GroupSync -> k.action == "call" || k.action == "call_join"
         else -> false
     }
 
@@ -834,6 +840,7 @@ internal suspend fun AndroidHaydnBetaController.pollConversationMessages(meta: C
     var peerName = convo.title
     var newNameAtMs: Long? = null
     var servers = liveMeta
+    var ringing: RingingCall? = null
 
     fun addNotice(notice: BetaMessage) {
         mutableMsgs.add(notice)
@@ -964,7 +971,9 @@ internal suspend fun AndroidHaydnBetaController.pollConversationMessages(meta: C
                 }
             }
             is EventKind.CallOffer -> {
-                val incoming = if (!decoded.isCurrentCall(nowMs)) null else {
+                val rings = RingingCall(k.callIdHex, convo.id, missedCallNotice(decoded.eventIdHex, k.video, safeTs))
+                val before = dealtWith(k.callIdHex)
+                val incoming = if (before != null || !decoded.isCurrentCall(nowMs)) null else {
                     synchronized(callSm) {
                         callSm.onIncomingOffer(
                             callIdHex = k.callIdHex,
@@ -977,10 +986,8 @@ internal suspend fun AndroidHaydnBetaController.pollConversationMessages(meta: C
                         )?.also { _activeCall.value = it }
                     }
                 }
-                if (incoming == null) {
-                    // Too late, or on another call.
-                    addNotice(missedCallNotice(decoded.eventIdHex, k.video, safeTs))
-                }
+                // Otherwise too late, or on another call.
+                if (incoming != null || before == true) ringing = ifRinging(rings) else addNotice(rings.notice)
             }
             is EventKind.CallAnswer -> {
                 // Audit R2-M10 / Neon L-02 / R7-M18: enforce peer's RELAY_ONLY requirement & fail closed without TURN!
@@ -1010,7 +1017,7 @@ internal suspend fun AndroidHaydnBetaController.pollConversationMessages(meta: C
                 // Everyone in a group call knows its ID, so an end only counts in the chat the call is in.
                 val ended = if (synchronized(callSm) { callSm.state.conversationId } == convo.id) endCallFromPeer(k) else null
                 if (ended?.phase == CallPhase.INCOMING_RINGING) {
-                    addNotice(missedCallNotice(decoded.eventIdHex, ended.videoEnabled, safeTs))
+                    (ringing ?: bundle.ringing)?.takeIf { it.callIdHex == k.callIdHex }?.let { addNotice(it.notice) }
                 }
             }
             is EventKind.DisappearingTimer -> {
@@ -1084,7 +1091,7 @@ internal suspend fun AndroidHaydnBetaController.pollConversationMessages(meta: C
         ).let {
             val at = newNameAtMs ?: return@let it
             it.withNameInGroups(meta.peerAccountIdHex, peerName) { before, now -> newNameNotice(before, now, at, formatTime(at)) }
-        },
+        }.let { if (ringing == null) it else settled(it).copy(ringing = ringing) }.let(::settled),
     )
     stoppedBy?.let { throw it }
     return allRead && msgs.length() < 32

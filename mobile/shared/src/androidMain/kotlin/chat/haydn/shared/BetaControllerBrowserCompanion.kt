@@ -16,6 +16,7 @@ internal class BrowserSession {
     var sent = 0L
     var lastHeardMs = 0L
     var order: List<String> = emptyList()
+    var locked: List<String> = emptyList()
     var me: String? = null
     val digests = mutableMapOf<String, String>()
 
@@ -50,6 +51,7 @@ internal class BrowserSession {
         epoch = newEpoch
         sent = 0L
         order = emptyList()
+        locked = emptyList()
         me = null
         digests.clear()
         shown = null
@@ -60,8 +62,8 @@ internal class BrowserSession {
         shown = null
     }
 
-    /** Whether the browser already has this list of chats and this name. */
-    fun has(newOrder: List<String>, newMe: String) = order == newOrder && me == newMe
+    /** Whether the browser already has these lists of chats and this name. */
+    fun has(newOrder: List<String>, newLocked: List<String>, newMe: String) = order == newOrder && locked == newLocked && me == newMe
 }
 
 /** Browsers slow a hidden tab down to one request a minute. Starting over each time would send every chat again. */
@@ -181,26 +183,28 @@ private suspend fun AndroidHaydnBetaController.answerBrowserLocked(
     session.shown = null
     val chats = browserChats.of(bundle.appState, nowMs, bundle.reactionIndex)
     val order = chats.map { it.shown.id }
+    val locked = bundle.appState.conversations.filter { it.isLocked && !it.groupOnly }.map { it.id }
     val changed = chats.map { it.shown to it.digest }.filter { (chat, digest) -> session.digests[chat.id] != digest }
     fun upToDate() {
         session.shown = now
         session.shownUntilMs = now.first.minOfOrNull { c -> c.messages.minOfOrNull { it.expiresAtMs ?: Long.MAX_VALUE } ?: Long.MAX_VALUE } ?: Long.MAX_VALUE
     }
-    if (changed.isEmpty() && session.has(order, me)) {
+    if (changed.isEmpty() && session.has(order, locked, me)) {
         upToDate()
         return updates
     }
-    val batches = BrowserCompanion.batches(changed.map { it.first }, order).ifEmpty { listOf(emptyList()) }
+    val batches = BrowserCompanion.batches(changed.map { it.first }, order + locked).ifEmpty { listOf(emptyList()) }
     val digests = changed.associate { (chat, digest) -> chat.id to digest }
     for (batch in batches.take(BrowserCompanion.MAX_UPDATES_AT_ONCE)) {
         reply { n ->
-            BrowserUpdate(epoch = epoch, n = n, type = "chats", me = me, order = order, chats = batch)
+            BrowserUpdate(epoch = epoch, n = n, type = "chats", me = me, order = order, locked = locked, chats = batch)
         }
         // Whatever is left still counts as changed and goes out with the next sync.
         batch.forEach { session.digests[it.id] = digests.getValue(it.id) }
     }
     session.digests.keys.retainAll(order.toSet())
     session.order = order
+    session.locked = locked
     session.me = me
     if (batches.size <= BrowserCompanion.MAX_UPDATES_AT_ONCE) upToDate()
     return updates

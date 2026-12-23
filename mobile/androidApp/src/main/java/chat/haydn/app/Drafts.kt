@@ -1,6 +1,7 @@
 package chat.haydn.app
 
 import android.app.Application
+import android.content.Context
 import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
@@ -11,6 +12,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import chat.haydn.shared.AndroidVoiceRecorder
 import chat.haydn.shared.HaydnAppState
+import chat.haydn.shared.VoiceDraftState
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
 
@@ -64,18 +66,17 @@ internal class Drafts : ViewModel() {
     }
 }
 
-/** The voice note that isn't sent yet. Turning the phone recreates the activity but not this. */
-internal class VoiceNoteDraft(app: Application) : AndroidViewModel(app) {
-    val recorder = AndroidVoiceRecorder(app)
-    /** The chat it is for. */
-    var conversationId by mutableStateOf<String?>(null)
+/** The voice note of one chat that isn't sent yet. */
+internal class VoiceNote(context: Context) {
+    val recorder = AndroidVoiceRecorder(context)
     var sending by mutableStateOf(false)
         private set
+    val exists get() = recorder.state.value.phase != VoiceDraftState.Phase.IDLE
 
-    fun send(work: suspend () -> Unit) {
+    fun send(scope: CoroutineScope, work: suspend () -> Unit) {
         if (sending) return
         sending = true
-        viewModelScope.launch {
+        scope.launch {
             try {
                 work()
             } finally {
@@ -86,13 +87,31 @@ internal class VoiceNoteDraft(app: Application) : AndroidViewModel(app) {
 
     /** While it is being sent nothing happens: if that fails, it has to be there for another try. */
     fun discard() {
-        if (!sending) sent()
+        if (!sending) recorder.discard()
+    }
+}
+
+/**
+ * Voice notes that aren't sent yet, for each chat. Each stays with its chat until it is sent or deleted, whatever is on
+ * the screen meanwhile, also when the app locks. Turning the phone recreates the activity but not this.
+ */
+internal class VoiceNotes(app: Application) : AndroidViewModel(app) {
+    private val notes = HashMap<Pair<String, String>, VoiceNote>()
+
+    fun inChat(account: String, chat: String) = notes.getOrPut(account to chat) { VoiceNote(getApplication()) }
+
+    /** Turns off the microphone and the sound. What was said stays, an old error doesn't. */
+    fun pause() = notes.values.forEach {
+        if (!it.exists) it.discard()
+        it.recorder.stopForReview()
+        it.recorder.pauseReview()
     }
 
-    fun sent() {
-        conversationId = null
-        recorder.discard()
+    /** Deletes those of chats and accounts that are gone. */
+    fun keepOnly(state: HaydnAppState) {
+        val chats = state.conversations.mapTo(HashSet()) { state.meAccountIdHex to it.id }
+        notes.entries.removeAll { (place, note) -> (place !in chats && !note.sending).also { if (it) note.discard() } }
     }
 
-    override fun onCleared() = recorder.discard()
+    override fun onCleared() = notes.values.forEach { it.recorder.discard() }
 }

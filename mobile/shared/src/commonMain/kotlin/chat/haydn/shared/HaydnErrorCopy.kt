@@ -18,12 +18,13 @@ object HaydnErrorCopy {
     internal const val CONFLICTING_RECORDS = "The servers disagree about your account. Haydn stopped setup to protect your account."
     internal const val CHECK_CONNECTION = "Couldn’t verify your account. Check your connection and try again."
     internal const val ACCOUNT_NOT_ON_SERVERS = "These servers don’t know this account. Enter the servers you used before under Advanced network settings."
+    internal const val ACCOUNT_NOT_FOUND_YET = "Some servers didn’t answer, and the others don’t know this account. Try again later, or enter the servers you used before under Advanced network settings."
 
     internal const val ACCOUNT_DELETED = "This account was deleted. It can’t be restored."
     const val CONTACT_DELETED = "This person deleted their account."
 
     fun account(error: Throwable, restoring: Boolean): String = when (val message = error.message) {
-        SERVER_ADDRESS, SETUP_PENDING, ACCOUNT_UNAVAILABLE, ACCOUNT_NOT_ON_SERVERS, RESTORED_ELSEWHERE, DEVICE_REMOVED,
+        SERVER_ADDRESS, SETUP_PENDING, ACCOUNT_UNAVAILABLE, ACCOUNT_NOT_ON_SERVERS, ACCOUNT_NOT_FOUND_YET, RESTORED_ELSEWHERE, DEVICE_REMOVED,
         ALREADY_OPEN, STILL_OPENING, STILL_ERASING, CHECK_WORDS, ACCOUNT_DELETED, OTHER_ACCOUNT, CONFLICTING_RECORDS, CHECK_CONNECTION,
         HandlePolicy.FORMAT_ERROR, "Enter a display name", "Enter a shorter display name" -> message
         else -> if (restoring) {

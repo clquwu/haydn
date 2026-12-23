@@ -81,7 +81,7 @@ Haydn doesn't use Google's notification service. The app asks its servers itself
 
 ## On your phone
 
-Messages and keys are stored encrypted, and Android leaves them out of its cloud backups. The 24 recovery words open your account, so whoever has them has everything in it. We can't restore them.
+Messages and keys are stored encrypted, and Android leaves them out of its cloud backups. A voice note that you haven't sent yet is an ordinary file in Haydn's own storage, which other apps can't open. It stays there while Haydn is locked, and goes when you send or delete it or when the app starts again. The 24 recovery words open your account, so whoever has them has everything in it. We can't restore them.
 
 ## What we can't do yet
 

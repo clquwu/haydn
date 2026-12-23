@@ -6,6 +6,7 @@ import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertNull
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -33,6 +34,24 @@ class DamagedCopyTest {
                 assertEquals(listOf(goodUrl), found)
                 assertEquals(listOf(badUrl), failed)
                 assertNull(fetch(badUrl))
+            }
+        }
+    }
+
+    @Test
+    fun aBackupListWithoutItsNumberIsNotTakenForNone() {
+        serve(ByteArray(500)).use { server ->
+            val failed = mutableListOf<String>()
+            val lists = runBlocking { HttpRelayClient(listOf(server.url), autoTwoHopOhttp = false).getBackupSlotCandidates("ab".repeat(32), { "proof" }) { failed += it } }
+            assertEquals(0 to listOf(server.url), lists.size to failed)
+        }
+    }
+
+    @Test
+    fun aServerWithAnotherChunkOfThatNameSaysSo() {
+        serve(ByteArray(0)) { 409 }.use { server ->
+            assertFailsWith<IllegalStateException> {
+                runBlocking { HttpRelayClient(listOf(server.url), autoTwoHopOhttp = false).putBackupChunk("ab".repeat(32), ByteArray(64)) { "proof" } }
             }
         }
     }

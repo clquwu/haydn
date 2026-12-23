@@ -276,7 +276,9 @@ class CallStateMachine {
 
     fun toggleVideo() = change { if (isGroupCall) this else copy(videoEnabled = !videoEnabled) }
 
-    fun toggleCameraFacing() = change { if (isGroupCall) this else copy(frontCamera = !frontCamera) }
+    fun onCameraFacing(callId: String, front: Boolean) = change { if (callIdHex == callId) copy(frontCamera = front) else this }
+
+    fun onCameraFailed(callId: String) = change { if (callIdHex == callId) copy(videoEnabled = false) else this }
 
     /** The call may have ended just before the button was tapped. Then nothing changes. */
     private fun change(next: ActiveCallState.() -> ActiveCallState): ActiveCallState {

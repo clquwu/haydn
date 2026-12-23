@@ -1,7 +1,7 @@
 import { execFileSync, spawnSync } from 'node:child_process';
 import { join } from 'node:path';
 import { expect, test, type Phone } from './support/phones';
-import { createAccount, enterPin, fill, joinSpace, openChannel, openChat, openTab, scanQr, send, servers, text } from './support/haydn';
+import { createAccount, enterPin, fill, joinSpace, openChannel, openChat, openTab, inviteLink, send, servers, text } from './support/haydn';
 
 // Needs Alice and Bob, with any history. Deletes Bob's account and gives his phone a new one, for the tests after this.
 const HUB = 'http://10.0.2.2:8788';
@@ -13,7 +13,12 @@ const his = `Bobs ${tag}`;
 const data = (path: string) => join(__dirname, '../.run', path);
 const relay = (question: string) =>
   execFileSync('sqlite3', [data('relay-data/haydn_relay_meta.sqlite'), question], { encoding: 'utf8' }).trim();
-const onHub = (words: string) => spawnSync('grep', ['-rqa', words, data('space-data')]).status === 0;
+function onHub(words: string) {
+  const { status } = spawnSync('grep', ['-rqa', words, data('space-data')]);
+  // Anything else means that it couldn't look everywhere.
+  if (status !== 0 && status !== 1) throw new Error(`grep in space-data ended with ${status}`);
+  return status === 0;
+}
 
 test.describe.configure({ mode: 'serial' });
 test.afterAll(() => { for (const name of ['relay', 'space']) servers('resume', name); });
@@ -29,7 +34,7 @@ async function invite(phone: Phone) {
   await phone.screen.getByLabel('New chat').tap();
   await text(phone, 'Create one-time invite').tap();
   await expect(text(phone, 'Copy link')).toBeVisible();
-  return scanQr(phone);
+  return inviteLink(phone);
 }
 
 async function accept(phone: Phone) {

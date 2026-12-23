@@ -96,7 +96,7 @@ fun VoiceRecorderBar(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                IconButton(onClick = onDiscard, enabled = visible) {
+                IconButton(onClick = onDiscard, enabled = visible && !sendBusy) {
                     Icon(Icons.Rounded.Delete, contentDescription = "Discard voice note")
                 }
                 Text(
