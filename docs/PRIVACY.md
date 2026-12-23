@@ -28,7 +28,7 @@ Servers keep encrypted backups of all this for up to 7 days. Unused files can mo
 
 ## Your IP address
 
-- With two or more servers, the app never contacts one directly. One server sees your IP address but can't open the request. The other one opens it but doesn't see your address. **If the same people run both, they could put the two together.** This only protects you fully once somebody independent runs one of them.
+- With two or more servers, the app never contacts one directly for private chats. (Spaces are different, see below.) One server sees your IP address but can't open the request. The other one opens it but doesn't see your address. **If the same people run both, they could put the two together.** This only protects you fully once somebody independent runs one of them.
 - With only one server, that server sees your IP address.
 - With a proxy such as Tor, the servers see the proxy's address. Calls and voice channels don't use it.
 - Your contacts don't see your IP address while **Hide my IP address from contacts** is on. Calls then go through a call server, which sees the addresses and the amount of data, but can't listen.
@@ -36,6 +36,9 @@ Servers keep encrypted backups of all this for up to 7 days. Unused files can mo
 ## Spaces
 
 A Space is not a private chat. The server that hosts it can read its channels, its members and their names. In public channels everybody can. **Only private vaults are encrypted** like private chats. Copies of a Space on its backup servers can be read by those servers too.
+
+- **A Space's servers see your IP address** together with your account, because the app contacts them directly. With a proxy they see the proxy's address.
+- Voice channels in a Space aren't end-to-end encrypted: the Space's server hands out their keys, so whoever runs it could listen.
 
 ## Searching for GIFs
 

@@ -1,6 +1,6 @@
 # Haydn
 
-Open-source (AGPL-3.0) post-quantum private messenger built on **Quilibrium** and **`QuilibriumNetwork/coppice-client`**.
+Open-source (AGPL-3.0) private messenger with post-quantum encryption from **`QuilibriumNetwork/coppice-client`**. Messages go through Haydn servers that anybody can run. Using the Quilibrium network instead is planned, and not part of the app yet.
 
 > **Start here for a new session:** read [docs/START-HERE.md](docs/START-HERE.md) and [docs/HAYDN-UNIFIED-PLAN.md](docs/HAYDN-UNIFIED-PLAN.md).
 

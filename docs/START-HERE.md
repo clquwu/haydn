@@ -1,6 +1,6 @@
 # Haydn — Start Here (Fresh Conversation Entry Point)
 
-**Updated:** 2026-12-17 · **Licence:** AGPL-3.0 (apps & services); `QuilibriumNetwork/coppice-client` is dual MIT / Apache-2.0.
+**Updated:** 2026-12-23 · **Licence:** AGPL-3.0 (apps & services); `QuilibriumNetwork/coppice-client` is dual MIT / Apache-2.0.
 
 Read this file first, then [HAYDN-UNIFIED-PLAN.md](HAYDN-UNIFIED-PLAN.md).
 
@@ -16,29 +16,19 @@ Read this file first, then [HAYDN-UNIFIED-PLAN.md](HAYDN-UNIFIED-PLAN.md).
 | **KMP Shared Engine (`mobile/shared`)** | **Built & tested (M1/Beta Android)** — BIP39 24-word seed, `AndroidHaydnBetaController` single-writer Coppice JNI (`CoppiceAccount`/`Owner`/`Bootstrap`/`Endpoint`), multi-operator `HttpRelayClient`, `AndroidEncryptedStateStore` (`noBackupFilesDir`), `AndroidVoiceRecorder` (tap-to-record/pause/review), `SafetyCode`, `OutboxCoordinator` | `mobile/shared/` · `mobile/androidApp/` · [docs/BETA-QUICKSTART.md](BETA-QUICKSTART.md) |
 | **Rust Core (`core/haydn-core`)** | **P0.2, P0.3, P0.4 PASS** — 108/108 crash-retry DM cycles (0 dupes, 0 revoked sends), Dispatch vs. Replicated Coppice Relay conformance decided, upstream purge & seed-free browser gates verified | haydn-nodes: `core/haydn-core/` · `docs/P0-CONFORMANCE-REPORT.md` |
 | **Beta Relay (`services/haydn-relay`)** | **Built & E2E HTTP PQ tested** — SQLite-backed Coppice `ReplicaServer`, Falcon `AccountStatement` registry, single-use zero-preview-consumption invite landing `/i/{token}`, sealed owner RPC bridge, 7-day encrypted media blobs | haydn-nodes: `services/haydn-relay/` |
-| **Web PWA (`web/`)** | **Gated on P0.4(b) seed-free browser create upstream in `coppice-client`** | `web/` |
+| **Browser (`web/`)** | **Built**: shows the chats of a linked phone, which stays the only one that can read and send | `web/` |
 
-## Immediate Project Assignment (What to Build Right Now for First Workable Beta)
+## Where things stand (December 2026)
 
-Start strictly at **P0** before wiring UI or scaling features:
+The Android app, the linked browser, private chats and groups, calls, Spaces, message backup, the servers with their own backups, and updates from our own servers are built. The technical gates P0.0 to P0.4 of the plan are passed.
 
-1. **P0.0 — Pin & Namespace**
-   - Pin an exact commit of `QuilibriumNetwork/coppice-client` (verify `engine-origin.json`).
-   - Freeze Haydn's ASCII identity namespace and distinct deployment ID.
-   - Verify local Android Rust build tools (`rustup target add aarch64-linux-android x86_64-linux-android`, `cargo-ndk`, `ANDROID_NDK_ROOT`, CMake/Ninja).
-2. **P0.1 — `coppice-mobile` on Real Android**
-   - Build `coppice-mobile` for `arm64-v8a` and call it from `mobile/androidApp` on a real Android phone.
-   - Verify Android Keystore protected store across process death, screen-lock changes, and backup exclusion.
-3. **P0.2 — `haydn-core` Checked DM + Crash-Safe Outbox**
-   - Scaffold `core/` Rust workspace with encrypted event envelope, monotonic `u64` send sequence journal, `FixedAccounts::direct`, and `send_once_checked`.
-   - Pass 100 crash/retry cycles across write/upload/ack boundaries with zero duplicate bubbles and zero sends to revoked devices.
-4. **P0.3 — Delivery Conformance Spike (Dispatch vs. Replicated Coppice Relay)**
-   - Compare Quilibrium Dispatch (haydn-nodes: `docs/private-chat-quil-client-spec.md`) against a reference Coppice delivery relay across 65,536 B limits, equal-timestamp paging, 7-day pruning, one dead node, and 8-day offline return.
-   - Lock the production transport decision before building M1 Android Alpha.
-5. **P0.4 — Early Upstream Gates**
-   - Verify (a) canonical local message purge in `coppice-client` (gates disappearing messages) and (b) seed-free browser device authorization (gates Haydn Web). **Both are open since SDK `d26be6f`, and Haydn uses both.**
+Before the launch:
 
-Then proceed to **M1 (Android Two-Phone Alpha)** → **M2 (First Workable Closed Beta)** per [HAYDN-UNIFIED-PLAN.md §4](HAYDN-UNIFIED-PLAN.md#4-what-we-need-to-do-right-now-for-a-first-workable-beta).
+1. Finish the review rounds (security, privacy, performance, architecture) until one finds nothing serious.
+2. Order the servers, set them up with `services/haydn-node/README.md` in `haydn-nodes`, and run the tests that need real servers and phones: [UNTESTED.md](UNTESTED.md).
+3. Make the keys, the signed list of servers and the first release: [mobile/release/README.md](../mobile/release/README.md).
+
+Quilibrium as the way messages travel comes after that. What it needs first is in `docs/private-chat-quil-client-spec.md` and `docs/QUILIBRIUM-INBOX-TEST.md` in `haydn-nodes`.
 
 ## Local Quilibrium Test Network Reference
 - The local Quilibrium test-network launcher scripts remain in `C:\Users\clq\Documents\GitHub\filestoragequil\tools\quil-node\` (run in WSL with `.wslconfig` memory capped to `16GB`).
