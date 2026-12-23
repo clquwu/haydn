@@ -243,10 +243,10 @@ private suspend fun AndroidHaydnBetaController.restoreMessages(subkeys: Recovery
     val slotId = subkeys.archiveManifestSlotIdHex
     val answers = mutableMapOf<String, ArchiveManifestPayload?>()
     for (server in own) {
-        val answer = runCatching { RelaySlotServer(this, server).get(slotId) }.onFailure { if (it is CancellationException) throw it }
-        if (answer.isSuccess) answers[server] = answer.getOrNull()?.let { (rev, ct) ->
-            runCatching { RecoveryBackupCrypto.openArchiveManifest(subkeys.archiveKey, account, slotId, rev, ct) }.getOrNull()
-        }
+        // A list that doesn't open is no answer, so a later sync looks at that server again.
+        runCatching {
+            RelaySlotServer(this, server).get(slotId)?.let { (rev, ct) -> RecoveryBackupCrypto.openArchiveManifest(subkeys.archiveKey, account, slotId, rev, ct) }
+        }.onFailure { if (it is CancellationException) throw it }.onSuccess { answers[server] = it }
     }
     val lists = RestoredLists(own, answers)
     val manifest = lists.newest

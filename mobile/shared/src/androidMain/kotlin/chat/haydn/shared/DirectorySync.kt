@@ -101,10 +101,12 @@ internal class DirectorySync(private val app: DirectoryPhone, private val dirKey
     private val account = app.bundle.appState.meAccountIdHex
     private val own = app.bundle.appState.relayUrls.map { it.trim().trimEnd('/') }.distinct()
 
-    private suspend fun open(server: String, slotId: String): RecoveryDirectoryPayload? =
+    /** Null if there is none, or none that opens. With [orFail], one that doesn't open fails like a server without an answer. */
+    private suspend fun open(server: String, slotId: String, orFail: Boolean = false): RecoveryDirectoryPayload? =
         app.slots(server).get(slotId)?.let { (revision, sealed) ->
             // The number is only true if the page opens. A server could make up one that leaves no room for the next.
-            runCatching { RecoveryBackupCrypto.openDirectory(dirKey, account, slotId, revision, sealed) }.getOrNull()
+            val opened = runCatching { RecoveryBackupCrypto.openDirectory(dirKey, account, slotId, revision, sealed) }
+            if (orFail) opened.getOrThrow() else opened.getOrNull()
         }
 
     private fun slot(page: Int, set: Int = 0) = RecoveryBackupCrypto.directoryPageSlotId(dirKey, page, set)
@@ -112,9 +114,9 @@ internal class DirectorySync(private val app: DirectoryPhone, private val dirKey
     /** The newest list on the servers in [from], with the contacts of all its pages. */
     suspend fun read(from: List<String> = own): StoredDirectory {
         val unreachable = mutableSetOf<String>()
-        suspend fun newest(slotId: String, servers: List<String>) = servers.mapNotNull { server ->
+        suspend fun newest(slotId: String, servers: List<String>, orFail: Boolean = false) = servers.mapNotNull { server ->
             try {
-                open(server, slotId)
+                open(server, slotId, orFail)
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
@@ -123,7 +125,7 @@ internal class DirectorySync(private val app: DirectoryPhone, private val dirKey
             }
         }.sortedByDescending { it.revision }
 
-        val first = newest(slot(0), from).firstOrNull()
+        val first = newest(slot(0), from, orFail = true).firstOrNull()
         val unreached = unreachable.toSet()
         if (first == null) return StoredDirectory(null, unreached, incomplete = false)
         unreachable.clear()

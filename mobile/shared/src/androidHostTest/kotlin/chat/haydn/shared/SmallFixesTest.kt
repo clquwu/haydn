@@ -85,6 +85,18 @@ class TurnCheckTest {
     }
 
     @Test
+    fun callsAreSpreadOverAllServers() {
+        val servers = listOf("https://a.example", "https://b.example", "https://c.example")
+        val pool = OperatorFailoverPool(servers)
+        val firsts = (1..300).map { callServers("account $it", pool, 0).first() }.groupingBy { it }.eachCount()
+        assertTrue(servers.all { firsts.getValue(it) > 50 }, "$firsts")
+        val mine = callServers("me", pool, 0)
+        assertEquals(mine, callServers("me", OperatorFailoverPool(servers.reversed()), 0), "always the same ones")
+        pool.recordFailure(mine[0], OperatorCapability.TURN, 0)
+        assertEquals(listOf(mine[1], mine[2], mine[0]), callServers("me", pool, 1))
+    }
+
+    @Test
     fun tcpIsOnlyKeptWhenUdpGetsNoAnswer() = runBlocking {
         val here = InetAddress.getLoopbackAddress()
         val server = DatagramSocket(0, here)

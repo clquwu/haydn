@@ -39,8 +39,9 @@ internal class Drafts : ViewModel() {
         texts.keys.retainAll((chats + channels).toSet())
     }
 
+    /** One that is being sent stays until that worked. */
     fun clear() {
-        texts.clear()
+        texts.values.retainAll { it in sending }
         replyTargetMessageId = null
     }
 
@@ -83,7 +84,12 @@ internal class VoiceNoteDraft(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /** While it is being sent nothing happens: if that fails, it has to be there for another try. */
     fun discard() {
+        if (!sending) sent()
+    }
+
+    fun sent() {
         conversationId = null
         recorder.discard()
     }

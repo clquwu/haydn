@@ -138,6 +138,13 @@ class SpaceRetriesTest {
     }
 
     @Test
+    fun whoeverIsKickedFromAVoiceChannelDoesNotTryAgain() {
+        assertTrue(VoiceRefused(VOICE_NOT_LET_IN, fromHub = true).isFinal(wasIn = true))
+        assertFalse(VoiceRefused(VOICE_NOT_LET_IN).isFinal(wasIn = true), "perhaps only the network")
+        assertTrue(VoiceRefused(VOICE_NOT_LET_IN).isFinal(wasIn = false))
+    }
+
+    @Test
     fun leavingTheScreenStopsAVoiceChannelThatIsStillOpening() = runTest {
         val fetching = CompletableDeferred<Unit>()
         val voice = SpaceVoiceController(

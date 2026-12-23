@@ -102,6 +102,13 @@ internal suspend fun AndroidHaydnBetaController.createSmallGroupInternal(
     }
 }
 
+/** Before a file is prepared and uploaded for nothing. [sendGroupInnerEvent] checks it again. */
+internal fun AndroidHaydnBetaController.requireOpenGroup(conversationId: String) {
+    val group = bundle.smallGroups[conversationId] ?: return
+    require(!group.ownerLostReadOnly) { "This group is read-only because the group owner’s device is no longer active." }
+    require(conversationId !in bundle.archivedGroups()) { HaydnErrorCopy.ARCHIVED }
+}
+
 /** Fan out a group text, reaction, voice note, file card, or audio-only call signal over pairwise Coppice PQ channels. */
 internal suspend fun AndroidHaydnBetaController.sendGroupInnerEvent(
     groupIdHex: String,

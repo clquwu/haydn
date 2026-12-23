@@ -149,7 +149,7 @@ internal fun SettingsSheet(
                 )
                 SheetDivider()
                 ExpandableRow("Who can see what?", Icons.Rounded.Visibility) {
-                    state.privacyTransparencyRows().forEach { row ->
+                    state.privacyTransparencyRows(serverList).forEach { row ->
                         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             Text(row.observer, style = MaterialTheme.typography.titleSmall)
                             SheetHint(row.visibility)

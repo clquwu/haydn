@@ -11,6 +11,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
 /**
@@ -40,12 +41,14 @@ data class VoiceDraftState(
 internal fun recordedMs(before: Int, startedAtMs: Long, nowMs: Long): Int =
     (before + (nowMs - startedAtMs)).coerceIn(0L, MAX_VOICE_NOTE_MS.toLong()).toInt()
 
+private val emptied = AtomicBoolean()
+
 class AndroidVoiceRecorder(context: Context) {
     private val appContext = context.applicationContext
     private val draftDir = File(appContext.noBackupFilesDir, "haydn-voice-drafts").apply {
         mkdirs()
-        // From an app that was ended while recording. Nothing shows them any more.
-        listFiles()?.forEach { it.delete() }
+        // From an app that was ended while recording. Nothing shows them any more. A second window must not delete the first one's.
+        if (emptied.compareAndSet(false, true)) listFiles()?.forEach { it.delete() }
     }
     private val stateLock = Any()
     private var recorder: MediaRecorder? = null

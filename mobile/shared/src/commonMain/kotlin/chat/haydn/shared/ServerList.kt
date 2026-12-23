@@ -25,6 +25,8 @@ data class ServerList(
 ) {
     private fun find(origin: String) = servers.find { it.address == origin }
 
+    val hasSeveralOperators: Boolean get() = servers.distinctBy { it.operator }.size > 1
+
     /** For a new account: the first servers on the list, of different operators as far as there are. */
     fun starters(): List<String> =
         (servers.distinctBy { it.operator } + servers).distinct().take(STARTERS).map { it.address }

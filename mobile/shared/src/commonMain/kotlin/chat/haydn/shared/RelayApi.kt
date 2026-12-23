@@ -299,7 +299,7 @@ interface HaydnRelayApi {
     ): HandleDecisionResponse?
 
     // Ephemeral TURN REST credentials from ALL healthy operators
-    suspend fun fetchAllTurnCredentials(proofForOp: OperatorProofSigner): List<TurnCredentials>
+    suspend fun fetchAllTurnCredentials(accountIdHex: String, proofForOp: OperatorProofSigner): List<TurnCredentials>
 
     // Participant-ACLed & unlinkable capability-token directional enrollment mailboxes + owner RPC bridge
     suspend fun registerMailboxCaps(

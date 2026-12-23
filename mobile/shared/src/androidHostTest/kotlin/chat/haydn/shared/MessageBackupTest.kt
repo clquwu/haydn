@@ -68,6 +68,8 @@ class MessageBackupTest {
         val pages = mutableMapOf<String, List<BetaMessage>>()
         var memory = BackupMemory()
         var saves = 0
+        var waits = false
+        override fun someoneWaits() = waits
         override fun commitBundle(next: PersistedBetaBundle) {
             // As in the app, a save can write pages again under new names.
             bundle = next.withReactionsInPages({ _, file -> pages[file] }, { _, messages -> "p${pages.size}".also { pages[it] = messages } }) { old, _ -> pages[old] = emptyList() }
@@ -728,6 +730,77 @@ class MessageBackupTest {
         a.broken.clear()
         assertEquals(MessageBackupResult(0), phone.check())
         assertEquals(setOf("two"), restorable(a))
+    }
+
+    @Test
+    fun aChunkThatCannotBeReadDoesNotHoldUpTheSearch() {
+        for (now in listOf(true, false)) {
+            a.list = null
+            a.chunks.clear()
+            val phone = phone(A)
+            phone.write(message("secret", at = 1), big("m1", 2))
+            phone.sync()
+            repeat(20) { phone.write(big("m$it", 10L + it)) }
+            phone.write(message("reply", at = 50).copy(replyToEventIdHex = "secret", replyPreviewText = "secret"))
+            repeat(3) { phone.write(big("late $it", 60L + it)) }
+            phone.sync()
+            phone.hide("secret")
+            phone.memory = BackupMemory()
+            val unreadable = phone.bundle.archivedChunkRefs.minBy { it.maxCreatedAtMs }.objectIdHex
+            a.broken += unreadable
+            repeat(if (now) 1 else 6) { assertTrue(phone.check(now).changesWait) }
+            val reply = phone.bundle.archivedChunkRefs.filter { it.objectIdHex != unreadable }.flatMap { ref ->
+                RecoveryBackupCrypto.openArchiveChunk(key, "aa".repeat(32), ref.objectIdHex, ref.sha256Hex, a.chunks.getValue(ref.objectIdHex)).messages
+            }.single { it.eventIdHex == "reply" }
+            assertNull(reply.replyPreviewText)
+            // And the last part once it can be read again.
+            a.broken.clear()
+            phone.sync(now)
+            assertTrue(phone.bundle.hiddenInBackup.isEmpty() && restorableMessages(a).none { it.eventIdHex == "secret" })
+        }
+    }
+
+    @Test
+    fun aBackupThatNoServerTakesIsNotedOnce() {
+        val phone = phone(A)
+        assertNull(phone.bundle.withBackupTried(worked = true, 5))
+        val failing = phone.bundle.withBackupTried(worked = false, 5)!!
+        assertEquals(5, failing.appState.messageBackupFailsSinceMs)
+        assertNull(failing.withBackupTried(worked = false, 9))
+        assertEquals(0, failing.withBackupTried(worked = true, 9)!!.appState.messageBackupFailsSinceMs)
+        assertEquals(0, failing.withoutMessageBackup(listOf(A), 9).appState.messageBackupFailsSinceMs)
+    }
+
+    @Test
+    fun aHiddenFileIsLookedForWhenAReplyQuotesItsName() {
+        val phone = phone(A)
+        phone.write(message("file"), message("other"), message("reply").copy(replyToEventIdHex = "file", replyPreviewText = "taxes.pdf"))
+        val looks = { id: String -> phone.bundle.mayBeInBackup("c", id) }
+        assertEquals(listOf(true, false, true), listOf(looks("file"), looks("other"), looks("an older one")))
+        phone.commitBundle(phone.bundle.copy(appState = phone.bundle.appState.copy(messageBackupEnabled = false)))
+        assertFalse(looks("file"))
+    }
+
+    @Test
+    fun othersAreLetInBetweenTwoServersAndBetweenDeletions() {
+        val phone = phone(A, B)
+        repeat(4) { phone.write(big("m$it", it + 1L)) }
+        phone.waits = true
+        var most = 0
+        phone.check { turn ->
+            val before = listOf(a.uploads, b.uploads)
+            turn()
+            most = maxOf(most, minOf(a.uploads - before[0], b.uploads - before[1]))
+        }
+        assertEquals(0, most, "both servers in one turn")
+        assertEquals(restorable(a), restorable(b))
+        phone.commitBundle(phone.bundle.withoutMessageBackup(listOf(A, B), PlatformCrypto.nowEpochMillis()))
+        val before = a.chunks.size
+        phone.sync(now = false)
+        assertEquals(before - 1, a.chunks.size)
+        phone.waits = false
+        phone.sync(now = false)
+        assertTrue(a.chunks.isEmpty() && b.chunks.isEmpty())
     }
 
     /** Messages and calls wait for the lock, and what they change in between counts. */

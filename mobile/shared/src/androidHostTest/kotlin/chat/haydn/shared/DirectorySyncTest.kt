@@ -432,6 +432,28 @@ class DirectorySyncTest {
 
     /** An old app could have left a page number that a server made up. */
     @Test
+    fun aRestoreLooksAgainAtAServerWhoseListDidNotOpen() {
+        val old = Phone(A, B)
+        old.knows(listOf(chat(1)))
+        old.sync()
+        b.up = false
+        old.knows(listOf(chat(1), chat(2)))
+        old.sync()
+        b.up = true
+        // The newer list arrives damaged once.
+        val first = RecoveryBackupCrypto.directoryPageSlotId(key, 0)
+        val whole = a.slots.getValue(first)
+        a.slots[first] = whole.first to ByteArray(64)
+        val new = Phone(A, B)
+        new.restore()
+        assertEquals(setOf("Ada 1"), new.bundle.appState.conversations.map { it.title }.toSet())
+        assertEquals(setOf(A), new.bundle.directoryUnchecked.keys)
+        a.slots[first] = whole
+        new.sync()
+        assertEquals(setOf("Ada 1", "Ada 2"), names(new))
+    }
+
+    @Test
     fun aListThatCannotBeOpenedIsReplacedWithoutUsingItsNumber() {
         val phone = Phone(A, B)
         a.slots[RecoveryBackupCrypto.directoryPageSlotId(key, 0)] = Long.MAX_VALUE - 1 to ByteArray(64)

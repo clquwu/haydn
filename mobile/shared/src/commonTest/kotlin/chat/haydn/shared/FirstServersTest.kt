@@ -26,6 +26,13 @@ class FirstServersTest {
     }
 
     @Test
+    fun nobodyIsToldThatHaydnRunsAllServersWhenItDoesNot() {
+        val two = HaydnAppState(relayUrls = listOf("https://a.example", "https://c.example"))
+        fun claims(list: ServerList?) = two.privacyTransparencyRows(list).any { "Haydn runs all of its own servers" in it.visibility }
+        assertEquals(listOf(true, true, false), listOf(claims(null), claims(ServerList(1, 1, list.servers.take(2))), claims(list)))
+    }
+
+    @Test
     fun chosenServersStay() {
         val mine = fresh.copy(relayUrls = listOf("https://mine.example"), spaceHubUrls = listOf("https://hub.example"))
         assertEquals(mine, mine.withServersFrom(list))

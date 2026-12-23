@@ -302,6 +302,11 @@ internal fun MessageBackupRow(state: HaydnAppState, controller: HaydnBetaControl
                     SheetHint("Some messages are still missing from your restore. Haydn keeps trying to get them.")
                     TextButton(onClick = { confirmStop = true }, enabled = !action.busy) { Text("Stop trying") }
                 }
+                // A server that is away for a few hours is nothing to worry about.
+                if (state.messageBackupFailsSinceMs > 0L && System.currentTimeMillis() - state.messageBackupFailsSinceMs > 24 * 3_600_000L) {
+                    val date = DateFormat.getDateInstance(DateFormat.MEDIUM).format(Date(state.messageBackupFailsSinceMs))
+                    SheetHint("Your messages haven’t been backed up since $date, because no server took them. Haydn keeps trying.")
+                }
                 if (state.messageBackupKeepsSinceMs > 0L) {
                     val date = DateFormat.getDateInstance(DateFormat.MEDIUM).format(Date(state.messageBackupKeepsSinceMs))
                     SheetHint("Your message backup is full. In your largest chats, messages from before $date aren’t backed up any more. They stay on this phone.")

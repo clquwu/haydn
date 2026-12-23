@@ -11,6 +11,8 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -2376,6 +2378,7 @@ class AndroidHaydnBetaController(
                 // Generate the REAL non-zero 16-byte eventId BEFORE prototype validation (reusing it in the final
                 // event!) and cap worstCaseMirrors to at most 2 (matching HttpRelayClient.putEncryptedBlob & validate() <= 4)!
                 require(audioBytes.isNotEmpty()) { HaydnErrorCopy.EMPTY_RECORDING }
+                requireOpenGroup(conversationId)
                 require(audioBytes.size <= 7 * 1024 * 1024) { HaydnErrorCopy.LONG_RECORDING }
                 val safeDurationMs = durationMs.coerceAtLeast(500)
                 val safeWaveform = waveform.ifEmpty { listOf(20, 45, 70, 50, 35) }.take(256)
@@ -2547,6 +2550,7 @@ class AndroidHaydnBetaController(
                 // validate the complete prototype FileCard event with worst-case shareable mirror URLs BEFORE
                 // encrypting or uploading any blob to relay storage!
                 require(rawBytes.isNotEmpty()) { HaydnErrorCopy.EMPTY_FILE }
+                requireOpenGroup(conversationId)
                 require(rawBytes.size <= MAX_FILE_BYTES) { HaydnErrorCopy.LARGE_FILE }
                 val givenMime = mimeType.trim().filter { it.code in 0x20..0x7E }.take(128).ifEmpty { "application/octet-stream" }
                 val heif = isHeif(rawBytes, givenMime)
@@ -2884,6 +2888,7 @@ class AndroidHaydnBetaController(
                 } else null
 
                 val turnServers = relayClient().fetchAllTurnCredentials(
+                    state.value.meAccountIdHex,
                     proofSigner("GET", "/v1/turn/credentials"),
                 )
                 val callId = PlatformCrypto.randomBytes(16).toHexLower()
@@ -2993,6 +2998,7 @@ class AndroidHaydnBetaController(
                     m
                 } else null
                 val turnServers = relayClient().fetchAllTurnCredentials(
+                    state.value.meAccountIdHex,
                     proofSigner("GET", "/v1/turn/credentials"),
                 )
                 val accepted = synchronized(callSm) {
@@ -3199,11 +3205,9 @@ class AndroidHaydnBetaController(
             // Audit Codex R10-M10 / R12-M08: remove hidden event's exact key atomically, AND mutate in-memory
             // hydratedOlderMessages ONLY AFTER commitBundle succeeds!
             val nextUnnotified = bundle.unnotifiedIncomingKeys.filterNot { it == "msg|$conversationId|$eventIdHex" }
-            // Of older messages, nobody keeps track. If this one isn't in the backup, that costs one look at a chunk.
-            val inState = updated.any { chat -> chat.id == conversationId && chat.messages.any { it.eventIdHex == eventIdHex } }
+            // If it isn't in the backup after all, that costs one look at a chunk.
             val backupId = backupId(conversationId, eventIdHex)
-            val noted = bundle.archivedMessageEventIds + bundle.pendingBackup?.messageIds.orEmpty()
-            val inBackup = backupId in noted || eventIdHex in noted || (!inState && bundle.appState.messageBackupEnabled)
+            val inBackup = bundle.mayBeInBackup(conversationId, eventIdHex)
             val hiddenAt = (hydratedOlderMessages[conversationId].orEmpty() + updated.firstOrNull { it.id == conversationId }?.messages.orEmpty())
                 .firstOrNull { it.eventIdHex == eventIdHex }?.createdAtMs?.takeIf { inBackup }
             commitBundle(
@@ -3709,7 +3713,7 @@ class AndroidHaydnBetaController(
             hideIpProvider = { state.value.hideIpFromContacts },
             socks5Provider = { state.value.socks5ProxyAddress },
             turnCredsProvider = {
-                serializedTx { relayClient() }.fetchAllTurnCredentials(proofSigner("GET", "/v1/turn/credentials"))
+                serializedTx { relayClient() }.fetchAllTurnCredentials(state.value.meAccountIdHex, proofSigner("GET", "/v1/turn/credentials"))
             },
             tokenProvider = { hubUrl, acct ->
                 spaceClient().obtainSessionToken(hubUrl, acct)
@@ -3724,7 +3728,14 @@ class AndroidHaydnBetaController(
             onVoiceSnapshot = { snap ->
                 serializedTx { applySpaceVoiceSnapshotLocked(snap) }
             },
-        )
+        ).also { voice ->
+            controllerScope.launch {
+                // A refresh can take a Space away, for example when its owner deleted it.
+                state.map { app -> app.spaces.map { it.id } }.distinctUntilChanged().collect { spaces ->
+                    if (voice.activeVoice.value?.let { it.spaceId !in spaces } == true) voice.leave()
+                }
+            }
+        }
     }
 
     override val activeSpaceVoice: StateFlow<ActiveSpaceVoiceState?>

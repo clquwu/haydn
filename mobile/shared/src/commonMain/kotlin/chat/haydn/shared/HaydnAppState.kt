@@ -59,6 +59,8 @@ data class HaydnAppState(
     val messageBackupEnabled: Boolean = true,
     /** Set once the message backup is full: it only has messages that are newer than this. */
     val messageBackupKeepsSinceMs: Long = 0L,
+    /** Since when no server takes the message backup. 0 when it works. */
+    val messageBackupFailsSinceMs: Long = 0L,
     /** A restore still waits for some of the messages. */
     val restoringMessages: Boolean = false,
     /** Servers that still have the message backup after it was turned off. */
@@ -121,7 +123,7 @@ data class HaydnAppState(
     fun searchVisibleMessages(query: String): List<LocalSearchHit> = conversations.searchVisible(query, enough = Int.MAX_VALUE).first
 
     /** Plain-language "Who can see what?" rows reflecting actual active settings. */
-    fun privacyTransparencyRows(): List<PrivacyObserverRow> = listOf(
+    fun privacyTransparencyRows(list: ServerList? = null): List<PrivacyObserverRow> = listOf(
         PrivacyObserverRow(
             observer = "Message content & voice notes",
             visibility = if (realCoppiceEncryptionActive) {
@@ -140,7 +142,9 @@ data class HaydnAppState(
                 socks5ProxyAddress.isNotBlank() ->
                     "Your IP address is routed through your SOCKS5 proxy. Servers can still see account and device IDs on signed requests, group registration, and message timing."
                 OhttpRoutingPolicy.isAutoTwoHopActive(relayUrls, ohttpGatewayUrl) ->
-                    "Your requests go through a second server, which sees your IP address but can’t read them. The server that reads them doesn’t see your IP address. If the same operator runs both, it could still link your IP address to your account. Haydn runs all of its own servers today. During a call, the call server sees both. Servers can still see account and device IDs on signed requests, group registration, and message timing."
+                    "Your requests go through a second server, which sees your IP address but can’t read them. The server that reads them doesn’t see your IP address. If the same operator runs both, it could still link your IP address to your account. " +
+                        (if (list?.hasSeveralOperators != true) "Haydn runs all of its own servers today. " else "Settings shows who runs each server. ") +
+                        "During a call, the call server sees both. Servers can still see account and device IDs on signed requests, group registration, and message timing."
                 else ->
                     "Servers can still see your IP address on a single-server connection (add a second HTTPS server from another operator to hide it, or set a Tor/SOCKS5 proxy), account and device IDs on signed requests, group registration, and message timing."
             }) + if (linkedDevices.any { !it.isCurrentDevice }) {

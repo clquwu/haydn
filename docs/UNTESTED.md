@@ -114,7 +114,9 @@ Not in the first version, so none of this holds up the launch.
 - [x] Two running hubs copying a Space, and phones switching when one goes down and back when it returns
 - [ ] Members or settings changed on both hubs while they were apart (N)
 - [ ] Copied messages stay the same, and a new owner takes over on every hub (S)
-- [ ] Large voice rooms through the LiveKit sidecar (S for tokens only)
+- [ ] Large voice rooms through the LiveKit sidecar (S for tokens only). The app has no client for it yet, so `voice` stays off on the servers: with it on, no voice channel there has any sound
+- [ ] Kicked or banned while in a voice channel: the phone leaves it at the next reconnect, and the microphone notification goes away
+- [ ] A voice note whose sending fails after the chat was closed or the app locked is still there to try again
 - [ ] Publishing Space records to Quilibrium. Never sent: this needs your approval first (S for the encoding)
 
 ## Installing a node (`haydn-node` and Space hub packages)

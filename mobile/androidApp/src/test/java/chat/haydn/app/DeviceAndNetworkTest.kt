@@ -172,6 +172,8 @@ class DeviceAndNetworkTest {
         tapSend("one")
         assertTrue(drafts.isSending(drafts.inChat("me", "one")))
         assertFalse("another chat doesn't wait for it", drafts.isSending(drafts.inChat("me", "two")))
+        drafts.clear()
+        assertEquals("the app locked, but it may still fail", "Hello", drafts.inChat("me", "one").text.toString())
         saved.complete(Unit)
         while (drafts.isSending(drafts.inChat("me", "one"))) yield()
         assertEquals(1, sent)

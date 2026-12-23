@@ -19,6 +19,15 @@ internal const val SERVERS_PER_CALL = 2
 private const val TRIES = 2
 private const val ANSWER_MS = 400
 
+/**
+ * In an order of its own for each account, so that not everybody calls through the same two. It stays the same, because
+ * a server for calls sees the IP address and the account, and the others don't have to.
+ */
+internal fun callServers(accountIdHex: String, pool: OperatorFailoverPool, nowMs: Long): List<String> {
+    val healthy = pool.healthyFor(OperatorCapability.TURN, nowMs)
+    return pool.operators.sortedBy { PlatformCrypto.sha256("$accountIdHex|$it".toByteArray()).toHexLower() }.sortedBy { it !in healthy }
+}
+
 /** Up to [needed] answers in the order of [servers]. Asks only as many at once as are still missing. */
 internal suspend fun <T : Any> firstAnswers(servers: List<String>, needed: Int, ask: suspend (String) -> T?): List<T> {
     val answers = mutableListOf<T>()

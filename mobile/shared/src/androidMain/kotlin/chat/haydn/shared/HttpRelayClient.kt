@@ -1522,11 +1522,11 @@ class HttpRelayClient(
 
     // --- Ephemeral TURN REST Credentials ---
 
-    override suspend fun fetchAllTurnCredentials(proofForOp: OperatorProofSigner): List<TurnCredentials> =
+    override suspend fun fetchAllTurnCredentials(accountIdHex: String, proofForOp: OperatorProofSigner): List<TurnCredentials> =
         withContext(Dispatchers.IO) {
             val now = System.currentTimeMillis()
             val signing = Any()
-            val results = firstAnswers(failoverPool.orderedFor(OperatorCapability.TURN, now), SERVERS_PER_CALL) { base ->
+            val results = firstAnswers(callServers(accountIdHex, failoverPool, now), SERVERS_PER_CALL) { base ->
                 // The relay issues only a few credentials per account in each lifetime, so reuse one
                 // across calls while at least half of its lifetime is left.
                 val held = cachedTurn[base]?.takeIf { (_, reuseUntil) -> now < reuseUntil }?.first

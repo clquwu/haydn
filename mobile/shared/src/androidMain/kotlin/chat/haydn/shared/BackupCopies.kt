@@ -116,6 +116,13 @@ internal class RestoredLists(own: List<String>, answers: Map<String, ArchiveMani
     }
 }
 
+/** Null when that says nothing new, so it isn't saved each time. */
+internal fun PersistedBetaBundle.withBackupTried(worked: Boolean, nowMs: Long): PersistedBetaBundle? {
+    val sinceMs = appState.messageBackupFailsSinceMs
+    if (!appState.messageBackupEnabled || worked == (sinceMs == 0L)) return null
+    return copy(appState = appState.copy(messageBackupFailsSinceMs = if (worked) 0L else nowMs))
+}
+
 /** The user no longer waits for the messages that a restore couldn't get. */
 internal fun PersistedBetaBundle.withoutMissingChunks(): PersistedBetaBundle {
     val next = pendingBackup ?: PendingBackup(archiveManifestRevision, archivedChunkRefs)
@@ -211,7 +218,7 @@ internal fun PersistedBetaBundle.withoutMessageBackup(servers: List<String>, now
         missingBackupChunks = emptyMap(),
         backupUnchecked = emptyList(),
         localHistory = localHistory.withPagesToBackUp(),
-        appState = appState.copy(messageBackupEnabled = false, messageBackupKeepsSinceMs = 0L, restoringMessages = false),
+        appState = appState.copy(messageBackupEnabled = false, messageBackupKeepsSinceMs = 0L, messageBackupFailsSinceMs = 0L, restoringMessages = false),
     )
 }
 
@@ -226,6 +233,16 @@ private fun List<ArchivedTextMessage>.without(hidden: Set<String>): List<Archive
     fun isHidden(chat: String, id: String) = id in hidden || backupId(chat, id) in hidden
     return filterNot { isHidden(it.conversationId, it.eventIdHex) }
         .map { m -> if (m.replyToEventIdHex?.let { isHidden(m.conversationId, it) } == true) m.copy(replyPreviewText = null) else m }
+}
+
+/** Whether a message that the user hides has to be looked for in the backup. */
+internal fun PersistedBetaBundle.mayBeInBackup(conversationId: String, eventIdHex: String): Boolean {
+    val noted = archivedMessageEventIds + pendingBackup?.messageIds.orEmpty()
+    if (backupId(conversationId, eventIdHex) in noted || eventIdHex in noted) return true
+    if (!appState.messageBackupEnabled) return false
+    val loaded = appState.conversations.firstOrNull { it.id == conversationId }?.messages.orEmpty()
+    // Of older messages, nobody keeps track. And a file isn't backed up, but a reply quotes its name.
+    return loaded.none { it.eventIdHex == eventIdHex } || loaded.any { it.replyToEventIdHex == eventIdHex }
 }
 
 /** True if one of the [hidden] messages is in here, or a quote of it. */

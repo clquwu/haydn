@@ -1603,7 +1603,7 @@ private fun HaydnBetaApp(
                                 sendEnabled = screen == BetaScreen.Thread && draft != null && !activity.drafts.isSending(draft),
                                 showPrivacyBanner = state.showChatPrivacyBanner,
                                 onBack = {
-                                    voiceRecorder.discard()
+                                    voiceNote.discard()
                                     replyTargetMessageId = null
                                     screen = BetaScreen.Inbox
                                 },
@@ -1635,7 +1635,11 @@ private fun HaydnBetaApp(
                                 },
                                 onAttachFile = { openAttachmentSheet(gifs = false) },
                                 onOpenGifPicker = { openAttachmentSheet(gifs = true) },
-                                onRecordVoiceNote = {
+                                onRecordVoiceNote = record@{
+                                    if (voiceNote.sending) {
+                                        Toast.makeText(context.applicationContext, "Your last voice note is still being sent.", Toast.LENGTH_SHORT).show()
+                                        return@record
+                                    }
                                     pendingVoiceConvoId = state.activeConversation?.id
                                     val hasMic = ContextCompat.checkSelfPermission(
                                         context,
@@ -1743,7 +1747,7 @@ private fun HaydnBetaApp(
                                                 return@VoiceRecorderBar
                                             }
                                             fun sent() {
-                                                if (voiceRecorder.state.value.recordingId == recId) voiceNote.discard()
+                                                if (voiceRecorder.state.value.recordingId == recId) voiceNote.sent()
                                             }
                                             fun say(text: String) = Toast.makeText(context.applicationContext, text, Toast.LENGTH_LONG).show()
                                             voiceNote.send {

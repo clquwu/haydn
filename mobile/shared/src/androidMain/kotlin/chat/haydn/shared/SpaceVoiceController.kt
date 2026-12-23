@@ -55,7 +55,10 @@ internal class VoiceOffers(
 }
 
 /** The hub doesn't let this account into a voice channel. Trying again right away doesn't help. */
-internal class VoiceRefused(val why: String) : IOException(why)
+internal class VoiceRefused(val why: String, val fromHub: Boolean = false) : IOException(why)
+
+/** In a room that this phone was in, a missing answer can just be the network. A no from the hub is one: kicked, for example. */
+internal fun VoiceRefused.isFinal(wasIn: Boolean) = fromHub || !wasIn
 
 /** Ends [stream] if nobody [isIn] a while after it asked: a hub doesn't always answer somebody it keeps out. */
 internal suspend fun whileLetIn(
@@ -311,8 +314,8 @@ internal class SpaceVoiceController(
                             asked()
                         },
                         onRefused = { error ->
-                            if (error == "voice_room_full" && !sawSelfInRoom) throw VoiceRefused(VOICE_ROOM_FULL)
-                            if (error == "voice_denied" && !sawSelfInRoom) throw VoiceRefused(VOICE_NOT_LET_IN)
+                            if (error == "voice_room_full" && !sawSelfInRoom) throw VoiceRefused(VOICE_ROOM_FULL, fromHub = true)
+                            if (error == "voice_denied" && !sawSelfInRoom) throw VoiceRefused(VOICE_NOT_LET_IN, fromHub = true)
                         },
                         onAuthRejected = {
                             onAuthRejected(cleanHub)
@@ -345,6 +348,7 @@ internal class SpaceVoiceController(
                             val myMutedByMod = myEntry?.mutedByMod ?: evictedAfterJoin
                             val mustForceMute = evictedAfterJoin || nextRole == VoiceStageRole.LISTENER || myMutedByMod
 
+                            val backAgain = admitted && myEntry != null && synchronized(stateLock) { _activeVoice.value?.statusLabel } == "Removed from stage"
                             var shouldTeardown = false
                             var sfuActive = false
                             updateVoiceState { cur ->
@@ -373,6 +377,8 @@ internal class SpaceVoiceController(
                             } else if (mustForceMute || sfuActive) {
                                 rtc.setMuted(true)
                             }
+
+                            if (backAgain && !sfuActive) updateConnectedCount(transportLive = true)
 
                             if (myEntry != null && !admitted) {
                                 // The hub only says how the sound travels to somebody it has in the room.
@@ -492,8 +498,7 @@ internal class SpaceVoiceController(
                 } catch (ce: CancellationException) {
                     throw ce
                 } catch (e: Throwable) {
-                    // In a room that this phone was in, a missing answer can just be the network.
-                    if (e is VoiceRefused && (!wasIn || e.why == VOICE_ROOM_FULL) && sessionGen.get() == gen) {
+                    if (e is VoiceRefused && e.isFinal(wasIn) && sessionGen.get() == gen) {
                         teardownMeshMedia()
                         updateVoiceState { it.copy(muted = true, myRole = VoiceStageRole.LISTENER, transportLive = false, statusLabel = e.why) }
                         break

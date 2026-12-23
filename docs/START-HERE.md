@@ -31,7 +31,7 @@ Before the launch:
 4. Find the independent operator for one of the three servers.
 5. Get the independent audit that the [plan](HAYDN-UNIFIED-PLAN.md) asks for, or change the plan.
 6. Make the signed list of servers and the first release of the app: [mobile/release/README.md](../mobile/release/README.md).
-7. Put a page on `https://haydn.chat`, on any web host. Every invite and shared text of the app sends people there. It needs a button to `https://relay.haydn.chat/download/`, with the same page on the other servers as spares. Don't copy the app itself there, or people get an old version.
+7. Put a page on `https://haydn.chat`, on any web host. Every invite and shared text of the app sends people there. It needs a button to `https://relay.haydn.chat/download/`, with the same page on the other servers as spares. Don't copy the app itself there, or people get an old version. It also needs an address for reports, the same as `OPERATOR_CONTACT` on the servers: a Space can hold something illegal, and the app has no button to report it.
 8. Practise once to get a lost server back on another machine, with "The machine is gone" in `docs/WHEN-SOMETHING-BREAKS.md` of `haydn-nodes`.
 9. Register with Google's [Android developer verification](https://developer.android.com/developer-verification) (an ID check, $25, the package name and the signing key). It doesn't stop installs from outside a store yet. Google plans to apply it to certified phones everywhere in 2027.
 
