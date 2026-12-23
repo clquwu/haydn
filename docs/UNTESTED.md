@@ -17,6 +17,7 @@ Already covered on two phones: setup, invites, text, reply, reaction, offline se
 - [x] Hide a message on this phone
 - [x] Load older messages in a long chat, and jump to a search result
 - [x] Change your display name, also for people who already have you
+- [x] Ask somebody on another server by username (`@name@server`)
 - [ ] Change or remove a username, and pick one that is taken (S)
 - [x] GIFs: search, favorites and sending
 - [ ] GIFs: from the phone and from the keyboard (S for media)

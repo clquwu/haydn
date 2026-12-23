@@ -143,7 +143,7 @@ test('a new display name reaches people who already chat with me', async ({ phon
     await text(alice, 'Save name').tap();
     await expect(text(alice, 'Saved')).toBeVisible();
     await expect(text(alice, name).first()).toBeVisible();
-    await expect(text(bob, `is now called ${name}`)).toBeVisible();
+    await expect(text(bob, new RegExp(`is now called ${name}$`)).last()).toBeVisible();
   }
   await openTab(alice, 'Chats');
 });

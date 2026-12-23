@@ -23,4 +23,19 @@ object HandlePolicy {
         if (!cleaned.all { it in 'a'..'z' || it in '0'..'9' || it == '.' || it == '_' }) return null
         return cleaned
     }
+
+    /** `@name` on one's own servers, or `@name@server` on another one. */
+    fun parseAddress(raw: String): HandleAddress? {
+        val text = raw.trim().removePrefix("@")
+        if ('@' !in text) return normalizeExact(text)?.let { HandleAddress(it, null) }
+        val host = text.substringAfter('@').lowercase()
+        if (host.length > 253 || !HOST.matches(host)) return null
+        return normalizeExact(text.substringBefore('@'))?.let { HandleAddress(it, host) }
+    }
+
+    private val HOST = Regex("""[a-z0-9-]+(\.[a-z0-9-]+)+(:\d{1,5})?""")
+}
+
+data class HandleAddress(val handle: String, val host: String?) {
+    override fun toString() = if (host == null) handle else "$handle@$host"
 }

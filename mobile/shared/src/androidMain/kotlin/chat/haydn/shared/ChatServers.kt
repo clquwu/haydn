@@ -18,6 +18,7 @@ internal fun PersistedBetaBundle.chatServers(includeArchived: Boolean = true): S
     val used = conversationMeta.filterKeys { it !in archived }.values.flatMap { listOf(it.originOperatorUrl, it.secondOperatorUrl) } +
         pendingOutgoingInvites.values.map { it.originOperatorUrl } +
         heldInviteRequests.values.mapNotNull { it.strictOriginUrl } +
+        pendingOutgoingHandles.values.map { it.originOperatorUrl } +
         publishedInviteOffers.values.map { it.originOperatorUrl } +
         verifiedIntroductions.values.map { it.originOperatorUrl } +
         pendingOwnerDecisions.values.map { it.originOperatorUrl } +
@@ -125,4 +126,18 @@ internal suspend fun AndroidHaydnBetaController.sendOwnRecordAgain() {
             runCatching { relay.publishAccountStatement(me, record, requireAllOperators = true) }
         }
     }
+}
+
+/** The address of the server in `@name@host`. The user has to agree to one they don't use yet. */
+internal fun AndroidHaydnBetaController.otherServerOf(host: String, allowServer: String?): String {
+    val server = clean(
+        requireNotNull(
+            testBuild.takeIf { it }?.let { canonicalizeOperatorOriginUrl("http://$host", allowLanHttp = true) }
+                ?: canonicalizeOperatorOriginUrl("https://$host"),
+        ) { "Invalid username format" },
+    )
+    val known = bundle.appState.relayUrls.map(::clean) + bundle.chatServers()
+    // Contacting it shows it who is asking, so the user decides first.
+    if (server !in known && server != allowServer) throw OtherServerException(server)
+    return server
 }

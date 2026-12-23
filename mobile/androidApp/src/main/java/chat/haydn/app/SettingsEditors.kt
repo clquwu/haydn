@@ -144,6 +144,8 @@ internal fun UsernameRow(
     ExpandableRow("Username", Icons.Rounded.AlternateEmail, progress ?: state.usernameStatus(inSettings = true)) {
         if (error != null) InlineFeedback(error, isError = true)
         SheetHint("Anyone who types your exact public username can request a chat. Haydn doesn’t suggest usernames.")
+        val server = state.publishedHandleOrigins.firstOrNull()?.substringAfter("://")
+        if (state.publicHandlePublished && server != null) SheetHint("People on other servers type @${state.meHandle}@$server")
         SheetTextField(
             state = field,
             label = "Username",

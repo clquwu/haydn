@@ -652,6 +652,18 @@ private fun HaydnBetaApp(
         }
     }
 
+    fun sendUsernameRequest(username: String, intro: String, allowServer: String? = null) {
+        runInviteAction("Sending request…", "Couldn’t send your request. Check the username and try again.") {
+            try {
+                if (controller.sendHandleContactRequest(username, intro, allowServer).getOrThrow()) dismissInvites()
+                else inviteError = controller.state.value.lastError?.takeIf { it.contains("temporarily full") }
+                    ?: "This username is no longer available. Check with your friend."
+            } catch (other: OtherServerException) {
+                otherServer = other.server to { sendUsernameRequest(username, intro, other.server) }
+            }
+        }
+    }
+
     fun releaseActiveAudio() {
         audioPlaybackGen += 1
         activeAudioJob?.cancel()
@@ -1847,13 +1859,7 @@ private fun HaydnBetaApp(
                     }
                 },
                 onReserveCode = { code, intro -> sendInviteRequest(code, intro) },
-                onSendHandleRequest = { handle, intro ->
-                    runInviteAction("Sending request…", "Couldn’t send your request. Check the username and try again.") {
-                        if (controller.sendHandleContactRequest(handle, intro).getOrThrow()) dismissInvites()
-                        else inviteError = controller.state.value.lastError?.takeIf { it.contains("temporarily full") }
-                            ?: "This username is no longer available. Check with your friend."
-                    }
-                },
+                onSendHandleRequest = { handle, intro -> sendUsernameRequest(handle, intro) },
                 onDecideHandleRequest = { hreq, accept, block ->
                     runInviteAction("Updating request…", "Couldn’t update this request. Wait a few seconds and try again.") {
                         if (controller.decideHandleRequest(hreq, accept, block).getOrThrow() != null) {
@@ -1871,7 +1877,7 @@ private fun HaydnBetaApp(
                 title = { Text("Use another server?") },
                 text = {
                     Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text("This invite uses a server you don’t use yet:")
+                        Text("Your friend uses a server you don’t use yet:")
                         Text(server, style = MaterialTheme.typography.titleMedium)
                         Text("Haydn will use it only for this chat. The server can see your IP address unless you use a proxy.")
                     }

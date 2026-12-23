@@ -1086,7 +1086,7 @@ private suspend fun AndroidHaydnBetaController.advanceOutgoingHandles(
             pendingHandle.introProofJson.isNotBlank() &&
             hasDurableReqId
         ) {
-            val target = "/v1/handles/$handleKey/request"
+            val target = "/v1/handles/${pendingHandle.handle}/request"
             val bodyObj = if (pendingHandle.sealedRequestJson.isNotBlank()) {
                 JSONObject()
                     .put("sender_display_name", "")
@@ -1104,7 +1104,7 @@ private suspend fun AndroidHaydnBetaController.advanceOutgoingHandles(
             val bodyBytes = bodyObj.toString().toByteArray(Charsets.UTF_8)
             val retryHandle = runCatching {
                 relay.submitHandleRequest(
-                    handleKey,
+                    pendingHandle.handle,
                     bodyBytes,
                     proofSigner("POST", target, bodyBytes),
                     strictOperatorUrl = pendingHandle.originOperatorUrl.ifEmpty { null },
@@ -1159,12 +1159,12 @@ private suspend fun AndroidHaydnBetaController.advanceOutgoingHandles(
         val reqId = livePendingHandle.requestId.takeIf { Regex("^[0-9a-f]{64}$").matches(it) }
         val decisionFetch = runCatching {
             val target = if (reqId != null) {
-                "/v1/handles/outgoing/$handleKey/decision?request_id=$reqId"
+                "/v1/handles/outgoing/${livePendingHandle.handle}/decision?request_id=$reqId"
             } else {
-                "/v1/handles/outgoing/$handleKey/decision"
+                "/v1/handles/outgoing/${livePendingHandle.handle}/decision"
             }
             relay.fetchHandleDecision(
-                handleKey,
+                livePendingHandle.handle,
                 proofSigner("GET", target),
                 requestId = reqId,
                 strictOperatorUrl = livePendingHandle.originOperatorUrl.ifEmpty { null },

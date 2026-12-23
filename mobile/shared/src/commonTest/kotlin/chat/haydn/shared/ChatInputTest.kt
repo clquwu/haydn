@@ -45,8 +45,17 @@ class ChatInputTest {
     }
 
     @Test
+    fun aUsernameCanNameItsServer() {
+        for (input in listOf("@alice@relay.example.org", " Alice@Relay.Example.org ")) {
+            assertEquals("alice@relay.example.org", assertIs<ChatInput.Username>(ChatInput.classify(input)).handle)
+        }
+        assertEquals(HandleAddress("alice", "10.0.2.2:8787"), HandlePolicy.parseAddress("@alice@10.0.2.2:8787"))
+        assertEquals(HandleAddress("alice", null), HandlePolicy.parseAddress("@alice"))
+    }
+
+    @Test
     fun rejectsEmptyAmbiguousAndUnrelatedInputs() {
-        for (input in listOf("", "  ", "@", "ab", "a..b", "two words", "haydn://invite/",
+        for (input in listOf("@alice@", "@alice@relay", "@alice@relay.example.org/x", "@a@b.c@d.e", "@al@relay.example.org", "", "  ", "@", "ab", "a..b", "two words", "haydn://invite/",
             "haydn://other/$token", "https://example.org/?q=/i/$token", "https://example.org/i/")) {
             assertNull(ChatInput.classify(input))
         }

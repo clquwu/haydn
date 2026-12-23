@@ -195,6 +195,8 @@ class AndroidHaydnBetaController(
     internal val chatServerRetryAtMs = java.util.concurrent.ConcurrentHashMap<String, Long>()
     /** By chat, when to try adding its second server again. */
     internal val secondServerRetryAtMs = java.util.concurrent.ConcurrentHashMap<String, Long>()
+    /** By chat, servers that didn't want to be its second one in this round. */
+    internal val refusedSecondServers = java.util.concurrent.ConcurrentHashMap<String, Set<String>>()
     /** Read while the phone is locked: where to ask about a wake channel when the first server is down. */
     @Volatile internal var secondWakeServers: Map<String, String> = emptyMap()
     internal var cachedRelaySocks5: String = ""
@@ -1726,20 +1728,23 @@ class AndroidHaydnBetaController(
             }
         }
 
-    override suspend fun sendHandleContactRequest(rawHandle: String, introText: String): Result<Boolean> =
+    override suspend fun sendHandleContactRequest(rawHandle: String, introText: String, allowServer: String?): Result<Boolean> =
         serializedTx {
             runCatching {
-                val clean = requireNotNull(HandlePolicy.normalizeExact(rawHandle)) { "Invalid username format" }
+                val address = requireNotNull(HandlePolicy.parseAddress(rawHandle)) { "Invalid username format" }
+                val clean = address.handle
+                val server = address.host?.let { otherServerOf(it, allowServer) }
+                // The same name can be somebody else on another server.
+                val pendingKey = if (server == null) clean else address.toString()
                 val trimmed = introText.trim().truncateUtf8Bytes(HaydnConstants.MAX_INTRO_TEXT_BYTES)
                 require(trimmed.isNotEmpty()) { "Write a short hello first." }
-                val relay = relayClient()
-                val lookup = requireNotNull(relay.lookupExactHandle(clean)) {
-                    "No account found for exact username @$clean."
-                }
+                val relay = if (server == null) relayClient() else relayClientForChat(server)
+                val found = if (server == null) relay.lookupExactHandle(clean) else relay.lookupExactHandleOnOperator(clean, server)
+                val lookup = requireNotNull(found) { "No account found for exact username @$address." }
                 // Audit Neon H-01 / Codex H-11 / R5-M08 / R7-H05: reuse existing unsubmitted requestId if retrying
                 // after an ambiguous error, persist BEFORE submission, retain on ambiguous I/O error, and reconcile
                 // authoritative `request_id` returned by the relay!
-                val existingReq = bundle.pendingOutgoingHandles[clean]?.takeIf { it.targetAccount == lookup.accountId }
+                val existingReq = bundle.pendingOutgoingHandles[pendingKey]?.takeIf { it.targetAccount == lookup.accountId }
                 val requestId = existingReq?.requestId?.takeIf { Regex("^[0-9a-f]{64}$").matches(it) }
                     ?: PlatformCrypto.randomBytes(32).toHexLower()
                 val nowMs = PlatformCrypto.nowEpochMillis()
@@ -1838,7 +1843,9 @@ class AndroidHaydnBetaController(
                     senderDisplayName = if (sealedRequestJson.isNotBlank()) "" else bundle.appState.meName,
                     submitted = existingReq?.submitted == true,
                 )
-                commitBundle(bundle.copy(pendingOutgoingHandles = bundle.pendingOutgoingHandles + (clean to pendingPre)))
+                commitBundle(bundle.copy(pendingOutgoingHandles = bundle.pendingOutgoingHandles + (pendingKey to pendingPre)))
+                // A server refuses requests from accounts it doesn't know.
+                if (server != null) shareAccountWithChatServer(server)
                 // Audit Codex R10-M05: handle typed Accepted / NotFound / RateLimited explicitly (NEVER discard on 429!)
                 when (
                     val submitRes = relay.submitHandleRequest(
@@ -1854,7 +1861,7 @@ class AndroidHaydnBetaController(
                         commitBundle(
                             bundle.copy(
                                 pendingOutgoingHandles = bundle.pendingOutgoingHandles + (
-                                    clean to pendingPre.copy(
+                                    pendingKey to pendingPre.copy(
                                         requestId = finalReqId,
                                         originOperatorUrl = submitRes.originOperatorUrl,
                                         submitted = true,
@@ -1862,7 +1869,7 @@ class AndroidHaydnBetaController(
                                     )
                                 ),
                                 appState = bundle.appState.copy(
-                                    lastSyncLabel = "Request sent to @$clean",
+                                    lastSyncLabel = "Request sent to @$address",
                                     lastError = null,
                                 ),
                             ),
@@ -1887,10 +1894,10 @@ class AndroidHaydnBetaController(
                             }
                             val decStatus = decCheck.getOrNull()?.status
                             if (decStatus == "declined" || decStatus == "expired") {
-                                commitBundle(bundle.copy(pendingOutgoingHandles = bundle.pendingOutgoingHandles - clean))
+                                commitBundle(bundle.copy(pendingOutgoingHandles = bundle.pendingOutgoingHandles - pendingKey))
                             }
                         } else {
-                            commitBundle(bundle.copy(pendingOutgoingHandles = bundle.pendingOutgoingHandles - clean))
+                            commitBundle(bundle.copy(pendingOutgoingHandles = bundle.pendingOutgoingHandles - pendingKey))
                         }
                         false
                     }
@@ -1898,7 +1905,7 @@ class AndroidHaydnBetaController(
                         commitBundle(
                             bundle.copy(
                                 pendingOutgoingHandles = bundle.pendingOutgoingHandles + (
-                                    clean to pendingPre.copy(
+                                    pendingKey to pendingPre.copy(
                                         originOperatorUrl = submitRes.originOperatorUrl,
                                         submitted = false,
                                         retryAfterMs = nowMs + 600_000L,

@@ -63,7 +63,8 @@ interface HaydnBetaController {
     suspend fun publishExactHandle(rawHandle: String): Result<String>
     suspend fun unpublishExactHandle(): Result<Unit>
     suspend fun lookupExactHandle(rawHandle: String): Result<ExactHandleLookup?>
-    suspend fun sendHandleContactRequest(rawHandle: String, introText: String): Result<Boolean>
+    /** [rawHandle] can be on another server. Fails with [OtherServerException] when that is unknown and isn't [allowServer]. */
+    suspend fun sendHandleContactRequest(rawHandle: String, introText: String, allowServer: String? = null): Result<Boolean>
     suspend fun decideHandleRequest(
         request: PendingHandleRequest,
         accept: Boolean,

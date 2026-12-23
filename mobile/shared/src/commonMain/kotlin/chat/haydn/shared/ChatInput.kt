@@ -16,6 +16,7 @@ sealed interface ChatInput {
             }
     }
 
+    /** [handle] can name a server too, like `alice@relay.example.org`. */
     class Username(val handle: String) : ChatInput {
         override val prefill = "@$handle"
     }
@@ -32,7 +33,7 @@ sealed interface ChatInput {
             val input = raw.trim()
             // A bare code also fits the handle alphabet. An explicit @ disambiguates it.
             if (code.matches(input) || displayedCode.matches(input) || link.matches(input)) return Invite(input)
-            return HandlePolicy.normalizeExact(input)?.let(::Username)
+            return HandlePolicy.parseAddress(input)?.let { Username(it.toString()) }
         }
     }
 }

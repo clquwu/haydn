@@ -31,10 +31,16 @@ internal fun chooseSecondServer(groupIdHex: String, first: String, own: List<Str
 /** Whether this phone still has to add or remove the second server of a chat. */
 internal fun AndroidHaydnBetaController.secondServerIsOff(meta: ConversationCryptoMeta): Boolean {
     if (!meta.isOwner || !meta.enrollmentComplete || !meta.joinerFinalizedAcked || meta.originOperatorUrl.isBlank()) return false
+    if (bundle.appState.conversations.any { it.id == meta.groupIdHex && it.isReadOnlyArchive }) return false
     if (PlatformCrypto.nowEpochMillis() < (secondServerRetryAtMs[meta.groupIdHex] ?: 0L)) return false
     if (!bundle.appState.keepChatsOnTwoServers) return meta.secondOperatorUrl.isNotEmpty()
     return !meta.secondServerReady && (meta.secondOperatorUrl.isNotEmpty() ||
-        chooseSecondServer(meta.groupIdHex, meta.originOperatorUrl, bundle.appState.relayUrls, serverList) != null)
+        secondServerFor(meta) != null)
+}
+
+private fun AndroidHaydnBetaController.secondServerFor(meta: ConversationCryptoMeta): String? {
+    val refused = refusedSecondServers[meta.groupIdHex].orEmpty()
+    return chooseSecondServer(meta.groupIdHex, meta.originOperatorUrl, bundle.appState.relayUrls.filter { clean(it) !in refused }, serverList)
 }
 
 /** Adds or removes the second server. If that fails, the chat goes on with one, and this is tried again later. */
@@ -45,8 +51,14 @@ internal suspend fun AndroidHaydnBetaController.settleSecondServer(meta: Convers
     } catch (e: CancellationException) {
         throw e
     } catch (e: Exception) {
-        val later = if (e is MirrorRefusedException) TRY_AGAIN_LATER_MS else TRY_AGAIN_MS
-        secondServerRetryAtMs[meta.groupIdHex] = PlatformCrypto.nowEpochMillis() + later
+        val pause = when {
+            bundle.appState.keepChatsOnTwoServers && bundle.conversationMeta[meta.groupIdHex]?.secondOperatorUrl == "" && secondServerFor(meta) != null -> 0L
+            e is MirrorRefusedException -> TRY_AGAIN_LATER_MS
+            else -> TRY_AGAIN_MS
+        }
+        // After that, all of them get another chance.
+        if (pause > 0L) refusedSecondServers.remove(meta.groupIdHex)
+        secondServerRetryAtMs[meta.groupIdHex] = PlatformCrypto.nowEpochMillis() + pause
     }
 }
 
@@ -56,14 +68,21 @@ private suspend fun AndroidHaydnBetaController.addSecondServer(meta: Conversatio
     val group = meta.groupIdHex
     val first = clean(meta.originOperatorUrl)
     // Saved first, so a second try uses the same server and key.
-    val second = meta.secondOperatorUrl.ifEmpty { chooseSecondServer(group, first, bundle.appState.relayUrls, serverList) ?: return }
+    val second = meta.secondOperatorUrl.ifEmpty { secondServerFor(meta) ?: return }
     val key = meta.mirrorKeyHex.ifEmpty { PlatformCrypto.randomBytes(32).toHexLower() }
     saveSecondServer(group) { it.copy(secondOperatorUrl = second, mirrorKeyHex = key) }
-    shareAccountWithChatServer(second)
-    registerOnServer(meta, second)
     val members = listOf(meta.peerAccountIdHex)
-    // The second one first: the other then finds it ready.
-    setMirror(second, group, peer = first, key = key, members = members)
+    try {
+        shareAccountWithChatServer(second)
+        registerOnServer(meta, second)
+        // This one first: the other then finds it ready.
+        setMirror(second, group, peer = first, key = key, members = members)
+    } catch (e: IOException) {
+        // Perhaps another one of the user's servers takes it.
+        refusedSecondServers.compute(group) { _, before -> before.orEmpty() + second }
+        saveSecondServer(group) { it.copy(secondOperatorUrl = "", mirrorKeyHex = "") }
+        throw e
+    }
     setMirror(first, group, peer = second, key = key, members = members)
     tellAboutServers(group, listOf(first, second))
     saveSecondServer(group) { it.copy(secondServerReady = true) }
