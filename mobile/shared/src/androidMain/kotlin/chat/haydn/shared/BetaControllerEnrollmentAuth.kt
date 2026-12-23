@@ -284,7 +284,21 @@ internal suspend fun AndroidHaydnBetaController.verifyPeerAsyncDeviceDocument(
         }
         matchedAtRev
     }
+    requireDeviceSignature(peerAccountIdHex, signingStmtJson, docEnvObj, groupHex, scopeLabel, transcriptBytes)
+    return nonceHex to expiresSecs
+}
 
+/** Throws unless a device in [statementJson] of [accountIdHex] signed this. Says nothing about whether it still may, or whether the document has ended. */
+internal fun AndroidHaydnBetaController.requireDeviceSignature(
+    accountIdHex: String,
+    statementJson: String,
+    document: JSONObject,
+    groupHex: String,
+    scopeLabel: String,
+    transcriptBytes: ByteArray,
+) {
+    val expiresSecs = document.getLong("expires")
+    val nonceHex = document.getString("nonce").lowercase()
     val scopeHex = PlatformCrypto.sha256(scopeLabel.toByteArray(Charsets.UTF_8)).toHexLower()
     val digestInput = transcriptBytes + "|$expiresSecs|$nonceHex".toByteArray(Charsets.UTF_8)
     val digestHex = PlatformCrypto.sha256(digestInput).toHexLower()
@@ -300,16 +314,15 @@ internal suspend fun AndroidHaydnBetaController.verifyPeerAsyncDeviceDocument(
             JSONObject()
                 .put("application", HaydnConstants.IDENTITY_NAMESPACE)
                 .put("deployment", deploymentHex)
-                .put("account", peerAccountIdHex)
-                .put("statement", JSONObject(signingStmtJson)),
+                .put("account", accountIdHex)
+                .put("statement", JSONObject(statementJson)),
         )
         .put("document", docObj)
-        .put("device", deviceHex)
-        .put("signature", sigHex)
+        .put("device", document.getString("device").lowercase())
+        .put("signature", document.getString("signature").lowercase())
         .toString()
         .toByteArray(Charsets.UTF_8)
     decodeOk(CoppiceIdentity.call(cmd))
-    return nonceHex to expiresSecs
 }
 
 private fun AndroidHaydnBetaController.resolveMailboxChannelAndCap(

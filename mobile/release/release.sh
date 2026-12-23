@@ -70,6 +70,9 @@ case ${MIN_VERSION_CODE:-0} in *[!0-9]* | 0?*) fail "MIN_VERSION_CODE must be a 
 "$here/with-key.sh" public "$RELEASE_KEY" > "$work/public"
 public=$(sed '/^-/d' "$work/public" | tr -d '\n')
 [ -n "$public" ] || fail "The release key can't be read"
+# How a public key of this kind begins. openssl signs with others too, but phones would refuse every update after this one.
+p256=MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE
+case $public in "$p256"*) ;; *) fail "RELEASE_KEY isn't a key for P-256. Phones would refuse its signatures. Make one with make-key.sh" ;; esac
 # Phones only take an update that is signed with the same two keys as the app they have.
 other_key="Phones that have Haydn would refuse this release. Correct the settings"
 if [ -e "$OUT/latest.json" ]; then
@@ -125,6 +128,7 @@ fi
 list_keys='' keys=0 signed=0
 for key in $LIST_KEYS; do
   public_key=$(sed '/^-/d' "$key" | tr -d '\n')
+  case $public_key in "$p256"*) ;; *) fail "LIST_KEYS names a key that isn't for P-256. Phones would refuse its signatures: $key" ;; esac
   # The same key twice would let one person decide alone.
   case ",$list_keys," in *",$public_key,"*) fail "LIST_KEYS names the same key twice: $key" ;; esac
   list_keys="$list_keys${list_keys:+,}$public_key"

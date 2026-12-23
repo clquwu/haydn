@@ -35,6 +35,8 @@ class DisappearingMessagesTest {
         fun sentAt(ms: Long) = HaydnEvent(eventIdHex = id, createdAtMs = ms, expiresAtMs = ms + hour, kind = EventKind.Text("hi"))
         assertEquals(100 + hour, DisappearingMessages.localDeadline(sentAt(100 + 10 * hour), nowMs = 100))
         assertEquals(50 + hour, DisappearingMessages.localDeadline(sentAt(50), nowMs = 100))
+        // Read once more later, it doesn't get more time.
+        assertEquals(100 + hour, DisappearingMessages.localDeadline(sentAt(100 + 10 * hour), nowMs = 900, knownMs = 100 + hour))
         assertNull(DisappearingMessages.localDeadline(HaydnEvent(eventIdHex = id, createdAtMs = 1, kind = EventKind.Text("hi")), 100))
     }
 

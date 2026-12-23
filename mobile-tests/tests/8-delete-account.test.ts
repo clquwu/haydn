@@ -87,12 +87,14 @@ test('Bob has a chat, a Space of his own and a post in another one', async ({ ph
   await openTab(bob, 'Chats');
   await expect(text(bob, new RegExp(`Hello Bob ${tag}`)).first()).toBeVisible({ timeout: 60_000 });
 
+  await joinSpace(alice, his, await createSpace(bob, his));
+  // Last, so that it stays the open one on Alice's phone.
   await joinSpace(bob, shared, await createSpace(alice, shared));
   await openChannel(alice, 'general');
   await openChannel(bob, 'general');
   await send(bob, `Tomatoes ${tag}`);
   await expect(text(alice, `Tomatoes ${tag}`)).toBeVisible({ timeout: 30_000 });
-  await joinSpace(alice, his, await createSpace(bob, his));
+  await send(alice, `Carrots ${tag}`);
   expect(onHub(`Tomatoes ${tag}`)).toBe(true);
 });
 
@@ -120,8 +122,10 @@ test('Alice sees that Bob is gone', async ({ phones: { alice } }) => {
   // Bob's own Space went with him.
   await expect(text(alice, `“${his}” was deleted`)).toBeVisible({ timeout: 60_000 });
   await text(alice, 'OK').tap();
-  if (!(await text(alice, shared).isVisible())) await openTab(alice, 'Spaces');
+  await openTab(alice, 'Spaces');
   await openChannel(alice, 'general');
+  // Every Space has a channel with this name. Hers is only in the right one, once it has loaded.
+  await expect(text(alice, `Carrots ${tag}`)).toBeVisible({ timeout: 30_000 });
   await expect(text(alice, `Tomatoes ${tag}`)).not.toBeVisible({ timeout: 30_000 });
 
   await openTab(alice, 'Chats');

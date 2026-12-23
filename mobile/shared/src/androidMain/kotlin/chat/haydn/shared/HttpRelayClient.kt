@@ -1320,6 +1320,8 @@ class HttpRelayClient(
         when (code) {
             200 -> json.decodeFromString<ExactHandleLookup>(body.toString(Charsets.UTF_8))
                 .copy(originOperatorUrl = base)
+                // Nothing could be done with it, not even remove it.
+                .also { if (HandlePolicy.normalizeExact(it.handle) != it.handle) throw IOException("$base has an impossible username") }
             404 -> null
             503 -> throw SubsystemUnavailableException(code)
             else -> throw IOException("Own handle self-discovery on $base failed (HTTP $code)")

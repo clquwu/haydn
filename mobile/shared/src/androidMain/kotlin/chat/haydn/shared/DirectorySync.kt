@@ -43,18 +43,22 @@ internal interface DirectoryPhone {
 }
 
 /**
- * [incomplete] means that a page of it couldn't be reached, [lost] that all servers answered and none has it. The servers
- * in [others] have a list with something that isn't in this one, by the revision before it.
+ * [incomplete] means that a page of it couldn't be reached, because the servers in [silent] didn't answer. [lost] means that
+ * all of them did and none has it. The servers in [others] have a list with something that isn't in this one, by the
+ * revision before it.
  */
 internal class StoredDirectory(
     val payload: RecoveryDirectoryPayload?, val unreached: Set<String>, val incomplete: Boolean, val lost: Boolean = false,
-    val others: Map<String, Long> = emptyMap(),
+    val others: Map<String, Long> = emptyMap(), val silent: Set<String> = emptySet(),
 )
 
 /** As many installs as fit into a few hundred bytes of the first page. */
 private const val MAX_WRITERS = 16
 
-private fun Map<String, Long>.withNewest(other: Map<String, Long>): Map<String, Long> =
+/** For [PersistedBetaBundle.directoryWriter]. */
+internal fun newWriter(): String = PlatformCrypto.randomBytes(8).toHexLower()
+
+internal fun Map<String, Long>.withNewest(other: Map<String, Long>): Map<String, Long> =
     (keys + other.keys).associateWith { maxOf(this[it] ?: 0L, other[it] ?: 0L) }
         .entries.sortedByDescending { it.value }.take(MAX_WRITERS).associate { it.key to it.value }
 
@@ -62,6 +66,11 @@ private fun Map<String, Long>.withNewest(other: Map<String, Long>): Map<String, 
 private fun RecoveryDirectoryPayload.misses(other: RecoveryDirectoryPayload): Boolean =
     if (writer.isEmpty() || other.writer.isEmpty()) revision == other.revision && copy(pageSet = 0) != other.copy(pageSet = 0)
     else other.revision > (seen[other.writer] ?: 0L)
+
+/** True if this further page and the [first] one are from the same upload. Older apps didn't note the writer here. */
+private fun RecoveryDirectoryPayload.belongsTo(first: RecoveryDirectoryPayload): Boolean = updatedAtMs == first.updatedAtMs &&
+    // [DirectorySync.makeRoom] can have moved the last pages of an older app into others, which then have a higher number.
+    if (writer.isEmpty()) revision >= first.revision else writer == first.writer && revision == first.revision
 
 /** What the next upload still has to look at after a restore from [stored]. */
 internal fun PersistedBetaBundle.withDirectoryChecked(stored: StoredDirectory): PersistedBetaBundle {
@@ -170,7 +179,7 @@ internal class DirectorySync(private val app: DirectoryPhone, private val dirKey
     private suspend fun hasPageOfToday(server: String, first: RecoveryDirectoryPayload): Boolean? {
         if (first.pages < 2 || app.bundle.directoryPageSeenOn[server] == today()) return null
         val page = 1 + (today() % (first.pages - 1)).toInt()
-        return open(server, slot(page, first.pageSet))?.revision == first.revision
+        return open(server, slot(page, first.pageSet))?.belongsTo(first) == true
     }
 
     private fun today() = PlatformCrypto.nowEpochMillis() / DAY_MS
@@ -201,8 +210,7 @@ internal class DirectorySync(private val app: DirectoryPhone, private val dirKey
         var lost = false
         val further = (1 until first.pages.coerceIn(1, RecoveryBackupCrypto.MAX_OLD_DIRECTORY_PAGES)).flatMap { page ->
             val found = newest(slot(page, first.pageSet), own).map { it.second }
-            // [makeRoom] can have moved the last pages of an older app into others, which then have a higher number.
-            fun List<RecoveryDirectoryPayload>.same() = firstOrNull { it.revision >= first.revision && it.updatedAtMs == first.updatedAtMs }
+            fun List<RecoveryDirectoryPayload>.same() = firstOrNull { it.belongsTo(first) }
             // A server that missed an upload has the same list in the other set.
             val same = found.same() ?: newest(slot(page, 1 - first.pageSet), own).map { it.second }.same()
             if (same == null && unreachable.isNotEmpty()) incomplete = true
@@ -210,7 +218,7 @@ internal class DirectorySync(private val app: DirectoryPhone, private val dirKey
             // Older apps could leave pages of different lists behind. Most of the contacts are better than none.
             (same ?: found.firstOrNull())?.contacts.orEmpty()
         }
-        return StoredDirectory(first.copy(contacts = (first.contacts + further).distinctBy { it.conversationId }), unreached, incomplete, lost, others)
+        return StoredDirectory(first.copy(contacts = (first.contacts + further).distinctBy { it.conversationId }), unreached, incomplete, lost, others, unreachable)
     }
 
     /** Most syncs change nothing, and with many contacts it takes a while. */
@@ -263,18 +271,26 @@ internal class DirectorySync(private val app: DirectoryPhone, private val dirKey
             val known = app.bundle.directoryUnchecked[server] ?: app.bundle.directoryRevisionOn[server] ?: app.bundle.directoryRevision
             page != null && page.revision > if (page.writer.isEmpty()) known else app.bundle.directorySeen[page.writer] ?: 0L
         }.sortedBy { it.value?.revision }
+        val waiting = mutableSetOf<String>()
         for ((server, _) in unseen) {
             val list = read(listOf(server))
             app.adopt(list)
-            // Somebody may still repair the server. After a day, or when the user asks for it, the backup goes on without that page.
-            if (list.lost && app.bundle.directoryLostSinceMs == 0L) app.commitBundle(app.bundle.copy(directoryLostSinceMs = PlatformCrypto.nowEpochMillis()))
-            val waits = list.lost && !force && PlatformCrypto.nowEpochMillis() - app.bundle.directoryLostSinceMs < DAY_MS
-            if (list.payload == null || list.incomplete || waits) {
-                due.forEach { memory.directoryRetryAtMs[it] = memory.nowMs() + if (waits) HOUR_MS else SERVER_RETRY_MS }
-                throw IOException("The stored contact list can’t be read completely yet")
+            val notWhole = list.lost || list.incomplete
+            // Somebody may still repair the server. After a day, or when the user asks for it, its list is replaced without that page.
+            if (notWhole && app.bundle.directoryLostSinceMs == 0L) app.commitBundle(app.bundle.copy(directoryLostSinceMs = PlatformCrypto.nowEpochMillis()))
+            val waits = notWhole && !force && PlatformCrypto.nowEpochMillis() - app.bundle.directoryLostSinceMs < DAY_MS
+            // It may have the page itself.
+            val silent = list.payload == null || list.incomplete && server in list.silent
+            if (silent || waits) {
+                memory.directoryRetryAtMs[server] = memory.nowMs() + if (silent) SERVER_RETRY_MS else HOUR_MS
+                waiting += server
+            } else if (!list.incomplete) {
+                app.commitBundle(app.bundle.copy(directorySeen = app.bundle.directorySeen.withNewest(list.payload!!.seen)))
             }
-            app.commitBundle(app.bundle.copy(directorySeen = app.bundle.directorySeen.withNewest(list.payload.seen)))
+            // Otherwise the list still counts as new here, because a server that is away can have all of it.
         }
+        // The others get the new list all the same.
+        stored -= waiting
         if (app.bundle.directoryUnchecked.keys.any { it in stored }) {
             app.commitBundle(app.bundle.copy(directoryUnchecked = app.bundle.directoryUnchecked - stored.keys))
         }
@@ -282,10 +298,10 @@ internal class DirectorySync(private val app: DirectoryPhone, private val dirKey
         val uploaded = mutableSetOf<String>()
         if (stored.isNotEmpty()) {
             val revision = maxOf(app.bundle.directoryRevision, stored.values.maxOf { it?.revision ?: 0L }) + 1
-            val writer = app.bundle.directoryWriter.ifEmpty { PlatformCrypto.randomBytes(8).toHexLower() }
+            val writer = app.bundle.directoryWriter.ifEmpty { newWriter() }
             val next = app.bundle.copy(
                 directoryRevision = revision,
-                directoryLostSinceMs = 0L,
+                directoryLostSinceMs = if (waiting.isEmpty()) 0L else app.bundle.directoryLostSinceMs,
                 directoryWriter = writer,
                 directorySeen = app.bundle.directorySeen.withNewest(mapOf(writer to revision)),
             )

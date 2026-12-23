@@ -224,6 +224,17 @@ class GroupDeliveryTest {
     }
 
     @Test
+    fun anEarlyMessageReadTwicePushesOutNoOther() {
+        fun early(n: Int) = EarlyGroupEvent("g", "ada", "Ada", "$n", n.toLong(), receivedAtMs = n.toLong())
+        val all = (1..100).fold(PersistedBetaBundle()) { state, n -> state.withEarlyEvent(early(n)) }
+        // The app was closed before it knew that it had read them.
+        val again = (60..100).fold(all) { state, n -> state.withEarlyEvent(early(n).copy(receivedAtMs = 500)) }
+        assertEquals((1..100).map { "$it" }, again.earlyGroupEvents.map { it.payloadHex })
+        assertEquals(emptyList(), again.missedEarlyGroups)
+        assertEquals(listOf("g"), all.withEarlyEvent(early(101)).missedEarlyGroups)
+    }
+
+    @Test
     fun theOutboxForgetsDisappearedTextOnceItIsNotNeeded() {
         fun draft(status: String, expires: Long?) = PersistedOutboxDraft(1, "e", "text", status, expiresAtMs = expires)
         val drafts = mapOf("c" to listOf(draft("uploaded", 5), draft("quarantined", 5), draft("queued", 5), draft("uploaded", 50), draft("uploaded", null)))
@@ -411,8 +422,10 @@ class GroupDeliveryTest {
             val message = archived.groupMessage()
             assertEquals(if (step == 3) BetaDeliveryStatus.SENT_TO_SOME else BetaDeliveryStatus.QUARANTINED_REVOKED, message.delivery)
             assertEquals(if (step == 3) listOf("bob") else listOf("ada", "bob"), message.notSentTo)
-            assertEquals(false, message.copiesWaiting)
+            assertEquals(pending.isNotEmpty(), message.copiesWaiting, "a server may have it already")
             assertEquals(archived, archived.withSettledGroupMessages(), "nothing starts to wait again")
+            val settled = archived.copy(outboxDrafts = emptyMap()).withSettledGroupMessages().groupMessage()
+            assertEquals(message.copy(copiesWaiting = false), settled, "now it can move to the older messages")
         }
         // Stopped before a server had it, so it is never tried again.
         val stopped = statesWhileSending()[1].withArchivedChat(groupId).withDraftOutcome(dm, 1, BetaDeliveryStatus.FAILED, null, null)

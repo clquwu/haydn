@@ -119,7 +119,7 @@ private fun StageActions(
 
 @Composable
 internal fun rememberVoiceJoin(
-    controller: HaydnBetaController, space: BetaSpace?, showError: (String?) -> Unit,
+    controller: HaydnBetaController, space: BetaSpace?, freeMicrophone: suspend () -> Unit, showError: (String?) -> Unit,
 ): (VoiceSession) -> Unit {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -135,6 +135,7 @@ internal fun rememberVoiceJoin(
         joining = true
         scope.launch {
             try {
+                freeMicrophone()
                 controller.joinSpaceVoice(space.id, ch.channelId, ch.name)
                     .onSuccess { controller.refreshSpaceVoice(space.id) }
                     .onFailure {

@@ -708,7 +708,8 @@ class AndroidHaydnBetaController(
 
     /** Only the disk knows whether a save that was cut off went through. */
     internal fun reloadState() {
-        bundle = syncHandleDiscoveryFields(reopenExistingAccountStatus(stateStore.load()))
+        val open = bundle.appState.activeConversationId
+        bundle = syncHandleDiscoveryFields(reopenExistingAccountStatus(stateStore.load())).stillOpen(open)
         lateSaves.saved()
         publishUiState(bundle)
     }
@@ -758,6 +759,7 @@ class AndroidHaydnBetaController(
             }
         }
         bundle = persisted
+        openChatIsSaved = true
         lateSaves.saved()
         publishUiState(persisted)
     }
@@ -2183,8 +2185,19 @@ class AndroidHaydnBetaController(
     override suspend fun selectConversation(conversationId: String) = serializedTx {
         forgetOtherChats(setOf(conversationId), bundle.localHistory, hydratedOlderMessages, hydratedEarliestCursor, loadedHistoryPages)
         // It counts as read once it is on the screen, see setForegroundThread.
+        // Writing everything takes a moment, so that waits for the next change, or until the user leaves the app.
         val open = bundle.withOpenChat(conversationId)
-        if (open != bundle) commitBundle(open) else publishUiState()
+        if (open != bundle) openChatIsSaved = false
+        bundle = open
+        publishUiState()
+    }
+
+    private var openChatIsSaved = true
+
+    override fun saveOpenChat() {
+        controllerScope.launch {
+            serializedTx { if (!openChatIsSaved) runCatching { commitBundle(bundle) } }
+        }
     }
 
     override suspend fun createSmallGroup(
@@ -3475,7 +3488,8 @@ class AndroidHaydnBetaController(
             }
             val rawBytes = m.optString("bytes", "").takeIf { it.isNotEmpty() }?.hexToBytes() ?: continue
             val decoded = runCatching { HaydnEvent.decode(rawBytes) }.getOrNull() ?: continue
-            val expiresAt = DisappearingMessages.localDeadline(decoded, nowMs)
+            // Its row can still be here after its time, because deleting it has to be tried again.
+            val expiresAt = DisappearingMessages.localDeadline(decoded, nowMs, bundle.expiringRows[meta.groupIdHex]?.get(m.optString("id", "")))
             if (expiresAt != null && expiresAt <= nowMs) continue
             val safeTs = messageTime(decoded.createdAtMs, nowMs)
             val isHidden = decoded.eventIdHex in hiddenSet

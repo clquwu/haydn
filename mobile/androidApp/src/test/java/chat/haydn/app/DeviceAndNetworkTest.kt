@@ -30,6 +30,16 @@ import org.junit.Test
 
 class DeviceAndNetworkTest {
     @Test
+    fun aChatOnlyComesBackWhenItIsStillTheOpenOne() {
+        val thread = BetaScreen.Thread.saved("ada")!!
+        assertEquals(BetaScreen.Thread, savedScreen(thread, "ada"))
+        assertNull("the user would write to Bob", savedScreen(thread, "bob"))
+        assertNull(savedScreen(BetaScreen.Thread.saved(null)!!, null))
+        assertEquals(BetaScreen.Spaces, savedScreen(BetaScreen.Spaces.saved("ada")!!, "bob"))
+        assertNull(BetaScreen.Recovery.saved("ada"))
+    }
+
+    @Test
     fun countAndProfileReflectTheSameDevices() {
         val phone = LinkedDeviceInfo("a", "This phone", isCurrentDevice = true)
         val browser = LinkedDeviceInfo("b", "Laptop")

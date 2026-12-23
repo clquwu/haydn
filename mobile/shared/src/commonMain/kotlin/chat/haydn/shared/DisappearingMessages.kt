@@ -31,10 +31,10 @@ object DisappearingMessages {
 
     /**
      * The deadline a receiving phone uses. The sender's clock may run ahead, so a message never stays
-     * longer than its own timer after it arrives.
+     * longer than its own timer after it arrives. [knownMs] is the deadline from when it did, if this isn't the first time.
      */
-    fun localDeadline(event: HaydnEvent, nowMs: Long): Long? = event.expiresAtMs?.let { expires ->
-        minOf(expires, nowMs + (expires - event.createdAtMs).coerceAtLeast(0L))
+    fun localDeadline(event: HaydnEvent, nowMs: Long, knownMs: Long? = null): Long? = event.expiresAtMs?.let { expires ->
+        minOf(expires, nowMs + (expires - event.createdAtMs).coerceAtLeast(0L), knownMs ?: Long.MAX_VALUE)
     }
 }
 

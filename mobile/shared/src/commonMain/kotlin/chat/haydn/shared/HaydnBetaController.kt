@@ -92,6 +92,8 @@ interface HaydnBetaController {
     suspend fun markRead(conversationId: String) = Unit
     /** Audit R7-M19: track whether a thread screen is actually visible in foreground (separate from activeConversationId). */
     fun setForegroundThread(conversationId: String?)
+    /** When the user leaves the app. Android can end it then, and comes back to the chat that was open. */
+    fun saveOpenChat() = Unit
     suspend fun createSmallGroup(title: String, memberConversationIds: List<String>): Result<String>
     suspend fun sendText(conversationId: String, body: String, replyToEventIdHex: String? = null): Result<Unit>
     suspend fun sendReaction(conversationId: String, targetEventIdHex: String, emoji: String?): Result<Unit>

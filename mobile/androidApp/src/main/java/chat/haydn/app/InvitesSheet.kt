@@ -101,10 +101,10 @@ internal fun Context.copySensitiveLink(label: String, link: String) {
 }
 
 @Composable
-fun InvitesAndRequestsSheet(
+internal fun InvitesAndRequestsSheet(
     state: HaydnAppState,
-    initialTab: InviteTab = InviteTab.Invite,
-    initialInput: String = "",
+    initialTab: InviteTab,
+    form: JoinForm,
     progress: String?,
     actionError: String?,
     onClearError: () -> Unit,
@@ -118,14 +118,10 @@ fun InvitesAndRequestsSheet(
     onSendHandleRequest: (handle: String, intro: String) -> Unit,
     onDecideHandleRequest: (req: PendingHandleRequest, accept: Boolean, block: Boolean) -> Unit,
 ) {
-    // Links and introductions stay in RAM, including when switching between tabs.
-    var tab by remember(initialTab, initialInput) {
-        mutableStateOf(if (initialInput.isBlank()) initialTab else InviteTab.Join)
+    val input = form.input
+    var tab by remember(initialTab, form) {
+        mutableStateOf(if (input.text.isBlank()) initialTab else InviteTab.Join)
     }
-    val input = remember(initialInput) { TextFieldState(initialInput) }
-    // Never carry a private hello into the public username flow when the input changes.
-    val inviteIntro = remember(initialInput) { TextFieldState("Hi, let's chat on Haydn!") }
-    val usernameIntro = remember(initialInput) { TextFieldState("Hi, let's chat on Haydn!") }
     val target = remember(input.text) { ChatInput.classify(input.text.toString()) }
     LaunchedEffect(input) {
         snapshotFlow { input.text }.drop(1).collect { onClearError() }
@@ -140,9 +136,9 @@ fun InvitesAndRequestsSheet(
     val type = MaterialTheme.typography
     // Background reconciliation belongs in Settings. It can run every few seconds.
     val error = actionError ?: state.lastError?.takeUnless { it.startsWith("Sync issues:") }
-    LaunchedEffect(tab, progress, actionError, initialInput) { scroll.scrollTo(0) }
+    LaunchedEffect(tab, progress, actionError, form) { scroll.scrollTo(0) }
 
-    var newGroup by remember(initialTab, initialInput) { mutableStateOf(false) }
+    var newGroup by remember(initialTab, form) { mutableStateOf(false) }
     if (newGroup) {
         NewGroupSheet(
             state, progress, actionError,
@@ -242,7 +238,7 @@ fun InvitesAndRequestsSheet(
                 when (page) {
                     InviteTab.Invite -> CreateInvitePanel(state, disabled, onCreateInvite, onShareInviteLink)
                     InviteTab.Join -> {
-                        val intro = if (target is ChatInput.Username) usernameIntro else inviteIntro
+                        val intro = remember(form, target) { form.helloFor(target) }
                         AddSomeoneCard(
                             input = input, target = target,
                             privacyClaims = state.realCoppiceEncryptionActive,

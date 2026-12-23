@@ -21,6 +21,7 @@ class KnownServers(context: Context, private val controller: AndroidHaydnBetaCon
     private val _list = MutableStateFlow<ServerList?>(null)
     /** Two checks can get different lists, and the older one must not come last. The first check waits for what is here already. */
     private val checking = Mutex(locked = true)
+    private val daily = DailyCheck()
     val list: StateFlow<ServerList?> get() = _list
 
     init {
@@ -45,25 +46,26 @@ class KnownServers(context: Context, private val controller: AndroidHaydnBetaCon
 
     /** Quiet when that fails: the list we have goes on working. */
     suspend fun checkDaily() {
-        if (System.currentTimeMillis() - saved.getLong(CHECKED, 0) !in 0..DAY_MS) checkNow()
+        if (daily.isDue(saved.getLong(CHECKED, 0)) && !checkNow()) daily.failed()
     }
 
-    suspend fun checkNow() = checking.withLock {
+    /** False if no server has a list of ours. */
+    suspend fun checkNow(): Boolean = checking.withLock {
         val servers = (controller.state.value.relayUrls + spareServers).map { it.trim().trimEnd('/') }.distinct()
         // Only a list with our signatures counts as an answer. Otherwise the next check doesn't wait a day.
         val (list, text) = controller.releaseFileFromEach(servers, "servers.json")
-            .mapNotNull { text -> verified(text)?.let { it to text } }.maxByOrNull { it.first.version } ?: return@withLock
+            .mapNotNull { text -> verified(text)?.let { it to text } }.maxByOrNull { it.first.version } ?: return@withLock false
         saved.edit().putLong(CHECKED, System.currentTimeMillis()).apply()
-        if (list.version <= (_list.value?.version ?: 0)) return@withLock
+        if (list.version <= (_list.value?.version ?: 0)) return@withLock true
         saved.edit().putString(LIST, text).apply()
         _list.value = list
         controller.useServerList(list)
+        true
     }
 
     private fun verified(text: String): ServerList? = runCatching { verifiedServerList(text, keys) }.getOrNull()
 
     private companion object {
-        const val DAY_MS = 24 * 3_600_000L
         const val LIST = "list"
         const val CHECKED = "checked_at_ms"
     }

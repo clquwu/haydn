@@ -1,6 +1,6 @@
 import { arrange } from './arrange.js';
 import { LinkError, PhoneChannel, UnreadableError, completeLink, eraseLink, finishErasing, loadLink, loadWaiting, pair, randomHex, saveLink, saveWaiting } from './channel.js';
-import { Keeper, Outbox, Sender, dropExpired, tooLong, watch } from './messages.js';
+import { Keeper, Outbox, Problems, Sender, dropExpired, tooLong, watch } from './messages.js';
 
 const $ = (id) => document.getElementById(id);
 const chats = new Map();
@@ -23,8 +23,7 @@ const sender = new Sender(outbox, async (message) => {
 });
 /** What is typed but not sent, by chat. */
 const drafts = new Map();
-/** Why the last message of a chat wasn't saved, if that chat wasn't open any more. */
-const problems = new Map();
+const problems = new Problems((text) => { $('problem').textContent = text; });
 /** Other tabs of this browser start over when one of them links or unlinks it. */
 const otherTabs = new BroadcastChannel('haydn-link');
 otherTabs.addEventListener('message', () => location.reload());
@@ -98,7 +97,7 @@ function messageItem(chat, message) {
     // One at a time: sending a message while it is deleted would leave the phone with one that is gone here.
     const change = async (work, problem) => {
       again.disabled = remove.disabled = true;
-      await work.catch(() => { $('problem').textContent = problem; });
+      await work.catch(() => problems.say(chat.id, problem));
       again.disabled = remove.disabled = false;
       drawMessages();
     };
@@ -139,8 +138,7 @@ function show(id) {
   if (id !== current) drawn.clear();
   current = id;
   $('message').value = drafts.get(id) ?? '';
-  $('problem').textContent = problems.get(id) ?? '';
-  problems.delete(id);
+  problems.open(id);
   $('app').classList.toggle('reading', id != null);
   drawChats();
   drawMessages(true);
@@ -291,19 +289,18 @@ $('composer').addEventListener('submit', async (event) => {
   const text = field.value.trim();
   if (!text || !chat) return;
   if (tooLong(text, chats.get(chat)?.group)) {
-    $('problem').textContent = 'This message is too long. Split it into shorter ones.';
+    problems.say(chat, 'This message is too long. Split it into shorter ones.');
     return;
   }
-  $('problem').textContent = '';
+  problems.say(chat, '');
   const id = randomHex(16);
   field.readOnly = true;
   try {
     await keeper.add(id, chat, text, Date.now());
   } catch (error) {
-    const problem = error instanceof UnreadableError
+    problems.say(chat, error instanceof UnreadableError
       ? 'Your message wasn’t sent. This browser can’t open the unsent messages it saved earlier, and doesn’t replace them. Reload the page to try again. If that doesn’t help, unlink this browser, which deletes them, and link it again.'
-      : 'This browser couldn’t save your message, so it wasn’t sent. Try again.';
-    if (current === chat) $('problem').textContent = problem; else problems.set(chat, problem);
+      : 'This browser couldn’t save your message, so it wasn’t sent. Try again.');
     return;
   } finally {
     field.readOnly = false;

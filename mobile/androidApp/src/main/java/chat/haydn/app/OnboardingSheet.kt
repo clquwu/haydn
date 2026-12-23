@@ -37,6 +37,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
+import chat.haydn.shared.ChatInput
 import chat.haydn.shared.DisplayNamePolicy
 import chat.haydn.shared.HandlePolicy
 import chat.haydn.shared.InvitePreview
@@ -91,9 +92,9 @@ fun HaydnOnboardingScreen(
     val displayName = importedName.state
     val username = remember { TextFieldState() }
     // Audit R2-L03: keep invite tokens & intro text RAM-only (NEVER persist in SavedInstanceState!)
-    // A greeting is for one person, so it goes when another invite is opened.
-    val introText = remember(initialInviteToken) { TextFieldState() }
-    val inviteCode = remember(initialInviteToken) { TextFieldState(initialInviteToken.orEmpty()) }
+    val inviteForm = remember(initialInviteToken) { JoinForm(initialInviteToken.orEmpty(), usual = "") }
+    val inviteCode = inviteForm.input
+    val introText = remember(inviteForm, inviteCode.text) { inviteForm.helloFor(ChatInput.classify(inviteCode.text.toString())) }
     // Audit Codex R10-H03: track whether user explicitly edited the full relay URL list so untouched
     // multi-operator restores preserve all configured operators verbatim!
     val importedServers = remember(defaultRelayUrl) { ImportedField(defaultRelayUrl) }

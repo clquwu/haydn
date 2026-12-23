@@ -32,6 +32,7 @@ class AttachmentNameTest {
         assertEquals("a".repeat(76) + ".pdf", attachmentDisplayName("a".repeat(90) + ".pdf", "application/pdf"))
         assertEquals("a".repeat(75) + ".jpeg", attachmentDisplayName("a".repeat(90) + ".jpeg", "image/jpeg"))
         assertEquals("a".repeat(80), ("a".repeat(90)).shortFileName())
+        assertEquals("a".repeat(75) + ".pdf", ("a".repeat(75) + ".b".repeat(5) + ".pdf").shortFileName(), "cut after a dot")
         assertEquals("a".repeat(75) + ".pdf", ("a".repeat(75) + "\uD83D\uDE00".repeat(9) + ".pdf").shortFileName(), "no half of a smiley")
     }
 

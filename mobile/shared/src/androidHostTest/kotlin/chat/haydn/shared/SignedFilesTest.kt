@@ -77,6 +77,23 @@ class SignedFilesTest {
     }
 
     @Test
+    fun serversThatCannotAnswerAreNotAskedEachTimeTheAppOpens() {
+        var now = 1_000_000_000L
+        val daily = DailyCheck { now }
+        val before = now - 25 * 3_600_000L
+        assertTrue(daily.isDue(before))
+        assertFalse(daily.isDue(now - 3_600_000L), "it worked an hour ago")
+        daily.failed()
+        now += 2 * 60_000
+        assertFalse(daily.isDue(before))
+        now += 15 * 60_000
+        assertTrue(daily.isDue(before))
+        daily.failed()
+        now -= 3_600_000
+        assertTrue(daily.isDue(before), "the clock was set back")
+    }
+
+    @Test
     fun aDamagedStartOfAnUpdateIsFetchedAgain() = runBlocking {
         val folder = kotlin.io.path.createTempDirectory().toFile()
         try {

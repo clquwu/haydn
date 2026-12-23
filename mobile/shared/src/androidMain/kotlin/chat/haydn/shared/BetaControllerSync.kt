@@ -594,51 +594,19 @@ private suspend fun AndroidHaydnBetaController.checkOwnUsernames(relay: HttpRela
     // Refresh authenticated account-scoped self-discovery across ALL configured operators on EVERY sync
     // (preserving `publishedAtMs` for unchanged bindings so idle foreground ticks don't rewrite state!).
     if (!ranPostDeleteVerify && relay.operatorUrls.isNotEmpty() && app.meAccountIdHex.isNotEmpty()) {
-        val nowRefreshMs = PlatformCrypto.nowEpochMillis()
-        val refreshedReconciled = mutableSetOf<String>()
-        val nextPublished = bundle.publishedHandleBindings
-            .filterNot { it.originOperatorUrl in relay.operatorUrls }
-            .toMutableList()
-        var anyProbeFailed = false
-        val targetRoute = "/v1/handles/account/${app.meAccountIdHex}"
-        for (op in relay.operatorUrls) {
-            val probe = runCatching {
-                relay.fetchOwnHandleOnOperator(
-                    accountIdHex = app.meAccountIdHex,
-                    originUrl = op,
-                    proofForOp = proofSigner("GET", targetRoute),
-                )
-            }
-            if (probe.isFailure) {
-                anyProbeFailed = true
-                syncIssues += CHECKING_USERNAME
-                nextPublished += bundle.publishedHandleBindings.filter { it.originOperatorUrl == op }
-            } else {
-                refreshedReconciled.add(op)
-                val found = probe.getOrNull()
-                if (found != null && found.accountId == app.meAccountIdHex) {
-                    // Also after a restore from a contact list without the key. A new one is kept even if this fails:
-                    // the server may have it, and requests for it may already be there.
-                    if (needsNewProof(found)) {
-                        runCatching { registerHandle(relay, found.handle, app.meName) }.onFailure {
-                            if (it is kotlinx.coroutines.CancellationException) throw it
-                            syncIssues += CHECKING_USERNAME
-                        }
-                    }
-                    val existingTs = bundle.publishedHandleBindings
-                        .firstOrNull { it.handle == found.handle && it.originOperatorUrl == op }
-                        ?.publishedAtMs ?: nowRefreshMs
-                    nextPublished += PublishedHandleBinding(
-                        handle = found.handle,
-                        originOperatorUrl = op,
-                        publishedAtMs = existingTs,
-                    )
-                }
-            }
-        }
-        val allReconciled = !anyProbeFailed && relay.operatorUrls.all { it in refreshedReconciled }
-        val dedupPublished = nextPublished.distinctBy { it.handle to it.originOperatorUrl }
-        val discoveredHandleName = dedupPublished.firstOrNull()?.handle
+        val check = checkUsernames(
+            servers = relay.operatorUrls,
+            before = bundle.publishedHandleBindings,
+            nowMs = PlatformCrypto.nowEpochMillis(),
+            ask = { ownUsernameOn(it) },
+            needsNewProof = { needsNewProof(it) },
+            renew = { server, username -> registerHandle(listOf(server), username, app.meName) },
+            onProblem = { syncIssues += CHECKING_USERNAME },
+        )
+        val refreshedReconciled = check.answered
+        val allReconciled = relay.operatorUrls.all { it in refreshedReconciled }
+        val dedupPublished = check.published
+        val discoveredHandleName = dedupPublished.usernameToShow(bundle.appState.meHandle)
             ?: bundle.pendingHandlePublications.firstOrNull()?.handle
             ?: if (allReconciled && bundle.pendingHandleRemovals.isEmpty()) "" else bundle.appState.meHandle
         if (refreshedReconciled != bundle.reconciledHandleDiscoveryOrigins.toSet() ||

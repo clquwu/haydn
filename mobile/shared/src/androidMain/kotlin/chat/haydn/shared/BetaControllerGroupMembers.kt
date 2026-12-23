@@ -43,13 +43,23 @@ internal fun AndroidHaydnBetaController.keepEarlyGroupEvent(
     senderName: String,
     event: EventKind.GroupSync,
     createdAtMs: Long,
+    alongside: (PersistedBetaBundle) -> PersistedBetaBundle,
 ) {
     val payload = event.payloadJson ?: return
     val inner = runCatching { HaydnEvent.decode(payload.hexToBytes()) }.getOrNull() ?: return
     val now = PlatformCrypto.nowEpochMillis()
     val early = EarlyGroupEvent(event.groupId, sender, senderName, payload, createdAtMs, DisappearingMessages.localDeadline(inner, now), now)
-    val kept = limitEarly(bundle.earlyGroupEvents, early)
-    commitBundle(bundle.withEarlyEvents(kept, dropped = bundle.earlyGroupEvents + early - kept.toSet()))
+    commitBundle(alongside(bundle.withEarlyEvent(early)))
+}
+
+/** The app can close before the chat it came from is saved. Then it is read again, and must not push out another one. */
+internal fun PersistedBetaBundle.withEarlyEvent(early: EarlyGroupEvent): PersistedBetaBundle {
+    val isHere = earlyGroupEvents.any {
+        it.groupIdHex == early.groupIdHex && it.senderAccountIdHex == early.senderAccountIdHex && it.payloadHex == early.payloadHex
+    }
+    if (isHere) return this
+    val kept = limitEarly(earlyGroupEvents, early)
+    return withEarlyEvents(kept, dropped = earlyGroupEvents + early - kept.toSet())
 }
 
 /** One sender can't take the room of the others, and the oldest go first. */
@@ -118,7 +128,7 @@ private suspend fun AndroidHaydnBetaController.replayEarlyGroupEvents(groupIdHex
     if (now.isEmpty()) return
     for (e in now) {
         val event = EventKind.GroupSync(groupId = groupIdHex, action = "message", payloadJson = e.payloadHex)
-        skipUnlessUnsaved { handleIncomingGroupSync(e.senderAccountIdHex, e.senderName, event, e.createdAtMs) }
+        skipUnlessUnsaved { handleIncomingGroupSync(e.senderAccountIdHex, e.senderName, event, e.createdAtMs, knownDeadlineMs = e.expiresAtMs) }
     }
     commitBundle(bundle.copy(earlyGroupEvents = other))
 }

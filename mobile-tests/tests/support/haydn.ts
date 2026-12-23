@@ -29,6 +29,9 @@ export async function createAccount(phone: Phone, name: string, invite?: { hello
   await expect.poll(async () => {
     const opened = () => text(phone, 'Server addresses (comma-separated)').count();
     if (await opened()) return 1;
+    // On a slow phone the keyboard can come only after it was hidden, and then it covers the section.
+    await phone.screen.keyboard.hide();
+    if (await opened()) return 1;
     await tapAfterScroll(phone, 'Advanced network settings');
     for (let i = 0; i < 6 && !(await opened()); i++) await new Promise((next) => setTimeout(next, 500));
     return opened();

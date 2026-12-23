@@ -194,6 +194,7 @@ private fun AndroidHaydnBetaController.saveJoinedLocked(joined: JoinedSpace): Be
         bundle.copy(
             appState = app.copy(spaces = spaces, activeSpaceId = space.id, activeSpaceChannelId = joined.channelId),
             pendingSpaceRestores = bundle.pendingSpaceRestores.filterNot { it.spaceId == space.id },
+            removedSpaces = bundle.removedSpaces - space.id,
         ),
     )
     return space
@@ -208,9 +209,8 @@ internal suspend fun AndroidHaydnBetaController.loadSpaceChannel(spaceId: String
         a.messagesByChannel[channelId] != b.messagesByChannel[channelId] ||
         a.seenSeqByChannel[channelId] != b.seenSeqByChannel[channelId] ||
         a.seenChangeByChannel[channelId] != b.seenChangeByChannel[channelId]
-    repeat(3) {
-        val loaded = askForChannel(serializedTx { bundle.appState }, spaceId, channelId)
-        val done = serializedTx {
+    askUntilTaken(ask = { askForChannel(serializedTx { bundle.appState }, spaceId, channelId) }) { loaded ->
+        serializedTx {
             val now = bundle.appState.spaces.firstOrNull { it.id == spaceId }
             when {
                 // Left, or the user has gone to another channel.
@@ -222,14 +222,14 @@ internal suspend fun AndroidHaydnBetaController.loadSpaceChannel(spaceId: String
                 }
             }
         }
-        if (done) return
     }
-    // The channel is so busy that something changes each time.
-    serializedTx { selectSpaceChannelLocked(spaceId, channelId) }
 }
 
-internal suspend fun AndroidHaydnBetaController.selectSpaceChannelLocked(spaceId: String, channelId: String) =
-    showChannelLocked(askForChannel(bundle.appState, spaceId, channelId), spaceId, channelId)
+/** Asks again if something changed before [take] could use the answer. A channel that is so busy that it always does is loaded again later. */
+internal suspend fun <T> askUntilTaken(ask: suspend () -> T, take: suspend (T) -> Boolean) {
+    repeat(10) { if (take(ask())) return }
+    throw IOException("Something changed each time")
+}
 
 private suspend fun AndroidHaydnBetaController.askForChannel(app: HaydnAppState, spaceId: String, channelId: String): LoadedChannel {
     val target = app.spaces.firstOrNull { it.id == spaceId }
@@ -741,7 +741,10 @@ internal suspend fun AndroidHaydnBetaController.loadOlderSpaceMessagesNow(
                 val now = here()
                 val held = now.held()
                 // Loaded again meanwhile, so these would no longer be the ones right before it.
-                if (now?.activeHubUrl != asked.activeHubUrl || held.firstOrNull()?.seq != asked.held().firstOrNull()?.seq) return@serializedTx held.size
+                if (now?.activeHubUrl != asked.activeHubUrl || held.firstOrNull()?.seq != asked.held().firstOrNull()?.seq) {
+                    before = held.firstOrNull()?.seq ?: 0L
+                    return@serializedTx null
+                }
                 val next = bundle.appState.withOlderMessages(spaceId, channelId, older)
                     ?: throw NotDoneException("This phone can’t show more of this channel. Search finds older messages.")
                 commitBundle(bundle.copy(appState = next.copy(spaces = next.spaces.map { if (it.id == spaceId) it.onHub(usedHub) else it })))
@@ -753,17 +756,19 @@ internal suspend fun AndroidHaydnBetaController.loadOlderSpaceMessagesNow(
 
 /**
  * [ask] is null if another hub answered. That one numbers messages itself, so its answer says nothing about the messages
- * here, also not when it is empty. They are loaded from there, and it is asked for the ones before those.
+ * here, also not when it is empty. They are loaded from there, and it is asked for the ones before those. [add] is null if
+ * others are the oldest here by now, so these have to be asked for again too.
  */
 internal suspend fun loadOlder(
-    ask: suspend () -> List<SpaceMessageInfo>?, reload: suspend () -> Unit, add: suspend (List<SpaceMessageInfo>) -> Int,
+    ask: suspend () -> List<SpaceMessageInfo>?, reload: suspend () -> Unit, add: suspend (List<SpaceMessageInfo>) -> Int?,
 ): Int {
     repeat(2) {
         val older = ask()
-        if (older != null) return if (older.isEmpty()) 0 else add(older)
-        reload()
+        if (older == null) reload()
+        else if (older.isEmpty()) return 0
+        else add(older)?.let { return it }
     }
-    throw IOException("Another hub answers each time")
+    throw IOException("Another hub answers each time, or the messages change")
 }
 
 internal suspend fun AndroidHaydnBetaController.editSpaceMessageNow(spaceId: String, channelId: String, eventId: String, newBody: String): SpaceMessageInfo =

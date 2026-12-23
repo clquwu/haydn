@@ -227,10 +227,7 @@ internal fun expireHistoryPages(
 private fun HistoryPage.isDue(nowMs: Long) = expiresAtMs?.let { it <= nowMs } == true
 
 internal val BetaMessage.isUnderway: Boolean
-    get() = fromMe && (delivery == BetaDeliveryStatus.QUEUED_OFFLINE ||
-        delivery == BetaDeliveryStatus.SENDING ||
-        // A copy for somebody in a group can still turn out to be sent.
-        delivery == BetaDeliveryStatus.QUARANTINED_REVOKED && notSentTo.isNotEmpty() || copiesWaiting)
+    get() = fromMe && (delivery == BetaDeliveryStatus.QUEUED_OFFLINE || delivery == BetaDeliveryStatus.SENDING || copiesWaiting)
 
 /** Encrypted files next to the saved state. Each is bound to its chat and its own name. */
 internal class HistoryPageFiles(private val dir: File, private val namespace: String) {
@@ -286,6 +283,10 @@ internal fun PersistedBetaBundle.withOpenChat(conversationId: String) = copy(
         realCoppiceEncryptionActive = appState.conversations.any { it.id == conversationId && it.isLocalCoppiceBacked },
     ),
 )
+
+/** [open] is on the screen, also when the disk still has the chat before it. Nothing may go to that one by mistake. */
+internal fun PersistedBetaBundle.stillOpen(open: String?): PersistedBetaBundle =
+    if (open == null || open == appState.activeConversationId || appState.conversations.none { it.id == open }) this else withOpenChat(open)
 
 /** Only the [open] chats keep their older messages in memory. Another one loads them again when somebody scrolls up. */
 internal fun forgetOtherChats(

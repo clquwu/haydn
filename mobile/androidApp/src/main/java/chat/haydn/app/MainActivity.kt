@@ -107,7 +107,6 @@ import chat.haydn.shared.InvitePreview
 import chat.haydn.shared.NotDoneException
 import chat.haydn.shared.OtherServerException
 import chat.haydn.shared.P0SelfTestReport
-import chat.haydn.shared.ParsedSpaceInvite
 import chat.haydn.shared.SpaceInviteLink
 import chat.haydn.shared.StorageInitState
 import chat.haydn.shared.SyncPollingPolicy
@@ -199,7 +198,7 @@ class MainActivity : FragmentActivity() {
         }
     }
 
-    private val waiting by viewModels<WaitingActions>()
+    internal val waiting by viewModels<WaitingActions>()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge(statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT))
@@ -215,14 +214,11 @@ class MainActivity : FragmentActivity() {
         setContent {
             CompositionLocalProvider(LocalSimulatedDeviceFrame provides false) {
                 val currentDeepLink = waiting.chatInvite
-                val spaceInvite = waiting.spaceInvite
                 HaydnBetaApp(
                     activity = this@MainActivity,
                     deepLinkIntentId = currentDeepLink?.first ?: 0L,
                     deepLinkToken = currentDeepLink?.second,
                     onConsumeDeepLink = waiting::consumeInvite,
-                    spaceInvite = spaceInvite,
-                    onConsumeSpaceInvite = { spaceInvite?.let { waiting.consumeInvite(it.first) } },
                     answeredCall = waiting.answeredCall,
                     onConsumeAnsweredCall = { waiting.consumeAnswer(SystemClock.elapsedRealtime()) },
                     onSetSecureScreen = { secure ->
@@ -347,7 +343,7 @@ internal suspend fun HaydnBetaController.sendFileAndCheck(
     return null
 }
 
-private enum class BetaScreen {
+internal enum class BetaScreen {
     Inbox,
     Spaces,
     Thread,
@@ -356,10 +352,17 @@ private enum class BetaScreen {
 }
 
 // Restoring a destination must never restore permission to see recovery words.
-private val screenSaver = Saver<BetaScreen, String>(
-    save = { if (it == BetaScreen.Recovery) null else it.name },
-    restore = { name -> BetaScreen.entries.firstOrNull { it.name == name && it != BetaScreen.Recovery } },
-)
+private fun screenSaver(openChat: () -> String?) = Saver<BetaScreen, String>(save = { it.saved(openChat()) }, restore = { savedScreen(it, openChat()) })
+
+internal fun BetaScreen.saved(openChat: String?): String? = when (this) {
+    BetaScreen.Recovery -> null
+    BetaScreen.Thread -> "$name $openChat"
+    else -> name
+}
+
+/** Null for the inbox. A chat only comes back if it is still the open one, or the user would write to somebody else. */
+internal fun savedScreen(saved: String, openChat: String?): BetaScreen? =
+    BetaScreen.entries.firstOrNull { it.saved(openChat) == saved && (it != BetaScreen.Thread || openChat != null) }
 
 /**
  * Process-scoped controller holder (Audit H-08): guarantees a single serialized
@@ -464,8 +467,6 @@ private fun HaydnBetaApp(
     deepLinkIntentId: Long,
     deepLinkToken: String?,
     onConsumeDeepLink: (Long) -> Unit,
-    spaceInvite: Pair<Long, ParsedSpaceInvite>?,
-    onConsumeSpaceInvite: () -> Unit,
     answeredCall: String?,
     onConsumeAnsweredCall: () -> Boolean,
     onSetSecureScreen: (Boolean) -> Unit,
@@ -513,6 +514,7 @@ private fun HaydnBetaApp(
     if (session.requiresUnlock(state) && !onboardingBusy) {
         DisposableEffect(Unit) {
             activity.drafts.clear()
+            activity.waiting.joinForm.forgetHellos()
             activity.voiceNotes.pause()
             onSetSecureScreen(true)
             onDispose { onSetSecureScreen(false) }
@@ -539,8 +541,12 @@ private fun HaydnBetaApp(
     // Otherwise the note of the chat before would still be there for a moment.
     val voiceDraft by key(voiceRecorder) { voiceRecorder.state.collectAsState() }
 
-    var screen by rememberSaveable(state.meAccountIdHex, stateSaver = screenSaver) { mutableStateOf(BetaScreen.Inbox) }
-    var inviteSheet by rememberSaveable { mutableStateOf<InviteTab?>(null) }
+    val saver = remember(controller) { screenSaver { controller.state.value.activeConversationId } }
+    var screen by rememberSaveable(state.meAccountIdHex, stateSaver = saver) { mutableStateOf(BetaScreen.Inbox) }
+    val waiting = activity.waiting
+    val spaceInvite = waiting.spaceInvite
+    // The lock screen closes everything. What was in this sheet is still there.
+    var inviteSheet by rememberSaveable { mutableStateOf(InviteTab.Join.takeIf { waiting.joinForm.input.text.isNotEmpty() }) }
     var searchTarget by remember { mutableStateOf<Pair<String, String>?>(null) }
     var openingChat by remember { mutableStateOf(false) }
     var showSettingsSheet by rememberSaveable { mutableStateOf(false) }
@@ -566,6 +572,13 @@ private fun HaydnBetaApp(
     var startingCall by remember { mutableStateOf(false) }
     /** Then nothing is recorded or played, also if it was asked for before. */
     fun callHasMicrophone() = startingCall || controller.activeCall.value.phase.ongoing
+
+    fun canRecord(): Boolean {
+        if (callHasMicrophone()) return false
+        if (!controller.activeSpaceVoice.value.isIn) return true
+        Toast.makeText(context, "Leave the voice channel to record a voice note.", Toast.LENGTH_LONG).show()
+        return false
+    }
     // Kept for the next voice note too, until the app closes.
     var voicePlaybackSpeed by remember { mutableStateOf(1f) }
     // Audit H-09 / M-14 / R7-M21 / R7-M22 / R7-M23 / R8-M15 / R8-M18: pin destination conversation ID,
@@ -581,7 +594,6 @@ private fun HaydnBetaApp(
     var pendingVoiceConvoId by rememberSaveable { mutableStateOf<String?>(null) }
     var pendingFileSaveConvoId by rememberSaveable { mutableStateOf<String?>(null) }
     var pendingFileSaveMsgId by rememberSaveable { mutableStateOf<String?>(null) }
-    var sheetPrefill by remember { mutableStateOf("") }
     var inviteProgress by remember { mutableStateOf<String?>(null) }
     var inviteError by remember { mutableStateOf<String?>(null) }
     // The server, and the request to send if the user agrees to contact it.
@@ -651,31 +663,34 @@ private fun HaydnBetaApp(
         }
     }
 
-    fun openJoin(input: String) {
+    fun openJoin(input: String, hello: String? = null) {
         inviteError = null
-        sheetPrefill = input
+        waiting.openForm(input, hello)
         inviteSheet = InviteTab.Join
     }
 
-    fun dismissInvites() {
+    fun dismissInvites(form: JoinForm = waiting.joinForm) {
+        if (!waiting.closeForm(form)) return
         inviteSheet = null
-        sheetPrefill = ""
         inviteError = null
     }
 
     // The controller returns failures directly, and background sync can replace lastError.
     // Keep this action's feedback until retry/dismissal without storing any submitted text.
-    fun runInviteAction(progress: String, fallback: String, action: suspend () -> Unit) {
+    /** By the time [action] ends, the sheet can be closed or show another invite. `done` closes only the one it began in. */
+    fun runInviteAction(
+        progress: String, fallback: String, form: JoinForm = waiting.joinForm, action: suspend (done: () -> Unit) -> Unit,
+    ) {
         if (inviteProgress != null) return
         inviteProgress = progress
         inviteError = null
         scope.launch {
             try {
-                action()
+                action { dismissInvites(form) }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
-                inviteError = when (error) {
+                val problem = when (error) {
                     is java.io.IOException -> "Couldn’t reach the server. Check your connection and try again."
                     is IllegalArgumentException -> when {
                         error.message == "Invalid username format" -> HandlePolicy.FORMAT_ERROR
@@ -686,35 +701,42 @@ private fun HaydnBetaApp(
                     is NotDoneException -> error.userMessage
                     else -> if (error.message == HandlePolicy.CANNOT_SEAL) HandlePolicy.CANNOT_SEAL else fallback
                 }
+                if (form === waiting.joinForm) inviteError = problem
+                else Toast.makeText(context, problem, Toast.LENGTH_LONG).show()
             } finally {
                 inviteProgress = null
             }
         }
     }
 
-    fun sendInviteRequest(code: String, intro: String, allowServer: String? = null) {
-        runInviteAction("Sending request…", "Couldn’t verify this invite. Ask your friend for the full link.") {
+    fun sendInviteRequest(code: String, intro: String, allowServer: String? = null, form: JoinForm = waiting.joinForm) {
+        runInviteAction("Sending request…", "Couldn’t verify this invite. Ask your friend for the full link.", form) { done ->
             try {
-                if (controller.reserveInvite(code, intro, allowServer).getOrThrow()) dismissInvites()
-                else inviteError = "This link is no longer available. Ask your friend for a new one."
+                if (!controller.reserveInvite(code, intro, allowServer).getOrThrow()) {
+                    throw NotDoneException("This link is no longer available. Ask your friend for a new one.")
+                }
+                done()
             } catch (other: OtherServerException) {
-                otherServer = other.server to { sendInviteRequest(code, intro, other.server) }
+                otherServer = other.server to { sendInviteRequest(code, intro, other.server, form) }
             }
         }
     }
 
-    fun sendUsernameRequest(username: String, intro: String, allowServer: String? = null) {
-        runInviteAction("Sending request…", "Couldn’t send your request. Check the username and try again.") {
+    fun sendUsernameRequest(username: String, intro: String, allowServer: String? = null, form: JoinForm = waiting.joinForm) {
+        runInviteAction("Sending request…", "Couldn’t send your request. Check the username and try again.", form) { done ->
             try {
-                if (controller.sendHandleContactRequest(username, intro, allowServer).getOrThrow()) {
-                    dismissInvites()
-                    if (controller.state.value.lastSyncLabel == HaydnErrorCopy.ALREADY_ASKED) {
-                        Toast.makeText(context, HaydnErrorCopy.ALREADY_ASKED, Toast.LENGTH_LONG).show()
-                    }
-                } else inviteError = controller.state.value.lastError?.takeIf { it.contains("temporarily full") }
-                    ?: "This username is no longer available. Check with your friend."
+                if (!controller.sendHandleContactRequest(username, intro, allowServer).getOrThrow()) {
+                    throw NotDoneException(
+                        controller.state.value.lastError?.takeIf { it.contains("temporarily full") }
+                            ?: "This username is no longer available. Check with your friend.",
+                    )
+                }
+                done()
+                if (controller.state.value.lastSyncLabel == HaydnErrorCopy.ALREADY_ASKED) {
+                    Toast.makeText(context, HaydnErrorCopy.ALREADY_ASKED, Toast.LENGTH_LONG).show()
+                }
             } catch (other: OtherServerException) {
-                otherServer = other.server to { sendUsernameRequest(username, intro, other.server) }
+                otherServer = other.server to { sendUsernameRequest(username, intro, other.server, form) }
             }
         }
     }
@@ -871,7 +893,7 @@ private fun HaydnBetaApp(
         ActivityResultContracts.RequestPermission(),
     ) { granted ->
         // Audit H-08: only start recording if user is still on the exact pinned Thread screen!
-        if (granted && !callHasMicrophone() && screen == BetaScreen.Thread && pendingVoiceConvoId != null && pendingVoiceConvoId == state.activeConversation?.id) {
+        if (granted && screen == BetaScreen.Thread && pendingVoiceConvoId != null && pendingVoiceConvoId == state.activeConversation?.id && canRecord()) {
             voiceNote.start()
         }
         // Android doesn't ask again after the second refusal, and then only the settings help.
@@ -1341,6 +1363,7 @@ private fun HaydnBetaApp(
                 }
                 Lifecycle.Event.ON_STOP -> {
                     controller.setForegroundThread(null)
+                    controller.saveOpenChat()
                     // The microphone stops, but what was said stays as a draft.
                     voiceNotes.pause()
                     pendingRecoveryWords = emptyList()
@@ -1449,7 +1472,7 @@ private fun HaydnBetaApp(
                         }
                         // The account is there but the request is not. The next sync would wipe this message.
                         account.lastError?.takeIf { !token.isNullOrBlank() && it.startsWith("Your account is ready.") }?.let {
-                            openJoin(token.orEmpty().trim())
+                            openJoin(token.orEmpty().trim(), intro)
                             inviteError = it
                         }
                     }
@@ -1587,8 +1610,9 @@ private fun HaydnBetaApp(
                             onChats = { screen = BetaScreen.Inbox },
                             onYou = { showSettingsSheet = true },
                             onShare = onShareText,
-                            pendingSpaceInvite = spaceInvite?.second.takeIf { screen == BetaScreen.Spaces },
-                            onConsumePendingSpaceInvite = onConsumeSpaceInvite,
+                            freeMicrophone = voiceNotes::letGo,
+                            spaceInvite = spaceInvite.takeIf { screen == BetaScreen.Spaces },
+                            onConsumeSpaceInvite = waiting::consumeInvite,
                         )
 
                         BetaScreen.Thread -> {
@@ -1707,7 +1731,7 @@ private fun HaydnBetaApp(
                                 onOpenGifPicker = { openAttachmentSheet(gifs = true) },
                                 onRecordVoiceNote = record@{
                                     // The chat may be gone while its screen is still open.
-                                    if (callHasMicrophone() || chatId == null || state.activeConversation?.id != chatId) return@record
+                                    if (chatId == null || state.activeConversation?.id != chatId || !canRecord()) return@record
                                     if (voiceNote.sending) {
                                         Toast.makeText(context.applicationContext, "Your last voice note is still being sent.", Toast.LENGTH_SHORT).show()
                                         return@record
@@ -1905,15 +1929,15 @@ private fun HaydnBetaApp(
             InvitesAndRequestsSheet(
                 state = state,
                 initialTab = initialTab,
-                initialInput = sheetPrefill,
+                form = waiting.joinForm,
                 progress = inviteProgress,
                 actionError = inviteError,
                 onClearError = { inviteError = null },
-                onDismiss = ::dismissInvites,
+                onDismiss = { dismissInvites() },
                 onCreateGroup = { title, ids ->
-                    runInviteAction("Creating group…", "Couldn’t create the group. Check that each chat is ready.") {
+                    runInviteAction("Creating group…", "Couldn’t create the group. Check that each chat is ready.") { done ->
                         controller.createSmallGroup(title, ids).getOrThrow()
-                        dismissInvites()
+                        done()
                         searchTarget = null
                         screen = BetaScreen.Thread
                     }
@@ -1927,9 +1951,9 @@ private fun HaydnBetaApp(
                     onShareText("Chat with me on Haydn. This invite works once. $link\n$GET_HAYDN")
                 },
                 onAcceptRequest = { req ->
-                    runInviteAction("Accepting request…", "Couldn’t accept this request. Wait a few seconds and try again.") {
+                    runInviteAction("Accepting request…", "Couldn’t accept this request. Wait a few seconds and try again.") { done ->
                         controller.acceptContactRequest(req).getOrThrow()
-                        dismissInvites()
+                        done()
                         screen = BetaScreen.Thread
                     }
                 },
@@ -1941,9 +1965,9 @@ private fun HaydnBetaApp(
                 onReserveCode = { code, intro -> sendInviteRequest(code, intro) },
                 onSendHandleRequest = { handle, intro -> sendUsernameRequest(handle, intro) },
                 onDecideHandleRequest = { hreq, accept, block ->
-                    runInviteAction("Updating request…", "Couldn’t update this request. Wait a few seconds and try again.") {
+                    runInviteAction("Updating request…", "Couldn’t update this request. Wait a few seconds and try again.") { done ->
                         if (controller.decideHandleRequest(hreq, accept, block).getOrThrow() != null) {
-                            dismissInvites()
+                            done()
                             screen = BetaScreen.Thread
                         }
                     }

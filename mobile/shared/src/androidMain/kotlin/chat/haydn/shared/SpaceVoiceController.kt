@@ -93,6 +93,27 @@ internal fun VoiceRefused.isFinal(wasIn: Boolean) = fromHub || !wasIn
 /** Whether the others may hear this phone. Without the hub nobody knows who is still in the room, so not while it is away. */
 internal val ActiveSpaceVoiceState.isHeard: Boolean get() = transportLive && !muted
 
+/** The hub forgets a raised hand with the connection, so it has to be told again on the new one. */
+internal class RaisedHand {
+    @Volatile
+    private var again = false
+
+    fun connected(raised: Boolean) {
+        again = raised
+    }
+
+    fun lowered() {
+        again = false
+    }
+
+    /** Whether to raise it again, now that the hub lists this phone as [mine]. While that is still the connection before, the hand is up. */
+    fun wasLost(mine: SpaceVoiceParticipant?): Boolean {
+        if (!again || mine == null || mine.handRaised) return false
+        again = false
+        return mine.role == VoiceStageRole.LISTENER
+    }
+}
+
 /** Ends [stream] if nobody [isIn] a while after it asked: a hub doesn't always answer somebody it keeps out. */
 internal suspend fun whileLetIn(
     isIn: () -> Boolean, afterMs: Long = 20_000L, stream: suspend (asked: () -> Unit) -> Unit,
@@ -136,6 +157,7 @@ internal class SpaceVoiceController(
     private var sawSelfInRoom: Boolean = false
     @Volatile
     private var latestRoomSpeakers: Set<String> = emptySet()
+    private val hand = RaisedHand()
 
     private var sessionJob: Job? = null
     private var outgoingCmds: Channel<String>? = null
@@ -348,6 +370,7 @@ internal class SpaceVoiceController(
                             // Left from the connection before. The hub takes nothing from somebody who isn't in the room yet.
                             while (cmds.tryReceive().isSuccess) Unit
                             sawSelfInRoom = false
+                            hand.connected(synchronized(stateLock) { _activeVoice.value?.handRaised } == true)
                             val joinCmd = JSONObject()
                                 .put("op", "voice_join")
                                 .put("space_id", spaceId)
@@ -388,7 +411,6 @@ internal class SpaceVoiceController(
                                 evictedAfterJoin -> VoiceStageRole.LISTENER
                                 else -> synchronized(stateLock) { _activeVoice.value?.myRole ?: VoiceStageRole.LISTENER }
                             }
-                            val myHandRaised = myEntry?.handRaised ?: false
                             val myMutedByMod = myEntry?.mutedByMod ?: evictedAfterJoin
                             val mustForceMute = evictedAfterJoin || nextRole == VoiceStageRole.LISTENER || myMutedByMod
 
@@ -409,7 +431,7 @@ internal class SpaceVoiceController(
                                 cur.copy(
                                     muted = nextMuted,
                                     myRole = nextRole,
-                                    handRaised = myHandRaised,
+                                    handRaised = myEntry?.handRaised ?: (cur.handRaised && !evictedAfterJoin),
                                     mutedByMod = myMutedByMod,
                                     speakerCount = speakers.size,
                                     listenerCount = listenersCount,
@@ -421,6 +443,8 @@ internal class SpaceVoiceController(
                             } else if (mustForceMute || sfuActive) {
                                 rtc.setMuted(true)
                             }
+
+                            if (hand.wasLost(myEntry)) raiseHand(true)
 
                             if (backAgain && !sfuActive) updateConnectedCount(transportLive = true)
 
@@ -548,7 +572,7 @@ internal class SpaceVoiceController(
                 } catch (e: Throwable) {
                     if (e is VoiceRefused && e.isFinal(wasIn) && sessionGen.get() == gen) {
                         teardownMeshMedia()
-                        updateVoiceState { it.copy(muted = true, myRole = VoiceStageRole.LISTENER, transportLive = false, statusLabel = e.why) }
+                        updateVoiceState { it.copy(muted = true, myRole = VoiceStageRole.LISTENER, handRaised = false, transportLive = false, statusLabel = e.why) }
                         break
                     }
                 }
@@ -584,6 +608,7 @@ internal class SpaceVoiceController(
     }
 
     fun raiseHand(raised: Boolean) {
+        if (!raised) hand.lowered()
         updateVoiceState { it.copy(handRaised = raised) }
         outgoingCmds?.trySend(
             JSONObject()

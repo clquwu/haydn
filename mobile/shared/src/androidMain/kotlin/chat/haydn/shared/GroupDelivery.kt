@@ -53,12 +53,13 @@ internal fun PersistedBetaBundle.copiesToStop(conversationId: String, nowMs: Lon
 /** Archives a chat or group in one step with everything in it that waits to be sent. */
 internal fun PersistedBetaBundle.withArchivedChat(id: String): PersistedBetaBundle {
     val everybodyElse = (smallGroups[id]?.memberAccountIds?.size ?: 0) - 1
+    val inOutbox by lazy { copiesInOutbox() }
     fun stopped(message: BetaMessage): BetaMessage = when {
         !message.isUndelivered -> message
-        message.delivery == BetaDeliveryStatus.SENT_TO_SOME || message.notSentTo.size in 1 until everybodyElse ->
-            message.copy(delivery = BetaDeliveryStatus.SENT_TO_SOME, copiesWaiting = false)
-        else -> message.copy(delivery = BetaDeliveryStatus.QUARANTINED_REVOKED, copiesWaiting = false)
-    }
+        message.delivery == BetaDeliveryStatus.SENT_TO_SOME || message.notSentTo.size in 1 until everybodyElse -> message.copy(delivery = BetaDeliveryStatus.SENT_TO_SOME)
+        else -> message.copy(delivery = BetaDeliveryStatus.QUARANTINED_REVOKED)
+        // A server may have one of those already.
+    }.let { stopped -> if (stopped === message) message else stopped.copy(copiesWaiting = message.notSentTo.any { GroupCopy(it, id, message.eventIdHex) in inOutbox }) }
     val title = appState.conversations.firstOrNull { it.id == id }?.title.orEmpty()
     return copy(
         waitingGroupEvents = waitingGroupEvents.mapValues { (_, events) -> events.filter { it.groupIdHex != id } }.filterValues { it.isNotEmpty() },
@@ -116,7 +117,8 @@ internal fun PersistedBetaBundle.withGroupCopySent(groupIdHex: String, eventIdHe
         val missing = message.notSentTo - account
         message.copy(
             notSentTo = missing,
-            copiesWaiting = missing.isNotEmpty() && groupIdHex !in archivedGroups(),
+            copiesWaiting = if (groupIdHex in archivedGroups()) copiesInOutbox().let { left -> missing.any { GroupCopy(it, groupIdHex, eventIdHex) in left } }
+            else missing.isNotEmpty(),
             delivery = when {
                 missing.isEmpty() -> BetaDeliveryStatus.SENT_TO_RELAY
                 // Its other copies are on their way right now.
@@ -140,30 +142,34 @@ private fun groupMessageIn(eventBytes: ByteArray): Pair<String, String>? {
     return copy.groupId to message.eventIdHex
 }
 
+private data class GroupCopy(val account: String, val groupIdHex: String, val eventIdHex: String)
+
+/** Which copies the outbox still has for whom. Something else that waits there says nothing about a group message. */
+private fun PersistedBetaBundle.copiesInOutbox(): Set<GroupCopy> = conversationMeta.values.flatMapTo(HashSet()) { meta ->
+    outboxDrafts[meta.groupIdHex].orEmpty().filter { it.isWaiting }.mapNotNull { draft ->
+        runCatching { Base64.getDecoder().decode(draft.eventBytesB64) }.getOrNull()?.let(::groupMessageIn)
+            ?.let { (group, message) -> GroupCopy(meta.peerAccountIdHex, group, message) }
+    }
+}
+
 /** Says of every group message that isn't with everybody whether it is still waiting, partly sent or not sent. */
 internal fun PersistedBetaBundle.withSettledGroupMessages(): PersistedBetaBundle {
-    // Which copies the outbox still has for whom. Something else that waits there says nothing about a group message.
-    val inOutbox by lazy {
-        conversationMeta.values.flatMapTo(HashSet()) { meta ->
-            outboxDrafts[meta.groupIdHex].orEmpty().filter { it.status == "queued" || it.status == "prepared" }.mapNotNull { draft ->
-                runCatching { Base64.getDecoder().decode(draft.eventBytesB64) }.getOrNull()?.let(::groupMessageIn)?.let { meta.peerAccountIdHex to it }
-            }
-        }
-    }
-    // One that some got and nothing waits for any more stays as it is.
-    fun isOpen(message: BetaMessage) = message.isUndelivered && message.notSentTo.isNotEmpty() &&
+    val inOutbox by lazy { copiesInOutbox() }
+    val archived = archivedGroups()
+    // One that some got and nothing waits for any more stays as it is. In an archived group, only a copy on its way can change something.
+    fun isOpen(groupId: String, message: BetaMessage) = if (groupId in archived) message.copiesWaiting else message.isUndelivered && message.notSentTo.isNotEmpty() &&
         (message.delivery != BetaDeliveryStatus.SENT_TO_SOME || message.copiesWaiting)
     // Every sync comes by here, and mostly there is nothing to settle.
-    val open = appState.conversations.filter { it.id in smallGroups && it.messages.any(::isOpen) }.map { it.id }
-    if (open.isEmpty()) return this
-    return (open - archivedGroups()).fold(this) { next, groupId ->
+    val open = appState.conversations.filter { chat -> chat.id in smallGroups && chat.messages.any { isOpen(chat.id, it) } }.map { it.id }
+    return open.fold(this) { next, groupId ->
         next.mapGroupMessages(groupId) { message ->
-            if (!isOpen(message)) return@mapGroupMessages message
+            if (!isOpen(groupId, message)) return@mapGroupMessages message
             val others = smallGroups.getValue(groupId).memberAccountIds.size - 1
             val waiting = message.notSentTo.any { account ->
                 waitingGroupEvents[account].orEmpty().any { it.eventIdHex == message.eventIdHex } ||
-                    (account to (groupId to message.eventIdHex)) in inOutbox
+                    GroupCopy(account, groupId, message.eventIdHex) in inOutbox
             }
+            if (groupId in archived) return@mapGroupMessages message.copy(copiesWaiting = waiting)
             message.copy(
                 delivery = when {
                     message.notSentTo.size < others -> BetaDeliveryStatus.SENT_TO_SOME

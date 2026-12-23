@@ -307,31 +307,26 @@ private suspend fun AndroidHaydnBetaController.restoreMessages(subkeys: Recovery
             }
         }
     }
-    val ids = messages.map { it.backupId }.distinct()
+    val visible = messages.without(lists.hidden)
+    val count = visible.distinctBy { it.backupId }.size
     val restored = bundle.appState.conversations.count { it.isReadOnlyArchive }
     commitBundle(
-        bundle.copy(
+        bundle.withRestoredList(lists, messages, missing).copy(
             archiveManifestSlotIdHex = slotId,
-            archiveManifestRevision = manifest?.revision ?: 0L,
-            archivedChunkRefs = manifest?.chunks.orEmpty(),
-            archivedMessageEventIds = ids,
             backupChunkText = chunkText,
             backupChunkBytes = chunkBytes,
             backupCopies = bundle.backupCopies + copies,
-            restoredBackupRevision = lists.completeUpTo,
-            missingBackupChunks = missing,
-            backupUnchecked = lists.unchecked,
             backupSettingAtMs = maxOf(bundle.backupSettingAtMs, manifest?.updatedAtMs ?: 0L),
             appState = bundle.appState.copy(
-                conversations = messages.groupBy { it.conversationId }.entries.fold(bundle.appState.conversations) { chats, (chat, list) ->
+                conversations = visible.groupBy { it.conversationId }.entries.fold(bundle.appState.conversations) { chats, (chat, list) ->
                     chats.withArchived(list.map { it.toMessage(formatTime(it.createdAtMs)) }, chat)
                 },
                 messageBackupEnabled = manifest != null || bundle.appState.messageBackupEnabled,
                 restoringMessages = missing.isNotEmpty(),
                 lastSyncLabel = when {
-                    ids.isEmpty() -> bundle.appState.lastSyncLabel
-                    restored > 0 -> "Restored $restored chats · ${ids.size} messages"
-                    else -> "Restored ${ids.size} messages"
+                    count == 0 -> bundle.appState.lastSyncLabel
+                    restored > 0 -> "Restored $restored chats · $count messages"
+                    else -> "Restored $count messages"
                 },
             ),
         ),

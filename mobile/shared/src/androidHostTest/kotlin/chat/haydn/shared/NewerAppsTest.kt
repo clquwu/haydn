@@ -1,5 +1,6 @@
 package chat.haydn.shared
 
+import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlin.test.Test
@@ -61,6 +62,40 @@ class NewerAppsTest {
         assertTrue(usernameProofEnds(proof("cd", 365), listOf("ab"), nowSecs = 0), "signed by the phone from before the restore")
         assertTrue(usernameProofEnds(proof("ab", 59), listOf("ab"), nowSecs = 0))
         assertTrue(usernameProofEnds("", listOf("ab"), nowSecs = 0))
+    }
+
+    @Test
+    fun aServersAnswerAboutTheUsernameCountsForThatServerOnly() = runBlocking {
+        fun found(name: String, server: String, account: String = "me") = ExactHandleLookup(name, account, "", originOperatorUrl = server)
+        fun has(name: String, server: String) = PublishedHandleBinding(name, server, 5)
+        val renewed = mutableListOf<Pair<String, String>>()
+        var problems = 0
+        /** [old] are the usernames with an old proof, and [signed] those that a phone of this account signed. */
+        suspend fun check(before: List<PublishedHandleBinding>, old: Set<String>, signed: Set<String>, vararg answers: Pair<String, ExactHandleLookup?>): List<PublishedHandleBinding> {
+            renewed.clear()
+            problems = 0
+            return checkUsernames(
+                answers.map { it.first }, before, nowMs = 9,
+                ask = { server -> chosenUsername("me", before.map { it.handle }.toSet(), answers.toMap()[server]) { check(it.handle in signed) } },
+                needsNewProof = { it.handle in old }, renew = { server, name -> renewed += server to name }, onProblem = { problems++ },
+            ).published
+        }
+        val both = listOf(has("ada", "a"), has("ada.b", "b"))
+        assertEquals(both, check(both, setOf("ada"), emptySet(), "a" to found("ada", "a"), "b" to found("ada.b", "b")))
+        assertEquals(listOf("a" to "ada"), renewed, "the other server keeps its own name")
+        assertEquals("ada.b", both.usernameToShow("ada.b"))
+
+        // A made-up one is neither signed nor shown, whatever it says of its proof.
+        for (old in listOf(setOf("evil"), emptySet())) {
+            val left = check(both, old, emptySet(), "a" to found("evil", "a"), "b" to found("ada.b", "b"))
+            assertEquals(both.toSet(), left.toSet())
+            assertEquals(emptyList<Pair<String, String>>() to 1, renewed to problems)
+        }
+        assertEquals(emptyList(), check(emptyList(), setOf("ada"), setOf("ada"), "a" to found("ada", "a", account = "eve")))
+
+        // After a restore, nothing is known here.
+        assertEquals(listOf(PublishedHandleBinding("ada", "a", 9)), check(emptyList(), setOf("ada"), setOf("ada"), "a" to found("ada", "a"), "b" to null))
+        assertEquals(listOf("a" to "ada"), renewed)
     }
 
     @Test

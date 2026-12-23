@@ -26,11 +26,14 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.currentTime
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -240,6 +243,41 @@ class SpaceRetriesTest {
     }
 
     @Test
+    fun aHubThatTakesNothingAnyMoreIsLeft() = runBlocking {
+        localServer().use { hub ->
+            Socket(hub.inetAddress, hub.localPort).use { phone ->
+                val writes = WatchedWrites(stuckAfterMs = 400)
+                val output = writes.to(phone.getOutputStream())
+                output.write(ByteArray(10))
+                assertNull(withTimeoutOrNull(1_000) { writes.awaitStuck() }, "nothing is being written")
+                val writing = async(Dispatchers.IO) { runCatching { while (true) output.write(ByteArray(100_000)) } }
+                withTimeout(10_000) {
+                    writes.awaitStuck()
+                    phone.close()
+                    assertTrue(writing.await().exceptionOrNull() is IOException)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun aRaisedHandIsRaisedAgainOnANewConnection() {
+        val me = SpaceVoiceParticipant("me", "Me", role = VoiceStageRole.LISTENER)
+        val hand = RaisedHand()
+        assertFalse(hand.wasLost(me), "never raised")
+        hand.connected(raised = true)
+        assertFalse(hand.wasLost(null), "not in the room yet")
+        assertFalse(hand.wasLost(me.copy(handRaised = true)), "still the connection before")
+        assertTrue(hand.wasLost(me))
+        assertFalse(hand.wasLost(me), "a moderator lowered it")
+        hand.connected(raised = true)
+        hand.lowered()
+        assertFalse(hand.wasLost(me))
+        hand.connected(raised = true)
+        assertFalse(hand.wasLost(me.copy(role = VoiceStageRole.SPEAKER)), "may speak now")
+    }
+
+    @Test
     fun whoeverIsKickedFromAVoiceChannelDoesNotTryAgain() {
         assertTrue(VoiceRefused(VOICE_NOT_LET_IN, fromHub = true).isFinal(wasIn = true))
         assertFalse(VoiceRefused(VOICE_NOT_LET_IN).isFinal(wasIn = true), "perhaps only the network")
@@ -393,10 +431,11 @@ class SpaceRetriesTest {
         val old = listOf(SpaceMessageInfo(1, "s", "general", "e", "a", "Ana", body = "Hi"))
         var loads = 0
         /** Null is an answer from another hub than the messages here are from. */
+        var changes = 0
         suspend fun answers(vararg pages: List<SpaceMessageInfo>?): Int {
             val left = ArrayDeque(pages.toList())
             loads = 0
-            return loadOlder(ask = { left.removeFirst() }, reload = { loads++ }, add = { it.size })
+            return loadOlder(ask = { left.removeFirst() }, reload = { loads++ }, add = { if (changes-- > 0) null else it.size })
         }
         assertEquals(listOf(1, 0), listOf(answers(old), loads))
         assertEquals(listOf(0, 0), listOf(answers(emptyList()), loads))
@@ -404,6 +443,24 @@ class SpaceRetriesTest {
         assertEquals(listOf(1, 1), listOf(answers(null, old), loads))
         assertEquals(listOf(0, 1), listOf(answers(null, emptyList()), loads))
         assertFailsWith<IOException> { answers(null, null) }
+        // Others became the oldest ones here in between, so nothing was added.
+        changes = 1
+        assertEquals(1, answers(old, old))
+        changes = 2
+        assertFailsWith<IOException> { answers(old, old) }
+    }
+
+    @Test
+    fun aBusyChannelIsAskedForAgainWithoutHoldingUpAnything() = runTest {
+        val lock = Mutex()
+        var asked = 0
+        suspend fun load(changes: Int) {
+            asked = 0
+            askUntilTaken(ask = { assertFalse(lock.isLocked, "a slow hub would hold up every message"); ++asked }) { lock.withLock { it > changes } }
+        }
+        load(changes = 5)
+        assertEquals(6, asked)
+        assertFailsWith<IOException> { load(changes = 1_000) }
     }
 
     @Test

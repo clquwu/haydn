@@ -19,6 +19,8 @@ internal class SpaceSheetRequest(
     val invite: ParsedSpaceInvite? = null,
     val channelId: String? = null,
     val messageId: String? = null,
+    /** Of the link that opened this. It waits until this is closed, because turning the phone closes it too. */
+    val linkId: Long? = null,
 )
 
 @Composable
@@ -29,8 +31,9 @@ internal fun SpacesScreenHost(
     onChats: () -> Unit,
     onYou: () -> Unit,
     onShare: (String) -> Unit,
-    pendingSpaceInvite: ParsedSpaceInvite? = null,
-    onConsumePendingSpaceInvite: () -> Unit = {},
+    freeMicrophone: suspend () -> Unit,
+    spaceInvite: Pair<Long, ParsedSpaceInvite>?,
+    onConsumeSpaceInvite: (Long) -> Unit,
 ) {
     val scope = rememberCoroutineScope()
     val lifecycle = LocalLifecycleOwner.current.lifecycle
@@ -83,7 +86,7 @@ internal fun SpacesScreenHost(
         sheet = SpaceSheetRequest(SpaceSheet.Message, channelId = cid, messageId = id)
     }
     var voiceJoinError by remember(sid) { mutableStateOf<String?>(null) }
-    val joinVoice = rememberVoiceJoin(controller, space) { voiceJoinError = it }
+    val joinVoice = rememberVoiceJoin(controller, space, freeMicrophone) { voiceJoinError = it }
 
     // A search shows only what matches, so what comes meanwhile stays unread until the channel itself is on the screen again.
     val reading = visible && feed.query.isBlank()
@@ -148,19 +151,21 @@ internal fun SpacesScreenHost(
     key(request, sid) {
         val action = rememberEditorAction()
         // Let an already confirmed operation finish before replacing its editor.
-        LaunchedEffect(pendingSpaceInvite, action.busy) {
-            if (pendingSpaceInvite != null && !action.busy) {
-                sheet = SpaceSheetRequest(SpaceSheet.Join, pendingSpaceInvite)
-                onConsumePendingSpaceInvite()
-            }
+        LaunchedEffect(spaceInvite?.first, action.busy) {
+            val (id, invite) = spaceInvite ?: return@LaunchedEffect
+            if (!action.busy && request?.linkId != id) sheet = SpaceSheetRequest(SpaceSheet.Join, invite, linkId = id)
+        }
+        fun replaceSheet(next: SpaceSheetRequest?) {
+            request?.linkId?.let(onConsumeSpaceInvite)
+            sheet = next
         }
         val scoped = request?.page in setOf(SpaceSheet.Message, SpaceSheet.Pinned, SpaceSheet.Vault)
         if ((scoped && request?.channelId != cid) || (request?.page == SpaceSheet.Pinned && !hosted)) {
             LaunchedEffect(request) { sheet = null }
         } else if (request != null) {
             SpacesSheet(request, space, appState, controller, hub, onShare, action, feed, roster,
-                navigate = { page -> sheet = page?.let { SpaceSheetRequest(it) } },
-                joined = { selected = it.id; sheet = null })
+                navigate = { page -> replaceSheet(page?.let { SpaceSheetRequest(it) }) },
+                joined = { selected = it.id; replaceSheet(null) })
         }
     }
 }

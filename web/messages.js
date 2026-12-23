@@ -8,6 +8,27 @@ const bytes = (text) => utf8.encode(text).length;
 export const tooLong = (text, group) =>
   bytes(text) > 28 * 1024 || bytes(JSON.stringify(text)) > (group ? 7_700 : 32_000);
 
+/** Why something didn't work, shown in the chat that it was about. That one may not be open any more by then. */
+export class Problems {
+  #waiting = new Map();
+  #open = null;
+  #write;
+
+  constructor(write) { this.#write = write; }
+
+  /** Another chat is on the screen now, or none. */
+  open(chat) {
+    this.#open = chat;
+    this.#write(this.#waiting.get(chat) ?? '');
+    this.#waiting.delete(chat);
+  }
+
+  say(chat, problem) {
+    if (chat === this.#open) this.#write(problem);
+    else this.#waiting.set(chat, problem);
+  }
+}
+
 export class Outbox {
   /**
    * id -> {chat, text, at, tried, state}, where state is `waiting`, `failed` or `sent`. `sending` is true during a request,

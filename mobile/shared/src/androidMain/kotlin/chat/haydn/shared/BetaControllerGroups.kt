@@ -100,6 +100,11 @@ internal suspend fun AndroidHaydnBetaController.createSmallGroupInternal(
             reload = { runCatching { reloadState() }.onFailure { throw NotDoneException(HaydnErrorCopy.GROUP_UNKNOWN) } },
             isSaved = { groupIdHex in bundle.smallGroups },
         )
+        // The screen shows it next. After reading the disk again, that would still be the chat before it.
+        if (bundle.appState.activeConversationId != groupIdHex) {
+            bundle = bundle.withOpenChat(groupIdHex)
+            publishUiState()
+        }
 
         // Fan out authenticated GroupSync("create") over each member's verified Coppice PQ 1:1 channel!
         deliverInBackground(allAccounts - meAcct)
@@ -292,6 +297,8 @@ internal suspend fun AndroidHaydnBetaController.handleIncomingGroupSync(
     senderDisplayName: String,
     syncEvent: EventKind.GroupSync,
     createdAtMs: Long,
+    /** When a message that arrived earlier disappears. */
+    knownDeadlineMs: Long? = null,
     /** Changes that have to be saved together with a new message. */
     alongside: (PersistedBetaBundle) -> PersistedBetaBundle = { it },
 ) {
@@ -338,7 +345,7 @@ internal suspend fun AndroidHaydnBetaController.handleIncomingGroupSync(
         "message", "call", "call_join" -> {
             val group = bundle.smallGroups[gid]
             if (group == null) {
-                if (syncEvent.action == "message") keepEarlyGroupEvent(senderAccountIdHex, senderDisplayName, syncEvent, createdAtMs)
+                if (syncEvent.action == "message") keepEarlyGroupEvent(senderAccountIdHex, senderDisplayName, syncEvent, createdAtMs, alongside)
                 return
             }
             if (senderAccountIdHex !in group.memberAccountIds) return
@@ -348,7 +355,7 @@ internal suspend fun AndroidHaydnBetaController.handleIncomingGroupSync(
             val senderLabel = group.memberDisplayNames[senderAccountIdHex] ?: senderDisplayName
             val nowMs = PlatformCrypto.nowEpochMillis()
             val safeTs = messageTime(innerEvent.createdAtMs, nowMs)
-            val expiresAt = DisappearingMessages.localDeadline(innerEvent, nowMs)
+            val expiresAt = DisappearingMessages.localDeadline(innerEvent, nowMs, knownDeadlineMs)
             if (expiresAt != null && expiresAt <= nowMs) return
             // Goes through every loaded message, and most of what a call sends doesn't need it.
             val known by lazy { GroupMessages(group, meAcct, hydratedOlderMessages[gid].orEmpty() + groupConvo.messages) }

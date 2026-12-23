@@ -232,13 +232,15 @@ object RecoveryBackupCrypto {
             ),
         )
         val sizes = payload.contacts.map { json.encodeToString(it).encodeToByteArray().size + 1 }
+        // Room for any number, so that the next revision leaves out the same contacts as this one.
+        fun sizeOf(head: RecoveryDirectoryPayload) = json.encodeToString(head.copy(revision = Long.MAX_VALUE)).encodeToByteArray().size
         val empty = payload.copy(contacts = emptyList())
         val pages = mutableListOf<RecoveryDirectoryPayload>()
         var next = 0
         while (pages.isEmpty() || (next < order.size && pages.size < maxPages)) {
             val head = if (pages.isEmpty()) empty.copy(pages = maxPages)
-                else RecoveryDirectoryPayload(revision = payload.revision, updatedAtMs = payload.updatedAtMs)
-            var room = (if (pages.isEmpty()) DIRECTORY_BUCKET_BYTES else DIRECTORY_FURTHER_BUCKET_BYTES) - 4 - json.encodeToString(head).encodeToByteArray().size
+                else RecoveryDirectoryPayload(revision = payload.revision, updatedAtMs = payload.updatedAtMs, writer = payload.writer)
+            var room = (if (pages.isEmpty()) DIRECTORY_BUCKET_BYTES else DIRECTORY_FURTHER_BUCKET_BYTES) - 4 - sizeOf(head)
             val first = next
             while (next < order.size && sizes[order[next]] <= room) room -= sizes[order[next++]]
             pages += head.copy(contacts = order.subList(first, next).sorted().map { payload.contacts[it] })
@@ -352,7 +354,9 @@ object RecoveryBackupCrypto {
     ): ByteArray {
         require(archiveKey.size == 32) { "Archive key must be 32 bytes" }
         require(manifest.revision >= 1L) { "Archive manifest revision must be >= 1" }
-        val raw = json.encodeToString(manifest).encodeToByteArray()
+        // The chunks go first. Of what was hidden, the newest that still fit.
+        val room = ARCHIVE_MANIFEST_BUCKET_BYTES - 4 - json.encodeToString(manifest.copy(hidden = emptyList())).encodeToByteArray().size
+        val raw = json.encodeToString(manifest.copy(hidden = manifest.hidden.asReversed().fitting(room).asReversed())).encodeToByteArray()
         val padded = padToFixedBucket(raw, ARCHIVE_MANIFEST_BUCKET_BYTES)
         try {
             return PlatformCrypto.aes256GcmEncrypt(
@@ -518,4 +522,9 @@ data class ArchiveManifestPayload(
     val complete: Boolean = false,
     /** Up to which list everything is in this one, if it isn't [complete]. */
     @EncodeDefault(EncodeDefault.Mode.NEVER) val completeUpTo: Long = 0L,
+    /** As in [RecoveryDirectoryPayload]: which install wrote it, and the newest list from each one that is part of it. */
+    val writer: String = "",
+    val seen: Map<String, Long> = emptyMap(),
+    /** Messages that the user hid. In the list of another phone, they can still be in some chunk. */
+    val hidden: List<String> = emptyList(),
 )

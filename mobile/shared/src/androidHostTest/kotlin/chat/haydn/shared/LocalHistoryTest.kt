@@ -189,8 +189,8 @@ class LocalHistoryTest {
         fun kept(second: BetaMessage) = splitForHistory(listOf(all[0], second) + all.drop(2), room = 10).kept.map { it.eventIdHex }
         val stopped = all[1].copy(delivery = BetaDeliveryStatus.QUARANTINED_REVOKED)
         assertEquals(listOf("m2", "m9"), kept(all[1].copy(delivery = BetaDeliveryStatus.QUEUED_OFFLINE)))
-        assertEquals(listOf("m2", "m9"), kept(stopped.copy(notSentTo = listOf("bob"))))
-        assertEquals(listOf("m9"), kept(stopped), "nothing changes any more in a stopped chat")
+        assertEquals(listOf("m2", "m9"), kept(stopped.copy(notSentTo = listOf("bob"), copiesWaiting = true)))
+        assertEquals(listOf("m9"), kept(stopped.copy(notSentTo = listOf("bob"))), "nothing changes any more in a stopped chat")
     }
 
     @Test
@@ -292,8 +292,11 @@ class LocalHistoryTest {
         val chats = listOf("a", "b").map { BetaConversation(it, it, it, it, isLocalCoppiceBacked = it == "a") }
         val open = PersistedBetaBundle(appState = HaydnAppState(conversations = chats)).withOpenChat("a")
         assertTrue(open.appState.activeConversationId == "a" && open.appState.realCoppiceEncryptionActive)
-        assertEquals(open, open.withOpenChat("a"), "so nothing is saved")
+        assertEquals(open, open.withOpenChat("a"), "nothing to write")
         assertTrue(!open.withOpenChat("b").appState.realCoppiceEncryptionActive)
+        // The disk still has the chat before it.
+        assertEquals(open, open.withOpenChat("b").stillOpen("a"))
+        for (none in listOf(null, "gone")) assertEquals(open, open.stillOpen(none))
     }
 
     @Test

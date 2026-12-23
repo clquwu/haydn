@@ -60,6 +60,7 @@ class AppUpdates(
     private val installed = app.packageManager.getPackageInfo(app.packageName, 0).longVersionCode
     private val saved = app.getSharedPreferences("haydn_updates", Context.MODE_PRIVATE)
     private val working = Mutex()
+    private val daily = DailyCheck()
     /** The user let a spare server see their address. That counts for the update it told about too, until the next day. */
     private var spareMayInstall = false
     private val _state = MutableStateFlow(AppUpdateState(checkedAtMs = saved.getLong(CHECKED, 0)))
@@ -77,10 +78,9 @@ class AppUpdates(
             withContext(Dispatchers.IO) {
                 known().also { if (it == null) folder().deleteRecursively() }
             }?.let(::show)
-            val age = System.currentTimeMillis() - saved.getLong(CHECKED, 0)
-            if (age in 0..DAY_MS) return
+            if (!daily.isDue(saved.getLong(CHECKED, 0))) return
             spareMayInstall = false
-            runCatching { check() }.onFailure { if (it is CancellationException) throw it }
+            runCatching { check() }.onFailure { if (it is CancellationException) throw it else daily.failed() }
         } finally {
             working.unlock()
         }
@@ -211,14 +211,15 @@ class AppUpdates(
                 when (intent.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE)) {
                     PackageInstaller.STATUS_PENDING_USER_ACTION -> {
                         @Suppress("DEPRECATION")
-                        val question = intent.getParcelableExtra<Intent>(Intent.EXTRA_INTENT) ?: return
-                        app.startActivity(question.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-                        return
+                        val question = intent.getParcelableExtra<Intent>(Intent.EXTRA_INTENT)
+                        if (question != null && runCatching { app.startActivity(question.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }.isSuccess) return
+                        runCatching { app.packageManager.packageInstaller.abandonSession(session) }
+                        _state.value = _state.value.copy(error = NOT_INSTALLED)
                     }
                     PackageInstaller.STATUS_SUCCESS, PackageInstaller.STATUS_FAILURE_ABORTED -> Unit
                     PackageInstaller.STATUS_FAILURE_STORAGE ->
                         _state.value = _state.value.copy(error = "There isn’t enough free space for the update.")
-                    else -> _state.value = _state.value.copy(error = "Android couldn’t install the update.")
+                    else -> _state.value = _state.value.copy(error = NOT_INSTALLED)
                 }
                 app.unregisterReceiver(this)
             }
@@ -281,12 +282,24 @@ class AppUpdates(
 
     private companion object {
         const val NOT_CHECKED = "Couldn’t check for updates. Try again later."
+        const val NOT_INSTALLED = "Android couldn’t install the update."
         const val DAY_MS = 24 * 3_600_000L
         const val RELEASE = "release"
         const val CHECKED = "checked_at_ms"
         const val SEED = "seed"
         const val LATER = "later_until_ms"
         const val LATER_VERSION = "later_version"
+    }
+}
+
+/** Opening the app again and again must not ask all servers each time while none of them can answer. */
+internal class DailyCheck(private val nowMs: () -> Long = System::currentTimeMillis) {
+    private var failedAtMs = 0L
+
+    fun isDue(checkedAtMs: Long): Boolean = nowMs() - checkedAtMs !in 0..24 * 3_600_000L && nowMs() - failedAtMs !in 0..15 * 60_000L
+
+    fun failed() {
+        failedAtMs = nowMs()
     }
 }
 

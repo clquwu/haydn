@@ -24,6 +24,8 @@ Already covered on two phones: setup, invites, text, reply, reaction, offline se
 - [x] GIFs: search, favorites and sending
 - [ ] GIFs: from the phone and from the keyboard (S for media)
 - [ ] A JPEG with a name that ends in `.gif` arrives as a photo (U)
+- [ ] Open a chat, leave the app and let Android end it, come back: that chat or the inbox, never another chat (U)
+- [ ] Open an invite, change the hello and turn the phone: both are still there. After the app locks, only the invite is (U)
 - [ ] Turning the phone while a GIF is being sent: it is sent once. Scrolling past the first GIFs with a real provider key (N)
 - [ ] Turning the phone while the photo or file picker is open: the chosen file is offered in the same chat, also after unlocking Haydn (N)
 - [ ] Several GIFs of 4000 × 4000 pixels in one chat: they stand still, and the app stays open (N)
@@ -77,6 +79,9 @@ Already covered on two phones: setup, invites, text, reply, reaction, offline se
 - [ ] A restore that is cut off (app killed) while one of two servers is down (U)
 - [ ] One account on two phones that take turns adding contacts: a third phone then restores the contacts of both (U)
 - [ ] A restore with one of two servers off, then a second restore with both on: no contact is missing (U)
+- [ ] One account on two phones and two servers: each phone writes while it reaches only one of them. After a restore and a backup with both, all messages come back from either server, and hidden ones don't (U)
+- [ ] Restore an account that has a username: it appears again and is renewed (N)
+- [ ] Change the username while one of two servers is down, then bring it back: the new name stays (U)
 - [ ] Paste an invite and a greeting into the new account form, then restore instead: no request goes out. An invite opened from a link comes up after the restore (N)
 - [ ] Update a very old test version whose saved state still has the old format (N)
 - [x] Notifications and background sync while the app is closed
@@ -139,6 +144,8 @@ Not in the first version, so none of this holds up the launch.
 - [ ] Copied messages stay the same, and a new owner takes over on every hub (S)
 - [ ] Large voice rooms through the LiveKit sidecar (S for tokens only). The app has no client for it yet, so `voice` stays off on the servers: with it on, no voice channel there has any sound
 - [ ] Kicked or banned while in a voice channel: the phone leaves it at the next reconnect, and the microphone notification goes away
+- [ ] In a voice channel, the microphone button of a chat only says to leave the channel first (N)
+- [ ] A raised hand is up again after the network was gone for a moment (U)
 - [ ] A voice note whose sending fails after the chat was closed or the app locked is still there to try again
 - [ ] Publishing Space records to Quilibrium. Never sent: this needs your approval first (S for the encoding)
 

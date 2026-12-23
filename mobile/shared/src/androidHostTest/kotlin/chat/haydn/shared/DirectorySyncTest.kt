@@ -678,6 +678,83 @@ class DirectorySyncTest {
         assertTrue(restored().sync(force = true), "the user asked for it")
     }
 
+    /** A lost a page, and nobody knows whether B has it. */
+    @Test
+    fun newContactsAreBackedUpWhileAPageCannotBeFound() {
+        val chats = (1..400).map { chat(it) }
+        val page = RecoveryBackupCrypto.directoryPageSlotId(key, 1)
+        for (byHand in listOf(true, false)) {
+            servers.values.forEach { it.slots.clear(); it.up = true }
+            val old = Phone(A, B)
+            old.knows(chats)
+            old.sync()
+            a.slots -= page
+            b.up = false
+            val new = Phone(A, B)
+            new.restore()
+            new.knows(new.bundle.appState.conversations + chat(401))
+            if (!byHand) {
+                assertFailsWith<IOException> { new.sync(force = false) }
+                assertFalse("Ada 401" in names(new), "the server may still be repaired")
+                new.memory.directoryRetryAtMs.clear()
+                new.commitBundle(new.bundle.copy(directoryLostSinceMs = new.bundle.directoryLostSinceMs - 25 * 3_600_000L))
+            }
+            assertTrue(new.sync(force = byHand))
+            assertTrue("Ada 401" in names(Phone(A)))
+
+            b.up = true
+            new.memory.directoryRetryAtMs.clear()
+            repeat(2) { new.sync(force = false) }
+            for (server in listOf(A, B)) assertEquals((1..401).map { "Ada $it" }.toSet(), names(Phone(server)), "$byHand")
+        }
+    }
+
+    /** The list on A waits for a lost page. B is new and empty. */
+    @Test
+    fun anotherServerGetsTheNewContactsMeanwhile() {
+        val old = Phone(A)
+        old.knows((1..400).map { chat(it) })
+        old.sync()
+        val head = RecoveryBackupCrypto.directoryPageSlotId(key, 0)
+        val before = a.slots.getValue(head)
+        a.slots -= RecoveryBackupCrypto.directoryPageSlotId(key, 1)
+        val new = Phone(A, B)
+        new.restore()
+        new.knows(new.bundle.appState.conversations + chat(401))
+        assertTrue(new.sync(force = false))
+        assertTrue("Ada 401" in names(Phone(B)))
+        assertEquals(before, a.slots[head])
+        assertTrue(new.bundle.directoryLostSinceMs > 0L, "the day goes on")
+    }
+
+    /** Two phones wrote at the same moment, and one of them never got to its first page. */
+    @Test
+    fun pagesOfTwoPhonesAreNotMixed() {
+        fun pages(writer: String, revision: Long, name: String) = RecoveryBackupCrypto.splitDirectory(
+            RecoveryDirectoryPayload(revision = revision, updatedAtMs = 7, writer = writer,
+                contacts = (1..400).map { RecoveryContactEntry(chat(it).id, "bb".repeat(32), "$name $it", createdAtMs = it.toLong()) }),
+        )
+        fun store(page: Int, payload: RecoveryDirectoryPayload) {
+            val slot = RecoveryBackupCrypto.directoryPageSlotId(key, page)
+            a.slots[slot] = payload.revision to RecoveryBackupCrypto.sealDirectory(key, account, slot, payload,
+                if (page == 0) RecoveryBackupCrypto.DIRECTORY_BUCKET_BYTES else RecoveryBackupCrypto.DIRECTORY_FURTHER_BUCKET_BYTES)
+        }
+        pages("one", 5, "Ada").forEachIndexed(::store)
+        assertFalse(Phone(A).read().lost)
+        store(1, pages("two", 6, "Bob")[1])
+        assertTrue(Phone(A).read().lost)
+    }
+
+    @Test
+    fun theNumberOfAListDoesNotDecideWhoFits() {
+        fun fits(contacts: Int, title: Int, revision: Long) = RecoveryBackupCrypto.splitDirectory(
+            RecoveryDirectoryPayload(revision = revision, updatedAtMs = 7, contacts = List(contacts) { RecoveryContactEntry("$it".padStart(64, '0'), "", "x".repeat(title), createdAtMs = 1) }),
+            maxPages = 1,
+        ).single().contacts.size
+        // One of these lengths ends right at the edge of the page.
+        for (title in 0..200) assertEquals(fits(100, title, 0), fits(100, title, 1_000_000_000), "$title")
+    }
+
     @Test
     fun aServerThatWentBackToAnOlderListGetsTheNewOneAgain() {
         val phone = Phone(A)

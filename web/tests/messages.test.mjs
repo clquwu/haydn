@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { arrange } from '../arrange.js';
-import { Keeper, Outbox, Sender, dropExpired, tooLong, watch } from '../messages.js';
+import { Keeper, Outbox, Problems, Sender, dropExpired, tooLong, watch } from '../messages.js';
 
 const chat = (id, ...messages) => ({ id, messages: messages.map((m) => (typeof m === 'string' ? { id: m } : m)) });
 
@@ -21,6 +21,22 @@ test('a message is sent again until the phone answers, even if it never shows up
   assert.equal(outbox.of('a').length, 1);
   outbox.update([chat('a', 'newer')], ['a', 'b']);
   assert.equal(outbox.of('a').length, 0);
+});
+
+test('a problem is only shown in the chat it belongs to', () => {
+  let shown = '';
+  const problems = new Problems((text) => { shown = text; });
+  problems.open('a');
+  problems.say('a', 'not saved');
+  assert.equal(shown, 'not saved');
+  problems.open('b');
+  problems.say('a', 'not deleted');
+  assert.equal(shown, '');
+  problems.open('a');
+  assert.equal(shown, 'not deleted');
+  problems.open(null);
+  problems.open('a');
+  assert.equal(shown, '', 'said once');
 });
 
 test('a refused message waits for the person', () => {

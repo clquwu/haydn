@@ -31,5 +31,5 @@ fun attachmentDisplayName(displayName: String?, mimeType: String): String {
 internal fun String.shortFileName(): String {
     if (length <= 80) return this
     val ending = substringAfterLast('.', "").takeIf { it.length in 1..10 }?.let { ".$it" }.orEmpty()
-    return take(80 - ending.length).dropLastWhile { it.isHighSurrogate() } + ending
+    return take(80 - ending.length).dropLastWhile { it.isHighSurrogate() || it == '.' } + ending
 }

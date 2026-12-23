@@ -59,7 +59,7 @@ internal suspend fun AndroidHaydnBetaController.reconcilePendingHandlePublicatio
                 },
                 register = { name ->
                     // Never fan out a retry to new relays or ones that already confirmed.
-                    check(op in registerHandle(relayClientFor(listOf(op), through = bundle.appState.relayUrls), entry.handle, name))
+                    check(op in registerHandle(listOf(op), entry.handle, name))
                 },
             )
         }.getOrDefault(PendingHandlePublication.Outcome.WAITING)
@@ -176,7 +176,9 @@ internal suspend fun AndroidHaydnBetaController.drainPendingHandleRemovalsIntern
     var anyPostErr = false
     for (op in relevantOperators) {
         val probe = runCatching {
-            relayClient().fetchOwnHandleOnOperator(app.meAccountIdHex, op, proofSigner("GET", targetRoute))
+            // Everything goes, whoever chose it.
+            if (requeueDiscoveredAsRemoval) relayClient().fetchOwnHandleOnOperator(app.meAccountIdHex, op, proofSigner("GET", targetRoute))
+            else ownUsernameOn(op)
         }
         if (probe.isFailure) {
             anyPostErr = true
@@ -188,10 +190,8 @@ internal suspend fun AndroidHaydnBetaController.drainPendingHandleRemovalsIntern
                 val existingTs = bundle.publishedHandleBindings
                     .firstOrNull { it.handle == found.handle && it.originOperatorUrl == op }
                     ?.publishedAtMs ?: nowMs
-                nextPublished += PublishedHandleBinding(found.handle, op, existingTs)
-                if (requeueDiscoveredAsRemoval && bundle.pendingHandlePublications.isEmpty()) {
-                    extraRemovals += PendingHandleRemoval(found.handle, op, nowMs)
-                }
+                if (requeueDiscoveredAsRemoval) extraRemovals += PendingHandleRemoval(found.handle, op, nowMs)
+                else nextPublished += PublishedHandleBinding(found.handle, op, existingTs)
             }
         }
     }
@@ -204,7 +204,7 @@ internal suspend fun AndroidHaydnBetaController.drainPendingHandleRemovalsIntern
         bundle.pendingHandlePublications.isEmpty() &&
         relevantOperators.all { it in verifiedOps }
     val nextReconciled = verifiedOps.filter { it in app.relayUrls }
-    val nextHandleName = dedupPublished.firstOrNull()?.handle
+    val nextHandleName = dedupPublished.usernameToShow(app.meHandle)
         ?: bundle.pendingHandlePublications.firstOrNull()?.handle
         ?: if (allVerified) "" else bundle.appState.meHandle
     commitBundle(
@@ -275,7 +275,8 @@ internal suspend fun requireKeyInBackup(bundle: () -> PersistedBetaBundle, sync:
     if (bundle().usernameKeyNotInBackup) throw IOException("No server has a backup of the username's key yet")
 }
 
-internal suspend fun AndroidHaydnBetaController.registerHandle(relay: HttpRelayClient, handle: String, displayName: String): List<String> {
+/** Only on [servers], because another one may know this account by another name, which this would replace. */
+internal suspend fun AndroidHaydnBetaController.registerHandle(servers: List<String>, handle: String, displayName: String): List<String> {
     val (_, pubHex) = ensureSealedIntroKeypair()
     requireKeyInBackup({ bundle }) { syncRecoveryDirectoryLocked(force = false) }
     val nowSecs = PlatformCrypto.nowEpochMillis() / 1000L
@@ -294,7 +295,87 @@ internal suspend fun AndroidHaydnBetaController.registerHandle(relay: HttpRelayC
         .put("sealed_intro_proof_json", pkProof.toString())
         .toString()
         .toByteArray(Charsets.UTF_8)
-    return relay.registerExactHandle(handle, body, proofSigner("PUT", "/v1/handles/$handle", body))
+    return relayClientFor(servers, through = bundle.appState.relayUrls).registerExactHandle(handle, body, proofSigner("PUT", "/v1/handles/$handle", body))
+}
+
+/** What [server] has as this account's username, see [chosenUsername]. */
+internal suspend fun AndroidHaydnBetaController.ownUsernameOn(server: String): ExactHandleLookup? {
+    val me = bundle.appState.meAccountIdHex
+    val chosen = (bundle.publishedHandleBindings.map { it.handle } + bundle.pendingHandlePublications.map { it.handle }).toSet()
+    val found = relayClient().fetchOwnHandleOnOperator(me, server, proofSigner("GET", "/v1/handles/account/$me"))
+    return chosenUsername(me, chosen, found) { signedUsername(it) }
+}
+
+/**
+ * [found], if it is a username that the user [chose][chosen] here, or one that a phone of this account signed. Otherwise a
+ * server could make one up, and this phone would show it and sign it.
+ */
+internal suspend fun chosenUsername(
+    me: String,
+    chosen: Set<String>,
+    found: ExactHandleLookup?,
+    checkSignature: suspend (ExactHandleLookup) -> Unit,
+): ExactHandleLookup? {
+    if (found == null || found.accountId != me) return null
+    if (found.handle !in chosen) checkSignature(found)
+    return found
+}
+
+/** Throws if no phone of this account signed the username. It may have been one that is gone, a long time ago. */
+private suspend fun AndroidHaydnBetaController.signedUsername(found: ExactHandleLookup) {
+    val me = bundle.appState.meAccountIdHex
+    val proof = JSONObject(found.sealedIntroProofJson)
+    val revision = proof.getInt("statement_revision")
+    fun signedUnder() = bundle.myHistory.takeIf { it.accountIdHex == me }?.statements?.getOrNull(revision - 1)
+    // After a restore it isn't known yet.
+    val statement = signedUnder() ?: keepOwnHistory().let { signedUnder() } ?: throw IOException("This account's earlier phones aren't known yet")
+    requireDeviceSignature(
+        accountIdHex = me,
+        statementJson = statement,
+        document = proof,
+        groupHex = PlatformCrypto.sha256("haydn.handle.pubkey.group.v1|${found.handle}".toByteArray(Charsets.UTF_8)).toHexLower(),
+        scopeLabel = "haydn.handle.pubkey.v1",
+        transcriptBytes = "haydn.handle.pubkey.v1|${found.handle}|$me|${found.sealedIntroPubkeyHex.lowercase()}".toByteArray(Charsets.UTF_8),
+    )
+}
+
+/** Servers can have different ones, for example after a change that one of them missed. Then the [current] one stays. */
+internal fun List<PublishedHandleBinding>.usernameToShow(current: String): String? = (firstOrNull { it.handle == current } ?: firstOrNull())?.handle
+
+/** What each of the [servers] has as this account's username. */
+internal class UsernameCheck(val published: List<PublishedHandleBinding>, val answered: Set<String>)
+
+/** A server's answer only ever counts for that server, and [renew] gets the one that needs it. */
+internal suspend fun checkUsernames(
+    servers: List<String>,
+    before: List<PublishedHandleBinding>,
+    nowMs: Long,
+    ask: suspend (server: String) -> ExactHandleLookup?,
+    needsNewProof: (ExactHandleLookup) -> Boolean,
+    renew: suspend (server: String, username: String) -> Unit,
+    onProblem: () -> Unit,
+): UsernameCheck {
+    val published = before.filterNot { it.originOperatorUrl in servers }.toMutableList()
+    val answered = mutableSetOf<String>()
+    for (server in servers) {
+        val here = before.filter { it.originOperatorUrl == server }
+        val asked = runCatching { ask(server) }.onFailure {
+            if (it is kotlinx.coroutines.CancellationException) throw it
+            onProblem()
+            published += here
+        }
+        if (asked.isFailure) continue
+        answered += server
+        val found = asked.getOrNull() ?: continue
+        // Also after a restore from a contact list without the key. A new one is kept even if this fails:
+        // the server may have it, and requests for it may already be there.
+        if (needsNewProof(found)) runCatching { renew(server, found.handle) }.onFailure {
+            if (it is kotlinx.coroutines.CancellationException) throw it
+            onProblem()
+        }
+        published += PublishedHandleBinding(found.handle, server, here.firstOrNull { it.handle == found.handle }?.publishedAtMs ?: nowMs)
+    }
+    return UsernameCheck(published.distinctBy { it.handle to it.originOperatorUrl }, answered)
 }
 
 /** Nobody can send a request to a username whose key was signed by a phone that isn't this one any more, or long ago. */
@@ -316,7 +397,7 @@ internal fun usernameProofEnds(proofJson: String, devices: List<String>, nowSecs
 internal suspend fun AndroidHaydnBetaController.publishQueuedHandleInternal(clean: String) {
     val app = bundle.appState
     val nowMs = PlatformCrypto.nowEpochMillis()
-    val confirmedOrigins = registerHandle(relayClient(), clean, app.meName)
+    val confirmedOrigins = registerHandle(app.relayUrls, clean, app.meName)
     val confirmedSet = confirmedOrigins.toSet()
     val newBindings = confirmedOrigins.map { op ->
         PublishedHandleBinding(handle = clean, originOperatorUrl = op, publishedAtMs = nowMs)

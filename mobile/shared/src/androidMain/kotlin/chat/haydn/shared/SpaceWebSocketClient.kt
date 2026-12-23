@@ -2,10 +2,10 @@ package chat.haydn.shared
 
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -15,6 +15,7 @@ import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
 import java.io.EOFException
+import java.io.FilterOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
@@ -26,6 +27,7 @@ import java.net.URL
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.Base64
+import java.util.concurrent.atomic.AtomicLong
 import javax.net.ssl.HttpsURLConnection
 import javax.net.ssl.SNIHostName
 import javax.net.ssl.SSLSocket
@@ -38,6 +40,26 @@ internal data class SpaceVoiceSignalFrame(
     val kind: String,
     val payload: String,
 )
+
+/** A write waits for as long as the other side takes nothing, and only closing the connection ends it. This says when that is due. */
+internal class WatchedWrites(private val stuckAfterMs: Long = 30_000L) {
+    /** When the write that is going on began, or 0. */
+    private val since = AtomicLong()
+
+    fun to(output: OutputStream): OutputStream = object : FilterOutputStream(output) {
+        override fun write(bytes: ByteArray, offset: Int, length: Int) {
+            since.set(System.nanoTime())
+            try { out.write(bytes, offset, length) } finally { since.set(0) }
+        }
+    }
+
+    suspend fun awaitStuck() {
+        do {
+            delay(stuckAfterMs / 4)
+            val began = since.get()
+        } while (began == 0L || System.nanoTime() - began < stuckAfterMs * 1_000_000)
+    }
+}
 
 /**
  * Zero-dependency, fail-closed RFC 6455 foreground WebSocket client for `haydn-space-node` (`/v1/streams`).
@@ -75,10 +97,11 @@ internal class SpaceWebSocketClient(
         val hostHeader = if ((isTls && port == 443) || (!isTls && port == 80)) host else "$host:$port"
 
         val rawSocket = newSocket()
+        val writes = WatchedWrites()
         // Connecting and reading don't notice that they were cancelled. Closing what is below TLS never waits for the hub.
         val closer = launch(start = CoroutineStart.UNDISPATCHED) {
             try {
-                awaitCancellation()
+                writes.awaitStuck()
             } finally {
                 runCatching { rawSocket.close() }
             }
@@ -89,7 +112,7 @@ internal class SpaceWebSocketClient(
             socket = connect(rawSocket, host, port, isTls)
             socket.soTimeout = 4_000
             val input = BufferedInputStream(socket.getInputStream(), 16 * 1024)
-            val output = socket.getOutputStream()
+            val output = writes.to(socket.getOutputStream())
 
             performHandshake(input, output, hostHeader, "/v1/streams")
 
@@ -218,7 +241,7 @@ internal class SpaceWebSocketClient(
             throw e
         } finally {
             runCatching {
-                val out = socket.getOutputStream()
+                val out = writes.to(socket.getOutputStream())
                 sendTextFrame(out, writeLock, """{"op":"park"}""")
                 sendRawFrame(out, writeLock, SpaceWsFrameCodec.OPCODE_CLOSE, ByteArray(0))
             }

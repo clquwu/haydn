@@ -3,6 +3,7 @@ package chat.haydn.shared
 import android.content.Context
 import android.system.Os
 import android.system.OsConstants
+import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -384,8 +385,10 @@ data class PersistedBetaBundle(
     val chunksOverLimit: List<ArchiveChunkRef> = emptyList(),
     /** Servers that couldn't be asked for a message backup during the restore. */
     val backupUnchecked: List<String> = emptyList(),
-    /** Messages that were taken out of the backup since. Those servers can still have them, under chunks this phone doesn't know. */
-    val hiddenWhileUnchecked: Set<String> = emptySet(),
+    /** Messages that were taken out of the backup, by [backupId]. A list from another phone can still have them, under chunks this phone doesn't know. */
+    @SerialName("hiddenWhileUnchecked") val hiddenFromBackup: Set<String> = emptySet(),
+    /** The same as [directorySeen] for the message backup, without this phone's own lists. */
+    val archiveSeen: Map<String, Long> = emptyMap(),
     /** Hardware-Keystore-encrypted X25519 sealed-intro keypair for E2E encrypted username requests. */
     val sealedIntroPrivHex: String = "",
     val sealedIntroPubHex: String = "",

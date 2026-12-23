@@ -2,12 +2,14 @@ package chat.haydn.app
 
 import android.Manifest
 import android.content.pm.ServiceInfo
+import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import chat.haydn.shared.ActiveCallState
 import chat.haydn.shared.ActiveSpaceVoiceState
 import chat.haydn.shared.BetaConversation
 import chat.haydn.shared.BetaMessage
 import chat.haydn.shared.BetaTrustStatus
 import chat.haydn.shared.CallPhase
+import chat.haydn.shared.ChatInput
 import chat.haydn.shared.HaydnAppState
 import chat.haydn.shared.ParsedSpaceInvite
 import chat.haydn.shared.VOICE_ROOM_FULL
@@ -250,6 +252,33 @@ class GroupAndCallTest {
         assertFalse(waiting.consumeAnswer(nowMs = 20_000))
         waiting.answer("", nowMs = 1_000)
         assertFalse("somebody else may be calling by now", waiting.consumeAnswer(nowMs = 61_000))
+    }
+
+    @Test
+    fun aRequestThatEndsLateLeavesTheNextInviteAlone() {
+        val waiting = WaitingActions()
+        val first = "haydn://invite/one#a=1&o=2"
+        waiting.openForm(first, "Hi Ada, it's me")
+        val sending = waiting.joinForm
+        assertEquals("written before the account was made", "Hi Ada, it's me", sending.helloFor(ChatInput.classify(first)).text.toString())
+        waiting.openForm("haydn://invite/two#a=1&o=2", null)
+        assertFalse(waiting.closeForm(sending))
+        assertEquals("haydn://invite/two#a=1&o=2", waiting.joinForm.input.text.toString())
+        assertTrue(waiting.closeForm(waiting.joinForm))
+        assertEquals("", waiting.joinForm.input.text.toString())
+    }
+
+    @Test
+    fun whatWasWrittenForOnePersonNeverGoesToAnother() {
+        val form = JoinForm()
+        fun hello(to: String) = form.helloFor(ChatInput.classify(to)).text.toString()
+        val usual = hello("@bob")
+        form.helloFor(ChatInput.classify("@ada")).setTextAndPlaceCursorAtEnd("Dear Ada")
+        assertEquals(usual, hello("@bob"))
+        assertEquals(usual, hello("haydn://invite/one#a=1&o=2"))
+        assertEquals("after a look at another name", "Dear Ada", hello("@ada"))
+        form.forgetHellos()
+        assertEquals("after the app was locked", usual, hello("@ada"))
     }
 
     @Test
