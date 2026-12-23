@@ -1934,6 +1934,10 @@ class AndroidHaydnBetaController(
             }
         }
 
+    override suspend fun useOfferedServer(conversationId: String): Result<Unit> = runCatching {
+        serializedTx { useOfferedServerLocked(conversationId) }
+    }
+
     override suspend fun decideHandleRequest(
         request: PendingHandleRequest,
         accept: Boolean,

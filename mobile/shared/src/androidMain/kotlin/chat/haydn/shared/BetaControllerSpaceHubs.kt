@@ -4,6 +4,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
+import org.json.JSONObject
 
 /** What this session knows about keeping Spaces on several hubs in step. */
 internal class SpaceHubUpkeep {
@@ -69,11 +70,9 @@ internal suspend fun AndroidHaydnBetaController.copyBetweenHubs(space: BetaSpace
         .onFailure { if (it is CancellationException) throw it }.getOrNull() ?: space.manifest
     val answered = others.filter { hub ->
         try {
-            // First collect what the others took while the main hub was away.
-            val copy = client.exportReplicationSnapshot(hub, me, space.id, since)
-            // Another hub may bring messages, but not a new owner or admins.
-            if (trusted.sameOwnerAndAdmins(copy)) client.applyCopy(main, me, space.id, copy)
-            else client.applyReplicationSnapshot(main, me, space.id, copy, messagesOnly = true)
+            // First collect what the others took while the main hub was away. Another hub may bring messages,
+            // but not a new owner or admins.
+            client.copy(hub, main, me, space.id, since) { trusted.sameOwnerAndAdmins(it) }
             true
         } catch (e: CancellationException) {
             throw e
@@ -89,7 +88,7 @@ internal suspend fun AndroidHaydnBetaController.copyBetweenHubs(space: BetaSpace
     val copied = answered.count { hub ->
         runCatching {
             val from = if (hub in empty) 0L else since
-            client.applyCopy(hub, me, space.id, client.exportReplicationSnapshot(main, me, space.id, from))
+            client.copy(main, hub, me, space.id, from) { true }
         }.isSuccess
     }
     if (copied == others.size) serializedTx {
@@ -100,8 +99,20 @@ internal suspend fun AndroidHaydnBetaController.copyBetweenHubs(space: BetaSpace
     return copied
 }
 
-private fun SpaceManifestInfo.sameOwnerAndAdmins(copy: String): Boolean {
-    val theirs = org.json.JSONObject(copy).getJSONObject("manifest")
+/** Copies in parts. The first one also has the members and settings, if they are [trusted]. */
+private suspend fun HttpSpaceClient.copy(from: String, to: String, me: String, spaceId: String, sinceMs: Long, trusted: (JSONObject) -> Boolean) {
+    var page = ""
+    do {
+        val part = exportReplicationSnapshot(from, me, spaceId, sinceMs, page)
+        val read = JSONObject(part)
+        if (page.isEmpty() && trusted(read)) applyCopy(to, me, spaceId, part)
+        else applyReplicationSnapshot(to, me, spaceId, part, messagesOnly = true)
+        page = read.optString("next_page")
+    } while (page.isNotEmpty())
+}
+
+private fun SpaceManifestInfo.sameOwnerAndAdmins(copy: JSONObject): Boolean {
+    val theirs = copy.getJSONObject("manifest")
     val admins = theirs.optJSONArray("admin_accounts")?.let { a -> (0 until a.length()).map(a::getString) }.orEmpty()
     return theirs.optString("founder_account_hex") == founderAccountHex && admins.toSet() == adminAccounts.toSet()
 }

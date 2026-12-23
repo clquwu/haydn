@@ -1045,7 +1045,7 @@ internal suspend fun AndroidHaydnBetaController.pollConversationMessages(meta: C
                 if (safeTs >= current) timerChange = k.seconds to safeTs
             }
             is EventKind.Unknown -> if (decoded.important) addNotice(updateNeededNotice(decoded.eventIdHex, peerName, safeTs))
-            is EventKind.ChatServers -> servers = servers.withServersFrom(k, testBuild)
+            is EventKind.ChatServers -> servers = servers.withServersFrom(k, testBuild, ::mayContact)
             is EventKind.Profile -> if (k.displayName != peerName) {
                 if (!convo.groupOnly) mutableMsgs.add(newNameNotice(decoded.eventIdHex, peerName, k.displayName, safeTs))
                 peerName = k.displayName
@@ -1072,6 +1072,7 @@ internal suspend fun AndroidHaydnBetaController.pollConversationMessages(meta: C
             unreadCount = newUnread,
             disappearingSeconds = timerChange?.first ?: it.disappearingSeconds,
             disappearingSetAtMs = timerChange?.second ?: it.disappearingSetAtMs,
+            offeredServer = servers.offeredServers.firstOrNull { server -> !mayContact(server) }.orEmpty(),
         )
     }
     val hasConfirmedOutgoing = mutableMsgs.any {

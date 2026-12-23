@@ -87,7 +87,7 @@ internal fun rememberSpacesFeed(
     }
     val before = events.minOfOrNull { it.seq }
     val canPage = !loading && !exhausted && query.isBlank() &&
-        (vault?.hasOlderMessages == true || (hosted && before != null && events.size < 400))
+        (vault?.hasOlderMessages == true || (hosted && before != null && events.size < MAX_LOADED_SPACE_MESSAGES))
     val loadOlder: () -> Unit = {
         if (browsing && !loading) {
             loading = true

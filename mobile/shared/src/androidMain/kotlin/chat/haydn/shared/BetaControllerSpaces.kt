@@ -111,24 +111,17 @@ internal suspend fun AndroidHaydnBetaController.joinSpaceLocked(
     val defaultChannel = existing?.activeChannelId?.takeIf { cid ->
         manifest.channels.any { it.channelId == cid }
     } ?: manifest.channels.firstOrNull { it.hostedText }?.channelId ?: "general"
-    val (_, initialMessages) = runCatching {
-        spaceClient().fetchEvents(listOf(usedHub), app.meAccountIdHex, manifest.spaceId, defaultChannel, 0L, 50)
-    }.getOrDefault(usedHub to emptyList())
-    val maxSeq = initialMessages.maxOfOrNull { it.seq } ?: (existing?.seenSeqByChannel?.get(defaultChannel) ?: 0L)
-    val mergedDefault = (initialMessages + existing?.messagesByChannel?.get(defaultChannel).orEmpty())
-        .distinctBy { it.eventId }
-        .distinctBy { it.seq }
-        .sortedBy { it.seq }
-        .takeLast(200)
+    val initial = runCatching {
+        spaceClient().fetchEventsBefore(listOf(usedHub), app.meAccountIdHex, manifest.spaceId, defaultChannel, Long.MAX_VALUE).second
+    }.getOrNull()
     // Audit M03: preserve existing local vault links & channel caches when re-joining an already-joined Space.
     val space = (existing ?: BetaSpace(manifest = manifest)).copy(
         manifest = manifest,
         activeHubUrl = usedHub,
         activeChannelId = defaultChannel,
-        messagesByChannel = existing?.messagesByChannel.orEmpty() + (defaultChannel to mergedDefault),
-        seenSeqByChannel = existing?.seenSeqByChannel.orEmpty() + (defaultChannel to maxSeq),
+        messagesByChannel = existing?.messagesByChannel.orEmpty(),
         membershipVerified = true,
-    )
+    ).let { if (initial == null) it else it.withNewest(defaultChannel, initial) }
     val updated = app.spaces.filterNot { it.id == space.id } + space
     commitBundle(
         bundle.copy(
@@ -157,46 +150,31 @@ internal suspend fun AndroidHaydnBetaController.selectSpaceChannelLocked(
     )
     val client = spaceClient()
     val held = target.messagesByChannel[channelId].orEmpty()
-    // Audit H11: also request events whose overlays (edit/delete/pin/reaction) changed while offline!
-    val sinceMutatedMs = held.maxOfOrNull { it.editedAtMs ?: it.createdAtMs } ?: 0L
+    val heldSeq = target.seenSeqByChannel[channelId] ?: 0L
+    val catchUp = SpaceCatchUp(held, heldSeq, target.seenChangeByChannel[channelId])
+    val changedSinceMs = held.maxOfOrNull { it.editedAtMs ?: it.createdAtMs } ?: 0L
     // Before the newest message counts as reading the latest page.
     suspend fun latest(from: List<String>) =
         client.fetchEventsBefore(from, app.meAccountIdHex, spaceId, channelId, Long.MAX_VALUE)
-    suspend fun after(seq: Long, first: Boolean) =
-        client.fetchEvents(hubs, app.meAccountIdHex, spaceId, channelId, seq, 50, if (first) sinceMutatedMs else 0L)
-    val heldSeq = target.seenSeqByChannel[channelId] ?: 0L
-    var (usedHub, batch) = if (held.isEmpty()) latest(hubs) else after(heldSeq, true)
-    val moved = held.isNotEmpty() && target.activeHubUrl.isNotBlank() && usedHub != target.activeHubUrl
-    if (moved) batch = latest(listOf(usedHub)).second
-    val fresh = held.isEmpty() || moved
-    var cursorSeq = if (fresh) 0L else heldSeq
-    val fetched = mutableListOf<SpaceMessageInfo>()
-    // Audit H10: paginate until caught up (bounded to 20 pages / 1000 events) so offline bursts never drop!
-    for (page in 1..20) {
-        fetched += batch
-        val batchMax = batch.maxOfOrNull { it.seq } ?: break
-        if (batchMax <= cursorSeq) break
-        cursorSeq = batchMax
-        if (fresh || batch.size < 50 || page == 20) break
-        batch = after(cursorSeq, false).second
+    var usedHub = ""
+    var newest: SpaceEventsPage? = null
+    if (held.isEmpty()) latest(hubs).let { (hub, page) -> usedHub = hub; newest = page }
+    while (newest == null && !catchUp.isDone) {
+        // Each hub numbers messages itself, so all pages have to come from the same one.
+        val from = if (usedHub.isEmpty()) hubs else listOf(usedHub)
+        val (hub, page) = client.fetchEvents(from, app.meAccountIdHex, spaceId, channelId, catchUp.seq, catchUp.change, changedSinceMs)
+        usedHub = hub
+        val moved = target.activeHubUrl.isNotBlank() && hub != target.activeHubUrl
+        if (moved || !catchUp.add(page)) newest = latest(listOf(hub)).second
     }
-    // Audit M-02: put freshly fetched events FIRST so edited/deleted/pinned/reacted server versions overwrite stale cache!
-    val merged = (fetched + if (moved) emptyList() else held)
-        .distinctBy { it.eventId }
-        .distinctBy { it.seq }
-        .sortedBy { it.seq }
-        .takeLast(200)
-    val maxSeq = maxOf(cursorSeq, merged.maxOfOrNull { it.seq } ?: 0L)
-    val updatedChannels = target.manifest.channels.map { ch ->
-        if (ch.channelId == channelId) ch.copy(unreadCount = 0, lastSeq = maxSeq) else ch
-    }
+    val wasOpen = app.activeSpaceId == spaceId && app.activeSpaceChannelId == channelId
     val here = target.onHub(usedHub)
-    val updatedSpace = here.copy(
-        manifest = target.manifest.copy(channels = updatedChannels),
-        activeChannelId = channelId,
-        messagesByChannel = here.messagesByChannel + (channelId to merged),
-        seenSeqByChannel = target.seenSeqByChannel + (channelId to maxSeq),
-    )
+    val page = newest
+    val updatedSpace = when (page) {
+        // Somebody may have scrolled up in it.
+        null -> here.withMessages(channelId, catchUp.messages(if (wasOpen) maxOf(200, held.size) else 200), catchUp.seq, catchUp.change)
+        else -> here.withNewest(channelId, page)
+    }.copy(activeChannelId = channelId)
     val updatedSpaces = app.spaces.map { if (it.id == spaceId) updatedSpace else it }
     if (app.activeSpaceId == spaceId && app.activeSpaceChannelId == channelId && target == updatedSpace) return
     commitBundle(
@@ -446,6 +424,8 @@ internal suspend fun AndroidHaydnBetaController.mergeIncomingSpaceEventLocked(
                 unreadCount = 0,
                 lastSeq = maxOf(ch.lastSeq, event.seq),
                 lastPreview = when {
+                    // Something happened to an older one.
+                    event.seq < (merged.lastOrNull()?.seq ?: 0L) -> ch.lastPreview
                     ch.privacyTier == SpaceChannelPrivacyTier.PRIVATE_VAULT -> "Encrypted message"
                     event.deleted -> "Message deleted"
                     else -> event.body.take(80)
@@ -477,6 +457,21 @@ internal suspend fun AndroidHaydnBetaController.applySpaceVoiceSnapshotLocked(sn
     bundle = bundle.copy(appState = app.copy(spaces = updatedSpaces))
     publishUiState()
 }
+
+/** Replaces what the phone has of a channel. */
+private fun BetaSpace.withNewest(channelId: String, page: SpaceEventsPage): BetaSpace {
+    val seq = maxOf(page.events.maxOfOrNull { it.seq } ?: 0L, page.latestSeq ?: 0L)
+    return withMessages(channelId, page.events.sortedBy { it.seq }, seq, page.latestChange.takeIf { page.latestSeq != null })
+}
+
+private fun BetaSpace.withMessages(channelId: String, messages: List<SpaceMessageInfo>, seq: Long, change: Long?): BetaSpace = copy(
+    manifest = manifest.copy(channels = manifest.channels.map {
+        if (it.channelId == channelId) it.copy(unreadCount = 0, lastSeq = seq) else it
+    }),
+    messagesByChannel = messagesByChannel + (channelId to messages),
+    seenSeqByChannel = seenSeqByChannel + (channelId to seq),
+    seenChangeByChannel = if (change == null) seenChangeByChannel - channelId else seenChangeByChannel + (channelId to change),
+)
 
 /** Shows live messages at once and saves them together when the channel closes. */
 internal suspend fun AndroidHaydnBetaController.streamForegroundSpaceChannelLoop(
@@ -510,7 +505,6 @@ private suspend fun AndroidHaydnBetaController.streamSpaceChannel(
                 val tok = spaceClient().obtainSessionToken(usedHub, app.meAccountIdHex)
                 Triple(usedHub, tok, app.socks5ProxyAddress)
             }
-            backoffMs = 1_000L
             // Audit H10 & H-10: subscribe BEFORE HTTP catch-up (zero gap window!), trigger catch-up on
             // `resync_required` lag notices, and evict cached token immediately if WS auth is rejected!
             whileOnHub(spaceId, hub) { SpaceWebSocketClient(socks5ProxyAddress = socks5).streamSession(
@@ -519,6 +513,7 @@ private suspend fun AndroidHaydnBetaController.streamSpaceChannel(
                 spaceId = spaceId,
                 channelId = channelId,
                 onConnected = {
+                    backoffMs = 1_000L
                     runCatching {
                         serializedTx { selectSpaceChannelLocked(spaceId, channelId) }
                     }
@@ -583,6 +578,9 @@ private fun AndroidHaydnBetaController.candidateHubsFor(spaceId: String): Pair<B
     return target to hubs
 }
 
+/** Of one channel, for somebody who scrolls up. */
+const val MAX_LOADED_SPACE_MESSAGES = 5_000
+
 internal suspend fun AndroidHaydnBetaController.loadOlderSpaceMessagesLocked(
     spaceId: String,
     channelId: String,
@@ -590,9 +588,10 @@ internal suspend fun AndroidHaydnBetaController.loadOlderSpaceMessagesLocked(
     limit: Int,
 ): Int {
     val (target, hubs) = candidateHubsFor(spaceId)
-    val (usedHub, older) = spaceClient().fetchEventsBefore(
+    val (usedHub, page) = spaceClient().fetchEventsBefore(
         hubs, bundle.appState.meAccountIdHex, spaceId, channelId, beforeSeq, limit,
     )
+    val older = page.events
     if (older.isEmpty()) return 0
     if (target.activeHubUrl.isNotBlank() && usedHub != target.activeHubUrl) {
         // The number to read from belongs to the hub that went away.
@@ -600,7 +599,7 @@ internal suspend fun AndroidHaydnBetaController.loadOlderSpaceMessagesLocked(
         return 0
     }
     val existing = target.messagesByChannel[channelId].orEmpty()
-    val merged = (older + existing).distinctBy { it.seq }.sortedBy { it.seq }.takeLast(400)
+    val merged = (older + existing).distinctBy { it.seq }.sortedBy { it.seq }.takeLast(MAX_LOADED_SPACE_MESSAGES)
     val updatedSpace = target.copy(
         activeHubUrl = usedHub,
         messagesByChannel = target.messagesByChannel + (channelId to merged),

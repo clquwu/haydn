@@ -413,6 +413,8 @@ data class ConversationCryptoMeta(
     val secondServerReady: Boolean = false,
     /** Counts the changes of this chat's servers. */
     val serversRevision: Long = 0L,
+    /** Where the chat's owner moved it, while this phone still has to be allowed to contact one of them. */
+    val offeredServers: List<String> = emptyList(),
     /** Unlinkable capability-token enrollment mailbox channels & caps (zero account IDs on wire). */
     val toOwnerMailboxChannel: String = "",
     val toOwnerMailboxCap: String = "",

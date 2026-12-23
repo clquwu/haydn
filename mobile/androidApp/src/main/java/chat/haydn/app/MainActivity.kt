@@ -1871,6 +1871,23 @@ private fun HaydnBetaApp(
             )
         }
 
+        var laterFor by rememberSaveable { mutableStateOf(listOf<String>()) }
+        state.activeConversation?.takeIf { screen == BetaScreen.Thread && it.offeredServer.isNotEmpty() && it.id !in laterFor }?.let { chat ->
+            AlertDialog(
+                onDismissRequest = { laterFor = laterFor + chat.id },
+                title = { Text("Use another server?") },
+                text = {
+                    Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("${chat.title} also keeps this chat on a server you don’t use yet:")
+                        Text(chat.offeredServer, style = MaterialTheme.typography.titleMedium)
+                        Text("With it, the chat goes on when the other server is down. It can see your IP address unless you use a proxy.")
+                    }
+                },
+                confirmButton = { TextButton(onClick = { scope.launch { controller.useOfferedServer(chat.id) } }) { Text("Use it") } },
+                dismissButton = { TextButton(onClick = { laterFor = laterFor + chat.id }) { Text("Not now") } },
+            )
+        }
+
         otherServer?.let { (server, send) ->
             AlertDialog(
                 onDismissRequest = { otherServer = null },

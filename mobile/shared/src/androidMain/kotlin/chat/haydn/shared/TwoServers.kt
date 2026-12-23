@@ -157,16 +157,54 @@ private suspend fun AndroidHaydnBetaController.tellAboutServers(group: String, s
     enqueueAndTransmitControlEvent(bundle.conversationMeta.getValue(group), event)
 }
 
-/** What the chat's owner said about its servers. Anything else, and anything older, changes nothing. */
-internal fun ConversationCryptoMeta.withServersFrom(event: EventKind.ChatServers, testBuild: Boolean): ConversationCryptoMeta {
+/**
+ * What the chat's owner said about its servers. Anything else, and anything older, changes nothing.
+ * The owner alone can't make this phone contact a server that [mayContact] doesn't allow. The chat then stays on the
+ * others, and the user is asked.
+ */
+internal fun ConversationCryptoMeta.withServersFrom(
+    event: EventKind.ChatServers,
+    testBuild: Boolean,
+    mayContact: (String) -> Boolean,
+): ConversationCryptoMeta {
     if (isOwner || event.revision <= serversRevision) return this
     val servers = event.servers.map { canonicalizeOperatorOriginUrl(it, allowLanHttp = testBuild)?.let(::clean) ?: return this }
     if (servers.size !in 1..2 || servers.distinct().size != servers.size) return this
-    return copy(originOperatorUrl = servers[0], secondOperatorUrl = servers.getOrElse(1) { "" }, serversRevision = event.revision)
+    val allowed = servers.filter(mayContact)
+    val next = if (allowed.isEmpty()) this else onServers(allowed)
+    return next.copy(serversRevision = event.revision, offeredServers = if (allowed == servers) emptyList() else servers)
 }
 
-internal fun ConversationCryptoMeta.withServersOf(other: ConversationCryptoMeta) =
-    copy(originOperatorUrl = other.originOperatorUrl, secondOperatorUrl = other.secondOperatorUrl, serversRevision = other.serversRevision)
+private fun ConversationCryptoMeta.onServers(servers: List<String>) =
+    copy(originOperatorUrl = servers[0], secondOperatorUrl = servers.getOrElse(1) { "" })
+
+internal fun ConversationCryptoMeta.withServersOf(other: ConversationCryptoMeta) = copy(
+    originOperatorUrl = other.originOperatorUrl,
+    secondOperatorUrl = other.secondOperatorUrl,
+    serversRevision = other.serversRevision,
+    offeredServers = other.offeredServers,
+)
+
+/** Whether [server] already knows this phone, or won't see its IP address. */
+internal fun AndroidHaydnBetaController.mayContact(server: String): Boolean {
+    val app = bundle.appState
+    return clean(server) in app.relayUrls.map(::clean) + bundle.chatServers() || app.socks5ProxyAddress.isNotBlank() ||
+        OhttpRoutingPolicy.resolveGatewaysForTarget(server, app.relayUrls, app.ohttpGatewayUrl).isNotEmpty()
+}
+
+internal fun AndroidHaydnBetaController.useOfferedServerLocked(conversationId: String) {
+    val meta = requireNotNull(bundle.conversationMeta[conversationId]) { "Chat not found" }
+    if (meta.offeredServers.isEmpty()) return
+    val moved = meta.onServers(meta.offeredServers).copy(offeredServers = emptyList())
+    commitBundle(
+        bundle.copy(
+            conversationMeta = bundle.conversationMeta + (conversationId to moved),
+            appState = bundle.appState.copy(
+                conversations = bundle.appState.conversations.map { if (it.id == conversationId) it.copy(offeredServer = "") else it },
+            ),
+        ),
+    )
+}
 
 private suspend fun AndroidHaydnBetaController.setMirror(
     server: String, group: String, peer: String? = null, key: String = "", members: List<String> = emptyList(),

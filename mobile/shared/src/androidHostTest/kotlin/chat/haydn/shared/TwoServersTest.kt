@@ -38,12 +38,12 @@ class ChatServersEventTest {
         groupIdHex = "g", isOwner = false, ownerContactHex = "", ownerPublicKeyHex = "", peerAccountIdHex = "p", originOperatorUrl = "https://a.example",
     )
     private fun tell(meta: ConversationCryptoMeta, revision: Long, vararg servers: String) =
-        meta.withServersFrom(EventKind.ChatServers(servers.toList(), revision), testBuild = false).let { it.originOperatorUrl to it.secondOperatorUrl }
+        meta.withServersFrom(EventKind.ChatServers(servers.toList(), revision), testBuild = false) { true }.let { it.originOperatorUrl to it.secondOperatorUrl }
 
     @Test
     fun aChatCanMoveAndAnOldMessageDoesNotMoveItBack() {
         assertEquals("https://a.example" to "https://b.example", tell(joiner, 1, "https://a.example", "https://b.example"))
-        val moved = joiner.withServersFrom(EventKind.ChatServers(listOf("https://b.example", "https://c.example"), 2), false)
+        val moved = joiner.withServersFrom(EventKind.ChatServers(listOf("https://b.example", "https://c.example"), 2), false) { true }
         assertEquals("https://b.example" to "https://c.example", moved.originOperatorUrl to moved.secondOperatorUrl)
         for (old in 1L..2L) assertEquals("https://b.example" to "https://c.example", tell(moved, old, "https://a.example"))
         assertEquals("https://b.example" to "", tell(moved, 3, "https://b.example"))
@@ -55,6 +55,29 @@ class ChatServersEventTest {
         assertEquals(before, tell(joiner.copy(isOwner = true), 1, "https://b.example"))
         assertEquals(before, tell(joiner, 1, "https://b.example", "http://192.168.1.4:80"))
         assertEquals(before, tell(joiner, 1, "https://b.example", "https://b.example/"))
+    }
+}
+
+class UnknownServerTest {
+    private val joiner = ConversationCryptoMeta(
+        groupIdHex = "g", isOwner = false, ownerContactHex = "", ownerPublicKeyHex = "", peerAccountIdHex = "p",
+        originOperatorUrl = "https://a.example", secondOperatorUrl = "https://b.example",
+    )
+    private fun tell(vararg servers: String) =
+        joiner.withServersFrom(EventKind.ChatServers(servers.toList(), 1), testBuild = false) { it == "https://a.example" || it == "https://b.example" }
+
+    @Test
+    fun theOwnerCannotSendThisPhoneToAServerOfTheirChoice() {
+        val gone = tell("https://spy.example")
+        assertEquals("https://a.example" to "https://b.example", gone.originOperatorUrl to gone.secondOperatorUrl)
+        assertEquals(listOf("https://spy.example"), gone.offeredServers)
+        val half = tell("https://spy.example", "https://b.example")
+        assertEquals("https://b.example" to "", half.originOperatorUrl to half.secondOperatorUrl)
+        assertEquals(listOf("https://spy.example", "https://b.example"), half.offeredServers)
+        assertEquals(1L, half.serversRevision)
+        val known = tell("https://b.example", "https://a.example")
+        assertEquals("https://b.example" to "https://a.example", known.originOperatorUrl to known.secondOperatorUrl)
+        assertEquals(emptyList(), known.offeredServers)
     }
 }
 

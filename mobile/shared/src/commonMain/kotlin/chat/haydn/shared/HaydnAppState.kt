@@ -222,6 +222,8 @@ data class BetaConversation(
     val disappearingSetAtMs: Long = 0L,
     /** Only carries group messages between two members who have no chat of their own. Never shown. */
     val groupOnly: Boolean = false,
+    /** The other person also uses this server for the chat. Contacting it shows it this phone, so the user decides. */
+    val offeredServer: String = "",
 )
 
 @Serializable

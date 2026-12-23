@@ -146,6 +146,63 @@ data class SpaceMessageInfo(
     val reactions: Map<String, List<String>> = emptyMap(),
 )
 
+/** New messages of a channel, and changes to older ones. A hub counts the two apart. */
+@Serializable
+data class SpaceEventsPage(
+    val events: List<SpaceMessageInfo>,
+    val changes: List<SpaceMessageInfo> = emptyList(),
+    @SerialName("changes_until") val changesUntil: Long = 0L,
+    @SerialName("latest_change") val latestChange: Long = 0L,
+    /** Null from a hub from before December 2026, which mixes changes into [events]. */
+    @SerialName("latest_seq") val latestSeq: Long? = null,
+)
+
+/** Brings what the phone has of a channel up to date, page by page. */
+internal class SpaceCatchUp(held: List<SpaceMessageInfo>, private val heldSeq: Long, private val heldChange: Long?) {
+    private val messages = held.associateByTo(LinkedHashMap()) { it.eventId }
+    private var pages = 0
+    var seq = heldSeq
+        private set
+    var change = heldChange ?: 0L
+        private set
+
+    /** Whether [next] has to be asked for more. */
+    var isDone = false
+        private set
+
+    /**
+     * Adds an answer. False means that the newest page is needed instead: the hub lost something, too much is
+     * missing, or this phone doesn't know yet which changes it has seen.
+     */
+    fun add(page: SpaceEventsPage): Boolean {
+        val latestSeq = page.latestSeq
+        if (latestSeq != null && (heldChange == null || latestSeq < heldSeq || page.latestChange < heldChange || latestSeq - seq > MOST)) {
+            return false
+        }
+        val before = seq to change
+        for (message in page.events) {
+            // Something from before the messages that are here would leave a gap behind it.
+            if (message.seq > heldSeq || message.eventId in messages) messages[message.eventId] = message
+            seq = maxOf(seq, message.seq)
+        }
+        for (message in page.changes) if (message.eventId in messages) messages[message.eventId] = message
+        change = maxOf(change, page.changesUntil)
+        val isLast = if (latestSeq == null) page.events.size < PAGE else seq >= latestSeq && change >= page.latestChange
+        isDone = isLast || before == seq to change
+        return isDone || ++pages < MOST_PAGES
+    }
+
+    fun messages(most: Int): List<SpaceMessageInfo> =
+        messages.values.distinctBy { it.seq }.sortedBy { it.seq }.takeLast(most)
+
+    companion object {
+        const val PAGE = 50
+        /** With more than this missing, the newest page is quicker, and older ones load when somebody scrolls up. */
+        const val MOST = 200L
+        const val MOST_PAGES = 8
+    }
+}
+
 @Serializable
 enum class VoiceStageRole {
     @SerialName("speaker")
@@ -253,6 +310,8 @@ data class BetaSpace(
     val activeChannelId: String = "general",
     val messagesByChannel: Map<String, List<SpaceMessageInfo>> = emptyMap(),
     val seenSeqByChannel: Map<String, Long> = emptyMap(),
+    /** The last change (edit, deletion, pin, reaction) this phone knows, as [activeHubUrl] numbers them. */
+    val seenChangeByChannel: Map<String, Long> = emptyMap(),
     val membershipVerified: Boolean = false,
     val voiceParticipantsByChannel: Map<String, List<SpaceVoiceParticipant>> = emptyMap(),
     /** Maps PrivateVault channelId -> local real Coppice PQ E2EE conversation ID (`AGENTS.md §2.3`). */

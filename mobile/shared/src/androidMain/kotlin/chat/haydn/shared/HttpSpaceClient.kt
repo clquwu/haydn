@@ -1,6 +1,7 @@
 package chat.haydn.shared
 
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
@@ -13,6 +14,7 @@ import java.net.HttpURLConnection
 import java.net.InetSocketAddress
 import java.net.Proxy
 import java.net.URL
+import java.net.URLEncoder
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.TimeUnit
@@ -29,6 +31,8 @@ import java.util.concurrent.TimeUnit
 internal class SpaceHttpStatusException(
     val statusCode: Int,
     message: String,
+    /** What a hub that doesn't know this account wants computed first. */
+    val work: Int? = null,
 ) : IOException(message)
 
 class HttpSpaceClient(
@@ -142,7 +146,8 @@ class HttpSpaceClient(
                 tokensByHub.keys.removeIf { it.startsWith(hubPrefix) }
             }
             if (code !in 200..299) {
-                throw SpaceHttpStatusException(code, "Space node HTTP $code")
+                val work = if (code == 428) runCatching { JSONObject(resp.decodeToString()).getInt("work") }.getOrNull() else null
+                throw SpaceHttpStatusException(code, "Space node HTTP $code", work)
             }
             return resp.toString(Charsets.UTF_8)
         } finally {
@@ -181,8 +186,18 @@ class HttpSpaceClient(
             .put("statement", JSONObject(stmtJson))
             .toString()
             .toByteArray(Charsets.UTF_8)
-        val proof = proofSigner("POST", originAuthority(hub), "/v1/session", bodyBytes)
-        val raw = requestJsonBytes("POST", "$hub/v1/session", bodyBytes, token = null, proofHeader = proof)
+        fun signIn(query: String): String {
+            val proof = proofSigner("POST", originAuthority(hub), "/v1/session", bodyBytes)
+            return requestJsonBytes("POST", "$hub/v1/session$query", bodyBytes, token = null, proofHeader = proof)
+        }
+        val raw = try {
+            signIn("")
+        } catch (e: SpaceHttpStatusException) {
+            // New here.
+            val bits = e.work ?: throw e
+            val work = runBlocking { AccountWork.compute(accountIdHex, bits) } ?: throw IOException("This hub asks for too much computing")
+            signIn("?work=$work")
+        }
         val obj = JSONObject(raw)
         val tok = obj.getString("token")
         val exp = obj.getLong("expires_at_ms")
@@ -315,29 +330,14 @@ class HttpSpaceClient(
         accountIdHex: String,
         spaceId: String,
         channelId: String,
-        afterSeq: Long = 0L,
-        limit: Int = 50,
-        sinceMutatedMs: Long = 0L,
-    ): Pair<String, List<SpaceMessageInfo>> {
-        val safeSpaceId = requireSafeId(spaceId, "spaceId")
-        val safeChannelId = requireSafeId(channelId, "channelId")
-        return withHubFailover(hubs) { hub ->
-            val tok = sessionTokenFor(hub, accountIdHex)
-            val query = buildString {
-                append("after=").append(afterSeq).append("&limit=").append(limit)
-                if (sinceMutatedMs > 0L) {
-                    append("&since_mutated_ms=").append(sinceMutatedMs)
-                }
-            }
-            val raw = requestJson(
-                "GET",
-                "$hub/v1/spaces/$safeSpaceId/channels/$safeChannelId/events?$query",
-                null,
-                tok,
-            )
-            json.decodeFromString<List<SpaceMessageInfo>>(raw)
-        }
-    }
+        afterSeq: Long,
+        changesAfter: Long,
+        sinceMutatedMs: Long,
+    ): Pair<String, SpaceEventsPage> = fetchPage(
+        hubs, accountIdHex, spaceId, channelId,
+        // A hub from before December 2026 only knows the last part.
+        "after=$afterSeq&limit=${SpaceCatchUp.PAGE}&changes_after=$changesAfter&since_mutated_ms=$sinceMutatedMs",
+    )
 
     suspend fun fetchEventsBefore(
         hubs: List<String>,
@@ -345,19 +345,24 @@ class HttpSpaceClient(
         spaceId: String,
         channelId: String,
         beforeSeq: Long,
-        limit: Int = 50,
-    ): Pair<String, List<SpaceMessageInfo>> {
+        limit: Int = SpaceCatchUp.PAGE,
+    ): Pair<String, SpaceEventsPage> =
+        fetchPage(hubs, accountIdHex, spaceId, channelId, "before=$beforeSeq&limit=$limit&changes_after=${Long.MAX_VALUE}")
+
+    private suspend fun fetchPage(
+        hubs: List<String>,
+        accountIdHex: String,
+        spaceId: String,
+        channelId: String,
+        query: String,
+    ): Pair<String, SpaceEventsPage> {
         val safeSpaceId = requireSafeId(spaceId, "spaceId")
         val safeChannelId = requireSafeId(channelId, "channelId")
         return withHubFailover(hubs) { hub ->
             val tok = sessionTokenFor(hub, accountIdHex)
-            val raw = requestJson(
-                "GET",
-                "$hub/v1/spaces/$safeSpaceId/channels/$safeChannelId/events?before=$beforeSeq&limit=$limit",
-                null,
-                tok,
-            )
-            json.decodeFromString<List<SpaceMessageInfo>>(raw)
+            val raw = requestJson("GET", "$hub/v1/spaces/$safeSpaceId/channels/$safeChannelId/events?$query", null, tok)
+            if (raw.trimStart().startsWith("[")) SpaceEventsPage(json.decodeFromString<List<SpaceMessageInfo>>(raw))
+            else json.decodeFromString<SpaceEventsPage>(raw)
         }
     }
 
@@ -732,12 +737,13 @@ class HttpSpaceClient(
         hubUrl: String,
         accountIdHex: String,
         spaceId: String,
-        sinceMs: Long = 0L,
+        sinceMs: Long,
+        page: String,
     ): String = withContext(Dispatchers.IO) {
         val safeSpaceId = requireSafeId(spaceId, "spaceId")
         val hub = hubUrl.trim().trimEnd('/')
         val tok = sessionTokenFor(hub, accountIdHex)
-        requestJson("GET", "$hub/v1/spaces/$safeSpaceId/replicate?since_ms=$sinceMs", null, tok, maxBytes = 32 * 1024 * 1024)
+        requestJson("GET", "$hub/v1/spaces/$safeSpaceId/replicate?since_ms=$sinceMs&page=${URLEncoder.encode(page, "UTF-8")}", null, tok, maxBytes = 32 * 1024 * 1024)
     }
 
     suspend fun applyReplicationSnapshot(
