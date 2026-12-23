@@ -44,14 +44,13 @@ internal fun SpacesScreenHost(
     val shown = remember { mutableMapOf<String, String>() }
     LaunchedEffect(appState.spaces) {
         val now = appState.spaces.associate { it.id to it.name }
-        val left = shown - now.keys
+        val gone = shown - now.keys
         shown.clear()
         shown += now
-        if (left.isNotEmpty()) {
-            // Adding or joining another Space can go on.
-            if (sheet?.page !in listOf(SpaceSheet.Add, SpaceSheet.Create, SpaceSheet.Join)) sheet = null
-            Toast.makeText(context, "You’re no longer in ${left.values.joinToString()}.", Toast.LENGTH_LONG).show()
-        }
+        // Adding or joining another Space can go on.
+        if (gone.isNotEmpty() && sheet?.page !in listOf(SpaceSheet.Add, SpaceSheet.Create, SpaceSheet.Join)) sheet = null
+        val left = gone - appState.deletedSpaces.map { it.id }.toSet()
+        if (left.isNotEmpty()) Toast.makeText(context, "You’re no longer in ${left.values.joinToString()}.", Toast.LENGTH_LONG).show()
     }
     val space = appState.spaces.find { it.id == selected } ?: appState.spaces.firstOrNull()
     val sid = space?.id
@@ -126,6 +125,7 @@ internal fun SpacesScreenHost(
             },
         ),
     )
+    SpaceNotices(appState, space, controller)
     key(request, sid) {
         val action = rememberEditorAction()
         // Let an already confirmed operation finish before replacing its editor.

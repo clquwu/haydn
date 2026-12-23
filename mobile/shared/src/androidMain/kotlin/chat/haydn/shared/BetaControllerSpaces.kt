@@ -89,13 +89,21 @@ internal suspend fun AndroidHaydnBetaController.joinSpaceLocked(
         SpaceHubFailoverPolicy.orderedCandidateHubs(emptyList(), app.spaceHubUrls)
     }
     require(hubs.isNotEmpty()) { "Configure at least one valid Space hub first." }
-    val (usedHub, manifest, proof) = spaceClient().joinSpace(
-        hubs = hubs,
-        accountIdHex = app.meAccountIdHex,
-        spaceId = requestedSpaceId,
-        inviteCode = inviteCode.trim(),
-        displayName = app.meName.ifBlank { "Member" },
-    )
+    val (usedHub, manifest, proof) = try {
+        spaceClient().joinSpace(
+            hubs = hubs,
+            accountIdHex = app.meAccountIdHex,
+            spaceId = requestedSpaceId,
+            inviteCode = inviteCode.trim(),
+            displayName = app.meName.ifBlank { "Member" },
+        )
+    } catch (e: SpaceHttpStatusException) {
+        throw when (e.statusCode) {
+            410 -> NotDoneException(HaydnErrorCopy.SPACE_DELETED)
+            421 -> NotDoneException(HaydnErrorCopy.SPACE_MOVED)
+            else -> e
+        }
+    }
     // Audit H-06: bind EVERY field of the Merkle membership proof to the requested Space, manifest root, and our account!
     require(
         manifest.spaceId == requestedSpaceId &&
@@ -145,7 +153,7 @@ internal suspend fun AndroidHaydnBetaController.selectSpaceChannelLocked(
         ?: error("Space not found.")
     require(target.supportsHostedText(channelId))
     val hubs = SpaceHubFailoverPolicy.orderedCandidateHubs(
-        manifestHubs = listOf(target.activeHubUrl) + target.manifest.activeHubs,
+        manifestHubs = listOf(target.activeHubUrl) + target.hubs,
         fallbackHubs = fallbackFor(target, app),
     )
     val client = spaceClient()
@@ -203,7 +211,7 @@ internal suspend fun AndroidHaydnBetaController.sendSpaceMessageLocked(
         ?: error("Channel not found.")
     require(target.supportsHostedText(channelId)) { "Hosted text messaging is not enabled on this channel." }
     val hubs = SpaceHubFailoverPolicy.orderedCandidateHubs(
-        manifestHubs = listOf(target.activeHubUrl) + target.manifest.activeHubs,
+        manifestHubs = listOf(target.activeHubUrl) + target.hubs,
         fallbackHubs = fallbackFor(target, app),
     )
     val (usedHub, committed) = try {
@@ -263,7 +271,7 @@ internal suspend fun AndroidHaydnBetaController.createSpaceChannelLocked(
     val app = bundle.appState
     val target = app.spaces.firstOrNull { it.id == spaceId } ?: error("Space not found.")
     val hubs = SpaceHubFailoverPolicy.orderedCandidateHubs(
-        manifestHubs = listOf(target.activeHubUrl) + target.manifest.activeHubs,
+        manifestHubs = listOf(target.activeHubUrl) + target.hubs,
         fallbackHubs = fallbackFor(target, app),
     )
     val (usedHub, manifest) = spaceClient().createChannel(
@@ -298,7 +306,7 @@ internal suspend fun AndroidHaydnBetaController.searchSpaceNow(
     if (query.trim().length < 2) return SpaceSearchPage()
     require(channelId == null || target.supportsHostedText(channelId))
     val hubs = SpaceHubFailoverPolicy.orderedCandidateHubs(
-        manifestHubs = listOf(target.activeHubUrl) + target.manifest.activeHubs,
+        manifestHubs = listOf(target.activeHubUrl) + target.hubs,
         fallbackHubs = fallbackFor(target, app),
     )
     return spaceClient().search(hubs, app.meAccountIdHex, spaceId, channelId, query).second
@@ -313,6 +321,7 @@ internal suspend fun AndroidHaydnBetaController.refreshSpacesNow() {
     val newer = mutableMapOf<String, SpaceManifestInfo>()
     val digests = mutableMapOf<Pair<String, String>, SpaceDigestInfo>()
     val removed = mutableSetOf<String>()
+    val deleted = mutableSetOf<String>()
     for ((hub, hubSpaces) in byHub) {
         if (hub.isBlank()) continue
         val listed = runCatching { client.listSpaces(listOf(hub), app.meAccountIdHex).second }.getOrNull()
@@ -320,9 +329,12 @@ internal suspend fun AndroidHaydnBetaController.refreshSpacesNow() {
         // Removed or banned: the hub still has the Space but no longer lists it for this account.
         // A hub that lost its data doesn't know the Space either, and that must not remove anything.
         // Neither must a backup hub, whose copy can be older than the membership.
-        val gone = if (listed == null) emptySet() else hubSpaces.filter { it.hubs.isEmpty() || it.hubs.first() == hub }.map { it.id }.filter { id ->
-            id !in manifests && runCatching { client.hasSpace(hub, app.meAccountIdHex, id) }.getOrDefault(false)
-        }.toSet()
+        val missing = if (listed == null) emptyList() else hubSpaces.filter { it.id !in manifests }
+        val gone = missing.filter { space ->
+            val has = runCatching { client.hasSpace(hub, app.meAccountIdHex, space.id) }
+            if (has.saysDeleted()) deleted += space.id
+            space.id in deleted || (space.hubs.isEmpty() || space.hubs.first() == hub) && has.getOrDefault(false)
+        }.map { it.id }.toSet()
         removed += gone
         val cursors = hubSpaces.filterNot { it.id in gone }.flatMap { sp ->
             val next = manifests[sp.id]?.takeIf { it.manifestRevision > sp.manifest.manifestRevision }
@@ -355,13 +367,11 @@ internal suspend fun AndroidHaydnBetaController.refreshSpacesNow() {
                 )
             }))
         }
-        if (spaces != now.spaces) commitBundle(bundle.copy(appState = now.copy(spaces = spaces).withActiveSpaceIn(spaces)))
+        val gone = now.spaces.map { it.id }.filter { id -> id in deleted && spaces.none { it.id == id } }
+        val noted = gone.fold(now) { app, id -> app.withoutDeletedSpace(id) }
+        if (spaces != now.spaces) commitBundle(bundle.copy(appState = noted.copy(spaces = spaces).withActiveSpaceIn(spaces)))
     }
 }
-
-/** Moves to another Space if the open one is gone. */
-private fun HaydnAppState.withActiveSpaceIn(spaces: List<BetaSpace>): HaydnAppState =
-    if (spaces.any { it.id == activeSpaceId }) this else copy(activeSpaceId = spaces.firstOrNull()?.id)
 
 internal suspend fun AndroidHaydnBetaController.banSpaceMemberLocked(
     spaceId: String,
@@ -370,7 +380,7 @@ internal suspend fun AndroidHaydnBetaController.banSpaceMemberLocked(
     val app = bundle.appState
     val target = app.spaces.firstOrNull { it.id == spaceId } ?: error("Space not found.")
     val hubs = SpaceHubFailoverPolicy.orderedCandidateHubs(
-        manifestHubs = listOf(target.activeHubUrl) + target.manifest.activeHubs,
+        manifestHubs = listOf(target.activeHubUrl) + target.hubs,
         fallbackHubs = fallbackFor(target, app),
     )
     val (usedHub, manifest) = spaceClient().banMember(hubs, app.meAccountIdHex, spaceId, targetAccountIdHex)
@@ -389,7 +399,7 @@ internal suspend fun AndroidHaydnBetaController.rotateSpaceInviteCodeLocked(
     val app = bundle.appState
     val target = app.spaces.firstOrNull { it.id == spaceId } ?: error("Space not found.")
     val hubs = SpaceHubFailoverPolicy.orderedCandidateHubs(
-        manifestHubs = listOf(target.activeHubUrl) + target.manifest.activeHubs,
+        manifestHubs = listOf(target.activeHubUrl) + target.hubs,
         fallbackHubs = fallbackFor(target, app),
     )
     val (usedHub, manifest) = spaceClient().rotateInviteCode(hubs, app.meAccountIdHex, spaceId)
@@ -572,7 +582,7 @@ private fun AndroidHaydnBetaController.candidateHubsFor(spaceId: String): Pair<B
     val app = bundle.appState
     val target = app.spaces.firstOrNull { it.id == spaceId } ?: error("Space not found.")
     val hubs = SpaceHubFailoverPolicy.orderedCandidateHubs(
-        manifestHubs = listOf(target.activeHubUrl) + target.manifest.activeHubs,
+        manifestHubs = listOf(target.activeHubUrl) + target.hubs,
         fallbackHubs = fallbackFor(target, app),
     )
     return target to hubs

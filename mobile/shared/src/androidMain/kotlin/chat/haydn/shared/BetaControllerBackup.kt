@@ -399,7 +399,12 @@ internal suspend fun AndroidHaydnBetaController.restorePendingSpacesLocked() {
         val settled = entries.filter { entry ->
             val manifest = mine.firstOrNull { it.spaceId == entry.spaceId }
             manifest == null || bundle.appState.spaces.any { it.id == entry.spaceId } ||
-                runCatching { joinSpaceLocked(entry.spaceId, manifest.inviteCode, hub) }.isSuccess
+                runCatching { joinSpaceLocked(entry.spaceId, manifest.inviteCode, hub) }.recoverCatching {
+                    if ((it as? NotDoneException)?.userMessage != HaydnErrorCopy.SPACE_MOVED) throw it
+                    // It moved since the backup. The user decides about hubs this phone doesn't know.
+                    val space = BetaSpace(manifest, activeHubUrl = hub, membershipVerified = true, agreedHubs = listOf(hub))
+                    commitBundle(bundle.copy(appState = bundle.appState.copy(spaces = bundle.appState.spaces + space)))
+                }.isSuccess
         }
         commitBundle(bundle.copy(pendingSpaceRestores = bundle.pendingSpaceRestores - settled.toSet()))
     }

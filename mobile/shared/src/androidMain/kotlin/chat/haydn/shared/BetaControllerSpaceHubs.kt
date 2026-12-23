@@ -4,6 +4,8 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import org.json.JSONObject
 
 /** What this session knows about keeping Spaces on several hubs in step. */
@@ -11,7 +13,13 @@ internal class SpaceHubUpkeep {
     val running = AtomicBoolean()
     val nextAtMs = AtomicLong()
     val copies = mutableMapOf<String, SpaceCopy>()
+    /** Hubs that still have to delete something are only asked now and then. */
+    val nextCleanUpAtMs = AtomicLong()
+    /** The regular copies must not work with a list of hubs that is just changing. */
+    val lock = Mutex()
 }
+
+private const val CLEAN_UP_EVERY_MS = 30 * 60_000L
 
 /**
  * Copies this account's own Spaces between their hubs, and moves back to a Space's first hub once it answers again.
@@ -19,12 +27,22 @@ internal class SpaceHubUpkeep {
  */
 internal fun AndroidHaydnBetaController.keepSpaceHubsInStep() {
     val now = System.currentTimeMillis()
-    if (state.value.spaces.none { it.hubs.size > 1 } || now < spaceHubUpkeep.nextAtMs.get()) return
+    val app = state.value
+    val cleanUp = now >= spaceHubUpkeep.nextCleanUpAtMs.get() &&
+        (app.spaces.any { it.leavingHubs.isNotEmpty() } || app.deletedSpaces.any { it.waitingFor.isNotEmpty() })
+    if ((app.spaces.none { it.hubs.size > 1 } && !cleanUp) || now < spaceHubUpkeep.nextAtMs.get()) return
     if (!spaceHubUpkeep.running.compareAndSet(false, true)) return
     spaceHubUpkeep.nextAtMs.set(now + SpaceCopy.CHECK_EVERY_MS)
     controllerScope.launch {
         try {
-            for (space in state.value.spaces.filter { it.hubs.size > 1 }) runCatching { keepInStep(space) }
+            spaceHubUpkeep.lock.withLock {
+                for (space in state.value.spaces.filter { it.hubs.size > 1 }) runCatching { keepInStep(space) }
+                if (cleanUp) {
+                    spaceHubUpkeep.nextCleanUpAtMs.set(now + CLEAN_UP_EVERY_MS)
+                    state.value.spaces.filter { it.leavingHubs.isNotEmpty() }.forEach { runCatching { finishLeaving(it.id) } }
+                    finishDeletingSpaces()
+                }
+            }
         } finally {
             spaceHubUpkeep.running.set(false)
         }
@@ -37,7 +55,11 @@ private suspend fun AndroidHaydnBetaController.keepInStep(space: BetaSpace) {
     val away = space.activeHubUrl.isNotBlank() && space.activeHubUrl != first
     if (away) {
         val back = runCatching { spaceClient().listSpaces(listOf(first), me).second }.getOrNull()
-        if (back?.any { it.spaceId == space.id } != true) return
+        if (back?.any { it.spaceId == space.id } != true) {
+            val deleted = back != null && runCatching { spaceClient().hasSpace(first, me, space.id) }.saysDeleted()
+            if (deleted) serializedTx { commitBundle(bundle.copy(appState = bundle.appState.withoutDeletedSpace(space.id))) }
+            return
+        }
         // What was sent meanwhile goes first, so nobody comes back to a gap.
         if (space.isAdmin(me)) copyBetweenHubs(space, first)
         serializedTx {
@@ -125,4 +147,90 @@ private suspend fun HttpSpaceClient.applyCopy(hub: String, me: String, spaceId: 
         if (e.statusCode != 409) throw e
         applyReplicationSnapshot(hub, me, spaceId, copy, messagesOnly = true)
     }
+}
+
+/**
+ * Puts a Space on [wanted], the main hub first. The new hubs get everything before anybody is sent there, and a hub that
+ * is taken off gives back what only it has before it deletes its copy. If that has to wait, the upkeep goes on with it.
+ */
+internal suspend fun AndroidHaydnBetaController.changeSpaceHubsNow(spaceId: String, wanted: List<String>) {
+    val hubs = SpaceHubFailoverPolicy.orderedCandidateHubs(wanted, emptyList())
+    if (hubs.isEmpty() || hubs.size != wanted.size) throw NotDoneException("Enter an address starting with https://")
+    if (hubs.size > MAX_SPACE_HUBS) throw NotDoneException("A Space can be on up to $MAX_SPACE_HUBS servers.")
+    spaceHubUpkeep.lock.withLock {
+        val app = state.value
+        val me = app.meAccountIdHex
+        val space = app.spaces.firstOrNull { it.id == spaceId } ?: throw NotDoneException("This Space is gone.")
+        if (space.manifest.founderAccountHex != me) throw NotDoneException("Only the owner can change the servers of a Space.")
+        val before = space.listedHubs.ifEmpty { listOf(space.activeHubUrl) }
+        if (hubs == before) return
+        val client = spaceClient()
+        val source = before.firstOrNull { hub ->
+            quietly { client.listSpaces(listOf(hub), me).second.any { it.spaceId == spaceId && it.founderAccountHex == me } } == true
+        } ?: throw NotDoneException("None of this Space’s servers answered. Nothing was changed.")
+        // What the other hubs took while this one was away.
+        val sinceMs = (space.hubsCopiedAtMs - SpaceCopy.OVERLAP_MS).coerceAtLeast(0L)
+        quietly { copyBetweenHubs(space, source) }
+        for (hub in hubs - before.toSet()) {
+            quietly { client.copy(source, hub, me, spaceId, 0L) { true } }
+                ?: throw NotDoneException("$hub didn’t take the Space. Nothing was changed.")
+        }
+        val manifest = try {
+            client.changeHubs(source, me, spaceId, hubs, leaving = source.takeIf { it !in hubs })
+        } catch (e: SpaceHttpStatusException) {
+            throw if (e.statusCode == 404) NotDoneException("This Space’s server is too old for this. Nothing was changed.") else e
+        }
+        serializedTx {
+            changeSpace(spaceId) {
+                val leaving = it.leavingHubs - hubs.toSet() + (before - hubs.toSet()).associateWith { sinceMs }
+                it.copy(manifest = manifest, agreedHubs = hubs, leavingHubs = leaving).onHub(hubs.first())
+            }
+        }
+        for (hub in hubs - source) quietly { client.copy(source, hub, me, spaceId, sinceMs) { true } }
+        finishLeaving(spaceId)
+    }
+}
+
+/** Collects the last messages from hubs that were taken off a Space, and has them delete their copy. */
+private suspend fun AndroidHaydnBetaController.finishLeaving(spaceId: String) {
+    val me = state.value.meAccountIdHex
+    val space = state.value.spaces.firstOrNull { it.id == spaceId && it.manifest.founderAccountHex == me } ?: return
+    val hubs = space.listedHubs
+    val main = hubs.firstOrNull() ?: return
+    val client = spaceClient()
+    val done = space.leavingHubs.filter { (hub, sinceMs) ->
+        try {
+            client.changeHubs(hub, me, spaceId, hubs, leaving = hub)
+            val settled = client.listSpaces(listOf(main), me).second.any { it.spaceId == spaceId && it.activeHubs == hubs }
+            client.copy(hub, main, me, spaceId, sinceMs) { !settled }
+            client.changeHubs(hub, me, spaceId, hubs, leaving = hub, erase = true)
+            true
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: SpaceHttpStatusException) {
+            (e.statusCode == 404 || e.statusCode == 410) && client.isWithout(hub, me, spaceId)
+        } catch (_: Exception) {
+            false
+        }
+    }
+    if (done.isNotEmpty()) serializedTx { changeSpace(spaceId) { it.copy(leavingHubs = it.leavingHubs - done.keys) } }
+}
+
+internal fun AndroidHaydnBetaController.useOfferedSpaceHubsLocked(spaceId: String, hubs: List<String>) = changeSpace(spaceId) { space ->
+    val agreed = space.copy(agreedHubs = space.hubs + space.offeredHubs.filter { it in hubs })
+    if (space.activeHubUrl in space.listedHubs || agreed.hubs.isEmpty()) agreed else agreed.onHub(agreed.hubs.first())
+}
+
+private fun AndroidHaydnBetaController.changeSpace(spaceId: String, change: (BetaSpace) -> BetaSpace) {
+    val app = bundle.appState
+    commitBundle(bundle.copy(appState = app.copy(spaces = app.spaces.map { if (it.id == spaceId) change(it) else it })))
+}
+
+/** Null if it failed. */
+private suspend fun <T> quietly(work: suspend () -> T): T? = try {
+    work()
+} catch (e: CancellationException) {
+    throw e
+} catch (_: Exception) {
+    null
 }

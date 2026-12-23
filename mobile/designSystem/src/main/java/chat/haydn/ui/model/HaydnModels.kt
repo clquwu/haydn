@@ -187,6 +187,8 @@ data class HaydnFixture(
     val privacyClaims: Boolean,
     val hasPreEnrollmentPlaintextIntro: Boolean = false,
     val isReadOnlyArchive: Boolean = false,
+    /** Why it is read-only, if there is more to say than that. */
+    val archiveNote: String? = null,
     val isEnrolling: Boolean = false,
     /** Null for one-to-one chats. The group roster includes the local user. */
     val groupMemberNames: List<String>? = null,
@@ -196,7 +198,7 @@ data class HaydnFixture(
 
     val chatStatus: String
         get() = when {
-            isReadOnlyArchive -> "Archived · Read only"
+            isReadOnlyArchive -> archiveNote ?: "Archived · Read only"
             activeConversationTrust is TrustState.KeyChanged -> activeConversationTrust.label()
             isEnrolling -> "Setting up private chat…"
             groupMemberNames != null -> "${groupMemberNames.size} members"

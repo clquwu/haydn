@@ -46,7 +46,7 @@ internal fun AndroidHaydnBetaController.ensureConversationLocallySendable(
     val convo = bundle.appState.conversations.firstOrNull { it.id == conversationId }
         ?: error("Unknown conversation")
     require(!convo.isReadOnlyArchive) {
-        HaydnErrorCopy.ARCHIVED
+        convo.archiveDividerNote?.takeIf { it == HaydnErrorCopy.CONTACT_DELETED } ?: HaydnErrorCopy.ARCHIVED
     }
     require(convo.trustStatus != BetaTrustStatus.KEY_CHANGED) {
         HaydnErrorCopy.SENDING_PAUSED

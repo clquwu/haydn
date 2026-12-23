@@ -80,6 +80,8 @@ data class HaydnAppState(
     val activeDeviceLinkSession: DeviceLinkSession? = null,
     val spaceHubUrls: List<String> = listOf("http://127.0.0.1:8788"),
     val spaces: List<BetaSpace> = emptyList(),
+    val deletedSpaces: List<DeletedSpace> = emptyList(),
+    val accountDeletion: AccountDeletion? = null,
     val activeSpaceId: String? = null,
     val activeSpaceChannelId: String? = null,
     val favoriteGifs: List<GifSearchItem> = emptyList(),

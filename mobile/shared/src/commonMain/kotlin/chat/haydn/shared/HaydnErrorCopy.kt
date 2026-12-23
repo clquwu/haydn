@@ -1,5 +1,8 @@
 package chat.haydn.shared
 
+/** Something that didn't work, in words for the user. */
+class NotDoneException(val userMessage: String) : IllegalStateException(userMessage)
+
 /** Only show known, user-facing messages. Other failures can contain server replies or local paths. */
 object HaydnErrorCopy {
     internal const val SERVER_ADDRESS = "Enter a server address starting with https://"
@@ -15,9 +18,12 @@ object HaydnErrorCopy {
     internal const val CHECK_CONNECTION = "Couldn’t verify your account. Check your connection and try again."
     internal const val ACCOUNT_NOT_ON_SERVERS = "These servers don’t know this account. Enter the servers you used before under Advanced network settings."
 
+    internal const val ACCOUNT_DELETED = "This account was deleted. It can’t be restored."
+    const val CONTACT_DELETED = "This person deleted their account."
+
     fun account(error: Throwable, restoring: Boolean): String = when (val message = error.message) {
         SERVER_ADDRESS, SETUP_PENDING, ACCOUNT_UNAVAILABLE, ACCOUNT_NOT_ON_SERVERS, RESTORED_ELSEWHERE, DEVICE_REMOVED,
-        ALREADY_OPEN, STILL_OPENING, CHECK_WORDS, OTHER_ACCOUNT, CONFLICTING_RECORDS, CHECK_CONNECTION,
+        ALREADY_OPEN, STILL_OPENING, CHECK_WORDS, ACCOUNT_DELETED, OTHER_ACCOUNT, CONFLICTING_RECORDS, CHECK_CONNECTION,
         HandlePolicy.FORMAT_ERROR, "Enter a display name", "Enter a shorter display name" -> message
         else -> if (restoring) {
             "Couldn’t finish restoring your account. Check your connection and try again."
@@ -27,6 +33,9 @@ object HaydnErrorCopy {
     }
 
     const val ALREADY_ASKED = "You already asked this person for a chat. They will see your first message."
+    internal const val SPACE_MOVED = "This Space moved to another server. Ask for a new invite link."
+    internal const val SPACE_DELETED = "The owner deleted this Space."
+
     const val SLOW_MODE = "Slow mode is on. Wait a moment before you send again."
     const val NO_POSTING = "You can’t post in this channel."
 
@@ -49,7 +58,8 @@ object HaydnErrorCopy {
         val message = error.message.orEmpty()
         return when {
             message == EMPTY_RECORDING || message == LONG_RECORDING || message == EMPTY_FILE ||
-                message == LARGE_FILE || message == ARCHIVED || message == SENDING_PAUSED -> message
+                message == LARGE_FILE || message == ARCHIVED || message == CONTACT_DELETED ||
+                message == SENDING_PAUSED -> message
             message.startsWith(FULL_QUEUE) -> FULL_QUEUE
             message.startsWith("text body must be") -> "This message is too long. Send it in shorter parts."
             message == "voice note duration out of bounds" -> "Record a voice note up to 30 minutes long."

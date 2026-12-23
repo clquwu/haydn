@@ -1,0 +1,212 @@
+package chat.haydn.shared
+
+import java.io.File
+import java.io.IOException
+import java.security.KeyStore
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.sync.withLock
+
+/** True once every chat with this person was closed because they deleted their account. */
+internal fun AndroidHaydnBetaController.isDeletedContact(accountIdHex: String): Boolean {
+    val chats = bundle.conversationMeta.filterValues { it.peerAccountIdHex == accountIdHex }.keys
+    val closed = bundle.appState.conversations.filter { it.archiveDividerNote == HaydnErrorCopy.CONTACT_DELETED }.map { it.id }.toSet()
+    return chats.isNotEmpty() && closed.containsAll(chats)
+}
+
+/**
+ * One of the servers said that this person deleted their account. It counts once every server of the chats with them says
+ * so or never had it, because a closed chat never opens again. One that has been gone for days isn't waited for. The
+ * user's other servers don't count: they may only have it because this phone copied it there.
+ */
+internal suspend fun AndroidHaydnBetaController.noteDeletedContact(accountIdHex: String): Boolean {
+    if (isDeletedContact(accountIdHex)) return true
+    val chats = bundle.conversationMeta.filterValues { it.peerAccountIdHex == accountIdHex }
+    val servers = chats.values.flatMap { listOf(it.originOperatorUrl, it.secondOperatorUrl) }.map { it.trim().trimEnd('/') }.filter { it.isNotEmpty() }.distinct()
+    if (!saysAccountDeleted(servers.filterNot(::isGivenUp).map { relayClientForChat(it).accountStatus(it, accountIdHex) })) return false
+    liveFencedConversations += chats.keys
+    if (cachedEndpointKey?.groupIdHex in chats) closeCachedEndpoint()
+    val app = bundle.appState
+    commitBundle(
+        bundle.copy(
+            conversationMeta = bundle.conversationMeta.mapValues { (id, meta) -> if (id in chats) meta.copy(egressFenced = true) else meta },
+            outboxDrafts = bundle.outboxDrafts.mapValues { (id, drafts) ->
+                if (id !in chats) drafts
+                else drafts.map { if (it.status == "queued" || it.status == "prepared") it.copy(status = "quarantined", quarantineReason = HaydnErrorCopy.CONTACT_DELETED) else it }
+            },
+            appState = app.copy(conversations = app.conversations.map { if (it.id in chats) it.withDeletedContact() else it }),
+        ),
+    )
+    // Nobody can change who is in their groups any more.
+    bundle.smallGroups.values.filter { it.ownerAccountIdHex == accountIdHex }.forEach { markSmallGroupOwnerLostReadOnly(it.groupIdHex) }
+    return true
+}
+
+/** Every relay that has something of this account, as far as this phone knows. The account's own ones come last: they still help the others. */
+private fun PersistedBetaBundle.relaysOfAccount(): List<String> =
+    (chatServers() + serversDownSinceMs.filterValues { it == REMOVED_BY_USER }.keys + appState.relayUrls).map { it.trim().trimEnd('/') }
+        .filter { it.isNotEmpty() }.asReversed().distinct().asReversed()
+
+private fun PersistedBetaBundle.hubsOfAccount(): List<String> = SpaceHubFailoverPolicy.orderedCandidateHubs(
+    appState.spaces.flatMap { listOf(it.activeHubUrl) + it.hubs + it.leavingHubs.keys } + appState.deletedSpaces.flatMap { it.waitingFor } +
+        // The address that is filled in before there is any hub isn't one that has the account.
+        pendingSpaceRestores.map { it.hubUrl } + (appState.spaceHubUrls - HaydnAppState().spaceHubUrls.toSet()),
+    emptyList(),
+)
+
+internal suspend fun AndroidHaydnBetaController.deleteAccountNow() = syncMutex.withLock {
+    val me = state.value.meAccountIdHex
+    check(state.value.isOnboarded && me.isNotBlank()) { "No account to delete" }
+    val (hubs, relays) = serializedTx { bundle.hubsOfAccount() to bundle.relaysOfAccount() }
+    val servers = (hubs + relays).distinct()
+    _deletingAccount.value = true
+    try {
+        changeDeletion { AccountDeletion(servers, begun = it?.begun == true) }
+        runCatching { leaveSpaceVoice() }
+        runCatching { endActiveCall() }
+        val owners = ownersElsewhere(hubs)
+        // On each hub in turn, so that all of them agree. What doesn't answer here goes with the account below.
+        for (space in state.value.spaces.filter { it.manifest.founderAccountHex == me }) runCatching { deleteSpaceNow(space.id) }
+        for (server in servers) {
+            val answers = listOfNotNull(
+                if (server in hubs) answerOf { deleteOnHub(server, owners) } else null,
+                if (server in relays) answerOf { deleteOnRelay(server) } else null,
+            )
+            changeDeletion { it?.after(server, answers) }
+        }
+        if (state.value.accountDeletion?.waitingFor?.isEmpty() == true) eraseThisPhoneNow()
+    } finally {
+        _deletingAccount.value = false
+    }
+}
+
+private suspend fun AndroidHaydnBetaController.changeDeletion(change: (AccountDeletion?) -> AccountDeletion?) = serializedTx {
+    commitBundle(bundle.copy(appState = bundle.appState.copy(accountDeletion = change(bundle.appState.accountDeletion))))
+}
+
+private suspend fun answerOf(ask: suspend () -> DeletionAnswer): DeletionAnswer = try {
+    ask()
+} catch (e: CancellationException) {
+    throw e
+} catch (_: Exception) {
+    DeletionAnswer.NOT_CONFIRMED
+}
+
+private suspend fun AndroidHaydnBetaController.deleteOnRelay(server: String): DeletionAnswer {
+    val me = state.value.meAccountIdHex
+    val relay = serializedTx { relayClientFor(listOf(server), through = bundle.appState.relayUrls) }
+    serverOutages.forget(OhttpRoutingPolicy.normalizeOrigin(server))
+    val route = "/v1/accounts/$me/delete"
+    repeat(2) { attempt ->
+        when (relay.deleteAccount(server, me, proofSigner("POST", route))) {
+            204, 410 -> return DeletionAnswer.DELETED
+            401, 404, 409 -> Unit
+            else -> return DeletionAnswer.NOT_CONFIRMED
+        }
+        // It never had the account, is too old for this request, or misses the newest record and so doesn't believe it.
+        when (relay.accountStatus(server, me)) {
+            404 -> return DeletionAnswer.NEVER_THERE
+            410 -> return DeletionAnswer.DELETED
+            200, 409 -> if (attempt == 0) serializedTx {
+                sharedAccountRecords.remove(server)
+                sendOwnRecordAgain()
+                shareAccountWithChatServer(server)
+            }
+            else -> return DeletionAnswer.NOT_CONFIRMED
+        }
+    }
+    return DeletionAnswer.NOT_CONFIRMED
+}
+
+/**
+ * A hub that was away when a Space changed hands would delete it together with its former owner. By hub and Space, who
+ * the owner is by now.
+ */
+private suspend fun AndroidHaydnBetaController.ownersElsewhere(hubs: List<String>): Map<Pair<String, String>, String> {
+    val client = spaceClient()
+    val me = state.value.meAccountIdHex
+    val known = hubs.filter { runCatching { client.accountStatus(it, me) }.getOrNull() == 200 }
+    return buildMap {
+        for (hub in known) {
+            val claimed = runCatching { client.listSpaces(listOf(hub), me).second }.getOrDefault(emptyList()).filter { it.founderAccountHex == me }
+            for (space in claimed) {
+                val others = (known - hub).mapNotNull { runCatching { client.manifest(it, me, space.spaceId) }.getOrNull() } +
+                    state.value.spaces.filter { it.id == space.spaceId }.map { it.manifest }
+                newerOwner(space, others)?.let { put(hub to space.spaceId, it) }
+            }
+        }
+    }
+}
+
+private suspend fun AndroidHaydnBetaController.deleteOnHub(hub: String, owners: Map<Pair<String, String>, String>): DeletionAnswer {
+    val client = spaceClient()
+    val me = state.value.meAccountIdHex
+    when (client.accountStatus(hub, me)) {
+        200 -> Unit
+        404 -> return DeletionAnswer.NEVER_THERE
+        410 -> return DeletionAnswer.DELETED
+        else -> return DeletionAnswer.NOT_CONFIRMED
+    }
+    for ((place, owner) in owners.filterKeys { it.first == hub }) client.transferOwner(listOf(hub), me, place.second, owner)
+    return try {
+        client.deleteAccount(hub, me)
+        DeletionAnswer.DELETED
+    } catch (e: SpaceHttpStatusException) {
+        if (e.statusCode == 410) DeletionAnswer.DELETED else DeletionAnswer.NOT_CONFIRMED
+    }
+}
+
+internal suspend fun AndroidHaydnBetaController.eraseThisPhoneNow() {
+    if (state.value.accountDeletion == null) throw IOException("Nothing to erase")
+    runCatching { leaveSpaceVoice() }
+    runCatching { endActiveCall() }
+    serializedTx {
+        // From here on the next start goes on with it.
+        commitBundle(bundle.copy(appState = bundle.appState.copy(accountDeletion = bundle.appState.accountDeletion?.copy(erasing = true))))
+        eraseEverythingLocked()
+    }
+    initialize()
+}
+
+/** Keys first, so that whatever is left after an interruption can't be read any more. */
+internal fun AndroidHaydnBetaController.eraseEverythingLocked() {
+    closeCachedEndpoint()
+    closeCachedAccount()
+    clearCachedKeyStores()
+    val kept = stateStore.namespaces.map { PlatformCrypto.sha256(it.toByteArray(Charsets.UTF_8)).toHexLower() }.toSet()
+    // All of the app's keys, also the passkey. The state's own go last, with the state.
+    val keys = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+    keys.aliases().toList().filter { alias -> kept.none { it in alias } }.forEach(keys::deleteEntry)
+    val root = appContext.noBackupFilesDir
+    for (folder in listOf("coppice-keystore-v2", "coppice-keystore", "coppice-state")) {
+        File(root, folder).listFiles().orEmpty().filter { it.name !in kept }.forEach { it.deleteRecursively() }
+    }
+    File(root, "haydn-voice-drafts").listFiles().orEmpty().forEach { it.delete() }
+    // An update of the app may be there, which has nothing to do with the account.
+    appContext.cacheDir.listFiles().orEmpty().filter { it.name != "update" }.forEach { it.deleteRecursively() }
+    stateStore.wipeAll()
+    appContext.getSystemService(android.app.NotificationManager::class.java)?.cancelAll()
+
+    liveFencedConversations.clear()
+    cachedOwnerSessions.clear()
+    verifiedStatementCache.clear()
+    forgetLoadedHistory()
+    browserSessions.clear()
+    unsavedMissedCalls.clear()
+    spaceSessionTokens.clear()
+    sharedAccountRecords.clear()
+    chatServerRetryAtMs.clear()
+    secondServerRetryAtMs.clear()
+    refusedSecondServers.clear()
+    chatsLostByServer.clear()
+    secondWakeServers = emptyMap()
+    refusedChats.clear()
+    closeRetryAtMs.clear()
+    handleAskedAtMs.clear()
+    backupMemory = BackupMemory()
+    lastFullHousekeepingAtMs = 0L
+    foregroundThreadConversationId = null
+    cachedRelayClient = null
+    serverKeyring.clear()
+    bundle = PersistedBetaBundle()
+    _state.value = HaydnAppState()
+}

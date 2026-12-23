@@ -37,6 +37,11 @@ class ServerOutages {
         lastAnswerAtMs = nowMs
     }
 
+    /** The next request goes to [server] in any case, because the user asked for it. */
+    fun forget(server: String) {
+        outages = outages - server
+    }
+
     private fun known(server: String): Outage? = outages[server]?.takeIf { lastAnswerAtMs >= it.failedAtMs }
 
     companion object {

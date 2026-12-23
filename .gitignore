@@ -32,3 +32,6 @@ keys.yml
 
 # Built by core/scripts/build_web_coppice.sh
 /web/vendor/
+
+# Kotlin compiler sessions
+.kotlin/

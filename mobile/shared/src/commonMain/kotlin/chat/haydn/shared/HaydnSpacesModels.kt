@@ -118,6 +118,42 @@ data class SpaceManifestInfo(
     @SerialName("updated_at_ms") val updatedAtMs: Long = 0L,
 )
 
+/** A Space its owner deleted, until the user has seen that and every hub has done it. */
+@Serializable
+data class DeletedSpace(
+    val id: String,
+    val name: String,
+    val byMe: Boolean = false,
+    /** Hubs that haven't confirmed it. Only the owner's phone can ask them again. */
+    val waitingFor: List<String> = emptyList(),
+    val seen: Boolean = false,
+)
+
+/** Moves to another Space if the open one is gone. */
+internal fun HaydnAppState.withActiveSpaceIn(spaces: List<BetaSpace>): HaydnAppState =
+    if (spaces.any { it.id == activeSpaceId }) this else copy(activeSpaceId = spaces.firstOrNull()?.id)
+
+internal fun HaydnAppState.withoutDeletedSpace(spaceId: String, waitingFor: List<String> = emptyList()): HaydnAppState {
+    val space = spaces.firstOrNull { it.id == spaceId } ?: return this
+    val left = spaces.filterNot { it.id == spaceId }
+    val note = DeletedSpace(spaceId, space.name, byMe = space.manifest.founderAccountHex == meAccountIdHex, waitingFor)
+    return copy(spaces = left, deletedSpaces = deletedSpaces.filterNot { it.id == spaceId } + note).withActiveSpaceIn(left)
+}
+
+/** Changes a note, and drops it once nothing is left to do or to say. */
+internal fun HaydnAppState.updateDeletedSpace(spaceId: String, change: (DeletedSpace) -> DeletedSpace): HaydnAppState =
+    copy(deletedSpaces = deletedSpaces.map { if (it.id == spaceId) change(it) else it }.filterNot { it.seen && it.waitingFor.isEmpty() })
+
+/** Its owner can move a Space, but can't make this phone contact a hub that its user never agreed to. */
+internal fun HaydnAppState.followingSpaceOwners(before: HaydnAppState): HaydnAppState {
+    if (spaces.isEmpty()) return this
+    val known = SpaceHubFailoverPolicy.orderedCandidateHubs(spaceHubUrls + relayUrls + spaces.flatMap { it.agreedHubs.orEmpty() }, emptyList())
+    val saved = before.spaces.associateBy { it.id }
+    return copy(spaces = spaces.map { space -> space.followingOwner(saved[space.id]) { it in known || socks5ProxyAddress.isNotBlank() } })
+}
+
+const val MAX_SPACE_HUBS = 5
+
 /** Newest matches first. When not [complete], there may be older matches than these. */
 @Serializable
 data class SpaceSearchPage(
@@ -321,10 +357,27 @@ data class BetaSpace(
     val latestAnchor: SpaceManifestAnchorInfo? = null,
     /** When this phone last brought all of the Space's hubs up to date. */
     val hubsCopiedAtMs: Long = 0L,
+    /** Hubs this phone may contact for this Space. Null until it was saved for the first time, which allows all of them. */
+    val agreedHubs: List<String>? = null,
+    /** Hubs its owner took off that haven't deleted their copy yet, and since when their messages may be missing elsewhere. */
+    val leavingHubs: Map<String, Long> = emptyMap(),
 ) {
     val id: String get() = manifest.spaceId
-    /** The Space's own hubs, the one everyone should use first. */
-    val hubs: List<String> get() = SpaceHubFailoverPolicy.orderedCandidateHubs(manifest.activeHubs, emptyList())
+    /** All hubs in the Space's settings, the one everyone should use first. */
+    val listedHubs: List<String> get() = SpaceHubFailoverPolicy.orderedCandidateHubs(manifest.activeHubs, emptyList())
+    /** Those this phone uses. */
+    val hubs: List<String> get() = listedHubs.filter { agreedHubs == null || it in agreedHubs }
+    /** The owner added them. Contacting them shows them this phone, so the user decides. */
+    val offeredHubs: List<String> get() = listedHubs - hubs.toSet()
+
+    /** Follows the owner to the hubs this phone already [mayContact], and to no other. [before] is how it was saved last. */
+    internal fun followingOwner(before: BetaSpace?, mayContact: (String) -> Boolean): BetaSpace {
+        val listed = listedHubs
+        val agreed = agreedHubs ?: (before ?: this).listedHubs
+        val next = copy(agreedHubs = listed.filter { it in agreed || mayContact(it) })
+        val leftBehind = activeHubUrl !in listed && before != null && activeHubUrl in before.listedHubs
+        return if (leftBehind && next.hubs.isNotEmpty()) next.onHub(next.hubs.first()) else next
+    }
 
     fun isAdmin(accountIdHex: String): Boolean =
         accountIdHex == manifest.founderAccountHex || accountIdHex in manifest.adminAccounts

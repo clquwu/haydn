@@ -202,6 +202,7 @@ internal suspend fun AndroidHaydnBetaController.refreshPeerStatementsStrict(peer
             expectedMinRevision = currentRev,
             expectedDigestAtMinRev = cachedInfo?.digestHex,
         )
+        .also { if (relay.saysDeleted(peerAccount) && noteDeletedContact(peerAccount)) throw IOException("The account was deleted") }
         .getOrThrow()
     if (newer.isEmpty()) return
     var prev = cachedJson

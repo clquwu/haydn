@@ -49,4 +49,19 @@ class SpacesScreenHostTest {
         assertEquals("Mod", mod.toMessage(space.manifest).role)
         assertNull(mod.copy(authorRoleIds = listOf("member")).toMessage(space.manifest).role)
     }
+
+    @Test fun aDeletedSpaceNamesTheServersThatHaveNotConfirmed() {
+        val mine = DeletedSpace("s", "Club", byMe = true, waitingFor = listOf("https://b.example"))
+        assertTrue(mine.explanation().contains("https://b.example"))
+        assertEquals("All of its servers have deleted it.", mine.copy(waitingFor = emptyList()).explanation())
+        assertEquals("Its owner deleted it, so nobody can open it any more.", mine.copy(byMe = false).explanation())
+    }
+
+    @Test fun theDeletionScreenNeverClaimsMoreThanWasDone() {
+        val waiting = AccountDeletion(waitingFor = listOf("https://b.example"))
+        assertEquals("Deleting your account", waiting.title(deleting = true))
+        assertEquals("Your account wasn’t deleted", waiting.title(deleting = false))
+        assertEquals("Your account isn’t deleted everywhere yet", waiting.copy(begun = true).title(deleting = false))
+        assertEquals("This phone isn’t erased yet", AccountDeletion(begun = true).title(deleting = false))
+    }
 }

@@ -21,6 +21,7 @@
 | Invites and requests to chat | Which account sent them and when, not the name or text | Up to 30 days |
 | Message backup, if it's on | No | Until you turn it off, or a year without use |
 | Your contact list for restoring your account | No | As long as the account exists |
+| The number of a deleted account or Space, and nothing else about it | Yes | For good, so that an old phone or a backup can't bring it back |
 
 Servers keep encrypted backups of all this for up to 7 days. Unused files can move to Sia, a storage network of many independent hosts. They are encrypted before they leave your phone.
 
@@ -40,6 +41,17 @@ A Space is not a private chat. The server that hosts it can read its channels, i
 - **A Space's servers see your IP address** together with your account, because the app contacts them directly. With a proxy they see the proxy's address.
 - Voice channels in a Space aren't end-to-end encrypted: the Space's server hands out their keys, so whoever runs it could listen.
 
+The owner can delete a Space, or move it to other servers. A server that a Space has left deletes its messages at once. It can keep the settings and the list of members for up to 90 days, so that members who were away still find the new server. When a Space changes hands, the servers keep the public keys that prove it.
+
+## Deleting your account
+
+In the app: **You**, then **Delete account**. The app asks every server it knows of, and then erases the phone.
+
+- **What goes:** your account, username, requests, invites, message backup and files on those servers, your chats there, the Spaces you own, and what you wrote in other people's Spaces. There, your posts show "Deleted account" without their text.
+- **What stays:** messages and files that people already received, and anything they saved. Your number stays on the servers as a mark. Encrypted backups are gone after 7 days. If you once handed a Space to somebody else, the keys that prove it may stay.
+- **If a server doesn't answer,** the app names it. You can try again later, or erase the phone anyway. Then that server keeps what it has. The app can't ask servers that it has forgotten, for example after a restore from the 24 words.
+- Your contacts see that you deleted your account.
+
 ## Searching for GIFs
 
 Your search words go through our server to GifCities, a service of the Internet Archive. It sees our server, not you.
@@ -54,6 +66,7 @@ Messages and keys are stored encrypted, and Android leaves them out of its cloud
 
 ## What we can't do yet
 
-- Delete an account from the servers with a button. Removing your username, blocking people and turning off the message backup do work today. Uninstalling the app only deletes what is on the phone.
+- Delete an account without the app or its 24 recovery words. Nobody else can prove that it is yours. Uninstalling the app only deletes what is on the phone.
+- Make a server delete something while it is down, or one that runs an old version. The app tells you when a server hasn't confirmed it.
 - Hide who chats with whom from the servers.
 - Promise what other people's servers do. Each server says who runs it, in which country, and how to reach them: in the app under **Other servers**, or at `https://SERVER/v1/node`. Ask them about your data there.

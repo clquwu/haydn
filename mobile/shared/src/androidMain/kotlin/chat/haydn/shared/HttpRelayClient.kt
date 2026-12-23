@@ -43,6 +43,28 @@ class HttpRelayClient(
 
     fun isWaitingForRecord(accountIdHex: String): Boolean = operatorUrls.any { "$it|$accountIdHex" in waitingForRecord }
 
+    /** Accounts that were deleted on a server, as `server|account`. */
+    private val deletedThere: MutableSet<String> = ConcurrentHashMap.newKeySet()
+
+    fun saysDeleted(accountIdHex: String): Boolean = operatorUrls.any { "$it|$accountIdHex" in deletedThere }
+
+    /** The status of a question for the newest account record. Null without an answer. */
+    internal suspend fun accountStatus(server: String, accountIdHex: String): Int? = withContext(Dispatchers.IO) {
+        requireHex64(accountIdHex, "accountIdHex")
+        try {
+            getRaw("$server/v1/accounts/$accountIdHex/statements/latest", MAX_JSON_BYTES).first
+        } catch (_: IOException) {
+            null
+        }
+    }
+
+    /** The answer's status. */
+    internal suspend fun deleteAccount(server: String, accountIdHex: String, proofForOp: OperatorProofSigner): Int = withContext(Dispatchers.IO) {
+        requireHex64(accountIdHex, "accountIdHex")
+        val headers = proofHeaderFor(server, proofForOp)
+        sendRaw("POST", "$server/v1/accounts/$accountIdHex/delete", ByteArray(0), null, readTimeoutMs = 30_000, extraHeaders = headers).first
+    }
+
     private val cachedTurn = ConcurrentHashMap<String, Pair<TurnCredentials, Long>>()
 
     private fun resolveProxy(): Proxy? {
@@ -589,6 +611,11 @@ class HttpRelayClient(
                         perOperatorRev[base] = 0L
                         notFoundCount++
                     }
+                    410 -> {
+                        deletedThere += "$base|$accountIdHex"
+                        failureCount++
+                        lastErr = "deleted"
+                    }
                     else -> {
                         failoverPool.recordFailure(base, OperatorCapability.QUIL_ANCHOR, System.currentTimeMillis())
                         failureCount++
@@ -750,6 +777,10 @@ class HttpRelayClient(
                                 opHeadDigest[base] = ""
                                 headOkCount++
                             }
+                            410 -> {
+                                deletedThere += "$base|$accountIdHex"
+                                headFailErr = IOException("The account was deleted on ${safeHostLabel(base)}")
+                            }
                             else -> throw IOException("Head verification failed on ${safeHostLabel(base)} (HTTP $code)")
                         }
                     } catch (t: Throwable) {
@@ -816,6 +847,7 @@ class HttpRelayClient(
                             "$base/v1/accounts/$accountIdHex/statements?from_revision=$cursor",
                             MAX_JSON_BYTES,
                         )
+                        if (code == 410) deletedThere += "$base|$accountIdHex"
                         if (code != 200) {
                             throw if (code == 503) SubsystemUnavailableException(503)
                             else IOException("Statement list failed (HTTP $code)")

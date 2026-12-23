@@ -13,6 +13,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.FactCheck
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.DeleteForever
 import androidx.compose.material.icons.rounded.Devices
 import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.Badge
@@ -76,6 +77,7 @@ internal fun SettingsSheet(
     val scope = rememberCoroutineScope()
     var linkedDevices by remember { mutableStateOf(false) }
     var networkPrivacy by remember { mutableStateOf(false) }
+    var deleteAccount by remember { mutableStateOf(false) }
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         // The sheet has its own window, including when recovery words are entered for export.
@@ -99,6 +101,8 @@ internal fun SettingsSheet(
                 SheetRow("Linked devices & browsers", Icons.Rounded.Devices, state.deviceCountLabel) {
                     linkedDevices = true
                 }
+                SheetDivider()
+                SheetRow("Delete account", Icons.Rounded.DeleteForever) { deleteAccount = true }
             }
 
             SheetGroup("Privacy") {
@@ -201,6 +205,7 @@ internal fun SettingsSheet(
     }
     if (linkedDevices) LinkedDevicesSheet(state, controller) { linkedDevices = false }
     if (networkPrivacy) NetworkPrivacySheet(state, controller) { networkPrivacy = false }
+    if (deleteAccount) DeleteAccountSheet(state, controller) { deleteAccount = false }
 }
 
 @Composable

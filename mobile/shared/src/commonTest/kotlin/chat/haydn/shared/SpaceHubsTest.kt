@@ -41,4 +41,65 @@ class SpaceHubsTest {
         // A hub that didn't answer is not asked every minute.
         assertFalse(copied.copy(complete = false).isDue(2, 60_000))
     }
+
+    private fun BetaSpace.on(vararg hubs: String, revision: Long = 2) = copy(manifest = manifest.copy(activeHubs = hubs.toList(), manifestRevision = revision))
+    private val saved = space.followingOwner(null) { false }
+
+    @Test
+    fun aSpaceFromBeforeKeepsItsHubs() {
+        assertEquals(listOf(first, second), saved.hubs)
+        assertEquals(emptyList(), saved.offeredHubs)
+        // The same when the owner changes the list before this phone has saved which hubs it agreed to.
+        val changed = space.on(first, "https://new.example").followingOwner(space) { false }
+        assertEquals(listOf(first), changed.hubs)
+        assertEquals(listOf("https://new.example"), changed.offeredHubs)
+    }
+
+    @Test
+    fun theOwnerCannotSendThisPhoneToAHubOfTheirChoice() {
+        val added = saved.on(first, second, "https://spy.example").followingOwner(saved) { false }
+        assertEquals(listOf(first, second), added.hubs)
+        assertEquals(listOf("https://spy.example"), added.offeredHubs)
+        assertEquals(first, added.activeHubUrl)
+        val moved = saved.on("https://spy.example").followingOwner(saved) { false }
+        assertEquals(emptyList(), moved.hubs)
+        assertEquals(first, moved.activeHubUrl)
+        // Taken off and added again, a hub is a new one.
+        assertEquals(listOf(second), added.on(second).followingOwner(added) { false }.let { it.on(second, first).followingOwner(it) { false } }.hubs)
+    }
+
+    @Test
+    fun aPhoneFollowsToAHubItAlreadyKnows() {
+        val moved = saved.on(second).followingOwner(saved) { false }
+        assertEquals(second, moved.activeHubUrl)
+        assertTrue(moved.messagesByChannel.isEmpty())
+        val known = saved.on("https://mine.example").followingOwner(saved) { it == "https://mine.example" }
+        assertEquals("https://mine.example", known.activeHubUrl)
+        // Somebody may have joined through another address of the hub. That goes on working.
+        val alias = saved.copy(activeHubUrl = "https://alias.example")
+        assertEquals("https://alias.example", alias.on(second).followingOwner(alias) { false }.activeHubUrl)
+    }
+
+    @Test
+    fun ownServersCountAsKnown() {
+        val before = HaydnAppState(spaces = listOf(saved), spaceHubUrls = listOf("https://mine.example"), relayUrls = emptyList())
+        fun follow(app: HaydnAppState, hub: String) = app.copy(spaces = listOf(saved.on(hub))).followingSpaceOwners(app).spaces.single().hubs
+        assertEquals(listOf("https://mine.example"), follow(before, "https://mine.example/"))
+        assertEquals(emptyList(), follow(before, "https://other.example"))
+        assertEquals(listOf("https://other.example"), follow(before.copy(socks5ProxyAddress = "127.0.0.1:9050"), "https://other.example"))
+    }
+
+    @Test
+    fun aDeletedSpaceLeavesANoteUntilAllIsDone() {
+        val app = HaydnAppState(meAccountIdHex = "me", spaces = listOf(space), activeSpaceId = "s")
+        val gone = app.withoutDeletedSpace("s", waitingFor = listOf(second))
+        assertEquals(emptyList(), gone.spaces)
+        assertEquals(null, gone.activeSpaceId)
+        assertEquals(DeletedSpace("s", "Club", byMe = true, waitingFor = listOf(second)), gone.deletedSpaces.single())
+        assertEquals(gone, gone.withoutDeletedSpace("s"))
+        val seen = gone.updateDeletedSpace("s") { it.copy(seen = true) }
+        assertEquals(1, seen.deletedSpaces.size)
+        assertEquals(emptyList(), seen.updateDeletedSpace("s") { it.copy(waitingFor = emptyList()) }.deletedSpaces)
+        assertFalse(app.copy(meAccountIdHex = "member").withoutDeletedSpace("s").deletedSpaces.single().byMe)
+    }
 }

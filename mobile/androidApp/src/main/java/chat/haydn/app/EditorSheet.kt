@@ -36,6 +36,7 @@ import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.SecureFlagPolicy
+import chat.haydn.shared.NotDoneException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
@@ -118,6 +119,7 @@ internal class EditorAction(private val scope: CoroutineScope) {
                 message = when (e) {
                     is AuthError -> e.userMessage
                     is BackupFileError -> e.userMessage
+                    is NotDoneException -> e.userMessage
                     else -> failure
                 }
             } finally {

@@ -50,6 +50,7 @@ private class SyncRound(
  * instructions, and never compiles one half that size.
  */
 internal suspend fun AndroidHaydnBetaController.syncNowInternal(): Result<Unit> = syncMutex.withLock {
+    if (state.value.accountDeletion != null) return@withLock Result.success(Unit)
     val news = askWhatChanged()
     val sync = serializedTx { runCatching { beginSync(news) } }.getOrElse { return@withLock Result.failure(it) }
         ?: return@withLock Result.success(Unit)
@@ -215,13 +216,11 @@ private suspend fun AndroidHaydnBetaController.beginSync(news: News?): SyncRound
         ownFresh = runCatching { refreshOwnStatementsStrict() }
     }
     val ownFreshOk = ownFresh
-        .onFailure { syncIssues += "checking your account for changes" }
+        .onFailure { syncIssues += if (relay.saysDeleted(app.meAccountIdHex)) "this account was deleted" else "checking your account for changes" }
         .isSuccess
     val peerFreshOk = mutableMapOf<String, Boolean>()
     for (peerAcct in bundle.peerStatementsJson.keys.toList()) {
-        peerFreshOk[peerAcct] = runCatching { refreshPeerStatementsStrict(peerAcct) }
-            .onFailure { syncIssues += "checking your contacts’ accounts for changes" }
-            .isSuccess
+        peerFreshOk[peerAcct] = isUpToDate(peerAcct, syncIssues)
     }
 
     for (held in bundle.heldInviteRequests.values.filter { it.notBeforeSecs <= PlatformCrypto.nowEpochMillis() / 1000L }) {
@@ -293,9 +292,17 @@ private suspend fun AndroidHaydnBetaController.beginShortSync(chats: List<String
     val issues = mutableListOf<String>()
     val ownFresh = runCatching { refreshOwnStatementsStrict() }.onFailure { issues += "checking your account for changes" }.isSuccess
     val peerFresh = chats.mapNotNull { bundle.conversationMeta[it]?.peerAccountIdHex }.distinct().associateWith { peer ->
-        runCatching { refreshPeerStatementsStrict(peer) }.onFailure { issues += "checking your contacts’ accounts for changes" }.isSuccess
+        isUpToDate(peer, issues)
     }
     return SyncRound(bundle.appState.meAccountIdHex, issues, ownFresh, peerFresh, only = chats)
+}
+
+/** Also when the account was deleted: its chats are closed then, and there is nothing more to check. */
+private suspend fun AndroidHaydnBetaController.isUpToDate(peer: String, issues: MutableList<String>): Boolean {
+    if (isDeletedContact(peer)) return true
+    val checked = runCatching { refreshPeerStatementsStrict(peer) }.isSuccess || isDeletedContact(peer)
+    if (!checked) issues += "checking your contacts’ accounts for changes"
+    return checked
 }
 
 /** Something this phone started and has to finish. */

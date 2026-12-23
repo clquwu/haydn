@@ -55,6 +55,7 @@ internal fun SpaceManagement(
     }
     if (me == manifest.founderAccountHex) {
         SheetHint("Transfer ownership under Members before leaving this Space.")
+        DeleteSpace(space, controller, action, close)
     } else {
         ConfirmSpaceAction("Leave Space", "You’ll need an invite to rejoin ${space.name}.", action) {
             action.run("Leaving…", "Could not leave this Space.") {

@@ -125,7 +125,7 @@ internal fun SpacesSheet(
                         RotateInvite(space, controller, action)
                     }
                     ExpandableRow("Hub settings", Icons.Rounded.Settings) {
-                        HubSettings(space, state.spaceHubUrls, controller, action)
+                        HubSettings(space, me == space.manifest.founderAccountHex, state.spaceHubUrls, controller, action)
                     }
                 } else {
                     InviteDetails(space, action, share)
@@ -264,10 +264,11 @@ private fun RotateInvite(space: BetaSpace, controller: HaydnBetaController, acti
 }
 
 @Composable
-private fun HubSettings(space: BetaSpace, urls: List<String>, controller: HaydnBetaController, action: EditorAction) {
+private fun HubSettings(space: BetaSpace, owner: Boolean, urls: List<String>, controller: HaydnBetaController, action: EditorAction) {
     Text("Space hubs", style = MaterialTheme.typography.titleMedium)
     Text("Active · ${space.activeHubUrl}")
-    space.manifest.activeHubs.filterNot { it == space.activeHubUrl }.forEach { SheetHint("Backup · $it") }
+    if (owner) SpaceHubList(space, controller, action)
+    else space.listedHubs.filterNot { it == space.activeHubUrl }.forEach { SheetHint("Backup · $it") }
     val field = remember(urls) { TextFieldState(urls.joinToString("\n")) }
     SheetTextField(field, "Default and fallback addresses", enabled = !action.busy, minLines = 2,
         supportingText = { Text("One per line. These apply to all your Spaces.") })

@@ -5,6 +5,7 @@ import chat.haydn.shared.BetaDeliveryStatus
 import chat.haydn.shared.BetaMessage
 import chat.haydn.shared.BetaTrustStatus
 import chat.haydn.shared.HaydnAppState
+import chat.haydn.shared.HaydnErrorCopy
 import chat.haydn.shared.imageLabel
 import chat.haydn.shared.isGif
 import chat.haydn.shared.sentToSomeLabel
@@ -84,6 +85,7 @@ object HaydnFixtureMapper {
             groupMemberNames = active?.takeIf { it.isGroup }?.memberNames,
             privacyClaims = state.realCoppiceEncryptionActive && active?.isLocalCoppiceBacked == true,
             isReadOnlyArchive = active?.isReadOnlyArchive == true,
+            archiveNote = active?.archiveDividerNote?.takeIf { it == HaydnErrorCopy.CONTACT_DELETED },
             isEnrolling = active?.isLocalCoppiceBacked == false,
             hasPreEnrollmentPlaintextIntro = visibleMsgs.any { it.isPreEnrollmentPlaintextIntro },
         )

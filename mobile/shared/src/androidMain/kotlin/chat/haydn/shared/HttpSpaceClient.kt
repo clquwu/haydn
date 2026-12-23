@@ -305,11 +305,50 @@ class HttpSpaceClient(
     }
 
     /** True only if this hub still has the Space, which anyone may ask. */
-    suspend fun hasSpace(hubUrl: String, accountIdHex: String, spaceId: String): Boolean = withContext(Dispatchers.IO) {
+    suspend fun hasSpace(hubUrl: String, accountIdHex: String, spaceId: String): Boolean =
+        manifest(hubUrl, accountIdHex, spaceId).spaceId == spaceId
+
+    suspend fun manifest(hubUrl: String, accountIdHex: String, spaceId: String): SpaceManifestInfo = withContext(Dispatchers.IO) {
         val hub = hubUrl.trim().trimEnd('/')
         val raw = requestJson("GET", "$hub/v1/spaces/${requireSafeId(spaceId, "spaceId")}/manifest", null, sessionTokenFor(hub, accountIdHex))
-        json.decodeFromString<SpaceManifestInfo>(raw).spaceId == spaceId
+        json.decodeFromString<SpaceManifestInfo>(raw)
     }
+
+    /** Signed itself, not only sent with a session: this can't be undone. */
+    suspend fun deleteSpace(hub: String, accountIdHex: String, spaceId: String) =
+        signedDelete(hub, accountIdHex, "/v1/spaces/${requireSafeId(spaceId, "spaceId")}/delete")
+
+    suspend fun deleteAccount(hub: String, accountIdHex: String) =
+        signedDelete(hub, accountIdHex, "/v1/accounts/${requireHexAccount(accountIdHex, "accountIdHex")}/delete")
+
+    private suspend fun signedDelete(hub: String, accountIdHex: String, route: String) {
+        withHubFailover(listOf(hub)) { origin ->
+            val token = sessionTokenFor(origin, accountIdHex)
+            val body = ByteArray(0)
+            requestJsonBytes("POST", "$origin$route", body, token, proofSigner("POST", originAuthority(origin), route, body))
+        }
+    }
+
+    /** The status of a question for the account's record. Asking doesn't create it there. */
+    suspend fun accountStatus(hub: String, accountIdHex: String): Int = try {
+        withHubFailover(listOf(hub)) { requestJson("GET", "$it/v1/accounts/${requireHexAccount(accountIdHex, "accountIdHex")}/statement") }
+        200
+    } catch (e: SpaceHttpStatusException) {
+        e.statusCode
+    }
+
+    /**
+     * Gives a Space on [hub] a new list of hubs. A hub that isn't in it any more is told so with [leaving], the address it
+     * had. It then takes no messages, and with [erase] it deletes those it has.
+     */
+    suspend fun changeHubs(
+        hub: String, accountIdHex: String, spaceId: String, hubs: List<String>, leaving: String? = null, erase: Boolean = false,
+    ): SpaceManifestInfo = withHubFailover(listOf(hub)) { origin ->
+        val body = JSONObject().put("active_hubs", JSONArray(hubs)).put("erase", erase)
+        if (leaving != null) body.put("leaving", leaving)
+        val route = "/v1/spaces/${requireSafeId(spaceId, "spaceId")}/hubs"
+        json.decodeFromString<SpaceManifestInfo>(requestJson("POST", "$origin$route", body.toString(), sessionTokenFor(origin, accountIdHex)))
+    }.second
 
     suspend fun members(
         hubs: List<String>,

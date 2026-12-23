@@ -297,7 +297,7 @@ internal suspend fun AndroidHaydnBetaController.completeOnboardingInternal(
                 }
                 is StatementFetchResult.NetworkError -> {
                     if (restoreWords != null) {
-                        error(HaydnErrorCopy.CHECK_CONNECTION)
+                        error(if (onboardingRelay.saysDeleted(derived.accountIdHex)) HaydnErrorCopy.ACCOUNT_DELETED else HaydnErrorCopy.CHECK_CONNECTION)
                     } else {
                         null // Freshly generated 256-bit random seed cannot have prior remote history
                     }

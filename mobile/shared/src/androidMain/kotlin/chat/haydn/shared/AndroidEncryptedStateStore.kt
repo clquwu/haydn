@@ -524,6 +524,8 @@ class AndroidEncryptedStateStore(context: Context) {
     private val recoveryNamespace = "haydn.recovery.pending.v1"
     private val backupKeysNamespace = "haydn.backup.subkeys.v1"
     private val restoreTxNamespace = "haydn.restore.tx.v1"
+    /** What [wipeAll] takes care of. */
+    internal val namespaces = listOf(namespace, witnessNamespace, recoveryNamespace, backupKeysNamespace, restoreTxNamespace)
     private val restoreTxKeySlot = "restore.tx.aes256.key"
     private val restoreTxWitnessSlot = "restore.pending.witness"
     // Audit R8-M07: initialize ALL protected directories & CoppiceKeyStores lazily inside serialized I/O

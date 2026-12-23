@@ -204,6 +204,20 @@ interface HaydnBetaController {
     suspend fun revokeLinkedDevice(deviceIdHex: String, recoveryWords: List<String>? = null): Result<Unit> =
         Result.failure(UnsupportedOperationException("Not supported on this platform"))
 
+    /**
+     * Deletes the account on every server, with the Spaces it owns, and then everything on this phone. If a server
+     * doesn't confirm it, the phone keeps everything and [HaydnAppState.accountDeletion] names it.
+     */
+    suspend fun deleteAccount(): Result<Unit> =
+        Result.failure(UnsupportedOperationException("Not supported on this platform"))
+    /** True while [deleteAccount] asks the servers. */
+    val deletingAccount: StateFlow<Boolean> get() = MutableStateFlow(false)
+    /** Erases this phone although some servers didn't confirm the deletion. */
+    suspend fun eraseThisPhone(): Result<Unit> =
+        Result.failure(UnsupportedOperationException("Not supported on this platform"))
+    /** Only while no server has deleted it. */
+    suspend fun keepAccount() = Unit
+
     // Zero-SPOF Multi-Hub Spaces (Quilibrium control plane + federated haydn-space-node hubs)
     val activeSpaceVoice: StateFlow<ActiveSpaceVoiceState?> get() = MutableStateFlow(null)
     suspend fun setSpaceHubUrls(urls: List<String>): Result<Unit> = Result.success(Unit)
@@ -271,6 +285,16 @@ interface HaydnBetaController {
         Result.failure(UnsupportedOperationException("Not supported on this platform"))
     suspend fun transferSpaceOwner(spaceId: String, newOwnerAccountIdHex: String): Result<SpaceManifestInfo> =
         Result.failure(UnsupportedOperationException("Not supported on this platform"))
+    /** For its owner: deletes the Space on all of its hubs. */
+    suspend fun deleteSpace(spaceId: String): Result<Unit> =
+        Result.failure(UnsupportedOperationException("Not supported on this platform"))
+    /** The user has seen that a Space is gone. */
+    suspend fun acknowledgeDeletedSpace(spaceId: String) = Unit
+    /** For its owner: the hubs a Space is on from now on, the main one first. */
+    suspend fun changeSpaceHubs(spaceId: String, hubs: List<String>): Result<Unit> =
+        Result.failure(UnsupportedOperationException("Not supported on this platform"))
+    /** The user agrees to the hubs that the Space's owner added. */
+    suspend fun useOfferedSpaceHubs(spaceId: String, hubs: List<String>): Result<Unit> = Result.success(Unit)
     // Phase 2: Live Audio-Only Voice Channels (strictly zero video on hosted Spaces)
     suspend fun joinSpaceVoice(spaceId: String, channelId: String, channelName: String): Result<Unit> =
         Result.failure(UnsupportedOperationException("Not supported on this platform"))

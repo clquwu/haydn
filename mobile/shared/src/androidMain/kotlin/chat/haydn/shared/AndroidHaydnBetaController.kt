@@ -9,6 +9,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -205,7 +206,7 @@ class AndroidHaydnBetaController(
         }
     }
 
-    private val serverKeyring = ServerKeyring({ serverList }) { bundle.serverIdentities }
+    internal val serverKeyring = ServerKeyring({ serverList }) { bundle.serverIdentities }
     /** Which version of the user's own account record each chat server has, since the app started. */
     internal val sharedAccountRecords = java.util.concurrent.ConcurrentHashMap<String, String>()
     internal val chatServerRetryAtMs = java.util.concurrent.ConcurrentHashMap<String, Long>()
@@ -305,7 +306,7 @@ class AndroidHaydnBetaController(
     /** Searching and copying a Space sign requests outside the transaction lock, and the account has one user at a time. */
     private val accountLock = Any()
 
-    internal val backupMemory = BackupMemory()
+    internal var backupMemory = BackupMemory()
     /** When the server was last asked about each request by username. */
     internal val handleAskedAtMs = mutableMapOf<String, Long>()
 
@@ -608,7 +609,8 @@ class AndroidHaydnBetaController(
     }
 
     internal fun commitBundle(next: PersistedBetaBundle) {
-        val normalized = reconcileVaultBindings(next.copy(serverIdentities = next.identitiesInUse(serverKeyring.learned)))
+        val following = next.copy(appState = next.appState.followingSpaceOwners(bundle.appState))
+        val normalized = reconcileVaultBindings(following.copy(serverIdentities = next.identitiesInUse(serverKeyring.learned)))
         val persisted = stateStore.save(normalized)
         // Audit Codex R11-M09: whenever stateStore.save() compacts a >500-message chat while older history
         // is already hydrated for that chat, retain any displaced messages in hydratedOlderMessages so ZERO
@@ -833,8 +835,12 @@ class AndroidHaydnBetaController(
                 return@serializedTx
             }
 
+            var loaded = stateStore.load()
+            if (loaded.appState.accountDeletion?.erasing == true) {
+                eraseEverythingLocked()
+                loaded = stateStore.load()
+            }
             val hasState = stateStore.hasExistingEncryptedState()
-            val loaded = stateStore.load()
             if (loaded.appState.isOnboarded) {
                 // Audit H-04 / R4-H03 / Neon M-05: validate native account credential, non-retired state,
                 // and pin revision/digest compatibility BEFORE assigning `bundle = loaded`!
@@ -3538,6 +3544,7 @@ class AndroidHaydnBetaController(
         }
 
     override suspend fun syncNow(): Result<Unit> = syncNowInternal().also {
+        if (state.value.accountDeletion != null) return@also
         runCatching { connectGroupMembers() }
         keepSpaceHubsInStep()
     }
@@ -3831,6 +3838,39 @@ class AndroidHaydnBetaController(
     ): Result<SpaceManifestInfo> = serializedTx {
         runCatching { transferSpaceOwnerLocked(spaceId, newOwnerAccountIdHex) }
     }
+
+    internal val _deletingAccount = MutableStateFlow(false)
+    override val deletingAccount: StateFlow<Boolean> = _deletingAccount.asStateFlow()
+
+    override suspend fun deleteAccount(): Result<Unit> = notInterrupted { deleteAccountNow() }
+
+    override suspend fun eraseThisPhone(): Result<Unit> = notInterrupted { eraseThisPhoneNow() }
+
+    override suspend fun keepAccount() = serializedTx {
+        val app = bundle.appState
+        if (app.accountDeletion?.begun == false) commitBundle(bundle.copy(appState = app.copy(accountDeletion = null)))
+    }
+
+    override suspend fun deleteSpace(spaceId: String): Result<Unit> = notInterrupted {
+        if (spaceVoiceController.activeVoice.value?.spaceId == spaceId) spaceVoiceController.leave()
+        deleteSpaceNow(spaceId)
+    }
+
+    override suspend fun acknowledgeDeletedSpace(spaceId: String) = serializedTx {
+        commitBundle(bundle.copy(appState = bundle.appState.updateDeletedSpace(spaceId) { it.copy(seen = true) }))
+    }
+
+    override suspend fun changeSpaceHubs(spaceId: String, hubs: List<String>): Result<Unit> = notInterrupted {
+        changeSpaceHubsNow(spaceId, hubs)
+    }
+
+    override suspend fun useOfferedSpaceHubs(spaceId: String, hubs: List<String>): Result<Unit> = serializedTx {
+        runCatching { useOfferedSpaceHubsLocked(spaceId, hubs) }
+    }
+
+    /** Goes on when the screen that started it is closed: half done would be worse. */
+    private suspend fun notInterrupted(work: suspend () -> Unit): Result<Unit> =
+        controllerScope.async { runCatching { work() } }.await()
 
     override suspend fun joinSpaceVoice(
         spaceId: String,

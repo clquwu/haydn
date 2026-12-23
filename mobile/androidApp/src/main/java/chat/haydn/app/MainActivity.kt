@@ -476,6 +476,10 @@ private fun HaydnBetaApp(
         }
         return
     }
+    state.accountDeletion?.let {
+        AccountDeletionScreen(it, controller)
+        return
+    }
 
     val scope = rememberCoroutineScope()
     val voiceRecorder = remember(context) { AndroidVoiceRecorder(context) }
