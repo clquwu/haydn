@@ -33,6 +33,52 @@ class TwoServersTest {
     }
 }
 
+class LeavingServersTest {
+    private val chat = ConversationCryptoMeta(
+        groupIdHex = "g", isOwner = true, ownerContactHex = "", ownerPublicKeyHex = "", peerAccountIdHex = "p",
+        originOperatorUrl = "https://a.example", secondOperatorUrl = "https://b.example", mirrorKeyHex = "00", secondServerReady = true, serversRevision = 4,
+    )
+
+    @Test
+    fun bothServersMustHearThatTheChatIsOnOneNow() {
+        val one = chat.movedTo("https://a.example")
+        assertEquals(listOf("https://a.example", "https://b.example"), one.mirrorsToStop)
+        assertEquals(listOf("", "", "false", "5"), listOf(one.secondOperatorUrl, one.mirrorKeyHex, "${one.secondServerReady}", "${one.serversRevision}"))
+        val bundle = PersistedBetaBundle(conversationMeta = mapOf("g" to one))
+        assertEquals(setOf("https://a.example", "https://b.example"), bundle.chatServers(), "still contacted until they know")
+    }
+
+    @Test
+    fun aServerThatIsUsedAgainIsNotStopped() {
+        val again = chat.movedTo("https://a.example").movedTo("https://a.example", "https://b.example", "11")
+        assertEquals(emptyList(), again.mirrorsToStop)
+        assertEquals(true, again.secondServerReady)
+        assertEquals(listOf("https://b.example"), chat.movedTo("https://a.example", "https://c.example", "11").mirrorsToStop)
+    }
+
+    @Test
+    fun theCameraStopsAfterTheOtherPhoneSawBlackAndStartsAgain() {
+        val log = mutableListOf<String>()
+        val waiting = mutableListOf<() -> Unit>()
+        val camera = CameraSwitch(start = { log += "start" }, stop = { log += "stop" }, later = { _, action -> waiting += action })
+        fun wait() = waiting.toList().also { waiting.clear() }.forEach { it() }
+        camera.set(true)
+        camera.set(false)
+        assertEquals(listOf("start"), log)
+        wait()
+        assertEquals(listOf("start", "stop"), log)
+        camera.set(true)
+        camera.set(false)
+        camera.set(true)
+        wait()
+        assertEquals(listOf("start", "stop", "start"), log, "turned on again in time")
+        camera.set(false)
+        camera.end()
+        wait()
+        assertEquals(listOf("start", "stop", "start", "stop"), log)
+    }
+}
+
 class ChatServersEventTest {
     private val joiner = ConversationCryptoMeta(
         groupIdHex = "g", isOwner = false, ownerContactHex = "", ownerPublicKeyHex = "", peerAccountIdHex = "p", originOperatorUrl = "https://a.example",

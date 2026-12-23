@@ -62,7 +62,7 @@ private fun PersistedBetaBundle.withEarlyEvents(kept: List<EarlyGroupEvent>, dro
     missedEarlyGroups = (missedEarlyGroups + dropped.map { it.groupIdHex }).distinct().takeLast(MAX_MISSED_GROUPS),
 )
 
-internal fun AndroidHaydnBetaController.noteMissedMessages(groupIdHex: String, atMs: Long) {
+private fun AndroidHaydnBetaController.noteMissedMessages(groupIdHex: String, atMs: Long) {
     val notice = BetaMessage(
         eventIdHex = PlatformCrypto.randomBytes(16).toHexLower(),
         fromMe = false,
@@ -93,12 +93,26 @@ internal fun AndroidHaydnBetaController.purgeQueuedGroupEvents(nowMs: Long) {
     commitBundle(bundle.copy(waitingGroupEvents = waiting).withEarlyEvents(early, dropped = tooOld))
 }
 
-internal suspend fun AndroidHaydnBetaController.replayEarlyGroupEvents(groupIdHex: String) {
+/** Finishes groups whose start was interrupted after they were saved. */
+private suspend fun AndroidHaydnBetaController.finishNewGroups() {
+    for (groupId in bundle.newGroupsToFinish()) showEarlyMessages(bundle.smallGroups.getValue(groupId))
+}
+
+internal fun PersistedBetaBundle.newGroupsToFinish(): Set<String> =
+    (missedEarlyGroups + earlyGroupEvents.map { it.groupIdHex }).filterTo(LinkedHashSet()) { it in smallGroups }
+
+/** What arrived before the group did. */
+internal suspend fun AndroidHaydnBetaController.showEarlyMessages(group: SmallGroupMeta) {
+    if (group.groupIdHex in bundle.missedEarlyGroups) noteMissedMessages(group.groupIdHex, group.createdAtMs)
+    replayEarlyGroupEvents(group.groupIdHex)
+}
+
+private suspend fun AndroidHaydnBetaController.replayEarlyGroupEvents(groupIdHex: String) {
     val (now, other) = bundle.earlyGroupEvents.partition { it.groupIdHex == groupIdHex }
     if (now.isEmpty()) return
     for (e in now) {
         val event = EventKind.GroupSync(groupId = groupIdHex, action = "message", payloadJson = e.payloadHex)
-        handleIncomingGroupSync(e.senderAccountIdHex, e.senderName, event, e.createdAtMs)
+        skipUnlessUnsaved { handleIncomingGroupSync(e.senderAccountIdHex, e.senderName, event, e.createdAtMs) }
     }
     commitBundle(bundle.copy(earlyGroupEvents = other))
 }
@@ -127,6 +141,7 @@ internal fun AndroidHaydnBetaController.receiveIntroduction(sender: String, even
 internal suspend fun AndroidHaydnBetaController.connectGroupMembers() {
     if (state.value.conversations.none { it.isGroup && !it.isReadOnlyArchive }) return
     val accounts = serializedTx {
+        runCatching { finishNewGroups() }
         runCatching { passInvitesOn() }
         noteMissingMembers()
         val now = PlatformCrypto.nowEpochMillis()
@@ -258,15 +273,11 @@ private suspend fun AndroidHaydnBetaController.sendWaitingEvents(account: String
             expiresAtMs = event.expiresAtMs,
             kind = kind,
         )
+        // It marks the message as sent to this member. If that has to wait, the outbox does so once it gets through.
         val delivery = enqueueAndTransmitControlEvent(ensureConversationAuthorizedForSend(chat.groupIdHex), wrapped) {
             it.withoutWaiting(account, event)
         }
-        when (delivery) {
-            BetaDeliveryStatus.SENT_TO_RELAY -> markGroupMessageSent(event.groupIdHex, event.eventIdHex, account)
-            BetaDeliveryStatus.QUARANTINED_REVOKED -> return
-            // Otherwise it is in the outbox, which marks it as sent once it gets through.
-            else -> Unit
-        }
+        if (delivery == BetaDeliveryStatus.QUARANTINED_REVOKED) return
     }
 }
 

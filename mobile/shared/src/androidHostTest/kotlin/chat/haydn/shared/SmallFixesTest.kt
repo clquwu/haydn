@@ -80,6 +80,19 @@ class TurnCheckTest {
     }
 }
 
+class NewAccountTest {
+    @Test
+    fun aNewOrRestoredAccountUsesTheListedSpaceServers() {
+        val list = ServerList(1, 1, listOf(ListedServer("https://a.example", "Haydn", identity = "0".repeat(64), spaces = "https://spaces.example")))
+        for (restored in listOf(false, true)) {
+            val state = newAccountState("Ada B", null, "aa".repeat(32), "d", listOf("https://mine.example"), restored, list)
+            assertEquals(listOf("https://spaces.example"), state.spaceHubUrls)
+            assertEquals(listOf("https://mine.example"), state.relayUrls)
+            assertEquals("ada.b" to restored, state.meHandle to state.wordsSaved)
+        }
+    }
+}
+
 class SavedSizeTest {
     @Test
     fun emptyFieldsAreNotWrittenAndComeBackTheSame() {

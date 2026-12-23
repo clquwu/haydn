@@ -183,6 +183,9 @@ export async function waitForReply(url, deadline, pause = 1_500) {
   }
 }
 
+/** How long to wait after so many failures in a row. The random part keeps browsers from all coming back at once. */
+const pauseAfter = (failures) => (failures ? Math.min(30_000, 1_000 * 2 ** (failures - 1)) * (0.5 + Math.random() / 2) : 1_000);
+
 /** The sealed, unordered-safe channel to the phone. `onUpdate` receives updates in order. */
 export class PhoneChannel {
   constructor(link, { onUpdate, onPhone, onRemoved }) {
@@ -211,7 +214,18 @@ export class PhoneChannel {
     await this.post('hello');
   }
 
+  /** Tries again now, if it is waiting. */
+  wake() { this.resume?.(); }
+
+  pause(ms) {
+    return new Promise((resolve) => {
+      const timer = setTimeout(resolve, ms);
+      this.resume = () => { clearTimeout(timer); resolve(); };
+    });
+  }
+
   async run() {
+    let failures = 0;
     while (!this.stopped) {
       try {
         const now = Date.now();
@@ -239,10 +253,12 @@ export class PhoneChannel {
         }
         // Give the phone a moment to answer at the start before saying it can't be reached.
         if (!this.stopped && (this.heard || Date.now() - this.asked > 10_000)) this.onPhone(Date.now() - this.heard < 30_000);
+        failures = 0;
       } catch {
+        failures++;
         if (!this.stopped) this.onPhone(false);
       }
-      await new Promise((resolve) => setTimeout(resolve, 1_000));
+      await this.pause(pauseAfter(failures));
     }
   }
 

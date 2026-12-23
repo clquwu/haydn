@@ -69,6 +69,15 @@ class SpacesIntegrationTest {
         }
     }
 
+    @Test fun aChannelFromANewerAppStaysClosed() {
+        val new = SpaceChannelInfo("films", "Films", kind = SpaceChannelKind.UNKNOWN)
+        val ui = space.copy(manifest = manifest.copy(channels = listOf(new) + manifest.channels)).toSpace(null, access = SpaceAccess(-1))
+        val channel = ui.channel("films")!!
+        assertEquals("films", channel.id)
+        assertFalse(channel.canBrowse || channel.canChat || channel.canReadHosted)
+        assertEquals("general", ui.channel(null)!!.id)
+    }
+
     @Test fun aHubThatRepeatsAChannelDoesNotBreakTheList() {
         val twice = space.copy(manifest = manifest.copy(channels = manifest.channels + manifest.channels))
         assertEquals(listOf("general", "vault", "audio"), twice.toSpace(null).channels.map { it.id })

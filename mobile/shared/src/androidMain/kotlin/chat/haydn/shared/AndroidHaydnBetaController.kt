@@ -357,6 +357,8 @@ class AndroidHaydnBetaController(
     internal val hydratedEarliestCursor = mutableMapOf<String, Long>()
     /** Files of [LocalHistory] that are in [hydratedOlderMessages]. */
     internal val loadedHistoryPages = mutableSetOf<String>()
+    /** Files that couldn't be read once. */
+    internal val unreadHistoryPages = mutableSetOf<String>()
 
     internal fun knownMessageIds(conversationId: String): Set<String> =
         (bundle.appState.conversations.firstOrNull { it.id == conversationId }?.messages.orEmpty() +
@@ -433,6 +435,7 @@ class AndroidHaydnBetaController(
         }
         return b.appState.copy(
             conversations = mergedConvos,
+            oldBackupsToDelete = if (b.appState.messageBackupEnabled) 0 else b.backupCopies.size,
             connectingMembers = b.groupIntroductions.isNotEmpty() ||
                 b.appState.conversations.any { it.groupOnly && !it.isReadOnlyArchive && !it.isLocalCoppiceBacked },
         )
@@ -608,11 +611,22 @@ class AndroidHaydnBetaController(
         } else target
     }
 
+    /** How often the state couldn't be saved, see [skipUnlessUnsaved]. */
+    private var failedSaves = 0
+
+    /** What [handle] can't make sense of is skipped for good. If something couldn't be saved, it throws, so the same can be read again. */
+    internal suspend fun skipUnlessUnsaved(handle: suspend () -> Unit) = skipUnless({ failedSaves }, handle)
+
     internal fun commitBundle(next: PersistedBetaBundle) {
         val following = next.copy(appState = next.appState.followingSpaceOwners(bundle.appState).withSpaceMessagesInRoom(bundle.appState))
             .rememberingSpaceHubs()
         val normalized = reconcileVaultBindings(following.copy(serverIdentities = next.identitiesInUse(serverKeyring.learned)))
-        val persisted = stateStore.save(normalized)
+        val persisted = try {
+            stateStore.save(normalized)
+        } catch (e: Throwable) {
+            failedSaves++
+            throw e
+        }
         // Audit Codex R11-M09: whenever stateStore.save() compacts a >500-message chat while older history
         // is already hydrated for that chat, retain any displaced messages in hydratedOlderMessages so ZERO
         // gap ever opens between hydrated older pages and the compacted recent tail!
@@ -2118,9 +2132,8 @@ class AndroidHaydnBetaController(
             kind = EventKind.Text(body = clean, replyToHex = replyToEventIdHex),
         )
         if (conversationId in bundle.smallGroups) {
-            val replyPreview = replyToEventIdHex?.let { tid ->
-                bundle.appState.conversations.firstOrNull { it.id == conversationId }
-                    ?.messages?.firstOrNull { it.eventIdHex == tid }?.summary()?.take(80)
+            val quoted = replyToEventIdHex?.let { tid ->
+                bundle.appState.conversations.firstOrNull { it.id == conversationId }?.messages?.firstOrNull { it.eventIdHex == tid }
             }
             return sendGroupInnerEvent(
                 groupIdHex = conversationId,
@@ -2133,7 +2146,8 @@ class AndroidHaydnBetaController(
                         senderName = null,
                         text = clean,
                         replyToEventIdHex = replyToEventIdHex,
-                        replyPreviewText = replyPreview,
+                        replyPreviewText = quoted?.summary()?.take(80),
+                        replyExpiresAtMs = quoted?.expiresAtMs,
                         createdAtMs = now,
                         timeLabel = formatTime(now),
                         expiresAtMs = expiresAt,
@@ -3098,7 +3112,10 @@ class AndroidHaydnBetaController(
             // Audit Codex R10-M10 / R12-M08: remove hidden event's exact key atomically, AND mutate in-memory
             // hydratedOlderMessages ONLY AFTER commitBundle succeeds!
             val nextUnnotified = bundle.unnotifiedIncomingKeys.filterNot { it == "msg|$conversationId|$eventIdHex" }
-            val inBackup = eventIdHex in bundle.archivedMessageEventIds || eventIdHex in bundle.pendingBackup?.messageIds.orEmpty()
+            // Of older messages, nobody keeps track. If this one isn't in the backup, that costs one look at a chunk.
+            val inState = updated.any { chat -> chat.id == conversationId && chat.messages.any { it.eventIdHex == eventIdHex } }
+            val inBackup = eventIdHex in bundle.archivedMessageEventIds || eventIdHex in bundle.pendingBackup?.messageIds.orEmpty() ||
+                (!inState && bundle.appState.messageBackupEnabled)
             val hiddenAt = (hydratedOlderMessages[conversationId].orEmpty() + updated.firstOrNull { it.id == conversationId }?.messages.orEmpty())
                 .firstOrNull { it.eventIdHex == eventIdHex }?.createdAtMs?.takeIf { inBackup }
             commitBundle(
@@ -3134,11 +3151,10 @@ class AndroidHaydnBetaController(
     override suspend fun loadOlderMessages(conversationId: String, pageLimit: Int): Result<Int> =
         serializedTx {
             runCatching {
-                var fromPages = 0
-                while (fromPages == 0) fromPages = (loadNextHistoryPage(conversationId) ?: break).size
-                if (fromPages > 0) {
+                val before = hydratedOlderMessages[conversationId].orEmpty().size
+                if (loadHistoryPages(conversationId) { true }) {
                     publishUiState(bundle)
-                    return@runCatching fromPages
+                    return@runCatching (hydratedOlderMessages[conversationId].orEmpty().size - before).coerceAtLeast(1)
                 }
                 val meta = bundle.conversationMeta[conversationId] ?: return@runCatching 0
                 if (!meta.enrollmentComplete || meta.messageCursor <= 0L) return@runCatching 0
@@ -3233,7 +3249,8 @@ class AndroidHaydnBetaController(
                 val first = (resumeCursors[chat.id] ?: 0L).toInt()
                 var next = first
                 while (next < historyPages.size && next - first < pageCap && baseHits.size < 200) {
-                    addHits(stateStore.readHistoryPage(chat.id, historyPages[next++].file).orEmpty())
+                    addHits(historyPage(chat.id, historyPages[next].file) ?: break)
+                    next++
                 }
                 if (next < historyPages.size) {
                     truncated = true
@@ -3286,12 +3303,9 @@ class AndroidHaydnBetaController(
             val currentUi = buildUiStateFromBundle(bundle)
             val convo = currentUi.conversations.firstOrNull { it.id == conversationId } ?: return@runCatching false
             if (convo.messages.any { it.eventIdHex == eventIdHex }) return@runCatching true
-            while (true) {
-                val page = loadNextHistoryPage(conversationId) ?: break
-                if (page.any { it.eventIdHex == eventIdHex }) {
-                    publishUiState(bundle)
-                    return@runCatching true
-                }
+            if (loadHistoryPages(conversationId) { it.eventIdHex == eventIdHex }) {
+                publishUiState(bundle)
+                return@runCatching true
             }
             val meta = bundle.conversationMeta[conversationId] ?: return@runCatching false
             if (!meta.enrollmentComplete || meta.messageCursor <= 0L) return@runCatching false
@@ -3299,8 +3313,7 @@ class AndroidHaydnBetaController(
             val existingIds = convo.messages.map { it.eventIdHex }.toMutableSet()
             val accumulated = mutableListOf<BetaMessage>()
             var found = false
-            var pages = 0
-            while (endExclusive > 0L && !found && pages < 256) {
+            while (endExclusive > 0L && !found) {
                 val fetchCount = minOf(32L, endExclusive).toInt()
                 val startAfter = (endExclusive - fetchCount.toLong()).coerceAtLeast(0L)
                 val (hydrated, _) = fetchCanonicalMessagesRange(
@@ -3314,7 +3327,6 @@ class AndroidHaydnBetaController(
                     if (m.eventIdHex == eventIdHex) found = true
                 }
                 endExclusive = startAfter
-                pages++
             }
             hydratedEarliestCursor[conversationId] = endExclusive
             if (accumulated.isNotEmpty()) {
@@ -3587,8 +3599,12 @@ class AndroidHaydnBetaController(
         runCatching { setMessageBackupEnabledLocked(enabled) }
     }
 
-    override suspend fun backupMessageArchiveNow(): Result<Int> = serializedTx {
+    override suspend fun backupMessageArchiveNow(): Result<MessageBackupResult> = serializedTx {
         runCatching { syncMessageArchiveLocked(now = true) }
+    }
+
+    override suspend fun stopRestoringMessages(): Result<Unit> = serializedTx {
+        runCatching { commitBundle(bundle.withoutMissingChunks()) }
     }
 
     // --- Seed-Free Multi-Device & Browser Linking (AGENTS.md §2.6) ---
@@ -3957,7 +3973,8 @@ class AndroidHaydnBetaController(
 
     override suspend fun replicateSpaceToBackupHubs(spaceId: String): Result<Int> = runCatching {
         val space = state.value.spaces.first { it.id == spaceId }
-        if (space.hubs.size < 2) 0 else copyBetweenHubs(space, space.activeHubUrl.ifBlank { space.hubs.first() })
+        if (space.hubs.size < 2) 0
+        else spaceHubUpkeep.lock.withLock { copyBetweenHubs(space, space.activeHubUrl.ifBlank { space.hubs.first() }) }
     }
 
     internal fun existingEndpointConfig(meta: ConversationCryptoMeta, epNs: String): ByteArray =

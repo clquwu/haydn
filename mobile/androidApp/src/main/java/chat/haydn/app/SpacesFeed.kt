@@ -34,7 +34,9 @@ internal fun rememberSpacesFeed(
     var reply by remember { mutableStateOf<SpaceMessage?>(null) }
     var feedback by remember { mutableStateOf<String?>(null) }
     var loading by remember { mutableStateOf(false) }
-    var exhausted by remember { mutableStateOf(false) }
+    /** The oldest message when the hub had none before it. Older ones can leave the phone again, and then this isn't true any more. */
+    var firstOfAll by remember { mutableStateOf<Any?>(null) }
+    var changes by remember { mutableIntStateOf(0) }
     val sid = space?.id.orEmpty()
     val cid = channel?.id.orEmpty()
     val hosted = channel?.canReadHosted == true && space?.supportsHostedText(cid) == true
@@ -48,13 +50,13 @@ internal fun rememberSpacesFeed(
     var searchError by remember(query, everywhere) { mutableStateOf<String?>(null) }
 
     // New messages don't repeat the search, so a busy channel costs the hub nothing extra.
-    LaunchedEffect(controller, browsing, hosted, query, everywhere) {
+    LaunchedEffect(controller, browsing, hosted, query, everywhere, changes) {
         if (!browsing || !hosted || query.trim().length < 2) return@LaunchedEffect
-        delay(300)
+        delay(500)
         val result = controller.searchSpace(sid, cid.takeUnless { everywhere }, query.trim())
         ensureActive()
         result.onSuccess { page = it; searchError = null }
-            .onFailure { searchError = if (everywhere) "Could not search this Space." else "Could not search this channel." }
+            .onFailure { searchError = (it as? NotDoneException)?.userMessage ?: if (everywhere) "Could not search this Space." else "Could not search this channel." }
     }
     val events = remember(recent, hosted) { space?.hostedEvents(cid, recent).orEmpty() }
     val messages = remember(events, space?.manifest, vault, query, page) {
@@ -86,7 +88,8 @@ internal fun rememberSpacesFeed(
         else -> feedback
     }
     val before = events.minOfOrNull { it.seq }
-    val canPage = !loading && !exhausted && query.isBlank() &&
+    val oldest: Any? = before ?: vault?.messages?.firstOrNull()?.eventIdHex
+    val canPage = !loading && (oldest == null || oldest != firstOfAll) && query.isBlank() &&
         (vault?.hasOlderMessages == true || (hosted && before != null && events.size < MAX_LOADED_SPACE_MESSAGES))
     val loadOlder: () -> Unit = {
         if (browsing && !loading) {
@@ -95,8 +98,8 @@ internal fun rememberSpacesFeed(
                 val result = if (vault != null) controller.loadOlderMessages(vault.id)
                     else controller.loadOlderSpaceMessages(sid, cid, requireNotNull(before), 50)
                 result.onSuccess {
-                    exhausted = it == 0
-                    feedback = if (exhausted) "No older messages." else null
+                    if (it == 0) firstOfAll = oldest
+                    feedback = if (it == 0) "No older messages." else null
                 }.onFailure { feedback = "Could not load older messages." }
                 loading = false
             }
@@ -121,7 +124,8 @@ internal fun rememberSpacesFeed(
     val change: (String, suspend () -> Unit) -> Unit = { failure, work ->
         scope.launch {
             feedback = null
-            runCatching { work() }.onFailure {
+            // Found messages are only here as long as the search is.
+            runCatching { work() }.onSuccess { if (query.isNotBlank()) changes++ }.onFailure {
                 ensureActive()
                 feedback = failure
             }

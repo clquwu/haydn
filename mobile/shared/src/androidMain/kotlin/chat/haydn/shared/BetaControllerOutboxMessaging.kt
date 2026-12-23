@@ -3,6 +3,7 @@ package chat.haydn.shared
 import android.content.Context
 import android.os.Build
 import android.util.Base64
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -193,6 +194,8 @@ internal suspend fun AndroidHaydnBetaController.sendEventInternal(
     conversationId: String,
     event: HaydnEvent,
     asyncTransmit: Boolean = false,
+    /** Saved in the same step as the message, so there is never one without the other. */
+    alongside: (PersistedBetaBundle) -> PersistedBetaBundle = { it },
     localPreviewMessage: (seq: Long, delivery: BetaDeliveryStatus, replyPreview: String?) -> BetaMessage,
 ): Result<Unit> = runCatching {
     val encodedBytes = event.encode()
@@ -216,18 +219,18 @@ internal suspend fun AndroidHaydnBetaController.sendEventInternal(
         nextOutboxSequence = seq + 1,
         unretiredSinceLastRetire = meta.unretiredSinceLastRetire + 1,
     )
-    val replyPreview = (event.kind as? EventKind.Text)?.replyToHex?.let { targetId ->
-        convo.messages.firstOrNull { it.eventIdHex == targetId }?.summary()?.take(80)
+    val quoted = (event.kind as? EventKind.Text)?.replyToHex?.let { targetId ->
+        convo.messages.firstOrNull { it.eventIdHex == targetId }
     }
     val initialDelivery = if (updatedMeta.enrollmentComplete && bundle.appState.relayConnected) {
         BetaDeliveryStatus.SENDING
     } else {
         BetaDeliveryStatus.QUEUED_OFFLINE
     }
-    val queuedMsg = localPreviewMessage(seq, initialDelivery, replyPreview)
+    val queuedMsg = localPreviewMessage(seq, initialDelivery, quoted?.summary()?.take(80)).copy(replyExpiresAtMs = quoted?.expiresAtMs)
     // Audit Codex R11-M06: distinguish uncertain durable witness commit from ordinary pre-commit rejection!
     try {
-        persistDraftAndMessage(conversationId, draft, queuedMsg, updatedMeta)
+        persistDraftAndMessage(conversationId, draft, queuedMsg, updatedMeta, alongside)
     } catch (uncertain: UncertainWitnessCommitException) {
         throw UncertainAdmissionException(
             eventIdHex = event.eventIdHex,
@@ -386,6 +389,8 @@ internal suspend fun AndroidHaydnBetaController.transmitAdmittedDraftLocked(
 internal suspend fun AndroidHaydnBetaController.enqueueAndTransmitControlEvent(
     meta: ConversationCryptoMeta,
     event: HaydnEvent,
+    /** Otherwise it waits for [reconcileOutboxDrafts]. */
+    now: Boolean = true,
     /** Saved in the same step that puts the event into the outbox. */
     alongside: (PersistedBetaBundle) -> PersistedBetaBundle = { it },
 ): BetaDeliveryStatus {
@@ -414,7 +419,7 @@ internal suspend fun AndroidHaydnBetaController.enqueueAndTransmitControlEvent(
             ),
         ),
     )
-    if (nextMeta.enrollmentComplete && !isConversationFenced(freshMeta.groupIdHex)) {
+    if (now && nextMeta.enrollmentComplete && !isConversationFenced(freshMeta.groupIdHex)) {
         val (delivery, msgId) = transmitImmutableDraft(nextMeta, draft)
         if (delivery == BetaDeliveryStatus.QUARANTINED_REVOKED) {
             liveFencedConversations.add(freshMeta.groupIdHex)
@@ -480,7 +485,6 @@ internal suspend fun AndroidHaydnBetaController.reconcileOutboxDrafts(meta: Conv
                 updateDraftAndMessageOutcome(meta.groupIdHex, draft.sequence, existingMsg, delivery, msgId, reason)
             } else {
                 updateDraftStatusOnly(meta.groupIdHex, draft.sequence, delivery, msgId, reason)
-                if (delivery == BetaDeliveryStatus.SENT_TO_RELAY) markGroupMessageSent(draft, meta.peerAccountIdHex)
             }
             if (isRevoked) {
                 return false
@@ -497,13 +501,6 @@ internal suspend fun AndroidHaydnBetaController.reconcileOutboxDrafts(meta: Conv
         it.status == "queued" || it.status == "prepared" || it.status == "quarantined"
     }
     return !hasUnresolved && !isConversationFenced(meta.groupIdHex)
-}
-
-private fun AndroidHaydnBetaController.markGroupMessageSent(draft: PersistedOutboxDraft, account: String) {
-    val sync = runCatching { HaydnEvent.decode(Base64.decode(draft.eventBytesB64, Base64.NO_WRAP)).kind }.getOrNull() as? EventKind.GroupSync
-    if (sync?.action != "message") return
-    val id = runCatching { sync.payloadJson?.let { HaydnEvent.decode(it.hexToBytes()).eventIdHex } }.getOrNull() ?: return
-    markGroupMessageSent(sync.groupId, id, account)
 }
 
 /**
@@ -766,6 +763,16 @@ internal suspend fun AndroidHaydnBetaController.transmitImmutableDraft(
 }
 
 
+/** Throws only if [handle] was cancelled or if [failedSaves] went up meanwhile. */
+internal suspend fun skipUnless(failedSaves: () -> Int, handle: suspend () -> Unit) {
+    val before = failedSaves()
+    try {
+        handle()
+    } catch (e: Throwable) {
+        if (e is CancellationException || failedSaves() != before) throw e
+    }
+}
+
 /** True when everything on the server was read. */
 internal suspend fun AndroidHaydnBetaController.pollConversationMessages(meta: ConversationCryptoMeta): Boolean {
     if (isConversationFenced(meta.groupIdHex)) return true // Audit H-04 / R4-H01: never invoke delivery transport while fenced!
@@ -824,7 +831,6 @@ internal suspend fun AndroidHaydnBetaController.pollConversationMessages(meta: C
     val msgs = page.getJSONArray("messages")
     if (msgs.length() == 0 && nextCursor == liveMeta.messageCursor) return allRead
 
-    val updatedMeta = liveMeta.copy(messageCursor = nextCursor)
     val convo = bundle.appState.conversations.firstOrNull { it.id == meta.groupIdHex } ?: return false
     val existingIds = convo.messages.map { it.eventIdHex }.toMutableSet()
     val mutableMsgs = convo.messages.toMutableList()
@@ -836,7 +842,10 @@ internal suspend fun AndroidHaydnBetaController.pollConversationMessages(meta: C
     var reactionsMutated = false
     var decryptedPeerMessage = false
     val newExpiringRows = mutableMapOf<String, Long>()
-    var timerChange: Pair<Int, Long>? = null
+    var timed = convo
+    /** Why reading stopped halfway. Everything after [readTo] is read again next time. */
+    var stoppedBy: Throwable? = null
+    var readTo = liveMeta.messageCursor
     val nowMs = PlatformCrypto.nowEpochMillis()
 
     var peerName = convo.title
@@ -853,6 +862,7 @@ internal suspend fun AndroidHaydnBetaController.pollConversationMessages(meta: C
 
     for (i in 0 until msgs.length()) {
         val m = msgs.getJSONObject(i)
+        if (i > 0) msgs.getJSONObject(i - 1).optLong("cursor", 0L).takeIf { it > 0L }?.let { readTo = it }
         val senderMember = m.getString("sender")
         if (senderMember == meta.myMemberIdHex) {
             // Own rows need deleting on time too.
@@ -883,9 +893,7 @@ internal suspend fun AndroidHaydnBetaController.pollConversationMessages(meta: C
 
         when (val k = decoded.kind) {
             is EventKind.Text -> {
-                val replyPreview = k.replyToHex?.let { tid ->
-                    mutableMsgs.firstOrNull { it.eventIdHex == tid }?.summary()?.take(80)
-                }
+                val quoted = k.replyToHex?.let { tid -> mutableMsgs.firstOrNull { it.eventIdHex == tid } }
                 mutableMsgs.add(
                     BetaMessage(
                         eventIdHex = decoded.eventIdHex,
@@ -895,7 +903,8 @@ internal suspend fun AndroidHaydnBetaController.pollConversationMessages(meta: C
                         senderName = convo.title,
                         text = k.body,
                         replyToEventIdHex = k.replyToHex,
-                        replyPreviewText = replyPreview,
+                        replyPreviewText = quoted?.summary()?.take(80),
+                        replyExpiresAtMs = quoted?.expiresAtMs,
                         createdAtMs = safeTs,
                         timeLabel = formatTime(safeTs),
                         hiddenLocally = isHidden,
@@ -1037,8 +1046,7 @@ internal suspend fun AndroidHaydnBetaController.pollConversationMessages(meta: C
             }
             is EventKind.DisappearingTimer -> {
                 mutableMsgs.add(timerNotice(decoded.eventIdHex, convo.title, k.seconds, safeTs))
-                val current = timerChange?.second ?: convo.disappearingSetAtMs
-                if (safeTs >= current) timerChange = k.seconds to safeTs
+                timed = timed.withTimer(k.seconds, safeTs, decoded.eventIdHex)
             }
             is EventKind.Unknown -> if (decoded.important) addNotice(updateNeededNotice(decoded.eventIdHex, peerName, safeTs))
             is EventKind.ChatServers -> servers = servers.withServersFrom(k, testBuild, ::mayContact)
@@ -1048,18 +1056,24 @@ internal suspend fun AndroidHaydnBetaController.pollConversationMessages(meta: C
                 newName = decoded.eventIdHex to safeTs
             }
             is EventKind.GroupSync -> {
-                runCatching {
-                    handleIncomingGroupSync(
-                        senderAccountIdHex = meta.peerAccountIdHex,
-                        senderDisplayName = convo.title,
-                        syncEvent = k,
-                        createdAtMs = safeTs,
-                    )
+                try {
+                    skipUnlessUnsaved {
+                        handleIncomingGroupSync(
+                            senderAccountIdHex = meta.peerAccountIdHex,
+                            senderDisplayName = convo.title,
+                            syncEvent = k,
+                            createdAtMs = safeTs,
+                        )
+                    }
+                } catch (e: Throwable) {
+                    stoppedBy = e
                 }
             }
             else -> Unit
         }
+        if (stoppedBy != null) break
     }
+    val updatedMeta = liveMeta.copy(messageCursor = if (stoppedBy == null) nextCursor else readTo)
 
     val updatedConvos = bundle.appState.conversations.map {
         if (it.id != convo.id) it
@@ -1068,8 +1082,9 @@ internal suspend fun AndroidHaydnBetaController.pollConversationMessages(meta: C
             messages = mutableMsgs,
             unreadCount = newUnread,
             unreadIds = it.unreadIds + newUnnotifiedMsgKeys.map { key -> key.substringAfterLast('|') },
-            disappearingSeconds = timerChange?.first ?: it.disappearingSeconds,
-            disappearingSetAtMs = timerChange?.second ?: it.disappearingSetAtMs,
+            disappearingSeconds = timed.disappearingSeconds,
+            disappearingSetAtMs = timed.disappearingSetAtMs,
+            disappearingSetBy = timed.disappearingSetBy,
             offeredServer = servers.offeredServers.firstOrNull { server -> !mayContact(server) }.orEmpty(),
         )
     }
@@ -1116,6 +1131,7 @@ internal suspend fun AndroidHaydnBetaController.pollConversationMessages(meta: C
             publishUiState(bundle)
         }
     }
+    stoppedBy?.let { throw it }
     return allRead && msgs.length() < 32
 }
 
@@ -1125,6 +1141,7 @@ internal fun AndroidHaydnBetaController.persistDraftAndMessage(
     draft: PersistedOutboxDraft,
     message: BetaMessage,
     meta: ConversationCryptoMeta,
+    alongside: (PersistedBetaBundle) -> PersistedBetaBundle,
 ) {
     val updatedConvos = bundle.appState.conversations.map { chat ->
         if (chat.id != conversationId) chat
@@ -1132,10 +1149,12 @@ internal fun AndroidHaydnBetaController.persistDraftAndMessage(
     }
     val existingDrafts = bundle.outboxDrafts[conversationId].orEmpty()
     commitBundle(
-        bundle.copy(
-            conversationMeta = bundle.conversationMeta + (conversationId to meta),
-            outboxDrafts = bundle.outboxDrafts + (conversationId to (existingDrafts + draft)),
-            appState = bundle.appState.copy(conversations = updatedConvos),
+        alongside(
+            bundle.copy(
+                conversationMeta = bundle.conversationMeta + (conversationId to meta),
+                outboxDrafts = bundle.outboxDrafts + (conversationId to (existingDrafts + draft)),
+                appState = bundle.appState.copy(conversations = updatedConvos),
+            ),
         ),
     )
 }
@@ -1279,13 +1298,15 @@ internal fun AndroidHaydnBetaController.updateDraftStatusOnly(
     } else {
         bundle.appState.conversations
     }
-    commitBundle(
-        bundle.copy(
-            conversationMeta = nextMetaMap,
-            outboxDrafts = bundle.outboxDrafts + (conversationId to updatedDrafts),
-            appState = bundle.appState.copy(conversations = nextConvos),
-        ),
+    val next = bundle.copy(
+        conversationMeta = nextMetaMap,
+        outboxDrafts = bundle.outboxDrafts + (conversationId to updatedDrafts),
+        appState = bundle.appState.copy(conversations = nextConvos),
     )
+    val sent = updatedDrafts.firstOrNull { it.sequence == sequence && delivery == BetaDeliveryStatus.SENT_TO_RELAY }
+    val account = bundle.conversationMeta[conversationId]?.peerAccountIdHex
+    // Here, so that every way of sending also counts for the group message this may be a copy of.
+    commitBundle(if (sent == null || account == null) next else next.withCopySent(Base64.decode(sent.eventBytesB64, Base64.NO_WRAP), account))
 }
 
 internal fun AndroidHaydnBetaController.applyReactionLocally(

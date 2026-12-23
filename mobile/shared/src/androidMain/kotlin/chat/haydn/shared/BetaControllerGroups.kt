@@ -24,6 +24,12 @@ internal fun AndroidHaydnBetaController.findActiveDmMetaForAccount(accountIdHex:
     }
 }
 
+/** Only when a chat with the group's owner was stopped and there is no other one, which may still be connecting. */
+internal fun PersistedBetaBundle.isOwnerLost(owner: String, isFenced: (String) -> Boolean): Boolean {
+    val (fenced, others) = appState.conversations.filter { !it.isGroup && it.peerAccountIdHex == owner }.partition { isFenced(it.id) }
+    return fenced.isNotEmpty() && others.all { it.isReadOnlyArchive }
+}
+
 internal suspend fun AndroidHaydnBetaController.createSmallGroupInternal(
     title: String,
     memberConversationIds: List<String>,
@@ -116,8 +122,7 @@ internal suspend fun AndroidHaydnBetaController.sendGroupInnerEvent(
     val meAcct = bundle.appState.meAccountIdHex
     // Enforce AGENTS.md §2.5: if owner (other than self) has a fenced/revoked channel, fence group read-only!
     if (group.ownerAccountIdHex != meAcct) {
-        val ownerDm = bundle.conversationMeta.values.firstOrNull { it.peerAccountIdHex == group.ownerAccountIdHex }
-        if (ownerDm != null && isConversationFenced(ownerDm.groupIdHex)) {
+        if (bundle.isOwnerLost(group.ownerAccountIdHex, ::isConversationFenced)) {
             markSmallGroupOwnerLostReadOnly(groupIdHex)
             error("This group is now read-only because the group owner’s account changed.")
         }
@@ -251,8 +256,7 @@ internal suspend fun AndroidHaydnBetaController.handleIncomingGroupSync(
                     ),
                 ),
             )
-            if (gid in bundle.missedEarlyGroups) noteMissedMessages(gid, createdAtMs)
-            replayEarlyGroupEvents(gid)
+            showEarlyMessages(meta)
         }
         "introduce" -> receiveIntroduction(senderAccountIdHex, syncEvent)
         "message", "call", "call_join" -> {
@@ -274,16 +278,15 @@ internal suspend fun AndroidHaydnBetaController.handleIncomingGroupSync(
             when (val k = innerEvent.kind) {
                 is EventKind.Text -> {
                     if (groupConvo.messages.any { it.eventIdHex == innerEvent.eventIdHex }) return
-                    val replyPrev = k.replyToHex?.let { tid ->
-                        groupConvo.messages.firstOrNull { it.eventIdHex == tid }?.summary()?.take(80)
-                    }
+                    val quoted = k.replyToHex?.let { tid -> groupConvo.messages.firstOrNull { it.eventIdHex == tid } }
                     val msg = BetaMessage(
                         eventIdHex = innerEvent.eventIdHex,
                         fromMe = false,
                         senderName = senderLabel,
                         text = k.body,
                         replyToEventIdHex = k.replyToHex,
-                        replyPreviewText = replyPrev,
+                        replyPreviewText = quoted?.summary()?.take(80),
+                        replyExpiresAtMs = quoted?.expiresAtMs,
                         createdAtMs = safeTs,
                         timeLabel = formatTime(safeTs),
                         expiresAtMs = expiresAt,
@@ -300,7 +303,7 @@ internal suspend fun AndroidHaydnBetaController.handleIncomingGroupSync(
                         bundle.copy(
                             appState = bundle.appState.copy(
                                 conversations = bundle.appState.conversations.map { c ->
-                                    if (c.id == gid) c.withIncomingTimer(k.seconds, safeTs, notice) else c
+                                    if (c.id == gid) c.withTimer(k.seconds, safeTs, notice.eventIdHex).copy(messages = c.messages + notice) else c
                                 },
                             ),
                         ),

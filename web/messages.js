@@ -60,6 +60,40 @@ export class Outbox {
   }
 }
 
+/** Keeps what a reload would lose in a `store` with `load` and `save`, one save after the other. */
+export class Keeper {
+  #outbox;
+  #store;
+  #saved;
+  #opened;
+  #saving = new Promise((resolve) => { this.#opened = resolve; });
+
+  constructor(outbox, store) {
+    this.#outbox = outbox;
+    this.#store = store;
+  }
+
+  /** Puts back what an earlier page left behind. Until then nothing is saved, because that would replace it. */
+  async open() {
+    const waiting = await this.#store.load().catch(() => []);
+    this.#saved = JSON.stringify(waiting);
+    this.#outbox.restore(waiting);
+    this.#opened();
+    await this.keep();
+  }
+
+  keep() {
+    this.#saving = this.#saving.then(async () => {
+      const messages = this.#outbox.toSave();
+      const now = JSON.stringify(messages);
+      if (now === this.#saved) return;
+      await this.#store.save(messages);
+      this.#saved = now;
+    }).catch(() => {}); // They still go out while this page is open.
+    return this.#saving;
+  }
+}
+
 /** Removes expired messages from `chats` and returns when the next one expires. `now` is the phone's time. */
 export function dropExpired(chats, now) {
   let next = Infinity;

@@ -154,7 +154,7 @@ object BrowserCompanion {
             val newest = chat.messages.asReversed().asSequence()
                 .filter { !it.hiddenLocally }
                 .take(MAX_MESSAGES_PER_CHAT)
-                .map { toBrowser(it, reactions[chat.id]?.get(it.eventIdHex) ?: it.reactions, expiry[it.replyToEventIdHex]) }
+                .map { toBrowser(it, reactions[chat.id]?.get(it.eventIdHex) ?: it.reactions, it.replyExpiresAtMs ?: expiry[it.replyToEventIdHex]) }
                 .takeWhile { room -= it.text.length + 200; room > 0 }
                 .toList()
             BrowserChat(

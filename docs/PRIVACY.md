@@ -14,14 +14,14 @@
 | What | Can the server read it? | How long |
 | :--- | :--- | :--- |
 | Your account number and the public keys of your devices | Yes | As long as the account exists |
-| Your public username and the name shown with it, if you choose one | Yes, and so can anybody who types it | Until you remove it. The server notes the name for about 10 days more, so that a restored backup doesn't bring it back. The same goes for people you block |
+| Your public username and the name shown with it, if you choose one | Yes, and so can anybody who types it | Until you remove it. The server notes the name for about 10 days more, or as long as it has a backup from before, so that a restored backup doesn't bring it back. The same goes for people you block |
 | Which accounts are in a chat together, and when messages pass | Yes | As long as the chat exists |
-| Private messages | No | At least 14 days, then deleted once they aren't needed any more. Each chat is on two servers, unless you turn that off |
+| Private messages | No | At least 14 days, then deleted once they aren't needed any more. Each chat is on two servers, unless that is turned off. In each chat, the person who accepted the request decides this for both |
 | Photos, files and voice notes | No, only their size | 7 days, or what the server's operator has set |
 | Invites and requests to chat | Which account sent them and when, not the name or text | Up to 30 days. One that is accepted late can stay for about 60 days, or longer if the answer is sent again |
-| Message backup, if it's on | No | Until you turn it off, or a year after your account was last used |
+| Message backup. It's on unless you turn it off | No | Until you turn it off, or a year after your account was last used. A server that can't be reached when you turn it off deletes it later |
 | Your contact list for restoring your account | No | As long as the account exists |
-| The number of a deleted account or Space, and nothing else about it | Yes | For good, so that an old phone or a backup can't bring it back |
+| The number of a deleted account or Space, or of a chat that was closed, and nothing else about it | Yes | For good, so that an old phone or a backup can't bring it back |
 
 Servers keep encrypted backups of all this for about 8 days, and of message backups a day longer. If no newer backup could be made, the last one stays. Before an update or a restore, a server also keeps a copy of its data on its own disk for up to 7 days. Unused files can move to Sia, a storage network of many independent hosts. They are encrypted before they leave your phone.
 
@@ -41,14 +41,14 @@ A Space is not a private chat. The server that hosts it can read its channels, i
 - **A Space's servers see your IP address** together with your account, because the app contacts them directly. With a proxy they see the proxy's address.
 - Voice channels in a Space aren't end-to-end encrypted: the Space's server hands out their keys, so whoever runs it could listen.
 
-The owner can delete a Space, or move it to other servers. A server that a Space has left deletes its messages at once. It can keep the settings and the list of members for up to 90 days, so that members who were away still find the new server. When a Space changes hands, the servers keep the public keys that prove it.
+The owner can delete a Space, or move it to other servers. A server that a Space has left deletes its messages as soon as the owner's phone has collected the last ones from it. If it can't be reached, that has to wait. It can keep the settings and the list of members for up to 90 days, so that members who were away still find the new server. After that, everything about the Space goes there. When a Space changes hands, the servers keep the public keys that prove it. They also keep the account numbers, without the names, of people who left or were removed, so that a copy from another server can't bring them back.
 
 ## Deleting your account
 
 In the app: **You**, then **Delete account**. The app asks every server it knows of, and then erases the phone.
 
 - **What goes:** your account, username, requests, invites, message backup and files on those servers, your chats there, the Spaces you own, and what you wrote in other people's Spaces. There, your posts show "Deleted account" without their text.
-- **What stays:** messages and files that people already received, and anything they saved. Your number stays on the servers as a mark. Backups of the servers are gone after about 9 days. If you once handed a Space to somebody else, the keys that prove it may stay.
+- **What stays:** messages and files that people already received, and anything they saved. Your number stays on the servers as a mark. Backups of the servers are gone after about 9 days. If a server was restarted after you opened a new chat, it can't tell which mailbox was yours: the encrypted messages in it stay for up to 7 days, and the empty mailbox for up to 30. If you once handed a Space to somebody else, the keys that prove it may stay.
 - **If a server doesn't answer,** the app names it. You can try again later, or erase the phone anyway. Then that server keeps what it has. The app can't ask servers that it has forgotten, for example after a restore from the 24 words.
 - Your contacts see that you deleted your account.
 

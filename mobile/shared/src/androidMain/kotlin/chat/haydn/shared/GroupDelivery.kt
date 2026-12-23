@@ -41,6 +41,7 @@ internal fun PersistedBetaBundle.withGroupCopySent(groupIdHex: String, eventIdHe
         val missing = message.notSentTo - account
         message.copy(
             notSentTo = missing,
+            copiesWaiting = missing.isNotEmpty(),
             delivery = when {
                 missing.isEmpty() -> BetaDeliveryStatus.SENT_TO_RELAY
                 // Its other copies are on their way right now.
@@ -49,6 +50,14 @@ internal fun PersistedBetaBundle.withGroupCopySent(groupIdHex: String, eventIdHe
             },
         )
     }
+
+/** [account] has the event with these bytes now, which may be a copy of a group message. */
+internal fun PersistedBetaBundle.withCopySent(eventBytes: ByteArray, account: String): PersistedBetaBundle {
+    val copy = runCatching { HaydnEvent.decode(eventBytes).kind }.getOrNull() as? EventKind.GroupSync
+    if (copy?.action != "message") return this
+    val message = runCatching { copy.payloadJson?.let { HaydnEvent.decode(it.hexToBytes()) } }.getOrNull() ?: return this
+    return withGroupCopySent(copy.groupId, message.eventIdHex, account)
+}
 
 /** Says of every group message that isn't with everybody whether it is still waiting, partly sent or not sent. */
 internal fun PersistedBetaBundle.withSettledGroupMessages(): PersistedBetaBundle {
@@ -68,6 +77,7 @@ internal fun PersistedBetaBundle.withSettledGroupMessages(): PersistedBetaBundle
                     waiting -> BetaDeliveryStatus.QUEUED_OFFLINE
                     else -> BetaDeliveryStatus.FAILED
                 },
+                copiesWaiting = waiting,
             )
         }
     }
@@ -93,11 +103,6 @@ private fun PersistedBetaBundle.mapGroupMessages(groupIdHex: String, change: (Be
             conversations = appState.conversations.map { if (it.id == groupIdHex) it.copy(messages = messages) else it },
         ),
     )
-}
-
-internal fun AndroidHaydnBetaController.markGroupMessageSent(groupIdHex: String, eventIdHex: String, account: String) {
-    val next = bundle.withGroupCopySent(groupIdHex, eventIdHex, account)
-    if (next !== bundle) commitBundle(next)
 }
 
 /** A paused or archived chat gets nothing any more, so messages stop waiting for it. */

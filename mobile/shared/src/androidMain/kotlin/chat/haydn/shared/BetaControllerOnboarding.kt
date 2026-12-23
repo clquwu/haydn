@@ -32,6 +32,28 @@ import java.io.IOException
 import java.text.SimpleDateFormat
 import java.util.Date
 
+/** The state of an account that was just made or restored. Hubs for Spaces come from the server [list]. */
+internal fun newAccountState(
+    name: String,
+    username: String?,
+    accountIdHex: String,
+    deviceIdHex: String,
+    relayUrls: List<String>,
+    restored: Boolean,
+    list: ServerList?,
+) = HaydnAppState(
+    storageInitState = StorageInitState.READY,
+    isOnboarded = true,
+    meName = name,
+    meHandle = username ?: HandlePolicy.normalizeExact(name.lowercase().replace(Regex("[^a-z0-9]+"), "."))
+        ?: "haydn.${accountIdHex.take(6)}",
+    meAccountIdHex = accountIdHex,
+    meDeviceIdHex = deviceIdHex,
+    wordsSaved = restored,
+    relayUrls = relayUrls,
+    lastSyncLabel = if (restored) "Account restored" else "Account ready",
+).withServersFrom(list)
+
 internal suspend fun AndroidHaydnBetaController.completeOnboardingInternal(
     displayName: String,
     restoreWords: List<String>?,
@@ -400,8 +422,6 @@ internal suspend fun AndroidHaydnBetaController.completeOnboardingInternal(
                     ?: PlatformCrypto.randomBytes(16).toHexLower()
                 // Audit Codex R11-H01 / R15-H02: if replacing a durable SUPERSEDED_CLEANUP checkpoint,
                 // atomically CAS-replace it under the same `txId` with ZERO window without a witness!
-                // A setup that is interrupted from here on is finished without the words, so keep the backup keys now.
-                runCatching { stateStore.saveBackupSubkeys(derived.accountIdHex, backupSubkeys.dirKey, backupSubkeys.archiveKey) }
                 activeRestoreTx = try {
                     stateStore.savePendingRestoreTransaction(
                         PendingRestoreTransaction(
@@ -409,6 +429,8 @@ internal suspend fun AndroidHaydnBetaController.completeOnboardingInternal(
                             phase = RestorePhase.PUBLISHING,
                             isFreshCreate = (restoreWords == null),
                             publicUsername = chosenHandle,
+                            // A setup that is interrupted from here on is finished without the words.
+                            backupKeysHex = (backupSubkeys.dirKey + backupSubkeys.archiveKey).toHexLower(),
                             stagedNamespace = stagedNs,
                             accountIdHex = derived.accountIdHex,
                             deviceIdHex = deviceId,
@@ -529,27 +551,13 @@ internal suspend fun AndroidHaydnBetaController.completeOnboardingInternal(
         // Seal hardware-backed derived backup subkeys (dirKey + archiveKey — NEVER the 24-word seed!)
         stateStore.saveBackupSubkeys(derived.accountIdHex, backupSubkeys.dirKey, backupSubkeys.archiveKey)
 
-        val suggestedHandle = HandlePolicy.normalizeExact(
-            cleanName.lowercase().replace(Regex("[^a-z0-9]+"), "."),
-        ) ?: "haydn.${derived.accountIdHex.take(6)}"
-
         // Reuse exact (revision, digest)-verified `pubConfirmed` from lines 1600-1619 — zero duplicate network round-trip!
         val freshPubConfirmedNow = activeRestoreTx?.publicationConfirmed == true || pubConfirmed
         val pendingPubJson = if (restoreWords == null && !freshPubConfirmedNow) statementJson else null
 
         // Audit H-04: construct a BRAND-NEW account-scoped PersistedBetaBundle (NEVER retain prior account data!)
-        val freshApp = HaydnAppState(
-            storageInitState = StorageInitState.READY,
-            isOnboarded = true,
-            meName = cleanName,
-            meHandle = chosenHandle ?: suggestedHandle,
-            publicHandlePublished = false,
-            meAccountIdHex = derived.accountIdHex,
-            meDeviceIdHex = deviceId,
-            wordsSaved = restoreWords != null,
-            relayUrls = effectiveRelayUrls,
-            lastSyncLabel = if (restoreWords != null) "Account restored" else "Account ready",
-            lastError = null,
+        val freshApp = newAccountState(
+            cleanName, chosenHandle, derived.accountIdHex, deviceId, effectiveRelayUrls, restored = restoreWords != null, serverList,
         )
         val freshBundle = syncHandleDiscoveryFields(
             PersistedBetaBundle(
@@ -560,7 +568,6 @@ internal suspend fun AndroidHaydnBetaController.completeOnboardingInternal(
                 pendingStatementPublicationJson = pendingPubJson,
                 pendingHandlePublications = onboardingPublications(chosenHandle, cleanName, effectiveRelayUrls),
                 handleDiscoveryReconciled = (restoreWords == null),
-                directorySlotIdHex = backupSubkeys.dirSlotIdHex,
                 archiveManifestSlotIdHex = backupSubkeys.archiveManifestSlotIdHex,
             ).let { if (restoreWords != null && revokeOtherDevicesOnRestore) it.withOtherDevicesRemoved() else it },
         )

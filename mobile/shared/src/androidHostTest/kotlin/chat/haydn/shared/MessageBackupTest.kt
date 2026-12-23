@@ -26,6 +26,9 @@ class MessageBackupTest {
         val chunks = linkedMapOf<String, ByteArray>()
         val broken = mutableSetOf<String>()
         var uploads = 0
+        /** Chunks it has room for, and how many more it takes before it breaks. */
+        var room = Int.MAX_VALUE
+        var takesMore = Int.MAX_VALUE
 
         private fun check() { if (!up) throw IOException("down") }
         override suspend fun list() = check().let { list }
@@ -45,7 +48,8 @@ class MessageBackupTest {
         }
         override suspend fun putChunk(id: String, sealed: ByteArray) {
             check()
-            if (!takesChunks) throw IOException("503")
+            if (!takesChunks || takesMore <= 0 || (chunks.size >= room && id !in chunks)) throw IOException("503")
+            takesMore--
             chunks[id] = sealed
             uploads++
         }
@@ -61,15 +65,31 @@ class MessageBackupTest {
         var memory = BackupMemory()
         override fun commitBundle(next: PersistedBetaBundle) { bundle = next }
         override fun server(address: String) = servers.getValue(address)
-        override fun historyPage(conversationId: String, file: String) = pages[file].orEmpty()
-        override fun loadedOlder(conversationId: String) = emptyList<BetaMessage>()
+        /** The SDK's own history. The number of a message is its place in it. */
+        var sdk = emptyList<BetaMessage>()
+        var sdkWorks = true
+        var sdkReads = 0
+        override fun historyPage(conversationId: String, file: String) = pages[file]
+        override fun sdkHistory(conversationId: String, after: Long, limit: Int): Pair<List<BetaMessage>, Long> {
+            if (!sdkWorks) throw IOException("busy")
+            sdkReads++
+            val rows = sdk.drop(after.toInt()).take(limit)
+            return rows to after + rows.size
+        }
         override fun timeLabel(ms: Long) = "$ms"
 
-        fun sync(now: Boolean = true): Int = runBlocking {
+        fun check(now: Boolean = true): MessageBackupResult = runBlocking {
             val sync = ArchiveSync(this@Phone, key, slot, memory, now)
             sync.deleteOldBackups()
-            if (bundle.appState.messageBackupEnabled) sync.run() else 0
+            if (bundle.appState.messageBackupEnabled) sync.run() else MessageBackupResult(0)
         }
+        fun sync(now: Boolean = true): Int = check(now).newMessages
+
+        fun change(id: String, change: (BetaMessage) -> BetaMessage) = commitBundle(
+            bundle.copy(appState = bundle.appState.copy(conversations = bundle.appState.conversations.map { chat ->
+                chat.copy(messages = chat.messages.map { if (it.eventIdHex == id) change(it) else it })
+            })),
+        )
 
         fun use(vararg urls: String) = commitBundle(bundle.copy(appState = bundle.appState.copy(relayUrls = urls.toList())))
         fun write(vararg messages: BetaMessage) = commitBundle(
@@ -95,12 +115,14 @@ class MessageBackupTest {
     )
 
     /** The messages a new phone gets from [server] alone. */
-    private fun restorable(server: FakeServer): Set<String> {
-        val (revision, sealed) = server.list ?: return emptySet()
+    private fun restorable(server: FakeServer): Set<String> = restorableMessages(server).map { it.eventIdHex }.toSet()
+
+    private fun restorableMessages(server: FakeServer): List<ArchivedTextMessage> {
+        val (revision, sealed) = server.list ?: return emptyList()
         return RecoveryBackupCrypto.openArchiveManifest(key, "aa".repeat(32), slot, revision, sealed).chunks.flatMap { ref ->
             val chunk = requireNotNull(server.chunks[ref.objectIdHex]) { "The list names a chunk that isn't there" }
-            RecoveryBackupCrypto.openArchiveChunk(key, "aa".repeat(32), ref.objectIdHex, ref.sha256Hex, chunk).messages.map { it.eventIdHex }
-        }.toSet()
+            RecoveryBackupCrypto.openArchiveChunk(key, "aa".repeat(32), ref.objectIdHex, ref.sha256Hex, chunk).messages
+        }
     }
 
     @Test
@@ -394,6 +416,142 @@ class MessageBackupTest {
         assertEquals(2, phone.sync())
         assertEquals(setOf("old", "new"), restorable(a))
         assertTrue(phone.bundle.localHistory.getValue("c").pages.single().inBackup)
+    }
+
+    @Test
+    fun aPageThatCannotBeReadIsBackedUpLater() {
+        val phone = phone(A)
+        phone.commitBundle(phone.bundle.copy(localHistory = mapOf("c" to LocalHistory(listOf(HistoryPage("p", 2))))))
+        phone.write(message("new", at = 3))
+        assertEquals(1, phone.sync())
+        assertFalse(phone.bundle.localHistory.getValue("c").pages.single().inBackup)
+        phone.pages["p"] = listOf(message("old", at = 1))
+        assertEquals(1, phone.sync())
+        assertEquals(setOf("old", "new"), restorable(a))
+    }
+
+    /** The state only has the newest 500. The SDK keeps the rest, which the user may never scroll to. */
+    @Test
+    fun olderMessagesOfAPrivateChatAreBackedUpBitByBit() {
+        val phone = phone(A)
+        val all = (1..2_000).map { message("m$it", at = it.toLong()) }
+        phone.sdk = all
+        phone.commitBundle(
+            phone.bundle.copy(
+                conversationMeta = mapOf("c" to ConversationCryptoMeta("c", true, "", "", "bb", messageCursor = 2_000, enrollmentComplete = true)),
+                archivedMessageEventIds = List(5_000) { "long gone $it" },
+            ),
+        )
+        phone.write(*all.takeLast(500).toTypedArray())
+        phone.sdkWorks = false
+        phone.sync(now = false)
+        assertEquals(500, restorable(a).size)
+        assertTrue(phone.bundle.archivedMessageEventIds.size > 5_000, "nothing is forgotten while some couldn't be read")
+
+        phone.sdkWorks = true
+        phone.sync(now = false)
+        assertTrue(phone.sdkReads <= 8 && restorable(a).size < 1_000, "one sync only does a part")
+        repeat(8) { phone.sync(now = false) }
+        assertEquals(all.map { it.eventIdHex }.toSet(), restorable(a))
+        assertEquals(2_000, restorableMessages(a).size, "none twice")
+        assertTrue(phone.bundle.archivedMessageEventIds.size <= 500, "the list of what is in the backup stays short")
+        phone.sdkReads = 0
+        assertEquals(0, phone.sync())
+        assertEquals(0, phone.sdkReads)
+    }
+
+    @Test
+    fun uploadsThatAreCutOffDoNotFillUpTheServer() {
+        val phone = phone(A)
+        phone.write(big("first", 1))
+        phone.sync()
+        a.room = 8
+        phone.write(*Array(3) { big("m$it", it + 2L) })
+        repeat(5) {
+            a.takesMore = 2
+            assertFailsWith<IOException> { phone.sync(now = false) }
+            phone.memory = BackupMemory()
+        }
+        a.takesMore = Int.MAX_VALUE
+        phone.sync(now = false)
+        assertEquals(setOf("first", "m0", "m1", "m2"), restorable(a))
+    }
+
+    @Test
+    fun checkingNowSaysWhichServersWereNotReached() {
+        val phone = phone(A, B)
+        phone.write(message("one"))
+        assertEquals(MessageBackupResult(1, 0), phone.check())
+        b.up = false
+        assertEquals(MessageBackupResult(0, 1), phone.check())
+        a.up = false
+        assertFailsWith<IOException> { phone.check() }
+    }
+
+    @Test
+    fun aGroupMessageThatEveryoneHasByNowIsCorrected() {
+        val phone = phone(A)
+        phone.write(message("one", at = 1), message("two", at = 2, mine = true).copy(delivery = BetaDeliveryStatus.SENT_TO_SOME))
+        phone.sync()
+        assertTrue(restorableMessages(a).single { it.eventIdHex == "two" }.sentToSome)
+        phone.change("two") { it.copy(delivery = BetaDeliveryStatus.SENT_TO_RELAY) }
+        phone.sync()
+        assertEquals(listOf("one" to false, "two" to false), restorableMessages(a).map { it.eventIdHex to it.sentToSome })
+        assertTrue(phone.bundle.partlySentInBackup.isEmpty())
+        val uploads = a.uploads
+        phone.sync()
+        assertEquals(uploads, a.uploads, "nothing left to do")
+    }
+
+    @Test
+    fun aQuoteThatDisappearsStaysOutOfTheBackup() {
+        val reply = message("reply").copy(replyToEventIdHex = "gone", replyPreviewText = "secret", replyExpiresAtMs = 5)
+        assertNull(reply.toArchive("c", emptySet())!!.replyPreviewText)
+        assertEquals("secret", reply.copy(replyExpiresAtMs = null).toArchive("c", emptySet())!!.replyPreviewText)
+    }
+
+    @Test
+    fun missingMessagesAreOnlyGivenUpByTheUser() {
+        val old = phone(A)
+        repeat(3) { old.write(big("m$it", it.toLong())) }
+        old.sync()
+        val refs = old.bundle.archivedChunkRefs
+        val missing = refs[1].objectIdHex
+        a.broken += missing
+        val new = phone(A)
+        new.commitBundle(
+            new.bundle.copy(
+                archivedChunkRefs = refs, archiveManifestRevision = old.bundle.archiveManifestRevision, archivedMessageEventIds = listOf("m0", "m2"),
+                missingBackupChunks = mapOf(missing to PlatformCrypto.nowEpochMillis() - 60 * 24 * 3_600_000L),
+                appState = new.bundle.appState.copy(restoringMessages = true),
+            ),
+        )
+        new.sync()
+        assertTrue(new.bundle.appState.restoringMessages, "even after two months")
+        assertTrue(missing in new.listed())
+
+        new.commitBundle(new.bundle.withoutMissingChunks())
+        new.sync()
+        assertFalse(new.bundle.appState.restoringMessages)
+        assertEquals(setOf("m0", "m2"), restorable(a))
+    }
+
+    @Test
+    fun aBackupThatWasTurnedOffIsDeletedHoweverLongTheServerWasAway() {
+        val phone = phone(A)
+        phone.write(message("one"))
+        phone.sync()
+        val year = 365 * 24 * 3_600_000L
+        phone.commitBundle(phone.bundle.withoutMessageBackup(listOf(A, B), PlatformCrypto.nowEpochMillis() - 2 * year))
+        phone.use(A)
+        a.up = false
+        b.up = false
+        phone.sync(now = false)
+        assertEquals(setOf(A), phone.bundle.backupCopies.keys, "B isn't used any more and has deleted it itself by now")
+        a.up = true
+        phone.memory = BackupMemory()
+        phone.sync(now = false)
+        assertTrue(a.chunks.isEmpty() && a.list == null && phone.bundle.backupCopies.isEmpty())
     }
 
     @Test

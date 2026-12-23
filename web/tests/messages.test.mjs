@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { arrange } from '../arrange.js';
-import { Outbox, dropExpired, tooLong } from '../messages.js';
+import { Keeper, Outbox, dropExpired, tooLong } from '../messages.js';
 
 const chat = (id, ...messages) => ({ id, messages: messages.map((m) => (typeof m === 'string' ? { id: m } : m)) });
 
@@ -44,6 +44,35 @@ test('unconfirmed messages survive a reload with their ID, and go when their cha
   assert.deepEqual(after.toSave(), [{ id: 'm', chat: 'a', text: 'hi', at: 5, state: 'waiting' }]);
   after.update([chat('a', 'm')], ['a']);
   assert.deepEqual(after.toSave(), []);
+});
+
+/** What one browser keeps over several openings of the page. */
+class Store {
+  kept = [];
+  load = async () => structuredClone(this.kept);
+  save = async (messages) => { this.kept = structuredClone(messages); };
+}
+
+test('a message the phone has taken does not come back with a reload', async () => {
+  const store = new Store();
+  store.kept = [{ id: 'm', chat: 'a', text: 'hi', at: 5, state: 'waiting' }];
+  const outbox = new Outbox();
+  const keeper = new Keeper(outbox, store);
+  await keeper.open();
+  outbox.update([chat('a', 'm')], ['a']);
+  await keeper.keep();
+  assert.deepEqual(store.kept, []);
+});
+
+test('a message written before the old ones are read does not replace them', async () => {
+  const store = new Store();
+  store.kept = [{ id: 'm', chat: 'a', text: 'hi', at: 5, state: 'waiting' }];
+  const outbox = new Outbox();
+  const keeper = new Keeper(outbox, store);
+  outbox.add('n', 'a', 'quick', 6);
+  keeper.keep();
+  await keeper.open();
+  assert.deepEqual(store.kept.map((m) => m.id).sort(), ['m', 'n']);
 });
 
 test('messages that the phone can’t send are refused before they are sent', () => {

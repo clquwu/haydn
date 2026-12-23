@@ -1789,7 +1789,6 @@ class HttpRelayClient(
         revision: Long,
         ciphertext: ByteArray,
         proofForOp: OperatorProofSigner,
-        onConflict: (String) -> Unit,
     ): List<String> = withContext(Dispatchers.IO) {
         requireHex64(slotIdHex, "slotIdHex")
         require(revision >= 1L) { "Backup slot revision must be >= 1" }
@@ -1819,7 +1818,6 @@ class HttpRelayClient(
                     succeeded += base
                 } else if (code == 409) {
                     failoverPool.recordSuccess(base, OperatorCapability.SIA)
-                    onConflict(base)
                     conflict = IllegalStateException("Backup slot revision conflict on ${safeHostLabel(base)}")
                 } else {
                     throw IOException("PUT backup slot -> HTTP $code")

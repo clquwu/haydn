@@ -1,16 +1,8 @@
 package chat.haydn.shared
 
-import kotlinx.coroutines.CancellationException
 import java.io.IOException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import kotlinx.serialization.encodeToString
-import kotlinx.serialization.json.Json
-
-private val backupFingerprintJson = Json {
-    ignoreUnknownKeys = true
-    encodeDefaults = true
-}
 
 /**
  * Layer 1, Layer 2, and Layer 3 zero-knowledge backup & restore orchestration for
@@ -121,160 +113,44 @@ private suspend fun AndroidHaydnBetaController.resolveWordsForExport(
 }
 
 // =============================================================================
-// Layer 2: Zero-Knowledge Encrypted Recovery Directory (16 KiB fixed bucket)
+// Layer 2: Zero-Knowledge Encrypted Recovery Directory (fixed-size pages)
 // =============================================================================
 
-private fun AndroidHaydnBetaController.buildCurrentDirectorySnapshot(): Pair<RecoveryDirectoryPayload, String> {
-    val app = bundle.appState
-    val contacts = app.conversations.filterNot { it.groupOnly }.map { chat ->
-        val meta = bundle.conversationMeta[chat.id]
-        RecoveryContactEntry(
-            conversationId = chat.id,
-            peerAccountIdHex = chat.peerAccountIdHex,
-            title = chat.title,
-            originOperatorUrl = meta?.originOperatorUrl.orEmpty(),
-            isOwner = meta?.isOwner == true,
-            archived = chat.isReadOnlyArchive,
-            createdAtMs = chat.messages.firstOrNull()?.createdAtMs ?: 0L,
-            isGroup = chat.isGroup,
-            memberNames = if (chat.isGroup) chat.memberNames else emptyList(),
-        )
-    }.sortedBy { it.conversationId }
-    val nextRev = (bundle.directoryRevision + 1L).coerceAtLeast(1L)
-    val payload = RecoveryDirectoryPayload(
-        version = 1,
-        revision = nextRev,
-        updatedAtMs = PlatformCrypto.nowEpochMillis(),
-        displayName = app.meName,
-        relayUrls = app.relayUrls,
-        contacts = contacts,
-        messageBackupEnabled = app.messageBackupEnabled,
-        // Keep Spaces that are still waiting to be rejoined, or this upload would erase them.
-        spaces = (
-            app.spaces.map { RecoverySpaceEntry(it.id, it.activeHubUrl) } +
-                bundle.pendingSpaceRestores
-            ).distinctBy { it.spaceId }.sortedBy { it.spaceId }.take(MAX_RECOVERY_SPACES),
-        usernameKeyPrivHex = bundle.sealedIntroPrivHex,
-        usernameKeyPubHex = bundle.sealedIntroPubHex,
-        knownSpaceHubs = bundle.knownSpaceHubs.takeLast(MAX_RECOVERY_SPACES),
-    )
-    // Deterministic change hash ignoring revision & updatedAtMs so idle syncs never upload duplicates!
-    val fingerprintInput = backupFingerprintJson.encodeToString(
-        payload.copy(revision = 0L, updatedAtMs = 0L),
-    )
-    val hashHex = PlatformCrypto.sha256(fingerprintInput.encodeToByteArray()).toHexLower()
-    return payload to hashHex
+private class ControllerDirectoryPhone(private val app: AndroidHaydnBetaController) : DirectoryPhone {
+    private val servers = mutableMapOf<String, SlotServer>()
+    override val bundle get() = app.bundle
+    override fun commitBundle(next: PersistedBetaBundle) = app.commitBundle(next)
+    override fun slots(address: String) = servers.getOrPut(address) { RelaySlotServer(app, address) }
+    override fun adopt(stored: StoredDirectory) = app.restoreDirectory(stored, late = true)
 }
 
-internal suspend fun AndroidHaydnBetaController.syncRecoveryDirectoryLocked(force: Boolean, caughtUp: Boolean = false): Boolean {
+private class RelaySlotServer(private val app: AndroidHaydnBetaController, address: String) : SlotServer {
+    // Only this server is asked, but the request still goes through another one of the user's.
+    private val relay = app.relayClientFor(listOf(address), through = app.bundle.appState.relayUrls)
+
+    override suspend fun get(slotId: String): Pair<Long, ByteArray>? {
+        var answered = true
+        val found = relay.getBackupSlotCandidates(slotId, app.proofSigner("GET", "/v1/backup/slots/$slotId"), onUnreachable = { answered = false })
+        return if (answered) found.firstOrNull() else throw IOException("The backup server didn’t answer")
+    }
+
+    override suspend fun put(slotId: String, revision: Long, sealed: ByteArray) {
+        relay.putBackupSlot(slotId, revision, sealed, app.proofSigner("PUT", "/v1/backup/slots/$slotId", sealed))
+    }
+}
+
+internal suspend fun AndroidHaydnBetaController.syncRecoveryDirectoryLocked(force: Boolean): Boolean {
     val app = bundle.appState
     if (!app.isOnboarded || app.storageInitState != StorageInitState.READY || !app.relayConnected) {
         return false
     }
-    val subkeys = stateStore.readBackupSubkeys(app.meAccountIdHex) ?: return false
-    val (dirKey, archiveKey) = subkeys
-    try {
-        val slotId = bundle.directorySlotIdHex.ifEmpty {
-            RecoveryBackupCrypto.hmacSha256(dirKey, "haydn.recovery.dir.slot.v1".encodeToByteArray()).toHexLower()
-        }
-        val (payload, contentHash) = buildCurrentDirectorySnapshot()
-        if (!force && contentHash == bundle.directoryLastSyncedHashHex && bundle.directoryRevision >= 1L) {
-            return false
-        }
-        val pages = RecoveryBackupCrypto.splitDirectory(payload)
-        var conflict = false
-        try {
-            var holders: Set<String>? = null
-            // The first page says how many there are, so it goes last.
-            for ((page, content) in pages.withIndex().reversed()) {
-                val pageSlotId = if (page == 0) slotId else RecoveryBackupCrypto.directoryPageSlotId(dirKey, page)
-                val ciphertext = RecoveryBackupCrypto.sealDirectory(dirKey, app.meAccountIdHex, pageSlotId, content)
-                val stored = relayClient().putBackupSlot(
-                    slotIdHex = pageSlotId,
-                    revision = payload.revision,
-                    ciphertext = ciphertext,
-                    proofForOp = proofSigner("PUT", "/v1/backup/slots/$pageSlotId", ciphertext),
-                    onConflict = { conflict = true },
-                ).toSet()
-                holders = holders?.intersect(stored) ?: stored
-                if (holders.isEmpty()) throw IOException("No server has the whole contact list")
-            }
-        } catch (e: IllegalStateException) {
-            if (e is CancellationException) throw e
-            catchUpWithStoredDirectory(dirKey, slotId, pages.size, payload)
-            throw e
-        }
-        if (conflict && !caughtUp) {
-            catchUpWithStoredDirectory(dirKey, slotId, pages.size, payload)
-            // Once more on top of what was found. A server that still refuses then is only left out itself.
-            check(bundle.directoryRevision > 0L) { "The stored contact list can’t be read completely yet" }
-            return syncRecoveryDirectoryLocked(force = true, caughtUp = true)
-        }
-        commitBundle(
-            bundle.copy(
-                directorySlotIdHex = slotId,
-                directoryRevision = payload.revision,
-                directoryLastSyncedHashHex = contentHash,
-                appState = bundle.appState.copy(chatsNotInBackup = payload.contacts.size - pages.sumOf { it.contacts.size }),
-            ),
-        )
-        return true
+    val (dirKey, archiveKey) = stateStore.readBackupSubkeys(app.meAccountIdHex) ?: return false
+    archiveKey.fill(0)
+    return try {
+        DirectorySync(ControllerDirectoryPhone(this), dirKey, backupMemory).run(force)
     } finally {
         dirKey.fill(0)
-        archiveKey.fill(0)
     }
-}
-
-/**
- * The server holds a newer copy than this phone knows of: an upload whose answer was lost, or a restore that never
- * got through. The next sync then uploads on top of it.
- */
-private suspend fun AndroidHaydnBetaController.catchUpWithStoredDirectory(
-    dirKey: ByteArray,
-    slotId: String,
-    pages: Int,
-    mine: RecoveryDirectoryPayload,
-) {
-    if (bundle.directoryRevision == 0L) {
-        val directory = readDirectory(dirKey, slotId)
-        // Another server may just have taken this phone's own list.
-        if (directory?.payload?.updatedAtMs != mine.updatedAtMs) restoreDirectory(directory, late = true)
-        if (bundle.directoryRevision > 0L || directory?.incomplete == true) return
-    }
-    val stored = (0 until pages).flatMap { page ->
-        val pageSlotId = if (page == 0) slotId else RecoveryBackupCrypto.directoryPageSlotId(dirKey, page)
-        relayClient().getBackupSlotCandidates(pageSlotId, proofSigner("GET", "/v1/backup/slots/$pageSlotId"))
-            .filter { (rev, ct) ->
-                runCatching { RecoveryBackupCrypto.openDirectory(dirKey, bundle.appState.meAccountIdHex, pageSlotId, rev, ct) }.isSuccess
-            }
-            .map { it.first }
-    }.maxOrNull() ?: return
-    if (stored > bundle.directoryRevision) commitBundle(bundle.copy(directoryRevision = stored))
-}
-
-/** [incomplete] means that a page couldn't be reached. */
-private class StoredDirectory(val payload: RecoveryDirectoryPayload, val incomplete: Boolean)
-
-/** The newest directory on any server, with the contacts of all its pages. */
-private suspend fun AndroidHaydnBetaController.readDirectory(dirKey: ByteArray, slotId: String): StoredDirectory? {
-    val account = bundle.appState.meAccountIdHex
-    val relay = relayClient()
-    suspend fun read(pageSlotId: String, onUnreachable: (String) -> Unit = {}): RecoveryDirectoryPayload? =
-        runCatching { relay.getBackupSlotCandidates(pageSlotId, proofSigner("GET", "/v1/backup/slots/$pageSlotId"), onUnreachable) }
-            .getOrDefault(emptyList())
-            .firstNotNullOfOrNull { (rev, ct) ->
-                runCatching { RecoveryBackupCrypto.openDirectory(dirKey, account, pageSlotId, rev, ct) }.getOrNull()
-            }
-
-    val first = read(slotId) ?: return null
-    var incomplete = false
-    val further = (1 until first.pages.coerceIn(1, RecoveryBackupCrypto.MAX_DIRECTORY_PAGES)).flatMap { page ->
-        var unreachable = false
-        val content = read(RecoveryBackupCrypto.directoryPageSlotId(dirKey, page)) { unreachable = true }
-        if (content == null && unreachable) incomplete = true
-        content?.contacts.orEmpty()
-    }
-    return StoredDirectory(first.copy(contacts = (first.contacts + further).distinctBy { it.conversationId }), incomplete)
 }
 
 // =============================================================================
@@ -284,7 +160,9 @@ private suspend fun AndroidHaydnBetaController.readDirectory(dirKey: ByteArray, 
 internal suspend fun AndroidHaydnBetaController.restoreDirectoryAndArchiveFromRelayLocked(subkeys: RecoveryBackupCrypto.RecoverySubkeys) {
     val app = bundle.appState
     if (!app.isOnboarded || app.meAccountIdHex.isEmpty()) return
-    restoreDirectory(readDirectory(subkeys.dirKey, subkeys.dirSlotIdHex), late = false)
+    val stored = DirectorySync(ControllerDirectoryPhone(this), subkeys.dirKey, backupMemory).read()
+    restoreDirectory(stored, late = false)
+    commitBundle(bundle.withDirectoryChecked(stored))
     restoreMessages(subkeys)
 }
 
@@ -292,8 +170,8 @@ internal suspend fun AndroidHaydnBetaController.restoreDirectoryAndArchiveFromRe
  * Honor AGENTS.md §2.5 (no silent group recreation on lost device): restored conversations appear as read-only history
  * with contact identity preserved, ready for the user to start a fresh private chat whenever they choose.
  */
-private fun AndroidHaydnBetaController.restoreDirectory(stored: StoredDirectory?, late: Boolean) {
-    val directory = stored?.payload ?: return
+private fun AndroidHaydnBetaController.restoreDirectory(stored: StoredDirectory, late: Boolean) {
+    val directory = stored.payload ?: return
     val turnedOff = !directory.messageBackupEnabled
     if (late && turnedOff && bundle.appState.messageBackupEnabled) {
         // It was off before this restore, which only learns it now.
@@ -301,8 +179,6 @@ private fun AndroidHaydnBetaController.restoreDirectory(stored: StoredDirectory?
     }
     commitBundle(
         bundle.copy(
-            // Still 0 while a page is out of reach, so the next upload finds the stored one first and reads it again.
-            directoryRevision = if (stored.incomplete) 0L else directory.revision,
             directoryBackupOffAtMs = if (turnedOff) directory.updatedAtMs else 0L,
             pendingSpaceRestores = directory.spaces,
             knownSpaceHubs = (directory.knownSpaceHubs + bundle.knownSpaceHubs).distinct(),
@@ -401,9 +277,6 @@ private suspend fun AndroidHaydnBetaController.restoreMessages(subkeys: Recovery
         ),
     )
 }
-
-private const val MAX_RECOVERY_SPACES = 32
-
 
 /**
  * Reopens restored Spaces. A hub that cannot be reached stays queued for a later sync. A Space the hub

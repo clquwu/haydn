@@ -3,6 +3,9 @@ package chat.haydn.shared
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 
+/** What a message backup did. [serversNotReached] don't have it as it is now. */
+data class MessageBackupResult(val newMessages: Int, val serversNotReached: Int = 0)
+
 /**
  * Shared KMP controller interface for all Haydn Beta user actions:
  * - Invitation-first onboarding, single-use invites, optional exact-match public handles
@@ -190,9 +193,12 @@ interface HaydnBetaController {
     // Layer 2: Zero-knowledge encrypted recovery directory
     suspend fun syncRecoveryDirectoryNow(): Result<Unit> = Result.success(Unit)
 
-    // Layer 3: Opt-in encrypted message archive (OFF by default)
+    // Layer 3: Encrypted message archive (on unless the user turns it off)
     suspend fun setMessageBackupEnabled(enabled: Boolean): Result<Unit> = Result.success(Unit)
-    suspend fun backupMessageArchiveNow(): Result<Int> = Result.success(0)
+    /** Fails when no server could be checked. */
+    suspend fun backupMessageArchiveNow(): Result<MessageBackupResult> = Result.success(MessageBackupResult(0))
+    /** The user no longer waits for messages that a restore couldn't get. */
+    suspend fun stopRestoringMessages(): Result<Unit> = Result.success(Unit)
 
     // Seed-free multi-device & browser linking (AGENTS.md §2.6 — 24-word seed NEVER leaves the phone!)
     suspend fun startDeviceLinkSession(): Result<DeviceLinkSession> =

@@ -55,6 +55,11 @@ enum class SpaceChannelPrivacyTier {
 /** For a channel of a kind that came after this version of the app. */
 const val NEWER_CHANNEL: String = "This version can’t show this channel. Update Haydn to use it."
 
+/** The same settings are read again after an update of the app, which may now understand more channels. */
+internal fun SpaceManifestInfo.isNewsFor(known: SpaceManifestInfo): Boolean =
+    manifestRevision > known.manifestRevision ||
+        manifestRevision == known.manifestRevision && channels.count { it.needsUpdate } < known.channels.count { it.needsUpdate }
+
 /** One new value must not make a whole list of Spaces unreadable. */
 private fun <T : Enum<T>> orUnknown(name: String, unknown: T, values: Map<String, T>) = object : KSerializer<T> {
     override val descriptor = PrimitiveSerialDescriptor(name, PrimitiveKind.STRING)
@@ -212,12 +217,18 @@ internal fun HaydnAppState.withSpaceMessagesInRoom(before: HaydnAppState): Haydn
     if (spaces.all { it.messagesByChannel === known[it.id]?.messagesByChannel }) return this
     val channels = spaces.sumOf { it.messagesByChannel.size }
     val used = spaces.sumOf { space -> space.messagesByChannel.values.sumOf { list -> list.sumOf { it.room.toLong() } } }
-    val room = if (used <= ALL_CHANNELS_ROOM) SPACE_CHANNEL_ROOM else minOf(SPACE_CHANNEL_ROOM, ALL_CHANNELS_ROOM / channels)
+    val room = if (used <= ALL_CHANNELS_ROOM) SPACE_CHANNEL_ROOM else minOf(SPACE_CHANNEL_ROOM, (ALL_CHANNELS_ROOM - SPACE_CHANNEL_ROOM) / channels)
     return copy(spaces = spaces.map { space ->
-        val fitted = space.messagesByChannel.mapValues { it.value.newestIn(room) }
+        val fitted = space.messagesByChannel.mapValues { (id, list) ->
+            // With many channels, little is left for each. The one on the screen still has to scroll.
+            list.newestIn(if (space.id == activeSpaceId && id == activeSpaceChannelId) SPACE_CHANNEL_ROOM else room)
+        }
         if (fitted.all { (id, list) -> list === space.messagesByChannel[id] }) space else space.copy(messagesByChannel = fitted)
     })
 }
+
+/** Of one channel, for somebody who scrolls up. */
+const val MAX_LOADED_SPACE_MESSAGES = 5_000
 
 /** Newest matches first. When not [complete], there may be older matches than these. */
 @Serializable
@@ -420,11 +431,18 @@ data class BetaSpace(
     val offeredVaultByChannel: Map<String, String> = emptyMap(),
     /** Latest verified Falcon-signed Quilibrium L1 `SpaceManifestAnchor` control-plane checkpoint. */
     val latestAnchor: SpaceManifestAnchorInfo? = null,
+    /** When the last message was sent that this phone saw in a channel, before the Space went to another hub. */
+    val readUntilMsByChannel: Map<String, Long> = emptyMap(),
     /** When this phone last brought all of the Space's hubs up to date. */
     val hubsCopiedAtMs: Long = 0L,
+    /** Only the owner's copy has everything. From others, hubs take no messages that aren't signed. */
+    val hubsCopiedByOwner: Boolean = false,
     /** Hubs this phone may contact for this Space. Null until it was saved for the first time, which allows all of them. */
     val agreedHubs: List<String>? = null,
-    /** Hubs its owner took off that haven't deleted their copy yet, and since when their messages may be missing elsewhere. */
+    /**
+     * Hubs its owner took off that haven't deleted their copy yet, and since when their messages may be missing elsewhere.
+     * Saved before the first hub is asked, so one that is still listed shows a change that was interrupted.
+     */
     val leavingHubs: Map<String, Long> = emptyMap(),
 ) {
     val id: String get() = manifest.spaceId
@@ -450,10 +468,82 @@ data class BetaSpace(
     /** Changes when a message arrives or the settings change. */
     internal val copyVersion: Long get() = manifest.channels.sumOf { it.lastSeq } * 100_003 + manifest.manifestRevision
 
+    /** From when on messages may be missing on some of its hubs. */
+    internal fun notCopiedSinceMs(me: String): Long =
+        if (me == manifest.founderAccountHex && !hubsCopiedByOwner) 0L else (hubsCopiedAtMs - SpaceCopy.OVERLAP_MS).coerceAtLeast(0L)
+
     /** Each hub numbers messages itself, so after moving to another one the messages have to be loaded again. */
     internal fun onHub(hubUrl: String): BetaSpace =
         if (activeHubUrl.isBlank() || activeHubUrl == hubUrl) copy(activeHubUrl = hubUrl)
-        else copy(activeHubUrl = hubUrl, messagesByChannel = emptyMap())
+        else copy(
+            activeHubUrl = hubUrl,
+            messagesByChannel = emptyMap(),
+            seenSeqByChannel = emptyMap(),
+            seenChangeByChannel = emptyMap(),
+            readUntilMsByChannel = readUntilMsByChannel + messagesByChannel.mapNotNull { (id, list) ->
+                val seen = seenSeqByChannel[id] ?: 0L
+                list.filter { it.seq <= seen }.maxOfOrNull { it.createdAtMs }?.let { id to it }
+            },
+        )
+
+    /** Taken off, but still in the settings this phone knows: the change of the list was interrupted. */
+    internal val interruptedHubs: Set<String> get() = leavingHubs.keys.intersect(listedHubs.toSet())
+
+    /** Goes on with an interrupted change if one of the [answers] of its hubs shows it, and forgets it if none of them [all] does. */
+    internal fun afterInterruptedChange(answers: List<SpaceManifestInfo>, all: Boolean): BetaSpace {
+        val changed = answers.filter { it.manifestRevision > manifest.manifestRevision }.maxByOrNull { it.manifestRevision }
+            ?.let { copy(manifest = it) }?.takeIf { it.interruptedHubs.size < interruptedHubs.size }
+        if (changed == null) return if (all) copy(leavingHubs = leavingHubs - interruptedHubs) else this
+        val hubs = changed.listedHubs
+        return changed.copy(agreedHubs = hubs).let { if (activeHubUrl in hubs) it else it.onHub(hubs.first()) }
+    }
+
+    /** Takes in what the hub says about one of its channels. */
+    internal fun withDigest(digest: SpaceDigestInfo): BetaSpace {
+        val id = digest.channelId
+        val readUntil = readUntilMsByChannel[id].takeIf { id !in seenSeqByChannel }
+        // Read on another hub. The time says whether anything is new, but not how much.
+        val unread = if (readUntil == null) digest.unreadCount.coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
+            else if (digest.latestAtMs > readUntil) 1 else 0
+        return copy(
+            manifest = manifest.copy(channels = manifest.channels.map { ch ->
+                if (ch.channelId != id) ch
+                else ch.copy(unreadCount = unread, lastSeq = digest.latestSeq, lastPreview = digest.latestPreview.ifEmpty { ch.lastPreview })
+            }),
+            seenSeqByChannel = if (readUntil == null) seenSeqByChannel
+                else seenSeqByChannel + (id to (digest.latestSeq - unread).coerceAtLeast(0L)),
+        )
+    }
+
+    /** Adds a new message, or shows what changed in one that is here. */
+    internal fun withEvent(event: SpaceMessageInfo): BetaSpace {
+        val id = event.channelId
+        val held = messagesByChannel[id].orEmpty()
+        // Something happened to one from before those that are here. Adding it would hide the gap in between.
+        if (held.isNotEmpty() && event.seq < held.first().seq && held.none { it.eventId == event.eventId }) return this
+        // Somebody may have scrolled up in it.
+        val most = if (held.size <= 200) 200 else minOf(held.size + 1, MAX_LOADED_SPACE_MESSAGES)
+        val merged = (held.filterNot { it.eventId == event.eventId } + event).distinctBy { it.seq }.sortedBy { it.seq }.takeLast(most)
+        return copy(
+            manifest = manifest.copy(channels = manifest.channels.map { ch ->
+                if (ch.channelId != id) ch
+                else ch.copy(
+                    unreadCount = 0,
+                    lastSeq = maxOf(ch.lastSeq, event.seq),
+                    lastPreview = when {
+                        // Something happened to an older one.
+                        event.seq < merged.last().seq -> ch.lastPreview
+                        ch.privacyTier == SpaceChannelPrivacyTier.PRIVATE_VAULT -> "Encrypted message"
+                        event.deleted -> "Message deleted"
+                        else -> event.body.take(80)
+                    },
+                )
+            }),
+            messagesByChannel = messagesByChannel + (id to merged),
+            seenSeqByChannel = cursorAfterSend(id, event.seq).let { if (it > 0L) seenSeqByChannel + (id to it) else seenSeqByChannel },
+        )
+    }
+
     val name: String get() = manifest.name
     val totalUnread: Int get() = manifest.channels.sumOf { it.unreadCount }
 

@@ -33,7 +33,7 @@ import chat.haydn.shared.StorageInitState
 import chat.haydn.shared.SyncPollingPolicy
 import chat.haydn.shared.NetworkWatch
 import chat.haydn.shared.WakeChannels
-import chat.haydn.shared.WakeUps
+import chat.haydn.shared.WakeWatch
 import chat.haydn.shared.checkWake
 import chat.haydn.shared.wakeChannels
 import kotlinx.coroutines.CancellationException
@@ -193,7 +193,7 @@ class HaydnConnectionService : Service() {
         var offline = 0
         var channels: WakeChannels = controller.wakeChannels()
         var upToDateAtMs = SystemClock.elapsedRealtime()
-        val seen = mutableMapOf<String, Long>()
+        val watch = WakeWatch(RING_MS)
         while (true) {
             if (appInFront.value) {
                 appInFront.first { !it }
@@ -204,10 +204,10 @@ class HaydnConnectionService : Service() {
             val returns = NetworkWatch.returns.value
             val reached = try {
                 if (keyguard.isDeviceLocked) {
-                    checkWhileLocked(controller, channels, seen, upToDateAtMs)
+                    checkWhileLocked(controller, channels, watch, upToDateAtMs)
                 } else {
                     lockedCall.value = false
-                    seen.clear()
+                    watch.clear()
                     val startedAtMs = SystemClock.elapsedRealtime()
                     if (controller.syncNow().isSuccess && controller.state.value.relayConnected) upToDateAtMs = startedAtMs
                     channels = controller.wakeChannels()
@@ -232,36 +232,28 @@ class HaydnConnectionService : Service() {
         }
     }
 
-    /**
-     * A locked phone can't open its keys, so it can't read what arrived. The relay only says that something did.
-     * [seen] holds, for each relay, its time up to which everything has been alerted.
-     */
+    /** A locked phone can't open its keys, so it can't read what arrived. The relay only says that something did. */
     private suspend fun checkWhileLocked(
-        controller: AndroidHaydnBetaController, channels: WakeChannels, seen: MutableMap<String, Long>, upToDateAtMs: Long,
+        controller: AndroidHaydnBetaController, channels: WakeChannels, watch: WakeWatch, upToDateAtMs: Long,
     ): Boolean {
-        var reached = channels.isEmpty()
-        var ringing = false
-        for ((relay, names) in channels) {
-            val report = try {
+        val askedAtMs = SystemClock.elapsedRealtime()
+        val answers = channels.flatMap { (relay, names) ->
+            try {
                 controller.checkWake(relay, names)
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
-                continue
+                emptyList()
             }
-            reached = true
-            val since = seen.getOrPut(relay) { report.now - (SystemClock.elapsedRealtime() - upToDateAtMs) }
-            val signal = WakeUps.signal(report, since, RING_MS)
-            ringing = ringing || signal.ringing
-            if (signal.message || (lockedCall.value && !signal.ringing)) HaydnAlerts.post(this)
-            // A call keeps counting as new until it stops ringing.
-            if (!signal.ringing) seen[relay] = report.now
         }
-        if (reached) {
-            val silenced = silencedAtMs > 0L && SystemClock.elapsedRealtime() - silencedAtMs < RING_MS
-            lockedCall.value = ringing && !silenced
-        }
-        return reached
+        if (answers.isEmpty()) return channels.isEmpty()
+        val nowMs = SystemClock.elapsedRealtime()
+        val signal = watch.take(answers, upToDateAtMs, askedAtMs, nowMs)
+        // Also for a call that rang and wasn't answered.
+        if (signal.message || (lockedCall.value && !signal.ringing)) HaydnAlerts.post(this)
+        val silenced = silencedAtMs > 0L && nowMs - silencedAtMs < RING_MS
+        lockedCall.value = signal.ringing && !silenced
+        return true
     }
 
     /** Shows the notification that fits [call]. Returns false if Android refuses to keep the service running. */

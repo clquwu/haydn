@@ -26,7 +26,20 @@ Before the launch:
 
 1. Finish the review rounds (security, privacy, performance, architecture) until one finds nothing serious.
 2. Order the servers, set them up with `services/haydn-node/README.md` in `haydn-nodes`, and run the tests that need real servers and phones: [UNTESTED.md](UNTESTED.md).
-3. Make the keys, the signed list of servers and the first release: [mobile/release/README.md](../mobile/release/README.md).
+   At least one server, and one spare address for updates and the list of servers, belong on a second domain at another registrar, both with automatic renewal. Otherwise one lost domain cuts off every phone.
+3. Find the independent operator for one of the three servers.
+4. Get the independent audit that the [plan](HAYDN-UNIFIED-PLAN.md) asks for, or change the plan.
+5. Make the keys, the signed list of servers and the first release: [mobile/release/README.md](../mobile/release/README.md).
+6. Register with Google's [Android developer verification](https://developer.android.com/developer-verification) (an ID check, $25, the package name and the signing key). It doesn't stop installs from outside a store yet. Google plans to apply it to certified phones everywhere in 2027.
+
+These tests have to pass before anybody gets the app. The rest of [UNTESTED.md](UNTESTED.md) can follow:
+
+- a real phone, over Wi-Fi and mobile data: messages, calls, notifications while locked
+- an update of the app and of the servers with existing chats, and a failed update that goes back
+- setup, backup and restore on the real Linux servers
+- two servers that pass messages on to each other over HTTPS
+- calls through TURN from outside, with UDP blocked too
+- TalkBack, and the largest text size
 
 Quilibrium as the way messages travel comes after that. What it needs first is in `docs/private-chat-quil-client-spec.md` and `docs/QUILIBRIUM-INBOX-TEST.md` in `haydn-nodes`.
 

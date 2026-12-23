@@ -91,19 +91,24 @@ internal fun AndroidHaydnBetaController.serversNeedWork(meta: ConversationCrypto
     if (!meta.isOwner || !meta.enrollmentComplete || !meta.joinerFinalizedAcked || meta.originOperatorUrl.isBlank()) return false
     if (bundle.appState.conversations.any { it.id == meta.groupIdHex && it.isReadOnlyArchive }) return false
     if (PlatformCrypto.nowEpochMillis() < (secondServerRetryAtMs[meta.groupIdHex] ?: 0L)) return false
-    val wanted = wantedServers(meta)
-    return wanted.first != clean(meta.originOperatorUrl) || wanted.second != meta.secondOperatorUrl ||
-        (wanted.second.isNotEmpty() && (!meta.secondServerReady || meta.groupIdHex in chatsLostByServer))
+    return meta.mirrorsToStop.isNotEmpty() || mustMove(meta, wantedServers(meta))
 }
+
+private fun AndroidHaydnBetaController.mustMove(meta: ConversationCryptoMeta, wanted: ChatPair): Boolean =
+    wanted.first != clean(meta.originOperatorUrl) || wanted.second != meta.secondOperatorUrl ||
+        (wanted.second.isNotEmpty() && (!meta.secondServerReady || meta.groupIdHex in chatsLostByServer))
 
 /** If that fails, the chat goes on as it is, and this is tried again later. */
 internal suspend fun AndroidHaydnBetaController.settleServers(meta: ConversationCryptoMeta) {
     val group = meta.groupIdHex
     val wanted = wantedServers(meta)
     try {
-        if (wanted.second.isEmpty()) keepOnOne(meta, wanted.first) else keepOnTwo(meta, wanted)
-        secondServerRetryAtMs.remove(group)
+        if (mustMove(meta, wanted)) {
+            if (wanted.second.isEmpty()) tellAboutServers(group) { it.movedTo(wanted.first) } else keepOnTwo(meta, wanted)
+        }
         chatsLostByServer.remove(group)
+        stopMirrors(group)
+        secondServerRetryAtMs.remove(group)
     } catch (e: CancellationException) {
         throw e
     } catch (e: Exception) {
@@ -142,26 +147,40 @@ private suspend fun AndroidHaydnBetaController.keepOnTwo(meta: ConversationCrypt
     // After a restore the first server may have forgotten the chat.
     if (group in chatsLostByServer) registerOnServer(meta, wanted.first)
     setMirror(wanted.first, group, peer = wanted.second, key = key, members = members)
-    saveServers(group) {
-        it.copy(originOperatorUrl = wanted.first, secondOperatorUrl = wanted.second, mirrorKeyHex = key, serversRevision = it.serversRevision + 1)
-    }
-    tellAboutServers(group, listOf(wanted.first, wanted.second))
-    saveServers(group) { it.copy(secondServerReady = true) }
+    tellAboutServers(group) { it.movedTo(wanted.first, wanted.second, key) }
 }
 
-private suspend fun AndroidHaydnBetaController.keepOnOne(meta: ConversationCryptoMeta, server: String) {
-    val group = meta.groupIdHex
-    saveServers(group) {
-        it.copy(originOperatorUrl = server, secondOperatorUrl = "", mirrorKeyHex = "", secondServerReady = false, serversRevision = it.serversRevision + 1)
-    }
-    tellAboutServers(group, listOf(server))
-    // One that doesn't answer keeps its copy until it is cleaned up. It gets nothing new.
-    for (old in listOf(clean(meta.originOperatorUrl), meta.secondOperatorUrl).filter { it.isNotEmpty() }) {
+/** The servers this chat leaves, and the one that no longer has a second beside it, still have to be told. */
+internal fun ConversationCryptoMeta.movedTo(first: String, second: String = "", key: String = "") = copy(
+    originOperatorUrl = first,
+    secondOperatorUrl = second,
+    mirrorKeyHex = key,
+    secondServerReady = second.isNotEmpty(),
+    serversRevision = serversRevision + 1,
+    mirrorsToStop = (mirrorsToStop + clean(originOperatorUrl) + secondOperatorUrl)
+        .filter { it.isNotEmpty() && (second.isEmpty() || (it != first && it != second)) }.distinct(),
+)
+
+/** One that doesn't answer is asked again later, until it is given up. */
+private suspend fun AndroidHaydnBetaController.stopMirrors(group: String) {
+    var error: Exception? = null
+    for (server in bundle.conversationMeta[group]?.mirrorsToStop.orEmpty()) {
         try {
-            setMirror(old, group)
-        } catch (_: IOException) {
+            shareAccountWithChatServer(server)
+            setMirror(server, group)
+        } catch (_: MirrorRefusedException) {
+            // It doesn't have this chat, or never kept chats together with others.
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (!isGivenUp(server)) {
+                error = e
+                continue
+            }
         }
+        saveServers(group) { it.copy(mirrorsToStop = it.mirrorsToStop - server) }
     }
+    error?.let { throw it }
 }
 
 private fun AndroidHaydnBetaController.saveServers(group: String, change: (ConversationCryptoMeta) -> ConversationCryptoMeta) {
@@ -169,14 +188,18 @@ private fun AndroidHaydnBetaController.saveServers(group: String, change: (Conve
     commitBundle(bundle.copy(conversationMeta = bundle.conversationMeta + (group to change(meta))))
 }
 
-private suspend fun AndroidHaydnBetaController.tellAboutServers(group: String, servers: List<String>) {
-    ensureConversationAuthorizedForSend(group)
+/** Saves the [move] in one step with the message about it, which goes out next, by way of the new servers. */
+private suspend fun AndroidHaydnBetaController.tellAboutServers(group: String, move: (ConversationCryptoMeta) -> ConversationCryptoMeta) {
+    val meta = bundle.conversationMeta.getValue(group)
+    val moved = move(meta)
     val event = HaydnEvent(
         eventIdHex = PlatformCrypto.randomBytes(16).toHexLower(),
         createdAtMs = PlatformCrypto.nowEpochMillis(),
-        kind = EventKind.ChatServers(servers, bundle.conversationMeta.getValue(group).serversRevision),
+        kind = EventKind.ChatServers(listOf(moved.originOperatorUrl, moved.secondOperatorUrl).filter { it.isNotEmpty() }, moved.serversRevision),
     )
-    enqueueAndTransmitControlEvent(bundle.conversationMeta.getValue(group), event)
+    enqueueAndTransmitControlEvent(meta, event, now = false) {
+        it.copy(conversationMeta = it.conversationMeta + (group to move(it.conversationMeta.getValue(group))))
+    }
 }
 
 /**

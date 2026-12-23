@@ -1209,6 +1209,9 @@ class HaydnSharedTest {
         assertTrue(release.isNeededFor(4) && !release.isNeededFor(5))
         val offers = (1L..200L).map { release.offeredFromMs(it * 7_919_993) - 1000 }
         assertTrue(offers.all { it in 0 until AppRelease.SPREAD_MS } && offers.toSet().size > 150)
+        assertEquals(0, release.offeredFromMs(1, installed = 4, laterUntilMs = 9_000_000_000, laterVersion = 6), "\"Later\" was for another release")
+        assertEquals(9_000_000_000, release.offeredFromMs(1, installed = 4, laterUntilMs = 9_000_000_000, laterVersion = 7))
+        assertEquals(9_000_000_000, release.offeredFromMs(1, installed = 5, laterUntilMs = 9_000_000_000, laterVersion = 6))
         for (bad in listOf("haydn-7.apk" to "../x", "\"size\":9" to "\"size\":0", "abab" to "zz", "\"version_code\":7" to "\"version_code\":4")) {
             assertNull(AppRelease.parse(text.replace(bad.first, bad.second)), bad.second)
         }

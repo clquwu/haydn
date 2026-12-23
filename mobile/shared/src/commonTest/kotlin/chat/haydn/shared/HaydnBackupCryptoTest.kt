@@ -188,8 +188,9 @@ class HaydnBackupCryptoTest {
         assertEquals(pages.size, pages.first().pages)
         val opened = pages.mapIndexed { page, content ->
             val slot = RecoveryBackupCrypto.directoryPageSlotId(keys.dirKey, page)
-            val sealed = RecoveryBackupCrypto.sealDirectory(keys.dirKey, acct, slot, content)
-            assertEquals(RecoveryBackupCrypto.DIRECTORY_BUCKET_BYTES + 28, sealed.size)
+            val size = if (page == 0) RecoveryBackupCrypto.DIRECTORY_BUCKET_BYTES else RecoveryBackupCrypto.DIRECTORY_FURTHER_BUCKET_BYTES
+            val sealed = RecoveryBackupCrypto.sealDirectory(keys.dirKey, acct, slot, content, size)
+            assertEquals(size + 28, sealed.size)
             RecoveryBackupCrypto.openDirectory(keys.dirKey, acct, slot, 3, sealed)
         }
         assertEquals(many.contacts.toSet(), opened.flatMap { it.contacts }.toSet())

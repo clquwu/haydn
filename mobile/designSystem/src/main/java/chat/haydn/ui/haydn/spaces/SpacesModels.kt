@@ -78,6 +78,7 @@ data class Space(
     val unread get() = channels.sumOf { it.unread }
 
     fun channel(id: String?) = channels.firstOrNull { it.id == id && it.kind != ChannelKind.Stage }
+        ?: channels.firstOrNull { it.kind != ChannelKind.Stage && it.kind != ChannelKind.Newer }
         ?: channels.firstOrNull { it.kind != ChannelKind.Stage }
 }
 

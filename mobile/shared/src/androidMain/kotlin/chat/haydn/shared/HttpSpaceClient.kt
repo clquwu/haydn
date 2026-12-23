@@ -339,7 +339,7 @@ class HttpSpaceClient(
 
     /**
      * Gives a Space on [hub] a new list of hubs. A hub that isn't in it any more is told so with [leaving], the address it
-     * had. It then takes no messages, and with [erase] it deletes those it has.
+     * had. It then takes no messages, and with [erase] it deletes those it has. Signed, because that can't be undone.
      */
     suspend fun changeHubs(
         hub: String, accountIdHex: String, spaceId: String, hubs: List<String>, leaving: String? = null, erase: Boolean = false,
@@ -347,7 +347,11 @@ class HttpSpaceClient(
         val body = JSONObject().put("active_hubs", JSONArray(hubs)).put("erase", erase)
         if (leaving != null) body.put("leaving", leaving)
         val route = "/v1/spaces/${requireSafeId(spaceId, "spaceId")}/hubs"
-        json.decodeFromString<SpaceManifestInfo>(requestJson("POST", "$origin$route", body.toString(), sessionTokenFor(origin, accountIdHex)))
+        val bytes = body.toString().toByteArray(Charsets.UTF_8)
+        val token = sessionTokenFor(origin, accountIdHex)
+        json.decodeFromString<SpaceManifestInfo>(
+            requestJsonBytes("POST", "$origin$route", bytes, token, proofSigner("POST", originAuthority(origin), route, bytes)),
+        )
     }.second
 
     suspend fun members(
@@ -410,14 +414,13 @@ class HttpSpaceClient(
         accountIdHex: String,
         spaceId: String,
         channelId: String,
+        clientEventId: String,
         bodyText: String,
         privacyTier: SpaceChannelPrivacyTier = SpaceChannelPrivacyTier.PUBLIC_SIGNED,
         replyToEventId: String? = null,
     ): Pair<String, SpaceMessageInfo> {
         val safeSpaceId = requireSafeId(spaceId, "spaceId")
         val safeChannelId = requireSafeId(channelId, "channelId")
-        // Audit H12: generate idempotent client_event_id ONCE so failover/retry cannot duplicate messages!
-        val clientEventId = PlatformCrypto.randomBytes(16).toHexLower()
         return withHubFailover(hubs) { hub ->
             val tok = sessionTokenFor(hub, accountIdHex)
             val routeTarget = "/v1/spaces/$safeSpaceId/channels/$safeChannelId/events"
@@ -515,13 +518,15 @@ class HttpSpaceClient(
         channelId: String,
         eventId: String,
         emoji: String,
+        /** Whether it should be there afterwards. Null, or a hub from before December 2026: the opposite of now. */
+        on: Boolean?,
     ): Pair<String, SpaceMessageInfo> {
         val safeSpaceId = requireSafeId(spaceId, "spaceId")
         val safeChannelId = requireSafeId(channelId, "channelId")
         val safeEventId = requireSafeId(eventId, "eventId")
         return withHubFailover(hubs) { hub ->
             val tok = sessionTokenFor(hub, accountIdHex)
-            val req = JSONObject().put("emoji", emoji).toString()
+            val req = JSONObject().put("emoji", emoji).apply { if (on != null) put("on", on) }.toString()
             val raw = requestJson("POST", "$hub/v1/spaces/$safeSpaceId/channels/$safeChannelId/events/$safeEventId/react", req, tok)
             json.decodeFromString<SpaceMessageInfo>(raw)
         }
@@ -786,6 +791,10 @@ class HttpSpaceClient(
         requestJson("GET", "$hub/v1/spaces/$safeSpaceId/replicate?since_ms=$sinceMs&page=${URLEncoder.encode(page, "UTF-8")}", null, tok, maxBytes = 32 * 1024 * 1024)
     }
 
+    /** The members and settings in a copy. */
+    internal fun manifestIn(copy: JSONObject): SpaceManifestInfo = json.decodeFromString(copy.getJSONObject("manifest").toString())
+
+    /** Returns the settings that the hub has afterwards. */
     suspend fun applyReplicationSnapshot(
         hubUrl: String,
         accountIdHex: String,

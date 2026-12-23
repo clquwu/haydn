@@ -1,6 +1,6 @@
 import { arrange } from './arrange.js';
 import { LinkError, PhoneChannel, completeLink, eraseLink, loadLink, loadWaiting, pair, randomHex, saveLink, saveWaiting } from './channel.js';
-import { Outbox, dropExpired, tooLong } from './messages.js';
+import { Keeper, Outbox, dropExpired, tooLong } from './messages.js';
 
 const $ = (id) => document.getElementById(id);
 const chats = new Map();
@@ -10,6 +10,10 @@ let channel = null;
 /** When the next message disappears, by the phone's clock. */
 let nextExpiry = Infinity;
 const outbox = new Outbox();
+const keeper = new Keeper(outbox, {
+  load: () => loadWaiting(channel.link),
+  save: async (messages) => { if (!channel.stopped) await saveWaiting(channel.link, messages); },
+});
 /** What is typed but not sent, by chat. */
 const drafts = new Map();
 /** Other tabs of this browser start over when one of them links or unlinks it. */
@@ -82,8 +86,8 @@ function messageItem(chat, message) {
     };
     const { id } = message;
     item.append(
-      action('Try again', () => { outbox.retry(id); keepWaiting(); drawMessages(); transmit(id); }),
-      action('Delete', () => { outbox.delete(id); keepWaiting(); drawMessages(); }),
+      action('Try again', () => { outbox.retry(id); keeper.keep(); drawMessages(); transmit(id); }),
+      action('Delete', () => { outbox.delete(id); keeper.keep(); drawMessages(); }),
     );
   }
   return item;
@@ -128,7 +132,7 @@ function openChat(id) {
 function onUpdate(update) {
   if (update.type === 'sent') {
     outbox.answered(update.id, update.ok);
-    keepWaiting();
+    keeper.keep();
     drawMessages();
     // The phone's own copy usually follows at once. A chat that is busy may be past it already.
     if (update.ok) setTimeout(() => { outbox.delete(update.id); drawMessages(); }, 5_000);
@@ -137,28 +141,16 @@ function onUpdate(update) {
     order = update.order;
     for (const chat of update.chats) chats.set(chat.id, chat);
     outbox.update(update.chats, order);
-    keepWaiting();
+    keeper.keep();
     const existing = new Set(order);
     for (const id of chats.keys()) if (!existing.has(id)) chats.delete(id);
     nextExpiry = dropExpired(chats.values(), channel.now());
     if (current && !chats.has(current)) show(null);
     for (const id of drafts.keys()) if (!existing.has(id)) drafts.delete(id);
     drawChats();
-    if (update.chats.some((chat) => chat.id === current)) drawMessages();
+    // Also when only other chats have news, because something in this one may just have expired.
+    drawMessages();
   }
-}
-
-let saved = '[]';
-let saving = Promise.resolve();
-
-/** Saves the messages the phone has not taken yet, one save after the other. */
-function keepWaiting() {
-  saving = saving.then(async () => {
-    const messages = outbox.toSave();
-    if (channel.stopped || JSON.stringify(messages) === saved) return;
-    await saveWaiting(channel.link, messages);
-    saved = JSON.stringify(messages);
-  }).catch(() => {}); // They still go out while this page is open.
 }
 
 async function transmit(id) {
@@ -167,10 +159,11 @@ async function transmit(id) {
   try {
     // The phone ignores a repeated ID, so trying again can't send a message twice.
     await channel.post('send', { id, chat: message.chat, text: message.text });
+    channel.wake();
   } catch (error) {
     if (!error.refused) return;
     outbox.answered(id, false);
-    keepWaiting();
+    keeper.keep();
     drawMessages();
   }
 }
@@ -189,7 +182,7 @@ async function forget(goodbye) {
 /** Only the tab that holds the lock gets here. */
 async function serve(link) {
   await completeLink(link).catch(() => {});
-  outbox.restore(await loadWaiting(link).catch(() => []));
+  await keeper.open();
   await channel.run();
   // Stopped: the page is about to reload. Holding on to the lock until then keeps other tabs from starting.
   await new Promise(() => {});
@@ -219,6 +212,8 @@ function start(link) {
       await serve(Object.assign(link, latest));
     });
   });
+  addEventListener('online', () => channel.wake());
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) channel.wake(); });
   // Take expired messages off the screen on time, even if the phone is away.
   setInterval(() => {
     if (channel.now() < nextExpiry) return;
@@ -259,7 +254,7 @@ $('composer').addEventListener('submit', (event) => {
   $('problem').textContent = '';
   const id = randomHex(16);
   outbox.add(id, current, text, Date.now());
-  keepWaiting();
+  keeper.keep();
   $('message').value = '';
   drawMessages(true);
   transmit(id);

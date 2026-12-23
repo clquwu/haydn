@@ -1,5 +1,6 @@
 package chat.haydn.shared
 
+import java.io.IOException
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CancellationException
@@ -17,6 +18,8 @@ internal class SpaceHubUpkeep {
     val nextCleanUpAtMs = AtomicLong()
     /** The regular copies must not work with a list of hubs that is just changing. */
     val lock = Mutex()
+    /** Only used under the transaction lock. */
+    var unconfirmedPost: UnconfirmedPost? = null
 }
 
 private const val CLEAN_UP_EVERY_MS = 30 * 60_000L
@@ -36,12 +39,13 @@ internal fun AndroidHaydnBetaController.keepSpaceHubsInStep() {
     controllerScope.launch {
         try {
             spaceHubUpkeep.lock.withLock {
-                for (space in state.value.spaces.filter { it.hubs.size > 1 }) runCatching { keepInStep(space) }
+                // First, because a hub that was taken off must not get the Space back from an old list.
                 if (cleanUp) {
                     spaceHubUpkeep.nextCleanUpAtMs.set(now + CLEAN_UP_EVERY_MS)
                     state.value.spaces.filter { it.leavingHubs.isNotEmpty() }.forEach { runCatching { finishLeaving(it.id) } }
                     finishDeletingSpaces()
                 }
+                for (space in state.value.spaces.filter { it.hubs.size > 1 && it.interruptedHubs.isEmpty() }) runCatching { keepInStep(space) }
             }
         } finally {
             spaceHubUpkeep.running.set(false)
@@ -77,14 +81,14 @@ private suspend fun AndroidHaydnBetaController.keepInStep(space: BetaSpace) {
 }
 
 /**
- * Brings every hub of a Space up to date with the others through [main], and returns how many of them answered.
+ * Brings every hub of a Space up to date with the others through [main], and returns how many of them then have the same.
  * Only hubs in the Space's own settings take part, so its members and messages never reach another one.
  */
 internal suspend fun AndroidHaydnBetaController.copyBetweenHubs(space: BetaSpace, main: String): Int {
     val me = state.value.meAccountIdHex
     val client = spaceClient()
     val startedAtMs = System.currentTimeMillis()
-    val since = (space.hubsCopiedAtMs - SpaceCopy.OVERLAP_MS).coerceAtLeast(0L)
+    val since = space.notCopiedSinceMs(me)
     val others = space.hubs.filterNot { it == main }
     val empty = mutableSetOf<String>()
     // Read from the main hub itself: this phone may have taken its copy from another one meanwhile.
@@ -107,47 +111,50 @@ internal suspend fun AndroidHaydnBetaController.copyBetweenHubs(space: BetaSpace
             false
         }
     }
-    val copied = answered.count { hub ->
-        runCatching {
-            val from = if (hub in empty) 0L else since
-            client.copy(main, hub, me, space.id, from) { true }
-        }.isSuccess
+    // If this stops halfway, nobody could tell later that the hub lacks the older messages.
+    if (empty.isNotEmpty() && space.hubsCopiedAtMs != 0L) serializedTx { changeSpace(space.id) { it.copy(hubsCopiedAtMs = 0L) } }
+    val same = answered.count { hub ->
+        quietly { client.copy(main, hub, me, space.id, if (hub in empty) 0L else since) { true } } == true
     }
-    if (copied == others.size) serializedTx {
-        val app = bundle.appState
-        val spaces = app.spaces.map { if (it.id == space.id) it.copy(hubsCopiedAtMs = startedAtMs) else it }
-        commitBundle(bundle.copy(appState = app.copy(spaces = spaces)))
+    if (same == others.size) serializedTx {
+        changeSpace(space.id) { it.copy(hubsCopiedAtMs = startedAtMs, hubsCopiedByOwner = it.manifest.founderAccountHex == me) }
     }
-    return copied
+    return same
 }
 
-/** Copies in parts. The first one also has the members and settings, if they are [trusted]. */
-private suspend fun HttpSpaceClient.copy(from: String, to: String, me: String, spaceId: String, sinceMs: Long, trusted: (JSONObject) -> Boolean) {
+/**
+ * Copies in parts. The first one also has the members and settings, if they are [trusted].
+ * True if both hubs then have the same members and settings. While they don't, messages may be missing as well, because
+ * a hub leaves out those of channels it doesn't know.
+ */
+private suspend fun HttpSpaceClient.copy(
+    from: String, to: String, me: String, spaceId: String, sinceMs: Long, trusted: (SpaceManifestInfo) -> Boolean,
+): Boolean {
     var page = ""
+    var same = false
     do {
         val part = exportReplicationSnapshot(from, me, spaceId, sinceMs, page)
         val read = JSONObject(part)
-        if (page.isEmpty() && trusted(read)) applyCopy(to, me, spaceId, part)
-        else applyReplicationSnapshot(to, me, spaceId, part, messagesOnly = true)
+        if (page.isEmpty()) {
+            val theirs = manifestIn(read)
+            same = theirs == if (trusted(theirs)) applyCopy(to, me, spaceId, part) else applyReplicationSnapshot(to, me, spaceId, part, messagesOnly = true)
+        } else applyReplicationSnapshot(to, me, spaceId, part, messagesOnly = true)
         page = read.optString("next_page")
     } while (page.isNotEmpty())
+    return same
 }
 
-private fun SpaceManifestInfo.sameOwnerAndAdmins(copy: JSONObject): Boolean {
-    val theirs = copy.getJSONObject("manifest")
-    val admins = theirs.optJSONArray("admin_accounts")?.let { a -> (0 until a.length()).map(a::getString) }.orEmpty()
-    return theirs.optString("founder_account_hex") == founderAccountHex && admins.toSet() == adminAccounts.toSet()
-}
+private fun SpaceManifestInfo.sameOwnerAndAdmins(other: SpaceManifestInfo): Boolean =
+    other.founderAccountHex == founderAccountHex && other.adminAccounts.toSet() == adminAccounts.toSet()
 
-/** A hub refuses members and settings older than its own. It can still take the messages. */
-private suspend fun HttpSpaceClient.applyCopy(hub: String, me: String, spaceId: String, copy: String) {
+/** A hub merges members and settings with its own, but not all of them from everybody. It can still take the messages. */
+private suspend fun HttpSpaceClient.applyCopy(hub: String, me: String, spaceId: String, copy: String): SpaceManifestInfo =
     try {
         applyReplicationSnapshot(hub, me, spaceId, copy)
     } catch (e: SpaceHttpStatusException) {
         if (e.statusCode != 409) throw e
         applyReplicationSnapshot(hub, me, spaceId, copy, messagesOnly = true)
     }
-}
 
 /**
  * Puts a Space on [wanted], the main hub first. The new hubs get everything before anybody is sent there, and a hub that
@@ -169,21 +176,26 @@ internal suspend fun AndroidHaydnBetaController.changeSpaceHubsNow(spaceId: Stri
             quietly { client.listSpaces(listOf(hub), me).second.any { it.spaceId == spaceId && it.founderAccountHex == me } } == true
         } ?: throw NotDoneException("None of this Space’s servers answered. Nothing was changed.")
         // What the other hubs took while this one was away.
-        val sinceMs = (space.hubsCopiedAtMs - SpaceCopy.OVERLAP_MS).coerceAtLeast(0L)
+        val sinceMs = space.notCopiedSinceMs(me)
+        val removed = (before - hubs.toSet()).associateWith { sinceMs }
         quietly { copyBetweenHubs(space, source) }
         for (hub in hubs - before.toSet()) {
             quietly { client.copy(source, hub, me, spaceId, 0L) { true } }
                 ?: throw NotDoneException("$hub didn’t take the Space. Nothing was changed.")
         }
+        if (removed.isNotEmpty()) serializedTx { changeSpace(spaceId) { it.copy(leavingHubs = it.leavingHubs + removed) } }
         val manifest = try {
             client.changeHubs(source, me, spaceId, hubs, leaving = source.takeIf { it !in hubs })
-        } catch (e: SpaceHttpStatusException) {
-            throw if (e.statusCode == 404) NotDoneException("This Space’s server is too old for this. Nothing was changed.") else e
+        } catch (e: IOException) {
+            val status = (e as? SpaceHttpStatusException)?.statusCode
+            if (status in 400..499) serializedTx { changeSpace(spaceId) { it.copy(leavingHubs = space.leavingHubs) } }
+            // It may have done it.
+            else spaceHubUpkeep.nextCleanUpAtMs.set(0)
+            throw if (status == 404) NotDoneException("This Space’s server is too old for this. Nothing was changed.") else e
         }
         serializedTx {
             changeSpace(spaceId) {
-                val leaving = it.leavingHubs - hubs.toSet() + (before - hubs.toSet()).associateWith { sinceMs }
-                it.copy(manifest = manifest, agreedHubs = hubs, leavingHubs = leaving).onHub(hubs.first())
+                it.copy(manifest = manifest, agreedHubs = hubs, leavingHubs = it.leavingHubs - hubs.toSet()).onHub(hubs.first())
             }
         }
         for (hub in hubs - source) quietly { client.copy(source, hub, me, spaceId, sinceMs) { true } }
@@ -191,18 +203,29 @@ internal suspend fun AndroidHaydnBetaController.changeSpaceHubsNow(spaceId: Stri
     }
 }
 
+/** The phone stopped, or got no answer, while it changed the list of hubs. Finds out whether that happened. */
+private suspend fun AndroidHaydnBetaController.settleInterruptedChange(space: BetaSpace) {
+    val me = state.value.meAccountIdHex
+    val asked = space.listedHubs
+    val answers = asked.mapNotNull { hub ->
+        quietly { spaceClient().listSpaces(listOf(hub), me).second.firstOrNull { it.spaceId == space.id && it.founderAccountHex == me } }
+    }
+    if (answers.isNotEmpty()) serializedTx { changeSpace(space.id) { it.afterInterruptedChange(answers, all = answers.size == asked.size) } }
+}
+
 /** Collects the last messages from hubs that were taken off a Space, and has them delete their copy. */
 private suspend fun AndroidHaydnBetaController.finishLeaving(spaceId: String) {
     val me = state.value.meAccountIdHex
-    val space = state.value.spaces.firstOrNull { it.id == spaceId && it.manifest.founderAccountHex == me } ?: return
+    fun current() = state.value.spaces.firstOrNull { it.id == spaceId && it.manifest.founderAccountHex == me }
+    current()?.takeIf { it.interruptedHubs.isNotEmpty() }?.let { settleInterruptedChange(it) }
+    val space = current() ?: return
     val hubs = space.listedHubs
     val main = hubs.firstOrNull() ?: return
     val client = spaceClient()
-    val done = space.leavingHubs.filter { (hub, sinceMs) ->
+    val done = space.leavingHubs.filterKeys { it !in hubs }.filter { (hub, sinceMs) ->
         try {
             client.changeHubs(hub, me, spaceId, hubs, leaving = hub)
-            val settled = client.listSpaces(listOf(main), me).second.any { it.spaceId == spaceId && it.activeHubs == hubs }
-            client.copy(hub, main, me, spaceId, sinceMs) { !settled }
+            client.copy(hub, main, me, spaceId, sinceMs) { true }
             client.changeHubs(hub, me, spaceId, hubs, leaving = hub, erase = true)
             true
         } catch (e: CancellationException) {
@@ -227,7 +250,7 @@ private fun AndroidHaydnBetaController.changeSpace(spaceId: String, change: (Bet
 }
 
 /** Null if it failed. */
-private suspend fun <T> quietly(work: suspend () -> T): T? = try {
+internal suspend fun <T> quietly(work: suspend () -> T): T? = try {
     work()
 } catch (e: CancellationException) {
     throw e

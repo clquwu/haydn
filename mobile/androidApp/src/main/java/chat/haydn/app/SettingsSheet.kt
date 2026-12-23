@@ -180,7 +180,7 @@ internal fun SettingsSheet(
                 SheetDivider()
                 SettingSwitchRow(
                     title = "Keep each chat on two servers",
-                    subtitle = "If one is down, the chat goes on. Both see who chats and when, but not what you write.",
+                    subtitle = "If one is down, the chat goes on. Both see who chats and when, but not what you write. In each chat, the person who accepted the request decides this for both.",
                     checked = state.keepChatsOnTwoServers,
                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
                     onCheckedChange = { on -> scope.launch { controller.updatePrivacySettings(keepChatsOnTwoServers = on) } },

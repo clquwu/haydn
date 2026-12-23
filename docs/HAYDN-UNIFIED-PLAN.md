@@ -38,7 +38,7 @@ Implemented in `haydn/mobile/designSystem/src/main/java/chat/haydn/ui/haydn/` (`
   - **Floating pill composer** (`surfaceContainerHigh`, `32dp` radius) with **Attach (`+`)**, text input, **tap-to-record Voice Note (`Mic`)**, and **Send** `FilledIconButton`.
 - **Recovery (`HaydnRecoveryScreen`):**
   - Lumen's **3×8 tap-to-reveal grid** (`01..09` revealed in `primaryContainer`, `10..24` concealed until tapped, `Reveal all` toggle, no copy button, `FLAG_SECURE`).
-  - Plain-language note separating **account recovery** from **opt-in message backup** (off by default).
+  - Plain-language note separating **account recovery** from **message backup** (on by default, can be turned off in Settings).
 - **Contact Card & Linked Devices (`HaydnContactDevicesScreen`):**
   - Lumen's `"My card"` layout (name, `@handle`, `Share` invite + QR scanner + white QR plate), non-panic `"Check it's Amara"` safety-code card (5 mono chips, sending paused on root change), and `Linked devices` segmented cards with **15-pill dynamic-accent progress bar** + waiting-chats list worded around people + `"Link a browser"`.
 
@@ -100,7 +100,7 @@ Ordered strictly by dependency — **nothing else should be built before P0 pass
 ### Step 3 — Milestone 2: First Workable Closed Beta (Weeks 6–8)
 **Exit gate:** 10 real friend/family pairs complete invitation → first reply in <2 min unassisted (including assistive-tech checks), survive an offline week and a phone replacement, and survive disabling our own backup service without losing active chats.
 - [ ] **Multi-day offline delivery:** 2 independent delivery operators + scheduled day-6 custody (opaque retrieval capabilities) + self-run **Sia** renter for 7-day offline files.
-- [ ] **Account recovery & opt-in archive:** Printable/numbered 24-word recovery card + SDK recovery directory for finding chats again + strictly opt-in encrypted text archive on Quilibrium.
+- [ ] **Account recovery & message backup:** Printable/numbered 24-word recovery card + SDK recovery directory for finding chats again + encrypted text archive on the user's own servers, on by default and easy to turn off.
 - [ ] **Notifications & background sync:** Android WorkManager catch-up + UnifiedPush option + content-free wake-up relay (rotating per-contact capabilities, zero sender/group metadata).
 - [ ] **Linked browser (if P0.4 seed-free pairing passes):** Chromium PWA running `coppice-client` WASM worker + blind-pipe WebSocket bridge + `12 of 15` per-chat admission checklist.
 - [ ] **Closed beta validation:** Run 10-pair usability + TalkBack accessibility pilot, publish a plain-language **"Who can see what?"** screen, and track failure metrics locally before inviting external auditors or adding iOS/calls.

@@ -27,6 +27,12 @@ data class AppRelease(
      */
     fun offeredFromMs(seed: Long): Long = madeAtMs + (seed xor versionCode * 0x5DEECE66DL).mod(SPREAD_MS)
 
+    /** When this phone offers it. "Later" for one release doesn't put off a newer one that is needed. */
+    fun offeredFromMs(seed: Long, installed: Long, laterUntilMs: Long, laterVersion: Long): Long {
+        val needed = isNeededFor(installed)
+        return maxOf(if (needed) 0 else offeredFromMs(seed), if (needed && laterVersion != versionCode) 0 else laterUntilMs)
+    }
+
     companion object {
         const val SPREAD_MS: Long = 24 * 3_600_000L
         const val MAX_BYTES: Long = 400L * 1024 * 1024

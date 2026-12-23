@@ -12,12 +12,14 @@ import kotlinx.serialization.json.Json
  * - RFC 5869 HKDF-SHA256 & HMAC-SHA256 derived deterministically from the 64-byte BIP39 root seed.
  * - Layer 2 Encrypted Recovery Directory: fixed-size 16 KiB padded plaintext bucket sealed with
  *   AES-256-GCM + AAD binding `(accountIdHex, slotIdHex, revision)`.
- * - Layer 3 Opt-In Encrypted Message Archive: fixed-size 64 KiB padded text chunks with unique
+ * - Layer 3 Encrypted Message Archive (on unless the user turns it off): fixed-size 64 KiB padded text chunks with unique
  *   per-chunk keys `HKDF-SHA256(archiveKey, chunkObjectIdHex, "haydn.archive.chunk.v1")` +
  *   16 KiB padded encrypted manifest slot.
  */
 object RecoveryBackupCrypto {
     const val DIRECTORY_BUCKET_BYTES: Int = 16_384
+    /** For every page after the first. With 28 bytes of encryption, this is the most that a server takes. */
+    const val DIRECTORY_FURTHER_BUCKET_BYTES: Int = 32_740
     const val ARCHIVE_MANIFEST_BUCKET_BYTES: Int = 16_384
     const val ARCHIVE_CHUNK_BUCKET_BYTES: Int = 65_536
 
@@ -182,13 +184,14 @@ object RecoveryBackupCrypto {
         accountIdHex: String,
         slotIdHex: String,
         payload: RecoveryDirectoryPayload,
+        bucketBytes: Int = DIRECTORY_BUCKET_BYTES,
     ): ByteArray {
         require(dirKey.size == 32) { "Directory key must be 32 bytes" }
         require(payload.revision >= 1L) { "Directory revision must be >= 1" }
         val whole = json.encodeToString(payload).encodeToByteArray()
-        val raw = if (whole.size <= DIRECTORY_BUCKET_BYTES - 4) whole
+        val raw = if (whole.size <= bucketBytes - 4) whole
             else json.encodeToString(splitDirectory(payload, maxPages = 1).first()).encodeToByteArray()
-        val padded = padToFixedBucket(raw, DIRECTORY_BUCKET_BYTES)
+        val padded = padToFixedBucket(raw, bucketBytes)
         try {
             return PlatformCrypto.aes256GcmEncrypt(
                 key32 = dirKey,
@@ -201,18 +204,25 @@ object RecoveryBackupCrypto {
         }
     }
 
-    const val MAX_DIRECTORY_PAGES: Int = 6
+    /** Two sets of further pages, the first page and the message backup's list use all 8 slots of an account. */
+    const val MAX_DIRECTORY_PAGES: Int = 4
+    /** Older apps wrote more, smaller pages. */
+    const val MAX_OLD_DIRECTORY_PAGES: Int = 6
 
-    /** Where page [page] of a long directory is. The first one is in the slot that every version of the app knows. */
-    fun directoryPageSlotId(dirKey: ByteArray, page: Int): String =
-        hmacSha256(dirKey, ("haydn.recovery.dir.slot.v1" + if (page == 0) "" else ".page$page").encodeToByteArray()).toHexLower()
+    /**
+     * Where page [page] of a long directory is. The first one is in the slot that every version of the app knows. The
+     * others have two places, [set] 0 and 1, so that a new directory never overwrites the one that still counts.
+     */
+    fun directoryPageSlotId(dirKey: ByteArray, page: Int, set: Int = 0): String {
+        val name = if (page == 0) "" else ".page$page" + if (set == 0) "" else ".set$set"
+        return hmacSha256(dirKey, "haydn.recovery.dir.slot.v1$name".encodeToByteArray()).toHexLower()
+    }
 
     /**
      * A directory has a fixed size, so a long chat list goes on in further pages. The newest chats come first and
      * archived ones last. What doesn't fit on the last page is left out, so the backup never stops updating.
      */
     fun splitDirectory(payload: RecoveryDirectoryPayload, maxPages: Int = MAX_DIRECTORY_PAGES): List<RecoveryDirectoryPayload> {
-        val capacity = DIRECTORY_BUCKET_BYTES - 4
         val order = payload.contacts.indices.sortedWith(
             compareBy({ payload.contacts[it].archived }, { -payload.contacts[it].createdAtMs }, { -it }),
         )
@@ -223,7 +233,7 @@ object RecoveryBackupCrypto {
         while (pages.isEmpty() || (next < order.size && pages.size < maxPages)) {
             val head = if (pages.isEmpty()) empty.copy(pages = maxPages)
                 else RecoveryDirectoryPayload(revision = payload.revision, updatedAtMs = payload.updatedAtMs)
-            var room = capacity - json.encodeToString(head).encodeToByteArray().size
+            var room = (if (pages.isEmpty()) DIRECTORY_BUCKET_BYTES else DIRECTORY_FURTHER_BUCKET_BYTES) - 4 - json.encodeToString(head).encodeToByteArray().size
             val first = next
             while (next < order.size && sizes[order[next]] <= room) room -= sizes[order[next++]]
             pages += head.copy(contacts = order.subList(first, next).sorted().map { payload.contacts[it] })
@@ -248,7 +258,7 @@ object RecoveryBackupCrypto {
             aad = directoryAad(accountIdHex, slotIdHex, revision),
         )
         val raw = try {
-            unpadFixedBucket(padded, DIRECTORY_BUCKET_BYTES)
+            unpadFixedBucket(padded, if (padded.size == DIRECTORY_FURTHER_BUCKET_BYTES) padded.size else DIRECTORY_BUCKET_BYTES)
         } finally {
             padded.fill(0)
         }
@@ -262,7 +272,7 @@ object RecoveryBackupCrypto {
         return decoded
     }
 
-    // --- Layer 3: Opt-In Encrypted Message Archive ---
+    // --- Layer 3: Encrypted Message Archive ---
 
     fun archiveManifestAad(accountIdHex: String, slotIdHex: String, revision: Long): ByteArray =
         "haydn.archive.manifest.v1|$accountIdHex|$slotIdHex|$revision".encodeToByteArray()
@@ -440,6 +450,8 @@ data class RecoveryDirectoryPayload(
     val usernameKeyPubHex: String = "",
     /** The contacts go on in this many pages, see [RecoveryBackupCrypto.directoryPageSlotId]. */
     val pages: Int = 1,
+    /** Which of the two sets those pages are in. */
+    val pageSet: Int = 0,
     /** Hubs of Spaces that were left too, because deleting the account has to reach them. */
     val knownSpaceHubs: List<String> = emptyList(),
 )

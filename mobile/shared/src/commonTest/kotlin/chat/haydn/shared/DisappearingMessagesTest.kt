@@ -42,4 +42,16 @@ class DisappearingMessagesTest {
         assertEquals(listOf("later", "quotesGone", "quotesLater"), left.map { it.eventIdHex })
         assertEquals(listOf(null, null, "quote"), left.map { it.replyPreviewText })
     }
+
+    @Test
+    fun aQuoteGoesOnTimeEvenIfTheQuotedMessageIsNotLoaded() {
+        val reply = message("reply", replyTo = "not here").copy(replyExpiresAtMs = 10)
+        val chat = BetaConversation("c", "c", "Ada", "ada", messages = listOf(reply))
+        assertNull(chat.withoutExpired(9))
+        assertNull(chat.withoutExpired(10)!!.messages.single().replyPreviewText)
+        val state = HaydnAppState(conversations = listOf(chat))
+        val inBrowser = BrowserCompanion.chatsFor(state, nowMs = 9).single().messages.single()
+        assertEquals("quote" to 10L, inBrowser.quote to inBrowser.quoteExpires)
+        assertNull(BrowserCompanion.chatsFor(state, nowMs = 10).single().messages.single().quote)
+    }
 }

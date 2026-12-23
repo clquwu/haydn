@@ -9,10 +9,12 @@ $ErrorActionPreference = "Stop"
 
 $RepoRoot = (Resolve-Path "$PSScriptRoot\..\..").Path
 $CoppiceRoot = Join-Path $RepoRoot "core\vendor\coppice-client"
+# Cargo and the copy below have to use the same one.
+if (-not $env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR = Join-Path $CoppiceRoot "target" }
 $OutJniLibs = Join-Path $RepoRoot "mobile\shared\src\androidMain\jniLibs"
 
 if (-not $NdkRoot) {
-    $ndkDir = Get-ChildItem (Join-Path $AndroidSdk "ndk") -Directory | Sort-Object Name -Descending | Select-Object -First 1
+    $ndkDir = Get-ChildItem (Join-Path $AndroidSdk "ndk") -Directory | Where-Object Name -Match "^\d+(\.\d+)+$" | Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1
     if (-not $ndkDir) { throw "No Android NDK found under $AndroidSdk\ndk" }
     $NdkRoot = $ndkDir.FullName
 }
@@ -65,7 +67,7 @@ foreach ($abi in $Abis) {
     & cargo @cargoArgs
     if ($LASTEXITCODE -ne 0) { throw "cargo build failed for $target" }
 
-    $engineSo = Join-Path $CoppiceRoot "target\$target\$Profile\libcoppice_mobile.so"
+    $engineSo = Join-Path $env:CARGO_TARGET_DIR "$target\$Profile\libcoppice_mobile.so"
     if (-not (Test-Path $engineSo)) { throw "Expected built library missing: $engineSo" }
 
     $abiOutDir = Join-Path $OutJniLibs $abi

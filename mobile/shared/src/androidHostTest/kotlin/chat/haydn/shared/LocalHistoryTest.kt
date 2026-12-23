@@ -33,6 +33,37 @@ class LocalHistoryTest {
     }
 
     @Test
+    fun aGroupMessageOthersStillWaitForStaysInTheState() {
+        val messages = (1..800).map(::message).toMutableList()
+        val partly = messages[1].copy(delivery = BetaDeliveryStatus.SENT_TO_SOME, notSentTo = listOf("bob"))
+        messages[1] = partly.copy(copiesWaiting = true)
+        assertTrue("m2" in splitForHistory(messages).kept.map { it.eventIdHex })
+        messages[1] = partly
+        assertTrue("m2" !in splitForHistory(messages).kept.map { it.eventIdHex }, "nothing is on its way any more")
+    }
+
+    @Test
+    fun disappearingMessagesStayUntilTheirTimeAndNoLonger() {
+        val all = (1..3_000).map { message(it).copy(expiresAtMs = 10_000L + it) }
+        val split = splitForHistory(all)
+        assertEquals(all, split.pages.flatten() + split.kept)
+
+        val files = mutableMapOf<String, List<BetaMessage>>()
+        fun write(messages: List<BetaMessage>) = "page ${files.size}".also { files[it] = messages }
+        val history = mapOf("g" to LocalHistory(split.pages.map { pageOf(write(it), it) }, hiddenEventIds = listOf("m1", "m900")))
+        fun expire(now: Long) = expireHistoryPages(history, now, { _, file -> files[file] }, { _, messages -> write(messages) })
+
+        assertEquals(history to emptyMap(), expire(10_000))
+        val (left, expired) = expire(10_251)
+        assertEquals((1..251).map { "m$it" }.toSet(), expired["g"])
+        val chat = left.getValue("g")
+        assertEquals(split.pages.flatten().drop(251), chat.pages.flatMap { files.getValue(it.file) })
+        assertEquals(10_252L, chat.pages.first().expiresAtMs)
+        assertEquals(listOf("m900"), chat.hiddenEventIds)
+        assertEquals(history.getValue("g").pages.drop(2), chat.pages.drop(1), "the others are left alone")
+    }
+
+    @Test
     fun pagesAreEncryptedAndBoundToTheirChatAndName() {
         val dir = Files.createTempDirectory("history").toFile()
         try {

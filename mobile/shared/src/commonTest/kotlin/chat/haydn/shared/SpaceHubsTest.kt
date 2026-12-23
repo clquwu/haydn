@@ -21,8 +21,68 @@ class SpaceHubsTest {
         val moved = space.onHub(second)
         assertEquals(second, moved.activeHubUrl)
         assertTrue(moved.messagesByChannel.isEmpty())
-        assertEquals(space.seenSeqByChannel, moved.seenSeqByChannel)
         assertEquals(space, space.onHub(first))
+    }
+
+    private fun digest(seq: Long, unread: Long, atMs: Long) = SpaceDigestInfo("s", "general", seq, unread, "Hi", atMs)
+    private val BetaSpace.unread get() = manifest.channels.single().unreadCount
+
+    @Test
+    fun aHubThatCountsDifferentlyStillShowsWhatIsNew() {
+        val held = space.copy(manifest = space.manifest.copy(channels = listOf(SpaceChannelInfo("general", "general"))),
+            messagesByChannel = mapOf("general" to listOf(message.copy(seq = 1_000, createdAtMs = 50))), seenSeqByChannel = mapOf("general" to 1_000L))
+        val moved = held.onHub(second)
+        // Asked from 0, so the hub counts everything.
+        val same = moved.withDigest(digest(400, unread = 400, atMs = 50))
+        assertEquals(0, same.unread)
+        assertEquals(400L, same.seenSeqByChannel["general"])
+        assertEquals(1, same.withDigest(digest(401, unread = 1, atMs = 60)).unread)
+        val new = moved.withDigest(digest(401, unread = 401, atMs = 60))
+        assertEquals(1, new.unread)
+        assertEquals(400L, new.seenSeqByChannel["general"])
+        // Back again before the channel was opened.
+        assertEquals(0, new.onHub(first).withDigest(digest(1_000, unread = 1_000, atMs = 50)).unread)
+        // Never opened, so everything in it is new.
+        assertEquals(12, held.copy(messagesByChannel = emptyMap(), seenSeqByChannel = emptyMap()).onHub(second).withDigest(digest(12, 12, 60)).unread)
+    }
+
+    @Test
+    fun aMessageOfOnesOwnKeepsWhatWasLoaded() {
+        fun with(count: Int) = space.copy(messagesByChannel = mapOf("general" to (1..count).map { message.copy(seq = it.toLong(), eventId = "e$it") }))
+        fun BetaSpace.after(seq: Int) = withEvent(message.copy(seq = seq.toLong(), eventId = "e$seq")).messagesByChannel.getValue("general")
+        assertEquals((1L..252L).toList(), with(251).after(252).map { it.seq })
+        assertEquals((2L..201L).toList(), with(200).after(201).map { it.seq })
+    }
+
+    @Test
+    fun aChangeToAMessageFromBeforeLeavesNoGap() {
+        val later = space.copy(messagesByChannel = mapOf("general" to listOf(message)))
+        assertEquals(later, later.withEvent(message.copy(eventId = "old", seq = 2, pinned = true)))
+        assertEquals("new", later.withEvent(message.copy(body = "new")).messagesByChannel.getValue("general").single().body)
+    }
+
+    @Test
+    fun onlyTheOwnersCopyCountsAsComplete() {
+        val copied = space.copy(hubsCopiedAtMs = 10_000_000)
+        assertEquals(6_400_000, copied.notCopiedSinceMs("admin"))
+        assertEquals(0, copied.notCopiedSinceMs("me"))
+        assertEquals(6_400_000, copied.copy(hubsCopiedByOwner = true).notCopiedSinceMs("me"))
+    }
+
+    @Test
+    fun anInterruptedMoveIsFinishedOrForgotten() {
+        val moving = saved.copy(leavingHubs = mapOf(first to 5L))
+        assertEquals(setOf(first), moving.interruptedHubs)
+        val old = moving.manifest
+        val new = old.copy(activeHubs = listOf(second), manifestRevision = old.manifestRevision + 1)
+        val moved = moving.afterInterruptedChange(listOf(old, new), all = false)
+        assertEquals(listOf(second), moved.hubs)
+        assertEquals(second, moved.activeHubUrl)
+        assertEquals(mapOf(first to 5L), moved.leavingHubs)
+        assertEquals(emptySet(), moved.interruptedHubs)
+        assertEquals(saved, moving.afterInterruptedChange(listOf(old, old), all = true))
+        // The hub that didn't answer may be the one that knows.
+        assertEquals(moving, moving.afterInterruptedChange(listOf(old), all = false))
     }
 
     @Test

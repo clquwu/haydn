@@ -2,7 +2,6 @@ package chat.haydn.shared
 
 import android.content.Context
 import android.media.AudioManager
-import android.os.SystemClock
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.withTimeout
 import org.webrtc.AudioSource
@@ -28,6 +27,7 @@ import org.webrtc.VideoSource
 import org.webrtc.VideoTrack
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 /**
  * Live Android WebRTC Engine (`io.github.webrtc-sdk:android`) wired strictly over Coppice-encrypted
@@ -49,6 +49,7 @@ class AndroidWebRtcEngine(
     private val lock = Any()
     /** WebRTC calls back on the thread that most calls into it wait for. Waiting for a lock there can hang the app. */
     private val callbacks = Executors.newSingleThreadExecutor { Thread(it, "haydn-rtc-callbacks").apply { isDaemon = true } }
+    private val later = Executors.newSingleThreadScheduledExecutor { Thread(it, "haydn-rtc-later").apply { isDaemon = true } }
     private var initialized = false
     private var eglBase: EglBase? = null
     private var factory: PeerConnectionFactory? = null
@@ -67,12 +68,10 @@ class AndroidWebRtcEngine(
     private var videoSource: VideoSource? = null
     private var localVideoTrack: VideoTrack? = null
     private var videoCapturer: CameraVideoCapturer? = null
+    private var camera: CameraSwitch? = null
     private var surfaceTextureHelper: SurfaceTextureHelper? = null
 
     private val peerConnections = ConcurrentHashMap<String, PeerConnection>()
-
-    /** Connections that were closed, and when. See [freeClosedLocked]. */
-    private val closed = mutableListOf<Pair<Long, PeerConnection>>()
     private val pendingRemoteIce = ConcurrentHashMap<String, MutableList<IceCandidate>>()
     // Room for all seven others in a group.
     private val ringingIce = RingingIceBuffer<IceCandidate>(maxPerCall = 448)
@@ -151,7 +150,11 @@ class AndroidWebRtcEngine(
                     val vSrc = f.createVideoSource(capturer.isScreencast)
                     val helper = SurfaceTextureHelper.create("HaydnCaptureThread", eglBase!!.eglBaseContext)
                     capturer.initialize(helper, appContext, vSrc.capturerObserver)
-                    runCatching { capturer.startCapture(640, 480, 24) }
+                    camera = CameraSwitch(
+                        start = { runCatching { capturer.startCapture(640, 480, 24) } },
+                        stop = { runCatching { capturer.stopCapture() } },
+                        later = ::later,
+                    ).also { it.set(true) }
                     videoSource = vSrc
                     videoCapturer = capturer
                     surfaceTextureHelper = helper
@@ -198,7 +201,6 @@ class AndroidWebRtcEngine(
     ): PeerConnection {
         ensureLocalMediaLocked(enableVideo)
         val f = requireNotNull(factory)
-        freeClosedLocked()
         peerConnections.remove(peerKey)?.let { previous ->
             closeLocked(previous)
             // Its video is freed with it.
@@ -397,7 +399,12 @@ class AndroidWebRtcEngine(
         synchronized(lock) {
             if (activeIsGroup) return
             localVideoTrack?.setEnabled(enabled)
+            camera?.set(enabled)
         }
+    }
+
+    private fun later(delayMs: Long, action: () -> Unit) {
+        later.schedule({ synchronized(lock) { action() } }, delayMs, TimeUnit.MILLISECONDS)
     }
 
     fun switchCamera() {
@@ -407,21 +414,13 @@ class AndroidWebRtcEngine(
         }
     }
 
+    /**
+     * Its memory is given back later: an offer or answer that is still being made uses the connection outside the
+     * lock, and using a freed one crashes the app.
+     */
     private fun closeLocked(connection: PeerConnection) {
         runCatching { connection.close() }
-        closed += SystemClock.elapsedRealtime() to connection
-    }
-
-    /**
-     * Gives back the memory of connections that were closed a while ago. Not at once: an offer or answer that is
-     * still being made uses the connection outside the lock, and using a freed one crashes the app.
-     */
-    private fun freeClosedLocked() {
-        val old = SystemClock.elapsedRealtime() - FREE_AFTER_MS
-        closed.filter { (at, _) -> at <= old }.forEach { closing ->
-            closed -= closing
-            runCatching { closing.second.dispose() }
-        }
+        later(FREE_AFTER_MS) { runCatching { connection.dispose() } }
     }
 
     /** Closes the connection to one person in a group call. */
@@ -452,7 +451,8 @@ class AndroidWebRtcEngine(
         pendingRemoteIce.clear()
         remoteDescSet.clear()
         iceModes.clear()
-        runCatching { videoCapturer?.stopCapture() }
+        camera?.end()
+        camera = null
         runCatching { videoCapturer?.dispose() }
         videoCapturer = null
         runCatching { surfaceTextureHelper?.dispose() }
@@ -557,5 +557,36 @@ class AndroidWebRtcEngine(
     private companion object {
         /** Longer than any offer or answer may take. */
         const val FREE_AFTER_MS = 60_000L
+    }
+}
+
+/**
+ * Turns the camera off while a call goes on without video. The other phone only sees a black picture because the
+ * disabled track still sends some, so the camera stops a moment later. Not safe for several threads by itself.
+ */
+internal class CameraSwitch(
+    private val start: () -> Unit,
+    private val stop: () -> Unit,
+    private val later: (Long, () -> Unit) -> Unit,
+) {
+    private var changes = 0
+    private var running = false
+
+    fun set(on: Boolean) {
+        val change = ++changes
+        if (!on) later(BLACK_PICTURES_MS) { if (change == changes) end() }
+        else if (!running) {
+            running = true
+            start()
+        }
+    }
+
+    fun end() {
+        if (running) stop()
+        running = false
+    }
+
+    private companion object {
+        const val BLACK_PICTURES_MS = 1_000L
     }
 }

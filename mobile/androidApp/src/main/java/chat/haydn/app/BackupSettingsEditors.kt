@@ -31,6 +31,7 @@ import androidx.compose.ui.unit.dp
 import chat.haydn.shared.HaydnAppState
 import chat.haydn.shared.HaydnBetaController
 import chat.haydn.shared.HaydnKeyBackup
+import chat.haydn.shared.MessageBackupResult
 import java.text.DateFormat
 import java.util.Date
 import kotlinx.coroutines.CancellationException
@@ -220,12 +221,26 @@ private fun ContactSync(connected: Boolean, privacyClaims: Boolean, chatsLeftOut
     sync.Feedback()
 }
 
+internal fun backupResultText(result: MessageBackupResult): String {
+    val done = when (result.newMessages) {
+        0 -> "Message backup is up to date"
+        1 -> "Backed up 1 new message"
+        else -> "Backed up ${result.newMessages} new messages"
+    }
+    return when (result.serversNotReached) {
+        0 -> done
+        1 -> "$done, but 1 server couldn’t be reached. Haydn tries again later."
+        else -> "$done, but ${result.serversNotReached} servers couldn’t be reached. Haydn tries again later."
+    }
+}
+
 @Composable
 internal fun MessageBackupRow(state: HaydnAppState, controller: HaydnBetaController) {
     val activity = LocalActivity.current as MainActivity
     val privacyClaims = state.realCoppiceEncryptionActive
     val enabled = state.messageBackupEnabled
     var confirmRemoval by remember { mutableStateOf(false) }
+    var confirmStop by remember { mutableStateOf(false) }
     val action = rememberEditorAction()
 
     fun changeBackup(turnOn: Boolean) {
@@ -264,26 +279,51 @@ internal fun MessageBackupRow(state: HaydnAppState, controller: HaydnBetaControl
                                 activity, state, AuthAction.BACKUP_ACCESS, "Back up messages",
                                 "Confirm your identity to back up your messages now.",
                             ).getOrThrow()
-                            when (val count = controller.backupMessageArchiveNow().getOrThrow()) {
-                                0 -> if (controller.state.value.relayConnected) "Message backup is up to date"
-                                    else "Connect to your server to check your backup."
-                                1 -> "Backed up 1 new message"
-                                else -> "Backed up $count new messages"
-                            }
+                            val result = controller.backupMessageArchiveNow().getOrThrow()
+                            if (!controller.state.value.relayConnected) "Connect to your server to check your backup."
+                            else backupResultText(result)
                         }
                     },
                     enabled = !action.busy && state.relayConnected,
                     modifier = SheetControl,
                 ) { Text("Back up messages now") }
                 if (!state.relayConnected) SheetHint("Connect to your server to back up messages.")
-                if (state.restoringMessages) SheetHint("Some messages are still missing from your restore. Haydn keeps trying to get them.")
+                if (state.restoringMessages) {
+                    SheetHint("Some messages are still missing from your restore. Haydn keeps trying to get them.")
+                    TextButton(onClick = { confirmStop = true }, enabled = !action.busy) { Text("Stop trying") }
+                }
                 if (state.messageBackupKeepsSinceMs > 0L) {
                     val date = DateFormat.getDateInstance(DateFormat.MEDIUM).format(Date(state.messageBackupKeepsSinceMs))
                     SheetHint("Your message backup is full. It keeps your newest messages, from $date on. Older ones stay on this phone but aren’t backed up.")
                 }
+            } else if (state.oldBackupsToDelete > 0) {
+                SheetHint(
+                    if (state.oldBackupsToDelete == 1) "1 server still has your old message backup. Haydn deletes it as soon as the server can be reached."
+                    else "${state.oldBackupsToDelete} servers still have your old message backup. Haydn deletes it as soon as they can be reached.",
+                )
             }
             action.Feedback()
         }
+    }
+
+    if (confirmStop && state.restoringMessages) {
+        AlertDialog(
+            onDismissRequest = { confirmStop = false },
+            title = { Text("Stop looking for the missing messages?") },
+            text = { Text("They will be left out of your backup, and you can’t get them back later.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmStop = false
+                    action.run("Stopping…", "Couldn’t stop. Try again.") {
+                        controller.stopRestoringMessages().getOrThrow()
+                        null
+                    }
+                }) { Text("Stop trying") }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmStop = false }) { Text("Keep trying") }
+            },
+        )
     }
 
     if (confirmRemoval && enabled) {

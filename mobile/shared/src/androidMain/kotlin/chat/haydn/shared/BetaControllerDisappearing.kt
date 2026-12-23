@@ -25,16 +25,14 @@ internal suspend fun AndroidHaydnBetaController.setDisappearingTimerLocked(
         kind = EventKind.DisappearingTimer(seconds),
     )
     val notice = timerNotice(event.eventIdHex, who = null, seconds = seconds, atMs = setAtMs)
-    val sent = if (conversationId in bundle.smallGroups) {
-        sendGroupInnerEvent(conversationId, event, localPreviewMessage = { notice.copy(delivery = it) })
-            .onFailure { removeMessage(conversationId, event.eventIdHex) }
+    // Saved together with the event. Otherwise the others could hear of a timer that this phone doesn't use.
+    val set = { b: PersistedBetaBundle -> b.withTimer(conversationId, seconds, setAtMs, event.eventIdHex) }
+    return if (conversationId in bundle.smallGroups) {
+        sendGroupInnerEvent(conversationId, event, alongside = set, localPreviewMessage = { notice.copy(delivery = it) })
     } else {
-        sendEventInternal(conversationId, event, asyncTransmit = true) { seq, delivery, _ ->
+        sendEventInternal(conversationId, event, asyncTransmit = true, alongside = set) { seq, delivery, _ ->
             notice.copy(outboxSequence = seq, delivery = delivery)
         }
-    }
-    return sent.onSuccess {
-        updateConversation(conversationId) { it.copy(disappearingSeconds = seconds, disappearingSetAtMs = setAtMs) }
     }
 }
 
@@ -49,12 +47,16 @@ internal fun AndroidHaydnBetaController.timerNotice(eventIdHex: String, who: Str
         isNotice = true,
     )
 
-/** Applies a timer change from someone else, unless this phone already has a later one. */
-internal fun BetaConversation.withIncomingTimer(seconds: Int, setAtMs: Long, notice: BetaMessage): BetaConversation {
-    val next = copy(messages = messages + notice)
-    return if (setAtMs < disappearingSetAtMs) next
-    else next.copy(disappearingSeconds = seconds, disappearingSetAtMs = setAtMs)
-}
+/** Applies a timer change, unless there already is a later one. Of two at the same moment, every phone picks the same. */
+internal fun BetaConversation.withTimer(seconds: Int, setAtMs: Long, eventIdHex: String): BetaConversation =
+    if (compareValuesBy(setAtMs to eventIdHex, disappearingSetAtMs to disappearingSetBy, { it.first }, { it.second }) < 0) this
+    else copy(disappearingSeconds = seconds, disappearingSetAtMs = setAtMs, disappearingSetBy = eventIdHex)
+
+internal fun PersistedBetaBundle.withTimer(conversationId: String, seconds: Int, setAtMs: Long, eventIdHex: String) = copy(
+    appState = appState.copy(
+        conversations = appState.conversations.map { if (it.id == conversationId) it.withTimer(seconds, setAtMs, eventIdHex) else it },
+    ),
+)
 
 /**
  * Deletes everything past its deadline: the chat, quotes of it, reactions, loaded history, waiting
@@ -65,17 +67,19 @@ internal suspend fun AndroidHaydnBetaController.purgeExpiredMessagesLocked(nowMs
     purgeQueuedGroupEvents(nowMs)
     val drafts = bundle.outboxDrafts.withoutExpiredText(nowMs)
     if (drafts != bundle.outboxDrafts) commitBundle(bundle.copy(outboxDrafts = drafts))
+    val (history, expiredInPages) = expireHistoryPages(bundle.localHistory, nowMs, stateStore::readHistoryPage, stateStore::writeHistoryPage)
     val expiredByChat = bundle.appState.conversations.mapNotNull { chat ->
         val ids = (chat.messages + hydratedOlderMessages[chat.id].orEmpty())
-            .filter { it.isExpired(nowMs) }.map { it.eventIdHex }.toSet()
+            .filter { it.isExpired(nowMs) }.map { it.eventIdHex }.toSet() + expiredInPages[chat.id].orEmpty()
         if (ids.isEmpty()) null else chat.id to ids
     }.toMap()
+    val left = bundle.appState.conversations.map { it.withoutExpired(nowMs) ?: it }
     val dueRows = bundle.expiringRows
         .mapValues { (_, rows) -> rows.filterValues { it <= nowMs }.keys }
         .filterValues { it.isNotEmpty() }
-    if (expiredByChat.isEmpty() && dueRows.isEmpty()) return
 
-    if (expiredByChat.isNotEmpty()) {
+    // Quotes can expire without any message here doing so.
+    if (expiredByChat.isNotEmpty() || left != bundle.appState.conversations || history != bundle.localHistory) {
         val keys = expiredByChat.flatMap { (chat, ids) -> ids.map { "msg|$chat|$it" } }.toSet()
         commitBundle(
             bundle.copy(
@@ -88,20 +92,17 @@ internal suspend fun AndroidHaydnBetaController.purgeExpiredMessagesLocked(nowMs
                     else meta.copy(hiddenEventIds = meta.hiddenEventIds.filterNot { it in ids })
                 },
                 unnotifiedIncomingKeys = bundle.unnotifiedIncomingKeys.filterNot { it in keys },
-                appState = bundle.appState.copy(
-                    conversations = bundle.appState.conversations.map { it.withoutExpired(nowMs) ?: it },
-                ),
+                localHistory = history,
+                appState = bundle.appState.copy(conversations = left),
             ),
         )
-        for ((chat, ids) in expiredByChat) {
-            hydratedOlderMessages[chat]?.let { older ->
-                hydratedOlderMessages[chat] = older.filterNot { it.eventIdHex in ids }.map {
-                    if (it.replyToEventIdHex in ids) it.copy(replyPreviewText = null) else it
-                }
-            }
-        }
-        publishUiState(bundle)
     }
+    var changed = false
+    for ((chat, older) in hydratedOlderMessages.toMap()) {
+        hydratedOlderMessages[chat] = older.withoutExpired(nowMs) ?: continue
+        changed = true
+    }
+    if (changed) publishUiState(bundle)
 
     for ((groupId, rows) in dueRows) {
         val meta = bundle.conversationMeta[groupId]
@@ -137,16 +138,3 @@ internal fun Map<String, List<PersistedOutboxDraft>>.withoutExpiredText(nowMs: L
         if (expired && it.status != "queued" && it.status != "prepared") it.copy(eventBytesB64 = "") else it
     }
 }
-
-private fun AndroidHaydnBetaController.updateConversation(id: String, change: (BetaConversation) -> BetaConversation) {
-    commitBundle(
-        bundle.copy(
-            appState = bundle.appState.copy(
-                conversations = bundle.appState.conversations.map { if (it.id == id) change(it) else it },
-            ),
-        ),
-    )
-}
-
-private fun AndroidHaydnBetaController.removeMessage(conversationId: String, eventIdHex: String) =
-    updateConversation(conversationId) { c -> c.copy(messages = c.messages.filterNot { it.eventIdHex == eventIdHex }) }

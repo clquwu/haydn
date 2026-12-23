@@ -32,6 +32,8 @@ data class PendingBackup(
     val messageIds: List<String> = emptyList(),
     /** Files of [LocalHistory] that are in the backup with this list. */
     val pages: List<String> = emptyList(),
+    /** By chat, up to which SDK message its older history is in the backup with this list. */
+    val history: Map<String, Long> = emptyMap(),
 )
 
 internal val PersistedBetaBundle.backupList: List<ArchiveChunkRef>
@@ -59,13 +61,27 @@ internal fun PersistedBetaBundle.withListOn(server: String): PersistedBetaBundle
         archivedChunkRefs = pending.chunks,
         archiveManifestRevision = pending.revision,
         archivedMessageEventIds = (archivedMessageEventIds + pending.messageIds).distinct(),
-        localHistory = localHistory.mapValues { (_, chat) ->
-            chat.copy(pages = chat.pages.map { if (it.file in pending.pages) it.copy(inBackup = true) else it })
-        },
         pendingBackup = null,
-    )
+    ).withHistoryInBackup(pending.pages, pending.history)
     return current.withBackupCopy(server) { it.copy(revision = current.archiveManifestRevision) }
         .copy(backupUnchecked = backupUnchecked - server)
+}
+
+internal fun PersistedBetaBundle.withHistoryInBackup(files: List<String>, history: Map<String, Long>) = copy(
+    localHistory = localHistory.mapValues { (_, chat) ->
+        chat.copy(pages = chat.pages.map { if (it.file in files) it.copy(inBackup = true) else it })
+    },
+    historyInBackup = historyInBackup + history,
+)
+
+/** The user no longer waits for the messages that a restore couldn't get. */
+internal fun PersistedBetaBundle.withoutMissingChunks(): PersistedBetaBundle {
+    val next = pendingBackup ?: PendingBackup(archiveManifestRevision, archivedChunkRefs)
+    return copy(
+        pendingBackup = next.copy(revision = next.revision + 1, chunks = next.chunks.filterNot { it.objectIdHex in missingBackupChunks }),
+        missingBackupChunks = emptyMap(),
+        appState = appState.copy(restoringMessages = false),
+    )
 }
 
 /**
@@ -110,6 +126,7 @@ internal fun PersistedBetaBundle.withoutLostChunks(lost: Set<String>, archivedId
     ),
     archivedMessageEventIds = archivedIds,
     localHistory = localHistory.withPagesToBackUp(),
+    historyInBackup = emptyMap(),
 )
 
 private fun Map<String, LocalHistory>.withPagesToBackUp() =
@@ -130,6 +147,9 @@ internal fun PersistedBetaBundle.withoutMessageBackup(servers: List<String>, now
         },
         archivedChunkRefs = emptyList(),
         archivedMessageEventIds = emptyList(),
+        historyInBackup = emptyMap(),
+        partlySentInBackup = emptySet(),
+        hiddenInBackup = emptyMap(),
         pendingBackup = null,
         missingBackupChunks = emptyMap(),
         backupUnchecked = emptyList(),
@@ -157,8 +177,8 @@ internal class ChunkPlan(
 )
 
 /**
- * Fills up the [reopened] chunks and starts new ones. A chunk that would come out as it was is left alone. When the
- * backup is full, the oldest chunks make room.
+ * Fills up the [reopened] chunks and starts new ones. A [new] message replaces an older copy in them. A chunk that
+ * would come out as it was is left alone. When the backup is full, the oldest chunks make room.
  */
 internal fun planChunks(
     refs: List<ArchiveChunkRef>,
@@ -167,8 +187,10 @@ internal fun planChunks(
     /** Messages that leave the backup, with what others quote of them. */
     hidden: Set<String> = emptySet(),
 ): ChunkPlan {
+    val newIds = new.mapTo(HashSet()) { it.eventIdHex }
     val packed = RecoveryBackupCrypto.batchMessagesForChunks(
-        (reopened.flatMap { it.second.without(hidden) } + new.sortedBy { it.createdAtMs }).distinctBy { it.eventIdHex },
+        (reopened.flatMap { it.second.without(hidden) }.filterNot { it.eventIdHex in newIds } + new.sortedBy { it.createdAtMs })
+            .distinctBy { it.eventIdHex },
     )
     val unchanged = reopened.filter { (_, messages) -> messages in packed }
     val kept = refs - (reopened - unchanged.toSet()).map { it.first }.toSet()

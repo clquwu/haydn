@@ -14,7 +14,7 @@ internal fun wakeChannel(groupIdHex: String, recipientAccountIdHex: String): Str
 
 /** Best effort and never waited for: the message is already delivered, this only alerts a locked phone. */
 internal fun AndroidHaydnBetaController.wakePeer(meta: ConversationCryptoMeta, eventBytes: ByteArray) {
-    val kind = runCatching { WakeUps.kindOf(HaydnEvent.decode(eventBytes)) }.getOrNull() ?: return
+    val kind = runCatching { WakeUps.kindOf(HaydnEvent.decode(eventBytes), PlatformCrypto.nowEpochMillis()) }.getOrNull() ?: return
     val relay = relayClient()
     val channel = wakeChannel(meta.groupIdHex, meta.peerAccountIdHex)
     // Both know, because the other phone asks the second one when the first is down.
@@ -33,14 +33,14 @@ suspend fun AndroidHaydnBetaController.wakeChannels(): WakeChannels = serialized
 }
 
 /** Asks one relay what happened on [channels]. Needs no key, so it also works while the phone is locked. */
-suspend fun AndroidHaydnBetaController.checkWake(relayUrl: String, channels: List<String>): WakeReport {
+suspend fun AndroidHaydnBetaController.checkWake(relayUrl: String, channels: List<String>): List<WakeAnswer> {
     val relay = relayClient()
-    val reports = try {
-        channels.chunked(128).map { relay.checkWake(it, relayUrl) }
+    suspend fun ask(server: String, those: List<String>) = those.chunked(128).map { WakeAnswer(server, it, relay.checkWake(it, server)) }
+    return try {
+        ask(relayUrl, channels)
     } catch (e: IOException) {
         val seconds = channels.mapNotNull { channel -> secondWakeServers[channel]?.let { it to channel } }.groupBy({ it.first }, { it.second })
         if (seconds.isEmpty()) throw e
-        seconds.flatMap { (second, those) -> those.chunked(128).map { relay.checkWake(it, second) } }
+        seconds.flatMap { (second, those) -> ask(second, those) }
     }
-    return WakeReport(reports.last().now, reports.flatMap { it.channels.entries }.associate { it.key to it.value })
 }

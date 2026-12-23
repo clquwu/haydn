@@ -95,7 +95,7 @@ internal fun SpaceHubList(space: BetaSpace, controller: HaydnBetaController, act
             }
         }
     }
-    space.leavingHubs.keys.forEach { SheetHint("$it was removed, but hasn’t confirmed yet that it deleted its copy.") }
+    (space.leavingHubs.keys - hubs.toSet()).forEach { SheetHint("$it was removed, but hasn’t confirmed yet that it deleted its copy.") }
     if (hubs.size >= MAX_SPACE_HUBS) return
     val field = remember(hubs) { TextFieldState() }
     val address = canonicalizeOperatorOriginUrl(field.text.toString())

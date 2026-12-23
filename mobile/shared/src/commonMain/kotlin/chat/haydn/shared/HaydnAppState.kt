@@ -61,6 +61,8 @@ data class HaydnAppState(
     val messageBackupKeepsSinceMs: Long = 0L,
     /** A restore still waits for some of the messages. */
     val restoringMessages: Boolean = false,
+    /** Servers that still have the message backup after it was turned off. */
+    val oldBackupsToDelete: Int = 0,
     /** Chats that didn't fit into the contact backup. */
     val chatsNotInBackup: Int = 0,
     val readReceiptsEnabled: Boolean = false,
@@ -232,6 +234,8 @@ data class BetaConversation(
     /** Timer for messages sent from now on. 0 means off. */
     val disappearingSeconds: Int = 0,
     val disappearingSetAtMs: Long = 0L,
+    /** The event that set it, which decides between two changes made at the same moment. */
+    val disappearingSetBy: String = "",
     /** Only carries group messages between two members who have no chat of their own. Never shown. */
     val groupOnly: Boolean = false,
     /** The other person also uses this server for the chat. Contacting it shows it this phone, so the user decides. */
@@ -257,6 +261,8 @@ data class BetaMessage(
     val text: String? = null,
     val replyToEventIdHex: String? = null,
     val replyPreviewText: String? = null,
+    /** When the quoted message disappears, and [replyPreviewText] with it. */
+    val replyExpiresAtMs: Long? = null,
     val reactions: Map<String, String> = emptyMap(),
     val voiceDurationMs: Int? = null,
     val voiceObjectIdHex: String? = null,
@@ -279,6 +285,8 @@ data class BetaMessage(
     val delivery: BetaDeliveryStatus? = null,
     /** Accounts of the group members who don't have a copy of this message yet. */
     val notSentTo: List<String> = emptyList(),
+    /** Some already have it, and the copies for others are still on their way. */
+    val copiesWaiting: Boolean = false,
     /** Their names, only filled in for the screen. */
     val notSentToNames: List<String> = emptyList(),
     val hiddenLocally: Boolean = false,

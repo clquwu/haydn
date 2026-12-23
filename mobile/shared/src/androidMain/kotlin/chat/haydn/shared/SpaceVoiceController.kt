@@ -16,8 +16,39 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import org.json.JSONObject
+import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
+
+/**
+ * Offers a connection to a person until it stands, and again when it breaks. An offer or its answer gets lost when the
+ * connection to the hub does, and nothing else would try again.
+ */
+internal class VoiceOffers(
+    private val scope: CoroutineScope,
+    private val everyMs: Long = 15_000L,
+    private val isConnected: (String) -> Boolean,
+) {
+    private val running = ConcurrentHashMap<String, Any>()
+    val peers: Set<String> get() = running.keys
+
+    fun start(peer: String, offer: suspend () -> Unit) {
+        val mine = Any()
+        if (running.putIfAbsent(peer, mine) != null) return
+        scope.launch {
+            while (running[peer] === mine) {
+                if (!isConnected(peer)) runCatching { offer() }.onFailure { if (it is CancellationException) throw it }
+                delay(everyMs)
+            }
+        }
+    }
+
+    fun stop(peer: String) {
+        running.remove(peer)
+    }
+
+    fun clear() = running.clear()
+}
 
 /**
  * Phase 7 Hardened Audio-Only Voice & Large Stage Engine for Haydn Spaces.
@@ -57,9 +88,12 @@ internal class SpaceVoiceController(
 
     private var sessionJob: Job? = null
     private var outgoingCmds: Channel<String>? = null
-    private val offeredPeers = ConcurrentHashMap.newKeySet<String>()
-    private val inFlightOffers = ConcurrentHashMap.newKeySet<String>()
     private val connectedPeers = ConcurrentHashMap.newKeySet<String>()
+    /** Speakers this phone offers a connection to. */
+    private val offers = VoiceOffers(scope) { it in connectedPeers }
+    /** Speakers whose offer this phone answered. */
+    private val answeredPeers = ConcurrentHashMap.newKeySet<String>()
+    private val peers: Set<String> get() = offers.peers + answeredPeers + connectedPeers
 
     private fun updateVoiceState(transform: (ActiveSpaceVoiceState) -> ActiveSpaceVoiceState) {
         synchronized(stateLock) {
@@ -83,15 +117,13 @@ internal class SpaceVoiceController(
         },
         onPeerConnected = { callId, peerKey ->
             if (callId != activeCallId) return@AndroidWebRtcEngine
-            inFlightOffers.remove(peerKey)
             connectedPeers.add(peerKey)
             updateConnectedCount()
         },
         onPeerDisconnected = { callId, peerKey, _ ->
             if (callId != activeCallId) return@AndroidWebRtcEngine
-            inFlightOffers.remove(peerKey)
             connectedPeers.remove(peerKey)
-            offeredPeers.remove(peerKey)
+            answeredPeers.remove(peerKey)
             updateConnectedCount()
         },
     )
@@ -145,16 +177,16 @@ internal class SpaceVoiceController(
     }
 
     private fun dropPeer(callId: String, peerId: String) {
-        offeredPeers.remove(peerId)
-        inFlightOffers.remove(peerId)
+        offers.stop(peerId)
+        answeredPeers.remove(peerId)
         connectedPeers.remove(peerId)
         rtc.removePeer(callId, peerId)
     }
 
     private fun teardownMeshMedia() {
         rtc.setMuted(true)
-        offeredPeers.clear()
-        inFlightOffers.clear()
+        offers.clear()
+        answeredPeers.clear()
         connectedPeers.clear()
         rtc.endSession()
         // Ending a session forgets the mute. The next connection must start muted, as the screen shows.
@@ -200,8 +232,8 @@ internal class SpaceVoiceController(
         latestRoomSpeakers = emptySet()
         val cmds = Channel<String>(capacity = 64)
         outgoingCmds = cmds
-        offeredPeers.clear()
-        inFlightOffers.clear()
+        offers.clear()
+        answeredPeers.clear()
         connectedPeers.clear()
         // Fail-closed: keep mic muted until server confirms role & speaking permission!
         rtc.setMuted(true)
@@ -226,6 +258,7 @@ internal class SpaceVoiceController(
 
         sessionJob = scope.launch {
             var backoffMs = 1_000L
+            val answering = ConcurrentHashMap.newKeySet<String>()
             while (sessionGen.get() == gen) {
                 try {
                     // Revalidate IP-hiding policy on every reconnect attempt!
@@ -238,6 +271,7 @@ internal class SpaceVoiceController(
                     }
                     val token = tokenProvider(cleanHub, me)
                     if (sessionGen.get() != gen) break
+                    var admitted = false
                     SpaceWebSocketClient(socks5ProxyAddress = socks5Provider()).streamSession(
                         hubUrl = cleanHub,
                         sessionToken = token,
@@ -246,37 +280,16 @@ internal class SpaceVoiceController(
                         outgoingCommands = cmds,
                         onConnected = {
                             if (sessionGen.get() != gen) return@streamSession
+                            // Left from the connection before. The hub takes nothing from somebody who isn't in the room yet.
+                            while (cmds.tryReceive().isSuccess) Unit
+                            sawSelfInRoom = false
                             val joinCmd = JSONObject()
                                 .put("op", "voice_join")
                                 .put("space_id", spaceId)
                                 .put("channel_id", channelId)
-                                .put("muted", true)
+                                .put("muted", synchronized(stateLock) { _activeVoice.value?.muted } != false)
                                 .toString()
                             cmds.trySend(joinCmd)
-                            backoffMs = 1_000L
-                            // Check SFU grant only AFTER room admission is requested (fails closed if invalid).
-                            val grant = runCatching { sfuGrantProvider(cleanHub, spaceId, channelId) }.getOrNull()
-                            if (grant != null && grant.mode == "sfu") {
-                                val grantValid = !grant.canPublishVideo &&
-                                    !grant.sfuUrl.isNullOrBlank() &&
-                                    !grant.token.isNullOrBlank() &&
-                                    grant.expiresAtMs > System.currentTimeMillis()
-                                teardownMeshMedia()
-                                updateVoiceState {
-                                    it.copy(
-                                        sfuMode = true,
-                                        muted = true,
-                                        transportLive = false,
-                                        statusLabel = if (grantValid) {
-                                            "Large stage waiting for SFU client"
-                                        } else {
-                                            "SFU grant invalid"
-                                        },
-                                    )
-                                }
-                            } else {
-                                updateConnectedCount(transportLive = true)
-                            }
                         },
                         onAuthRejected = {
                             onAuthRejected(cleanHub)
@@ -289,7 +302,7 @@ internal class SpaceVoiceController(
                             val listenersCount = allRoomPeers.size - speakers.size
                             latestRoomSpeakers = speakers.map { it.accountIdHex }.toSet()
                             // Someone who left, was removed or moved to the audience must not hear the room any more.
-                            val gone = (offeredPeers + inFlightOffers + connectedPeers) - latestRoomSpeakers
+                            val gone = peers - latestRoomSpeakers
                             for (peerId in gone) dropPeer(callId, peerId)
                             if (gone.isNotEmpty()) updateConnectedCount()
 
@@ -331,40 +344,57 @@ internal class SpaceVoiceController(
                                 rtc.setMuted(true)
                             }
 
+                            if (myEntry != null && !admitted) {
+                                // The hub only says how the sound travels to somebody it has in the room.
+                                val grant = sfuGrantProvider(cleanHub, spaceId, channelId)
+                                    ?: throw IOException("The hub didn't say how to connect the audio")
+                                if (sessionGen.get() != gen) return@streamSession
+                                admitted = true
+                                backoffMs = 1_000L
+                                if (grant.mode == "sfu") {
+                                    val grantValid = !grant.canPublishVideo &&
+                                        !grant.sfuUrl.isNullOrBlank() &&
+                                        !grant.token.isNullOrBlank() &&
+                                        grant.expiresAtMs > System.currentTimeMillis()
+                                    sfuActive = true
+                                    teardownMeshMedia()
+                                    updateVoiceState {
+                                        it.copy(
+                                            sfuMode = true,
+                                            muted = true,
+                                            transportLive = false,
+                                            statusLabel = if (grantValid) {
+                                                "Large stage waiting for SFU client"
+                                            } else {
+                                                "SFU grant invalid"
+                                            },
+                                        )
+                                    }
+                                } else {
+                                    sfuActive = false
+                                    updateVoiceState { it.copy(sfuMode = false) }
+                                    updateConnectedCount(transportLive = true)
+                                }
+                            }
+
                             onVoiceSnapshot(snap)
 
-                            if (!sfuActive && !evictedAfterJoin && nextRole == VoiceStageRole.SPEAKER) {
+                            if (admitted && !sfuActive && !evictedAfterJoin && nextRole == VoiceStageRole.SPEAKER) {
                                 val meshPeers = speakers.take(MAX_MESH_PEERS)
                                 for (p in meshPeers) {
                                     val peerId = p.accountIdHex
-                                    if (peerId != me &&
-                                        me < peerId &&
-                                        (connectedPeers.size + inFlightOffers.size) < MAX_MESH_PEERS &&
-                                        offeredPeers.add(peerId)
-                                    ) {
-                                        inFlightOffers.add(peerId)
-                                        launch {
-                                            if (sessionGen.get() != gen) {
-                                                inFlightOffers.remove(peerId)
-                                                offeredPeers.remove(peerId)
-                                                return@launch
-                                            }
-                                            runCatching {
-                                                val offerSdp = rtc.createOutgoingOfferSdp(
-                                                    callIdHex = callId,
-                                                    peerKey = peerId,
-                                                    video = false,
-                                                    isGroupCall = true,
-                                                    iceMode = iceMode,
-                                                    turnServers = turnServers,
-                                                )
-                                                if (peerId !in latestRoomSpeakers) dropPeer(callId, peerId)
-                                                else if (sessionGen.get() == gen) sendSignal(spaceId, channelId, peerId, "offer", offerSdp)
-                                            }.onFailure {
-                                                inFlightOffers.remove(peerId)
-                                                offeredPeers.remove(peerId)
-                                            }
-                                        }
+                                    if (me < peerId && peerId !in peers && peers.size < MAX_MESH_PEERS) offers.start(peerId) {
+                                        if (sessionGen.get() != gen) return@start
+                                        val offerSdp = rtc.createOutgoingOfferSdp(
+                                            callIdHex = callId,
+                                            peerKey = peerId,
+                                            video = false,
+                                            isGroupCall = true,
+                                            iceMode = iceMode,
+                                            turnServers = turnServers,
+                                        )
+                                        if (peerId !in latestRoomSpeakers) dropPeer(callId, peerId)
+                                        else if (sessionGen.get() == gen) sendSignal(spaceId, channelId, peerId, "offer", offerSdp)
                                     }
                                 }
                             }
@@ -380,14 +410,14 @@ internal class SpaceVoiceController(
                                     if (sig.fromAccount >= me) return@streamSession
                                     if (sig.fromAccount !in latestRoomSpeakers) return@streamSession
                                     if (!isStrictAudioOnlySdp(sig.payload)) return@streamSession
-                                    if ((connectedPeers.size + inFlightOffers.size) >= MAX_MESH_PEERS) return@streamSession
-                                    if (!inFlightOffers.add(sig.fromAccount)) return@streamSession
+                                    if (sig.fromAccount !in peers && peers.size >= MAX_MESH_PEERS) return@streamSession
+                                    if (!answering.add(sig.fromAccount)) return@streamSession
+                                    // They only offer again when their connection doesn't stand, so this one replaces it.
+                                    answeredPeers.add(sig.fromAccount)
+                                    if (connectedPeers.remove(sig.fromAccount)) updateConnectedCount()
                                     launch {
-                                        if (sessionGen.get() != gen) {
-                                            inFlightOffers.remove(sig.fromAccount)
-                                            return@launch
-                                        }
                                         runCatching {
+                                            if (sessionGen.get() != gen) return@launch
                                             val answerSdp = rtc.acceptIncomingOfferSdp(
                                                 callIdHex = callId,
                                                 peerKey = sig.fromAccount,
@@ -399,13 +429,12 @@ internal class SpaceVoiceController(
                                             )
                                             if (sig.fromAccount !in latestRoomSpeakers) dropPeer(callId, sig.fromAccount)
                                             else if (sessionGen.get() == gen) sendSignal(spaceId, channelId, sig.fromAccount, "answer", answerSdp)
-                                        }.onFailure {
-                                            inFlightOffers.remove(sig.fromAccount)
-                                        }
+                                        }.onFailure { answeredPeers.remove(sig.fromAccount) }
+                                        answering.remove(sig.fromAccount)
                                     }
                                 }
                                 "answer" -> {
-                                    if (sig.fromAccount !in offeredPeers) return@streamSession
+                                    if (sig.fromAccount !in offers.peers) return@streamSession
                                     if (!isStrictAudioOnlySdp(sig.payload)) return@streamSession
                                     launch {
                                         if (sessionGen.get() != gen) return@launch
@@ -415,7 +444,7 @@ internal class SpaceVoiceController(
                                     }
                                 }
                                 "ice" -> {
-                                    if (sig.fromAccount !in offeredPeers && sig.fromAccount !in inFlightOffers) return@streamSession
+                                    if (sig.fromAccount !in offers.peers && sig.fromAccount !in answeredPeers) return@streamSession
                                     val obj = runCatching { JSONObject(sig.payload) }.getOrNull()
                                     if (obj != null) {
                                         rtc.addRemoteIceCandidate(

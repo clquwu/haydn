@@ -123,11 +123,9 @@ internal suspend fun AndroidHaydnBetaController.joinSpaceLocked(
         spaceClient().fetchEventsBefore(listOf(usedHub), app.meAccountIdHex, manifest.spaceId, defaultChannel, Long.MAX_VALUE).second
     }.getOrNull()
     // Audit M03: preserve existing local vault links & channel caches when re-joining an already-joined Space.
-    val space = (existing ?: BetaSpace(manifest = manifest)).copy(
+    val space = (existing ?: BetaSpace(manifest = manifest)).onHub(usedHub).copy(
         manifest = manifest,
-        activeHubUrl = usedHub,
         activeChannelId = defaultChannel,
-        messagesByChannel = existing?.messagesByChannel.orEmpty(),
         membershipVerified = true,
     ).let { if (initial == null) it else it.withNewest(defaultChannel, initial) }
     val updated = app.spaces.filterNot { it.id == space.id } + space
@@ -214,13 +212,17 @@ internal suspend fun AndroidHaydnBetaController.sendSpaceMessageLocked(
         manifestHubs = listOf(target.activeHubUrl) + target.hubs,
         fallbackHubs = fallbackFor(target, app),
     )
+    val text = body.trim()
+    val post = spaceHubUpkeep.unconfirmedPost.forSending(spaceId, channelId, text, replyToEventId, System.currentTimeMillis())
+    spaceHubUpkeep.unconfirmedPost = post
     val (usedHub, committed) = try {
         spaceClient().postMessage(
+            clientEventId = post.eventId,
             hubs = hubs,
             accountIdHex = app.meAccountIdHex,
             spaceId = spaceId,
             channelId = channelId,
-            bodyText = body.trim(),
+            bodyText = text,
             privacyTier = chDef.privacyTier,
             replyToEventId = replyToEventId,
         )
@@ -231,33 +233,40 @@ internal suspend fun AndroidHaydnBetaController.sendSpaceMessageLocked(
             else -> throw e
         }
     }
-    if (target.activeHubUrl.isNotBlank() && usedHub != target.activeHubUrl) {
-        val spaces = app.spaces.map { if (it.id == spaceId) it.onHub(usedHub) else it }
-        commitBundle(bundle.copy(appState = app.copy(spaces = spaces)))
-        selectSpaceChannelLocked(spaceId, channelId)
-        return committed
-    }
-    val existing = target.messagesByChannel[channelId].orEmpty()
-    val merged = (existing + committed).distinctBy { it.seq }.sortedBy { it.seq }.takeLast(200)
-    val updatedChannels = target.manifest.channels.map { ch ->
-        if (ch.channelId == channelId) {
-            ch.copy(unreadCount = 0, lastSeq = committed.seq, lastPreview = committed.body.take(80))
-        } else ch
-    }
-    val updatedSpace = target.copy(
-        manifest = target.manifest.copy(channels = updatedChannels),
-        activeHubUrl = usedHub,
-        messagesByChannel = target.messagesByChannel + (channelId to merged),
-        seenSeqByChannel = target.seenSeqByChannel + (channelId to target.cursorAfterSend(channelId, committed.seq)),
-    )
-    commitBundle(
-        bundle.copy(
-            appState = app.copy(
-                spaces = app.spaces.map { if (it.id == spaceId) updatedSpace else it },
-            ),
-        ),
-    )
+    spaceHubUpkeep.unconfirmedPost = null
+    takeInEventLocked(spaceId, channelId, usedHub, committed)
     return committed
+}
+
+/** A post that no hub confirmed. It may be there all the same, so sending it again must use the same ID. */
+internal data class UnconfirmedPost(
+    val spaceId: String, val channelId: String, val body: String, val replyToEventId: String?, val eventId: String, val atMs: Long,
+)
+
+/** The same post again if the last one had no answer, otherwise a new one. */
+internal fun UnconfirmedPost?.forSending(
+    spaceId: String, channelId: String, body: String, replyToEventId: String?, nowMs: Long,
+): UnconfirmedPost {
+    val same = this?.takeIf {
+        it.spaceId == spaceId && it.channelId == channelId && it.body == body && it.replyToEventId == replyToEventId &&
+            nowMs - it.atMs in 0L..3_600_000L
+    }
+    return same ?: UnconfirmedPost(spaceId, channelId, body, replyToEventId, PlatformCrypto.randomBytes(16).toHexLower(), nowMs)
+}
+
+/** Shows what [hub] answered to a post or a change. If that isn't the hub the messages here are from, they are loaded again. */
+private suspend fun AndroidHaydnBetaController.takeInEventLocked(
+    spaceId: String, channelId: String, hub: String, event: SpaceMessageInfo,
+) {
+    val app = bundle.appState
+    val space = app.spaces.firstOrNull { it.id == spaceId } ?: return
+    val moved = space.activeHubUrl.isNotBlank() && space.activeHubUrl != hub
+    if (space.activeHubUrl != hub) {
+        commitBundle(bundle.copy(appState = app.copy(spaces = app.spaces.map { if (it.id == spaceId) it.onHub(hub) else it })))
+    }
+    // The hub has done it. If the messages don't load now, the open channel tries again by itself.
+    if (moved) quietly { selectSpaceChannelLocked(spaceId, channelId) }
+    else mergeIncomingSpaceEventLocked(spaceId, channelId, event)
 }
 
 internal suspend fun AndroidHaydnBetaController.createSpaceChannelLocked(
@@ -309,13 +318,12 @@ internal suspend fun AndroidHaydnBetaController.searchSpaceNow(
         manifestHubs = listOf(target.activeHubUrl) + target.hubs,
         fallbackHubs = fallbackFor(target, app),
     )
-    return spaceClient().search(hubs, app.meAccountIdHex, spaceId, channelId, query).second
+    return try {
+        spaceClient().search(hubs, app.meAccountIdHex, spaceId, channelId, query).second
+    } catch (e: SpaceHttpStatusException) {
+        throw if (e.statusCode == 429) NotDoneException("Too many searches at once. Try again in a minute.") else e
+    }
 }
-
-/** The same settings are read again after an update of the app, which may now understand all channels. */
-private fun SpaceManifestInfo.isNewsFor(known: SpaceManifestInfo): Boolean =
-    manifestRevision > known.manifestRevision ||
-        manifestRevision == known.manifestRevision && known.channels.any { it.needsUpdate } && channels.none { it.needsUpdate }
 
 /** Asks the hubs without the transaction lock, so a slow one holds up nothing. Only taking in the answers needs it. */
 internal suspend fun AndroidHaydnBetaController.refreshSpacesNow() {
@@ -333,14 +341,17 @@ internal suspend fun AndroidHaydnBetaController.refreshSpacesNow() {
         val manifests = listed.orEmpty().associateBy { it.spaceId }
         // Removed or banned: the hub still has the Space but no longer lists it for this account.
         // A hub that lost its data doesn't know the Space either, and that must not remove anything.
-        // Neither must a backup hub, whose copy can be older than the membership.
         val missing = if (listed == null) emptyList() else hubSpaces.filter { it.id !in manifests }
         val gone = missing.filter { space ->
-            val has = runCatching { client.hasSpace(hub, app.meAccountIdHex, space.id) }
-            // An earlier owner can have deleted only the copy on a backup hub.
-            val first = space.hubs.isEmpty() || space.hubs.first() == hub
-            if (first && has.saysDeleted()) deleted += space.id
-            space.id in deleted || first && has.getOrDefault(false)
+            // Only the main hub decides. A backup hub's copy can be older than the membership, and an earlier owner can
+            // have deleted only that one.
+            val main = space.hubs.firstOrNull() ?: hub
+            val mainMisses = main == hub ||
+                runCatching { client.listSpaces(listOf(main), app.meAccountIdHex).second.none { it.spaceId == space.id } }.getOrDefault(false)
+            if (!mainMisses) return@filter false
+            val has = runCatching { client.hasSpace(main, app.meAccountIdHex, space.id) }
+            if (has.saysDeleted()) deleted += space.id
+            space.id in deleted || has.getOrDefault(false)
         }.map { it.id }.toSet()
         removed += gone
         val cursors = hubSpaces.filterNot { it.id in gone }.flatMap { sp ->
@@ -363,16 +374,11 @@ internal suspend fun AndroidHaydnBetaController.refreshSpacesNow() {
             val before = asked[sp.id]?.takeIf { it.activeHubUrl == sp.activeHubUrl } ?: return@mapNotNull sp
             if (sp.id in removed) return@mapNotNull null
             val manifest = newer[sp.id]?.takeIf { it.isNewsFor(sp.manifest) } ?: sp.manifest
-            sp.copy(manifest = manifest.copy(channels = manifest.channels.map { ch ->
+            manifest.channels.fold(sp.copy(manifest = manifest)) { space, ch ->
                 // Read meanwhile, so this count is out of date.
                 val seenSame = sp.seenSeqByChannel[ch.channelId] == before.seenSeqByChannel[ch.channelId]
-                val d = digests[sp.id to ch.channelId]?.takeIf { seenSame } ?: return@map ch
-                ch.copy(
-                    unreadCount = d.unreadCount.coerceIn(0L, Int.MAX_VALUE.toLong()).toInt(),
-                    lastSeq = d.latestSeq,
-                    lastPreview = d.latestPreview.ifEmpty { ch.lastPreview },
-                )
-            }))
+                digests[sp.id to ch.channelId]?.takeIf { seenSame }?.let(space::withDigest) ?: space
+            }
         }
         val gone = now.spaces.map { it.id }.filter { id -> id in deleted && spaces.none { it.id == id } }
         val noted = gone.fold(now) { app, id -> app.withoutDeletedSpace(id) }
@@ -428,33 +434,9 @@ internal suspend fun AndroidHaydnBetaController.mergeIncomingSpaceEventLocked(
 ) {
     val app = bundle.appState
     val target = app.spaces.firstOrNull { it.id == spaceId } ?: return
-    val existing = target.messagesByChannel[channelId].orEmpty()
-    // Replace existing eventId so live edits, deletions, pins, and reactions update immediately!
-    val merged = (existing.filterNot { it.eventId == event.eventId } + event)
-        .distinctBy { it.seq }
-        .sortedBy { it.seq }
-        .takeLast(maxOf(200, existing.size))
-    val nextSeen = target.cursorAfterSend(channelId, event.seq)
-    val updatedChannels = target.manifest.channels.map { ch ->
-        if (ch.channelId == channelId) {
-            ch.copy(
-                unreadCount = 0,
-                lastSeq = maxOf(ch.lastSeq, event.seq),
-                lastPreview = when {
-                    // Something happened to an older one.
-                    event.seq < (merged.lastOrNull()?.seq ?: 0L) -> ch.lastPreview
-                    ch.privacyTier == SpaceChannelPrivacyTier.PRIVATE_VAULT -> "Encrypted message"
-                    event.deleted -> "Message deleted"
-                    else -> event.body.take(80)
-                },
-            )
-        } else ch
-    }
-    val updatedSpace = target.copy(
-        manifest = target.manifest.copy(channels = updatedChannels),
-        messagesByChannel = target.messagesByChannel + (channelId to merged),
-        seenSeqByChannel = target.seenSeqByChannel + (channelId to nextSeen),
-    )
+    if (event.spaceId != spaceId || event.channelId != channelId) return
+    val updatedSpace = target.withEvent(event)
+    if (updatedSpace == target) return
     val next = bundle.copy(appState = app.copy(spaces = app.spaces.map { if (it.id == spaceId) updatedSpace else it }))
     if (save) return commitBundle(next)
     // The hub keeps these messages and sends them again from the last saved position.
@@ -595,9 +577,7 @@ private fun AndroidHaydnBetaController.candidateHubsFor(spaceId: String): Pair<B
     return target to hubs
 }
 
-/** Of one channel, for somebody who scrolls up. */
-const val MAX_LOADED_SPACE_MESSAGES = 5_000
-
+/** Returns how many more messages are here now. */
 internal suspend fun AndroidHaydnBetaController.loadOlderSpaceMessagesLocked(
     spaceId: String,
     channelId: String,
@@ -613,7 +593,7 @@ internal suspend fun AndroidHaydnBetaController.loadOlderSpaceMessagesLocked(
     if (target.activeHubUrl.isNotBlank() && usedHub != target.activeHubUrl) {
         // The number to read from belongs to the hub that went away.
         selectSpaceChannelLocked(spaceId, channelId)
-        return 0
+        return bundle.appState.spaces.firstOrNull { it.id == spaceId }?.messagesByChannel?.get(channelId).orEmpty().size
     }
     val existing = target.messagesByChannel[channelId].orEmpty()
     val merged = (older + existing).distinctBy { it.seq }.sortedBy { it.seq }.takeLast(MAX_LOADED_SPACE_MESSAGES)
@@ -628,7 +608,9 @@ internal suspend fun AndroidHaydnBetaController.loadOlderSpaceMessagesLocked(
             ),
         ),
     )
-    return older.size
+    // There may have been no room for them.
+    val here = bundle.appState.spaces.firstOrNull { it.id == spaceId }?.messagesByChannel?.get(channelId).orEmpty()
+    return (here.size - existing.size).coerceAtLeast(0)
 }
 
 internal suspend fun AndroidHaydnBetaController.editSpaceMessageLocked(
@@ -638,8 +620,8 @@ internal suspend fun AndroidHaydnBetaController.editSpaceMessageLocked(
     newBody: String,
 ): SpaceMessageInfo {
     val (_, hubs) = candidateHubsFor(spaceId)
-    val (_, updated) = spaceClient().editMessage(hubs, bundle.appState.meAccountIdHex, spaceId, channelId, eventId, newBody)
-    mergeIncomingSpaceEventLocked(spaceId, channelId, updated)
+    val (usedHub, updated) = spaceClient().editMessage(hubs, bundle.appState.meAccountIdHex, spaceId, channelId, eventId, newBody)
+    takeInEventLocked(spaceId, channelId, usedHub, updated)
     return updated
 }
 
@@ -649,8 +631,8 @@ internal suspend fun AndroidHaydnBetaController.deleteSpaceMessageLocked(
     eventId: String,
 ): SpaceMessageInfo {
     val (_, hubs) = candidateHubsFor(spaceId)
-    val (_, updated) = spaceClient().deleteMessage(hubs, bundle.appState.meAccountIdHex, spaceId, channelId, eventId)
-    mergeIncomingSpaceEventLocked(spaceId, channelId, updated)
+    val (usedHub, updated) = spaceClient().deleteMessage(hubs, bundle.appState.meAccountIdHex, spaceId, channelId, eventId)
+    takeInEventLocked(spaceId, channelId, usedHub, updated)
     return updated
 }
 
@@ -661,8 +643,8 @@ internal suspend fun AndroidHaydnBetaController.toggleSpaceMessagePinLocked(
     pinned: Boolean,
 ): SpaceMessageInfo {
     val (_, hubs) = candidateHubsFor(spaceId)
-    val (_, updated) = spaceClient().pinMessage(hubs, bundle.appState.meAccountIdHex, spaceId, channelId, eventId, pinned)
-    mergeIncomingSpaceEventLocked(spaceId, channelId, updated)
+    val (usedHub, updated) = spaceClient().pinMessage(hubs, bundle.appState.meAccountIdHex, spaceId, channelId, eventId, pinned)
+    takeInEventLocked(spaceId, channelId, usedHub, updated)
     return updated
 }
 
@@ -680,9 +662,13 @@ internal suspend fun AndroidHaydnBetaController.toggleSpaceMessageReactionLocked
     eventId: String,
     emoji: String,
 ): SpaceMessageInfo {
-    val (_, hubs) = candidateHubsFor(spaceId)
-    val (_, updated) = spaceClient().reactMessage(hubs, bundle.appState.meAccountIdHex, spaceId, channelId, eventId, emoji)
-    mergeIncomingSpaceEventLocked(spaceId, channelId, updated)
+    val (target, hubs) = candidateHubsFor(spaceId)
+    val me = bundle.appState.meAccountIdHex
+    // What is on the screen decides, so that asking twice doesn't undo it.
+    val shown = target.messagesByChannel[channelId]?.firstOrNull { it.eventId == eventId }
+    val on = shown?.let { me !in it.reactions[emoji].orEmpty() }
+    val (usedHub, updated) = spaceClient().reactMessage(hubs, me, spaceId, channelId, eventId, emoji, on)
+    takeInEventLocked(spaceId, channelId, usedHub, updated)
     return updated
 }
 
@@ -724,6 +710,8 @@ internal suspend fun AndroidHaydnBetaController.deleteSpaceChannelLocked(
                             activeChannelId = if (sp.activeChannelId == channelId) "general" else sp.activeChannelId,
                             messagesByChannel = sp.messagesByChannel - channelId,
                             seenSeqByChannel = sp.seenSeqByChannel - channelId,
+                            seenChangeByChannel = sp.seenChangeByChannel - channelId,
+                            readUntilMsByChannel = sp.readUntilMsByChannel - channelId,
                             voiceParticipantsByChannel = sp.voiceParticipantsByChannel - channelId,
                             vaultConversationIdByChannel = sp.vaultConversationIdByChannel - channelId,
                         ).onHub(usedHub)

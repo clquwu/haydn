@@ -51,7 +51,10 @@ internal fun SpaceManagement(
                 null
             }
         }, SheetControl, enabled = !action.busy) { Text("Sync backup hubs") }
-        synced?.let { SheetHint(if (it == 1) "1 backup hub synced." else "$it backup hubs synced.") }
+        synced?.let {
+            SheetHint(if (it == 1) "1 backup hub synced." else "$it backup hubs synced.")
+            if (me != manifest.founderAccountHex) SheetHint("Messages that aren’t signed are only copied by the owner’s phone.")
+        }
     }
     if (me == manifest.founderAccountHex) {
         SheetHint("Transfer ownership under Members before leaving this Space.")
@@ -83,6 +86,11 @@ internal fun SpaceAnchorStatusInfo.checkpointLabel(manifest: SpaceManifestInfo):
 
 @Composable
 private fun SpaceAnchor(space: BetaSpace, controller: HaydnBetaController, action: EditorAction, admin: Boolean) {
+    if (space.manifest.channels.any { it.needsUpdate }) {
+        // A checkpoint covers everything about each channel, also what this version doesn't know.
+        SheetHint("This Space has a channel from a newer version. Update Haydn to check its anchor.")
+        return
+    }
     var refresh by remember { mutableIntStateOf(0) }
     val result by key(refresh) {
         produceState<Result<SpaceAnchorStatusInfo>?>(null) {
@@ -138,9 +146,11 @@ private fun ChannelSettings(space: BetaSpace, initial: String?, controller: Hayd
         var slow by remember { mutableIntStateOf(channel.slowModeSecs) }
         val title = name.text.toString().trim()
         val detail = topic.text.toString().trim()
-        SheetTextField(name, "Channel name", singleLine = true, enabled = !action.busy)
-        SheetTextField(topic, "Topic", enabled = !action.busy, isError = detail.length > 160,
-            supportingText = { Text("${detail.length} of 160 characters") })
+        if (channel.needsUpdate) SheetHint(NEWER_CHANNEL) else {
+            SheetTextField(name, "Channel name", singleLine = true, enabled = !action.busy)
+            SheetTextField(topic, "Topic", enabled = !action.busy, isError = detail.length > 160,
+                supportingText = { Text("${detail.length} of 160 characters") })
+        }
         if (channel.hostedText) {
             Text("Slow mode", style = MaterialTheme.typography.titleSmall)
             SheetHint("How long members wait between messages. Set 0s to turn it off.")
@@ -152,7 +162,7 @@ private fun ChannelSettings(space: BetaSpace, initial: String?, controller: Hayd
             }
         }
         val changed = title != channel.name || detail != channel.topic || slow != channel.slowModeSecs
-        Button({
+        if (!channel.needsUpdate) Button({
             action.run("Saving…", "Could not update the channel.") {
                 controller.updateSpaceChannel(space.id, cid, title, detail, slow).getOrThrow()
                 "Channel settings saved."

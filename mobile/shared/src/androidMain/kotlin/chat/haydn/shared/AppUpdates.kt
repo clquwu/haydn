@@ -92,7 +92,8 @@ class AppUpdates(
 
     /** Asks again in three days, or tomorrow if the update is needed. */
     fun later() {
-        saved.edit().putLong(LATER, System.currentTimeMillis() + if (_state.value.needed) DAY_MS else 3 * DAY_MS).apply()
+        saved.edit().putLong(LATER, System.currentTimeMillis() + if (_state.value.needed) DAY_MS else 3 * DAY_MS)
+            .putLong(LATER_VERSION, _state.value.release?.versionCode ?: 0).apply()
         _state.value = _state.value.copy(offered = false, error = null)
     }
 
@@ -204,11 +205,10 @@ class AppUpdates(
     }
 
     private fun show(release: AppRelease) {
-        val needed = release.isNeededFor(installed)
         _state.value = _state.value.copy(
             release = release,
-            needed = needed,
-            offered = System.currentTimeMillis() >= maxOf(if (needed) 0 else release.offeredFromMs(seed()), saved.getLong(LATER, 0)),
+            needed = release.isNeededFor(installed),
+            offered = System.currentTimeMillis() >= release.offeredFromMs(seed(), installed, saved.getLong(LATER, 0), saved.getLong(LATER_VERSION, 0)),
             checkedAtMs = saved.getLong(CHECKED, 0),
         )
     }
@@ -233,6 +233,7 @@ class AppUpdates(
         const val CHECKED = "checked_at_ms"
         const val SEED = "seed"
         const val LATER = "later_until_ms"
+        const val LATER_VERSION = "later_version"
     }
 }
 

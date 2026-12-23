@@ -5,6 +5,8 @@ set -euo pipefail
 
 repo_root="$(cd "$(dirname "$0")/../.." && pwd)"
 coppice_root="$repo_root/core/vendor/coppice-client"
+# Cargo and the copy below have to use the same one.
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$coppice_root/target}"
 out_jni_libs="$repo_root/mobile/shared/src/androidMain/jniLibs"
 
 case "$(uname -s)" in
@@ -16,7 +18,7 @@ esac
 export ANDROID_HOME="${ANDROID_HOME:-$default_sdk}"
 ndk_root="${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}"
 if [ -z "$ndk_root" ]; then
-    ndk_root="$(find "$ANDROID_HOME/ndk" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | sort | tail -1)"
+    ndk_root="$(find "$ANDROID_HOME/ndk" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | sort -V | tail -1)"
 fi
 [ -n "$ndk_root" ] || { echo "No Android NDK found under $ANDROID_HOME/ndk" >&2; exit 1; }
 
@@ -47,7 +49,7 @@ for abi in "$@"; do
 
     out="$out_jni_libs/$abi"
     mkdir -p "$out"
-    cp "$coppice_root/target/$target/release/libcoppice_mobile.so" "$out/"
+    cp "$CARGO_TARGET_DIR/$target/release/libcoppice_mobile.so" "$out/"
 
     "$clang" -std=c11 -fPIC -shared -Wall -Wextra -Werror \
         -Wl,--no-undefined -Wl,-z,relro,-z,now \

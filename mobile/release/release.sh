@@ -20,6 +20,9 @@ case $version in *[!0-9.]* | '') fail "The version must look like 0.3.0" ;; esac
 mkdir -p "$OUT"
 last=$(cat "$OUT/last-version-code" 2>/dev/null || echo 0)
 code=$((last > ${FIRST_VERSION_CODE:-1} - 1 ? last + 1 : ${FIRST_VERSION_CODE:-1}))
+# Phones refuse a release that breaks these rules, see AppRelease.kt. Nobody would get the update.
+case ${MIN_VERSION_CODE:-0} in *[!0-9]*) fail "MIN_VERSION_CODE must be a number" ;; esac
+[ "${MIN_VERSION_CODE:-0}" -le "$code" ] || fail "MIN_VERSION_CODE is ${MIN_VERSION_CODE:-0}, but this release is only $code"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
@@ -63,6 +66,7 @@ apk=haydn-$code.apk
 "$tools/apksigner" sign --ks "$KEYSTORE" --ks-key-alias "$KEY_ALIAS" ${KEYSTORE_PASSWORD:+--ks-pass env:KEYSTORE_PASSWORD} \
   --v4-signing-enabled false --out "$work/$apk" "$work/aligned.apk"
 "$tools/apksigner" verify --min-sdk-version 28 "$work/$apk"
+[ "$(wc -c < "$work/$apk")" -le $((400 * 1024 * 1024)) ] || fail "The app is bigger than the 400 MB that phones accept"
 
 python3 -I - "$code" "$version" "${MIN_VERSION_CODE:-0}" "$apk" "$work/$apk" "$notes" "${SERVERS:-}" > "$work/release.json" <<'P'
 import hashlib, json, os, sys, time

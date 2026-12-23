@@ -35,13 +35,21 @@ object DisappearingMessages {
 internal fun BetaMessage.isExpired(nowMs: Long): Boolean = expiresAtMs?.let { it <= nowMs } == true
 
 /** Removes messages past their deadline, and any quote of them. Returns null when nothing changed. */
+internal fun List<BetaMessage>.withoutExpired(nowMs: Long): List<BetaMessage>? {
+    val expired = filter { it.isExpired(nowMs) }.mapTo(HashSet()) { it.eventIdHex }
+    // A quote carries its own deadline, because the quoted message may not be loaded.
+    fun quotesExpired(m: BetaMessage) = m.replyPreviewText != null &&
+        (m.replyToEventIdHex in expired || m.replyExpiresAtMs?.let { it <= nowMs } == true)
+    if (expired.isEmpty() && none(::quotesExpired)) return null
+    return filterNot { it.eventIdHex in expired }.map { if (quotesExpired(it)) it.copy(replyPreviewText = null) else it }
+}
+
 internal fun BetaConversation.withoutExpired(nowMs: Long): BetaConversation? {
-    val expired = messages.filter { it.isExpired(nowMs) }.map { it.eventIdHex }.toSet()
-    if (expired.isEmpty()) return null
-    val left = messages.filterNot { it.eventIdHex in expired }
+    val left = messages.withoutExpired(nowMs) ?: return null
+    val expired = messages.filter { it.isExpired(nowMs) }.mapTo(HashSet()) { it.eventIdHex }
     val unread = unreadIds.filterNot { it in expired }
     return copy(
-        messages = left.map { if (it.replyToEventIdHex in expired) it.copy(replyPreviewText = null) else it },
+        messages = left,
         unreadIds = unread,
         unreadCount = (unreadCount - (unreadIds.size - unread.size)).coerceIn(0, left.count { !it.fromMe }),
     )

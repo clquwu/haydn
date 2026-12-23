@@ -41,10 +41,15 @@ stop_pid() { # name
         *haydn*|*turnserver*) ;;
         *) rm -f "$file"; return 0 ;;
     esac
-    if kill "$pid" 2>/dev/null; then
-        for _ in $(seq 1 50); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
-    fi
-    rm -f "$file"
+    kill "$pid" 2>/dev/null || true
+    # A paused one can't stop before it goes on.
+    kill -CONT "$pid" 2>/dev/null || true
+    for _ in $(seq 1 200); do
+        kill -0 "$pid" 2>/dev/null || { rm -f "$file"; return 0; }
+        sleep 0.1
+    done
+    echo "$1 did not stop. Its process is $pid." >&2
+    return 1
 }
 
 start_servers() { # [keep]
@@ -162,6 +167,9 @@ case "${1:-}" in
     reset)
         start_servers; reset_apps ;;
     apps) reset_apps ;;
-    down) for n in relay relay2 space space2 turn "${names[@]}" "$third"; do stop_pid "$n"; done ;;
+    down)
+        failed=0
+        for n in relay relay2 space space2 turn "${names[@]}" "$third"; do stop_pid "$n" || failed=1; done
+        exit $failed ;;
     *) echo "Usage: $0 up|third|boot|reset|apps|servers|stop NAME|pause NAME|resume NAME|down" >&2; exit 2 ;;
 esac

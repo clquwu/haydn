@@ -238,7 +238,10 @@ internal fun AndroidHaydnBetaController.ensureSealedIntroKeypair(): Pair<String,
 }
 
 internal suspend fun AndroidHaydnBetaController.registerHandle(relay: HttpRelayClient, handle: String, displayName: String): List<String> {
+    val isNewKey = bundle.sealedIntroPrivHex.isEmpty()
     val (_, pubHex) = ensureSealedIntroKeypair()
+    // Whoever loses the phone right after this can still read the requests that arrive meanwhile.
+    if (isNewKey) runCatching { syncRecoveryDirectoryLocked(force = false) }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }
     val nowSecs = PlatformCrypto.nowEpochMillis() / 1000L
     val handleGroupHex = PlatformCrypto.sha256("haydn.handle.pubkey.group.v1|$handle".toByteArray(Charsets.UTF_8)).toHexLower()
     val pkTranscript = "haydn.handle.pubkey.v1|$handle|${bundle.appState.meAccountIdHex}|$pubHex".toByteArray(Charsets.UTF_8)

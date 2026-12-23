@@ -588,6 +588,9 @@ internal suspend fun AndroidHaydnBetaController.resumePendingRestoreTransaction(
 
     val cleanName = DisplayNamePolicy.requireValid(tx.displayName)
     // Audit R8-H03 / Neon R8-H01 / Neon R9-H01 / Codex R15-M01:
+    // Older versions of the app didn't keep the backup keys with the transaction.
+    val backupKeys = tx.backupKeysHex.takeIf { it.isNotEmpty() }?.hexToBytes()?.let { it.copyOf(32) to it.copyOfRange(32, 64) }
+        ?: runCatching { stateStore.readBackupSubkeys(tx.accountIdHex) }.getOrNull()
     // If an interrupted pre-PROMOTED promotion already wrote an active bundle matching `tx.stagedNamespace`
     // (and remote reconciliation above confirmed it is NOT revoked!), preserve its committed `generation` so
     // `commitBundle` cleanly writes `generation + 1` instead of colliding on `generation = 1`!
@@ -609,41 +612,21 @@ internal suspend fun AndroidHaydnBetaController.resumePendingRestoreTransaction(
         )
     } else {
         if (tx.wasLockedOrCorrupted) {
-            // Wiping also erases the backup keys, which only the 24 words could bring back.
-            val keys = runCatching { stateStore.readBackupSubkeys(tx.accountIdHex) }.getOrNull()
             stateStore.wipeAll(
                 preserveRestoreTransaction = true,
                 preserveRecoveryWords = tx.isFreshCreate,
             )
-            keys?.let { (dir, archive) ->
-                stateStore.saveBackupSubkeys(tx.accountIdHex, dir, archive)
-                dir.fill(0)
-                archive.fill(0)
-            }
         }
         if (!tx.isFreshCreate) {
             stateStore.erasePendingRecoveryWords()
         }
         val chosenHandle = HandlePolicy.onboardingUsername(tx.publicUsername, restoring = !tx.isFreshCreate)
-        val suggestedHandle = HandlePolicy.normalizeExact(
-            cleanName.lowercase().replace(Regex("[^a-z0-9]+"), "."),
-        ) ?: "haydn.${tx.accountIdHex.take(6)}"
         syncHandleDiscoveryFields(
             PersistedBetaBundle(
                 generation = 1L,
                 activeAccountNamespace = tx.stagedNamespace,
-                appState = HaydnAppState(
-                    storageInitState = StorageInitState.READY,
-                    hasPendingRestore = false,
-                    isOnboarded = true,
-                    meName = cleanName,
-                    meHandle = chosenHandle ?: suggestedHandle,
-                    publicHandlePublished = false,
-                    meAccountIdHex = tx.accountIdHex,
-                    meDeviceIdHex = tx.deviceIdHex,
-                    wordsSaved = !tx.isFreshCreate,
-                    relayUrls = tx.relayUrls,
-                    lastSyncLabel = if (tx.isFreshCreate) "Account ready" else "Account restored",
+                appState = newAccountState(
+                    cleanName, chosenHandle, tx.accountIdHex, tx.deviceIdHex, tx.relayUrls, restored = !tx.isFreshCreate, serverList,
                 ),
                 myLatestStatementJson = tx.statementJson,
                 // Audit Neon R9-H01 / Codex R9-H03: check independent `publicationConfirmed` flag (NEVER `phase < CONFIRMED`)!
@@ -653,6 +636,12 @@ internal suspend fun AndroidHaydnBetaController.resumePendingRestoreTransaction(
                 handleDiscoveryReconciled = tx.isFreshCreate,
             ).let { if (tx.isFreshCreate || !tx.revokeOtherDevices) it else it.withOtherDevicesRemoved() },
         )
+    }
+    // The account can't make these again, so it only counts as ready once they are saved.
+    backupKeys?.let { (dir, archive) ->
+        stateStore.saveBackupSubkeys(tx.accountIdHex, dir, archive)
+        dir.fill(0)
+        archive.fill(0)
     }
     liveFencedConversations.clear()
     forgetLoadedHistory()

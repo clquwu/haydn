@@ -168,6 +168,8 @@ data class PendingRestoreTransaction(
     val agreedOperatorUrls: List<String> = emptyList(),
     /** Explicit opt-in only for an interrupted fresh account creation. */
     val publicUsername: String? = null,
+    /** Both backup keys. Only the 24 words could bring them back, and a storage that is wiped loses the others. */
+    val backupKeysHex: String = "",
 )
 
 /** Audit R7-M04 / R8-H06 / Codex R9-M02: durable pre-registration & native-endpoint intent so interrupted acceptance resumes cleanly! */
@@ -299,17 +301,23 @@ data class PersistedBetaBundle(
     val reactionIndex: Map<String, Map<String, Map<String, String>>> = emptyMap(),
     /** Audit Codex R9-L10: bounded diagnostic note if `prune_outgoing` failed during maintenance. */
     val lastPruneDiagnostic: String? = null,
-    /** Layer 2: Zero-knowledge encrypted recovery directory state (fixed 16 KiB bucket). */
-    val directorySlotIdHex: String = "",
+    /** The contact list for a restore: the highest revision this phone used, and what each server has, by address. */
     val directoryRevision: Long = 0L,
-    val directoryLastSyncedHashHex: String = "",
+    val directoryOn: Map<String, String> = emptyMap(),
+    /** Servers that a restore couldn't ask, with the revision it used instead. Theirs may be newer. */
+    val directoryUnchecked: Map<String, Long> = emptyMap(),
     /** When the restored directory was written, if it said that the message backup is off. */
     val directoryBackupOffAtMs: Long = 0L,
-    /** Layer 3: Opt-in encrypted message archive state (OFF by default). */
+    /** Layer 3: Encrypted message archive state (on unless the user turned it off). */
     val archiveManifestSlotIdHex: String = "",
     val archiveManifestRevision: Long = 0L,
     val archivedChunkRefs: List<ArchiveChunkRef> = emptyList(),
+    /** Messages in the backup, or once in it, that are still in the state or in a page that wasn't backed up yet. */
     val archivedMessageEventIds: List<String> = emptyList(),
+    /** Up to which SDK message each chat's history was backed up. The newest ones come from the state. */
+    val historyInBackup: Map<String, Long> = emptyMap(),
+    /** Group messages in the backup that not everyone had then. They are replaced once everyone has them. */
+    val partlySentInBackup: Set<String> = emptySet(),
     /** Messages the user hid that are still in the backup, with their times. The next backup leaves them out. */
     val hiddenInBackup: Map<String, Long> = emptyMap(),
     /** Every hub that was ever used, because an account that is deleted has to be deleted there too. */
@@ -439,6 +447,8 @@ data class ConversationCryptoMeta(
     val secondServerReady: Boolean = false,
     /** Servers that closed this chat, after its owner archived it. */
     val closedOn: List<String> = emptyList(),
+    /** Servers that still have to stop passing this chat on to another one. */
+    val mirrorsToStop: List<String> = emptyList(),
     /** Counts the changes of this chat's servers. */
     val serversRevision: Long = 0L,
     /** Where the chat's owner moved it, while this phone still has to be allowed to contact one of them. */
@@ -839,7 +849,7 @@ class AndroidEncryptedStateStore(context: Context) {
                     val pageKey = getOrCreateKey()
                     try {
                         val before = history[chat.id] ?: LocalHistory()
-                        val pages = split.pages.map { HistoryPage(historyPages.write(pageKey, chat.id, it), it.last().createdAtMs) }
+                        val pages = split.pages.map { pageOf(historyPages.write(pageKey, chat.id, it), it) }
                         history[chat.id] = before.copy(pages = (before.pages + pages).sortedBy { it.newestAtMs })
                     } finally {
                         pageKey.fill(0)
@@ -912,6 +922,16 @@ class AndroidEncryptedStateStore(context: Context) {
         val key = getOrCreateKey()
         try {
             historyPages.read(key, conversationId, file)
+        } finally {
+            key.fill(0)
+        }
+    }
+
+    /** The next save deletes the page again unless it is listed there. */
+    fun writeHistoryPage(conversationId: String, messages: List<BetaMessage>): String = withFileLock {
+        val key = getOrCreateKey()
+        try {
+            historyPages.write(key, conversationId, messages).also { fsyncDir() }
         } finally {
             key.fill(0)
         }

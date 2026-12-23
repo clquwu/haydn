@@ -1,7 +1,10 @@
 package chat.haydn.shared
 
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.runBlocking
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
 
 class GroupDeliveryTest {
@@ -28,6 +31,79 @@ class GroupDeliveryTest {
         assertEquals(BetaDeliveryStatus.SENT_TO_SOME, settled.status())
         assertEquals(listOf("bob"), settled.message().notSentTo)
         assertEquals(BetaDeliveryStatus.SENT_TO_RELAY, settled.withGroupCopySent("g", "m", "bob").status())
+    }
+
+    @Test
+    fun aCopyCountsHoweverItWasSent() {
+        val id = "ab".repeat(16)
+        val group = "cd".repeat(32)
+        val message = HaydnEvent(eventIdHex = id, createdAtMs = 1, kind = EventKind.Text("Hi"))
+        fun copy(action: String) = HaydnEvent(
+            eventIdHex = "ef".repeat(16), createdAtMs = 1,
+            kind = EventKind.GroupSync(groupId = group, action = action, payloadJson = message.encode().toHexLower()),
+        ).encode()
+        val waiting = bundle(BetaDeliveryStatus.QUEUED_OFFLINE, "ada", "bob").let { b ->
+            val chat = b.appState.conversations.single()
+            b.copy(
+                smallGroups = mapOf(group to b.smallGroups.getValue("g").copy(groupIdHex = group)),
+                appState = b.appState.copy(conversations = listOf(chat.copy(id = group, messages = chat.messages.map { it.copy(eventIdHex = id) }))),
+            )
+        }
+        val one = waiting.withCopySent(copy("message"), "ada")
+        assertEquals(listOf("bob"), one.message().notSentTo)
+        assertEquals(BetaDeliveryStatus.SENT_TO_RELAY, one.withCopySent(copy("message"), "bob").status())
+        assertEquals(waiting, waiting.withCopySent(copy("call"), "ada"))
+        assertEquals(waiting, waiting.withCopySent(message.encode(), "ada"))
+    }
+
+    @Test
+    fun aPartlySentMessageKnowsWhetherCopiesAreOnTheirWay() {
+        val some = bundle(BetaDeliveryStatus.SENDING, "ada", "bob").withWaiting(listOf("bob"), event).withGroupCopySent("g", "m", "ada").withSettledGroupMessages()
+        assertEquals(BetaDeliveryStatus.SENT_TO_SOME to true, some.status() to some.message().copiesWaiting)
+        assertEquals(false, some.withoutWaiting("bob", event).withSettledGroupMessages().message().copiesWaiting)
+        assertEquals(false, some.withGroupCopySent("g", "m", "bob").message().copiesWaiting)
+    }
+
+    @Test
+    fun aGroupOnlyLosesItsOwnerWhenNoOtherChatWithThemIsLeft() {
+        fun chat(id: String, archived: Boolean = false) = BetaConversation(id, id, "Ada", "ada", isReadOnlyArchive = archived)
+        fun lost(vararg chats: BetaConversation) =
+            PersistedBetaBundle(appState = HaydnAppState(conversations = chats.toList())).isOwnerLost("ada") { it == "old" }
+        assertEquals(true, lost(chat("old")))
+        assertEquals(true, lost(chat("old", archived = true), chat("older", archived = true)))
+        assertEquals(false, lost(chat("old", archived = true), chat("new")))
+        assertEquals(false, lost(chat("new")))
+        assertEquals(false, lost())
+    }
+
+    @Test
+    fun aGroupThatWasInterruptedAtTheStartIsFinished() {
+        fun early(group: String) = EarlyGroupEvent(group, "ada", "Ada", "00", createdAtMs = 1)
+        val cut = bundle(BetaDeliveryStatus.SENDING).copy(earlyGroupEvents = listOf(early("g"), early("g"), early("not here yet")))
+        assertEquals(setOf("g"), cut.newGroupsToFinish())
+        assertEquals(setOf("g"), cut.copy(earlyGroupEvents = emptyList(), missedEarlyGroups = listOf("g", "h")).newGroupsToFinish())
+    }
+
+    @Test
+    fun onlyWhatCouldNotBeSavedIsReadAgain() = runBlocking {
+        var failedSaves = 3
+        var read = 0
+        skipUnless({ failedSaves }) { read++; error("nonsense") }
+        assertEquals(1, read, "nonsense is skipped and doesn't stop the chat")
+        assertFailsWith<IllegalStateException> { skipUnless({ failedSaves }) { failedSaves++; error("the disk is full") } }
+        assertFailsWith<CancellationException> { skipUnless({ failedSaves }) { throw CancellationException("locked") } }
+        Unit
+    }
+
+    @Test
+    fun twoTimerChangesAtTheSameMomentEndTheSameEverywhere() {
+        val chat = BetaConversation("c", "c", "Ada", "ada")
+        val mine = chat.withTimer(60, 5, "aa").withTimer(3_600, 5, "bb")
+        val theirs = chat.withTimer(3_600, 5, "bb").withTimer(60, 5, "aa")
+        assertEquals(3_600, mine.disappearingSeconds)
+        assertEquals(mine, theirs)
+        assertEquals(60, mine.withTimer(60, 6, "00").disappearingSeconds)
+        assertEquals(mine, mine.withTimer(60, 4, "ff"))
     }
 
     @Test

@@ -61,6 +61,29 @@ test('a message the server refuses is not tried forever', async () => {
   await assert.rejects(channel.post('send'), { refused: false });
 });
 
+test('a server that is down is asked less and less, and again at once when it is worth it', async () => {
+  const pauses = [];
+  let up = false;
+  const channel = new PhoneChannel(await newLink(), { onUpdate: () => {}, onPhone: () => {}, onRemoved: () => {} });
+  globalThis.fetch = async () => {
+    if (!up) throw new TypeError('Failed to fetch');
+    return Response.json([]);
+  };
+  channel.pause = async (ms) => {
+    pauses.push(ms);
+    up = pauses.length >= 10;
+    if (pauses.length === 12) channel.stop();
+  };
+  await channel.run();
+  assert.ok(pauses[0] <= 1_000);
+  assert.ok(pauses.slice(6, 10).every((ms) => ms >= 15_000 && ms <= 30_000), String(pauses));
+  assert.equal(pauses.at(-1), 1_000);
+
+  const waiting = PhoneChannel.prototype.pause.call(channel, 60_000);
+  channel.wake();
+  await waiting;
+});
+
 test('the phone’s clock counts, and a goodbye counts at any time', async () => {
   const link = await newLink();
   const seen = [];

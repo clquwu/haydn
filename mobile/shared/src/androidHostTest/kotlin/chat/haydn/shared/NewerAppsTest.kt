@@ -55,6 +55,15 @@ class NewerAppsTest {
     }
 
     @Test
+    fun anUpdatedAppReadsTheSameSettingsAgain() {
+        val new = SpaceChannelInfo("b", "films", kind = SpaceChannelKind.UNKNOWN)
+        fun settings(vararg channels: SpaceChannelInfo) = SpaceManifestInfo("s", "S", channels = channels.toList())
+        val known = settings(new, new.copy(channelId = "c"))
+        assertTrue(settings(new.copy(kind = SpaceChannelKind.TEXT), new.copy(channelId = "c")).isNewsFor(known))
+        assertFalse(known.isNewsFor(known))
+    }
+
+    @Test
     fun aHubCannotFillThePhone() {
         fun messages(count: Int, chars: Int) = (1..count).map {
             SpaceMessageInfo(it.toLong(), "s", "c", "e$it", "aa", "Ada", body = "x".repeat(chars))
@@ -72,6 +81,9 @@ class NewerAppsTest {
         val many = state(*Array(40) { messages(50, 100_000) }).withSpaceMessagesInRoom(HaydnAppState())
         assertTrue(many.size() <= 12_000_000)
         assertFalse(many.spaces.single().messagesByChannel.values.any { it.isEmpty() })
+        val open = state(*Array(40) { messages(50, 100_000) }).copy(activeSpaceId = "s", activeSpaceChannelId = "c7").withSpaceMessagesInRoom(HaydnAppState())
+        assertTrue(open.size() <= 12_000_000)
+        assertTrue(open.spaces.single().messagesByChannel.getValue("c7").size > 30, "the open channel can still scroll")
     }
 
     @Test
