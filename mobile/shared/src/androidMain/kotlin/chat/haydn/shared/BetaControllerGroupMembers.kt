@@ -261,18 +261,12 @@ private suspend fun AndroidHaydnBetaController.sendWaitingEvents(account: String
     val chat = findActiveDmMetaForAccount(account) ?: return
     while (true) {
         val event = bundle.waitingGroupEvents[account]?.firstOrNull() ?: return
-        val kind = event.toGroupSync(bundle.smallGroups[event.groupIdHex])
-        if (kind == null || (event.expiresAtMs ?: Long.MAX_VALUE) <= PlatformCrypto.nowEpochMillis()) {
+        val wrapped = event.wrapped(bundle.smallGroups[event.groupIdHex])
+        // One that can't be sent at all must not hold up the ones behind it.
+        if (wrapped == null || (event.expiresAtMs ?: Long.MAX_VALUE) <= PlatformCrypto.nowEpochMillis()) {
             commitBundle(bundle.withoutWaiting(account, event))
             continue
         }
-        val wrapped = HaydnEvent(
-            eventIdHex = PlatformCrypto.randomBytes(16).toHexLower(),
-            createdAtMs = PlatformCrypto.nowEpochMillis(),
-            // The envelope carries the deadline so each pairwise copy is deleted on time.
-            expiresAtMs = event.expiresAtMs,
-            kind = kind,
-        )
         // It marks the message as sent to this member. If that has to wait, the outbox does so once it gets through.
         val delivery = enqueueAndTransmitControlEvent(ensureConversationAuthorizedForSend(chat.groupIdHex), wrapped) {
             it.withoutWaiting(account, event)
@@ -281,15 +275,26 @@ private suspend fun AndroidHaydnBetaController.sendWaitingEvents(account: String
     }
 }
 
+/** Null if there is nothing to send, or nothing that another phone would accept. */
+internal fun WaitingGroupEvent.wrapped(group: SmallGroupMeta?): HaydnEvent? = toGroupSync(group)?.let { kind ->
+    HaydnEvent(
+        eventIdHex = PlatformCrypto.randomBytes(16).toHexLower(),
+        createdAtMs = PlatformCrypto.nowEpochMillis(),
+        // The envelope carries the deadline so each pairwise copy is deleted on time.
+        expiresAtMs = expiresAtMs,
+        kind = kind,
+    ).takeIf { runCatching { it.encode() }.isSuccess }
+}
+
 private fun WaitingGroupEvent.toGroupSync(group: SmallGroupMeta?): EventKind.GroupSync? = when {
     action != GROUP_CREATE -> EventKind.GroupSync(groupId = groupIdHex, action = action, payloadJson = payloadHex)
     group == null -> null
     else -> EventKind.GroupSync(
         groupId = groupIdHex,
         action = GROUP_CREATE,
-        title = group.title,
+        title = DisplayNamePolicy.clean(group.title) ?: "Group",
         ownerAccount = group.ownerAccountIdHex,
         memberAccounts = group.memberAccountIds,
-        memberNames = group.memberAccountIds.map { group.memberDisplayNames[it] ?: "Contact" },
+        memberNames = group.memberAccountIds.map { DisplayNamePolicy.clean(group.memberDisplayNames[it].orEmpty()) ?: "Contact" },
     )
 }

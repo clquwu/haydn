@@ -302,6 +302,20 @@ private fun sendError(error: Throwable, fallback: String): String {
     else message
 }
 
+internal suspend fun saveOrSay(context: Context, change: suspend () -> Unit) =
+    saveOrSay({ Toast.makeText(context, it, Toast.LENGTH_LONG).show() }, change)
+
+/** Makes a change that is saved on this phone. That fails when the phone is full or was just locked. */
+internal suspend fun saveOrSay(say: (String) -> Unit, change: suspend () -> Unit): Boolean = try {
+    change()
+    true
+} catch (cancelled: CancellationException) {
+    throw cancelled
+} catch (_: Exception) {
+    say("Couldn’t save that. Check the free space on your phone and try again.")
+    false
+}
+
 /** All attachment entry points reconcile uncertain admission before offering another send. */
 internal suspend fun HaydnBetaController.sendFileAndCheck(
     conversationId: String, name: String, mime: String, bytes: ByteArray,
@@ -577,6 +591,10 @@ private fun HaydnBetaApp(
                 usernameProgress = null
             }
         }
+    }
+
+    fun saving(change: suspend () -> Unit) {
+        scope.launch { saveOrSay(context, change) }
     }
 
     fun openChat(id: String, messageId: String? = null) {
@@ -1475,7 +1493,7 @@ private fun HaydnBetaApp(
                                 MessageSearchPage(
                                     hits = page.hits.map { hit ->
                                         MessageSearchHit(
-                                            hit.conversationId, hit.conversationTitle, hit.messageId, hit.snippet, hit.timeLabel,
+                                            hit.conversationId, hit.conversationTitle, hit.messageId, hit.snippet, hit.timeLabel, hit.expiresAtMs,
                                         )
                                     },
                                     nextResumeCursors = if (page.truncated) page.nextResumeCursors else emptyMap(),
@@ -1686,7 +1704,7 @@ private fun HaydnBetaApp(
                                         },
                                         onHide = {
                                             if (id == activeVoiceMessageId) releaseActiveAudio()
-                                            scope.launch { controller.hideMessageLocally(activeThreadConvo.id, id) }
+                                            saving { controller.hideMessageLocally(activeThreadConvo.id, id) }
                                         },
                                     )
                                 },
@@ -1804,7 +1822,7 @@ private fun HaydnBetaApp(
                                         "Confirm you saved all 24 words before removing them from this phone.",
                                     )
                                     if (!confirmed || screen != BetaScreen.Recovery) return@launch
-                                    controller.confirmRecoveryWordsSaved()
+                                    if (!saveOrSay(context) { controller.confirmRecoveryWordsSaved() }) return@launch
                                     pendingRecoveryWords = emptyList()
                                     screen = BetaScreen.Inbox
                                 }
@@ -2030,11 +2048,11 @@ private fun HaydnBetaApp(
                 usernameError = usernameError,
                 onPublishHandle = { changeUsername(it) },
                 onUnpublishHandle = { changeUsername(null) },
-                onToggleHideIp = { v -> scope.launch { controller.updatePrivacySettings(hideIpFromContacts = v) } },
-                onToggleStayConnected = { v -> scope.launch { controller.updatePrivacySettings(stayConnected = v) } },
-                onToggleGenericLockscreen = { v -> scope.launch { controller.updatePrivacySettings(genericLockscreenAlerts = v) } },
-                onTogglePrivacyBanner = { v -> scope.launch { controller.updatePrivacySettings(showChatPrivacyBanner = v) } },
-                onToggleReadReceipts = { v -> scope.launch { controller.updatePrivacySettings(readReceiptsEnabled = v) } },
+                onToggleHideIp = { v -> saving { controller.updatePrivacySettings(hideIpFromContacts = v) } },
+                onToggleStayConnected = { v -> saving { controller.updatePrivacySettings(stayConnected = v) } },
+                onToggleGenericLockscreen = { v -> saving { controller.updatePrivacySettings(genericLockscreenAlerts = v) } },
+                onTogglePrivacyBanner = { v -> saving { controller.updatePrivacySettings(showChatPrivacyBanner = v) } },
+                onToggleReadReceipts = { v -> saving { controller.updatePrivacySettings(readReceiptsEnabled = v) } },
                 onOpenRecovery = ::openRecovery,
                 onRunP0Check = {
                     scope.launch { p0Report = controller.runP0DeviceSelfTest() }

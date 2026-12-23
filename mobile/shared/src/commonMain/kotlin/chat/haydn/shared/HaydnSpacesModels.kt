@@ -193,7 +193,7 @@ internal fun HaydnAppState.followingSpaceOwners(before: HaydnAppState): HaydnApp
     if (spaces.isEmpty()) return this
     val known = SpaceHubFailoverPolicy.orderedCandidateHubs(spaceHubUrls + relayUrls + spaces.flatMap { it.agreedHubs.orEmpty() }, emptyList())
     val saved = before.spaces.associateBy { it.id }
-    return copy(spaces = spaces.map { space -> space.followingOwner(saved[space.id]) { it in known || socks5ProxyAddress.isNotBlank() } })
+    return copy(spaces = spaces.map { space -> space.followingOwner(saved[space.id]) { it in known || socks5ProxyAddress.isNotBlank() }.withoutReplacedChannels(saved[space.id]) })
 }
 
 const val MAX_SPACE_HUBS = 5
@@ -229,6 +229,17 @@ internal fun HaydnAppState.withSpaceMessagesInRoom(before: HaydnAppState): Haydn
 
 /** Of one channel, for somebody who scrolls up. */
 const val MAX_LOADED_SPACE_MESSAGES = 5_000
+
+/** Puts a page before what is here of a channel. Null if there is no room for any of it. */
+internal fun HaydnAppState.withOlderMessages(spaceId: String, channelId: String, older: List<SpaceMessageInfo>): HaydnAppState? {
+    fun HaydnAppState.held() = spaces.firstOrNull { it.id == spaceId }?.messagesByChannel?.get(channelId).orEmpty()
+    val merged = (older + held()).distinctBy { it.seq }.sortedBy { it.seq }.takeLast(MAX_LOADED_SPACE_MESSAGES)
+    return copy(spaces = spaces.map { if (it.id == spaceId) it.copy(messagesByChannel = it.messagesByChannel + (channelId to merged)) else it })
+        .withSpaceMessagesInRoom(this).takeIf { it.held().size > held().size }
+}
+
+/** The account's name, as far as a hub takes it. */
+internal val HaydnAppState.nameInSpaces: String get() = DisplayNamePolicy.clean(meName) ?: "Member"
 
 /** Newest matches first. When not [complete], there may be older matches than these. */
 @Serializable
@@ -271,9 +282,13 @@ data class SpaceEventsPage(
 /** Brings what the phone has of a channel up to date, page by page. */
 internal class SpaceCatchUp(held: List<SpaceMessageInfo>, private val heldSeq: Long, private val heldChange: Long?) {
     private val messages = held.associateByTo(LinkedHashMap()) { it.eventId }
+    private val bySeq = held.associateBy { it.seq }
     private var pages = 0
     var seq = heldSeq
         private set
+
+    /** Where the next page starts. The last message is asked for again, which shows whether the channel is still the same. */
+    val after: Long get() = if (pages == 0 && heldSeq in bySeq) heldSeq - 1 else seq
     var change = heldChange ?: 0L
         private set
 
@@ -283,9 +298,10 @@ internal class SpaceCatchUp(held: List<SpaceMessageInfo>, private val heldSeq: L
 
     /**
      * Adds an answer. False means that the newest page is needed instead: the hub lost something, too much is
-     * missing, or this phone doesn't know yet which changes it has seen.
+     * missing, this phone doesn't know yet which changes it has seen, or somebody made the channel anew.
      */
     fun add(page: SpaceEventsPage): Boolean {
+        if (page.events.any { new -> bySeq[new.seq].let { it != null && it.eventId != new.eventId } }) return false
         val latestSeq = page.latestSeq
         if (latestSeq != null && (heldChange == null || latestSeq < heldSeq || page.latestChange < heldChange || latestSeq - seq > MOST)) {
             return false
@@ -358,6 +374,10 @@ data class ActiveSpaceVoiceState(
     val speakerCount: Int = 0,
     val listenerCount: Int = 0,
 )
+
+/** Why there is no connection to a voice channel, and none will be tried again. */
+const val VOICE_ROOM_FULL = "This room is full"
+const val VOICE_NOT_LET_IN = "Couldn’t join this room"
 
 @Serializable
 data class SpaceSfuGrantInfo(
@@ -460,6 +480,26 @@ data class BetaSpace(
         val next = copy(agreedHubs = listed.filter { it in agreed || mayContact(it) })
         val leftBehind = activeHubUrl !in listed && before != null && activeHubUrl in before.listedHubs
         return if (leftBehind && next.hubs.isNotEmpty()) next.onHub(next.hubs.first()) else next
+    }
+
+    /**
+     * Forgets what is here of channels that were deleted or are of another kind now. A new one can have the same ID.
+     * The link to a vault's group stays, because the hub must not be able to turn a vault into a channel it can read.
+     */
+    internal fun withoutReplacedChannels(before: BetaSpace?): BetaSpace {
+        val now = manifest.channels.associateBy { it.channelId }
+        val gone = before?.manifest?.channels.orEmpty().filter { old ->
+            now[old.channelId].let { it == null || it.kind != old.kind || it.privacyTier != old.privacyTier }
+        }.map { it.channelId }.toSet()
+        if (gone.isEmpty()) return this
+        return copy(
+            activeChannelId = if (activeChannelId in now) activeChannelId else "general",
+            messagesByChannel = messagesByChannel - gone,
+            seenSeqByChannel = seenSeqByChannel - gone,
+            seenChangeByChannel = seenChangeByChannel - gone,
+            readUntilMsByChannel = readUntilMsByChannel - gone,
+            voiceParticipantsByChannel = voiceParticipantsByChannel - gone,
+        )
     }
 
     fun isAdmin(accountIdHex: String): Boolean =
@@ -959,11 +999,19 @@ object SpaceWsFrameCodec {
  * Fail-closed rules:
  * - Only active (`!isReadOnlyArchive`), `isLocalCoppiceBacked` group conversations qualify.
  * - Group owner MUST be the Space founder or an explicit Space admin (`manifest.adminAccounts`).
- * - Exact title match `"${space.name} · #${channel.name}"` and a single unambiguous candidate.
+ * - Exact match of [vaultTitle] and a single unambiguous candidate.
  * - Channels with a valid live binding get no offer.
  */
 object SpaceVaultBindingPolicy {
-    fun vaultTitle(spaceName: String, channelName: String): String = "$spaceName · #$channelName"
+    /** Fits into an invitation. A long Space name is shortened, so that its vaults still differ. */
+    fun vaultTitle(spaceName: String, channelName: String): String {
+        val channel = " · #$channelName"
+        val space = DisplayNamePolicy.clean(spaceName, maxBytes = 64 - channel.encodeToByteArray().size).orEmpty()
+        return DisplayNamePolicy.clean(space + channel).orEmpty()
+    }
+
+    /** Older apps cut the end off. */
+    private fun oldVaultTitle(spaceName: String, channelName: String) = DisplayNamePolicy.clean("$spaceName · #$channelName")
 
     fun withOffers(
         spaces: List<BetaSpace>,
@@ -988,9 +1036,14 @@ object SpaceVaultBindingPolicy {
                 val existingValid = existingId != null &&
                     activeConvosById[existingId]?.let { it.isLocalCoppiceBacked && !it.isReadOnlyArchive } == true
                 if (existingValid) continue
-                val expectedTitle = vaultTitle(space.name, ch.name)
+                val old = oldVaultTitle(space.name, ch.name)
+                val titles = setOf(vaultTitle(space.name, ch.name), old.takeIf {
+                    space.manifest.channels.count {
+                        it.privacyTier == SpaceChannelPrivacyTier.PRIVATE_VAULT && oldVaultTitle(space.name, it.name) == old
+                    } == 1
+                })
                 val match = activeGroups.filter { convo ->
-                    convo.title == expectedTitle &&
+                    convo.title in titles &&
                         groupOwnerById[convo.id]?.trim()?.lowercase() in authorizedManagers
                 }.singleOrNull()
                 if (match != null) {

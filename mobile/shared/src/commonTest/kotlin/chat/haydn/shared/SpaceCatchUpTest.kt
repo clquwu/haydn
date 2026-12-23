@@ -18,7 +18,7 @@ class SpaceCatchUpTest {
     }
 
     private fun SpaceCatchUp.run(hub: Hub): Boolean {
-        while (!isDone) if (!add(hub.answer(seq, change))) return false
+        while (!isDone) if (!add(hub.answer(after, change))) return false
         return true
     }
 
@@ -58,6 +58,12 @@ class SpaceCatchUpTest {
         assertFalse(SpaceCatchUp(listOf(message(1_300)), 1_300, 5).run(hub), "the hub lost changes")
         assertFalse(SpaceCatchUp(listOf(message(1_300)), 1_300, null).run(hub), "saved by an older app")
         assertTrue(SpaceCatchUp(listOf(message(1_300)), 1_300, 0).run(hub))
+    }
+
+    @Test
+    fun aChannelThatWasMadeAnewDoesNotMixWithTheOldOne() {
+        val new = (1L..20L).map { message(it).copy(eventId = "new$it") }
+        assertFalse(SpaceCatchUp((1L..10L).map(::message), 10, 0).run(Hub(new, emptyList())))
     }
 
     @Test

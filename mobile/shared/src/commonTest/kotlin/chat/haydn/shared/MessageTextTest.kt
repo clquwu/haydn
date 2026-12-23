@@ -97,4 +97,25 @@ class MessageTextTest {
         fun label(vararg names: String) = message("m").copy(notSentToNames = names.toList()).sentToSomeLabel()
         assertEquals(listOf("Sent to some people", "Not sent to Ada", "Not sent to Ada, Bob and Cem"), listOf(label(), label("Ada"), label("Ada", "Bob", "Cem")))
     }
+
+    @Test
+    fun aHiddenMessageIsNotQuotedAnywhere() {
+        val list = listOf(message("hidden", text = "Secret").copy(hiddenLocally = true), message("shown", text = "Hello"))
+        assertNull(list.quoted("hidden"))
+        assertEquals("Hello", list.quoted("shown")?.text)
+        val replies = listOf(message("r1", replyTo = "hidden", preview = "Secret"), message("r2", replyTo = "older", preview = "Older secret"))
+        assertEquals(listOf(null, null), (list + replies).withQuotes(hidden = setOf("older")).drop(2).map { it.replyPreviewText })
+    }
+
+    @Test
+    fun unreadMessagesInOlderPagesStillCount() {
+        val ids = (1..700).map { "m$it" }
+        val chat = BetaConversation(
+            "c", "c", "Ada", "ada", unreadCount = 700, unreadIds = ids,
+            messages = ids.takeLast(500).map { message(it) }.let { listOf(it.first().copy(expiresAtMs = 5)) + it.drop(1) },
+        )
+        val after = chat.withoutExpired(5)!!
+        assertEquals(699, after.unreadCount)
+        assertEquals(698, after.withoutUnread(setOf("m1", "read before")).unreadCount)
+    }
 }

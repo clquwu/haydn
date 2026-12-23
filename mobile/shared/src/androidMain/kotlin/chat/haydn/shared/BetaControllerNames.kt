@@ -24,13 +24,14 @@ internal suspend fun AndroidHaydnBetaController.sendNewName(meta: ConversationCr
 }
 
 /** Shown in the chat, so nobody can turn into somebody else unseen. */
-internal fun AndroidHaydnBetaController.newNameNotice(eventIdHex: String, before: String, now: String, atMs: Long) = BetaMessage(
-    eventIdHex = eventIdHex,
+internal fun newNameNotice(before: String, now: String, atMs: Long, timeLabel: String) = BetaMessage(
+    // Not the ID that was sent. With that of another message, the notice would stay unseen.
+    eventIdHex = PlatformCrypto.randomBytes(16).toHexLower(),
     fromMe = false,
     senderName = before,
     text = "$before is now called $now",
     createdAtMs = atMs,
-    timeLabel = formatTime(atMs),
+    timeLabel = timeLabel,
     isNotice = true,
 )
 
@@ -44,6 +45,33 @@ internal fun AndroidHaydnBetaController.updateNeededNotice(eventIdHex: String, w
     timeLabel = formatTime(atMs),
     isNotice = true,
 )
+
+/** Names from others that an older version saved as they came. */
+internal fun PersistedBetaBundle.withCleanNames(): PersistedBetaBundle {
+    fun clean(name: String) = if (name.isBlank()) name else DisplayNamePolicy.clean(name) ?: NEW_CONTACT
+    // Of two members with the same name, one has a number behind it.
+    fun inGroup(name: String) = if (name.isBlank()) name else DisplayNamePolicy.clean(name, maxBytes = 80) ?: NEW_CONTACT
+    return copy(
+        smallGroups = smallGroups.mapValues { (_, group) ->
+            group.copy(title = clean(group.title), memberDisplayNames = group.memberDisplayNames.mapValues { inGroup(it.value) })
+        },
+        verifiedIntroductions = verifiedIntroductions.mapValues { it.value.copy(senderDisplayName = clean(it.value.senderDisplayName)) },
+        appState = appState.copy(
+            conversations = appState.conversations.map { chat ->
+                chat.copy(
+                    title = clean(chat.title),
+                    memberNames = chat.memberNames.map(::inGroup),
+                    messages = chat.messages.map { message ->
+                        val name = message.senderName?.let(::inGroup)
+                        if (name == message.senderName) message else message.copy(senderName = name)
+                    },
+                )
+            },
+            pendingRequests = appState.pendingRequests.map { it.copy(joinerDisplayName = clean(it.joinerDisplayName)) },
+            pendingHandleRequests = appState.pendingHandleRequests.map { it.copy(senderDisplayName = clean(it.senderDisplayName)) },
+        ),
+    )
+}
 
 /**
  * [notice] goes into every group the account is in. There, a name that looks like another member's gets a number.

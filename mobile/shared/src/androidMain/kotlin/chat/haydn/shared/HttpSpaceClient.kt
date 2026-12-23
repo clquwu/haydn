@@ -35,6 +35,23 @@ internal class SpaceHttpStatusException(
     val work: Int? = null,
 ) : IOException(message)
 
+/** Made by this account and never changed, but this phone didn't hear of it. */
+internal fun SpaceManifestInfo.isNewSpace(me: String, name: String, known: Set<String>): Boolean =
+    founderAccountHex == me && this.name == name && manifestRevision == 1L && spaceId !in known
+
+/** A hub may have made a Space although its answer got lost. Asking another hub, or asking again, would make a second one. */
+internal fun <T : Any> makeOnce(find: () -> T?, make: () -> T): T = find() ?: try {
+    make()
+} catch (e: Exception) {
+    if (e is SpaceHttpStatusException && e.statusCode in 400..499) throw e
+    val made = try {
+        find()
+    } catch (_: Exception) {
+        throw NotDoneException("The server didn’t say whether it made the Space. Check your connection and try again.")
+    }
+    made ?: throw e
+}
+
 class HttpSpaceClient(
     private val socks5ProxyAddress: String = "",
     private val statementJsonProvider: () -> String? = { null },
@@ -42,6 +59,7 @@ class HttpSpaceClient(
         throw IOException("Missing Falcon proof signer")
     },
     private val tokensByHub: ConcurrentHashMap<String, Pair<String, Long>> = ConcurrentHashMap(),
+    private val outages: ServerOutages = ServerOutages(),
 ) {
     private val json = Json { ignoreUnknownKeys = true }
 
@@ -127,6 +145,11 @@ class HttpSpaceClient(
         maxBytes: Int = 2 * 1024 * 1024,
     ): String {
         val conn = openConn(url, method, token, proofHeader)
+        val hub = url.substringBefore("/v1/")
+        val sentAtMs = System.currentTimeMillis()
+        // After a failure the next question gets less time, so that the other hub gets its turn.
+        val quick = method == "GET" && maxBytes <= 2 * 1024 * 1024
+        if (quick) conn.readTimeout = outages.timeoutMs(hub, conn.readTimeout)
         // The read timeout restarts with every byte, so a hub could keep a request open for good.
         val large = maxBytes > 2 * 1024 * 1024 || (bodyBytes?.size ?: 0) > 256 * 1024
         val tooLong = watchdog.schedule({ runCatching { conn.disconnect() } }, if (large) 90L else 20L, TimeUnit.SECONDS)
@@ -138,6 +161,7 @@ class HttpSpaceClient(
                 conn.outputStream.use { it.write(bodyBytes) }
             }
             val code = conn.responseCode
+            outages.answered(hub, System.currentTimeMillis())
             val stream = if (code in 200..299) conn.inputStream else conn.errorStream
             val resp = stream?.use { readBounded(it, maxBytes) } ?: ByteArray(0)
             if (code == 401 && token != null) {
@@ -150,6 +174,9 @@ class HttpSpaceClient(
                 throw SpaceHttpStatusException(code, "Space node HTTP $code", work)
             }
             return resp.toString(Charsets.UTF_8)
+        } catch (e: IOException) {
+            if (quick && e !is SpaceHttpStatusException) outages.failed(hub, sentAtMs, System.currentTimeMillis())
+            throw e
         } finally {
             tooLong.cancel(false)
             runCatching { conn.disconnect() }
@@ -237,6 +264,8 @@ class HttpSpaceClient(
                 // Audit H12: NEVER fail over deterministic 4xx client/permission/rate-limit errors to another hub!
                 if (e.statusCode in 400..499) throw e
                 lastErr = e
+            } catch (e: NotDoneException) {
+                throw e
             } catch (t: Throwable) {
                 lastErr = t
             }
@@ -250,16 +279,23 @@ class HttpSpaceClient(
         name: String,
         description: String,
         founderDisplayName: String,
+        /** The Spaces that are on this phone. */
+        known: Set<String>,
     ): Pair<String, SpaceManifestInfo> = withHubFailover(hubs) { hub ->
-        val tok = sessionTokenFor(hub, accountIdHex)
+        // The one that has it comes first, because the others get their copy from there.
         val body = JSONObject()
             .put("name", name)
             .put("description", description)
             .put("founder_display_name", founderDisplayName)
-            .put("active_hubs", JSONArray(hubs))
+            .put("active_hubs", JSONArray(listOf(hub) + (hubs - hub)))
             .toString()
-        val raw = requestJson("POST", "$hub/v1/spaces", body, tok)
-        json.decodeFromString<SpaceManifestInfo>(raw)
+        makeOnce(
+            find = {
+                val raw = requestJson("GET", "$hub/v1/spaces", null, sessionTokenFor(hub, accountIdHex))
+                json.decodeFromString<List<SpaceManifestInfo>>(raw).firstOrNull { it.isNewSpace(accountIdHex, name, known) }
+            },
+            make = { json.decodeFromString<SpaceManifestInfo>(requestJson("POST", "$hub/v1/spaces", body, sessionTokenFor(hub, accountIdHex))) },
+        )
     }
 
     suspend fun joinSpace(

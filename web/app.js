@@ -172,17 +172,24 @@ async function transmit(id) {
 async function forget(goodbye) {
   channel.stop();
   $('app').hidden = true;
-  await Promise.allSettled([
-    goodbye && channel.post('bye', {}, 3_000),
-    eraseLink().finally(() => otherTabs.postMessage('changed')),
-  ]);
-  location.reload();
+  const [, erased] = await Promise.allSettled([goodbye && channel.post('bye', {}, 3_000), eraseLink()]);
+  if (erased.status === 'fulfilled') {
+    otherTabs.postMessage('changed');
+    return location.reload();
+  }
+  $('forgetProblem').textContent = 'This browser couldn’t delete its link. Try again. If that doesn’t help, delete this site’s data in the browser’s settings.';
+  askToForget();
+}
+
+function askToForget() {
+  $('forgetDialog').returnValue = ''; // Escape would leave the last answer.
+  $('forgetDialog').showModal();
 }
 
 /** Only the tab that holds the lock gets here. */
 async function serve(link) {
   await completeLink(link).catch(() => {});
-  await keeper.open();
+  await keeper.keep();
   await channel.run();
   // Stopped: the page is about to reload. Holding on to the lock until then keeps other tabs from starting.
   await new Promise(() => {});
@@ -197,7 +204,9 @@ function start(link) {
     onPhone: (reachable) => {
       const status = reachable ? 'Connected to your phone' : 'Can’t reach your phone. Open Haydn on it.';
       if ($('connection').textContent !== status) $('connection').textContent = status;
-      if (reachable) for (const id of outbox.due(Date.now())) transmit(id);
+      if (!reachable) return;
+      keeper.keep(); // Tries again if it failed before.
+      for (const id of outbox.due(Date.now())) transmit(id);
     },
     onRemoved: () => forget(false),
   });
@@ -243,19 +252,31 @@ $('linkForm').addEventListener('submit', async (event) => {
   }
 });
 
-$('composer').addEventListener('submit', (event) => {
+$('composer').addEventListener('submit', async (event) => {
   event.preventDefault();
-  const text = $('message').value.trim();
-  if (!text || !current) return;
-  if (tooLong(text, chats.get(current)?.group)) {
+  const field = $('message');
+  if (field.readOnly) return; // The last message is still being saved.
+  const chat = current;
+  const text = field.value.trim();
+  if (!text || !chat) return;
+  if (tooLong(text, chats.get(chat)?.group)) {
     $('problem').textContent = 'This message is too long. Split it into shorter ones.';
     return;
   }
   $('problem').textContent = '';
   const id = randomHex(16);
-  outbox.add(id, current, text, Date.now());
-  keeper.keep();
-  $('message').value = '';
+  field.readOnly = true;
+  try {
+    await keeper.add(id, chat, text, Date.now());
+  } catch {
+    $('problem').textContent = 'This browser couldn’t save your message, so it wasn’t sent. Try again.';
+    return;
+  } finally {
+    field.readOnly = false;
+  }
+  // Another chat may be open by now.
+  if (current === chat) field.value = '';
+  drafts.delete(chat);
   drawMessages(true);
   transmit(id);
 });
@@ -263,9 +284,19 @@ $('message').addEventListener('keydown', (event) => {
   if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) { event.preventDefault(); $('composer').requestSubmit(); }
 });
 $('back').addEventListener('click', () => show(null));
-$('forget').addEventListener('click', () => $('forgetDialog').showModal());
-$('forgetDialog').addEventListener('close', () => { if ($('forgetDialog').returnValue === 'yes') forget(true); });
+$('forget').addEventListener('click', askToForget);
+$('forgetDialog').addEventListener('close', () => {
+  if ($('forgetDialog').returnValue === 'yes') forget(true);
+  else if (channel.stopped) location.reload();
+});
 
-const link = await loadLink().catch(() => null);
-if (link) start(link);
-else $('link').hidden = false;
+try {
+  const link = await loadLink();
+  if (link) start(link);
+  else $('link').hidden = false;
+} catch {
+  // Linking again now would delete a link that may still be there, and messages waiting for the phone.
+  $('linkStatus').textContent = 'This browser couldn’t read what it saved. Reload the page to try again.';
+  $('linkButton').disabled = true;
+  $('link').hidden = false;
+}

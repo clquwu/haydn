@@ -8,6 +8,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import chat.haydn.shared.*
 import kotlinx.coroutines.launch
@@ -16,9 +17,10 @@ import kotlinx.coroutines.launch
 @Composable
 internal fun SpaceNotices(state: HaydnAppState, open: BetaSpace?, controller: HaydnBetaController) {
     val scope = rememberCoroutineScope()
+    val context = LocalContext.current
     val deleted = state.deletedSpaces.firstOrNull { !it.seen }
     if (deleted != null) {
-        fun seen() { scope.launch { controller.acknowledgeDeletedSpace(deleted.id) } }
+        fun seen() { scope.launch { saveOrSay(context) { controller.acknowledgeDeletedSpace(deleted.id) } } }
         AlertDialog(
             onDismissRequest = ::seen,
             title = { Text("“${deleted.name}” was deleted") },

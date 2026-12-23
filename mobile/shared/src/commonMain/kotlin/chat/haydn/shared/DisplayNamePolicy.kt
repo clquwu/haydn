@@ -18,6 +18,17 @@ object DisplayNamePolicy {
         return name
     }
 
+    /**
+     * A name that somebody else sent, without marks that nobody sees and shortened if it is too long. Null if nothing is
+     * left of it. The joiners stay inside, because Persian, Indian languages and many emojis need them.
+     */
+    fun clean(raw: String, maxBytes: Int = 64): String? =
+        raw.filterNot { isInvisibleControl(it) || (it.category in INVISIBLE && it !in JOINERS) }.trim()
+            .truncateUtf8Bytes(maxBytes).trimEnd { it.isWhitespace() || it in JOINERS }.ifEmpty { null }
+
+    private val INVISIBLE = setOf(CharCategory.FORMAT, CharCategory.LINE_SEPARATOR, CharCategory.PARAGRAPH_SEPARATOR)
+    private val JOINERS = '\u200C'..'\u200D'
+
     /** [name], with a number if it would look like one of [taken]. */
     fun distinctFrom(name: String, taken: Collection<String>): String {
         val used = taken.map(::look).toSet()

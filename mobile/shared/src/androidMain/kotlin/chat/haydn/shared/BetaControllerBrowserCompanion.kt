@@ -1,5 +1,11 @@
 package chat.haydn.shared
 
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.async
+import kotlinx.coroutines.joinAll
+import kotlinx.coroutines.withTimeoutOrNull
+
 /** Live state for one linked browser. Losing it is safe: the browser asks for everything again. */
 internal class BrowserSession {
     var epoch: String? = null
@@ -30,16 +36,54 @@ internal class BrowserSession {
 /** Browsers slow a hidden tab down to one request a minute. Starting over each time would send every chat again. */
 private const val KEEP_SESSION_MS = 150_000L
 
+/** What a browser asked for through the channel with this token. */
+internal class BrowserMail(val tokenHex: String, val requests: Result<List<Pair<Long, ByteArray>>>)
+
+/** Reads the browsers' requests outside the lock. A server that doesn't answer holds up neither messages nor calls. */
+internal class BrowserPolls(private val scope: CoroutineScope) {
+    private val running = mutableMapOf<String, Deferred<BrowserMail>>()
+
+    /** What has arrived after at most [waitMs]. The next round gets the rest. One call at a time. */
+    suspend fun collect(
+        links: Map<String, BrowserLink>,
+        waitMs: Long = 1_000L,
+        poll: suspend (deviceId: String, link: BrowserLink) -> List<Pair<Long, ByteArray>>,
+    ): Map<String, BrowserMail> {
+        for ((deviceId, link) in links) {
+            if (deviceId !in running) running[deviceId] = scope.async { BrowserMail(link.tokenHex, runCatching { poll(deviceId, link) }) }
+        }
+        withTimeoutOrNull(waitMs) { running.values.toList().joinAll() }
+        val done = running.filterValues { it.isCompleted }
+        running -= done.keys
+        return done.mapValues { it.value.await() }
+    }
+}
+
+/** Called once per sync, before the lock is taken. */
+internal suspend fun AndroidHaydnBetaController.readLinkedBrowsers(): Map<String, BrowserMail> {
+    if (bundle.browserLinks.isEmpty()) return emptyMap()
+    val links = serializedTx {
+        if (!bundle.appState.relayConnected) emptyMap()
+        else bundle.browserLinks.mapValues { (deviceId, link) -> link to (browserSessions[deviceId]?.cursor ?: 0L) }
+    }
+    val relay = relayClient()
+    return browserPolls.collect(links.mapValues { it.value.first }) { deviceId, link ->
+        relay.pollCompanion("phone", link.tokenHex, links.getValue(deviceId).second, link.relayUrl)
+    }
+}
+
 /**
- * Serves linked browsers: carries out their requests, then sends them the chats that changed.
+ * Serves linked browsers: carries out their requests in [mail], then sends them the chats that changed.
  * Runs inside the controller's lock at the start of each sync. A failure never stops the sync.
  */
-internal suspend fun AndroidHaydnBetaController.serveLinkedBrowsersLocked() {
+internal suspend fun AndroidHaydnBetaController.serveLinkedBrowsersLocked(mail: Map<String, BrowserMail>) {
     if (bundle.browserLinks.isEmpty() || !bundle.appState.relayConnected) return
     val relay = relayClient()
     for ((deviceId, link) in bundle.browserLinks) {
+        // The browser may have been removed or linked again since it was asked.
+        val requests = mail[deviceId]?.takeIf { it.tokenHex == link.tokenHex }?.requests ?: continue
         val session = browserSessions.getOrPut(deviceId) { BrowserSession() }
-        runCatching { serveBrowserLocked(relay, deviceId, link, session) }
+        runCatching { serveBrowserLocked(relay, deviceId, link, session, requests.getOrThrow()) }
             // Start over on the next request instead of guessing what arrived.
             .onFailure { session.restart(null) }
     }
@@ -50,13 +94,14 @@ private suspend fun AndroidHaydnBetaController.serveBrowserLocked(
     deviceId: String,
     link: BrowserLink,
     session: BrowserSession,
+    requests: List<Pair<Long, ByteArray>>,
 ) {
     val nowMs = PlatformCrypto.nowEpochMillis()
     suspend fun reply(update: (Long) -> BrowserUpdate) {
         relay.postCompanion("browser", link.tokenHex, BrowserCompanion.sealUpdate(link, update(session.sent + 1).copy(now = nowMs)), link.relayUrl)
         session.sent++
     }
-    for ((seq, bytes) in relay.pollCompanion("phone", link.tokenHex, session.cursor, link.relayUrl)) {
+    for ((seq, bytes) in requests) {
         session.cursor = seq
         // Skip anything that does not open with this browser's key.
         val request = runCatching { BrowserCompanion.openRequest(link, bytes) }.getOrNull() ?: continue
@@ -86,9 +131,9 @@ private suspend fun AndroidHaydnBetaController.serveBrowserLocked(
     val now = Triple(bundle.appState.conversations, me, bundle.reactionIndex)
     if (nowMs < session.shownUntilMs && session.shown == now) return
     session.shown = null
-    val chats = BrowserCompanion.chatsFor(bundle.appState, nowMs, bundle.reactionIndex)
-    val order = chats.map { it.id }
-    val changed = chats.map { it to BrowserCompanion.digest(it) }.filter { (chat, digest) -> session.digests[chat.id] != digest }
+    val chats = browserChats.of(bundle.appState, nowMs, bundle.reactionIndex)
+    val order = chats.map { it.shown.id }
+    val changed = chats.map { it.shown to it.digest }.filter { (chat, digest) -> session.digests[chat.id] != digest }
     fun upToDate() {
         session.shown = now
         session.shownUntilMs = now.first.minOfOrNull { c -> c.messages.minOfOrNull { it.expiresAtMs ?: Long.MAX_VALUE } ?: Long.MAX_VALUE } ?: Long.MAX_VALUE

@@ -38,6 +38,7 @@ class GroupAndCallTest {
         assertTrue(canCreateGroup("A", 1))
         assertTrue(canCreateGroup("Z".repeat(64), 7))
         assertFalse(canCreateGroup("Z".repeat(65), 1))
+        assertFalse("the limit is in bytes", canCreateGroup("王".repeat(22), 1))
         assertFalse(canCreateGroup("A", 8))
         assertFalse(canCreateGroup("A", 0))
     }

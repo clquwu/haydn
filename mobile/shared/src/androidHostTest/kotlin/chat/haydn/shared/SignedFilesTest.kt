@@ -3,15 +3,18 @@ package chat.haydn.shared
 import java.io.File
 import java.security.KeyPair
 import java.security.KeyPairGenerator
+import java.security.MessageDigest
 import java.security.Signature
 import java.security.spec.ECGenParameterSpec
 import java.util.Base64
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlinx.coroutines.runBlocking
 
 class SignedFilesTest {
     private fun signer(): KeyPair = KeyPairGenerator.getInstance("EC").apply { initialize(ECGenParameterSpec("secp256r1")) }.generateKeyPair()
@@ -47,6 +50,57 @@ class SignedFilesTest {
         assertNull(verifiedServerList(file(a.sign("list", text), signer().sign("list", text)), keys), "a stranger")
         assertNull(verifiedServerList(file(a.sign("list", text), b.sign("app", text)), keys), "signed for something else")
         assertNull(verifiedServerList(file(a.sign("list", text)), emptyList()), "nobody may sign")
+    }
+
+    @Test
+    fun aListThatPhonesWouldRefuseIsNotAccepted() {
+        val a = signer()
+        val server = """{"address":"https://fi.example","operator":"Haydn","identity":"${"0a".repeat(32)}"}"""
+        fun accepts(vararg servers: String): Boolean {
+            val text = """{"version":2,"made_at_ms":1,"servers":[${servers.joinToString()}]}"""
+            return verifiedServerList("""{"list":"${text.toByteArray().base64()}","signatures":["${a.sign("list", text)}"]}""", listOf(a.shown)) != null
+        }
+        assertTrue(accepts(server))
+        assertFalse(accepts(server, server), "twice the same")
+        assertFalse(accepts(server.replace("fi.example", "fi.example/")), "a slash at the end")
+        assertFalse(accepts(server.replace("fi.example", "fi.example:443")), "the usual port")
+        assertFalse(accepts(server.replace("Haydn", "H".repeat(61))), "a long name")
+    }
+
+    /** release/release.sh runs this with the list that it is about to build in, and reads the file that this writes. */
+    @Test
+    fun theListForARelease() {
+        val list = File(System.getenv("HAYDN_CHECK_LIST") ?: return)
+        val servers = verifiedServerList(list.readText(), System.getenv("HAYDN_CHECK_LIST_KEYS").split(','))?.servers
+        assertTrue(!servers.isNullOrEmpty(), "Phones would refuse this list")
+        File("$list.accepted").writeText(servers.joinToString { it.address })
+    }
+
+    @Test
+    fun aDamagedStartOfAnUpdateIsFetchedAgain() = runBlocking {
+        val folder = kotlin.io.path.createTempDirectory().toFile()
+        try {
+            val good = ByteArray(10) { it.toByte() }
+            val hash = MessageDigest.getInstance("SHA-256").digest(good).toHexLower()
+            val release = AppRelease(7, "0.3.0", madeAtMs = 1, file = "haydn-7.apk", size = 10, sha256 = hash)
+            val apk = File(folder, "apk")
+            var asked = 0
+            suspend fun fetch(from: ByteArray) = fetchRelease(release, apk, listOf("https://fi.example")) { _, start ->
+                asked++
+                from.copyOfRange(start.toInt(), minOf(start.toInt() + 5, 10))
+            }
+            apk.writeBytes(ByteArray(5) { 9 })
+            assertTrue(fetch(good))
+            assertContentEquals(good, apk.readBytes())
+            assertEquals(3, asked, "the rest, then all of it")
+
+            apk.delete()
+            asked = 0
+            assertFalse(fetch(ByteArray(10)))
+            assertEquals(2, asked, "a server with a wrong file is asked once")
+        } finally {
+            folder.deleteRecursively()
+        }
     }
 
     @Test

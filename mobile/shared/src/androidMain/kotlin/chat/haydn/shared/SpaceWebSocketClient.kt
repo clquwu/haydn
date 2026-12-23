@@ -62,6 +62,7 @@ internal class SpaceWebSocketClient(
         onEvent: suspend (SpaceMessageInfo) -> Unit = {},
         onVoiceState: suspend (SpaceVoiceSnapshot) -> Unit = {},
         onVoiceSignal: suspend (SpaceVoiceSignalFrame) -> Unit = {},
+        onRefused: suspend (error: String) -> Unit = {},
     ) = withContext(Dispatchers.IO) {
         val parsed = URL(hubUrl.trim().trimEnd('/'))
         val isTls = parsed.protocol.equals("https", ignoreCase = true)
@@ -158,6 +159,7 @@ internal class SpaceWebSocketClient(
                                         onVoiceState,
                                         onVoiceSignal,
                                         onResyncRequired,
+                                        onRefused,
                                     )
                                 } else {
                                     fragBuf = ByteArrayOutputStream(frame.payload.size.coerceAtLeast(256)).apply {
@@ -182,6 +184,7 @@ internal class SpaceWebSocketClient(
                                         onVoiceState,
                                         onVoiceSignal,
                                         onResyncRequired,
+                                        onRefused,
                                     )
                                 }
                             }
@@ -213,8 +216,10 @@ internal class SpaceWebSocketClient(
         onVoiceState: suspend (SpaceVoiceSnapshot) -> Unit,
         onVoiceSignal: suspend (SpaceVoiceSignalFrame) -> Unit,
         onResyncRequired: suspend () -> Unit,
+        onRefused: suspend (error: String) -> Unit,
     ) {
         val obj = runCatching { JSONObject(text) }.getOrNull() ?: return
+        if (obj.has("error")) return onRefused(obj.optString("error"))
         when (obj.optString("type")) {
             "resync_required" -> {
                 onResyncRequired()

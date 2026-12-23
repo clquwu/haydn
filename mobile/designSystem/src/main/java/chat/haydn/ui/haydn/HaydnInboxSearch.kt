@@ -62,6 +62,7 @@ import chat.haydn.ui.variants.codex.BadgeText
 import chat.haydn.ui.variants.codex.LocalShowcase
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 
 data class MessageSearchHit(
@@ -70,12 +71,16 @@ data class MessageSearchHit(
     val messageId: String,
     val snippet: String,
     val timeLabel: String,
+    /** When the message disappears. */
+    val expiresAtMs: Long? = null,
 )
 
 data class MessageSearchPage(
     val hits: List<MessageSearchHit> = emptyList(),
     val nextResumeCursors: Map<String, Long> = emptyMap(),
 ) {
+    internal fun withoutExpired(nowMs: Long) = copy(hits = hits.filter { it.expiresAtMs == null || it.expiresAtMs > nowMs })
+
     internal fun append(page: MessageSearchPage) = page.copy(
         hits = (hits + page.hits).distinctBy { it.conversationId to it.messageId },
     )
@@ -171,6 +176,11 @@ internal fun InboxSearchLayout(
                     val search = remember(field, query, conversations) { MessageSearchState() }
                     if (active && search.loading) {
                         LaunchedEffect(search) { search.load(query, onSearchMessages) }
+                    }
+                    val nextExpiry = search.result.hits.mapNotNull { it.expiresAtMs }.minOrNull()
+                    if (nextExpiry != null) LaunchedEffect(search, nextExpiry) {
+                        delay((nextExpiry - System.currentTimeMillis()).coerceAtLeast(0L) + 1)
+                        search.result = search.result.withoutExpired(System.currentTimeMillis())
                     }
                     search
                 } else null

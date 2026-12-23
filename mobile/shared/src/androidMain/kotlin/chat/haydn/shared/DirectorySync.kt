@@ -12,7 +12,9 @@ import kotlinx.serialization.json.Json
  */
 
 private const val SERVER_RETRY_MS = 60_000L
-private const val MAX_RECOVERY_SPACES = 32
+private const val MAX_RECOVERY_HUBS = 32
+/** Half of the first page, which has the Spaces. That is enough for about 70. */
+private const val MAX_SPACES_BYTES = 8_000
 
 private val fingerprintJson = Json { encodeDefaults = true }
 
@@ -42,6 +44,10 @@ internal fun PersistedBetaBundle.withDirectoryChecked(stored: StoredDirectory): 
     return copy(directoryRevision = revision, directoryUnchecked = again.associateWith { if (stored.incomplete) 0L else revision })
 }
 
+/** With those that are still waiting to be rejoined, or the next upload would erase them. */
+internal fun PersistedBetaBundle.spacesToRestore(): List<RecoverySpaceEntry> =
+    (appState.spaces.map { RecoverySpaceEntry(it.id, it.activeHubUrl) } + pendingSpaceRestores).distinctBy { it.spaceId }.sortedBy { it.spaceId }
+
 /** The contact list as it is now, and a fingerprint that only changes with what is worth an upload. */
 internal fun PersistedBetaBundle.directorySnapshot(): Pair<RecoveryDirectoryPayload, String> {
     val app = appState
@@ -55,7 +61,7 @@ internal fun PersistedBetaBundle.directorySnapshot(): Pair<RecoveryDirectoryPayl
             originOperatorUrl = meta?.originOperatorUrl.orEmpty(),
             isOwner = meta?.isOwner == true,
             archived = chat.isReadOnlyArchive,
-            createdAtMs = chat.messages.firstOrNull()?.createdAtMs ?: now,
+            createdAtMs = chat.messages.firstOrNull()?.createdAtMs ?: if (chat.isGroup) 0L else now,
             isGroup = chat.isGroup,
             memberNames = if (chat.isGroup) chat.memberNames else emptyList(),
         )
@@ -68,12 +74,16 @@ internal fun PersistedBetaBundle.directorySnapshot(): Pair<RecoveryDirectoryPayl
         relayUrls = app.relayUrls,
         contacts = contacts,
         messageBackupEnabled = app.messageBackupEnabled,
-        // Keep Spaces that are still waiting to be rejoined, or this upload would erase them.
-        spaces = (app.spaces.map { RecoverySpaceEntry(it.id, it.activeHubUrl) } + pendingSpaceRestores)
-            .distinctBy { it.spaceId }.sortedBy { it.spaceId }.take(MAX_RECOVERY_SPACES),
+        spaces = spacesToRestore().let { spaces ->
+            var bytes = 0
+            spaces.takeWhile { entry ->
+                bytes += entry.spaceId.length + entry.hubUrl.length + 30
+                bytes <= MAX_SPACES_BYTES
+            }
+        },
         usernameKeyPrivHex = sealedIntroPrivHex,
         usernameKeyPubHex = sealedIntroPubHex,
-        knownSpaceHubs = knownSpaceHubs.takeLast(MAX_RECOVERY_SPACES),
+        knownSpaceHubs = knownSpaceHubs.takeLast(MAX_RECOVERY_HUBS),
     )
     // The time of a chat is that of the oldest message still in the state, so it moves with every new message.
     val stable = payload.copy(updatedAtMs = 0L, contacts = contacts.map { it.copy(createdAtMs = 0L) })
@@ -157,7 +167,10 @@ internal class DirectorySync(private val app: DirectoryPhone, private val dirKey
             app.commitBundle(
                 app.bundle.copy(
                     directoryRevision = revision,
-                    appState = app.bundle.appState.copy(chatsNotInBackup = snapshot.contacts.size - pages.sumOf { it.contacts.size }),
+                    appState = app.bundle.appState.copy(
+                        chatsNotInBackup = snapshot.contacts.size - pages.sumOf { it.contacts.size },
+                        spacesNotInBackup = app.bundle.spacesToRestore().size - snapshot.spaces.size,
+                    ),
                 ),
             )
             for ((server, before) in stored) atServer(server) {

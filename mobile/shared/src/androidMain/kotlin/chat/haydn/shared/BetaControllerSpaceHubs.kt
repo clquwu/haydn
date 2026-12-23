@@ -4,6 +4,8 @@ import java.io.IOException
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -18,10 +20,12 @@ internal class SpaceHubUpkeep {
     val nextCleanUpAtMs = AtomicLong()
     /** The regular copies must not work with a list of hubs that is just changing. */
     val lock = Mutex()
-    /** Only used under the transaction lock. */
-    var unconfirmedPost: UnconfirmedPost? = null
     /** The Space and channel that the user opened last. */
     @Volatile var opening: Pair<String, String>? = null
+    /** Which hubs didn't answer a moment ago. */
+    val outages = ServerOutages()
+    /** Spaces whose hub just left a request without an answer, while their open channel may still wait for it. */
+    val unanswered = MutableSharedFlow<String>(extraBufferCapacity = 16, onBufferOverflow = BufferOverflow.DROP_OLDEST)
 }
 
 private const val CLEAN_UP_EVERY_MS = 30 * 60_000L

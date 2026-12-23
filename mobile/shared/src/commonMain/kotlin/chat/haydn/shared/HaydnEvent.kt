@@ -247,6 +247,8 @@ sealed class EventKind {
     data class Text(
         val body: String,
         @SerialName("reply_to") val replyToHex: String? = null,
+        /** In a group, the account that sent the message, because two members can use the same ID. */
+        @SerialName("reply_to_sender") val replyToSender: String? = null,
     ) : EventKind()
 
     @Serializable
@@ -258,6 +260,8 @@ sealed class EventKind {
     data class Reaction(
         @SerialName("target_id") val targetIdHex: String,
         val emoji: String? = null,
+        /** The same as [Text.replyToSender]. */
+        @SerialName("target_sender") val targetSender: String? = null,
     ) : EventKind()
 
     @Serializable

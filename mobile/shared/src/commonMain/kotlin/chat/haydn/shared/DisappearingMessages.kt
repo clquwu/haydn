@@ -46,11 +46,14 @@ internal fun List<BetaMessage>.withoutExpired(nowMs: Long): List<BetaMessage>? {
 
 internal fun BetaConversation.withoutExpired(nowMs: Long): BetaConversation? {
     val left = messages.withoutExpired(nowMs) ?: return null
-    val expired = messages.filter { it.isExpired(nowMs) }.mapTo(HashSet()) { it.eventIdHex }
-    val unread = unreadIds.filterNot { it in expired }
-    return copy(
-        messages = left,
-        unreadIds = unread,
-        unreadCount = (unreadCount - (unreadIds.size - unread.size)).coerceIn(0, left.count { !it.fromMe }),
-    )
+    // An older version only kept the number. Of those it isn't known which ones are left.
+    val unnamed = (unreadCount - unreadIds.size).coerceIn(0, left.count { !it.fromMe })
+    return copy(messages = left, unreadCount = unreadIds.size + unnamed)
+        .withoutUnread(messages.filter { it.isExpired(nowMs) }.mapTo(HashSet()) { it.eventIdHex })
+}
+
+/** [gone] may also be in an older page of the chat. */
+internal fun BetaConversation.withoutUnread(gone: Set<String>): BetaConversation {
+    val unread = unreadIds.filterNot { it in gone }
+    return if (unread.size == unreadIds.size) this else copy(unreadIds = unread, unreadCount = unreadCount - (unreadIds.size - unread.size))
 }

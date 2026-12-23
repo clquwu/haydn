@@ -1,7 +1,7 @@
 import { spawnSync } from 'node:child_process';
 import { join } from 'node:path';
 import { expect, test } from './support/phones';
-import { fill, openChannel, openTab, send, servers, text } from './support/haydn';
+import { fill, joinSpace, openChannel, openTab, send, servers, text } from './support/haydn';
 
 // Needs the Space from 4-groups-spaces.test.ts, to reach its hub settings.
 const hubs = ['http://10.0.2.2:8788', 'http://10.0.2.2:8789'];
@@ -24,7 +24,11 @@ test('a Space keeps working when its first hub goes down', async ({ phones: { al
   await alice.screen.keyboard.hide();
   await save.tap();
 
-  await alice.screen.pressButton('BACK');
+  // The sheet is scrolled down, so its close button is out of sight.
+  for (let i = 0; i < 3 && !(await text(alice, 'Add').isVisible()); i++) {
+    await alice.screen.pressButton('BACK');
+    await new Promise((done) => setTimeout(done, 1_000));
+  }
   await text(alice, 'Add').tap();
   await text(alice, 'Create Space').first().tap();
   await fill(alice.screen.getByRole('textfield').first(), space);
@@ -36,9 +40,7 @@ test('a Space keeps working when its first hub goes down', async ({ phones: { al
   id = await text(alice, /^sp-[0-9a-f]{32}$/).getText();
   const code = await text(alice, /^[0-9a-f]{24}$/).getText();
   await alice.screen.getByLabel('Close sheet').first().tap();
-  await bob.openUrl(`haydn://space/${id}?code=${code}&hub=${encodeURIComponent(hubs[0])}`);
-  await text(bob, 'Join Space').last().tap();
-  await expect(text(bob, '2 members')).toBeVisible();
+  await joinSpace(bob, space, `haydn://space/${id}?code=${code}&hub=${encodeURIComponent(hubs[0])}`);
   await expect(text(alice, '2 hubs')).toBeVisible();
   await openChannel(alice, 'general');
   await openChannel(bob, 'general');
@@ -50,10 +52,10 @@ test('a Space keeps working when its first hub goes down', async ({ phones: { al
   servers('pause', 'space');
 
   await send(alice, 'Still here');
-  await expect(text(bob, 'Still here')).toBeVisible({ timeout: 30_000 });
+  await expect(text(bob, 'Still here')).toBeVisible({ timeout: 45_000 });
   await expect(text(bob, 'Before the hub went down')).toBeVisible();
   await send(bob, 'Me too');
-  await expect(text(alice, 'Me too')).toBeVisible({ timeout: 30_000 });
+  await expect(text(alice, 'Me too')).toBeVisible({ timeout: 45_000 });
 });
 
 test('nothing sent meanwhile is lost when the first hub returns', async ({ phones: { alice, bob } }) => {

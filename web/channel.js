@@ -61,9 +61,14 @@ async function startSdk() {
   const { connectCoppiceWorker } = await import('./vendor/coppice/connect.mjs');
   const worker = new Worker(new URL('./vendor/coppice/worker.mjs', import.meta.url), { type: 'module' });
   const sdk = connectCoppiceWorker(worker);
-  // Linking makes no SDK network calls, but the worker requires a route. `.invalid` never resolves.
-  await sdk.start({ wasmUrl: new URL('./vendor/coppice/coppice-client.wasm', import.meta.url).href,
-    routes: { servers: { ['11'.repeat(32)]: 'https://unused.invalid' } } });
+  try {
+    // Linking makes no SDK network calls, but the worker requires a route. `.invalid` never resolves.
+    await sdk.start({ wasmUrl: new URL('./vendor/coppice/coppice-client.wasm', import.meta.url).href,
+      routes: { servers: { ['11'.repeat(32)]: 'https://unused.invalid' } } });
+  } catch (error) {
+    worker.terminate();
+    throw error;
+  }
   return { sdk, stop: async () => { await sdk.stop().catch(() => {}); worker.terminate(); } };
 }
 
@@ -226,6 +231,7 @@ export class PhoneChannel {
 
   async run() {
     let failures = 0;
+    const started = Date.now();
     while (!this.stopped) {
       try {
         const now = Date.now();
@@ -234,7 +240,7 @@ export class PhoneChannel {
           this.checked = now;
           if (await wasRemoved(this.link).catch(() => false)) return this.onRemoved();
         }
-        if (!this.epoch || (!this.heard && now - this.asked > 30_000)) await this.hello();
+        if (!this.epoch) await this.hello();
         else if (now - this.asked > 10_000) { this.asked = now; await this.post('ping'); }
         const response = await request(`${this.link.relay}/v1/companion/browser?after=${this.link.cursor}`, 20_000, { headers: this.headers() });
         if (!response.ok) throw new Error('unavailable');
@@ -252,7 +258,7 @@ export class PhoneChannel {
           this.onUpdate(update);
         }
         // Give the phone a moment to answer at the start before saying it can't be reached.
-        if (!this.stopped && (this.heard || Date.now() - this.asked > 10_000)) this.onPhone(Date.now() - this.heard < 30_000);
+        if (!this.stopped && (this.heard || Date.now() - started > 10_000)) this.onPhone(Date.now() - this.heard < 30_000);
         failures = 0;
       } catch {
         failures++;
@@ -307,7 +313,8 @@ export async function saveWaiting(link, messages) {
 
 export async function loadWaiting(link) {
   const sealed = await transact('readonly', (store) => store.get('waiting'));
-  return sealed ? open(link.storage, WAITING, sealed) : [];
+  // What this key can't open is lost. Failing here every time would keep new messages from being saved.
+  return sealed ? open(link.storage, WAITING, sealed).catch(() => []) : [];
 }
 
 const deleteDatabase = (name) => new Promise((resolve) => {
@@ -315,10 +322,9 @@ const deleteDatabase = (name) => new Promise((resolve) => {
   request.onsuccess = request.onerror = request.onblocked = resolve;
 });
 
-/** Deletes the link, the messages waiting for the phone and this browser's device key. */
+/** Deletes the link, the messages waiting for the phone and this browser's device key. Fails if the link is still there. */
 export async function eraseLink() {
   await transact('readwrite', (store) => store.clear());
   await Promise.all(['coppice-keyring', 'coppice-keyring-approvals'].map(deleteDatabase));
-  const root = await navigator.storage.getDirectory();
-  await root.removeEntry('coppice', { recursive: true }).catch(() => {});
+  await navigator.storage.getDirectory().then((root) => root.removeEntry('coppice', { recursive: true })).catch(() => {});
 }

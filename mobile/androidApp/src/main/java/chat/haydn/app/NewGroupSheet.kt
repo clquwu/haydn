@@ -21,6 +21,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 import chat.haydn.shared.BetaConversation
 import chat.haydn.shared.BetaTrustStatus
+import chat.haydn.shared.DisplayNamePolicy
 import chat.haydn.shared.HaydnAppState
 
 internal fun HaydnAppState.groupContacts(): List<BetaConversation> = conversations.filter {
@@ -29,7 +30,7 @@ internal fun HaydnAppState.groupContacts(): List<BetaConversation> = conversatio
 }.distinctBy { it.peerAccountIdHex }.sortedBy { it.title.lowercase() }
 
 internal fun canCreateGroup(title: String, selectedCount: Int) =
-    title.trim().length in 1..64 && selectedCount in 1..7
+    title.isNotBlank() && DisplayNamePolicy.fits(title.trim()) && selectedCount in 1..7
 
 @Composable
 internal fun NewGroupSheet(
@@ -45,8 +46,8 @@ internal fun NewGroupSheet(
     EditorSheet("New group", busy, onDismiss) {
         SheetTextField(
             state = name, label = "Group name", singleLine = true, enabled = !busy,
-            isError = title.length > 64,
-            supportingText = { Text("${title.length} of 64 characters") },
+            isError = !DisplayNamePolicy.fits(title),
+            supportingText = { Text(if (DisplayNamePolicy.fits(title)) "Shown to everyone in the group" else "This name is too long. Try a shorter one.") },
         )
         val ids = GroupContactPicker(state, busy)
         InlineFeedback(progress ?: error, isError = !busy, loading = busy)

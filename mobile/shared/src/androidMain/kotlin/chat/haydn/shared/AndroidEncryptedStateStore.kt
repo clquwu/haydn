@@ -312,7 +312,7 @@ data class PersistedBetaBundle(
     val archiveManifestSlotIdHex: String = "",
     val archiveManifestRevision: Long = 0L,
     val archivedChunkRefs: List<ArchiveChunkRef> = emptyList(),
-    /** Messages in the backup, or once in it, that are still in the state or in a page that wasn't backed up yet. */
+    /** Messages in the backup, or once in it, that are still in the state or in a page that wasn't backed up yet. See [backupId]. */
     val archivedMessageEventIds: List<String> = emptyList(),
     /** Up to which SDK message each chat's history was backed up. The newest ones come from the state. */
     val historyInBackup: Map<String, Long> = emptyMap(),
@@ -320,6 +320,12 @@ data class PersistedBetaBundle(
     val partlySentInBackup: Set<String> = emptySet(),
     /** Messages the user hid that are still in the backup, with their times. The next backup leaves them out. */
     val hiddenInBackup: Map<String, Long> = emptyMap(),
+    /** By chat, up to when messages had to leave the full backup. [EVERY_CHAT] counts for all of them. */
+    val backupKeepsSince: Map<String, Long> = emptyMap(),
+    /** The chat that fills more than half of a chunk, by chunk. Not known for chunks from an older version. */
+    val backupChunkChats: Map<String, String> = emptyMap(),
+    /** The list that a restore found, if nothing was missing in it. An older one on another server may still have what was hidden since. */
+    val restoredBackupRevision: Long = 0L,
     /** Every hub that was ever used, because an account that is deleted has to be deleted there too. */
     val knownSpaceHubs: List<String> = emptyList(),
     /** Which server has what of the message backup, by address. */
@@ -348,6 +354,7 @@ data class PersistedBetaBundle(
     val linkedDeviceLabels: Map<String, String> = emptyMap(),
     /** Spaces from the recovery directory that this phone has not rejoined yet. */
     val pendingSpaceRestores: List<RecoverySpaceEntry> = emptyList(),
+    val unconfirmedPosts: List<UnconfirmedPost> = emptyList(),
     /** Private channels to linked browsers, by device ID. */
     val browserLinks: Map<String, BrowserLink> = emptyMap(),
     /** SDK message rows to delete, per Coppice chat: row ID to deadline. */
@@ -795,7 +802,7 @@ class AndroidEncryptedStateStore(context: Context) {
             // Clean up any abandoned uncommitted generation files from interrupted saves
             pruneOldGenerationFiles(keepName = keepFileName)
             historyPages.deleteAllExcept(decoded.historyFiles)
-            decoded
+            decoded.withCleanNames()
         } finally {
             key.fill(0)
             plain?.fill(0)
@@ -837,39 +844,15 @@ class AndroidEncryptedStateStore(context: Context) {
         } else {
             lastCommittedGeneration + 1L
         }
-        // Audit R8-M25: bound in-bundle message projection per chat (500 recent + any active pending/quarantined items)
-        // so bundle serialization/encryption stays O(bounded) while canonical history remains in native Coppice SQLite!
-        // Chats without such history move their older messages to pages of their own.
-        val history = bundle.localHistory.toMutableMap()
-        val compactedConvos = bundle.appState.conversations.map { chat ->
-            if (chat.messages.size <= 500) chat
-            else if (chat.id !in bundle.conversationMeta) {
-                val split = splitForHistory(chat.messages)
-                if (split.pages.isNotEmpty()) {
-                    val pageKey = getOrCreateKey()
-                    try {
-                        val before = history[chat.id] ?: LocalHistory()
-                        val pages = split.pages.map { pageOf(historyPages.write(pageKey, chat.id, it), it) }
-                        history[chat.id] = before.copy(pages = (before.pages + pages).sortedBy { it.newestAtMs })
-                    } finally {
-                        pageKey.fill(0)
-                    }
-                    fsyncDir()
-                }
-                chat.copy(messages = split.kept)
-            } else {
-                val keepActive = chat.messages.filter { it.isUnderway }
-                val activeIds = keepActive.map { it.eventIdHex }.toSet()
-                val tail = chat.messages.filterNot { it.eventIdHex in activeIds }.takeLast(500)
-                val merged = (tail + keepActive).sortedBy { it.createdAtMs }
-                chat.copy(messages = merged)
+        var pageKey: ByteArray? = null
+        val nextBundle = try {
+            bundle.copy(generation = nextGen).withOlderMessagesInPages { chat, messages ->
+                historyPages.write(pageKey ?: getOrCreateKey().also { pageKey = it }, chat, messages)
             }
+        } finally {
+            pageKey?.fill(0)
         }
-        val nextBundle = bundle.copy(
-            generation = nextGen,
-            appState = bundle.appState.copy(conversations = compactedConvos),
-            localHistory = history,
-        )
+        if (pageKey != null) fsyncDir()
         val key = getOrCreateKey()
         var plain: ByteArray? = null
         val suffix = PlatformCrypto.randomBytes(8).toHexLower()

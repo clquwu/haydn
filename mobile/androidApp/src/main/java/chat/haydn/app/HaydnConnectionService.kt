@@ -34,6 +34,7 @@ import chat.haydn.shared.SyncPollingPolicy
 import chat.haydn.shared.NetworkWatch
 import chat.haydn.shared.WakeChannels
 import chat.haydn.shared.WakeWatch
+import chat.haydn.shared.checkIfOtherHungUp
 import chat.haydn.shared.checkWake
 import chat.haydn.shared.wakeChannels
 import kotlinx.coroutines.CancellationException
@@ -70,6 +71,11 @@ class HaydnConnectionService : Service() {
     /** A call that rings while the phone is locked. Who is calling can only be read once it is unlocked. */
     private val lockedCall = MutableStateFlow(false)
     private var silencedAtMs = 0L
+
+    /** As of the last check. The phone can lock a while after its screen went off, and nothing tells the app. */
+    private val deviceLocked = MutableStateFlow(false)
+    /** Locked, and there are no chats that could wake it. */
+    private val nothingToCheck = MutableStateFlow(false)
 
     /** Locking and unlocking the phone changes how to check, so neither waits for the next turn. */
     private val lockChanges = MutableStateFlow(0)
@@ -134,7 +140,9 @@ class HaydnConnectionService : Service() {
         }
         scope.launch {
             // Locking the phone hides the name in a notification that is already there.
-            combine(controller.activeCall, appInFront, lockedCall, lockChanges) { call, front, locked, change -> Triple(call, front, locked) to change }
+            combine(controller.activeCall, appInFront, lockedCall, lockChanges, deviceLocked) { call, front, locked, change, device ->
+                Triple(call, front, locked) to (change to device)
+            }
                 .distinctUntilChanged().collect { (now, _) -> show(now.first, now.second, now.third) }
         }
         scope.launch { appInFront.collect { if (it) lockedCall.value = false } }
@@ -181,8 +189,8 @@ class HaydnConnectionService : Service() {
         val lock = getSystemService(PowerManager::class.java).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "haydn:connection")
         wakeLock = lock
         scope.launch {
-            combine(controller.activeCall, lockedCall, appInFront, NetworkWatch.online) { call, ringing, front, online ->
-                SyncPollingPolicy.keepsPhoneAwake(call.phase.ongoing || ringing, front, online)
+            combine(controller.activeCall, lockedCall, appInFront, NetworkWatch.online, nothingToCheck) { call, ringing, front, online, nothing ->
+                SyncPollingPolicy.keepsPhoneAwake(call.phase.ongoing || ringing, front, online, nothing)
             }.collect { if (it && !lock.isHeld) lock.acquire() else if (!it && lock.isHeld) lock.release() }
         }
         withContext(Dispatchers.Default) { keepChecking(controller) }
@@ -202,8 +210,12 @@ class HaydnConnectionService : Service() {
             }
             val lockChange = lockChanges.value
             val returns = NetworkWatch.returns.value
+            val locked = keyguard.isDeviceLocked
+            deviceLocked.value = locked
+            nothingToCheck.value = locked && channels.isEmpty()
             val reached = try {
-                if (keyguard.isDeviceLocked) {
+                if (locked) {
+                    controller.checkIfOtherHungUp()
                     checkWhileLocked(controller, channels, watch, upToDateAtMs)
                 } else {
                     lockedCall.value = false
@@ -221,7 +233,7 @@ class HaydnConnectionService : Service() {
             }
             offline = if (reached) 0 else offline + 1
             val phase = controller.activeCall.value.phase
-            val wait = SyncPollingPolicy.backgroundDelayMs(phase.ongoing || lockedCall.value, offline)
+            val wait = SyncPollingPolicy.backgroundDelayMs(phase.ongoing || lockedCall.value, offline, nothingToCheck.value)
             withTimeoutOrNull(wait) {
                 merge(
                     controller.activeCall.filter { it.phase.ongoing && it.phase != phase },
@@ -269,7 +281,7 @@ class HaydnConnectionService : Service() {
             // The app shows its own call screen.
             !ongoing || appInFront -> quiet(if (ongoing) "Call in progress" else "Connected")
             call.phase == CallPhase.INCOMING_RINGING -> ringing(call, name, locked)
-            else -> inCall(call, name)
+            else -> inCall(call, name, keyguard.isDeviceLocked)
         }
         val id = if (ongoing && !appInFront) CALL_NOTIFICATION else CONNECTED_NOTIFICATION
         val base = if (Build.VERSION.SDK_INT >= 34) ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE else 0
@@ -309,9 +321,10 @@ class HaydnConnectionService : Service() {
         return builder.build()
     }
 
-    private fun inCall(call: ActiveCallState, name: String): Notification =
+    private fun inCall(call: ActiveCallState, name: String, deviceLocked: Boolean): Notification =
         callBuilder(HaydnAlerts.CONNECTED_CHANNEL)
-            .setContentText("Call in progress")
+            // Until both phones are connected, this one has to read messages, and it can't while it is locked.
+            .setContentText(if (deviceLocked && call.phase != CallPhase.ACTIVE) "Unlock your phone to connect the call" else "Call in progress")
             .setStyle(NotificationCompat.CallStyle.forOngoingCall(person(name), hangUp(call)))
             .build()
 
@@ -379,12 +392,10 @@ class HaydnConnectionService : Service() {
         /** True while the app is open, unlocked and checking for messages itself. */
         internal val appInFront = MutableStateFlow(false)
 
-        /** Android can refuse this while the app is closed. The 15-minute check then tries again. */
-        fun start(context: Context) {
-            runCatching {
-                ContextCompat.startForegroundService(context, Intent(context, HaydnConnectionService::class.java))
-            }
-        }
+        /** Android can refuse this while the app is closed. Then it returns false, and the 15-minute check tries again. */
+        fun start(context: Context): Boolean = runCatching {
+            ContextCompat.startForegroundService(context, Intent(context, HaydnConnectionService::class.java))
+        }.isSuccess
 
         /** The call to answer if [intent] is this app's own Answer button. Empty if it was still locked away. */
         fun answeredCall(intent: Intent?): String? = intent

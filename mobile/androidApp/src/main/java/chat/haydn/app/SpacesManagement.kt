@@ -39,7 +39,7 @@ internal fun SpaceManagement(
     }
     ExpandableRow("Quilibrium anchor", Icons.Rounded.Verified) {
         key(space.id, manifest.manifestRevision) {
-            SpaceAnchor(space, controller, action, access.admin)
+            SpaceAnchor(space, controller, action, admin = space.isAdmin(me))
         }
     }
     if (access.admin) {

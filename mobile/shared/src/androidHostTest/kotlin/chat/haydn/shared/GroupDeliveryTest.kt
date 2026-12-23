@@ -166,4 +166,17 @@ class GroupDeliveryTest {
         val drafts = mapOf("c" to listOf(draft("uploaded", 5), draft("quarantined", 5), draft("queued", 5), draft("uploaded", 50), draft("uploaded", null)))
         assertEquals(listOf("", "", "text", "text", "text"), drafts.withoutExpiredText(10).getValue("c").map { it.eventBytesB64 })
     }
+
+    @Test
+    fun onlySavingDecidesWhetherAMessageCountsAsSent() = runBlocking {
+        var delivered = 0
+        saveThenDeliver("m", {}) { delivered++; error("The server doesn't answer") }
+        assertEquals(1, delivered)
+        val uncertain = assertFailsWith<UncertainAdmissionException> {
+            saveThenDeliver("m", { throw UncertainWitnessCommitException("Maybe saved") }) { delivered++ }
+        }
+        assertEquals("m", uncertain.eventIdHex, "so the app looks for it instead of offering to send it again")
+        assertFailsWith<IllegalArgumentException> { saveThenDeliver("m", { throw IllegalArgumentException("Full") }) { delivered++ } }
+        assertEquals(1, delivered)
+    }
 }

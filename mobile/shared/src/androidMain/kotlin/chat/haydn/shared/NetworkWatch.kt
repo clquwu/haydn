@@ -6,6 +6,7 @@ import android.net.Network
 import java.net.HttpURLConnection
 import java.util.Collections
 import java.util.WeakHashMap
+import java.util.concurrent.Executor
 import java.util.concurrent.Executors
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -42,14 +43,15 @@ object NetworkWatch {
 
                 override fun onLost(network: Network) {
                     onlineFlow.value = false
-                    closer.execute(::endAll)
+                    endAll(closer)
                 }
             })
         }
     }
 
-    internal fun endAll() {
+    /** Only those open right now. By the time [closer] gets to them, new ones may use another network. */
+    internal fun endAll(closer: Executor) {
         val waiting = synchronized(open) { open.toList().also { open.clear() } }
-        waiting.forEach { runCatching { it.disconnect() } }
+        closer.execute { waiting.forEach { runCatching { it.disconnect() } } }
     }
 }

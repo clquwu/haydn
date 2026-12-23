@@ -4,7 +4,12 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 
 /** What a message backup did. [serversNotReached] don't have it as it is now. */
-data class MessageBackupResult(val newMessages: Int, val serversNotReached: Int = 0)
+data class MessageBackupResult(
+    val newMessages: Int,
+    val serversNotReached: Int = 0,
+    /** Some older messages on this phone couldn't be read. */
+    val unreadHistory: Boolean = false,
+)
 
 /**
  * Shared KMP controller interface for all Haydn Beta user actions:

@@ -7,8 +7,12 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.cancelChildren
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -48,6 +52,17 @@ internal class VoiceOffers(
     }
 
     fun clear() = running.clear()
+}
+
+/** The hub doesn't let this account into a voice channel. Trying again right away doesn't help. */
+internal class VoiceRefused(val why: String) : IOException(why)
+
+/** Ends [stream] if nobody [isIn] a while after it asked: a hub doesn't always answer somebody it keeps out. */
+internal suspend fun whileLetIn(
+    isIn: () -> Boolean, afterMs: Long = 20_000L, stream: suspend (asked: () -> Unit) -> Unit,
+) = coroutineScope {
+    stream { launch { delay(afterMs); if (!isIn()) throw VoiceRefused(VOICE_NOT_LET_IN) } }
+    coroutineContext.cancelChildren()
 }
 
 /**
@@ -214,6 +229,8 @@ internal class SpaceVoiceController(
         require(me.isNotBlank()) { "Finish account setup before joining voice." }
 
         val turnServers = runCatching { turnCredsProvider() }.getOrDefault(emptyList())
+        // The person may have left the screen meanwhile.
+        currentCoroutineContext().ensureActive()
         // Audit H-K2: revalidate `hideIpProvider()` AFTER suspending TURN fetch so mid-join privacy toggle fails closed!
         val hideIp = hideIpProvider()
         val iceMode = if (hideIp) {
@@ -259,6 +276,7 @@ internal class SpaceVoiceController(
         sessionJob = scope.launch {
             var backoffMs = 1_000L
             val answering = ConcurrentHashMap.newKeySet<String>()
+            var wasIn = false
             while (sessionGen.get() == gen) {
                 try {
                     // Revalidate IP-hiding policy on every reconnect attempt!
@@ -272,7 +290,7 @@ internal class SpaceVoiceController(
                     val token = tokenProvider(cleanHub, me)
                     if (sessionGen.get() != gen) break
                     var admitted = false
-                    SpaceWebSocketClient(socks5ProxyAddress = socks5Provider()).streamSession(
+                    whileLetIn(isIn = { sawSelfInRoom }) { asked -> SpaceWebSocketClient(socks5ProxyAddress = socks5Provider()).streamSession(
                         hubUrl = cleanHub,
                         sessionToken = token,
                         spaceId = spaceId,
@@ -290,6 +308,11 @@ internal class SpaceVoiceController(
                                 .put("muted", synchronized(stateLock) { _activeVoice.value?.muted } != false)
                                 .toString()
                             cmds.trySend(joinCmd)
+                            asked()
+                        },
+                        onRefused = { error ->
+                            if (error == "voice_room_full" && !sawSelfInRoom) throw VoiceRefused(VOICE_ROOM_FULL)
+                            if (error == "voice_denied" && !sawSelfInRoom) throw VoiceRefused(VOICE_NOT_LET_IN)
                         },
                         onAuthRejected = {
                             onAuthRejected(cleanHub)
@@ -308,7 +331,10 @@ internal class SpaceVoiceController(
 
                             // Audit H-K2: apply forced mute & teardown IMMEDIATELY BEFORE any suspending work!
                             val wasInRoom = sawSelfInRoom
-                            if (myEntry != null) sawSelfInRoom = true
+                            if (myEntry != null) {
+                                sawSelfInRoom = true
+                                wasIn = true
+                            }
                             val evictedAfterJoin = wasInRoom && myEntry == null
                             val nextRole = when {
                                 myEntry != null -> myEntry.role
@@ -327,6 +353,10 @@ internal class SpaceVoiceController(
                                     shouldTeardown = true
                                 }
                                 sfuActive = cur.sfuMode
+                                // The connections of a speaker before this one took the choice with them.
+                                if (cur.myRole == VoiceStageRole.LISTENER && nextRole == VoiceStageRole.SPEAKER && !sfuActive) {
+                                    rtc.setSpeaker(cur.speakerOn)
+                                }
                                 val nextMuted = if (mustForceMute || sfuActive) true else cur.muted
                                 cur.copy(
                                     muted = nextMuted,
@@ -458,10 +488,16 @@ internal class SpaceVoiceController(
                                 }
                             }
                         },
-                    )
+                    ) }
                 } catch (ce: CancellationException) {
                     throw ce
-                } catch (_: Throwable) {
+                } catch (e: Throwable) {
+                    // In a room that this phone was in, a missing answer can just be the network.
+                    if (e is VoiceRefused && (!wasIn || e.why == VOICE_ROOM_FULL) && sessionGen.get() == gen) {
+                        teardownMeshMedia()
+                        updateVoiceState { it.copy(muted = true, myRole = VoiceStageRole.LISTENER, transportLive = false, statusLabel = e.why) }
+                        break
+                    }
                     if (sessionGen.get() == gen) {
                         updateVoiceState {
                             it.copy(

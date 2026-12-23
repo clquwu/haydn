@@ -8,6 +8,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -51,8 +53,12 @@ private class SyncRound(
  */
 internal suspend fun AndroidHaydnBetaController.syncNowInternal(): Result<Unit> = syncMutex.withLock {
     if (state.value.accountDeletion != null) return@withLock Result.success(Unit)
-    val news = askWhatChanged()
-    val sync = serializedTx { runCatching { beginSync(news) } }.getOrElse { return@withLock Result.failure(it) }
+    checkIfOtherHungUp()
+    val (news, mail) = coroutineScope {
+        val mail = async { runCatching { readLinkedBrowsers() }.getOrDefault(emptyMap()) }
+        askWhatChanged() to mail.await()
+    }
+    val sync = serializedTx { runCatching { beginSync(news, mail) } }.getOrElse { return@withLock Result.failure(it) }
         ?: return@withLock Result.success(Unit)
     for (groupId in sync.only ?: serializedTx { bundle.conversationMeta.keys.toList() }) {
         serializedTx {
@@ -72,7 +78,7 @@ internal suspend fun AndroidHaydnBetaController.syncNowInternal(): Result<Unit> 
 }
 
 /** Everything about the account itself. Null when that was all there was to do. */
-private suspend fun AndroidHaydnBetaController.beginSync(news: News?): SyncRound? {
+private suspend fun AndroidHaydnBetaController.beginSync(news: News?, mail: Map<String, BrowserMail>): SyncRound? {
     // A save was cut off, for example by locking the phone. Only the disk knows whether it went through.
     if (stateStore.needsReload) {
         bundle = syncHandleDiscoveryFields(reopenExistingAccountStatus(stateStore.load()))
@@ -88,7 +94,7 @@ private suspend fun AndroidHaydnBetaController.beginSync(news: News?): SyncRound
     }
     // First, so messages also disappear on time while offline.
     runCatching { purgeExpiredMessagesLocked(PlatformCrypto.nowEpochMillis()) }
-    serveLinkedBrowsersLocked()
+    serveLinkedBrowsersLocked(mail)
 
     val chats = news?.let { chatsWithNews(it) }
     if (chats != null) {
@@ -806,7 +812,7 @@ private suspend fun AndroidHaydnBetaController.checkInviteRequests(
         val record = VerifiedIntroductionRecord(
             token = req.token,
             senderAccount = opened.senderAccount,
-            senderDisplayName = decodedSenderName,
+            senderDisplayName = DisplayNamePolicy.clean(decodedSenderName) ?: NEW_CONTACT,
             introText = decodedIntroText,
             receiptHex = opened.receiptHex,
             offerSha256 = offerMeta.offerSha256,
@@ -918,7 +924,7 @@ private suspend fun AndroidHaydnBetaController.checkHandleRequests(
                                     sealedJson = hreq.sealedRequestJson,
                                 )
                                 resolvedHreq = hreq.copy(
-                                    senderDisplayName = openedPayload.displayName.ifBlank { "Contact" },
+                                    senderDisplayName = openedPayload.displayName,
                                     introText = openedPayload.introText,
                                 )
                                 true
@@ -938,7 +944,9 @@ private suspend fun AndroidHaydnBetaController.checkHandleRequests(
                 false
             }
             when (verifyOutcome) {
-                true -> freshlyVerified += resolvedHreq
+                true -> freshlyVerified += resolvedHreq.copy(
+                    senderDisplayName = DisplayNamePolicy.clean(resolvedHreq.senderDisplayName) ?: NEW_CONTACT,
+                )
                 null -> {
                     syncIssues += "verifying a username request"
                     prevVerifiedHandleByKey[hk]?.let { freshlyVerified += it }

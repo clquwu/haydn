@@ -13,6 +13,13 @@ internal fun AndroidHaydnBetaController.missedCallNotice(eventIdHex: String, vid
     isNotice = true,
 )
 
+/** [call] rang here and nobody answered. */
+internal fun AndroidHaydnBetaController.noteMissedCall(call: ActiveCallState) {
+    val notice = missedCallNotice(PlatformCrypto.randomBytes(16).toHexLower(), call.videoEnabled, PlatformCrypto.nowEpochMillis())
+    // The phone may have locked while it rang. Nothing can be saved until it is unlocked.
+    runCatching { addIncomingMessage(call.conversationId, notice) }.onFailure { unsavedMissedCalls += call.conversationId to notice }
+}
+
 /** Adds something new from someone else to a chat, counts it as unread and queues its notification. */
 internal fun AndroidHaydnBetaController.addIncomingMessage(conversationId: String, message: BetaMessage) {
     val open = foregroundThreadConversationId == conversationId

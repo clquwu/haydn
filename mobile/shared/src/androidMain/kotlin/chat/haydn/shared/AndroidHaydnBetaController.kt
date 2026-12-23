@@ -36,6 +36,7 @@ import java.io.IOException
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.TimeZone
 
 /**
  * Hardened Android Beta messaging engine backed by pinned `coppice-client` JNI (`libcoppice_mobile.so`),
@@ -188,7 +189,10 @@ class AndroidHaydnBetaController(
     internal var bundle: PersistedBetaBundle = PersistedBetaBundle()
     /** Only touched inside [serializedTx]. The next sync saves them. */
     internal val unsavedMissedCalls = mutableListOf<Pair<String, BetaMessage>>()
+    internal val hangUps = HangUpWatch()
     internal val browserSessions = mutableMapOf<String, BrowserSession>()
+    internal val browserPolls = BrowserPolls(controllerScope)
+    internal val browserChats = BrowserChats()
     internal val _state = MutableStateFlow(HaydnAppState())
     override val state: StateFlow<HaydnAppState> = _state.asStateFlow()
 
@@ -412,6 +416,9 @@ class AndroidHaydnBetaController(
         convo: BetaConversation,
     ): Long {
         hydratedEarliestCursor[conversationId]?.let { return it }
+        bundle.localHistory[conversationId]?.let { return it.sdkUpTo }
+        // An earlier version may have left messages from any point only in the SDK.
+        if (convo.messages.size >= KEPT_IN_STATE) return meta.messageCursor
         val hiddenSet = meta.hiddenEventIds.toSet()
         val displayed = (hydratedOlderMessages[conversationId].orEmpty() + convo.messages)
             .filterNot { it.eventIdHex in hiddenSet }
@@ -450,7 +457,7 @@ class AndroidHaydnBetaController(
                 (filteredOlder + recentWithReactions).sortedBy { it.createdAtMs }
             }
             // Never show an expired message, even before the next sync deletes it.
-            val shown = chat.copy(messages = baseMsgs.withQuotes().withMissingNames(b.smallGroups[chat.id]), hasOlderMessages = hasOlder)
+            val shown = chat.copy(messages = baseMsgs.withQuotes(b.hiddenMessageIds(chat.id)).withMissingNames(b.smallGroups[chat.id]), hasOlderMessages = hasOlder)
             shown.withoutExpired(nowMs) ?: shown
         }
         return b.appState.copy(
@@ -615,11 +622,12 @@ class AndroidHaydnBetaController(
     internal fun bootstrapPath(groupIdHex: String, attempt: Int = 0): File =
         File(CoppiceStorage.directory(appContext, bootstrapNs(groupIdHex, attempt)), "bootstrap.lease")
 
-    internal fun formatTime(ms: Long): String =
-        SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(ms))
+    private val clockTime = LocalFormat("HH:mm")
+    private val date = LocalFormat("d MMM")
 
-    internal fun formatDate(ms: Long): String =
-        SimpleDateFormat("d MMM", Locale.getDefault()).format(Date(ms))
+    internal fun formatTime(ms: Long): String = clockTime.format(ms)
+
+    internal fun formatDate(ms: Long): String = date.format(ms)
 
     internal fun reconcileVaultBindings(target: PersistedBetaBundle): PersistedBetaBundle {
         val app = target.appState
@@ -1322,9 +1330,7 @@ class AndroidHaydnBetaController(
             if (actualSha != parsed.offerSha256Pin) {
                 error("Invite introduction-offer commitment mismatch. Refusing tampered preview.")
             }
-            val resolvedName = parsed.creatorDisplayName
-                ?: preview.creatorDisplayName.takeIf { it.isNotBlank() }
-                ?: "Haydn contact"
+            val resolvedName = DisplayNamePolicy.clean(parsed.creatorDisplayName ?: preview.creatorDisplayName) ?: "Haydn contact"
             preview.copy(creatorDisplayName = resolvedName)
         }
     }
@@ -1436,7 +1442,7 @@ class AndroidHaydnBetaController(
         // BEFORE network reservation so an interrupted HTTP response NEVER loses the receipt AND expired invites stop polling!
         val fallbackExpiry = PlatformCrypto.nowEpochMillis() + 24L * 3600_000L
         val resolvedExpiry = preview.expiresAtMs.takeIf { it > 0L } ?: fallbackExpiry
-        val resolvedCreatorName = runCatching { DisplayNamePolicy.requireValid(creatorName.ifBlank { preview.creatorDisplayName }) }.getOrDefault(NEW_CONTACT)
+        val resolvedCreatorName = DisplayNamePolicy.clean(creatorName.ifBlank { preview.creatorDisplayName }) ?: NEW_CONTACT
         val prePinned = PendingOutgoingInvite(
             token = token,
             creatorAccount = expectedCreatorAccount,
@@ -2153,7 +2159,11 @@ class AndroidHaydnBetaController(
             eventIdHex = eventId,
             createdAtMs = now,
             expiresAtMs = expiresAt,
-            kind = EventKind.Text(body = clean, replyToHex = replyToEventIdHex),
+            kind = EventKind.Text(
+                body = clean,
+                replyToHex = replyToEventIdHex?.let(::sentId),
+                replyToSender = replyToEventIdHex?.let { groupMessages(conversationId)?.senderOf(it) },
+            ),
         )
         if (conversationId in bundle.smallGroups) {
             val quoted = replyToEventIdHex?.let { tid ->
@@ -2211,7 +2221,7 @@ class AndroidHaydnBetaController(
             val event = HaydnEvent(
                 eventIdHex = PlatformCrypto.randomBytes(16).toHexLower(),
                 createdAtMs = PlatformCrypto.nowEpochMillis(),
-                kind = EventKind.Reaction(targetIdHex = targetEventIdHex, emoji = emoji),
+                kind = EventKind.Reaction(sentId(targetEventIdHex), emoji, groupMessages(conversationId)?.senderOf(targetEventIdHex)),
             )
             if (conversationId in bundle.smallGroups) {
                 val actorAccountId = bundle.appState.meAccountIdHex
@@ -3003,10 +3013,7 @@ class AndroidHaydnBetaController(
         val cur = synchronized(callSm) { callSm.state }
         webRtcEngine.endSession()
         if (reason == CALL_NOT_ANSWERED && cur.phase == CallPhase.INCOMING_RINGING) {
-            val notice = missedCallNotice(PlatformCrypto.randomBytes(16).toHexLower(), cur.videoEnabled, PlatformCrypto.nowEpochMillis())
-            // The phone may have locked while it rang. Nothing can be saved until it is unlocked.
-            runCatching { addIncomingMessage(cur.conversationId, notice) }
-                .onFailure { unsavedMissedCalls += cur.conversationId to notice }
+            noteMissedCall(cur)
         }
         if (cur.phase != CallPhase.IDLE && cur.callIdHex.isNotEmpty() && cur.conversationId.isNotEmpty()) {
             val endEvent = HaydnEvent(
@@ -3018,10 +3025,13 @@ class AndroidHaydnBetaController(
                 runCatching { sendGroupInnerEvent(cur.conversationId, endEvent, action = "call") }
             } else {
                 // Audit R3-H02 / M-01: gate CallEnd on statement freshness & egress fence (never transmit stale ciphertext!)
-                val authedMeta = runCatching { ensureConversationAuthorizedForSend(cur.conversationId) }.getOrNull()
-                if (authedMeta != null && authedMeta.enrollmentComplete && !authedMeta.egressFenced) {
-                    runCatching { enqueueAndTransmitControlEvent(authedMeta, endEvent) }
+                val told = runCatching {
+                    val authedMeta = ensureConversationAuthorizedForSend(cur.conversationId)
+                    if (authedMeta.enrollmentComplete && !authedMeta.egressFenced) enqueueAndTransmitControlEvent(authedMeta, endEvent)
                 }
+                // A locked phone can't send messages. This way the other one still hears that the call is over.
+                val meta = bundle.conversationMeta[cur.conversationId]
+                if (told.isFailure && meta != null && !isConversationFenced(cur.conversationId)) wakePeer(meta, endEvent.encode())
             }
         }
         groupCall.endCall()
@@ -3138,14 +3148,15 @@ class AndroidHaydnBetaController(
             val nextUnnotified = bundle.unnotifiedIncomingKeys.filterNot { it == "msg|$conversationId|$eventIdHex" }
             // Of older messages, nobody keeps track. If this one isn't in the backup, that costs one look at a chunk.
             val inState = updated.any { chat -> chat.id == conversationId && chat.messages.any { it.eventIdHex == eventIdHex } }
-            val inBackup = eventIdHex in bundle.archivedMessageEventIds || eventIdHex in bundle.pendingBackup?.messageIds.orEmpty() ||
-                (!inState && bundle.appState.messageBackupEnabled)
+            val backupId = backupId(conversationId, eventIdHex)
+            val noted = bundle.archivedMessageEventIds + bundle.pendingBackup?.messageIds.orEmpty()
+            val inBackup = backupId in noted || eventIdHex in noted || (!inState && bundle.appState.messageBackupEnabled)
             val hiddenAt = (hydratedOlderMessages[conversationId].orEmpty() + updated.firstOrNull { it.id == conversationId }?.messages.orEmpty())
                 .firstOrNull { it.eventIdHex == eventIdHex }?.createdAtMs?.takeIf { inBackup }
             commitBundle(
                 bundle.copy(
                     conversationMeta = nextMetaMap,
-                    hiddenInBackup = if (hiddenAt == null) bundle.hiddenInBackup else bundle.hiddenInBackup + (eventIdHex to hiddenAt),
+                    hiddenInBackup = if (hiddenAt == null) bundle.hiddenInBackup else bundle.hiddenInBackup + (backupId to hiddenAt),
                     unnotifiedIncomingKeys = nextUnnotified,
                     appState = bundle.appState.copy(conversations = updated),
                     localHistory = if (history == null || !inPages) bundle.localHistory
@@ -3192,9 +3203,9 @@ class AndroidHaydnBetaController(
                         hydratedOlderMessages[conversationId].orEmpty().map { it.eventIdHex }
                     ).toMutableSet()
                 val collected = mutableListOf<BetaMessage>()
-                // Scan backward up to 4 pages if a range contains only control/reaction events
+                // A range can hold only reactions, or only messages that are here already.
                 var attempts = 0
-                while (endExclusive > 0L && collected.isEmpty() && attempts < 4) {
+                while (endExclusive > 0L && collected.isEmpty() && attempts < 32) {
                     val fetchCount = minOf(limit.toLong(), endExclusive).toInt()
                     val startAfter = (endExclusive - fetchCount.toLong()).coerceAtLeast(0L)
                     val (hydrated, _) = fetchCanonicalMessagesRange(
@@ -3240,6 +3251,7 @@ class AndroidHaydnBetaController(
         val needle = query.trim().lowercase()
         if (needle.isEmpty()) return@serializedTx LocalSearchResult(hits = emptyList(), truncated = false)
         val pageCap = maxPagesPerConversation.coerceIn(1, 256)
+        val nowMs = PlatformCrypto.nowEpochMillis()
         val uiSnapshot = buildUiStateFromBundle(bundle)
         val baseHits = if (resumeCursors.isEmpty()) {
             uiSnapshot.searchVisibleMessages(query).toMutableList()
@@ -3254,7 +3266,7 @@ class AndroidHaydnBetaController(
             val hidden = bundle.hiddenMessageIds(chat.id)
             fun addHits(messages: List<BetaMessage>) {
                 for (m in messages) {
-                    if (m.hiddenLocally || m.eventIdHex in hidden) continue
+                    if (m.hiddenLocally || m.eventIdHex in hidden || m.isExpired(nowMs)) continue
                     val text = m.text ?: m.voiceCaption ?: m.fileName ?: continue
                     if (text.lowercase().contains(needle) && seenKeys.add(chat.id to m.eventIdHex)) {
                         baseHits += LocalSearchHit(
@@ -3263,38 +3275,39 @@ class AndroidHaydnBetaController(
                             messageId = m.eventIdHex,
                             snippet = text.take(120),
                             timeLabel = m.timeLabel,
+                            expiresAtMs = m.expiresAtMs,
                         )
                     }
                 }
             }
-            val historyPages = bundle.localHistory[chat.id]?.pages.orEmpty()
-            if (historyPages.isNotEmpty()) {
-                if (resumeCursors.isNotEmpty() && chat.id !in resumeCursors) continue
-                val first = (resumeCursors[chat.id] ?: 0L).toInt()
-                var next = first
-                while (next < historyPages.size && next - first < pageCap && baseHits.size < 200) {
-                    addHits(historyPage(chat.id, historyPages[next].file) ?: break)
-                    next++
-                }
-                if (next < historyPages.size) {
-                    truncated = true
-                    nextResume[chat.id] = next.toLong()
-                }
+            if (resumeCursors.isNotEmpty() && chat.id !in resumeCursors) continue
+            // Counts the pages first and then goes on with the SDK's cursor.
+            val resumeAt = resumeCursors[chat.id] ?: 0L
+            val local = bundle.localHistory[chat.id]
+            val historyPages = local?.pages.orEmpty()
+            var nextPage = resumeAt
+            while (nextPage < historyPages.size && nextPage - resumeAt < pageCap && baseHits.size < 200) {
+                addHits(historyPage(chat.id, historyPages[nextPage.toInt()].file) ?: break)
+                nextPage++
+            }
+            if (nextPage < historyPages.size) {
+                truncated = true
+                nextResume[chat.id] = nextPage
                 continue
             }
             val meta = bundle.conversationMeta[chat.id] ?: continue
-            if (!meta.enrollmentComplete || meta.messageCursor <= 0L) continue
-            if (resumeCursors.isNotEmpty() && chat.id !in resumeCursors) continue
-            if (resumeCursors.isEmpty() && earliestDisplayedCursorFor(chat.id, meta, chat) <= 0L) continue
-            var cursor = resumeCursors[chat.id] ?: 0L
+            val upTo = local?.sdkUpTo ?: meta.messageCursor
+            if (!meta.enrollmentComplete || upTo <= 0L) continue
+            if (resumeCursors.isEmpty() && local == null && earliestDisplayedCursorFor(chat.id, meta, chat) <= 0L) continue
+            var cursor = nextPage - historyPages.size
             var pages = 0
-            while (pages < pageCap && cursor < meta.messageCursor && baseHits.size < 200) {
+            while (pages < pageCap && cursor < upTo && baseHits.size < 200) {
                 val range = runCatching {
                     fetchCanonicalMessagesRange(meta, chat, afterCursor = cursor, limit = 32)
                 }.getOrNull()
                 if (range == null) {
                     truncated = true
-                    nextResume[chat.id] = cursor
+                    nextResume[chat.id] = historyPages.size + cursor
                     break
                 }
                 val (msgs, nextCursor) = range
@@ -3303,9 +3316,9 @@ class AndroidHaydnBetaController(
                 cursor = nextCursor
                 pages++
             }
-            if (cursor < meta.messageCursor) {
+            if (cursor < upTo) {
                 truncated = true
-                nextResume[chat.id] = cursor
+                nextResume[chat.id] = historyPages.size + cursor
             }
         }
         LocalSearchResult(
@@ -3930,7 +3943,7 @@ class AndroidHaydnBetaController(
                 .takeIf { it.isNotBlank() } ?: error("No Space hub configured.")
         }
         spaceVoiceController.join(hub, spaceId, channelId, channelName)
-    }
+    }.onFailure { if (it is CancellationException) throw it }
 
     override suspend fun leaveSpaceVoice() {
         spaceVoiceController.leave()
@@ -4233,5 +4246,22 @@ class AndroidHaydnBetaController(
         bytes < 1024 -> "$bytes B"
         bytes < 1024 * 1024 -> "${bytes / 1024} KB"
         else -> String.format(Locale.US, "%.1f MB", bytes / (1024.0 * 1024.0))
+    }
+}
+
+/** One formatter for many messages, for the language and time zone the phone has now. */
+internal class LocalFormat(private val pattern: String) {
+    private var locale: Locale? = null
+    private var format = SimpleDateFormat()
+
+    @Synchronized
+    fun format(ms: Long): String {
+        val current = Locale.getDefault()
+        if (locale != current) {
+            locale = current
+            format = SimpleDateFormat(pattern, current)
+        }
+        format.timeZone = TimeZone.getDefault()
+        return format.format(Date(ms))
     }
 }

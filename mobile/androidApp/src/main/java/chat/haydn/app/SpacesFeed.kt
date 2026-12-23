@@ -77,6 +77,8 @@ internal fun rememberSpacesFeed(
         }
     }
     val status = when {
+        channel?.canReadHosted == true && space != null && cid in space.vaultConversationIdByChannel ->
+            "This channel replaced a private vault, so it stays closed here. An admin can make it again with another name."
         vault?.isLocked == true -> "Unlock this chat to view its messages."
         vault?.isReadOnlyArchive == true -> "This chat is read-only."
         loading -> "Loading older messages…"
@@ -90,7 +92,7 @@ internal fun rememberSpacesFeed(
     val before = events.minOfOrNull { it.seq }
     val oldest: Any? = before ?: vault?.messages?.firstOrNull()?.eventIdHex
     val canPage = !loading && (oldest == null || oldest != firstOfAll) && query.isBlank() &&
-        (vault?.hasOlderMessages == true || (hosted && before != null && events.size < MAX_LOADED_SPACE_MESSAGES))
+        (vault?.hasOlderMessages == true || (hosted && before != null))
     val loadOlder: () -> Unit = {
         if (browsing && !loading) {
             loading = true
@@ -100,7 +102,11 @@ internal fun rememberSpacesFeed(
                 result.onSuccess {
                     if (it == 0) firstOfAll = oldest
                     feedback = if (it == 0) "No older messages." else null
-                }.onFailure { feedback = "Could not load older messages." }
+                }.onFailure {
+                    // It wouldn't work the next time either.
+                    if (it is NotDoneException) firstOfAll = oldest
+                    feedback = (it as? NotDoneException)?.userMessage ?: "Could not load older messages."
+                }
                 loading = false
             }
         }

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
+import { existsSync } from 'node:fs';
 import { afterEach, test } from 'node:test';
-import { LinkError, PhoneChannel, parseLink, waitForReply } from '../channel.js';
+import { LinkError, PhoneChannel, eraseLink, parseLink, waitForReply, wasRemoved } from '../channel.js';
 
 const realFetch = globalThis.fetch;
 afterEach(() => { globalThis.fetch = realFetch; });
@@ -103,4 +104,42 @@ test('the phone’s clock counts, and a goodbye counts at any time', async () =>
   });
   assert.deepEqual(seen, ['pong']);
   assert.ok(Math.abs(channel.now() - Date.now() - 300_000) < 1_000);
+});
+
+test('a phone that never answers is reported soon, even if the server works', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 });
+  const reports = [];
+  const channel = new PhoneChannel(await newLink(), { onUpdate: () => {}, onPhone: (reachable) => reports.push([Date.now() - 1_000_000, reachable]), onRemoved: () => {} });
+  channel.checked = Date.now();
+  globalThis.fetch = async (url) => (url.includes('/browser?') ? Response.json([]) : new Response(null, { status: 201 }));
+  channel.pause = async () => {
+    t.mock.timers.tick(1_000);
+    if (Date.now() >= 1_020_000) channel.stop();
+  };
+  await channel.run();
+  assert.deepEqual(reports[0], [11_000, false]);
+});
+
+test('unlinking says so when the link can’t be deleted', async (t) => {
+  const transaction = { error: new Error('storage'), objectStore: () => ({ clear: () => { queueMicrotask(() => transaction.onabort()); return {}; } }) };
+  globalThis.indexedDB = { open: () => {
+    const request = { result: { transaction: () => transaction, close: () => {} } };
+    queueMicrotask(() => request.onsuccess());
+    return request;
+  } };
+  t.after(() => { delete globalThis.indexedDB; });
+  await assert.rejects(eraseLink(), /storage/);
+});
+
+test('a Coppice worker that can’t start is ended', { skip: !existsSync(new URL('../vendor/coppice/connect.mjs', import.meta.url)) }, async (t) => {
+  let ended = 0;
+  globalThis.Worker = class {
+    addEventListener(type, listener) { if (type === 'message') this.answer = listener; }
+    postMessage({ id }) { queueMicrotask(() => this.answer({ data: { id, error: 'coppice_start_failed' } })); }
+    terminate() { ended++; }
+  };
+  t.after(() => { delete globalThis.Worker; });
+  globalThis.fetch = async () => Response.json({ devices: [] });
+  await assert.rejects(wasRemoved({ ...await newLink(), device: 'd' }), /coppice_start_failed/);
+  assert.equal(ended, 1);
 });

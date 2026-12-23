@@ -2,7 +2,11 @@ package chat.haydn.shared
 
 import java.net.DatagramPacket
 import java.net.DatagramSocket
+import java.net.HttpURLConnection
 import java.net.InetAddress
+import java.net.URL
+import java.util.Locale
+import java.util.TimeZone
 import kotlin.concurrent.thread
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -108,5 +112,71 @@ class SavedSizeTest {
         println("500 messages: ${full.encodeToString(bundle).length} characters before, ${written.length} now")
         assertTrue(written.length * 10 < full.encodeToString(bundle).length * 7)
         assertFalse("null" in written)
+    }
+}
+
+class HangUpWatchTest {
+    private fun answer(server: String, callEnd: Long) = WakeAnswer(server, listOf("me"), WakeReport(0, mapOf("me" to WakeTimes(callEnd = callEnd))))
+
+    @Test
+    fun onlyAHangUpDuringThisCallCounts() {
+        val watch = HangUpWatch()
+        assertFalse(watch.hungUp("one", "me", listOf(answer("a", 100))), "an earlier call")
+        assertFalse(watch.hungUp("one", "me", listOf(answer("a", 100), answer("b", 900))), "b has its own clock")
+        assertFalse(watch.hungUp("one", "me", emptyList()))
+        assertTrue(watch.hungUp("one", "me", listOf(answer("a", 101))))
+        assertFalse(watch.hungUp("two", "me", listOf(answer("a", 101))))
+        assertTrue(watch.hungUp("two", "me", listOf(answer("a", 102))))
+    }
+}
+
+class ServerOutagesTest {
+    @Test
+    fun answersThatArriveTogetherAllCount() {
+        val outages = ServerOutages()
+        val servers = (1..200).map { "s$it" }
+        servers.forEach { outages.failed(it, sentAtMs = 1_000, nowMs = 1_000) }
+        servers.chunked(25).map { some -> thread { some.forEach { outages.answered(it, nowMs = 1_100) } } }.forEach { it.join() }
+        assertEquals(emptyList(), servers.filter { outages.skip(it, nowMs = 1_200) })
+    }
+}
+
+class LostNetworkTest {
+    private class Request : HttpURLConnection(URL("http://localhost")) {
+        var ended = false
+        override fun connect() = Unit
+        override fun usingProxy() = false
+        override fun disconnect() { ended = true }
+    }
+
+    @Test
+    fun aRequestOverTheNextNetworkIsLeftAlone() {
+        val old = NetworkWatch.watch(Request())
+        var close = Runnable {}
+        NetworkWatch.endAll { close = it }
+        val new = NetworkWatch.watch(Request())
+        close.run()
+        assertEquals(true to false, old.ended to new.ended)
+    }
+}
+
+class LocalFormatTest {
+    @Test
+    fun timesFollowThePhonesTimeZoneAndLanguage() {
+        val zone = TimeZone.getDefault()
+        val locale = Locale.getDefault()
+        try {
+            val time = LocalFormat("d MMMM HH:mm")
+            Locale.setDefault(Locale.UK)
+            TimeZone.setDefault(TimeZone.getTimeZone("UTC"))
+            assertEquals("1 January 00:00", time.format(0))
+            TimeZone.setDefault(TimeZone.getTimeZone("GMT+02:00"))
+            assertEquals("1 January 02:00", time.format(0))
+            Locale.setDefault(Locale.GERMANY)
+            assertEquals("1 Januar 02:00", time.format(0))
+        } finally {
+            TimeZone.setDefault(zone)
+            Locale.setDefault(locale)
+        }
     }
 }

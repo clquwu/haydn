@@ -10,6 +10,19 @@ import kotlinx.serialization.Serializable
 /** The list of chunks has a fixed size and holds about 67. */
 internal const val MAX_ARCHIVE_CHUNKS = 64
 
+/** A chat with more chunks than this makes room before the others do. */
+private const val FAIR_SHARE_CHUNKS = MAX_ARCHIVE_CHUNKS / 8
+
+internal const val EVERY_CHAT = ""
+
+/** Stands for a chat in [backupId]. The whole ID would make the saved state much larger. */
+internal fun backupChat(conversationId: String): String = PlatformCrypto.sha256(conversationId.encodeToByteArray()).toHexLower().take(16)
+
+/** The name of a message in the notes about the backup. Its sender picks the ID, so two chats can have the same one. Older versions only noted the ID. */
+internal fun backupId(conversationId: String, eventIdHex: String): String = "${backupChat(conversationId)}:$eventIdHex"
+
+internal val ArchivedTextMessage.backupId: String get() = backupId(conversationId, eventIdHex)
+
 @Serializable
 data class BackupCopy(
     /** Chunks the server said it has. */
@@ -96,10 +109,12 @@ internal fun PersistedBetaBundle.withStoredList(
 ): PersistedBetaBundle {
     val list = backupList
     val mine = pendingBackup?.revision ?: archiveManifestRevision
-    if (revision == mine && stored.isNotEmpty() && stored.ids() == list.ids()) return withListOn(server)
+    // No list at all has the number 0, but there can be one without chunks.
+    if (revision == mine && revision > 0 && stored.ids() == list.ids()) return withListOn(server)
     val known = list.ids() + backupCopies.values.flatMap { it.chunks + it.unsure }
     val unknown = stored.filter { it.objectIdHex !in known }
-    val adopt = unknown.isNotEmpty() && (server in backupUnchecked || revision > archiveManifestRevision)
+    // A list from before the restored one only has chunks that were replaced since, with what the user hid.
+    val adopt = unknown.isNotEmpty() && revision >= restoredBackupRevision && (server in backupUnchecked || revision > archiveManifestRevision)
     // It had a newer list before, so it went back to an older state. Only what its list names is surely there.
     val wentBack = revision < (backupCopies[server]?.revision ?: 0L)
     val next = withBackupCopy(server) {
@@ -109,11 +124,15 @@ internal fun PersistedBetaBundle.withStoredList(
         .copy(backupUnchecked = backupUnchecked - server)
     val merged = if (adopt) newestChunks(unknown + list) else list
     return when {
-        merged.isEmpty() -> next.copy(archiveManifestRevision = maxOf(mine, revision))
+        merged.isEmpty() -> next.copy(
+            archiveManifestRevision = maxOf(mine, revision),
+            pendingBackup = pendingBackup?.copy(revision = if (revision >= mine) revision + 1 else mine),
+        )
         !adopt && revision < mine -> next
         else -> next.copy(
             pendingBackup = (pendingBackup ?: PendingBackup(0L, merged)).copy(revision = maxOf(mine, revision) + 1, chunks = merged),
             missingBackupChunks = if (adopt) missingBackupChunks + unknown.associate { it.objectIdHex to nowMs } else missingBackupChunks,
+            appState = if (adopt) appState.copy(restoringMessages = true) else appState,
         )
     }
 }
@@ -150,6 +169,9 @@ internal fun PersistedBetaBundle.withoutMessageBackup(servers: List<String>, now
         historyInBackup = emptyMap(),
         partlySentInBackup = emptySet(),
         hiddenInBackup = emptyMap(),
+        backupKeepsSince = emptyMap(),
+        backupChunkChats = emptyMap(),
+        restoredBackupRevision = 0L,
         pendingBackup = null,
         missingBackupChunks = emptyMap(),
         backupUnchecked = emptyList(),
@@ -164,43 +186,76 @@ internal fun newestChunks(chunks: List<ArchiveChunkRef>): List<ArchiveChunkRef> 
     return chunks.filterNot { it.objectIdHex in dropped }
 }
 
-private fun List<ArchivedTextMessage>.without(hidden: Set<String>) =
-    if (hidden.isEmpty()) this
-    else filterNot { it.eventIdHex in hidden }.map { if (it.replyToEventIdHex in hidden) it.copy(replyPreviewText = null) else it }
+private fun List<ArchivedTextMessage>.without(hidden: Set<String>): List<ArchivedTextMessage> {
+    if (hidden.isEmpty()) return this
+    fun isHidden(chat: String, id: String) = id in hidden || backupId(chat, id) in hidden
+    return filterNot { isHidden(it.conversationId, it.eventIdHex) }
+        .map { m -> if (m.replyToEventIdHex?.let { isHidden(m.conversationId, it) } == true) m.copy(replyPreviewText = null) else m }
+}
+
+private val ArchivedTextMessage.key get() = conversationId to eventIdHex
+
+/** The chat that more than half of the text is from. */
+internal fun List<ArchivedTextMessage>.mainChat(): String? {
+    val sizes = groupBy { it.conversationId }.mapValues { (_, messages) -> messages.sumOf { it.text.length + 300 } }
+    return sizes.entries.firstOrNull { it.value * 2 > sizes.values.sum() }?.key
+}
+
+/** A chunk that is mostly from [chat]: one in the backup, or the [messages] of one that isn't uploaded yet. */
+internal class CrowdedChunk(val chat: String, val newestAtMs: Long, val ref: ArchiveChunkRef?, val messages: List<ArchivedTextMessage>?)
 
 /** What to do with new messages: which chunks stay, which are packed again, and what goes into new ones. */
-internal class ChunkPlan(
-    val kept: List<ArchiveChunkRef>,
-    val batches: List<List<ArchivedTextMessage>>,
-    /** Messages up to here didn't fit into the backup any more. 0 if everything did. */
-    val droppedUntilMs: Long,
-)
+internal class ChunkPlan(val kept: List<ArchiveChunkRef>, val batches: List<List<ArchivedTextMessage>>) {
+    val isTooBig get() = kept.size + batches.size > MAX_ARCHIVE_CHUNKS
+
+    /** The oldest chunk of the chat that has the most, if those are more than its share. [chats] says whose the kept ones are. */
+    fun oldestOfLargestChat(chats: Map<String, String>): CrowdedChunk? {
+        val chunks = kept.mapNotNull { ref -> chats[ref.objectIdHex]?.let { CrowdedChunk(it, ref.maxCreatedAtMs, ref, null) } } +
+            batches.mapNotNull { batch -> batch.mainChat()?.let { CrowdedChunk(it, batch.maxOf { m -> m.createdAtMs }, null, batch) } }
+        return chunks.groupBy { it.chat }.values.maxByOrNull { it.size }?.takeIf { it.size > FAIR_SHARE_CHUNKS }?.minBy { it.newestAtMs }
+    }
+
+    /** Lets go of the oldest chunks, whoever they are from. Also returns up to when. */
+    fun withoutOldest(): Pair<ChunkPlan, Long> {
+        val newestIn = kept.map { ref -> ref.maxCreatedAtMs to ref } + batches.map { batch -> batch.maxOf { it.createdAtMs } to batch }
+        val dropped = newestIn.sortedBy { it.first }.dropLast(MAX_ARCHIVE_CHUNKS)
+        val chunks = dropped.map { it.second }
+        return ChunkPlan(kept.filterNot { it in chunks }, batches.filterNot { it in chunks }) to dropped.maxOf { it.first }
+    }
+}
 
 /**
  * Fills up the [reopened] chunks and starts new ones. A [new] message replaces an older copy in them. A chunk that
- * would come out as it was is left alone. When the backup is full, the oldest chunks make room.
+ * would come out as it was is left alone.
  */
 internal fun planChunks(
     refs: List<ArchiveChunkRef>,
     reopened: List<Pair<ArchiveChunkRef, List<ArchivedTextMessage>>>,
     new: List<ArchivedTextMessage>,
     /** Messages that leave the backup, with what others quote of them. */
-    hidden: Set<String> = emptySet(),
+    hidden: Set<String>,
+    /** Chat and ID of messages that make room for others. */
+    leaving: Set<Pair<String, String>>,
 ): ChunkPlan {
-    val newIds = new.mapTo(HashSet()) { it.eventIdHex }
+    val newKeys = new.mapTo(HashSet()) { it.key }
     val packed = RecoveryBackupCrypto.batchMessagesForChunks(
-        (reopened.flatMap { it.second.without(hidden) }.filterNot { it.eventIdHex in newIds } + new.sortedBy { it.createdAtMs })
-            .distinctBy { it.eventIdHex },
+        (reopened.flatMap { it.second.without(hidden) }.filterNot { it.key in newKeys } + new.sortedBy { it.createdAtMs })
+            .distinctBy { it.key }.filterNot { it.key in leaving },
     )
     val unchanged = reopened.filter { (_, messages) -> messages in packed }
     val kept = refs - (reopened - unchanged.toSet()).map { it.first }.toSet()
-    val batches = packed - unchanged.map { it.second }.toSet()
-    val newestIn = kept.map { ref -> ref.maxCreatedAtMs to ref } + batches.map { batch -> batch.maxOf { it.createdAtMs } to batch }
-    val dropped = newestIn.sortedBy { it.first }.dropLast(MAX_ARCHIVE_CHUNKS)
-    val droppedChunks = dropped.map { it.second }
-    return ChunkPlan(
-        kept = kept.filterNot { it in droppedChunks },
-        batches = batches.filterNot { it in droppedChunks },
-        droppedUntilMs = dropped.maxOfOrNull { it.first } ?: 0L,
+    return ChunkPlan(kept, packed - unchanged.map { it.second }.toSet())
+}
+
+/** Up to when messages of a chat don't come back into the full backup. Older versions had one time for all chats. */
+internal val PersistedBetaBundle.messagesLeftBackup: Map<String, Long>
+    get() = backupKeepsSince.ifEmpty { mapOf(EVERY_CHAT to appState.messageBackupKeepsSinceMs) }
+
+internal fun PersistedBetaBundle.withMessagesLeaving(until: Map<String, Long>): PersistedBetaBundle {
+    if (until.isEmpty()) return this
+    val before = messagesLeftBackup
+    return copy(
+        backupKeepsSince = before + until.mapValues { (chat, ms) -> maxOf(ms, before[chat] ?: 0L) },
+        appState = appState.copy(messageBackupKeepsSinceMs = maxOf(appState.messageBackupKeepsSinceMs, until.values.max())),
     )
 }

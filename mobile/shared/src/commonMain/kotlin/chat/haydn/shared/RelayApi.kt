@@ -398,6 +398,8 @@ interface HaydnRelayApi {
         objectIdHex: String,
         proofForOp: OperatorProofSigner,
         onUnreachable: (String) -> Unit = {},
+        /** Called with the server that had it. */
+        onFound: (String) -> Unit = {},
     ): ByteArray?
 
     suspend fun deleteBackupChunk(

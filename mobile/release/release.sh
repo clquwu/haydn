@@ -18,14 +18,18 @@ case $version in *[!0-9.]* | '') fail "The version must look like 0.3.0" ;; esac
 [ -n "${HAYDN_ALLOW_CHANGES:-}" ] || [ -z "$(git -C "$mobile" status --porcelain)" ] || fail "Commit your changes first, so the release can be traced to its source"
 
 mkdir -p "$OUT"
-last=$(cat "$OUT/last-version-code" 2>/dev/null || echo 0)
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+# Two releases at once would get the same number, and phones would ignore one of them.
+mkdir "$OUT/.running" || fail "Another release is being made. If that isn't so, one was cut off: delete the folder $OUT/.running and try again"
+trap 'rm -rf "$work" "$OUT/.running"' EXIT
+last=0
+[ ! -e "$OUT/last-version-code" ] || last=$(cat "$OUT/last-version-code")
+case $last in '' | *[!0-9]*) fail "$OUT/last-version-code is damaged. Write the highest number into it that a file haydn-NUMBER.apk in $OUT has" ;; esac
 code=$((last > ${FIRST_VERSION_CODE:-1} - 1 ? last + 1 : ${FIRST_VERSION_CODE:-1}))
 # Phones refuse a release that breaks these rules, see AppRelease.kt. Nobody would get the update.
 case ${MIN_VERSION_CODE:-0} in *[!0-9]*) fail "MIN_VERSION_CODE must be a number" ;; esac
 [ "${MIN_VERSION_CODE:-0}" -le "$code" ] || fail "MIN_VERSION_CODE is ${MIN_VERSION_CODE:-0}, but this release is only $code"
-work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
-
 "$here/with-key.sh" public "$RELEASE_KEY" > "$work/public"
 public=$(sed '/^-/d' "$work/public" | tr -d '\n')
 [ -n "$public" ] || fail "The release key can't be read"
@@ -56,6 +60,19 @@ echo "Servers in this release: $listed"
 [ -n "${SERVERS:-}" ] || fail "SERVERS is empty. Name the servers that every phone can ask for updates"
 mkdir "$work/assets"
 cp "$SERVER_LIST" "$work/assets/servers.json"
+# The app's own code has the last word.
+cp "$SERVER_LIST" "$work/list-to-check"
+(cd "$mobile" && HAYDN_CHECK_LIST=$work/list-to-check HAYDN_CHECK_LIST_KEYS=$list_keys sh gradlew -q :shared:testAndroidHostTest --rerun \
+  --tests chat.haydn.shared.SignedFilesTest.theListForARelease) && [ -s "$work/list-to-check.accepted" ] ||
+  fail "The app doesn't accept $SERVER_LIST. Look for the reason above, then at the servers.txt that it was made from:
+- Every server is there only once, and its addresses are in lower case, without a / or :443 at the end.
+- The name of who runs it has at most 60 letters, and the country at most 40.
+- The list's own number is 1 or more, and LIST_KEYS names each key only once.
+Correct it, then make and sign the list again with list.sh."
+
+# This number is used up now, even if something goes wrong below.
+echo "$code" > "$OUT/last-version-code.part"
+mv "$OUT/last-version-code.part" "$OUT/last-version-code"
 
 type=${BUILD_TYPE:-release}
 (cd "$mobile" && sh gradlew -q ":androidApp:assemble$(printf '%s' "$type" | cut -c1 | tr a-z A-Z)$(printf '%s' "$type" | cut -c2-)" \
@@ -89,9 +106,12 @@ hash=$(openssl dgst -sha256 -r "$work/$apk" | cut -d' ' -f1)
 megabytes=$((($(wc -c < "$work/$apk") + 999999) / 1000000))
 sed -e "s/@APK@/$apk/g" -e "s/@VERSION@/$version/g" -e "s/@SHA256@/$hash/g" -e "s/@SIZE@/$megabytes MB/g" "$here/download.html" > "$work/index.html"
 
-for file in "$apk" index.html latest.json; do cp "$work/$file" "$OUT/$file.part" && mv "$OUT/$file.part" "$OUT/$file"; done
-chmod 644 "$OUT/$apk" "$OUT/index.html" "$OUT/latest.json"
-echo "$code" > "$OUT/last-version-code"
+for file in "$apk" index.html latest.json; do
+  # On lines of their own: in `a && b`, sh goes on when a fails.
+  cp "$work/$file" "$OUT/$file.part"
+  chmod 644 "$OUT/$file.part"
+  mv "$OUT/$file.part" "$OUT/$file"
+done
 echo "Version $version ($code) is in $OUT"
 
 # The file that announces the release goes last, when every server already has the app itself.
@@ -100,7 +120,8 @@ for step in "$apk index.html" latest.json; do
     host=${target%%:*}
     dir=${target#*:}
     for file in $step; do
-      ssh "$host" "umask 022; cat > '$dir/$file.part' && mv '$dir/$file.part' '$dir/$file'" < "$OUT/$file"
+      ssh "$host" "umask 022; cat > '$dir/$file.part' && mv '$dir/$file.part' '$dir/$file'" < "$OUT/$file" ||
+        fail "$host didn't take $file, so this release isn't on every server. Look at the message above, then run this script again. The new release gets the next number"
     done
     echo "$host has: $step"
   done

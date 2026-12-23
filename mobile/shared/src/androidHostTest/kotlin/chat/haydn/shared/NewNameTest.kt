@@ -46,6 +46,57 @@ class NewNameTest {
     }
 
     @Test
+    fun namesFromOthersAreCleanedAndShortenedButKept() {
+        for (fine in listOf("Zoë Martin", "محمد", "می\u200Cخواهم", "王小明", "क्\u200Dष", "Ann 👩\u200D👩\u200D👧", "🏴󠁧󠁢󠁥󠁮󠁧󠁿 Tom")) assertEquals(fine, DisplayNamePolicy.clean(fine))
+        assertEquals("Bob", DisplayNamePolicy.clean("Bob" + "\u0001".repeat(6_000)))
+        assertEquals("Bob Smith", DisplayNamePolicy.clean("\u202EBob\u2028 Smith\u200B\n"))
+        assertEquals("王".repeat(21), DisplayNamePolicy.clean("王".repeat(60)))
+        assertEquals("👩\u200D👩\u200D👩\u200D👩\u200D👩\u200D👩\u200D👩\u200D👩\u200D👩", DisplayNamePolicy.clean("👩\u200D".repeat(20)))
+        for (nothing in listOf("", " \n", "\u200B\u2060", "\u200D")) assertEquals(null, DisplayNamePolicy.clean(nothing))
+    }
+
+    /** The invite is never dropped from the queue, so one that can't be sent would hold up every group message behind it. */
+    @Test
+    fun aGroupWithLongNamesCanStillBeSent() {
+        val ids = List(8) { "$it$it".repeat(32) }
+        val long = "Bob" + "\u0001".repeat(6_000)
+        val group = SmallGroupMeta("ab".repeat(32), "王".repeat(22), ids[0], ids, ids.associateWith { long + "x".repeat(100) })
+        val invite = WaitingGroupEvent(group.groupIdHex, "i", "", action = GROUP_CREATE)
+        val sent = HaydnEvent.decode(invite.wrapped(group)!!.encode()).kind as EventKind.GroupSync
+        assertEquals("王".repeat(21), sent.title)
+        assertEquals(8, sent.memberNames.size)
+        assertEquals(null, WaitingGroupEvent(group.groupIdHex, "m", "0".repeat(40_000)).wrapped(group), "what can never be sent is let go")
+
+        val saved = PersistedBetaBundle(
+            smallGroups = mapOf("g" to group),
+            appState = HaydnAppState(
+                conversations = listOf(
+                    BetaConversation("c", "c", long, "bob", messages = listOf(BetaMessage("m", fromMe = false, senderName = long, text = "Hi", createdAtMs = 1, timeLabel = ""))),
+                    BetaConversation("g", "g", "Trip", "", isGroup = true, memberNames = listOf("Ann", "Ann (2)")),
+                ),
+            ),
+        ).withCleanNames()
+        assertEquals("Bob", saved.appState.conversations[0].title)
+        assertEquals("Bob", saved.appState.conversations[0].messages.single().senderName)
+        assertEquals(listOf("Ann", "Ann (2)"), saved.appState.conversations[1].memberNames)
+        assertEquals(saved, saved.withCleanNames())
+    }
+
+    /** Somebody could send a message with the ID that their new name comes with later. */
+    @Test
+    fun aNewNameIsNeverHiddenBehindAMessage() {
+        val message = BetaMessage("n", fromMe = false, senderName = "Bob", text = "Hi", createdAtMs = 1, timeLabel = "")
+        val chats = listOf("g", "h").map { BetaConversation(it, it, it, "", isGroup = true, memberNames = listOf("Me", "Bob"), messages = listOf(message)) }
+        val before = PersistedBetaBundle(
+            smallGroups = chats.associate { it.id to SmallGroupMeta(it.id, it.id, "me", listOf("me", "bob"), mapOf("me" to "Me", "bob" to "Bob")) },
+            appState = HaydnAppState(conversations = chats),
+        )
+        val messages = before.withNameInGroups("bob", "Robert") { old, now -> newNameNotice(old, now, 2, "") }.appState.conversations.flatMap { it.messages }
+        assertEquals(2, messages.count { it.text == "Bob is now called Robert" })
+        assertEquals(3, messages.map { it.eventIdHex }.toSet().size)
+    }
+
+    @Test
     fun namesInAGroupCanBeToldApart() {
         assertEquals(listOf("Bob", "bob. (2)", "B o b (3)", "Rob"), DisplayNamePolicy.distinct(listOf("Bob", "bob.", "B o b", "Rob")))
         assertEquals("Bob", DisplayNamePolicy.distinctFrom("Bob", listOf("Carol")))

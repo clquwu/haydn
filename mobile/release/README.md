@@ -13,6 +13,10 @@
 
 It builds the shrunk app, signs it, writes the signed file `latest.json` and the download page, and copies them to your servers. The app itself goes first and `latest.json` last, so a phone never hears about a release that isn't there yet.
 
+Before it builds, it lets the app's own code check the list of servers. Every try takes a new number, so numbers can be missing. If something goes wrong, correct what the message says and run it again.
+
+`mobile/release/test.sh` tests the script itself in a few seconds. It builds and sends nothing.
+
 **Try the shrunk app before every release.** Shrinking can remove code that is only reached by name, and that only shows on a phone. `-Phaydn.shrinkDebug=true` shrinks the test build in the same way, so the tests in `mobile-tests` can run on it.
 
 For Google Play, build with `-Phaydn.updater=false`. The app then never looks for updates and doesn't ask for the permission to install apps.

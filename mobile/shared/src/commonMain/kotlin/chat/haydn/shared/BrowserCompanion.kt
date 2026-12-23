@@ -144,28 +144,27 @@ object BrowserCompanion {
         state: HaydnAppState,
         nowMs: Long,
         reactions: Map<String, Map<String, Map<String, String>>> = emptyMap(),
-    ): List<BrowserChat> = state.conversations
-        .filter { !it.isLocked && !it.groupOnly }
-        .map { it.withoutExpired(nowMs) ?: it }
-        .sortedByDescending { it.messages.lastOrNull()?.createdAtMs ?: 0L }
-        .map { chat ->
-            var room = MAX_CHAT_CHARS
-            val expiry = chat.messages.filter { it.expiresAtMs != null }.associate { it.eventIdHex to it.expiresAtMs }
-            val newest = chat.messages.asReversed().asSequence()
-                .filter { !it.hiddenLocally }
-                .take(MAX_MESSAGES_PER_CHAT)
-                .map { toBrowser(it, reactions[chat.id]?.get(it.eventIdHex) ?: it.reactions, it.replyExpiresAtMs ?: expiry[it.replyToEventIdHex]) }
-                .takeWhile { room -= it.text.length + 200; room > 0 }
-                .toList()
-            BrowserChat(
-                id = chat.id,
-                title = chat.title,
-                group = chat.isGroup,
-                canSend = !chat.isReadOnlyArchive && chat.trustStatus != BetaTrustStatus.KEY_CHANGED,
-                unread = chat.unreadCount,
-                messages = newest.asReversed(),
-            )
-        }
+    ): List<BrowserChat> = BrowserChats().of(state, nowMs, reactions).map { it.shown }
+
+    /** [chat] without what has expired. [reactions] are by message. */
+    internal fun toBrowser(chat: BetaConversation, reactions: Map<String, Map<String, String>>?): BrowserChat {
+        var room = MAX_CHAT_CHARS
+        val expiry = chat.messages.filter { it.expiresAtMs != null }.associate { it.eventIdHex to it.expiresAtMs }
+        val newest = chat.messages.asReversed().asSequence()
+            .filter { !it.hiddenLocally }
+            .take(MAX_MESSAGES_PER_CHAT)
+            .map { toBrowser(it, reactions?.get(it.eventIdHex) ?: it.reactions, it.replyExpiresAtMs ?: expiry[it.replyToEventIdHex]) }
+            .takeWhile { room -= it.text.length + 200; room > 0 }
+            .toList()
+        return BrowserChat(
+            id = chat.id,
+            title = chat.title,
+            group = chat.isGroup,
+            canSend = !chat.isReadOnlyArchive && chat.trustStatus != BetaTrustStatus.KEY_CHANGED,
+            unread = chat.unreadCount,
+            messages = newest.asReversed(),
+        )
+    }
 
     /** Splits changed chats into updates small enough for one relay message each. */
     fun batches(chats: List<BrowserChat>): List<List<BrowserChat>> {
@@ -204,5 +203,34 @@ object BrowserCompanion {
             expires = m.expiresAtMs,
             quoteExpires = quoteExpires.takeIf { m.replyPreviewText != null },
         )
+    }
+}
+
+/** What browsers see of each chat, made again only for a chat that changed. */
+internal class BrowserChats {
+    class Entry(private val from: BetaConversation, private val reactions: Map<String, Map<String, String>>?, nowMs: Long) {
+        private val current = from.withoutExpired(nowMs) ?: from
+        private val untilMs = current.messages.asSequence().flatMap { sequenceOf(it.expiresAtMs, it.replyExpiresAtMs) }
+            .filterNotNull().filter { it > nowMs }.minOrNull() ?: Long.MAX_VALUE
+        val lastAtMs = current.messages.lastOrNull()?.createdAtMs ?: 0L
+        val shown = BrowserCompanion.toBrowser(current, reactions)
+        val digest by lazy { BrowserCompanion.digest(shown) }
+
+        fun isFor(chat: BetaConversation, reactions: Map<String, Map<String, String>>?, nowMs: Long) =
+            nowMs < untilMs && from == chat && this.reactions == reactions
+    }
+
+    private var entries: Map<String, Entry> = emptyMap()
+
+    /** See [BrowserCompanion.chatsFor]. */
+    fun of(state: HaydnAppState, nowMs: Long, reactions: Map<String, Map<String, Map<String, String>>>): List<Entry> {
+        entries = state.conversations.filter { !it.isLocked && !it.groupOnly }.associate { chat ->
+            chat.id to (entries[chat.id]?.takeIf { it.isFor(chat, reactions[chat.id], nowMs) } ?: Entry(chat, reactions[chat.id], nowMs))
+        }
+        return entries.values.sortedByDescending { it.lastAtMs }
+    }
+
+    fun clear() {
+        entries = emptyMap()
     }
 }

@@ -73,7 +73,7 @@ internal suspend fun AndroidHaydnBetaController.purgeExpiredMessagesLocked(nowMs
             .filter { it.isExpired(nowMs) }.map { it.eventIdHex }.toSet() + expiredInPages[chat.id].orEmpty()
         if (ids.isEmpty()) null else chat.id to ids
     }.toMap()
-    val left = bundle.appState.conversations.map { it.withoutExpired(nowMs) ?: it }
+    val left = bundle.appState.conversations.map { (it.withoutExpired(nowMs) ?: it).withoutUnread(expiredByChat[it.id].orEmpty()) }
     val dueRows = bundle.expiringRows
         .mapValues { (_, rows) -> rows.filterValues { it <= nowMs }.keys }
         .filterValues { it.isNotEmpty() }

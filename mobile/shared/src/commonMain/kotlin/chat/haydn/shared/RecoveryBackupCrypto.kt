@@ -219,12 +219,17 @@ object RecoveryBackupCrypto {
     }
 
     /**
-     * A directory has a fixed size, so a long chat list goes on in further pages. The newest chats come first and
-     * archived ones last. What doesn't fit on the last page is left out, so the backup never stops updating.
+     * A directory has a fixed size, so a long chat list goes on in further pages. Private chats come first, then groups,
+     * then archived chats, each with the newest first. Groups without a message come last, because a contact can start
+     * many of them. What doesn't fit on the last page is left out, so the backup never stops updating.
      */
     fun splitDirectory(payload: RecoveryDirectoryPayload, maxPages: Int = MAX_DIRECTORY_PAGES): List<RecoveryDirectoryPayload> {
         val order = payload.contacts.indices.sortedWith(
-            compareBy({ payload.contacts[it].archived }, { -payload.contacts[it].createdAtMs }, { -it }),
+            compareBy(
+                { payload.contacts[it].isGroup && payload.contacts[it].createdAtMs == 0L },
+                { payload.contacts[it].archived }, { payload.contacts[it].isGroup },
+                { -payload.contacts[it].createdAtMs }, { -it },
+            ),
         )
         val sizes = payload.contacts.map { json.encodeToString(it).encodeToByteArray().size + 1 }
         val empty = payload.copy(contacts = emptyList())
@@ -493,4 +498,6 @@ data class ArchiveManifestPayload(
     val revision: Long,
     val updatedAtMs: Long,
     val chunks: List<ArchiveChunkRef> = emptyList(),
+    /** False while a server may still have messages that this list misses, and in lists from older versions. */
+    val complete: Boolean = false,
 )

@@ -6,13 +6,15 @@ import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
 
-/** Older messages of a chat that the SDK keeps no history for: a group, or a chat restored from the backup. */
+/** Older messages of a chat, which would make the saved state too large. */
 @Serializable
 data class LocalHistory(
     /** Oldest first. */
     val pages: List<HistoryPage> = emptyList(),
     /** Messages in [pages] that were hidden on this phone. */
     val hiddenEventIds: List<String> = emptyList(),
+    /** Earlier versions left older messages only in the SDK. Those are up to this cursor, among others that are here too. */
+    val sdkUpTo: Long = 0L,
 )
 
 @Serializable
@@ -24,7 +26,7 @@ data class HistoryPage(
     val expiresAtMs: Long? = null,
 )
 
-private const val KEPT_IN_STATE = 500
+internal const val KEPT_IN_STATE = 500
 private const val HISTORY_PAGE_SIZE = 250
 
 /** What stays in the saved state, and the older messages that move to pages, oldest first. */
@@ -48,6 +50,22 @@ internal fun splitForHistory(messages: List<BetaMessage>): HistorySplit {
             page.map { if (it.replyExpiresAtMs != null || it.replyToEventIdHex in quotesToForget) it.copy(replyPreviewText = null) else it }
         },
     )
+}
+
+/** Moves what makes the state too large to pages, which [write] saves. */
+internal fun PersistedBetaBundle.withOlderMessagesInPages(
+    write: (conversationId: String, messages: List<BetaMessage>) -> String,
+): PersistedBetaBundle {
+    val history = localHistory.toMutableMap()
+    val chats = appState.conversations.map { chat ->
+        val split = splitForHistory(chat.messages)
+        if (split.pages.isEmpty()) return@map chat
+        val before = history[chat.id] ?: LocalHistory(sdkUpTo = conversationMeta[chat.id]?.messageCursor ?: 0L)
+        val pages = split.pages.map { pageOf(write(chat.id, it), it) }
+        history[chat.id] = before.copy(pages = (before.pages + pages).sortedBy { it.newestAtMs })
+        chat.copy(messages = split.kept)
+    }
+    return copy(appState = appState.copy(conversations = chats), localHistory = history)
 }
 
 private fun List<BetaMessage>.firstDeadline(): Long? = mapNotNull { it.expiresAtMs }.minOrNull()

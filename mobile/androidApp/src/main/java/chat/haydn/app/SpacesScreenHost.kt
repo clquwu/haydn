@@ -102,7 +102,7 @@ internal fun SpacesScreenHost(
     // A private vault is also a chat, so reading it here has to clear its unread mark there.
     LaunchedEffect(lifecycle, controller, vault?.id, visible, (vault?.unreadCount ?: 0) > 0) {
         if (!visible || vault == null || vault.unreadCount == 0) return@LaunchedEffect
-        lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) { controller.selectConversation(vault.id) }
+        lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) { saveOrSay({}) { controller.selectConversation(vault.id) } }
     }
     HaydnSpacesScreen(
         spaces, sid, cid, feed.messages, voice,

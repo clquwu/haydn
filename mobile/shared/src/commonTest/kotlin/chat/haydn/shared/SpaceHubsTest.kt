@@ -24,6 +24,37 @@ class SpaceHubsTest {
         assertEquals(space, space.onHub(first))
     }
 
+    @Test
+    fun aChannelThatAnAdminDeletedLeavesNothingBehind() {
+        val general = SpaceChannelInfo("general", "general")
+        val vault = SpaceChannelInfo("v", "v", privacyTier = SpaceChannelPrivacyTier.PRIVATE_VAULT)
+        fun with(vararg channels: SpaceChannelInfo) = space.copy(
+            manifest = space.manifest.copy(channels = channels.toList()), readUntilMsByChannel = mapOf("general" to 1L),
+            seenChangeByChannel = mapOf("general" to 1L), vaultConversationIdByChannel = mapOf("v" to "group"),
+        )
+        fun after(before: BetaSpace, now: BetaSpace) =
+            HaydnAppState(spaces = listOf(now)).followingSpaceOwners(HaydnAppState(spaces = listOf(before))).spaces.single()
+        val before = with(general, vault)
+        assertEquals(before.messagesByChannel, after(before, with(general.copy(unreadCount = 3, topic = "New"), vault)).messagesByChannel)
+        for (now in listOf(with(vault), with(general.copy(privacyTier = SpaceChannelPrivacyTier.MEMBERS_ONLY), vault))) {
+            val left = after(before, now)
+            assertTrue(left.messagesByChannel.isEmpty() && left.seenSeqByChannel.isEmpty())
+            assertTrue(left.seenChangeByChannel.isEmpty() && left.readUntilMsByChannel.isEmpty())
+        }
+        // A hub that deletes a vault and makes a channel it can read must not get what people write in the vault.
+        val open = after(after(before, with(general)), with(general, vault.copy(privacyTier = SpaceChannelPrivacyTier.MEMBERS_ONLY)))
+        assertFalse(open.supportsHostedText("v"))
+    }
+
+    @Test
+    fun theNameFitsWhatAHubTakes() {
+        fun name(own: String) = HaydnAppState(meName = own).nameInSpaces
+        assertEquals("a".repeat(64), name("a".repeat(65)))
+        assertEquals("名".repeat(21), name("名".repeat(22)))
+        assertEquals("😀".repeat(16), name("😀".repeat(17)))
+        assertEquals("Member", name(""))
+    }
+
     private fun digest(seq: Long, unread: Long, atMs: Long) = SpaceDigestInfo("s", "general", seq, unread, "Hi", atMs)
     private val BetaSpace.unread get() = manifest.channels.single().unreadCount
 

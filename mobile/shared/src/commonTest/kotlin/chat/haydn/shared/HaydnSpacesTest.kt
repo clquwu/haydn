@@ -219,6 +219,29 @@ class HaydnSpacesTest {
     }
 
     @Test
+    fun vaultsWithLongNamesAreFoundAndFitIntoAnInvitation() {
+        fun offers(name: String, channels: List<String>, title: String) = SpaceVaultBindingPolicy.withOffers(
+            listOf(BetaSpace(SpaceManifestInfo("s", name, founderAccountHex = "aa",
+                channels = channels.map { SpaceChannelInfo(it, it, privacyTier = SpaceChannelPrivacyTier.PRIVATE_VAULT) }))),
+            listOf(BetaConversation(id = "g", coppiceGroupIdHex = "g", title = title, peerAccountIdHex = "", isGroup = true, isLocalCoppiceBacked = true)),
+            mapOf("g" to "aa"),
+        ).single().offeredVaultByChannel
+        for (name in listOf("a".repeat(45), "a".repeat(64), "名".repeat(21))) {
+            val channels = listOf("c".repeat(20), "d".repeat(48))
+            for (channel in channels) {
+                val title = SpaceVaultBindingPolicy.vaultTitle(name, channel)
+                assertTrue(title.encodeToByteArray().size <= 64)
+                assertEquals(title, DisplayNamePolicy.clean(title), "a group keeps it as it is")
+                assertEquals(mapOf(channel to "g"), offers(name, channels, title))
+            }
+        }
+        // Older apps cut off the end. If that is all of the channel's name, nobody can tell which vault it is.
+        val old = "a".repeat(63)
+        assertEquals(mapOf("core" to "g"), offers(old, listOf("core"), old))
+        assertTrue(offers(old, listOf("core", "other"), old).isEmpty())
+    }
+
+    @Test
     fun spaceVaultAutoBindingAcceptsAuthorizedManagerAndFailsClosedOtherwise() {
         val founderHex = "aa".repeat(32)
         val adminHex = "bb".repeat(32)

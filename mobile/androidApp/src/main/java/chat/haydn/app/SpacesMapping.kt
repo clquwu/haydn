@@ -13,11 +13,13 @@ internal fun ActiveSpaceVoiceState.toVoiceSession() = VoiceSession(
 )
 
 /** Only speakers are connected to each other. Nothing carries sound to an audience or a large stage yet. */
-private val ActiveSpaceVoiceState.silent get() = sfuMode || (transportLive && myRole == VoiceStageRole.LISTENER)
+private val ActiveSpaceVoiceState.silent get() =
+    sfuMode || (transportLive && myRole == VoiceStageRole.LISTENER) || statusLabel in listOf(VOICE_ROOM_FULL, VOICE_NOT_LET_IN)
 
 internal fun ActiveSpaceVoiceState.stageStatus() = buildList {
     val label = when (statusLabel) {
-        "Reconnecting audio...", "Removed from stage", "SFU grant invalid", "Paused: IP hiding turned on" -> statusLabel
+        "Reconnecting audio...", "Removed from stage", "SFU grant invalid", "Paused: IP hiding turned on",
+        VOICE_ROOM_FULL, VOICE_NOT_LET_IN -> statusLabel
         else -> when {
             sfuMode -> "Large stages have no sound yet"
             listenerCount > 0 -> "Large stage · Audio only"
@@ -31,7 +33,7 @@ internal fun ActiveSpaceVoiceState.stageStatus() = buildList {
     if (listenerCount > 0) add("$listenerCount in the audience")
     if (handRaised) add("Hand raised")
     if (mutedByMod) add("Muted by moderator")
-    if (silent && !sfuMode) add("You can hear the others once a moderator invites you to speak")
+    if (transportLive && myRole == VoiceStageRole.LISTENER && !sfuMode) add("You can hear the others once a moderator invites you to speak")
 }.joinToString(" · ")
 
 internal fun SpaceVoiceParticipant.stageName(showAudience: Boolean = false): String {

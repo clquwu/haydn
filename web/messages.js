@@ -64,33 +64,46 @@ export class Outbox {
 export class Keeper {
   #outbox;
   #store;
+  /** What is in the store. Until that is known nothing is saved, because that would replace it. */
   #saved;
-  #opened;
-  #saving = new Promise((resolve) => { this.#opened = resolve; });
+  #last = Promise.resolve();
 
   constructor(outbox, store) {
     this.#outbox = outbox;
     this.#store = store;
   }
 
-  /** Puts back what an earlier page left behind. Until then nothing is saved, because that would replace it. */
-  async open() {
-    const waiting = await this.#store.load().catch(() => []);
-    this.#saved = JSON.stringify(waiting);
-    this.#outbox.restore(waiting);
-    this.#opened();
-    await this.keep();
+  #next(work) {
+    const done = this.#last.then(async () => {
+      if (this.#saved === undefined) {
+        const waiting = await this.#store.load();
+        this.#outbox.restore(waiting);
+        this.#saved = JSON.stringify(waiting);
+      }
+      await work();
+    });
+    this.#last = done.catch(() => {});
+    return done;
   }
 
+  async #save(messages) {
+    const now = JSON.stringify(messages);
+    if (now === this.#saved) return;
+    await this.#store.save(messages);
+    this.#saved = now;
+  }
+
+  /** Saves a new message and only then puts it in the outbox. Fails if it can't be saved, and nothing is sent. */
+  add(id, chat, text, at) {
+    return this.#next(async () => {
+      await this.#save([...this.#outbox.toSave(), { id, chat, text, at, state: 'waiting' }]);
+      this.#outbox.add(id, chat, text, at);
+    });
+  }
+
+  /** Saves what has changed, and puts back what an earlier page left behind. What fails is done by the next call. */
   keep() {
-    this.#saving = this.#saving.then(async () => {
-      const messages = this.#outbox.toSave();
-      const now = JSON.stringify(messages);
-      if (now === this.#saved) return;
-      await this.#store.save(messages);
-      this.#saved = now;
-    }).catch(() => {}); // They still go out while this page is open.
-    return this.#saving;
+    return this.#next(() => this.#save(this.#outbox.toSave())).catch(() => {});
   }
 }
 

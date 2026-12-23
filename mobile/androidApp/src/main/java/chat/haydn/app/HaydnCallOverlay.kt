@@ -56,6 +56,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.keepScreenOn
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -106,6 +107,8 @@ internal fun HaydnCallOverlay(
             usePlatformDefaultWidth = false, decorFitsSystemWindows = false,
         ),
     ) {
+        // A locked phone can't read the other one's answer, so it must not lock by itself before the call is connected.
+        if (call.phase != CallPhase.ACTIVE || call.hasVideo) Spacer(Modifier.keepScreenOn())
         key(call.callIdHex) {
             val incoming = call.phase == CallPhase.INCOMING_RINGING
             val showVideo = call.hasVideo && !incoming

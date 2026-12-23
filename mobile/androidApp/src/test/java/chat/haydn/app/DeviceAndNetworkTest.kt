@@ -101,4 +101,15 @@ class DeviceAndNetworkTest {
         val unknown = object : FilterInputStream(ByteArrayInputStream(ByteArray(30_000))) { override fun available() = 0 }
         assertEquals(30_000, unknown.readAtMost(50_000)!!.size)
     }
+
+    @Test
+    fun aChangeThatCantBeSavedIsSaidAndDoesNotCrash() = runBlocking {
+        val said = mutableListOf<String>()
+        assertTrue(saveOrSay(said::add) {})
+        assertTrue(said.isEmpty())
+        assertFalse(saveOrSay(said::add) { throw java.io.IOException("No space left") })
+        assertEquals(1, said.size)
+        assertTrue(runCatching { saveOrSay(said::add) { throw kotlinx.coroutines.CancellationException() } }.isFailure)
+        assertEquals(1, said.size)
+    }
 }

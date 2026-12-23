@@ -1,0 +1,49 @@
+package chat.haydn.shared
+
+/** Between the ID that was sent and the account that sent it. An ID from another phone never has it. */
+private const val SENDER_MARK = ':'
+
+/** The ID of a message as it was sent, which is what other phones know. */
+internal fun sentId(eventIdHex: String): String = eventIdHex.substringBefore(SENDER_MARK)
+
+/**
+ * The messages of a group by ID and sender. Senders pick the IDs, so a member can use the one of somebody else's message
+ * again. The first message here keeps the plain ID, and one of another member gets the sender's account behind it.
+ * Which one is first can differ between phones, so replies and reactions also say who sent the message they mean.
+ */
+internal class GroupMessages(private val group: SmallGroupMeta, private val myAccount: String, messages: List<BetaMessage>) {
+    private val byId = messages.associateBy { it.eventIdHex }
+
+    /** The ID for a message that just arrived. Null if it is here already. */
+    fun newId(sentId: String, sender: String, senderName: String): String? {
+        val first = byId[sentId]
+        if (first != null && !first.fromMe && first.senderName == senderName) return null
+        val withSender = "$sentId$SENDER_MARK$sender"
+        return if (withSender in byId) null else if (first == null) sentId else withSender
+    }
+
+    /** The message that somebody replies or reacts to. Null if it could be another one. Older apps don't say the [sender]. */
+    fun meant(sentId: String, sender: String?): String? {
+        if (sender == null) return sentId.takeIf { group.memberAccountIds.none { "$sentId$SENDER_MARK$it" in byId } }
+        val withSender = "$sentId$SENDER_MARK$sender"
+        if (withSender in byId) return withSender
+        return sentId.takeIf { (senderOf(sentId) ?: sender) == sender }
+    }
+
+    /** Null if the message isn't loaded, or if its sender has another name by now. */
+    fun senderOf(eventIdHex: String): String? {
+        val message = byId[eventIdHex] ?: return null
+        return when {
+            SENDER_MARK in eventIdHex -> eventIdHex.substringAfter(SENDER_MARK)
+            message.fromMe -> myAccount
+            else -> group.memberDisplayNames.entries.firstOrNull { it.value == message.senderName }?.key
+        }
+    }
+}
+
+/** Null if [conversationId] isn't a group. */
+internal fun AndroidHaydnBetaController.groupMessages(conversationId: String): GroupMessages? {
+    val group = bundle.smallGroups[conversationId] ?: return null
+    val chat = bundle.appState.conversations.firstOrNull { it.id == conversationId }
+    return GroupMessages(group, bundle.appState.meAccountIdHex, hydratedOlderMessages[conversationId].orEmpty() + chat?.messages.orEmpty())
+}

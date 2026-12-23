@@ -6,6 +6,8 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFails
 import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
@@ -84,6 +86,21 @@ class NewerAppsTest {
         val open = state(*Array(40) { messages(50, 100_000) }).copy(activeSpaceId = "s", activeSpaceChannelId = "c7").withSpaceMessagesInRoom(HaydnAppState())
         assertTrue(open.size() <= 12_000_000)
         assertTrue(open.spaces.single().messagesByChannel.getValue("c7").size > 30, "the open channel can still scroll")
+    }
+
+    @Test
+    fun noRoomForOlderMessagesIsNotTheStartOfAChannel() {
+        fun page(from: Int) = (from until from + 50).map {
+            SpaceMessageInfo(it.toLong(), "s", "c", "e$it", "aa", "Ada", body = "x".repeat(10_000))
+        }
+        var app = HaydnAppState(activeSpaceId = "s", activeSpaceChannelId = "c",
+            spaces = listOf(BetaSpace(SpaceManifestInfo("s", "S"), messagesByChannel = mapOf("c" to page(1_000)))))
+        fun first() = app.spaces.single().messagesByChannel.getValue("c").first().seq.toInt()
+        app = assertNotNull(app.withOlderMessages("s", "c", page(950)))
+        assertEquals(950, first())
+        repeat(10) { app = app.withOlderMessages("s", "c", page(first() - 50)) ?: app }
+        assertTrue(first() > 450)
+        assertNull(app.withOlderMessages("s", "c", page(first() - 50)))
     }
 
     @Test

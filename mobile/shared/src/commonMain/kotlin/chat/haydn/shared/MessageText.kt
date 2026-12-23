@@ -29,12 +29,25 @@ fun BetaMessage.sentToSomeLabel(): String = when (notSentToNames.size) {
     else -> "Not sent to ${notSentToNames.dropLast(1).joinToString()} and ${notSentToNames.last()}"
 }
 
-/** Fills in the quotes of messages that arrived or were loaded before the one they answer. */
-internal fun List<BetaMessage>.withQuotes(): List<BetaMessage> {
-    if (none { it.replyToEventIdHex != null && it.replyPreviewText == null }) return this
-    val visible = filterNot { it.hiddenLocally }.associateBy { it.eventIdHex }
+/** The message that a reply to [id] quotes, unless it is hidden on this phone. */
+internal fun List<BetaMessage>.quoted(id: String?): BetaMessage? =
+    if (id == null) null else firstOrNull { it.eventIdHex == id && !it.hiddenLocally }
+
+/**
+ * Fills in the quotes of messages that arrived or were loaded before the one they answer, and takes out those of
+ * hidden ones. [hidden] are those that may not be loaded.
+ */
+internal fun List<BetaMessage>.withQuotes(hidden: Set<String> = emptySet()): List<BetaMessage> {
+    if (none { it.replyToEventIdHex != null }) return this
+    val (gone, visible) = partition { it.hiddenLocally || it.eventIdHex in hidden }
+    val hiddenIds = hidden + gone.map { it.eventIdHex }
+    val quotable = visible.associateBy { it.eventIdHex }
     return map { message ->
-        if (message.replyToEventIdHex == null || message.replyPreviewText != null) message
-        else visible[message.replyToEventIdHex]?.summary()?.let { message.copy(replyPreviewText = it.take(80)) } ?: message
+        val target = message.replyToEventIdHex ?: return@map message
+        when {
+            target in hiddenIds -> if (message.replyPreviewText == null) message else message.copy(replyPreviewText = null)
+            message.replyPreviewText != null -> message
+            else -> quotable[target]?.summary()?.let { message.copy(replyPreviewText = it.take(80)) } ?: message
+        }
     }
 }

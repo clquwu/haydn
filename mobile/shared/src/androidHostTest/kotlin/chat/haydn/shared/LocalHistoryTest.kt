@@ -6,6 +6,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlinx.serialization.json.Json
 
 class LocalHistoryTest {
     private fun message(n: Int) = BetaMessage("m$n", fromMe = n % 2 == 0, senderName = null, text = "Text $n", createdAtMs = n.toLong(),
@@ -84,5 +85,31 @@ class LocalHistoryTest {
         } finally {
             dir.deleteRecursively()
         }
+    }
+
+    @Test
+    fun aLongChatWithOnePersonKeepsEverything() {
+        // The other phone's clock runs behind, so the times aren't in order.
+        val all = (1..1_100).map { n -> message(n).let { if (n % 2 == 0) it else it.copy(createdAtMs = n - 40L) } }.toMutableList()
+        all[9] = message(10).copy(eventIdHex = "missed", fromMe = false, delivery = null, isNotice = true)
+        val files = mutableMapOf<String, List<BetaMessage>>()
+        fun save(bundle: PersistedBetaBundle) = bundle.withOlderMessagesInPages { chat, messages -> "$chat ${files.size}".also { files[it] = messages } }
+        fun PersistedBetaBundle.everything() =
+            localHistory["dm"]?.pages.orEmpty().flatMap { files.getValue(it.file) } + appState.conversations.single().messages
+        val chat = BetaConversation("dm", "dm", "Ada", "ada")
+        var bundle = PersistedBetaBundle(appState = HaydnAppState(conversations = listOf(chat)))
+        for (part in all.chunked(100)) {
+            val now = bundle.appState.conversations.single()
+            bundle = save(bundle.copy(appState = bundle.appState.copy(conversations = listOf(now.copy(messages = now.messages + part)))))
+        }
+        assertEquals(all.map { it.eventIdHex }.toSet(), bundle.everything().map { it.eventIdHex }.toSet())
+        assertEquals(all.size, bundle.everything().size)
+        assertTrue(bundle.appState.conversations.single().messages.size < 750)
+        assertTrue(files.values.flatten().any { it.eventIdHex == "missed" }, "the SDK doesn't know about missed calls")
+    }
+
+    @Test
+    fun historySavedByAnOlderVersionStillLoads() {
+        assertEquals(LocalHistory(hiddenEventIds = listOf("m1")), Json.decodeFromString("""{"pages":[],"hiddenEventIds":["m1"]}"""))
     }
 }

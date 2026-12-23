@@ -6,11 +6,16 @@ import kotlin.test.assertEquals
 class SyncPollingPolicyTest {
     @Test
     fun thePhoneMaySleepWhenThereIsNothingToCheck() {
-        fun awake(call: Boolean = false, front: Boolean = false, online: Boolean = true) = SyncPollingPolicy.keepsPhoneAwake(call, front, online)
+        fun awake(call: Boolean = false, front: Boolean = false, online: Boolean = true, nothing: Boolean = false) =
+            SyncPollingPolicy.keepsPhoneAwake(call, front, online, nothing)
         assertEquals(true, awake())
         assertEquals(false, awake(front = true))
         assertEquals(false, awake(online = false))
         assertEquals(true, awake(call = true, front = true, online = false))
+        assertEquals(false, awake(nothing = true), "locked, and no chat could wake it")
+        assertEquals(true, awake(call = true, nothing = true))
+        assertEquals(60_000L, SyncPollingPolicy.backgroundDelayMs(hasActiveCall = false, consecutiveOfflinePolls = 0, nothingToCheck = true))
+        assertEquals(1_500L, SyncPollingPolicy.backgroundDelayMs(hasActiveCall = true, consecutiveOfflinePolls = 0, nothingToCheck = true))
     }
 
     private fun delayMs(

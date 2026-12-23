@@ -1,7 +1,7 @@
 import { execFileSync, spawnSync } from 'node:child_process';
 import { join } from 'node:path';
 import { expect, test, type Phone } from './support/phones';
-import { createAccount, enterPin, fill, openChannel, openChat, openTab, scanQr, send, servers, text } from './support/haydn';
+import { createAccount, enterPin, fill, joinSpace, openChannel, openChat, openTab, scanQr, send, servers, text } from './support/haydn';
 
 // Needs Alice and Bob, with any history. Deletes Bob's account and gives his phone a new one, for the tests after this.
 const HUB = 'http://10.0.2.2:8788';
@@ -50,17 +50,6 @@ async function createSpace(phone: Phone, name: string) {
   const code = await text(phone, /^[0-9a-f]{24}$/).getText();
   await phone.screen.getByLabel('Close sheet').first().tap();
   return `haydn://space/${id}?code=${code}&hub=${encodeURIComponent(HUB)}`;
-}
-
-async function joinSpace(phone: Phone, name: string, link: string) {
-  await phone.openUrl(link);
-  await text(phone, 'Join Space').last().tap();
-  await expect(text(phone, 'Join Space')).not.toBeVisible();
-  // A phone that was in a channel shows one of the new Space.
-  const channels = phone.screen.getByLabel('Show channels or swipe right');
-  if (await channels.isVisible()) await channels.tap();
-  await expect(text(phone, name).first()).toBeVisible();
-  await expect(text(phone, '2 members')).toBeVisible();
 }
 
 /** Up to the moment when the servers are asked. */

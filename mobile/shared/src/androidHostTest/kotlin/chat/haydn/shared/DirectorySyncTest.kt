@@ -57,6 +57,40 @@ class DirectorySyncTest {
         messages = listOf(BetaMessage("m$n", fromMe = false, senderName = null, text = "Hi", createdAtMs = at, timeLabel = "")),
     )
 
+    @Test
+    fun manyGroupsFromOneContactDoNotPushOutPrivateChats() {
+        val private = (1..40).map { chat(it) } + chat(41).copy(isReadOnlyArchive = true)
+        val groups = (100..400).map { chat(it).copy(isGroup = true, peerAccountIdHex = "", memberNames = List(8) { "Somebody with a long name" }, messages = emptyList()) }
+        val phone = Phone(A)
+        phone.knows(groups + private)
+        phone.sync()
+        assertTrue(phone.bundle.appState.chatsNotInBackup > 0)
+        assertTrue(names(phone).containsAll(private.map { it.title }))
+
+        fun owned(count: Int, messages: List<BetaMessage>) = groups.take(count).let { some ->
+            PersistedBetaBundle(
+                smallGroups = some.associate { it.id to SmallGroupMeta(it.id, it.title, "mallory", emptyList()) },
+                appState = HaydnAppState(conversations = some.map { it.copy(messages = messages) }),
+            ).hasEnoughGroupsFrom("mallory")
+        }
+        assertFalse(owned(19, emptyList()))
+        assertTrue(owned(20, emptyList()))
+        assertFalse(owned(50, listOf(BetaMessage("m", fromMe = true, senderName = null, text = "Hi", createdAtMs = 1, timeLabel = ""))))
+    }
+
+    @Test
+    fun moreThan32SpacesAreRestored() {
+        fun spaces(count: Int) = List(count) { RecoverySpaceEntry("sp-${it.toString().padStart(32, '0')}", "https://hub${it % 3}.example.org") }
+        val phone = Phone(A)
+        phone.commitBundle(phone.bundle.copy(pendingSpaceRestores = spaces(60)))
+        phone.sync()
+        assertEquals(spaces(60), phone.read().payload?.spaces)
+        assertEquals(0, phone.bundle.appState.spacesNotInBackup)
+        phone.commitBundle(phone.bundle.copy(pendingSpaceRestores = spaces(500)))
+        phone.sync()
+        assertEquals(500, phone.bundle.appState.spacesNotInBackup + phone.read().payload!!.spaces.size, "the user hears about the others")
+    }
+
     private fun names(phone: Phone) = phone.read().payload?.contacts.orEmpty().map { it.title }.toSet()
 
     /** The order changes too, so contacts move from one page to another. */

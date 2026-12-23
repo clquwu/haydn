@@ -1,7 +1,9 @@
 package chat.haydn.shared
 
 import kotlin.test.Test
+import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
+import kotlin.test.assertFails
 
 class AttachmentNameTest {
     @Test
@@ -25,5 +27,14 @@ class AttachmentNameTest {
     @Test
     fun unsafeProviderTextCannotReorderTheDisplayedExtension() {
         assertEquals("a_b_c.jpg", attachmentDisplayName("a/b\\c\u202E\n", "image/jpeg"))
+    }
+
+    @Test
+    fun hexIsExactAndStrict() {
+        val all = ByteArray(256) { it.toByte() }
+        assertEquals((0..255).joinToString("") { it.toString(16).padStart(2, '0') }, all.toHexLower())
+        assertContentEquals(all, all.toHexLower().hexToBytes())
+        assertContentEquals(all, all.toHexLower().uppercase().hexToBytes())
+        for (bad in listOf("0", "0g", "+1", "-1", " 1", "１２")) assertFails(bad) { bad.hexToBytes() }
     }
 }

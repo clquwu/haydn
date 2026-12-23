@@ -59,6 +59,14 @@ class SpacesIntegrationTest {
         assertFalse('\u2014' in status)
     }
 
+    @Test fun aRoomThatRefusedSaysSoAndClaimsNoConnection() {
+        for (why in listOf(VOICE_ROOM_FULL, VOICE_NOT_LET_IN)) {
+            val session = ActiveSpaceVoiceState("team", "audio", "Audio", myRole = VoiceStageRole.LISTENER, statusLabel = why).toVoiceSession()
+            assertEquals(why, session.statusLabel)
+            assertTrue(session.silent)
+        }
+    }
+
     @Test fun connectionStatusTakesPriorityOverLargeStageLabel() {
         val voice = ActiveSpaceVoiceState("team", "audio", "Audio", sfuMode = true)
         for (label in listOf("Reconnecting audio...", "Removed from stage", "SFU grant invalid",

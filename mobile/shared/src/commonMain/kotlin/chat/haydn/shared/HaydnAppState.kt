@@ -65,6 +65,8 @@ data class HaydnAppState(
     val oldBackupsToDelete: Int = 0,
     /** Chats that didn't fit into the contact backup. */
     val chatsNotInBackup: Int = 0,
+    /** The same for Spaces. */
+    val spacesNotInBackup: Int = 0,
     val readReceiptsEnabled: Boolean = false,
     val appLockEnabled: Boolean = false,
     val passkeyEnabled: Boolean = false,
@@ -129,6 +131,7 @@ data class HaydnAppState(
                             messageId = msg.eventIdHex,
                             snippet = text.take(120),
                             timeLabel = msg.timeLabel,
+                            expiresAtMs = msg.expiresAtMs,
                         ),
                     )
                 }
@@ -318,6 +321,7 @@ data class LocalSearchHit(
     val messageId: String,
     val snippet: String,
     val timeLabel: String,
+    val expiresAtMs: Long? = null,
 )
 
 /** Audit Codex R11-M10: explicit resumable search result distinguishing exhaustive vs partial scan. */

@@ -218,7 +218,7 @@ internal suspend fun AndroidHaydnBetaController.completeJoinerBootstrapFromDecis
         id = groupId,
         coppiceGroupIdHex = groupId,
         // Newer apps don't tell the server their name. It follows inside the chat, and until then this is what the user knows.
-        title = ownerName.takeIf { it != NEW_CONTACT }
+        title = ownerName.takeIf { it != NEW_CONTACT }?.let { DisplayNamePolicy.clean(it) }
             ?: (if (isHandleFlow) "@$pendingKey" else bundle.pendingOutgoingInvites[pendingKey]?.creatorDisplayName).orEmpty().ifBlank { NEW_CONTACT },
         peerAccountIdHex = ownerAccount,
         trustStatus = trust,

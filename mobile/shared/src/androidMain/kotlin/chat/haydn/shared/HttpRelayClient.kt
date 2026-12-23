@@ -1958,6 +1958,7 @@ class HttpRelayClient(
         objectIdHex: String,
         proofForOp: OperatorProofSigner,
         onUnreachable: (String) -> Unit,
+        onFound: (String) -> Unit,
     ): ByteArray? = withContext(Dispatchers.IO) {
         requireHex64(objectIdHex, "objectIdHex")
         val operators = failoverPool.orderedFor(OperatorCapability.SIA, System.currentTimeMillis())
@@ -1973,6 +1974,7 @@ class HttpRelayClient(
                 when (code) {
                     200 -> {
                         failoverPool.recordSuccess(base, OperatorCapability.SIA)
+                        onFound(base)
                         return@withContext body
                     }
                     404 -> failoverPool.recordSuccess(base, OperatorCapability.SIA)

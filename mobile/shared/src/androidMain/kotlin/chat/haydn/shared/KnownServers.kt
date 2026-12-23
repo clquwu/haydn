@@ -1,7 +1,6 @@
 package chat.haydn.shared
 
 import android.content.Context
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -29,11 +28,8 @@ class KnownServers(context: Context, private val controller: AndroidHaydnBetaCon
     suspend fun checkDaily() {
         val now = System.currentTimeMillis()
         if (now - saved.getLong(CHECKED, 0) in 0..DAY_MS) return
-        val answers = (controller.state.value.relayUrls + spareServers).map { it.trim().trimEnd('/') }.distinct().mapNotNull { server ->
-            runCatching { controller.releasePiece(server, "servers.json", 0) }
-                .onFailure { if (it is CancellationException) throw it }
-                .getOrNull()?.toString(Charsets.UTF_8)
-        }
+        val servers = (controller.state.value.relayUrls + spareServers).map { it.trim().trimEnd('/') }.distinct()
+        val answers = controller.releaseFileFromEach(servers, "servers.json")
         if (answers.isEmpty()) return
         saved.edit().putLong(CHECKED, now).apply()
         val (list, text) = answers.mapNotNull { text -> verified(text)?.let { it to text } }.maxByOrNull { it.first.version } ?: return

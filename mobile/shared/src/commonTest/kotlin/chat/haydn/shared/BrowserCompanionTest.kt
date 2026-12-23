@@ -89,4 +89,23 @@ class BrowserCompanionTest {
         }
         assertFalse(BrowserCompanion.digest(chats[0]) == BrowserCompanion.digest(chats[0].copy(unread = 1)))
     }
+
+    @Test
+    fun onlyChatsThatChangedAreMadeAgain() {
+        val chats = BrowserChats()
+        fun state(vararg list: BetaConversation) = HaydnAppState(conversations = list.toList())
+        val quiet = chat("quiet", message("a", at = 1))
+        val busy = chat("busy", message("b", at = 2, expires = 10))
+        val before = chats.of(state(quiet, busy), 0, emptyMap()).associateBy { it.shown.id }
+        fun same(id: String, now: Map<String, BrowserChats.Entry>) = now[id] === before[id]
+
+        val more = chats.of(state(quiet.copy(), busy.copy(messages = busy.messages + message("c", at = 3))), 0, emptyMap()).associateBy { it.shown.id }
+        assertTrue(same("quiet", more) && !same("busy", more))
+        assertEquals(listOf("b", "c"), more.getValue("busy").shown.messages.map { it.id })
+        val reacted = chats.of(state(quiet, busy), 0, mapOf("quiet" to mapOf("a" to mapOf("bob" to "👍")))).associateBy { it.shown.id }
+        assertEquals(listOf("👍"), reacted.getValue("quiet").shown.messages.single().reactions)
+        assertEquals(1, chats.of(state(busy), 9, emptyMap()).single().shown.messages.size)
+        assertEquals(0, chats.of(state(busy), 10, emptyMap()).single().shown.messages.size, "it disappeared without any change")
+        assertEquals(emptyList(), chats.of(state(busy.copy(isLocked = true)), 0, emptyMap()))
+    }
 }

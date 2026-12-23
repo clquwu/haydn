@@ -85,7 +85,9 @@ test('a channel can be created, slowed down, renamed and deleted', async ({ phon
   await closeSheet(alice);
   await send(bob, 'One');
   await expect(text(alice, 'One')).toBeVisible();
-  await send(bob, 'Two');
+  // Refused, so the text stays in the field.
+  await fill(bob.screen.getByRole('textfield').last(), 'Two');
+  await bob.screen.getByLabel('Send message').tap();
   await expect(text(bob, /^Slow mode is on/)).toBeVisible();
   await expect(text(alice, 'Two')).not.toBeVisible();
 

@@ -1,13 +1,16 @@
 package chat.haydn.shared
 
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.conflate
+import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.sync.withLock
-import java.util.concurrent.ConcurrentHashMap
+import kotlinx.serialization.Serializable
 
 internal fun AndroidHaydnBetaController.spaceClient(): HttpSpaceClient =
     HttpSpaceClient(
@@ -17,6 +20,7 @@ internal fun AndroidHaydnBetaController.spaceClient(): HttpSpaceClient =
             signHttpRequestProof(method, originScopedTarget(originAuthority, routeTarget), body)
         },
         tokensByHub = spaceSessionTokens,
+        outages = spaceHubUpkeep.outages,
     )
 
 internal suspend fun AndroidHaydnBetaController.setSpaceHubUrlsLocked(urls: List<String>) {
@@ -42,7 +46,8 @@ internal suspend fun AndroidHaydnBetaController.createSpaceLocked(
         accountIdHex = app.meAccountIdHex,
         name = name.trim(),
         description = description.trim(),
-        founderDisplayName = app.meName.ifBlank { "Member" },
+        founderDisplayName = app.nameInSpaces,
+        known = app.spaces.map { it.id }.toSet(),
     )
     require(app.spaces.none { it.id == manifest.spaceId }) { "The server returned a Space you already have." }
     val defaultChannel = manifest.channels.firstOrNull { it.hostedText }?.channelId ?: "general"
@@ -95,7 +100,7 @@ internal suspend fun AndroidHaydnBetaController.joinSpaceLocked(
             accountIdHex = app.meAccountIdHex,
             spaceId = requestedSpaceId,
             inviteCode = inviteCode.trim(),
-            displayName = app.meName.ifBlank { "Member" },
+            displayName = app.nameInSpaces,
         )
     } catch (e: SpaceHttpStatusException) {
         throw when (e.statusCode) {
@@ -196,7 +201,7 @@ private suspend fun AndroidHaydnBetaController.askForChannel(app: HaydnAppState,
     while (newest == null && !catchUp.isDone) {
         // Each hub numbers messages itself, so all pages have to come from the same one.
         val from = if (usedHub.isEmpty()) hubs else listOf(usedHub)
-        val (hub, page) = client.fetchEvents(from, app.meAccountIdHex, spaceId, channelId, catchUp.seq, catchUp.change, changedSinceMs)
+        val (hub, page) = client.fetchEvents(from, app.meAccountIdHex, spaceId, channelId, catchUp.after, catchUp.change, changedSinceMs)
         usedHub = hub
         val moved = target.activeHubUrl.isNotBlank() && hub != target.activeHubUrl
         if (moved || !catchUp.add(page)) newest = latest(listOf(hub)).second
@@ -250,8 +255,8 @@ internal suspend fun AndroidHaydnBetaController.sendSpaceMessageLocked(
         fallbackHubs = fallbackFor(target, app),
     )
     val text = body.trim()
-    val post = spaceHubUpkeep.unconfirmedPost.forSending(spaceId, channelId, text, replyToEventId, System.currentTimeMillis())
-    spaceHubUpkeep.unconfirmedPost = post
+    val unconfirmed = bundle.unconfirmedPosts
+    val post = unconfirmed.forSending(spaceId, channelId, text, replyToEventId, System.currentTimeMillis())
     val (usedHub, committed) = try {
         spaceClient().postMessage(
             clientEventId = post.eventId,
@@ -263,30 +268,44 @@ internal suspend fun AndroidHaydnBetaController.sendSpaceMessageLocked(
             privacyTier = chDef.privacyTier,
             replyToEventId = replyToEventId,
         )
-    } catch (e: SpaceHttpStatusException) {
-        when (e.statusCode) {
+    } catch (e: Exception) {
+        rememberUnconfirmedLocked(post)
+        when ((e as? SpaceHttpStatusException)?.statusCode) {
             429 -> error(HaydnErrorCopy.SLOW_MODE)
             403 -> error(HaydnErrorCopy.NO_POSTING)
             else -> throw e
         }
     }
-    spaceHubUpkeep.unconfirmedPost = null
-    takeInEventLocked(spaceId, channelId, usedHub, committed)
+    // The hub has it. If this phone can't save it now, it comes again with the channel.
+    quietly {
+        if (post in unconfirmed) commitBundle(bundle.copy(unconfirmedPosts = unconfirmed - post))
+        takeInEventLocked(spaceId, channelId, usedHub, committed)
+    }
     return committed
 }
 
+private fun AndroidHaydnBetaController.rememberUnconfirmedLocked(post: UnconfirmedPost) {
+    val recent = bundle.unconfirmedPosts.filter { it != post && post.atMs - it.atMs in 0L..UNCONFIRMED_FOR_MS }.takeLast(19)
+    val next = bundle.copy(unconfirmedPosts = recent + post)
+    // At least until the app is closed.
+    runCatching { commitBundle(next) }.onFailure { bundle = next }
+}
+
+private const val UNCONFIRMED_FOR_MS = 3_600_000L
+
 /** A post that no hub confirmed. It may be there all the same, so sending it again must use the same ID. */
-internal data class UnconfirmedPost(
+@Serializable
+data class UnconfirmedPost(
     val spaceId: String, val channelId: String, val body: String, val replyToEventId: String?, val eventId: String, val atMs: Long,
 )
 
-/** The same post again if the last one had no answer, otherwise a new one. */
-internal fun UnconfirmedPost?.forSending(
+/** The same post again if it had no answer the last time, otherwise a new one. */
+internal fun List<UnconfirmedPost>.forSending(
     spaceId: String, channelId: String, body: String, replyToEventId: String?, nowMs: Long,
 ): UnconfirmedPost {
-    val same = this?.takeIf {
+    val same = lastOrNull {
         it.spaceId == spaceId && it.channelId == channelId && it.body == body && it.replyToEventId == replyToEventId &&
-            nowMs - it.atMs in 0L..3_600_000L
+            nowMs - it.atMs in 0L..UNCONFIRMED_FOR_MS
     }
     return same ?: UnconfirmedPost(spaceId, channelId, body, replyToEventId, PlatformCrypto.randomBytes(16).toHexLower(), nowMs)
 }
@@ -374,7 +393,17 @@ internal suspend fun AndroidHaydnBetaController.refreshSpacesNow() {
     val deleted = mutableSetOf<String>()
     for ((hub, hubSpaces) in byHub) {
         if (hub.isBlank()) continue
-        val listed = runCatching { client.listSpaces(listOf(hub), app.meAccountIdHex).second }.getOrNull()
+        val listed = try {
+            client.listSpaces(listOf(hub), app.meAccountIdHex).second
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (e !is SpaceHttpStatusException || e.statusCode >= 500) {
+                hubSpaces.filter { it.hubs.size > 1 }.forEach { spaceHubUpkeep.unanswered.tryEmit(it.id) }
+                continue
+            }
+            null
+        }
         val manifests = listed.orEmpty().associateBy { it.spaceId }
         // Removed or banned: the hub still has the Space but no longer lists it for this account.
         // A hub that lost its data doesn't know the Space either, and that must not remove anything.
@@ -543,21 +572,20 @@ private suspend fun AndroidHaydnBetaController.streamSpaceChannel(
             val token = spaceClient().obtainSessionToken(hub, account)
             // Audit H10 & H-10: subscribe BEFORE HTTP catch-up (zero gap window!), trigger catch-up on
             // `resync_required` lag notices, and evict cached token immediately if WS auth is rejected!
-            whileOnHub(spaceId, hub) { SpaceWebSocketClient(socks5ProxyAddress = socks5).streamSession(
+            whileOnHub(spaceId, channelId, hub) { SpaceWebSocketClient(socks5ProxyAddress = socks5).streamSession(
                 hubUrl = hub,
                 sessionToken = token,
                 spaceId = spaceId,
                 channelId = channelId,
                 onConnected = {
+                    // If this fails, messages are missing, and only a new connection asks for them again.
+                    loadSpaceChannel(spaceId, channelId)
                     backoffMs = 1_000L
-                    quietly { loadSpaceChannel(spaceId, channelId) }
                 },
                 onAuthRejected = {
                     spaceClient().evictSessionToken(hub)
                 },
-                onResyncRequired = {
-                    quietly { loadSpaceChannel(spaceId, channelId) }
-                },
+                onResyncRequired = { loadSpaceChannel(spaceId, channelId) },
                 onEvent = { incoming ->
                     serializedTx {
                         // A deletion or edit is saved at once, so the old text doesn't stay on the phone.
@@ -584,17 +612,37 @@ private suspend fun AndroidHaydnBetaController.streamSpaceChannel(
     }
 }
 
-/** Runs [stream] until it ends or the Space moves to another hub. */
-private suspend fun AndroidHaydnBetaController.whileOnHub(spaceId: String, hub: String, stream: suspend () -> Unit) =
-    coroutineScope {
-        val streaming = launch { stream() }
-        val moved = launch {
+private suspend fun AndroidHaydnBetaController.whileOnHub(spaceId: String, channelId: String, hub: String, stream: suspend () -> Unit) =
+    streamWhileOnHub(
+        awaitMove = {
             state.first { app -> app.spaces.firstOrNull { it.id == spaceId }?.activeHubUrl.let { !it.isNullOrBlank() && it != hub } }
-            streaming.cancel()
-        }
-        streaming.join()
-        moved.cancel()
+        },
+        unanswered = spaceHubUpkeep.unanswered.filter { it == spaceId },
+        // Asks the same hub once more, and moves the Space only if that fails too.
+        load = { loadSpaceChannel(spaceId, channelId) },
+        stream = stream,
+    )
+
+/**
+ * Runs [stream] until it ends or the Space moves to another hub. A connection to a hub that hangs is just silent, so
+ * [load] asks for the messages as soon as another request stays [unanswered].
+ */
+internal suspend fun streamWhileOnHub(
+    awaitMove: suspend () -> Unit,
+    unanswered: Flow<*>,
+    load: suspend () -> Unit,
+    stream: suspend () -> Unit,
+) = coroutineScope {
+    val streaming = launch { stream() }
+    val moved = launch {
+        awaitMove()
+        streaming.cancel()
     }
+    val asking = launch { unanswered.conflate().collect { quietly { load() } } }
+    streaming.join()
+    moved.cancel()
+    asking.cancel()
+}
 
 /** Hubs from the settings that are not the Space's own get nothing that is written, searched or managed in it. */
 private fun fallbackFor(space: BetaSpace, app: HaydnAppState): List<String> =
@@ -628,22 +676,11 @@ internal suspend fun AndroidHaydnBetaController.loadOlderSpaceMessagesLocked(
         selectSpaceChannelLocked(spaceId, channelId)
         return bundle.appState.spaces.firstOrNull { it.id == spaceId }?.messagesByChannel?.get(channelId).orEmpty().size
     }
-    val existing = target.messagesByChannel[channelId].orEmpty()
-    val merged = (older + existing).distinctBy { it.seq }.sortedBy { it.seq }.takeLast(MAX_LOADED_SPACE_MESSAGES)
-    val updatedSpace = target.copy(
-        activeHubUrl = usedHub,
-        messagesByChannel = target.messagesByChannel + (channelId to merged),
-    )
-    commitBundle(
-        bundle.copy(
-            appState = bundle.appState.copy(
-                spaces = bundle.appState.spaces.map { if (it.id == spaceId) updatedSpace else it },
-            ),
-        ),
-    )
-    // There may have been no room for them.
+    val next = bundle.appState.withOlderMessages(spaceId, channelId, older)
+        ?: throw NotDoneException("This phone can’t show more of this channel. Search finds older messages.")
+    commitBundle(bundle.copy(appState = next.copy(spaces = next.spaces.map { if (it.id == spaceId) it.onHub(usedHub) else it })))
     val here = bundle.appState.spaces.firstOrNull { it.id == spaceId }?.messagesByChannel?.get(channelId).orEmpty()
-    return (here.size - existing.size).coerceAtLeast(0)
+    return here.size - target.messagesByChannel[channelId].orEmpty().size
 }
 
 internal suspend fun AndroidHaydnBetaController.editSpaceMessageLocked(
@@ -737,15 +774,9 @@ internal suspend fun AndroidHaydnBetaController.deleteSpaceChannelLocked(
             appState = bundle.appState.copy(
                 spaces = bundle.appState.spaces.map { sp ->
                     if (sp.id == spaceId) {
-                        // Audit H09: clear ALL per-channel client caches on delete so a recreated channel starts clean!
+                        // The rest of what is here of the channel goes when this is saved.
                         sp.copy(
                             manifest = manifest,
-                            activeChannelId = if (sp.activeChannelId == channelId) "general" else sp.activeChannelId,
-                            messagesByChannel = sp.messagesByChannel - channelId,
-                            seenSeqByChannel = sp.seenSeqByChannel - channelId,
-                            seenChangeByChannel = sp.seenChangeByChannel - channelId,
-                            readUntilMsByChannel = sp.readUntilMsByChannel - channelId,
-                            voiceParticipantsByChannel = sp.voiceParticipantsByChannel - channelId,
                             vaultConversationIdByChannel = sp.vaultConversationIdByChannel - channelId,
                         ).onHub(usedHub)
                     } else sp
@@ -852,7 +883,8 @@ internal suspend fun AndroidHaydnBetaController.transferSpaceOwnerLocked(
 
 internal suspend fun AndroidHaydnBetaController.refreshVoiceOf(spaceId: String): SpaceVoiceSnapshot {
     val (me, hubs) = serializedTx { bundle.appState.meAccountIdHex to candidateHubsFor(spaceId).second }
-    val (_, snap) = spaceClient().fetchVoiceSnapshot(hubs, me, spaceId)
+    val (usedHub, snap) = spaceClient().fetchVoiceSnapshot(hubs, me, spaceId)
+    if (usedHub != hubs.first()) spaceHubUpkeep.unanswered.tryEmit(spaceId)
     serializedTx { applySpaceVoiceSnapshotLocked(snap) }
     return snap
 }
@@ -875,7 +907,7 @@ internal suspend fun AndroidHaydnBetaController.activateSpacePrivateVaultFlow(
         val linked = target.vaultConversationIdByChannel[channelId]?.takeIf { cid ->
             app.conversations.any { it.id == cid && it.isLocalCoppiceBacked }
         }
-        linked to "${target.name} · #${ch.name}"
+        linked to SpaceVaultBindingPolicy.vaultTitle(target.name, ch.name)
     }
     if (existing != null) return existing
     require(memberConversationIds.isNotEmpty()) {

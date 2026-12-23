@@ -47,6 +47,14 @@ class ChatUiStateTest {
     }
 
     @Test
+    fun searchResultsDisappearWithTheirMessage() {
+        val stays = MessageSearchHit("a", "Amara", "1", "Dinner?", "09:41")
+        val page = MessageSearchPage(listOf(stays, stays.copy(messageId = "2", expiresAtMs = 10)), mapOf("a" to 32L))
+        assertEquals(page, page.withoutExpired(9))
+        assertEquals(page.copy(hits = listOf(stays)), page.withoutExpired(10))
+    }
+
+    @Test
     fun cancelledAndFailedPagesDoNotLoseEarlierHitsOrCursors() = runBlocking {
         val search = MessageSearchState()
         val hit = MessageSearchHit("a", "Amara", "1", "Dinner?", "09:41")

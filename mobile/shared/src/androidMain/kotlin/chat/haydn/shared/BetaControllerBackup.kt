@@ -180,7 +180,8 @@ private fun AndroidHaydnBetaController.restoreDirectory(stored: StoredDirectory,
     commitBundle(
         bundle.copy(
             directoryBackupOffAtMs = if (turnedOff) directory.updatedAtMs else 0L,
-            pendingSpaceRestores = directory.spaces,
+            // Another server's list may have named others that couldn't be reached yet. Their hub knows if they are gone.
+            pendingSpaceRestores = (directory.spaces + bundle.pendingSpaceRestores).distinctBy { it.spaceId },
             knownSpaceHubs = (directory.knownSpaceHubs + bundle.knownSpaceHubs).distinct(),
             oldChatsToClose = bundle.withOldChats(directory.contacts),
             // A key this install made is already published with the username.
@@ -244,15 +245,23 @@ private suspend fun AndroidHaydnBetaController.restoreMessages(subkeys: Recovery
 
     val messages = mutableListOf<ArchivedTextMessage>()
     val missing = mutableMapOf<String, Long>()
+    val chunkChats = mutableMapOf<String, String>()
+    // What was just read from a server doesn't have to be looked for there again.
+    val copies = mutableMapOf<String, BackupCopy>()
     for (ref in manifest?.chunks.orEmpty()) {
         val id = ref.objectIdHex
         val opened = runCatching {
-            val ct = requireNotNull(relay.getBackupChunk(id, proofSigner("GET", "/v1/backup/chunks/$id")))
+            var server = ""
+            val ct = requireNotNull(relay.getBackupChunk(id, proofSigner("GET", "/v1/backup/chunks/$id"), onFound = { server = it.trim().trimEnd('/') }))
             RecoveryBackupCrypto.openArchiveChunk(subkeys.archiveKey, account, id, ref.sha256Hex, ct).messages
+                .also { copies[server] = (copies[server] ?: BackupCopy()).let { it.copy(chunks = it.chunks + id) } }
         }.getOrNull()
-        if (opened == null) missing[id] = PlatformCrypto.nowEpochMillis() else messages += opened
+        if (opened == null) missing[id] = PlatformCrypto.nowEpochMillis() else {
+            messages += opened
+            opened.mainChat()?.let { chunkChats[id] = it }
+        }
     }
-    val ids = messages.map { it.eventIdHex }.distinct()
+    val ids = messages.map { it.backupId }.distinct()
     val restored = bundle.appState.conversations.count { it.isReadOnlyArchive }
     commitBundle(
         bundle.copy(
@@ -260,6 +269,9 @@ private suspend fun AndroidHaydnBetaController.restoreMessages(subkeys: Recovery
             archiveManifestRevision = manifest?.revision ?: 0L,
             archivedChunkRefs = manifest?.chunks.orEmpty(),
             archivedMessageEventIds = ids,
+            backupChunkChats = chunkChats,
+            backupCopies = bundle.backupCopies + copies,
+            restoredBackupRevision = manifest?.takeIf { it.complete }?.revision ?: 0L,
             missingBackupChunks = missing,
             backupUnchecked = unreachable.toList(),
             appState = bundle.appState.copy(

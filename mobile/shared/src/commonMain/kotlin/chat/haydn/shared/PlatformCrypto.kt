@@ -27,11 +27,25 @@ fun String.truncateUtf8Bytes(maxBytes: Int): String {
     return encoded.copyOfRange(0, end).decodeToString()
 }
 
-fun ByteArray.toHexLower(): String = joinToString("") { "%02x".format(it.toInt() and 0xff) }
+private const val HEX_DIGITS = "0123456789abcdef"
+
+fun ByteArray.toHexLower(): String {
+    val out = CharArray(size * 2)
+    forEachIndexed { i, byte ->
+        out[i * 2] = HEX_DIGITS[(byte.toInt() shr 4) and 0xf]
+        out[i * 2 + 1] = HEX_DIGITS[byte.toInt() and 0xf]
+    }
+    return out.concatToString()
+}
 
 fun String.hexToBytes(): ByteArray {
     require(length % 2 == 0) { "Hex string must have even length" }
-    return ByteArray(length / 2) { i ->
-        substring(i * 2, i * 2 + 2).toInt(16).toByte()
-    }
+    return ByteArray(length / 2) { i -> ((hexDigit(this[i * 2]) shl 4) or hexDigit(this[i * 2 + 1])).toByte() }
+}
+
+private fun hexDigit(char: Char): Int = when (char) {
+    in '0'..'9' -> char - '0'
+    in 'a'..'f' -> char - 'a' + 10
+    in 'A'..'F' -> char - 'A' + 10
+    else -> throw NumberFormatException("Not a hex digit")
 }

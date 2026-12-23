@@ -100,7 +100,7 @@ internal fun KeyBackupRow(state: HaydnAppState, controller: HaydnBetaController)
     ) {
         KeyBackupEditor(state, controller, document, export)
         SheetDivider()
-        ContactSync(state.relayConnected, privacyClaims, state.chatsNotInBackup, controller)
+        ContactSync(state.relayConnected, privacyClaims, state.chatsNotInBackup, state.spacesNotInBackup, controller)
     }
 }
 
@@ -195,7 +195,7 @@ private fun KeyBackupForm(
 }
 
 @Composable
-private fun ContactSync(connected: Boolean, privacyClaims: Boolean, chatsLeftOut: Int, controller: HaydnBetaController) {
+private fun ContactSync(connected: Boolean, privacyClaims: Boolean, chatsLeftOut: Int, spacesLeftOut: Int, controller: HaydnBetaController) {
     val sync = rememberEditorAction()
     SheetHint(
         if (privacyClaims) "Your encrypted contact list syncs automatically with a key made from your 24 words."
@@ -218,6 +218,12 @@ private fun ContactSync(connected: Boolean, privacyClaims: Boolean, chatsLeftOut
             else "Your contact list is full. $chatsLeftOut chats aren’t in it and would be missing after a restore.",
         )
     }
+    if (spacesLeftOut > 0) {
+        SheetHint(
+            if (spacesLeftOut == 1) "1 Space doesn’t fit into your backup. After a restore, you’d have to join it again."
+            else "$spacesLeftOut Spaces don’t fit into your backup. After a restore, you’d have to join them again.",
+        )
+    }
     sync.Feedback()
 }
 
@@ -228,7 +234,7 @@ internal fun backupResultText(result: MessageBackupResult): String {
         else -> "Backed up ${result.newMessages} new messages"
     }
     return when (result.serversNotReached) {
-        0 -> done
+        0 -> if (result.unreadHistory) "$done, but some older messages couldn’t be read. Try again later." else done
         1 -> "$done, but 1 server couldn’t be reached. Haydn tries again later."
         else -> "$done, but ${result.serversNotReached} servers couldn’t be reached. Haydn tries again later."
     }

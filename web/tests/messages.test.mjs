@@ -58,7 +58,7 @@ test('a message the phone has taken does not come back with a reload', async () 
   store.kept = [{ id: 'm', chat: 'a', text: 'hi', at: 5, state: 'waiting' }];
   const outbox = new Outbox();
   const keeper = new Keeper(outbox, store);
-  await keeper.open();
+  await keeper.keep();
   outbox.update([chat('a', 'm')], ['a']);
   await keeper.keep();
   assert.deepEqual(store.kept, []);
@@ -69,10 +69,35 @@ test('a message written before the old ones are read does not replace them', asy
   store.kept = [{ id: 'm', chat: 'a', text: 'hi', at: 5, state: 'waiting' }];
   const outbox = new Outbox();
   const keeper = new Keeper(outbox, store);
-  outbox.add('n', 'a', 'quick', 6);
-  keeper.keep();
-  await keeper.open();
+  await keeper.add('n', 'a', 'quick', 6);
   assert.deepEqual(store.kept.map((m) => m.id).sort(), ['m', 'n']);
+});
+
+test('a message is only taken once it is saved, and saved ones survive a store that fails', async () => {
+  const store = new Store();
+  store.kept = [{ id: 'm', chat: 'a', text: 'hi', at: 5, state: 'waiting' }];
+  const { load, save } = store;
+  const outbox = new Outbox();
+  const keeper = new Keeper(outbox, store);
+  const broken = async () => { throw new Error('storage'); };
+
+  store.load = broken;
+  await keeper.keep();
+  await assert.rejects(keeper.add('n', 'a', 'new', 6));
+  assert.deepEqual(store.kept.map((m) => m.id), ['m'], 'what could not be read is not replaced');
+  Object.assign(store, { load, save: broken });
+  await assert.rejects(keeper.add('n', 'a', 'new', 6));
+  assert.deepEqual(outbox.due(60_000), ['m'], 'the old one is back, and the new one does not go out');
+
+  let written;
+  store.save = async (messages) => { await new Promise((resolve) => { written = resolve; }); await save(messages); };
+  const adding = keeper.add('n', 'a', 'new', 6);
+  await new Promise(setImmediate);
+  assert.equal(outbox.get('n'), undefined, 'not before it is written');
+  written();
+  await adding;
+  assert.deepEqual(outbox.due(60_000), ['m', 'n']);
+  assert.deepEqual(store.kept.map((m) => m.id), ['m', 'n']);
 });
 
 test('messages that the phone can’t send are refused before they are sent', () => {

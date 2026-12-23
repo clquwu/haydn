@@ -22,14 +22,19 @@ object SyncPollingPolicy {
     const val MAX_FAST_ENROLLING_POLLS = 60
 
     /** The same while the app is closed. Slower, because every check costs battery. */
-    fun backgroundDelayMs(hasActiveCall: Boolean, consecutiveOfflinePolls: Int): Long = when {
+    fun backgroundDelayMs(hasActiveCall: Boolean, consecutiveOfflinePolls: Int, nothingToCheck: Boolean = false): Long = when {
         hasActiveCall -> 1_500L
+        nothingToCheck -> 60_000L
         consecutiveOfflinePolls > 0 -> (consecutiveOfflinePolls * 10_000L).coerceAtMost(60_000L)
         else -> 5_000L
     }
 
-    /** Without it the phone sleeps between two checks. The open app keeps the phone awake, and offline there is nothing to check. */
-    fun keepsPhoneAwake(callOngoing: Boolean, appInFront: Boolean, online: Boolean): Boolean = callOngoing || (!appInFront && online)
+    /**
+     * Without it the phone sleeps between two checks. The open app keeps the phone awake, and offline or on a locked
+     * phone without any chats there is [nothingToCheck].
+     */
+    fun keepsPhoneAwake(callOngoing: Boolean, appInFront: Boolean, online: Boolean, nothingToCheck: Boolean = false): Boolean =
+        callOngoing || (!appInFront && online && !nothingToCheck)
 
     /**
      * How long to wait before asking again whether someone accepted a request by username. The server never says that

@@ -9,6 +9,8 @@ import androidx.work.NetworkType
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
+import chat.haydn.shared.CALL_NOT_ANSWERED
+import chat.haydn.shared.CallPhase
 import chat.haydn.shared.StorageInitState
 import java.util.concurrent.TimeUnit
 
@@ -37,9 +39,13 @@ class HaydnSyncWorker(
             // The keys stay closed while the phone is locked.
             if (applicationContext.getSystemService(KeyguardManager::class.java).isDeviceLocked) return Result.retry()
             val syncRes = controller.syncNow()
-
+            val call = controller.activeCall.value
+            val rings = (controller.state.value.stayConnected || call.phase.ongoing) && HaydnConnectionService.start(applicationContext)
+            // Only the service rings, and ends the call when nobody answers.
+            if (!rings && call.phase == CallPhase.INCOMING_RINGING && !HaydnConnectionService.appInFront.value) {
+                controller.endActiveCall(CALL_NOT_ANSWERED)
+            }
             HaydnAlerts.postUnread(applicationContext, controller)
-            if (controller.state.value.stayConnected) HaydnConnectionService.start(applicationContext)
             // Audit R4 §2: retry background sync if partial/full sync failed!
             if (syncRes.isFailure || controller.state.value.lastError != null) {
                 Result.retry()

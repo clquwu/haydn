@@ -96,6 +96,18 @@ export async function openActions(phone: Phone, message: string) {
   }, { timeout: 15_000 }).toBe(true);
 }
 
+/** Opens an invite to the Space `name`, joins it, and shows its channels. The owner is the only other member. */
+export async function joinSpace(phone: Phone, name: string, link: string) {
+  await phone.openUrl(link);
+  await text(phone, 'Join Space').last().tap();
+  await expect(text(phone, 'Join Space')).not.toBeVisible();
+  // A phone that was in a channel shows one of the new Space.
+  const channels = phone.screen.getByLabel('Show channels or swipe right');
+  if (await channels.isVisible()) await channels.tap();
+  await expect(text(phone, name).first()).toBeVisible();
+  await expect(text(phone, '2 members')).toBeVisible();
+}
+
 /** Opens a channel of the open Space, once its channel list has finished sliding away. */
 export async function openChannel(phone: Phone, name: string) {
   await phone.screen.keyboard.hide();

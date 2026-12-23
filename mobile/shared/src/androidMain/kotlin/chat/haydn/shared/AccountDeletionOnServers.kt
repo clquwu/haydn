@@ -197,6 +197,7 @@ internal fun AndroidHaydnBetaController.eraseEverythingLocked() {
     verifiedStatementCache.clear()
     forgetLoadedHistory()
     browserSessions.clear()
+    browserChats.clear()
     unsavedMissedCalls.clear()
     spaceSessionTokens.clear()
     sharedAccountRecords.clear()

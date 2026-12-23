@@ -17,6 +17,9 @@ import java.security.spec.X509EncodedKeySpec
 import java.util.Base64
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -55,14 +58,11 @@ class AppUpdates(
     private val _state = MutableStateFlow(AppUpdateState(checkedAtMs = saved.getLong(CHECKED, 0)))
     val state: StateFlow<AppUpdateState> = _state.asStateFlow()
 
-    init {
-        val release = saved.getString(RELEASE, null)?.let(::verified)
-        if (release != null && release.versionCode > installed) show(release) else folder().deleteRecursively()
-    }
-
-    /** Checks once a day. Quiet when that fails. */
+    /** Shows the release found last, and checks once a day. Quiet when that fails. */
     suspend fun checkDaily() {
-        _state.value.release?.let(::show)
+        withContext(Dispatchers.IO) {
+            known().also { if (it == null) folder().deleteRecursively() }
+        }?.let(::show)
         val age = System.currentTimeMillis() - saved.getLong(CHECKED, 0)
         if (age in 0..DAY_MS) return
         runCatching { check() }.onFailure { if (it is CancellationException) throw it }
@@ -71,13 +71,8 @@ class AppUpdates(
     suspend fun checkNow() = run("Couldn’t check for updates. Try again later.") { check() }
 
     private suspend fun check() {
-        val answers = servers(_state.value.release).mapNotNull { server ->
-            runCatching { controller.releasePiece(server, "latest.json", 0) }
-                .onFailure { if (it is CancellationException) throw it }
-                .getOrNull()
-                // A server without releases is no error, but it can't tell us that there are none.
-                ?.toString(Charsets.UTF_8)
-        }
+        // A server without releases is no error, but it can't tell us that there are none.
+        val answers = controller.releaseFileFromEach(servers(_state.value.release), "latest.json")
         val found = answers.mapNotNull { text -> verified(text)?.let { it to text } }.maxByOrNull { it.first.versionCode }
             ?: throw IOException("No server has a release of ours")
         // A server may show an old release that we signed. The newest one ever seen counts.
@@ -86,7 +81,7 @@ class AppUpdates(
         }
         val now = System.currentTimeMillis()
         saved.edit().putLong(CHECKED, now).apply()
-        val newest = saved.getString(RELEASE, null)?.let(::verified)?.takeIf { it.versionCode > installed }
+        val newest = known()
         if (newest != null) show(newest) else _state.value = AppUpdateState(checkedAtMs = now)
     }
 
@@ -116,22 +111,11 @@ class AppUpdates(
         if (apk.length() == release.size && apk.sha256() == release.sha256) return@withContext apk
         if (apk.length() >= release.size) apk.delete()
         if (folder().usableSpace < release.size * 2) throw UpdateProblem("There isn’t enough free space for the update.")
-        for (server in servers(release)) {
-            // Goes on where another server, or an earlier try, stopped.
-            val complete = runCatching {
-                while (apk.length() < release.size) {
-                    _state.value = _state.value.copy(progress = apk.length().toFloat() / release.size)
-                    val piece = controller.releasePiece(server, release.file, apk.length())
-                    if (piece == null || piece.isEmpty() || apk.length() + piece.size > release.size) error("Not the file we need")
-                    apk.appendBytes(piece)
-                }
-            }.onFailure { if (it is CancellationException) throw it }.isSuccess
-            if (complete) {
-                if (apk.sha256() == release.sha256) return@withContext apk
-                apk.delete()
-            }
+        val complete = fetchRelease(release, apk, servers(release)) { server, from ->
+            _state.value = _state.value.copy(progress = from.toFloat() / release.size)
+            controller.releasePiece(server, release.file, from)
         }
-        throw IOException("No server has the whole update")
+        if (complete) apk else throw IOException("No server has the whole update")
     }
 
     private suspend fun openInstaller(apk: File) = withContext(Dispatchers.IO) {
@@ -216,6 +200,9 @@ class AppUpdates(
     private fun seed(): Long = saved.getLong(SEED, 0).takeIf { it != 0L }
         ?: SecureRandom().nextLong().also { saved.edit().putLong(SEED, it).apply() }
 
+    /** The newest release ever seen, if it is newer than this app. */
+    private fun known(): AppRelease? = saved.getString(RELEASE, null)?.let(::verified)?.takeIf { it.versionCode > installed }
+
     private fun folder() = File(app.cacheDir, "update")
 
     /** The user's own servers in any order, then spare ones. */
@@ -272,6 +259,39 @@ private fun File.sha256(): String {
         }
     }
     return digest.digest().toHexLower()
+}
+
+/** Completes [apk] from the first of [servers] that can. Goes on where another server, or an earlier try, stopped. */
+internal suspend fun fetchRelease(release: AppRelease, apk: File, servers: List<String>, piece: suspend (server: String, from: Long) -> ByteArray?): Boolean {
+    for (server in servers) {
+        do {
+            val resumed = apk.length() > 0
+            val complete = runCatching {
+                while (apk.length() < release.size) {
+                    val next = piece(server, apk.length())
+                    if (next == null || next.isEmpty() || apk.length() + next.size > release.size) error("Not the file we need")
+                    apk.appendBytes(next)
+                }
+            }.onFailure { if (it is CancellationException) throw it }.isSuccess
+            if (complete) {
+                if (apk.sha256() == release.sha256) return true
+                apk.delete()
+            }
+            // The damaged part may have been there before, so this server may send all of it once.
+        } while (complete && resumed)
+    }
+    return false
+}
+
+/** What each of [servers] that answers has under [name]. All are asked at once, so the ones that are down cost their time only once. */
+internal suspend fun AndroidHaydnBetaController.releaseFileFromEach(servers: List<String>, name: String): List<String> = coroutineScope {
+    servers.map { server ->
+        async {
+            runCatching { releasePiece(server, name, 0) }
+                .onFailure { if (it is CancellationException) throw it }
+                .getOrNull()?.toString(Charsets.UTF_8)
+        }
+    }.awaitAll().filterNotNull()
 }
 
 /** Null when [server] doesn't have it. */

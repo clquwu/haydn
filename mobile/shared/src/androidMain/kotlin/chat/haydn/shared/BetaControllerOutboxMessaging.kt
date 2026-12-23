@@ -228,44 +228,33 @@ internal suspend fun AndroidHaydnBetaController.sendEventInternal(
         BetaDeliveryStatus.QUEUED_OFFLINE
     }
     val queuedMsg = localPreviewMessage(seq, initialDelivery, quoted?.summary()?.take(80)).copy(replyExpiresAtMs = quoted?.expiresAtMs)
-    // Audit Codex R11-M06: distinguish uncertain durable witness commit from ordinary pre-commit rejection!
+    val expectedAccountIdHex = bundle.appState.meAccountIdHex
+    saveThenDeliver(event.eventIdHex, { persistDraftAndMessage(conversationId, draft, queuedMsg, updatedMeta, alongside) }) {
+        suspend fun transmit() = transmitAdmittedDraftLocked(
+            conversationId = conversationId,
+            seq = seq,
+            queuedMsg = queuedMsg,
+            expectedAccountIdHex = expectedAccountIdHex,
+        )
+        if (asyncTransmit) controllerScope.launch { serializedTx { runCatching { transmit() } } } else transmit()
+    }
+}
+
+/**
+ * Only [save] decides whether a message counts as sent. What fails later is made up for by the next sync, and saying
+ * that it failed would make the user send it twice.
+ */
+internal suspend fun saveThenDeliver(eventIdHex: String, save: () -> Unit, deliver: suspend () -> Unit) {
     try {
-        persistDraftAndMessage(conversationId, draft, queuedMsg, updatedMeta, alongside)
+        save()
     } catch (uncertain: UncertainWitnessCommitException) {
         throw UncertainAdmissionException(
-            eventIdHex = event.eventIdHex,
+            eventIdHex = eventIdHex,
             message = "Checking whether this phone saved your message…",
             cause = uncertain,
         )
     }
-
-    // Audit Codex R10-M07: once `persistDraftAndMessage` succeeds, the message is DURABLY ADMITTED!
-    // Any post-admission transmission or outcome-save failure is non-fatal (returns Result.success so the
-    // composer clears and never duplicates the admitted message; syncNow() reconciles the exact draft!).
-    val expectedAccountIdHex = bundle.appState.meAccountIdHex
-    if (asyncTransmit) {
-        controllerScope.launch {
-            serializedTx {
-                runCatching {
-                    transmitAdmittedDraftLocked(
-                        conversationId = conversationId,
-                        seq = seq,
-                        queuedMsg = queuedMsg,
-                        expectedAccountIdHex = expectedAccountIdHex,
-                    )
-                }
-            }
-        }
-    } else {
-        runCatching {
-            transmitAdmittedDraftLocked(
-                conversationId = conversationId,
-                seq = seq,
-                queuedMsg = queuedMsg,
-                expectedAccountIdHex = expectedAccountIdHex,
-            )
-        }
-    }
+    runCatching { deliver() }
 }
 
 internal suspend fun AndroidHaydnBetaController.transmitAdmittedDraftLocked(
@@ -679,10 +668,11 @@ internal suspend fun AndroidHaydnBetaController.transmitImmutableDraft(
                     .put(JSONObject().put("binding", JSONObject(meta.peerBindingJson)).put("offer", meta.peerOfferHex)),
             )
 
+        val eventHex = exactEventBytes.toHexLower()
         val sendCmd = JSONObject()
             .put("op", "send")
             .put("sequence", draft.sequence)
-            .put("bytes", exactEventBytes.toHexLower())
+            .put("bytes", eventHex)
             .put("authorization", auth)
             .toString()
             .toByteArray(Charsets.UTF_8)
@@ -699,7 +689,7 @@ internal suspend fun AndroidHaydnBetaController.transmitImmutableDraft(
                     JSONObject()
                         .put("op", "send_operation")
                         .put("sequence", draft.sequence)
-                        .put("bytes", exactEventBytes.toHexLower())
+                        .put("bytes", eventHex)
                         .toString()
                         .toByteArray(Charsets.UTF_8),
                 ),
@@ -849,7 +839,7 @@ internal suspend fun AndroidHaydnBetaController.pollConversationMessages(meta: C
     val nowMs = PlatformCrypto.nowEpochMillis()
 
     var peerName = convo.title
-    var newName: Pair<String, Long>? = null
+    var newNameAtMs: Long? = null
     var servers = liveMeta
 
     fun addNotice(notice: BetaMessage) {
@@ -893,7 +883,7 @@ internal suspend fun AndroidHaydnBetaController.pollConversationMessages(meta: C
 
         when (val k = decoded.kind) {
             is EventKind.Text -> {
-                val quoted = k.replyToHex?.let { tid -> mutableMsgs.firstOrNull { it.eventIdHex == tid } }
+                val quoted = mutableMsgs.quoted(k.replyToHex)
                 mutableMsgs.add(
                     BetaMessage(
                         eventIdHex = decoded.eventIdHex,
@@ -1050,10 +1040,10 @@ internal suspend fun AndroidHaydnBetaController.pollConversationMessages(meta: C
             }
             is EventKind.Unknown -> if (decoded.important) addNotice(updateNeededNotice(decoded.eventIdHex, peerName, safeTs))
             is EventKind.ChatServers -> servers = servers.withServersFrom(k, testBuild, ::mayContact)
-            is EventKind.Profile -> if (k.displayName != peerName) {
-                if (!convo.groupOnly && peerName != NEW_CONTACT) mutableMsgs.add(newNameNotice(decoded.eventIdHex, peerName, k.displayName, safeTs))
-                peerName = k.displayName
-                newName = decoded.eventIdHex to safeTs
+            is EventKind.Profile -> DisplayNamePolicy.clean(k.displayName)?.takeIf { it != peerName }?.let { name ->
+                if (!convo.groupOnly && peerName != NEW_CONTACT) mutableMsgs.add(newNameNotice(peerName, name, safeTs, formatTime(safeTs)))
+                peerName = name
+                newNameAtMs = safeTs
             }
             is EventKind.GroupSync -> {
                 try {
@@ -1118,8 +1108,8 @@ internal suspend fun AndroidHaydnBetaController.pollConversationMessages(meta: C
                 showProgressiveRecoveryNudge = if (triggerNudge) true else bundle.appState.showProgressiveRecoveryNudge,
             ),
         ).let {
-            val (id, at) = newName ?: return@let it
-            it.withNameInGroups(meta.peerAccountIdHex, peerName) { before, now -> newNameNotice(id, before, now, at) }
+            val at = newNameAtMs ?: return@let it
+            it.withNameInGroups(meta.peerAccountIdHex, peerName) { before, now -> newNameNotice(before, now, at, formatTime(at)) }
         },
     )
     // Audit Codex R12-M08: apply hydrated older reaction updates ONLY AFTER durable commitBundle succeeds!

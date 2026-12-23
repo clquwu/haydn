@@ -37,6 +37,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
@@ -75,6 +76,7 @@ internal fun SettingsSheet(
     onRunP0Check: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
+    val context = LocalContext.current
     var linkedDevices by remember { mutableStateOf(false) }
     var networkPrivacy by remember { mutableStateOf(false) }
     var deleteAccount by remember { mutableStateOf(false) }
@@ -183,7 +185,7 @@ internal fun SettingsSheet(
                     subtitle = "If one is down, the chat goes on. Both see who chats and when, but not what you write. In each chat, the person who accepted the request decides this for both.",
                     checked = state.keepChatsOnTwoServers,
                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
-                    onCheckedChange = { on -> scope.launch { controller.updatePrivacySettings(keepChatsOnTwoServers = on) } },
+                    onCheckedChange = { on -> scope.launch { saveOrSay(context) { controller.updatePrivacySettings(keepChatsOnTwoServers = on) } } },
                 )
                 SheetDivider()
                 SheetRow("Network privacy & relay verification", Icons.Rounded.Shield, state.relayStatusLabel) {
