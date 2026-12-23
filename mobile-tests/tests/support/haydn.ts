@@ -3,7 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { join } from 'node:path';
 import jsQR from 'jsqr';
 import { PNG } from 'pngjs';
-import { serial, type Phone } from './phones';
+import { APP, serial, type Phone } from './phones';
 
 const RELAY = process.env.HAYDN_RELAY_URL ?? 'http://10.0.2.2:8787';
 
@@ -58,10 +58,18 @@ export async function send(phone: Phone, message: string) {
   await fill(field, message);
   // A keyboard that is still sliding up moves the button away from the tap.
   await expect.poll(async () => {
-    await phone.screen.getByLabel('Send message').tap();
+    const button = phone.screen.getByLabel('Send message');
+    // It is gone as soon as the message is sent, which can take longer than the wait below.
+    if (await button.isVisible()) await button.tap({ timeout: 2_000 }).catch(() => {});
     await new Promise((done) => setTimeout(done, 300));
     return (await field.getText()).includes(message);
   }, { timeout: 15_000 }).toBe(false);
+}
+
+/** Empties the app on both phones and opens it. The tests before may have used the same phones. */
+export async function startOver(...phones: Phone[]) {
+  servers('apps');
+  for (const phone of phones) await phone.launchApp(APP);
 }
 
 /** Opens the chat with `name`, from the chat list or if it is already open. */

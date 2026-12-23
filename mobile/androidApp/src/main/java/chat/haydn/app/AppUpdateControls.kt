@@ -23,6 +23,8 @@ import androidx.lifecycle.compose.LifecycleResumeEffect
 import chat.haydn.shared.AppRelease
 import chat.haydn.shared.AppUpdateState
 import chat.haydn.shared.AppUpdates
+import java.text.DateFormat
+import java.util.Date
 import kotlinx.coroutines.launch
 
 /** In settings: the version, a check by hand, and the update. */
@@ -31,25 +33,34 @@ internal fun AppUpdateRow(updates: AppUpdates) {
     val state by updates.state.collectAsState()
     val scope = rememberCoroutineScope()
     val release = state.release
-    val status = when {
-        release != null -> "Version ${release.version} is available"
-        state.checkedAtMs > 0 -> "Version ${BuildConfig.VERSION_NAME} · Up to date"
-        else -> "Version ${BuildConfig.VERSION_NAME}"
-    }
-    ExpandableRow("App updates", Icons.Rounded.SystemUpdate, status) {
+    ExpandableRow("App updates", Icons.Rounded.SystemUpdate, state.status(BuildConfig.VERSION_NAME, System.currentTimeMillis())) {
         if (release != null) {
             UpdateDetails(release, state)
             Button(onClick = { scope.launch { updates.install() } }, enabled = !state.busy, modifier = SheetControl) {
                 Text(if (state.progress != null) "Downloading…" else "Update")
             }
         } else {
-            SheetHint("Haydn looks for updates once a day, on your own servers.")
+            SheetHint("Haydn looks for updates once a day.")
             FilledTonalButton(onClick = { scope.launch { updates.checkNow() } }, enabled = !state.busy, modifier = SheetControl) {
                 Text(if (state.busy) "Checking…" else "Check for updates")
             }
         }
         InlineFeedback(state.error, isError = true)
+        if (state.canAskSpare) {
+            SheetHint("If your internet works, a spare server of Haydn may have an update and a new list of servers. It sees your IP address, or your proxy’s, but not who you are.")
+            FilledTonalButton(onClick = { scope.launch { updates.askSpareServer() } }, enabled = !state.busy, modifier = SheetControl) {
+                Text("Ask the spare server")
+            }
+        }
     }
+}
+
+/** After two days without an answer, nobody knows any more whether there is a newer one. */
+internal fun AppUpdateState.status(installed: String, nowMs: Long): String = when {
+    release != null -> "Version ${release?.version} is available"
+    checkedAtMs <= 0 -> "Version $installed"
+    nowMs - checkedAtMs in 0..2 * 24 * 3_600_000L -> "Version $installed · Up to date"
+    else -> "Version $installed · Last checked on ${DateFormat.getDateInstance(DateFormat.MEDIUM).format(Date(checkedAtMs))}"
 }
 
 /** Offers an update when it is this phone's turn. Also starts the daily check. */

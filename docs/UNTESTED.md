@@ -11,14 +11,16 @@ The tests run on a build that is shrunk like a release, because that alone broke
 Already covered on two phones: setup, invites, text, reply, reaction, offline send, restart, photos, files, voice notes, audio and video calls, group chat, group call, Spaces (create, join, post, private vault, voice), usernames, restore from 24 words, disappearing messages, browser linking.
 
 ## App: chats
-- [ ] Decline and block a request, and an invite that expired or was already used (S)
+- [x] Decline and block a request, and an invite that was already used
+- [ ] An invite that expired (S)
 - [ ] Verify a contact, and the "Device changed" screen through to a replacement chat (U)
-- [ ] Archive a chat, and start a new one with the same person (N)
+- [x] Archive a chat, and start a new one with the same person
 - [x] Hide a message on this phone
 - [x] Load older messages in a long chat, and jump to a search result
 - [x] Change your display name, also for people who already have you
 - [x] Ask somebody on another server by username (`@name@server`)
-- [ ] Change or remove a username, and pick one that is taken (S)
+- [x] Change a username, and pick one that is taken
+- [ ] Remove a username (S)
 - [x] GIFs: search, favorites and sending
 - [ ] GIFs: from the phone and from the keyboard (S for media)
 - [ ] A file whose server copy expired, and a photo over 7 MB (N)
@@ -37,6 +39,10 @@ Already covered on two phones: setup, invites, text, reply, reaction, offline se
 - [ ] Busy, and losing the network mid-call (N)
 - [x] Group call with three people, and one of them leaving
 - [ ] Group call with four to eight people (N)
+- [ ] Declining on the lock screen while somebody else calls right after, and turning the phone while an invite link or an answered call waits (U)
+- [ ] Video call where one side turns the camera off and on, then both (U)
+- [ ] Hanging up while the server doesn't answer, then calling again at once (U)
+- [ ] A voice note that is being listened to before sending stops when the app goes to the background
 - [ ] Real microphones and cameras, Bluetooth and wired headsets (N)
 
 ## App: groups of 3 to 8
@@ -49,6 +55,12 @@ Already covered on two phones: setup, invites, text, reply, reaction, offline se
 - [ ] Backup file with a passkey (U)
 - [ ] Message backup on, off, and "erase from server" (S)
 - [ ] Fingerprint lock on open, the 30 second rule, and the second passkey step (U)
+- [ ] With the passkey and the app lock on, add a fingerprint to the phone: Haydn says why it stays locked, and the 24 words turn the passkey off
+- [ ] Restore an account with a username, then another person sends a request to that username
+- [ ] With the app lock on, choose a photo for longer than 30 seconds, and a place for “Save file”: Haydn says that it was locked meanwhile (U)
+- [ ] Two phones on one account with a username: neither signs it again all the time (N)
+- [ ] Unsent text stays while switching chats and channels and turning the phone, and is gone after the app lock (U)
+- [ ] A restore that is cut off (app killed) while one of two servers is down (U)
 - [x] Notifications and background sync while the app is closed
 - [ ] Battery use of "Stay connected" on a real phone (N)
 - [ ] Upgrading from an older version with existing chats (N)
@@ -57,6 +69,10 @@ Already covered on two phones: setup, invites, text, reply, reaction, offline se
 - [x] Nothing goes around a proxy that is down
 - [ ] A SOCKS5 or Tor proxy that works (N)
 - [x] Two servers, and one of them going down
+- [ ] A normal build shows no **Linked devices** in the settings (U)
+- [ ] All servers of a phone gone: **App updates** offers to ask the spare server directly (U)
+- [ ] A Space link whose first server is down: the app asks the two others in the link (U)
+- [ ] A new two-phone check that a locked phone gets messages at once, and uses little mobile data and battery overnight (N)
 - [x] A chat on two servers: each of them going down and coming back, and turning it off and on
 - [ ] A locked phone hearing about a message while the chat's first server is down (N)
 - [x] A server restored from a backup, with the phones going on
@@ -73,8 +89,12 @@ Already covered on two phones: setup, invites, text, reply, reaction, offline se
 - [x] Stage channels: moved on and off the stage by a moderator
 - [x] Unread counts
 - [ ] A private vault with three or more people (N)
+- [ ] A restored Space whose server is gone: "Try again" and "Remove from this phone" under **Add** (U)
+- [ ] A long chat with a gap in its older messages: the second "Load older messages" button fills it (U)
+- [ ] A copied post without its author's signature says "Not signed by the author" (U, S)
 
 ## Linked browser
+Not in the first version, so none of this holds up the launch.
 - [ ] Firefox and Safari, and a browser on another computer over HTTPS (N; tested in Chromium on the same computer)
 - [x] Two tabs, and unlinking from the browser
 - [ ] Two linked browsers at once (N)

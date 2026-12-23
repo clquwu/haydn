@@ -1,5 +1,6 @@
 package chat.haydn.shared
 
+import kotlinx.coroutines.CancellationException
 import android.content.Context
 import android.os.Build
 import android.util.Base64
@@ -1023,7 +1024,7 @@ internal suspend fun AndroidHaydnBetaController.createDirectDmAsOwner(
                 toJoinerPostCap = p2.toHexLower()
                 toJoinerGetCap = g2.toHexLower()
                 p1.fill(0); g1.fill(0); p2.fill(0); g2.fill(0)
-            }
+            }.onFailure { if (it is CancellationException) throw it }
             val capSuffix = if (toOwnerChan.isNotEmpty()) {
                 "|$toOwnerChan|$toOwnerPostCap|$toJoinerChan|$toJoinerGetCap"
             } else ""

@@ -26,13 +26,15 @@ class KnownServers(context: Context, private val controller: AndroidHaydnBetaCon
 
     /** Quiet when that fails: the list we have goes on working. */
     suspend fun checkDaily() {
-        val now = System.currentTimeMillis()
-        if (now - saved.getLong(CHECKED, 0) in 0..DAY_MS) return
+        if (System.currentTimeMillis() - saved.getLong(CHECKED, 0) !in 0..DAY_MS) checkNow()
+    }
+
+    suspend fun checkNow() {
         val servers = (controller.state.value.relayUrls + spareServers).map { it.trim().trimEnd('/') }.distinct()
-        val answers = controller.releaseFileFromEach(servers, "servers.json")
-        if (answers.isEmpty()) return
-        saved.edit().putLong(CHECKED, now).apply()
-        val (list, text) = answers.mapNotNull { text -> verified(text)?.let { it to text } }.maxByOrNull { it.first.version } ?: return
+        // Only a list with our signatures counts as an answer. Otherwise the next check doesn't wait a day.
+        val (list, text) = controller.releaseFileFromEach(servers, "servers.json")
+            .mapNotNull { text -> verified(text)?.let { it to text } }.maxByOrNull { it.first.version } ?: return
+        saved.edit().putLong(CHECKED, System.currentTimeMillis()).apply()
         if (list.version <= (_list.value?.version ?: 0)) return
         saved.edit().putString(LIST, text).apply()
         _list.value = list

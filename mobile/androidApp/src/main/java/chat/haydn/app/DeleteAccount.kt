@@ -75,6 +75,7 @@ private fun Part(title: String, text: String) = Column(verticalArrangement = Arr
 @Composable
 internal fun AccountDeletionScreen(deletion: AccountDeletion, controller: HaydnBetaController) {
     val deleting by controller.deletingAccount.collectAsState()
+    val state by controller.state.collectAsState()
     val action = rememberEditorAction()
     var erase by remember { mutableStateOf(false) }
     HaydnTheme(darkTheme = true) {
@@ -93,6 +94,7 @@ internal fun AccountDeletionScreen(deletion: AccountDeletion, controller: HaydnB
                     deletion.waitingFor.forEach { Text(it, style = MaterialTheme.typography.titleMedium) }
                     SheetHint("A server may be down, or too old to delete accounts. You can try again later. Until then, Haydn doesn’t send or receive anything.")
                 }
+                if (deletion.canBeUndone) deletion.spacesNotes(state.spaces.map { it.id }).forEach { Text(it) }
                 action.Feedback()
                 Button({
                     action.run("Trying again…", "That didn’t work. Unlock your phone, check your connection and try again.") {
@@ -100,8 +102,8 @@ internal fun AccountDeletionScreen(deletion: AccountDeletion, controller: HaydnB
                         null
                     }
                 }, SheetControl, enabled = !action.busy) { Text("Try again") }
-                if (!deletion.begun && !deletion.erasing) OutlinedButton({
-                    action.run("One moment…", "That didn’t work. Unlock your phone and try again.") {
+                if (deletion.canBeUndone) OutlinedButton({
+                    action.run("Asking the servers…", "That didn’t work. Unlock your phone and try again.") {
                         controller.keepAccount()
                         null
                     }
@@ -135,10 +137,19 @@ internal fun AccountDeletionScreen(deletion: AccountDeletion, controller: HaydnB
 }
 
 private val AccountDeletion.onlyPhoneIsLeft get() = erasing || waitingFor.isEmpty()
+private val AccountDeletion.canBeUndone get() = !begun && !erasing
+
+/** What doesn't come back when the user keeps the account. [here] are the Spaces that are still on this phone. */
+internal fun AccountDeletion.spacesNotes(here: List<String>): List<String> {
+    val (unsure, gone) = spaces.entries.partition { it.key in here }
+    fun note(start: String, some: List<Map.Entry<String, String>>) = if (some.isEmpty()) null else "$start: ${some.joinToString { it.value }}"
+    return listOfNotNull(note("Already deleted for all members", gone), note("May already be deleted for all members", unsure))
+}
 
 internal fun AccountDeletion.title(deleting: Boolean): String = when {
     deleting -> "Deleting your account"
     onlyPhoneIsLeft -> "This phone isn’t erased yet"
     begun -> "Your account isn’t deleted everywhere yet"
+    unsure.isNotEmpty() -> "Your account may already be deleted"
     else -> "Your account wasn’t deleted"
 }

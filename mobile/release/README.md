@@ -5,13 +5,19 @@
    - `copy-keys.sh ~/haydn-keys /Volumes/USB1 /Volumes/USB2` copies them to USB sticks. Keep those in different places. Without these keys nobody can ever update again.
    - `key-to-yubikey.sh ~/haydn-keys/release.key` puts the release key on a YubiKey. After that, delete `release.key` from this computer. Android's own tools need their key as a file, so `haydn.p12` stays.
 2. Copy `settings.example` to a place outside this repository and fill it in.
-3. Make the signed list of servers with `list.sh`, also from there. Two of its three signers have to sign. New users start with the first three servers on it, so put servers with the most room first.
-   `SERVERS` in the settings is built into the app: these servers are asked for updates and new lists too, even by phones whose own servers are all gone. Name at least one on another domain.
-4. Commit everything, then run:
+3. Make the signed list of servers with `list.sh`, also from there. Two of its three signers have to sign. New users start with the first three servers of different operators on it, so put servers with the most room first.
+   `SERVERS` in the settings is built into the app: that address is asked for updates and new lists too, through the phone's own servers. When all of those are gone, the app offers to ask it directly. Name at least one that is none of the servers on the list, on another domain and best at another provider. It has to be a full Haydn server, a small one is enough: a plain web host can't send the app in the pieces that phones ask for.
+4. Build the encryption library, which isn't in the repository. It needs Rust and Android's NDK. Do it again whenever `core/vendor/coppice-client` has changed:
+
+       git submodule update --init
+       core/scripts/build_android_coppice.sh arm64-v8a
+
+   The script notes what the library was built from in the file `built-from` next to it. The release script stops if that isn't `core/vendor/coppice-client` as it is now, or if the library was changed since.
+5. Commit everything, then run:
 
        mobile/release/release.sh ~/haydn-keys/settings 0.3.0 "What is new, in a sentence or two."
 
-It builds the shrunk app, signs it, writes the signed file `latest.json` and the download page, and copies them to your servers. The app itself goes first and `latest.json` last, so a phone never hears about a release that isn't there yet.
+It builds the shrunk app, signs it, writes the signed file `latest.json` and the download page, and copies them with the signed list of servers to the servers in `PUBLISH_TO`. The spare one belongs there too. The app itself goes first and `latest.json` last, so a phone never hears about a release that isn't there yet.
 
 Before it builds, it lets the app's own code check the list of servers. Every try takes a new number, so numbers can be missing. If something goes wrong, correct what the message says and run it again.
 

@@ -100,4 +100,9 @@ class ChatUiStateTest {
         assertEquals("Device changed. Sending paused", chat.chatStatus)
         assertEquals("Archived · Read only", chat.copy(isReadOnlyArchive = true).chatStatus)
     }
+
+    @Test
+    fun anEmojiIsOneLetter() {
+        assertEquals(listOf("🌻", "É", ""), listOf("🌻 Mia", " éa", " ").map { chat.haydn.ui.model.firstLetter(it) })
+    }
 }

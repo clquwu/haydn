@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { arrange } from '../arrange.js';
-import { Keeper, Outbox, dropExpired, tooLong } from '../messages.js';
+import { Keeper, Outbox, Sender, dropExpired, tooLong, watch } from '../messages.js';
 
 const chat = (id, ...messages) => ({ id, messages: messages.map((m) => (typeof m === 'string' ? { id: m } : m)) });
 
@@ -16,6 +16,7 @@ test('a message is sent again until the phone answers, even if it never shows up
   assert.deepEqual(outbox.due(60_000), []);
   assert.deepEqual(outbox.toSave(), []);
   assert.equal(outbox.of('a')[0].state, 'sent', 'shown until the phone’s copy is there');
+  assert.equal(outbox.of('a')[0].status, 'Sending', 'the phone may still be offline');
   outbox.update([chat('b', 'other')], ['a', 'b']);
   assert.equal(outbox.of('a').length, 1);
   outbox.update([chat('a', 'newer')], ['a', 'b']);
@@ -96,8 +97,53 @@ test('a message is only taken once it is saved, and saved ones survive a store t
   assert.equal(outbox.get('n'), undefined, 'not before it is written');
   written();
   await adding;
-  assert.deepEqual(outbox.due(60_000), ['m', 'n']);
+  assert.deepEqual(outbox.of('a').map((m) => m.id), ['m', 'n']);
   assert.deepEqual(store.kept.map((m) => m.id), ['m', 'n']);
+});
+
+/** An outbox whose requests end when the test says so. */
+function sending(t) {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 });
+  const outbox = new Outbox();
+  const open = new Map();
+  const asked = [];
+  const post = ({ id }) => new Promise((resolve, reject) => {
+    assert.ok(!open.has(id), 'the last request for it is still open');
+    asked.push(id);
+    open.set(id, (error) => { open.delete(id); if (error) reject(error); else resolve(); });
+  });
+  const sender = new Sender(outbox, post, () => {});
+  const end = async (id, error) => { open.get(id)(error); await new Promise(setImmediate); };
+  const later = (ms) => { t.mock.timers.tick(ms); sender.run(); };
+  return { outbox, sender, asked, end, later };
+}
+
+test('a chat’s messages go out in the order they were written, also after a reload and after a failure', async (t) => {
+  const { outbox, sender, asked, end, later } = sending(t);
+  outbox.restore(['a1', 'a2', 'a3'].map((id) => ({ id, chat: 'a', text: id, at: 1, state: 'waiting' })));
+  outbox.add('b1', 'b', 'hi', 2);
+  sender.run();
+  assert.deepEqual(asked, ['a1', 'b1'], 'other chats don’t wait');
+  await end('a1', new Error('unavailable'));
+  assert.deepEqual(asked, ['a1', 'b1'], 'the next one doesn’t overtake it, and it is not tried again at once');
+  later(9_000);
+  await end('a1');
+  await end('a2', Object.assign(new Error('refused'), { refused: true }));
+  assert.deepEqual(asked, ['a1', 'b1', 'a1', 'a2', 'a3']);
+  assert.equal(outbox.get('a2').state, 'failed');
+});
+
+test('a request that takes long is not made a second time next to it', async (t) => {
+  const { outbox, sender, asked, end, later } = sending(t);
+  outbox.add('m', 'a', 'hi', 0);
+  sender.run();
+  for (let i = 0; i < 19; i++) later(1_000);
+  assert.deepEqual(asked, ['m']);
+  await end('m');
+  later(7_000);
+  assert.deepEqual(asked, ['m'], 'the phone has time to answer');
+  later(2_000);
+  assert.deepEqual(asked, ['m', 'm']);
 });
 
 test('messages that the phone can’t send are refused before they are sent', () => {
@@ -126,6 +172,33 @@ test('a quote goes when the quoted message expires', () => {
   assert.equal(answered.messages[0].quote, 'secret');
   assert.equal(dropExpired([answered], 100), Infinity);
   assert.equal(answered.messages[0].quote, undefined);
+});
+
+test('the open chat is only drawn again when something in it changed', () => {
+  const outbox = new Outbox();
+  const chats = new Map([['open', chat('open', { id: 'x', quote: 'secret', quote_expires: 100 }, { id: 'y', expires: 200 })], ['other', chat('other')]]);
+  const changed = watch();
+  const draws = () => changed(chats.get('open'), chats.get('open').messages, outbox.version);
+  assert.equal(draws(), true);
+  for (let i = 0; i < 1_000; i++) {
+    const news = chat('other', `m${i}`);
+    chats.set('other', news);
+    outbox.update([news], ['open', 'other']);
+    dropExpired(chats.values(), 50);
+    assert.equal(draws(), false);
+  }
+  for (const now of [100, 200]) {
+    dropExpired(chats.values(), now);
+    assert.equal(draws(), true, 'something expired');
+    assert.equal(draws(), false);
+  }
+  outbox.add('m', 'open', 'hi', 0);
+  assert.equal(draws(), true);
+  outbox.answered('m', true);
+  assert.equal(draws(), true);
+  chats.set('open', chat('open', 'm'));
+  outbox.update([chats.get('open')], ['open', 'other']);
+  assert.equal(draws(), true);
 });
 
 /** As much of a list element as `arrange` uses. */

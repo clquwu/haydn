@@ -104,7 +104,7 @@ internal fun InlineImageView(
             GifTile(cache, id, if (photo) "Photo" else "Animated GIF", Modifier.matchParentSize(), photo = photo) {
                 val (key, sha256) = requireNotNull(message.fileKeyHex) to requireNotNull(message.fileSha256Hex)
                 val chat = conversation.coppiceGroupIdHex
-                if (photo) controller.loadPhoto(chat, id, key, sha256, message.mediaMirrors).getOrThrow()
+                if (photo && !message.isSmallPhoto) controller.loadPhoto(chat, id, key, sha256, message.mediaMirrors).getOrThrow()
                 else controller.downloadAndDecryptMedia(chat, id, key, sha256, message.mediaMirrors).getOrThrow()
             }
         }

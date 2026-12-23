@@ -74,7 +74,7 @@ class HaydnSpacesTest {
     }
 
     @Test
-    fun selectiveMultiHubHibernationKeepsOneForegroundHubAndParksBackups() {
+    fun onlySafeHubAddressesAreUsedAndInOrder() {
         // Audit C-05: orderedCandidateHubs rejects cleartext non-loopback HTTP, paths, credentials, and SSRF hosts!
         val ordered = SpaceHubFailoverPolicy.orderedCandidateHubs(
             manifestHubs = listOf(
@@ -92,12 +92,6 @@ class HaydnSpacesTest {
             listOf("https://fi.haydn.chat", "https://at.haydn.chat", "https://pl.haydn.chat", "http://127.0.0.1:8788"),
             ordered,
         )
-        val plan = SpaceHubFailoverPolicy.planSelectiveHibernation(
-            activeSpaceHub = "https://fi.haydn.chat/",
-            allJoinedSpaceHubs = listOf("https://fi.haydn.chat", "https://at.haydn.chat", "https://pl.haydn.chat", "https://at.haydn.chat"),
-        )
-        assertEquals("https://fi.haydn.chat", plan.foregroundHub)
-        assertEquals(listOf("https://at.haydn.chat", "https://pl.haydn.chat"), plan.parkedHubs)
     }
 
     @Test
@@ -121,8 +115,13 @@ class HaydnSpacesTest {
             parsed,
         )
 
+        val hubs = listOf("https://a.example", "https://b.example", "https://c.example", "https://d.example")
+        val withBackups = SpaceInviteLink.build("sp-1", "a1b2c3d4e5f60718", hubs[0], hubs)
+        assertEquals("haydn://space/sp-1?code=a1b2c3d4e5f60718&hub=https%3A%2F%2Fa.example&hub2=https%3A%2F%2Fb.example&hub3=https%3A%2F%2Fc.example", withBackups)
+        assertEquals(ParsedSpaceInvite("sp-1", "a1b2c3d4e5f60718", hubs[0], hubs.subList(1, 3)), SpaceInviteLink.parse(withBackups))
+
         // Reject short/non-hex invite code, bad scheme, traversal space ID, and invalid hub scheme.
-        assertEquals(null, SpaceInviteLink.parse("https://evil.example/space/sp-1?code=a1b2c3d4e5f60718"))
+        assertEquals(null, SpaceInviteLink.parse("https://evil.example/other/sp-1?code=a1b2c3d4e5f60718"))
         assertEquals(null, SpaceInviteLink.parse("haydn://space/../etc?code=a1b2c3d4e5f60718"))
         assertEquals(null, SpaceInviteLink.parse("haydn://space/sp-1?code=short"))
         assertEquals(null, SpaceInviteLink.parse("haydn://space/sp-1?code=a1b2c3d4e5f60718&hub=javascript%3Aalert(1)"))

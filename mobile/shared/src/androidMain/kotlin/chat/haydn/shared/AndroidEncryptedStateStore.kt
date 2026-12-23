@@ -241,12 +241,27 @@ data class VerifiedContactRecord(
     val verifiedAtMs: Long,
 )
 
+/** Every record of the user's own account from the first on. A new server takes nothing less, and the old ones may be gone. */
+@Serializable
+data class OwnHistory(val accountIdHex: String = "", val statements: List<String> = emptyList()) {
+    /** With [latest], which has number [revision]. Null when some in between are missing. */
+    fun with(accountIdHex: String, latest: String, revision: Long): OwnHistory? {
+        val known = if (accountIdHex == this.accountIdHex) statements else emptyList()
+        return when {
+            known.getOrNull((revision - 1).toInt()) == latest -> this
+            known.size + 1L == revision -> OwnHistory(accountIdHex, known + latest)
+            else -> null
+        }
+    }
+}
+
 @Serializable
 data class PersistedBetaBundle(
     val generation: Long = 1L,
     val activeAccountNamespace: String = "haydn.beta.account.v1",
     val appState: HaydnAppState = HaydnAppState(),
     val myLatestStatementJson: String? = null,
+    val myHistory: OwnHistory = OwnHistory(),
     /** Pending consecutive own AccountStatements persisted BEFORE local CoppiceAccount observation (Audit R4-H03). */
     val pendingOwnAccountStatements: List<String> = emptyList(),
     /** Statement JSONs still needing publication confirmation across all configured operators (Audit R4-H02). */
@@ -304,8 +319,11 @@ data class PersistedBetaBundle(
     /** The contact list for a restore: the highest revision this phone used, and what each server has, by address. */
     val directoryRevision: Long = 0L,
     val directoryOn: Map<String, String> = emptyMap(),
+    val directoryRevisionOn: Map<String, Long> = emptyMap(),
     /** Servers that a restore couldn't ask, with the revision it used instead. Theirs may be newer. */
     val directoryUnchecked: Map<String, Long> = emptyMap(),
+    /** Since when a page of the stored contact list is missing on every server. */
+    val directoryLostSinceMs: Long = 0L,
     /** When the restored directory was written, if it said that the message backup is off. */
     val directoryBackupOffAtMs: Long = 0L,
     /** Layer 3: Encrypted message archive state (on unless the user turned it off). */
@@ -322,8 +340,8 @@ data class PersistedBetaBundle(
     val hiddenInBackup: Map<String, Long> = emptyMap(),
     /** By chat, up to when messages had to leave the full backup. [EVERY_CHAT] counts for all of them. */
     val backupKeepsSince: Map<String, Long> = emptyMap(),
-    /** The chat that fills more than half of a chunk, by chunk. Not known for chunks from an older version. */
-    val backupChunkChats: Map<String, String> = emptyMap(),
+    /** How much text of which chat is in a chunk, by chunk. Not known for chunks from an older version. */
+    val backupChunkText: Map<String, Map<String, Int>> = emptyMap(),
     /** The list that a restore found, if nothing was missing in it. An older one on another server may still have what was hidden since. */
     val restoredBackupRevision: Long = 0L,
     /** Every hub that was ever used, because an account that is deleted has to be deleted there too. */
@@ -354,7 +372,6 @@ data class PersistedBetaBundle(
     val linkedDeviceLabels: Map<String, String> = emptyMap(),
     /** Spaces from the recovery directory that this phone has not rejoined yet. */
     val pendingSpaceRestores: List<RecoverySpaceEntry> = emptyList(),
-    val unconfirmedPosts: List<UnconfirmedPost> = emptyList(),
     /** Private channels to linked browsers, by device ID. */
     val browserLinks: Map<String, BrowserLink> = emptyMap(),
     /** SDK message rows to delete, per Coppice chat: row ID to deadline. */
@@ -378,7 +395,12 @@ data class GroupIntroduction(
     val sent: Boolean = false,
     val expiresAtMs: Long = 0L,
     val nextTryAtMs: Long = 0L,
-)
+    /** The server of [link] if this phone didn't use it before. It is only contacted once the user [agreed]. */
+    val otherServer: String = "",
+    val agreed: Boolean = false,
+) {
+    val waitsForYes: Boolean get() = otherServer.isNotEmpty() && !agreed
+}
 
 @Serializable
 data class GroupInviteToPass(val groupIdHex: String, val from: String, val to: String, val link: String)
@@ -800,8 +822,7 @@ class AndroidEncryptedStateStore(context: Context) {
             }
             commitUncertain = false
             // Clean up any abandoned uncommitted generation files from interrupted saves
-            pruneOldGenerationFiles(keepName = keepFileName)
-            historyPages.deleteAllExcept(decoded.historyFiles)
+            pruneOldFiles(keepName = keepFileName, keepPages = decoded.historyFiles)
             decoded.withCleanNames()
         } finally {
             key.fill(0)
@@ -878,8 +899,7 @@ class AndroidEncryptedStateStore(context: Context) {
             // Advance witness CAS ONLY AFTER unique immutable generation file is durable on disk!
             writeWitnessBound(nextBundle.generation, sealedSha)
             // Safe to prune superseded generation files & legacy state.enc now that witness points to nextGen
-            pruneOldGenerationFiles(keepName = candidateTarget.name)
-            historyPages.deleteAllExcept(nextBundle.historyFiles)
+            pruneOldFiles(keepName = candidateTarget.name, keepPages = nextBundle.historyFiles)
             legacyStateFile.delete()
             nextBundle
         } catch (t: Throwable) {
@@ -920,11 +940,11 @@ class AndroidEncryptedStateStore(context: Context) {
         }
     }
 
-    private fun pruneOldGenerationFiles(keepName: String) {
-        dir.listFiles()?.forEach { f ->
-            if (f.name.startsWith("state.g") && f.name.endsWith(".enc") && f.name != keepName) {
-                f.delete()
-            }
+    /** Runs with every save, so it goes through the folder only once. */
+    private fun pruneOldFiles(keepName: String, keepPages: Set<String>) {
+        dir.list()?.forEach { name ->
+            val oldState = name.startsWith("state.g") && name.endsWith(".enc") && name != keepName
+            if (oldState || historyPages.isLeftOver(name, keepPages)) File(dir, name).delete()
         }
     }
 
@@ -1302,9 +1322,8 @@ class AndroidEncryptedStateStore(context: Context) {
         )
         legacyStateFile.delete()
         dir.listFiles()?.forEach { f ->
-            if (f.name.startsWith("state.g")) f.delete()
+            if (f.name.startsWith("state.g") || historyPages.isLeftOver(f.name, used = emptySet())) f.delete()
         }
-        historyPages.deleteAllExcept(emptySet())
         if (!preserveRestoreTransaction) {
             restoreTxDir.listFiles()?.forEach { f ->
                 if (f.name.startsWith("restore_tx.")) f.delete()

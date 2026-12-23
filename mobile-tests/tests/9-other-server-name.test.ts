@@ -1,8 +1,8 @@
 import { expect, test } from './support/phones';
-import { createAccount, field, fill, openChat, openTab, send, servers, text } from './support/haydn';
+import { createAccount, field, fill, openChat, openTab, send, startOver, text } from './support/haydn';
 
 test.describe.configure({ mode: 'serial' });
-test.beforeAll(() => servers('apps'));
+test.beforeAll(({ phones: { alice, bob } }) => startOver(alice, bob));
 
 // Alice and Bob have no server in common.
 const name = `bob_${Date.now().toString(36).slice(-6)}`;

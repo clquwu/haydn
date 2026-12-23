@@ -42,6 +42,12 @@ import chat.haydn.shared.LinkedDeviceInfo
 import chat.haydn.ui.variants.codex.Mono
 import kotlinx.coroutines.delay
 
+internal val DEVICES_TITLE = if (BuildConfig.LINKED_BROWSER) "Linked devices & browsers" else "Linked devices"
+
+/** Without the linked browser there is only something to see here for people who have another device. */
+internal fun HaydnAppState.showsLinkedDevices(canLink: Boolean = BuildConfig.LINKED_BROWSER): Boolean =
+    canLink || linkedDevices.any { !it.isCurrentDevice } || removalNotConfirmedBy.isNotEmpty() || activeDeviceLinkSession != null
+
 internal val HaydnAppState.deviceCountLabel: String get() = "${linkedDevices.size.coerceAtLeast(1)} of 15"
 
 internal fun DeviceLinkSession.canApprove(current: DeviceLinkSession?, now: Long): Boolean =
@@ -57,7 +63,7 @@ internal fun LinkedDevicesSheet(state: HaydnAppState, controller: HaydnBetaContr
     val removing = state.linkedDevices.firstOrNull { !it.isCurrentDevice && it.deviceIdHex == removingId }
     val full = state.linkedDevices.size >= 15
     val page = removing?.deviceIdHex ?: session?.pendingRequest?.deviceIdHex ?: session?.sessionIdHex
-    EditorSheet("Linked devices & browsers", action.busy, onDismiss, page) {
+    EditorSheet(DEVICES_TITLE, action.busy, onDismiss, page) {
         action.Feedback()
         SheetHint(
             if (state.passkeyEnabled) "Linking, approving or removing a device requires your fingerprint and device passkey."
@@ -150,6 +156,7 @@ internal fun LinkedDevicesSheet(state: HaydnAppState, controller: HaydnBetaContr
                             "A device you removed may still have access there.",
                     )
                 }
+                if (!BuildConfig.LINKED_BROWSER) return@EditorSheet
                 SheetHint("A browser contacts the server directly, so the server sees that computer’s IP address together with your account.")
                 if (full) SheetHint("Remove a device before linking another.")
                 Button(

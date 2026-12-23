@@ -1,5 +1,5 @@
 import { expect, test, type Phone } from './support/phones';
-import { createAccount, fill, openChat, openTab, scanQr, send, servers, text } from './support/haydn';
+import { createAccount, fill, openChat, openTab, scanQr, send, startOver, text } from './support/haydn';
 import { address, localServers } from './support/local-servers';
 
 test.describe.configure({ mode: 'serial' });
@@ -22,8 +22,7 @@ async function useForwarder(phone: Phone) {
   await openTab(phone, 'Chats');
 }
 
-// Before the phones are used for the first time, which opens the app.
-test.beforeAll(() => servers('apps'));
+test.beforeAll(({ phones: { alice, bob } }) => startOver(alice, bob));
 test.beforeAll(async ({ phones: { alice, bob } }) => {
   await start(TARGET, FORWARDER);
   await start(FORWARDER, TARGET);

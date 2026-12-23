@@ -60,13 +60,15 @@ internal fun SpaceManagement(
         SheetHint("Transfer ownership under Members before leaving this Space.")
         DeleteSpace(space, controller, action, close)
     } else {
+        var silent by remember { mutableStateOf(false) }
         ConfirmSpaceAction("Leave Space", "You’ll need an invite to rejoin ${space.name}.", action) {
             action.run("Leaving…", "Could not leave this Space.") {
-                controller.leaveSpace(space.id).getOrThrow()
+                controller.leaveSpace(space.id).onFailure { silent = it is SpaceHubSilentException }.getOrThrow()
                 close()
                 null
             }
         }
+        if (silent) ForgetSpace(space, "Its server may still list you as a member and keep what you wrote.", controller, action, close)
     }
 }
 

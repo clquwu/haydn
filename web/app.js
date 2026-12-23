@@ -1,6 +1,6 @@
 import { arrange } from './arrange.js';
-import { LinkError, PhoneChannel, completeLink, eraseLink, loadLink, loadWaiting, pair, randomHex, saveLink, saveWaiting } from './channel.js';
-import { Keeper, Outbox, dropExpired, tooLong } from './messages.js';
+import { LinkError, PhoneChannel, UnreadableError, completeLink, eraseLink, finishErasing, loadLink, loadWaiting, pair, randomHex, saveLink, saveWaiting } from './channel.js';
+import { Keeper, Outbox, Sender, dropExpired, tooLong, watch } from './messages.js';
 
 const $ = (id) => document.getElementById(id);
 const chats = new Map();
@@ -14,8 +14,17 @@ const keeper = new Keeper(outbox, {
   load: () => loadWaiting(channel.link),
   save: async (messages) => { if (!channel.stopped) await saveWaiting(channel.link, messages); },
 });
+const sender = new Sender(outbox, async (message) => {
+  await channel.post('send', message);
+  channel.wake();
+}, () => {
+  keeper.keep();
+  drawMessages();
+});
 /** What is typed but not sent, by chat. */
 const drafts = new Map();
+/** Why the last message of a chat wasn't saved, if that chat wasn't open any more. */
+const problems = new Map();
 /** Other tabs of this browser start over when one of them links or unlinks it. */
 const otherTabs = new BroadcastChannel('haydn-link');
 otherTabs.addEventListener('message', () => location.reload());
@@ -68,6 +77,7 @@ function drawChats() {
 
 /** The list item of each message of the open chat, by message ID, with what it was made from. */
 const drawn = new Map();
+const threadChanged = watch();
 
 function messageItem(chat, message) {
   const item = element('li', message.notice ? 'notice' : message.mine ? 'mine' : '');
@@ -86,7 +96,7 @@ function messageItem(chat, message) {
     };
     const { id } = message;
     item.append(
-      action('Try again', () => { outbox.retry(id); keeper.keep(); drawMessages(); transmit(id); }),
+      action('Try again', () => { outbox.retry(id); keeper.keep(); drawMessages(); sender.run(); }),
       action('Delete', () => { outbox.delete(id); keeper.keep(); drawMessages(); }),
     );
   }
@@ -95,12 +105,14 @@ function messageItem(chat, message) {
 
 function drawMessages(stick) {
   const chat = chats.get(current);
+  // Most news is about other chats.
+  if (!threadChanged(chat, chat?.messages, outbox.version) && !stick) return;
   const list = $('messages');
   const atEnd = stick || list.scrollHeight - list.scrollTop - list.clientHeight < 80;
   $('title').textContent = chat?.title ?? 'Choose a chat';
   $('composer').hidden = !chat?.canSend;
-  const waiting = chat ? outbox.of(current).map(({ id, text, at, state }) => (
-    { id, mine: true, text, at, status: { waiting: 'Sending', failed: 'Not sent', sent: 'Sent' }[state], failed: state === 'failed' })) : [];
+  const waiting = chat ? outbox.of(current).map(({ id, text, at, state, status }) => (
+    { id, mine: true, text, at, status, failed: state === 'failed' })) : [];
   const messages = [...(chat?.messages ?? []), ...waiting];
   const ids = new Set(messages.map((message) => message.id));
   for (const id of drawn.keys()) if (!ids.has(id)) drawn.delete(id);
@@ -118,7 +130,8 @@ function show(id) {
   if (id !== current) drawn.clear();
   current = id;
   $('message').value = drafts.get(id) ?? '';
-  $('problem').textContent = '';
+  $('problem').textContent = problems.get(id) ?? '';
+  problems.delete(id);
   $('app').classList.toggle('reading', id != null);
   drawChats();
   drawMessages(true);
@@ -126,6 +139,7 @@ function show(id) {
 
 function openChat(id) {
   show(id);
+  channel.wake();
   if (!$('composer').hidden) $('message').focus();
 }
 
@@ -134,8 +148,6 @@ function onUpdate(update) {
     outbox.answered(update.id, update.ok);
     keeper.keep();
     drawMessages();
-    // The phone's own copy usually follows at once. A chat that is busy may be past it already.
-    if (update.ok) setTimeout(() => { outbox.delete(update.id); drawMessages(); }, 5_000);
   } else if (update.type === 'chats') {
     $('me').textContent = update.me || 'Haydn';
     order = update.order;
@@ -153,21 +165,6 @@ function onUpdate(update) {
   }
 }
 
-async function transmit(id) {
-  const message = outbox.get(id);
-  message.tried = Date.now();
-  try {
-    // The phone ignores a repeated ID, so trying again can't send a message twice.
-    await channel.post('send', { id, chat: message.chat, text: message.text });
-    channel.wake();
-  } catch (error) {
-    if (!error.refused) return;
-    outbox.answered(id, false);
-    keeper.keep();
-    drawMessages();
-  }
-}
-
 /** Takes everything off the screen and out of this browser. Neither has to wait for the phone or the server. */
 async function forget(goodbye) {
   channel.stop();
@@ -177,7 +174,7 @@ async function forget(goodbye) {
     otherTabs.postMessage('changed');
     return location.reload();
   }
-  $('forgetProblem').textContent = 'This browser couldn’t delete its link. Try again. If that doesn’t help, delete this site’s data in the browser’s settings.';
+  $('forgetProblem').textContent = 'This browser couldn’t delete its link and keys. Try again. If that doesn’t help, delete this site’s data in the browser’s settings.';
   askToForget();
 }
 
@@ -206,9 +203,10 @@ function start(link) {
       if ($('connection').textContent !== status) $('connection').textContent = status;
       if (!reachable) return;
       keeper.keep(); // Tries again if it failed before.
-      for (const id of outbox.due(Date.now())) transmit(id);
+      sender.run();
     },
     onRemoved: () => forget(false),
+    hidden: () => document.hidden,
   });
   // Two tabs would take each other's messages, so only one of them talks to the phone.
   navigator.locks.request('haydn-link', { ifAvailable: true }, (lock) => {
@@ -223,6 +221,7 @@ function start(link) {
   });
   addEventListener('online', () => channel.wake());
   document.addEventListener('visibilitychange', () => { if (!document.hidden) channel.wake(); });
+  for (const type of ['pointerdown', 'keydown']) addEventListener(type, () => channel.used());
   // Take expired messages off the screen on time, even if the phone is away.
   setInterval(() => {
     if (channel.now() < nextExpiry) return;
@@ -268,17 +267,22 @@ $('composer').addEventListener('submit', async (event) => {
   field.readOnly = true;
   try {
     await keeper.add(id, chat, text, Date.now());
-  } catch {
-    $('problem').textContent = 'This browser couldn’t save your message, so it wasn’t sent. Try again.';
+  } catch (error) {
+    const problem = error instanceof UnreadableError
+      ? 'Your message wasn’t sent. This browser can’t open the unsent messages it saved earlier, and doesn’t replace them. Reload the page to try again. If that doesn’t help, unlink this browser, which deletes them, and link it again.'
+      : 'This browser couldn’t save your message, so it wasn’t sent. Try again.';
+    if (current === chat) $('problem').textContent = problem; else problems.set(chat, problem);
     return;
   } finally {
     field.readOnly = false;
   }
-  // Another chat may be open by now.
-  if (current === chat) field.value = '';
   drafts.delete(chat);
-  drawMessages(true);
-  transmit(id);
+  // Another chat may be open by now, and stays as it is.
+  if (current === chat) {
+    field.value = '';
+    drawMessages(true);
+  }
+  sender.run();
 });
 $('message').addEventListener('keydown', (event) => {
   if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) { event.preventDefault(); $('composer').requestSubmit(); }
@@ -291,12 +295,13 @@ $('forgetDialog').addEventListener('close', () => {
 });
 
 try {
+  await finishErasing();
   const link = await loadLink();
   if (link) start(link);
   else $('link').hidden = false;
 } catch {
   // Linking again now would delete a link that may still be there, and messages waiting for the phone.
-  $('linkStatus').textContent = 'This browser couldn’t read what it saved. Reload the page to try again.';
+  $('linkStatus').textContent = 'This browser couldn’t read or delete what it saved. Reload the page to try again. If that doesn’t help, delete this site’s data in the browser’s settings.';
   $('linkButton').disabled = true;
   $('link').hidden = false;
 }

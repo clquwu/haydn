@@ -6,24 +6,56 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 fail() { echo "FAILED: $*" >&2; cat "$work/said" >&2; exit 1; }
 is() { [ "$1" = "$2" ] || fail "$3: expected '$2', got '$1'"; }
-export WORK="$work" ANDROID_HOME="$work/sdk" HAYDN_ALLOW_CHANGES=1 PATH="$work/bin:$PATH"
-mkdir -p "$work/bin" "$work/sdk/build-tools/1" "$work/mobile" "$work/fi" "$work/pl"
+export WORK="$work" ANDROID_HOME="$work/sdk" PATH="$work/bin:$PATH"
+unset HAYDN_ALLOW_CHANGES
+libraries=$work/mobile/shared/src/androidMain/jniLibs/arm64-v8a
+mkdir -p "$work/bin" "$work/sdk/build-tools/1" "$work/mobile" "$work/fi" "$work/pl" "$libraries" "$work/core/scripts"
 cp -R "$here" "$work/mobile/release"
 
 cat > "$work/mobile/gradlew" <<'S'
 case "$*" in
 *:shared:testAndroidHostTest*) [ ! -e "$WORK/refuse" ] || exit 1; echo ok > "$HAYDN_CHECK_LIST.accepted" ;;
 *) [ ! -e "$WORK/no-build" ] || exit 1
-  mkdir -p androidApp/build/outputs/apk/release; echo "$*" > androidApp/build/outputs/apk/release/app.apk ;;
+  mkdir -p androidApp/build/outputs/apk/release
+  python3 -I - "$*" "$(cat "$WORK/no-library" 2>/dev/null)" "$(cat "$WORK/other-signer" 2>/dev/null || echo ours)" <<'P'
+import sys, zipfile
+with zipfile.ZipFile("androidApp/build/outputs/apk/release/app.apk", "w") as apk:
+    apk.writestr("arguments", sys.argv[1] + "\n")
+    apk.writestr("signer", sys.argv[3])
+    for library in {"libcoppice_mobile.so", "libcoppice_mobile_jni.so"} - {sys.argv[2]}:
+        apk.writestr("lib/arm64-v8a/" + library, "")
+P
+  ;;
 esac
 S
+# What aapt2 says about the app that the stand-in for Gradle made
+cat > "$work/sdk/build-tools/1/aapt2" <<'S'
+#!/bin/sh
+[ "$1 $2" = "dump badging" ] || exit 1
+arguments=$(unzip -p "$3" arguments)
+of() { echo "$arguments" | sed "s/.*-Phaydn\.$1=\([^ ]*\).*/\1/"; }
+echo "package: name='chat.haydn.app' versionCode='$(cat "$WORK/other-code" 2>/dev/null || of versionCode)' versionName='$(of version)' platformBuildVersionName='16'"
+echo "sdkVersion:'28'"
+[ ! -e "$WORK/debuggable" ] || echo application-debuggable
+S
+cat > "$work/bin/git" <<'S'
+#!/bin/sh
+case "$*" in
+*"status --porcelain") cat "$WORK/changes" 2>/dev/null || : ;;
+*"coppice-client rev-parse HEAD") echo c0ffee ;;
+*) exit 1 ;;
+esac
+S
+echo 'import os, sys; sys.exit(os.path.exists(os.environ["WORK"] + "/other-pin"))' > "$work/core/scripts/verify_coppice_pin.py"
 cat > "$work/sdk/build-tools/1/zipalign" <<'S'
 #!/bin/sh
 exec cp "$5" "$6"
 S
 cat > "$work/sdk/build-tools/1/apksigner" <<'S'
 #!/bin/sh
+case "$*" in *--print-certs*) echo "Signer #1 certificate SHA-256 digest: $(for apk; do :; done; unzip -p "$apk" signer)"; exit ;; esac
 [ "$1" = sign ] || exit 0
+case "$*" in *env:KEYSTORE_PASSWORD*) [ -n "$(printenv KEYSTORE_PASSWORD)" ] || exit 1 ;; esac
 while [ "$1" != --out ]; do shift; done
 exec cp "$3" "$2"
 S
@@ -40,15 +72,32 @@ exec /bin/cp "$@"
 S
 chmod +x "$work/bin/"* "$work/sdk/build-tools/1/"*
 
-openssl ecparam -name prime256v1 -genkey -noout -out "$work/key"
-openssl pkey -in "$work/key" -pubout -out "$work/key.pub"
-printf '{"version":1,"made_at_ms":1,"servers":[{"address":"https://fi.example"}]}' > "$work/list"
-{ printf 'haydn-list-release-v1\n'; cat "$work/list"; } | openssl dgst -sha256 -sign "$work/key" > "$work/signature"
-printf '{"list":"%s","signatures":["%s"]}' "$(openssl base64 -A -in "$work/list")" "$(openssl base64 -A -in "$work/signature")" > "$work/servers.json"
+for key in key anna ben cleo; do
+  openssl ecparam -name prime256v1 -genkey -noout -out "$work/$key"
+  openssl pkey -in "$work/$key" -pubout -out "$work/$key.pub"
+done
+list_of() { # address, who signs it
+  printf '{"version":1,"made_at_ms":1,"servers":[{"address":"%s"}]}' "$1" > "$work/list"
+  signatures=''
+  shift
+  for key; do
+    { printf 'haydn-list-release-v1\n'; cat "$work/list"; } | openssl dgst -sha256 -sign "$work/$key" > "$work/signature"
+    signatures="$signatures${signatures:+,}\"$(openssl base64 -A -in "$work/signature")\""
+  done
+  printf '{"list":"%s","signatures":[%s]}' "$(openssl base64 -A -in "$work/list")" "$signatures" > "$work/servers.json"
+}
+list_of https://fi.example anna ben
 cat > "$work/settings" <<S
-RELEASE_KEY=$work/key KEYSTORE=$work/none KEY_ALIAS=haydn OUT=$work/out SERVER_LIST=$work/servers.json LIST_KEYS=$work/key.pub
+RELEASE_KEY=$work/key KEYSTORE=$work/none KEY_ALIAS=haydn KEYSTORE_PASSWORD=secret OUT=$work/out SERVER_LIST=$work/servers.json 
+LIST_KEYS="$work/anna.pub $work/ben.pub $work/cleo.pub"
 SERVERS=https://fi.example PUBLISH_TO="fi:. pl:."
 S
+build_libraries() { # commit
+  echo engine > "$libraries/libcoppice_mobile.so"
+  echo jni > "$libraries/libcoppice_mobile_jni.so"
+  { echo "$1"; for l in libcoppice_mobile.so libcoppice_mobile_jni.so; do openssl dgst -sha256 -r "$libraries/$l" | cut -d' ' -f1; done; } > "$libraries/built-from"
+}
+build_libraries c0ffee
 release() { sh "$work/mobile/release/release.sh" "$work/settings" 0.3.0 "New" > "$work/said" 2>&1; }
 # The number that a phone sees on a server
 seen() { sed 's/.*"release":"\([^"]*\)".*/\1/' "$work/$1/latest.json" | openssl base64 -d -A | sed 's/.*"version_code": \([0-9]*\).*/\1/'; }
@@ -61,12 +110,14 @@ grep -q "haydn.versionCode=1 " "$work/fi/haydn-1.apk" || fail "the app has anoth
 ! release || fail "released with a list that the app refuses"
 rm "$work/refuse"
 grep -q "doesn't accept" "$work/said" || fail "nothing said about the list"
-is "$(ls "$work/out")" "$(printf 'haydn-1.apk\nindex.html\nlast-version-code\nlatest.json')" "after a refused list"
+is "$(ls "$work/out")" "$(printf 'haydn-1.apk\nindex.html\nlast-version-code\nlatest.json\nservers.json')" "after a refused list"
 
-for file in haydn-2.apk index.html latest.json; do
+for file in haydn-2.apk index.html servers.json latest.json; do
   echo "$file" > "$work/no-copy"
   echo 1 > "$work/out/last-version-code"
+  rm -f "$work/out/haydn-2.apk"
   ! release || fail "went on without $file"
+  grep -q "disk full" "$work/said" || fail "stopped for another reason than $file"
   is "$(seen fi)" 1 "after $file could not be copied"
 done
 rm "$work/no-copy"
@@ -77,6 +128,71 @@ rm "$work/no-copy"
 rm "$work/no-build"
 release || fail "after a failed build"
 is "$(seen fi)" 4 "the number after a failed copy and a failed build"
+
+for library in libcoppice_mobile.so libcoppice_mobile_jni.so; do
+  echo "$library" > "$work/no-library"
+  ! release || fail "released without $library"
+  grep -q "$library is missing" "$work/said" || fail "nothing said about $library"
+  is "$(seen fi)" 4 "announced without $library"
+done
+rm "$work/no-library"
+
+# Nothing is built or signed with other libraries than the source belongs to.
+refused() { # reason, what is said
+  ! release || fail "released $1"
+  grep -q "$2" "$work/said" || fail "nothing said $1"
+  is "$(cat "$work/out/last-version-code")" 6 "the number $1"
+}
+echo other > "$libraries/libcoppice_mobile.so"
+refused "with another library" "wasn't built from"
+for commit in decade c0ffee-changed; do build_libraries $commit; refused "with a library from $commit" "wasn't built from"; done
+rm "$libraries/built-from"
+refused "with a library from nowhere" "wasn't built from"
+build_libraries c0ffee
+: > "$work/other-pin"
+refused "with another source of the library" "isn't what this app was checked with"
+rm "$work/other-pin"
+echo " M app.kt" > "$work/changes"
+refused "with changes" "Commit your changes"
+rm "$work/changes"
+
+# Settings that phones would refuse, or that would let one person decide alone
+cp "$work/settings" "$work/good-settings"
+with() { cp "$work/good-settings" "$work/settings"; echo "$1" >> "$work/settings"; }
+with "BUILD_TYPE=debug"
+refused "a test build" "BUILD_TYPE is debug"
+export HAYDN_ALLOW_CHANGES=1
+refused "a test build to servers" "BUILD_TYPE is debug"
+unset HAYDN_ALLOW_CHANGES
+with "RELEASE_KEY=$work/anna"
+refused "with another release key" "isn't the key of the last release"
+with "LIST_KEYS='$work/anna.pub $work/anna.pub $work/anna.pub'"
+refused "with one key three times" "the same key twice"
+with "LIST_KEYS='$work/anna.pub $work/ben.pub'"
+refused "with two keys" "only 2 of the three"
+cp "$work/good-settings" "$work/settings"
+list_of https://fi.example anna
+refused "with one signature" "Only 1 of 3"
+list_of http://fi.example anna ben
+refused "with a server without encryption" "Not with https"
+list_of https://fi.example anna ben
+for what in other-signer:KEYSTORE debuggable:"test build"; do
+  echo theirs > "$work/${what%%:*}"
+  ! release || fail "released with $what"
+  rm "$work/${what%%:*}"
+  grep -q "${what#*:}" "$work/said" || fail "nothing said about $what"
+  is "$(seen fi)" 4 "announced with $what"
+  echo 6 > "$work/out/last-version-code"
+done
+
+# Nor is an app from another build announced.
+echo 1 > "$work/other-code"
+! release || fail "released an app with another number"
+rm "$work/other-code"
+grep -q "another app than version" "$work/said" || fail "nothing said about the app's number"
+echo 6 > "$work/out/last-version-code"
+echo old > "$work/mobile/androidApp/build/outputs/apk/release/a-old.apk"
+: > "$work/no-library"
 
 mkdir "$work/out/.running"
 ! release || fail "two releases at once"
@@ -92,4 +208,10 @@ rm "$work/pl/down"
 
 : > "$work/out/last-version-code"
 ! release || fail "started again at 1"
+for old in 2 none; do
+  echo "$old" > "$work/out/last-version-code"
+  [ "$old" != none ] || rm "$work/out/last-version-code"
+  ! release || fail "used a number again"
+  grep -q "haydn-7.apk is there" "$work/said" || fail "nothing said about the number"
+done
 echo "All release tests passed"

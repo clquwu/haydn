@@ -1,5 +1,8 @@
 package chat.haydn.app
 
+import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
+import chat.haydn.shared.AppUpdateState
+import chat.haydn.shared.BetaConversation
 import chat.haydn.shared.CompanionLinkRequest
 import chat.haydn.shared.DeviceLinkSession
 import chat.haydn.shared.HaydnAppState
@@ -21,6 +24,10 @@ class DeviceAndNetworkTest {
         val phone = LinkedDeviceInfo("a", "This phone", isCurrentDevice = true)
         val browser = LinkedDeviceInfo("b", "Laptop")
         assertEquals("1 of 15", HaydnAppState().deviceCountLabel)
+        assertFalse(HaydnAppState().showsLinkedDevices(canLink = false))
+        assertTrue(HaydnAppState().showsLinkedDevices(canLink = true))
+        // Whoever has another device can still remove it.
+        assertTrue(HaydnAppState(linkedDevices = listOf(LinkedDeviceInfo("ab", "Old phone"))).showsLinkedDevices(canLink = false))
         val state = HaydnAppState(linkedDevices = listOf(phone, browser))
         assertEquals("2 of 15", state.deviceCountLabel)
         val devices = HaydnFixtureMapper.toFixture(state).devices
@@ -100,6 +107,46 @@ class DeviceAndNetworkTest {
         // Many providers don't say how much there is.
         val unknown = object : FilterInputStream(ByteArrayInputStream(ByteArray(30_000))) { override fun available() = 0 }
         assertEquals(30_000, unknown.readAtMost(50_000)!!.size)
+    }
+
+    @Test
+    fun aFileThatSaysItsSizeIsNotCopiedAgain() = runBlocking {
+        var target: ByteArray? = null
+        val file = object : ByteArrayInputStream(ByteArray(20_000) { 1 }) {
+            override fun read(b: ByteArray, off: Int, len: Int): Int = super.read(b, off, len).also { target = b }
+        }
+        val read = file.readAtMost(50_000)
+        assertTrue(read === target)
+        assertTrue(read!!.all { it == 1.toByte() })
+    }
+
+    @Test
+    fun upToDateIsOnlySaidWhileItIsKnown() {
+        val day = 86_400_000L
+        val checked = AppUpdateState(checkedAtMs = 100 * day)
+        assertEquals("Version 1.0 · Up to date", checked.status("1.0", 101 * day))
+        assertTrue(checked.status("1.0", 103 * day).startsWith("Version 1.0 · Last checked on "))
+        assertTrue("the clock was set back", checked.status("1.0", 99 * day).startsWith("Version 1.0 · Last checked on "))
+        assertEquals("Version 1.0", AppUpdateState().status("1.0", day))
+    }
+
+    @Test
+    fun draftsStayWithTheirChatUntilItIsGoneOrTheAppLocks() {
+        val drafts = Drafts()
+        val chat = BetaConversation("one", "one", "Ada", "ada")
+        val state = HaydnAppState(meAccountIdHex = "me", conversations = listOf(chat, chat.copy(id = "two")))
+        drafts.inChat("me", "one").setTextAndPlaceCursorAtEnd("for Ada")
+        drafts.inSpace("me", "one", "one").setTextAndPlaceCursorAtEnd("for a channel")
+        assertEquals("", drafts.inChat("me", "two").text.toString())
+        assertEquals("for a channel", drafts.inSpace("me", "one", "one").text.toString())
+        drafts.keepOnly(state)
+        assertEquals("for Ada", drafts.inChat("me", "one").text.toString())
+        assertEquals("the Space is gone", "", drafts.inSpace("me", "one", "one").text.toString())
+        drafts.keepOnly(state.copy(conversations = emptyList()))
+        assertEquals("", drafts.inChat("me", "one").text.toString())
+        drafts.inChat("me", "two").setTextAndPlaceCursorAtEnd("secret")
+        drafts.clear()
+        assertEquals("", drafts.inChat("me", "two").text.toString())
     }
 
     @Test

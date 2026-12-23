@@ -9,16 +9,27 @@ data class AccountDeletion(
     val waitingFor: List<String> = emptyList(),
     /** At least one server deleted it, so there is no way back. */
     val begun: Boolean = false,
+    /** Servers that were asked to delete it and gave no clear answer. They may have done it. */
+    val unsure: List<String> = emptyList(),
     /** The phone is being erased. If the app closes meanwhile, the next start goes on with it. */
     val erasing: Boolean = false,
+    /** The user's own Spaces, names by ID. Each is noted before the first server is asked to delete it. */
+    val spaces: Map<String, String> = emptyMap(),
 )
 
-internal enum class DeletionAnswer { DELETED, NEVER_THERE, NOT_CONFIRMED }
+internal enum class DeletionAnswer { DELETED, NEVER_THERE, STILL_THERE, NOT_CONFIRMED }
+
+/** Another try only asks those that haven't confirmed it, or servers that take turns being down would never all be done. */
+internal fun AccountDeletion?.orNew(servers: List<String>): AccountDeletion = this ?: AccountDeletion(servers)
+
+/** Saved before the request is sent, in case its answer gets lost or the app is closed. */
+internal fun AccountDeletion.asking(server: String): AccountDeletion = copy(unsure = (unsure + server).distinct())
 
 /** [answers] has two entries for a server that is both a relay and a hub. */
 internal fun AccountDeletion.after(server: String, answers: List<DeletionAnswer>): AccountDeletion = copy(
-    waitingFor = if (DeletionAnswer.NOT_CONFIRMED in answers) waitingFor else waitingFor - server,
+    waitingFor = if (answers.any { it == DeletionAnswer.NOT_CONFIRMED || it == DeletionAnswer.STILL_THERE }) waitingFor else waitingFor - server,
     begun = begun || DeletionAnswer.DELETED in answers,
+    unsure = if (DeletionAnswer.NOT_CONFIRMED in answers) unsure else unsure - server,
 )
 
 /** What the servers of a chat answer (HTTP status, null without an answer) when asked for the other person's account. */

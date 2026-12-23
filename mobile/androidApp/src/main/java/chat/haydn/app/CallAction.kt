@@ -35,8 +35,8 @@ internal sealed class CallAction(val video: Boolean) {
     suspend fun perform(controller: HaydnBetaController) {
         when (this) {
             is Start -> controller.startCall(conversationId, video = video).getOrThrow()
-            is Answer -> controller.answerIncomingCall(withVideo = video).getOrThrow()
-            is ResumeVideo -> controller.toggleCallVideo()
+            is Answer -> controller.answerIncomingCall(callId, withVideo = video).getOrThrow()
+            is ResumeVideo -> if (controller.activeCall.value.callIdHex == callId) controller.toggleCallVideo()
         }
     }
 }

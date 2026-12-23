@@ -12,6 +12,8 @@ import kotlinx.serialization.json.Json
  */
 
 private const val SERVER_RETRY_MS = 60_000L
+private const val HOUR_MS = 3_600_000L
+private const val DAY_MS = 24 * HOUR_MS
 private const val MAX_RECOVERY_HUBS = 32
 /** Half of the first page, which has the Spaces. That is enough for about 70. */
 private const val MAX_SPACES_BYTES = 8_000
@@ -23,6 +25,7 @@ internal interface SlotServer {
     suspend fun get(slotId: String): Pair<Long, ByteArray>?
     /** Fails too when the server has this revision or a newer one. */
     suspend fun put(slotId: String, revision: Long, sealed: ByteArray)
+    suspend fun delete(slotId: String)
 }
 
 /** What the contact list needs from the rest of the app. */
@@ -34,14 +37,15 @@ internal interface DirectoryPhone {
     fun adopt(stored: StoredDirectory)
 }
 
-/** [incomplete] means that a page of it couldn't be reached. */
-internal class StoredDirectory(val payload: RecoveryDirectoryPayload?, val unreached: Set<String>, val incomplete: Boolean)
+/** [incomplete] means that a page of it couldn't be reached, [lost] that all servers answered and none has it. */
+internal class StoredDirectory(val payload: RecoveryDirectoryPayload?, val unreached: Set<String>, val incomplete: Boolean, val lost: Boolean = false)
 
 /** What the next upload still has to look at after a restore from [stored]. */
 internal fun PersistedBetaBundle.withDirectoryChecked(stored: StoredDirectory): PersistedBetaBundle {
     val revision = stored.payload?.revision ?: 0L
-    val again = if (stored.incomplete) appState.relayUrls.map { it.trim().trimEnd('/') } else stored.unreached
-    return copy(directoryRevision = revision, directoryUnchecked = again.associateWith { if (stored.incomplete) 0L else revision })
+    val notWhole = stored.incomplete || stored.lost
+    val again = if (notWhole) appState.relayUrls.map { it.trim().trimEnd('/') } else stored.unreached
+    return copy(directoryRevision = revision, directoryUnchecked = again.associateWith { if (notWhole) 0L else revision })
 }
 
 /** With those that are still waiting to be rejoined, or the next upload would erase them. */
@@ -87,7 +91,10 @@ internal fun PersistedBetaBundle.directorySnapshot(): Pair<RecoveryDirectoryPayl
     )
     // The time of a chat is that of the oldest message still in the state, so it moves with every new message.
     val stable = payload.copy(updatedAtMs = 0L, contacts = contacts.map { it.copy(createdAtMs = 0L) })
-    return payload to PlatformCrypto.sha256(fingerprintJson.encodeToString(stable).encodeToByteArray()).toHexLower()
+    // In a full list, that time also decides who is left out.
+    val fits = RecoveryBackupCrypto.splitDirectory(payload).flatMapTo(HashSet()) { page -> page.contacts.map { it.conversationId } }
+    val leftOut = contacts.map { it.conversationId }.filterNot { it in fits }
+    return payload to PlatformCrypto.sha256((fingerprintJson.encodeToString(stable) + leftOut.joinToString("")).encodeToByteArray()).toHexLower()
 }
 
 internal class DirectorySync(private val app: DirectoryPhone, private val dirKey: ByteArray, private val memory: BackupMemory) {
@@ -121,25 +128,44 @@ internal class DirectorySync(private val app: DirectoryPhone, private val dirKey
         if (first == null) return StoredDirectory(null, unreached, incomplete = false)
         unreachable.clear()
         var incomplete = false
+        var lost = false
         val further = (1 until first.pages.coerceIn(1, RecoveryBackupCrypto.MAX_OLD_DIRECTORY_PAGES)).flatMap { page ->
             val found = newest(slot(page, first.pageSet), own)
             val same = found.firstOrNull { it.revision == first.revision && it.updatedAtMs == first.updatedAtMs }
             if (same == null && unreachable.isNotEmpty()) incomplete = true
+            // [makeRoom] can have moved the last pages of an older app into others.
+            if (found.isEmpty() && unreachable.isEmpty() && page < RecoveryBackupCrypto.MAX_DIRECTORY_PAGES) lost = true
             // Older apps could leave pages of different lists behind. Most of the contacts are better than none.
             (same ?: found.firstOrNull())?.contacts.orEmpty()
         }
-        return StoredDirectory(first.copy(contacts = (first.contacts + further).distinctBy { it.conversationId }), unreached, incomplete)
+        return StoredDirectory(first.copy(contacts = (first.contacts + further).distinctBy { it.conversationId }), unreached, incomplete, lost)
     }
 
-    /** True if something was uploaded. Fails if no server has the list as it is now. */
+    /** Most syncs change nothing, and with many contacts it takes a while. */
+    private fun hashNow(): String {
+        val bundle = app.bundle
+        memory.directoryHash?.let { (of, hash) -> if (of === bundle) return hash }
+        return bundle.directorySnapshot().second.also { memory.directoryHash = bundle to it }
+    }
+
+    /** True if something was uploaded. Fails if no server has the list as it is now, or with [force] if none took it. */
     suspend fun run(force: Boolean): Boolean {
-        val hash = app.bundle.directorySnapshot().second
+        val hash = hashNow()
+        val current = own.filter { app.bundle.directoryOn[it] == hash }
         val due = own.filter {
-            force || app.bundle.directoryOn[it] != hash && memory.nowMs() >= (memory.directoryRetryAtMs[it] ?: 0L)
+            val lookAgain = memory.directoryReadAtMs[it]?.let { at -> memory.nowMs() - at > DAY_MS } ?: true
+            force || (it !in current || lookAgain) && memory.nowMs() >= (memory.directoryRetryAtMs[it] ?: 0L)
         }
         if (due.isEmpty()) return false
         val stored = mutableMapOf<String, RecoveryDirectoryPayload?>()
-        for (server in due) atServer(server) { stored[server] = open(server, slot(0)) }
+        for (server in due) {
+            memory.directoryReadAtMs[server] = memory.nowMs()
+            atServer(server) { stored[server] = open(server, slot(0)) }
+        }
+        // A server that was restored from its own backup can miss what it once confirmed.
+        val (asBefore, wentBack) = current.filter { it in stored }.partition { stored[it]?.revision == app.bundle.directoryRevisionOn[it] }
+        if (wentBack.isNotEmpty()) app.commitBundle(app.bundle.copy(directoryOn = app.bundle.directoryOn - wentBack.toSet()))
+        if (!force) stored -= asBefore.toSet()
 
         // Lists that a restore couldn't see. The numbers alone don't tell, because this phone went on counting by itself.
         val unseen = stored.entries.filter { (server, page) ->
@@ -150,8 +176,11 @@ internal class DirectorySync(private val app: DirectoryPhone, private val dirKey
         for ((server, _) in unseen) {
             val list = read(listOf(server))
             app.adopt(list)
-            if (list.payload == null || list.incomplete) {
-                due.forEach { memory.directoryRetryAtMs[it] = memory.nowMs() + SERVER_RETRY_MS }
+            // Somebody may still repair the server. After a day, or when the user asks for it, the backup goes on without that page.
+            if (list.lost && app.bundle.directoryLostSinceMs == 0L) app.commitBundle(app.bundle.copy(directoryLostSinceMs = PlatformCrypto.nowEpochMillis()))
+            val waits = list.lost && !force && PlatformCrypto.nowEpochMillis() - app.bundle.directoryLostSinceMs < DAY_MS
+            if (list.payload == null || list.incomplete || waits) {
+                due.forEach { memory.directoryRetryAtMs[it] = memory.nowMs() + if (waits) HOUR_MS else SERVER_RETRY_MS }
                 throw IOException("The stored contact list can’t be read completely yet")
             }
         }
@@ -159,6 +188,7 @@ internal class DirectorySync(private val app: DirectoryPhone, private val dirKey
             app.commitBundle(app.bundle.copy(directoryUnchecked = app.bundle.directoryUnchecked - stored.keys))
         }
 
+        val uploaded = mutableSetOf<String>()
         if (stored.isNotEmpty()) {
             val (snapshot, newHash) = app.bundle.directorySnapshot()
             val revision = maxOf(app.bundle.directoryRevision, stored.values.maxOf { it?.revision ?: 0L }) + 1
@@ -167,6 +197,7 @@ internal class DirectorySync(private val app: DirectoryPhone, private val dirKey
             app.commitBundle(
                 app.bundle.copy(
                     directoryRevision = revision,
+                    directoryLostSinceMs = 0L,
                     appState = app.bundle.appState.copy(
                         chatsNotInBackup = snapshot.contacts.size - pages.sumOf { it.contacts.size },
                         spacesNotInBackup = app.bundle.spacesToRestore().size - snapshot.spaces.size,
@@ -174,22 +205,56 @@ internal class DirectorySync(private val app: DirectoryPhone, private val dirKey
                 ),
             )
             for ((server, before) in stored) atServer(server) {
-                upload(server, pages, set = if (before?.pageSet == 0) 1 else 0)
-                app.commitBundle(app.bundle.copy(directoryOn = app.bundle.directoryOn.filterKeys { it in own } + (server to newHash)))
+                upload(server, pages, before)
+                app.commitBundle(
+                    app.bundle.copy(
+                        directoryOn = app.bundle.directoryOn.filterKeys { it in own } + (server to newHash),
+                        directoryRevisionOn = app.bundle.directoryRevisionOn.filterKeys { it in own } + (server to revision),
+                    ),
+                )
+                uploaded += server
             }
         }
-        val current = app.bundle.directorySnapshot().second
-        if (own.none { app.bundle.directoryOn[it] == current }) throw IOException("No server has the contact list yet")
-        return stored.isNotEmpty()
+        val now = hashNow()
+        if (if (force) uploaded.isEmpty() else own.none { app.bundle.directoryOn[it] == now }) throw IOException("No server has the contact list yet")
+        return uploaded.isNotEmpty()
     }
 
-    private suspend fun upload(server: String, pages: List<RecoveryDirectoryPayload>, set: Int) {
+    private suspend fun upload(server: String, pages: List<RecoveryDirectoryPayload>, before: RecoveryDirectoryPayload?) {
+        val set = if (before?.pageSet == 0) 1 else 0
         for (page in pages.indices.reversed()) {
             val slotId = slot(page, set)
             val sealed = if (page == 0) RecoveryBackupCrypto.sealDirectory(dirKey, account, slotId, pages[0].copy(pageSet = set))
                 else RecoveryBackupCrypto.sealDirectory(dirKey, account, slotId, pages[page], RecoveryBackupCrypto.DIRECTORY_FURTHER_BUCKET_BYTES)
-            app.slots(server).put(slotId, pages[page].revision, sealed)
+            try {
+                app.slots(server).put(slotId, pages[page].revision, sealed)
+            } catch (e: IOException) {
+                if (before == null || page == 0 || !makeRoom(server, before, pages[page].revision)) throw e
+                app.slots(server).put(slotId, pages[page].revision, sealed)
+            }
         }
+    }
+
+    /**
+     * Older apps had up to six smaller pages. With them, a server can have no slot left for a new list. What the last two
+     * hold moves into others first, so the list from [before] stays whole until the new one counts. True if there is more room.
+     */
+    private suspend fun makeRoom(server: String, before: RecoveryDirectoryPayload, revision: Long): Boolean {
+        val slots = app.slots(server)
+        var made = false
+        for (page in RecoveryBackupCrypto.MAX_DIRECTORY_PAGES until RecoveryBackupCrypto.MAX_OLD_DIRECTORY_PAGES) {
+            val old = slot(page)
+            if (slots.get(old) == null) continue
+            if (page < before.pages) {
+                val into = slot(page - RecoveryBackupCrypto.MAX_DIRECTORY_PAGES + 1)
+                val both = listOf(into, old).flatMap { open(server, it)?.contacts.orEmpty() }.distinctBy { it.conversationId }
+                val merged = RecoveryDirectoryPayload(revision = revision, updatedAtMs = before.updatedAtMs, contacts = both)
+                slots.put(into, revision, RecoveryBackupCrypto.sealDirectory(dirKey, account, into, merged, RecoveryBackupCrypto.DIRECTORY_FURTHER_BUCKET_BYTES))
+            }
+            slots.delete(old)
+            made = true
+        }
+        return made
     }
 
     /** A server that fails is left alone for a minute. The others go on. */

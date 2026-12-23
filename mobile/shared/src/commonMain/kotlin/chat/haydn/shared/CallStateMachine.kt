@@ -40,6 +40,8 @@ data class ActiveCallState(
     val groupParticipants: List<String> = emptyList(),
     val callerAccountIdHex: String = "",
     val videoEnabled: Boolean = false,
+    /** The other person called or answered with video. It goes on when this phone's own camera is off. */
+    val remoteVideo: Boolean = false,
     val muted: Boolean = false,
     val speakerOn: Boolean = false,
     val frontCamera: Boolean = true,
@@ -202,8 +204,9 @@ class CallStateMachine {
     fun acceptIncomingMultiTurn(
         withVideo: Boolean,
         turnServers: List<TurnCredentials>,
+        callIdHex: String = current.callIdHex,
     ): Result<ActiveCallState> {
-        if (current.phase != CallPhase.INCOMING_RINGING) {
+        if (current.phase != CallPhase.INCOMING_RINGING || current.callIdHex != callIdHex) {
             return Result.failure(IllegalStateException("No incoming call to accept"))
         }
         val validTurn = turnServers.filter { it.urls.isNotEmpty() }
@@ -220,6 +223,7 @@ class CallStateMachine {
         val effectiveVideo = if (current.isGroupCall) false else withVideo
         current = current.copy(
             phase = CallPhase.CONNECTING,
+            remoteVideo = effectiveVideo && current.videoEnabled,
             videoEnabled = effectiveVideo,
             speakerOn = effectiveVideo,
             turnServerLabel = label,
@@ -233,13 +237,13 @@ class CallStateMachine {
      * enforcing the strongest routing requirement (`RELAY_ONLY`) from BOTH parties (failing closed if peer
      * requires `RELAY_ONLY` and no TURN relay credentials were provisioned!).
      */
-    fun onRemoteAnswerConnecting(callIdHex: String, peerRequestsRelayOnly: Boolean = false): ActiveCallState {
+    fun onRemoteAnswerConnecting(callIdHex: String, peerRequestsRelayOnly: Boolean = false, video: Boolean = false): ActiveCallState {
         if (current.callIdHex == callIdHex && current.phase == CallPhase.OUTGOING_RINGING) {
             if (peerRequestsRelayOnly && current.turnServers.isEmpty()) {
                 return endCall("Call preview ended. No server is available to hide your contact’s IP address.")
             }
             val effectiveMode = if (peerRequestsRelayOnly) IceTransportMode.RELAY_ONLY else current.iceMode
-            current = current.copy(phase = CallPhase.CONNECTING, iceMode = effectiveMode)
+            current = current.copy(phase = CallPhase.CONNECTING, iceMode = effectiveMode, remoteVideo = video && !current.isGroupCall)
         }
         return current
     }
@@ -260,26 +264,25 @@ class CallStateMachine {
         return current
     }
 
-    fun toggleMute(): ActiveCallState {
-        current = current.copy(muted = !current.muted)
+    fun toggleMute() = change { copy(muted = !muted) }
+
+    fun toggleSpeaker() = change { copy(speakerOn = !speakerOn) }
+
+    fun toggleVideo() = change { if (isGroupCall) this else copy(videoEnabled = !videoEnabled) }
+
+    fun toggleCameraFacing() = change { if (isGroupCall) this else copy(frontCamera = !frontCamera) }
+
+    /** The call may have ended just before the button was tapped. Then nothing changes. */
+    private fun change(next: ActiveCallState.() -> ActiveCallState): ActiveCallState {
+        if (current.phase != CallPhase.IDLE && current.phase != CallPhase.ENDED) current = current.next()
         return current
     }
 
-    fun toggleSpeaker(): ActiveCallState {
-        current = current.copy(speakerOn = !current.speakerOn)
-        return current
-    }
-
-    fun toggleVideo(): ActiveCallState {
-        if (current.isGroupCall) return current
-        current = current.copy(videoEnabled = !current.videoEnabled)
-        return current
-    }
-
-    fun toggleCameraFacing(): ActiveCallState {
-        if (current.isGroupCall) return current
-        current = current.copy(frontCamera = !current.frontCamera)
-        return current
+    /** Ends [callIdHex] and returns how it stood. Null if it isn't the current call, and then nothing changes. */
+    fun endOnly(callIdHex: String, reason: String): ActiveCallState? {
+        val before = current.takeIf { it.callIdHex == callIdHex && it.phase != CallPhase.IDLE } ?: return null
+        endCall(reason)
+        return before
     }
 
     fun endCall(reason: String = "hangup"): ActiveCallState {

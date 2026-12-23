@@ -74,6 +74,7 @@ import chat.haydn.shared.ActiveCallState
 import chat.haydn.shared.CallPhase
 import chat.haydn.shared.HaydnBetaController
 import chat.haydn.shared.IceTransportMode
+import chat.haydn.ui.model.firstLetter
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
@@ -81,11 +82,14 @@ import org.webrtc.EglBase
 
 internal val ActiveCallState.hasVideo: Boolean get() = videoEnabled && !isGroupCall
 
+/** Also while only the other person's camera is on. */
+internal val ActiveCallState.showsVideo: Boolean get() = hasVideo || (remoteVideo && !isGroupCall)
+
 internal fun ActiveCallState.callLabel(privacyClaims: Boolean): String {
     val encrypted = privacyClaims && liveMediaActive
     return when {
         isGroupCall -> if (encrypted) "Encrypted group audio call" else "Group audio call"
-        hasVideo -> if (encrypted) "Encrypted video call" else "Video call"
+        showsVideo -> if (encrypted) "Encrypted video call" else "Video call"
         else -> if (encrypted) "Encrypted audio call" else "Audio call"
     }
 }
@@ -108,10 +112,10 @@ internal fun HaydnCallOverlay(
         ),
     ) {
         // A locked phone can't read the other one's answer, so it must not lock by itself before the call is connected.
-        if (call.phase != CallPhase.ACTIVE || call.hasVideo) Spacer(Modifier.keepScreenOn())
+        if (call.phase != CallPhase.ACTIVE || call.showsVideo) Spacer(Modifier.keepScreenOn())
         key(call.callIdHex) {
             val incoming = call.phase == CallPhase.INCOMING_RINGING
-            val showVideo = call.hasVideo && !incoming
+            val showVideo = call.showsVideo && !incoming
             var egl by remember(controller, showVideo) { mutableStateOf<EglBase.Context?>(null) }
             var failed by remember(controller, showVideo) { mutableStateOf(false) }
             LaunchedEffect(controller, showVideo) {
@@ -149,13 +153,15 @@ internal fun HaydnCallOverlay(
                                         SheetHint(call.details(privacyClaims))
                                     }
                                 }
-                                Spacer(Modifier.width(12.dp))
-                                val shape = RoundedCornerShape(LocalVideoRadius)
-                                CallVideo(
-                                    controller, video, local = true, mirror = call.frontCamera,
-                                    modifier = Modifier.size(96.dp, 136.dp).clip(shape)
-                                        .border(1.dp, Color.White.copy(alpha = 0.32f), shape),
-                                ) { failed = true }
+                                if (call.hasVideo) {
+                                    Spacer(Modifier.width(12.dp))
+                                    val shape = RoundedCornerShape(LocalVideoRadius)
+                                    CallVideo(
+                                        controller, video, local = true, mirror = call.frontCamera,
+                                        modifier = Modifier.size(96.dp, 136.dp).clip(shape)
+                                            .border(1.dp, Color.White.copy(alpha = 0.32f), shape),
+                                    ) { failed = true }
+                                }
                             }
                         }
                         CallControls(call, controller, onResumeVideo, onHangup)
@@ -180,7 +186,7 @@ private fun CallAvatar(call: ActiveCallState, size: Dp) {
         else {
             // Sized by the circle, not the font setting, so the letter always fits.
             val letter = with(LocalDensity.current) { (size * 0.42f).toSp() }
-            Text(call.peerName.trim().take(1).uppercase(), color = color, fontSize = letter, lineHeight = letter)
+            Text(firstLetter(call.peerName), color = color, fontSize = letter, lineHeight = letter)
         }
     }
 }
@@ -305,7 +311,7 @@ private fun CallControls(
     onHangup: () -> Unit,
 ) {
     // WebRTC negotiates a camera track only when starting or accepting with video.
-    val negotiatedVideo = rememberSaveable { call.hasVideo }
+    val negotiatedVideo = rememberSaveable { call.showsVideo }
     // Five buttons have to fit in one row on a narrow phone.
     val cameraButtons = !call.isGroupCall && negotiatedVideo
     val button = Modifier.size(if (cameraButtons) 56.dp else 64.dp)

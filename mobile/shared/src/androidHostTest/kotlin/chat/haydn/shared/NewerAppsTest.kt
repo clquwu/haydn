@@ -20,9 +20,9 @@ class NewerAppsTest {
     /** Replaces text of the same length, so that the padding stays right. */
     private fun ByteArray.with(old: String, new: String): ByteArray {
         require(old.length == new.length)
-        val text = decodeToString()
+        val text = toString(Charsets.ISO_8859_1) // The length in front is no text.
         require(old in text)
-        return text.replace(old, new).encodeToByteArray()
+        return text.replace(old, new).toByteArray(Charsets.ISO_8859_1)
     }
 
     @Test
@@ -34,6 +34,44 @@ class NewerAppsTest {
         assertEquals(EventKind.Unknown, read.kind)
         assertTrue(read.important)
         assertEquals("aa".repeat(16), read.eventIdHex)
+    }
+
+    @Test
+    fun editsAndDeletionsFromALaterAppAreAnnounced() {
+        // A later app says itself whether people would miss it. "edit" is as long as "text", because of the padding.
+        val sent = HaydnEvent(eventIdHex = "aa".repeat(16), createdAtMs = 1_000L, kind = EventKind.Text("hello"), important = true)
+        assertTrue(HaydnEvent.decode(sent.encode().with("\"text\"", "\"edit\"")).let { it.kind == EventKind.Unknown && it.important })
+    }
+
+    @Test
+    fun aLinkIsFoundInTheMessageItCameWith() {
+        val link = SpaceInviteLink.build("sp-1", "ab".repeat(16))
+        assertEquals("sp-1", SpaceInviteLink.parse("Join us on Haydn. $link\nGet the app: https://haydn.chat")?.spaceId)
+        assertNull(SpaceInviteLink.parse("$link&!paid=1"), "an app that doesn't know this part can't join")
+        val web = link.replace("haydn://", "https://haydn.chat/")
+        assertEquals(SpaceInviteLink.parse(link), SpaceInviteLink.parse("Join us: $web"), "a newer app may send web links")
+        assertNull(SpaceInviteLink.parse(web.replace("https", "http")))
+    }
+
+    @Test
+    fun aUsernameIsSignedAgainByANewPhoneAndBeforeItEnds() {
+        fun proof(device: String, days: Long) = """{"device":"$device","expires":${days * 86_400}}"""
+        assertFalse(usernameProofEnds(proof("AB", 365), listOf("ab"), nowSecs = 0))
+        assertFalse(usernameProofEnds(proof("cd", 365), listOf("ab", "cd"), nowSecs = 0), "signed by the other phone")
+        assertTrue(usernameProofEnds(proof("cd", 365), listOf("ab"), nowSecs = 0), "signed by the phone from before the restore")
+        assertTrue(usernameProofEnds(proof("ab", 59), listOf("ab"), nowSecs = 0))
+        assertTrue(usernameProofEnds("", listOf("ab"), nowSecs = 0))
+    }
+
+    @Test
+    fun theOwnHistoryHasNoGaps() {
+        val one = OwnHistory().with("me", "1", 1)!!
+        val three = one.with("me", "2", 2)!!.with("me", "3", 3)!!
+        assertEquals(listOf("1", "2", "3"), three.statements)
+        assertSame(three, three.with("me", "3", 3))
+        assertNull(one.with("me", "3", 3), "the second one is missing")
+        assertNull(three.with("me", "other", 2))
+        assertEquals(listOf("x"), three.with("somebody else", "x", 1)?.statements)
     }
 
     @Test

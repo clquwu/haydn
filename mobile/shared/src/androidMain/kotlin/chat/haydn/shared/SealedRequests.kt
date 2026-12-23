@@ -50,6 +50,14 @@ class ServerKeyring(private val listed: () -> ServerList? = { null }, private va
     }
 }
 
+/** Which keys of [target] to believe the first time, from what forwarders said and what it says [itself]. */
+internal fun firstKeys(target: String, named: List<SealedServerKeys>, trustsOne: Boolean, itself: (() -> SealedServerKeys?)?): SealedServerKeys? {
+    val enough = named.size >= if (trustsOne) 1 else 2
+    val keys = (if (enough) named.first() else itself?.invoke()) ?: return null
+    if (named.any { !it.identity.contentEquals(keys.identity) }) throw ServerKeyChangedException(target)
+    return keys
+}
+
 internal class SealedReply(val status: Int, val backupRevision: Long, val body: ByteArray)
 
 /** One request for the server with [keys], and the key that opens its reply. */

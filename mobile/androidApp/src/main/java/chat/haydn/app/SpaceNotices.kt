@@ -4,6 +4,8 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.CloudOff
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -69,9 +71,48 @@ internal fun DeleteSpace(space: BetaSpace, controller: HaydnBetaController, acti
     val members = space.manifest.memberCount
     val everyone = if (members > 1) " for all $members members" else ""
     val detail = "This deletes ${space.name} with all its channels and messages$everyone, on all its servers. You can’t undo it."
+    var silent by remember { mutableStateOf(false) }
     ConfirmSpaceAction("Delete Space", detail, action) {
         action.run("Deleting…", "Could not delete this Space. Check your connection and try again.") {
-            controller.deleteSpace(space.id).getOrThrow()
+            controller.deleteSpace(space.id).onFailure { silent = it is SpaceHubSilentException }.getOrThrow()
+            close()
+            null
+        }
+    }
+    if (silent) ForgetSpace(space, "Its servers may still have it, and you can’t delete it there any more.", controller, action, close)
+}
+
+/** After no server confirmed that the user left a Space or deleted it. */
+@Composable
+internal fun ForgetSpace(space: BetaSpace, left: String, controller: HaydnBetaController, action: EditorAction, close: () -> Unit) =
+    ForgetSpace(space.id, space.name, left, controller, action, close)
+
+/** Spaces from a restore whose server hasn't answered yet. The backup has no names of Spaces. */
+@Composable
+internal fun WaitingSpaces(state: HaydnAppState, controller: HaydnBetaController, action: EditorAction) {
+    for (space in state.waitingSpaces) key(space.spaceId) {
+        val server = space.hubUrl.substringAfter("://")
+        ExpandableRow("Space on $server", Icons.Rounded.CloudOff, "From your backup. Its server hasn’t answered yet.") {
+            SheetHint("Haydn keeps asking the server. The name comes back with the Space.")
+            SheetHint("Space ID · ${space.spaceId}")
+            TextButton({
+                action.run("Connecting…", "Could not reach the server. Haydn tries again later.") {
+                    controller.retryWaitingSpace(space.spaceId).getOrThrow()
+                    if (controller.state.value.spaces.any { it.id == space.spaceId }) "The Space is back." else "You’re no longer in this Space."
+                }
+            }, SheetControl, enabled = !action.busy) { Text("Try again") }
+            ForgetSpace(space.spaceId, "The Space on $server", "You may still be a member there.", controller, action) {}
+        }
+    }
+}
+
+@Composable
+private fun ForgetSpace(id: String, name: String, left: String, controller: HaydnBetaController, action: EditorAction, close: () -> Unit) {
+    val detail = "$name disappears from this phone. $left Haydn forgets the server unless another Space is on it, " +
+        "so deleting your account later may not reach it."
+    ConfirmSpaceAction("Remove from this phone", detail, action) {
+        action.run("Removing…", "Could not remove this Space.") {
+            controller.forgetSpace(id).getOrThrow()
             close()
             null
         }

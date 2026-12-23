@@ -63,15 +63,20 @@ class MessageBackupTest {
     private inner class Phone(override var bundle: PersistedBetaBundle) : BackupPhone {
         val pages = mutableMapOf<String, List<BetaMessage>>()
         var memory = BackupMemory()
-        override fun commitBundle(next: PersistedBetaBundle) { bundle = next }
+        var saves = 0
+        override fun commitBundle(next: PersistedBetaBundle) {
+            bundle = next
+            saves++
+        }
         override fun server(address: String) = servers.getValue(address)
         /** The SDK's own history. The number of a message is its place in it. */
         var sdk = emptyList<BetaMessage>()
         var sdkWorks = true
         var sdkReads = 0
+        val sdkFailsFor = mutableSetOf<String>()
         override fun historyPage(conversationId: String, file: String) = pages[file]
         override fun sdkHistory(conversationId: String, after: Long, limit: Int): Pair<List<BetaMessage>, Long> {
-            if (!sdkWorks) throw IOException("busy")
+            if (!sdkWorks || conversationId in sdkFailsFor) throw IOException("busy")
             sdkReads++
             val rows = sdk.drop(after.toInt()).take(limit)
             return rows to after + rows.size
@@ -124,6 +129,17 @@ class MessageBackupTest {
             val chunk = requireNotNull(server.chunks[ref.objectIdHex]) { "The list names a chunk that isn't there" }
             RecoveryBackupCrypto.openArchiveChunk(key, "aa".repeat(32), ref.objectIdHex, ref.sha256Hex, chunk).messages
         }
+    }
+
+    @Test
+    fun lookingAtServersThatHaveEverythingSavesNothing() {
+        val phone = phone(A, B)
+        phone.write(message("one"))
+        phone.sync()
+        phone.memory = BackupMemory()
+        phone.saves = 0
+        phone.sync(now = false)
+        assertEquals(setOf(A, B) to 0, phone.memory.listReadAtMs.keys.toSet() to phone.saves)
     }
 
     @Test
@@ -363,7 +379,7 @@ class MessageBackupTest {
         old.sync()
 
         val new = phone(A, B)
-        new.commitBundle(new.bundle.copy(backupUnchecked = listOf(A)))
+        new.commitBundle(new.bundle.withNothingRestoredYet())
         a.up = false
         new.write(message("after", at = 2))
         new.sync()
@@ -462,6 +478,47 @@ class MessageBackupTest {
         assertEquals(uploads, a.uploads)
     }
 
+    /** Groups that somebody else started, with their messages mixed evenly. */
+    private fun Phone.flood(groups: Int, messages: IntRange) {
+        val ids = List(groups) { "group $it" }
+        commitBundle(bundle.copy(smallGroups = ids.associateWith { SmallGroupMeta(it, it, "dd".repeat(32), emptyList()) }))
+        for (n in messages) writeTo(ids[n % groups], message("m$n", "x".repeat(20_000), at = 1_000_000L + n))
+    }
+
+    @Test
+    fun manyGroupsOfOnePersonCannotPushTheOthersOutEither() {
+        for (groups in listOf(3, 20)) {
+            servers.values.forEach { it.list = null; it.chunks.clear() }
+            val phone = phone(A)
+            phone.write(message("old", at = 1))
+            phone.sync()
+            phone.flood(groups, 0 until 260)
+            phone.sync()
+            val kept = restorable(a)
+            assertTrue("old" in kept && "m259" in kept && "m0" !in kept, "$groups groups")
+            assertTrue(kept.size > 150, "the rest of the room is still used: ${kept.size}")
+            assertEquals(0, phone.sync(), "the old ones don't come back")
+        }
+    }
+
+    @Test
+    fun aChunkThatCannotBeReadDoesNotCostOthersTheirMessages() {
+        val phone = phone(A)
+        phone.write(message("old", at = 1))
+        phone.sync()
+        phone.flood(3, 0 until 180)
+        phone.sync()
+        val list = a.list
+        phone.memory = BackupMemory()
+        a.broken += a.chunks.keys
+        phone.flood(3, 180 until 260)
+        repeat(3) { assertEquals(MessageBackupResult(0, unreadHistory = true), phone.check(), "it waits") }
+        assertEquals(list, a.list)
+        a.broken.clear()
+        phone.sync()
+        assertTrue("old" in restorable(a) && "m259" in restorable(a))
+    }
+
     @Test
     fun theSameIdInTwoChatsIsTwoMessages() {
         val phone = phone(A)
@@ -488,7 +545,7 @@ class MessageBackupTest {
         val phone = phone(A)
         phone.write(message("one"))
         phone.sync()
-        phone.commitBundle(phone.bundle.copy(archivedMessageEventIds = listOf("one"), backupChunkChats = emptyMap()))
+        phone.commitBundle(phone.bundle.copy(archivedMessageEventIds = listOf("one"), backupChunkText = emptyMap()))
         phone.sync()
         assertEquals(1, a.uploads)
     }
@@ -640,6 +697,37 @@ class MessageBackupTest {
     }
 
     @Test
+    fun chatsThatCannotBeReadDoNotHoldUpTheOthers() {
+        val phone = phone(A)
+        val chats = List(9) { "chat $it" }
+        phone.sdk = (1..300).map { message("m$it", at = it.toLong()) }
+        phone.sdkFailsFor += chats.take(8)
+        phone.commitBundle(
+            phone.bundle.copy(
+                conversationMeta = chats.associateWith { ConversationCryptoMeta(it, true, "", "", "bb", messageCursor = 300, enrollmentComplete = true) },
+                appState = phone.bundle.appState.copy(conversations = chats.map { BetaConversation(it, it, it, "bb".repeat(32)) }),
+            ),
+        )
+        assertEquals(MessageBackupResult(0, unreadHistory = true), phone.check(), "it ends")
+        phone.sync(now = false)
+        assertTrue(restorableMessages(a).isNotEmpty() && restorableMessages(a).all { it.conversationId == chats.last() })
+        phone.sdkFailsFor.clear()
+        repeat(9) { phone.sync(now = false) }
+        assertEquals(chats.toSet(), restorableMessages(a).map { it.conversationId }.toSet())
+    }
+
+    /** Written out, each of these characters takes six. */
+    @Test
+    fun messagesTooLongForAChunkDoNotHoldUpTheOthers() {
+        val phone = phone(A)
+        phone.write(*Array(12) { message("long $it", text = "\u0001".repeat(HaydnEvent.MAX_TEXT_BODY_BYTES), at = 1L + it) }, message("short", at = 99))
+        phone.sync(now = false)
+        phone.sync(now = false)
+        assertEquals(setOf("short"), restorable(a))
+        assertEquals(MessageBackupResult(0), phone.check())
+    }
+
+    @Test
     fun uploadsThatAreCutOffDoNotFillUpTheServer() {
         val phone = phone(A)
         phone.write(big("first", 1))
@@ -680,6 +768,33 @@ class MessageBackupTest {
         val uploads = a.uploads
         phone.sync()
         assertEquals(uploads, a.uploads, "nothing left to do")
+    }
+
+    /** Nothing else changes once the server is back, so the backup has to remember it. */
+    @Test
+    fun aCorrectionThatCouldNotBeMadeIsTriedAgain() {
+        fun corrected(change: (Phone) -> Unit): List<Pair<String, Boolean>> {
+            a.list = null
+            a.chunks.clear()
+            val phone = phone(A)
+            phone.write(message("one", at = 1), message("two", at = 2, mine = true).copy(delivery = BetaDeliveryStatus.SENT_TO_SOME))
+            phone.sync()
+            phone.memory = BackupMemory()
+            change(phone)
+            a.broken += a.chunks.keys
+            repeat(2) { phone.check(now = false) }
+            a.broken.clear()
+            phone.check(now = false)
+            val revision = a.list!!.first
+            repeat(2) { phone.check(now = false) }
+            assertEquals(revision, a.list!!.first, "nothing left to do")
+            return restorableMessages(a).map { it.eventIdHex to it.sentToSome }
+        }
+        assertEquals(listOf("one" to false, "two" to false), corrected { it.change("two") { m -> m.copy(delivery = BetaDeliveryStatus.SENT_TO_RELAY) } })
+        assertEquals(listOf("two" to true), corrected {
+            it.change("one") { m -> m.copy(hiddenLocally = true) }
+            it.commitBundle(it.bundle.copy(hiddenInBackup = mapOf("one" to 1L)))
+        })
     }
 
     @Test

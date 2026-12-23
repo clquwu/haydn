@@ -2,15 +2,18 @@ package chat.haydn.shared
 
 import android.content.ContextWrapper
 import java.io.IOException
+import java.net.InetAddress
+import java.net.ServerSocket
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
-import kotlin.test.assertNotEquals
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
@@ -18,6 +21,7 @@ import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.currentTime
 import kotlinx.coroutines.test.runCurrent
@@ -27,18 +31,72 @@ import kotlinx.serialization.json.Json
 @OptIn(ExperimentalCoroutinesApi::class)
 class SpaceRetriesTest {
     @Test
-    fun aPostWithoutAnAnswerKeepsItsIdAcrossARestart() {
-        val first = emptyList<UnconfirmedPost>().forSending("s", "general", "Hi", null, nowMs = 1_000)
-        val second = listOf(first).forSending("s", "general", "Hello", null, nowMs = 2_000)
-        val json = Json { ignoreUnknownKeys = true }
-        val saved = json.encodeToString(PersistedBetaBundle(unconfirmedPosts = listOf(first, second)))
-        val posts = json.decodeFromString<PersistedBetaBundle>(saved).unconfirmedPosts
-        assertEquals(first, posts.forSending("s", "general", "Hi", null, nowMs = 60_000))
-        assertNotEquals(first.eventId, posts.forSending("s", "general", "Hi", "reply", 60_000).eventId)
-        assertNotEquals(first.eventId, posts.forSending("s", "other", "Hi", null, 60_000).eventId)
-        // Long after, the same words are a new message.
-        assertNotEquals(first.eventId, posts.forSending("s", "general", "Hi", null, 4_000_000).eventId)
-        assertEquals(emptyList(), json.decodeFromString<PersistedBetaBundle>("{}").unconfirmedPosts)
+    fun oneTapIsOnePostAndTwoTapsAreTwo() = runTest {
+        var space = BetaSpace(SpaceManifestInfo("s", "Club", channels = listOf(SpaceChannelInfo("general", "General"))))
+        /** Keeps one post per ID, as the hub does. */
+        val hub = linkedMapOf<String, SpaceMessageInfo>()
+        var problem: IOException? = null
+        var hasIt = true
+        fun tap() { space = space.withPost("general", "OK", null, nowMs = 1) }
+        fun restart() {
+            val json = Json { ignoreUnknownKeys = true }
+            val saved = json.encodeToString(PersistedBetaBundle(appState = HaydnAppState(spaces = listOf(space))))
+            space = json.decodeFromString<PersistedBetaBundle>(saved).appState.spaces.single()
+        }
+        fun change(post: WaitingPost, why: String?) {
+            space = space.copy(waitingPosts = space.waitingPosts.map { if (it == post) it.copy(problem = why) else it })
+        }
+        suspend fun send() = quietly {
+            sendInOrder(
+                next = { space.waitingPosts.firstOrNull { it.problem == null } },
+                send = { post ->
+                    if (hasIt) hub.getOrPut(post.eventId) { SpaceMessageInfo(hub.size + 1L, "s", "general", post.eventId, "me", "Me", body = post.body) }
+                    problem?.let { throw it }
+                    space = space.withEvent(hub.getValue(post.eventId))
+                },
+                refuse = { post, why -> change(post, why) },
+            )
+        }
+
+        // The answer gets lost, and the message comes with the channel instead.
+        tap()
+        problem = IOException("no answer")
+        send()
+        restart()
+        assertEquals(1, space.waitingPosts.size)
+        space = space.withEvent(hub.values.single())
+        assertEquals(emptyList(), space.waitingPosts)
+        tap()
+        assertEquals("OK", space.waitingPosts.single().body)
+        send()
+        assertEquals(2, hub.size)
+
+        // Closed before the answer: the same post goes out again.
+        restart()
+        problem = SpaceHttpStatusException(500, "")
+        send()
+        problem = null
+        send()
+        assertEquals(2, hub.size)
+        assertEquals(emptyList(), space.waitingPosts)
+
+        // Turned down, so only the user sends it again. Others don't wait for that.
+        hasIt = false
+        problem = SpaceHttpStatusException(429, "")
+        tap()
+        send()
+        val refused = space.waitingPosts.single()
+        assertEquals(HaydnErrorCopy.SLOW_MODE, refused.problem)
+        hasIt = true
+        problem = null
+        tap()
+        send()
+        assertEquals(3, hub.size)
+        assertEquals(refused, space.waitingPosts.single())
+        change(refused, null)
+        send()
+        assertEquals(listOf(4, 4), listOf(hub.size, space.messagesByChannel.getValue("general").size))
+        assertTrue(refused.eventId in hub)
     }
 
     @Test
@@ -145,5 +203,63 @@ class SpaceRetriesTest {
         runCurrent()
         assertEquals(2, loads)
         assertTrue(streaming.isCompleted)
+    }
+
+    @Test
+    fun anotherHubsAnswerIsNeverTheEndOfTheHistory() = runTest {
+        val space = BetaSpace(SpaceManifestInfo("s", "Club"), activeHubUrl = "https://a.example")
+        val old = listOf(SpaceMessageInfo(1, "s", "general", "e", "a", "Ana", body = "Hi"))
+        suspend fun answer(hub: String, older: List<SpaceMessageInfo>) = space.takeInOlder(hub, older, reload = { 40 }, add = { it.size })
+        assertEquals(40, answer("https://b.example", emptyList()), "nothing before a number that only the first hub knows")
+        assertEquals(40, answer("https://b.example", old))
+        assertEquals(1, answer("https://a.example", old))
+        assertEquals(0, answer("https://a.example", emptyList()))
+    }
+
+    @Test
+    fun onlyTheOpenChannelIsOnTheScreen() = runTest {
+        val upkeep = SpaceHubUpkeep()
+        assertNull(upkeep.channelOnScreen("s"))
+        val closing = CompletableDeferred<Unit>()
+        val first = launch { upkeep.whileOnScreen("s", "a") { closing.await() } }
+        runCurrent()
+        assertEquals("a", upkeep.channelOnScreen("s"))
+        val second = launch { upkeep.whileOnScreen("s", "b") { awaitCancellation() } }
+        runCurrent()
+        closing.complete(Unit)
+        first.join()
+        assertEquals("b", upkeep.channelOnScreen("s"), "the first one closed late")
+        assertNull(upkeep.channelOnScreen("other"))
+        second.cancelAndJoin()
+        assertNull(upkeep.channelOnScreen("s"))
+    }
+
+    @Test
+    fun leavingASilentHubEndsTheConnectionAtOnce() = runBlocking {
+        ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { server ->
+            val url = "http://127.0.0.1:${server.localPort}"
+            val accepted = async(Dispatchers.IO) { server.accept() }
+            val hub = MutableStateFlow("first")
+            // Goes on normally when the Space moves, so the channel connects to the next hub.
+            val streaming = async(Dispatchers.Default) {
+                streamWhileOnHub(
+                    awaitMove = { hub.first { it != "first" } }, unanswered = MutableSharedFlow<String>(), load = {},
+                    stream = { SpaceWebSocketClient().streamSession(url, "token", "s", "general") },
+                )
+            }
+            accepted.await().use { connection ->
+                connection.soTimeout = 10_000
+                val input = connection.getInputStream()
+                val head = StringBuilder()
+                while (!head.endsWith("\r\n\r\n")) head.append(input.read().toChar())
+                // Now it waits for the answer.
+                val startedAt = System.nanoTime()
+                hub.value = "second"
+                streaming.await()
+                val tookMs = (System.nanoTime() - startedAt) / 1_000_000
+                assertTrue(tookMs < 2_000, "It took $tookMs ms")
+                assertEquals(-1, input.read(), "the hub hears of it too")
+            }
+        }
     }
 }

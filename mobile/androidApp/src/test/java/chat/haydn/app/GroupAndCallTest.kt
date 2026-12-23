@@ -7,6 +7,7 @@ import chat.haydn.shared.BetaMessage
 import chat.haydn.shared.BetaTrustStatus
 import chat.haydn.shared.CallPhase
 import chat.haydn.shared.HaydnAppState
+import chat.haydn.shared.ParsedSpaceInvite
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -66,12 +67,26 @@ class GroupAndCallTest {
     }
 
     @Test
+    fun aMessageShowsTheTimeWhereThePhoneIsNow() {
+        val zone = java.util.TimeZone.getDefault()
+        try {
+            val late = BetaMessage("m", fromMe = true, senderName = null, text = "Hi", createdAtMs = 23 * 3_600_000L, timeLabel = "23:00")
+            val chat = dm.copy(messages = listOf(late))
+            java.util.TimeZone.setDefault(java.util.TimeZone.getTimeZone("GMT+02:00"))
+            val fixture = HaydnFixtureMapper.toFixture(state.copy(activeConversationId = chat.id, conversations = listOf(chat)))
+            assertEquals("01:00" to "01:00", fixture.threadMessages.single().timeLabel to fixture.conversations.single().timeLabel)
+        } finally {
+            java.util.TimeZone.setDefault(zone)
+        }
+    }
+
+    @Test
     fun groupPlaceholderAndVoiceCardKeepSenderAndReactionsSeparateFromText() {
         val text = BetaMessage("m", fromMe = false, senderName = "Ada", text = "Hi",
             createdAtMs = 1, timeLabel = "10:00", reactions = mapOf("a" to "👍", "b" to "👍", "c" to "❤️"))
         val voice = text.copy(eventIdHex = "v", senderName = "Jonas", text = null,
             voiceDurationMs = 850, voiceCaption = "Hello", replyToEventIdHex = "hidden", replyPreviewText = "Hidden")
-        val chat = group.copy(title = "Two Phone Group", messages = listOf(text, voice))
+        val chat = group.copy(title = "Two Phone Group", messages = listOf(text.copy(eventIdHex = "hidden", hiddenLocally = true), text, voice))
         val fixture = HaydnFixtureMapper.toFixture(state.copy(activeConversationId = chat.id, conversations = listOf(chat)))
         assertEquals("Message group privately", fixture.composerPlaceholder(fixture.activeConversationFirstName))
         assertEquals("Message group", fixture.copy(privacyClaims = false).composerPlaceholder("Two"))
@@ -111,6 +126,18 @@ class GroupAndCallTest {
         assertEquals(listOf("Hello", null, null, "Hello", "Hello"), visible.drop(1).map { it.text })
         assertEquals(listOf("Hi", "Hi", "Hi", null, "Hi"), visible.drop(1).map { it.replyPreview })
         assertEquals(listOf(null, null, null, null, "Hi"), thread(hidden = true).map { it.replyPreview })
+        val parentNotLoaded = state.copy(conversations = listOf(dm.copy(messages = replies)))
+        assertEquals("Hi", HaydnFixtureMapper.toFixture(parentNotLoaded).threadMessages.first().replyPreview)
+    }
+
+    @Test
+    fun aGapInTheThreadIsWhereMessagesAreNotLoadedYet() {
+        fun gap(upToMs: Long?) = HaydnFixtureMapper.toFixture(state.copy(conversations = listOf(dm.copy(
+            hasOlderMessages = true, olderUpToMs = upToMs,
+            messages = listOf(5L, 900L, 901L).map { BetaMessage("m$it", fromMe = false, senderName = "Ada", text = "Hi", createdAtMs = it, timeLabel = "") },
+        )))).messageAfterGap
+        assertEquals("m900", gap(250))
+        assertEquals(listOf(null, null), listOf(gap(null), gap(4)))
     }
 
     @Test
@@ -144,11 +171,34 @@ class GroupAndCallTest {
     }
 
     @Test
+    fun aWaitingInviteOrAnswerIsUsedOnce() {
+        val waiting = WaitingActions()
+        waiting.open("haydn://invite/one")
+        val first = waiting.chatInvite!!.first
+        waiting.open(ParsedSpaceInvite("space", "code", null))
+        assertNull("the newer link counts", waiting.chatInvite)
+        waiting.consumeInvite(first)
+        assertEquals("space", waiting.spaceInvite?.second?.spaceId)
+        waiting.consumeInvite(waiting.spaceInvite!!.first)
+        assertNull(waiting.spaceInvite)
+
+        waiting.answer("", nowMs = 1_000)
+        assertTrue(waiting.consumeAnswer(nowMs = 20_000))
+        assertFalse(waiting.consumeAnswer(nowMs = 20_000))
+        waiting.answer("", nowMs = 1_000)
+        assertFalse("somebody else may be calling by now", waiting.consumeAnswer(nowMs = 61_000))
+    }
+
+    @Test
     fun encryptionCopyNeedsBothLiveMediaAndPrivacyClaims() {
         val active = ActiveCallState(phase = CallPhase.ACTIVE, liveMediaActive = true)
         assertEquals("Audio call", active.callLabel(false))
         assertEquals("Audio call", active.copy(liveMediaActive = false).callLabel(true))
         assertEquals("Encrypted audio call", active.callLabel(true))
+        val onlyTheirs = active.copy(remoteVideo = true)
+        assertEquals("Encrypted video call", onlyTheirs.callLabel(true))
+        assertTrue(onlyTheirs.showsVideo && !onlyTheirs.hasVideo)
+        assertFalse(onlyTheirs.copy(isGroupCall = true).showsVideo)
         assertEquals("Encrypted video call", active.copy(videoEnabled = true).callLabel(true))
         assertEquals("Encrypted group audio call", active.copy(isGroupCall = true, videoEnabled = true).callLabel(true))
     }

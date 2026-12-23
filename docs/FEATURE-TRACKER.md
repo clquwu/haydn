@@ -9,7 +9,7 @@ A living checklist of what is built, verified, and live in Haydn today, and what
 ## Built & Verified
 
 ### 1. Post-Quantum Messaging, Small Groups & Identity (`coppice-client`, `haydn-core`, `mobile/shared`)
-- [x] **Zero-phone-number onboarding:** Required display name + optional public `@username`, 24-word BIP39 identity derived on-device (`Falcon-1024` account statements, `ML-KEM` / `NTRU` via pinned `coppice-client`).
+- [x] **Zero-phone-number onboarding:** Required display name + optional public `@username`, 24-word BIP39 identity derived on-device (`Falcon-512` account statements, `NTRU` via pinned `coppice-client`).
 - [x] **Private single-use invites (zero plaintext display names):** NTRU-sealed invitations with `haydn://invite/...` direct-to-app QR deep links, `#a=<acct>&o=<offerSha>&n=<base64urlName>` client-only fragment pins, joiner name sealed inside NTRU v2 payload, and non-consuming preview.
 - [x] **End-to-end encrypted exact-match public usernames:** Opt-in `@username` publishes a Falcon-signed X25519 sealed-intro public key (zero plaintext display name on relay); senders encrypt `{display_name, intro_text}` into fixed-size 1 KiB AES-256-GCM ciphertexts before POSTing so username servers cannot read requests even before acceptance.
 - [x] **Post-quantum 1:1 DMs:** Real Coppice E2E encryption, crash-safe transactional outbox with contiguous-prefix retirement, strict FIFO async send, active-chat fast-path polling (`1.5s` active / `350ms` enrollment burst / `3s` idle / `5–8s` offline backoff), fail-closed device revocation & egress fencing.
@@ -25,7 +25,7 @@ A living checklist of what is built, verified, and live in Haydn today, and what
 
 ### 2. Multi-Device & Seed-Free Browser Linking (`AGENTS.md §2.6`)
 - [x] **Seed-free phone-authorized device/browser linking:** Phone generates a short-lived (5-minute) single-use `haydn://link/<session>?r=<origin>#k=<ephemeralKey>&a=<acct>` QR/code (**24-word seed never leaves the phone or touches the browser**). Companion devices/browsers submit their own local public device key over AES-256-GCM `/v1/pairing/{session_id}`, phone approves via `CoppiceAccount.change_devices` rev `N+1`, and users can view & revoke linked devices (up to 15) in 1 tap under **You → Linked devices & browsers**.
-- [x] **Linked browser (`web/`):** Reads and sends chats through the phone while Haydn is open on it. The browser holds its own Coppice device key, the phone approves it, and messages travel over a sealed in-memory relay channel (`/v1/companion`). See `web/README.md`.
+- [x] **Linked browser (`web/`):** Reads and sends chats through the phone while Haydn is open on it. The browser holds its own Coppice device key, the phone approves it, and messages travel over a sealed in-memory relay channel (`/v1/companion`). See `web/README.md`. Hidden in the first version: `-Phaydn.linkedBrowser=true` shows it.
 
 ### 3. 3-Layer Privacy-Preserving Backup & Restore
 - [x] **Layer 1 — `.haydn-backup` Identity Key Backup:** Pure KMP RFC 9106 Argon2id (32 MiB) + AES-256-GCM export/import + Passkey-PRF hook, SAF UI, and RAM zeroization.
@@ -50,7 +50,7 @@ A living checklist of what is built, verified, and live in Haydn today, and what
   - 119 Android/KMP tests (76 `:shared:jvmTest`, 21 `:designSystem` [14 Paparazzi + 3 WCAG contrast + 4 UI state], 22 `:androidApp` unit tests including `AuthRequirementPolicy`, 30s lock timeout, signature rejection, and automated zero-em-dash copy scan).
 
 ### 6. Haydn Spaces (Discord-Style Communities — Zero-SPOF Multi-Hub, Audio-Only VC & Coppice Private Vaults)
-- [x] **Phase 1 — Falcon-512 Auth, Live WebSockets & Invite Deep Links:** Post-quantum Falcon-512 `AccountStatement` + origin-bound `RequestProof` authentication (`/v1/session`, anti-replay nonces, persisted statement anti-rollback), mandatory Falcon-signed `PublicSigned` messages (`signature_verified`), zero-dependency RFC 6455 foreground WebSocket streaming (`/v1/streams` with Selective Multi-Hub Hibernation `/v1/session/park`), `haydn://space/...` QR + deep links, and admin invite code rotation.
+- [x] **Phase 1 — Falcon-512 Auth, Live WebSockets & Invite Deep Links:** Post-quantum Falcon-512 `AccountStatement` + origin-bound `RequestProof` authentication (`/v1/session`, anti-replay nonces, persisted statement anti-rollback), mandatory Falcon-signed `PublicSigned` messages (`signature_verified`), zero-dependency RFC 6455 foreground WebSocket streaming (`/v1/streams`), `haydn://space/...` QR + deep links, and admin invite code rotation.
 - [x] **Phase 2 — Live Audio-Only Voice Channels (Audio VC):** Real server-synced voice presence (`GET /v1/spaces/{id}/voice` + WS `voice_join`/`voice_mute`/`voice_leave` with automatic disconnect cleanup), audio-only WebRTC mesh signaling (`SpaceVoiceController.kt`, strictly zero video tracks + server-side `m=video` rejection + fail-closed TURN `RELAY_ONLY` when IP hiding is on).
 - [x] **Phase 3 — True Coppice PQ E2EE Private Vault Channels:** `PrivateVault` channels activate and route through genuine `coppice-client` post-quantum groups (`activateSpacePrivateVault`), setting `privacyClaims = true` ONLY when backed by a real enrolled Coppice group.
 - [x] **Phase 4 — Rich Discord-Style Messaging, Roles & Moderation:** Replies, emoji reactions, author edits, author/mod tombstone deletions, pinned messages, older history `before=` pagination, server-enforced per-channel slow mode (`429`), channel settings/delete, custom role upsert & member role assignment, Kick/Ban/Unban, Owner transfer, and Leave Space — all inside the Discord-style swipe-right UI with our top Space strip. Messages show their date. `GET /v1/spaces/{id}/search` finds text and author names in one channel or in every channel the member can read, reading at most 5,000 messages per search.
@@ -62,7 +62,7 @@ A living checklist of what is built, verified, and live in Haydn today, and what
 
 ## Remaining / Future Roadmap
 - [ ] **Live Mainnet Quilibrium L1 `SpaceManifest` Broadcast:** Enable live PQNoise broadcast of the already-encoded `InboxMessagePut` manifest anchor frames to approved Quilibrium mainnet nodes once mainnet traffic is explicitly authorized.
-- [ ] **Live Production SFU Deployment & Load Test:** Deploy the `--profile sfu` LiveKit sidecar in staging and load-test 100–1,000 simultaneous audio-only listeners against `haydn-space-node`.
+- [ ] **Live Production SFU Deployment & Load Test:** Deploy the `--profile voice` LiveKit sidecar in staging and load-test 100–1,000 simultaneous audio-only listeners against `haydn-space-node`.
 - [x] **Upstream `coppice-client` PRs #1–#6 merged** (2026-12-20). Haydn is pinned to `d26be6f`, which includes them.
 - [ ] **iOS / Kotlin Multiplatform port** (reusing pure KMP `mobile/shared` + official `coppice-mobile` Swift bindings).
 - [ ] **Native Quilibrium P2P transport** (replacing or augmenting HTTPS relays as Quilibrium delivery matures).

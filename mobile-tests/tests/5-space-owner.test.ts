@@ -18,6 +18,8 @@ async function openInfo(phone: Phone, section: string) {
 
 async function closeSheet(phone: Phone) {
   await phone.screen.keyboard.hide();
+  // A sheet stays open while something is being saved, and ignores the back button.
+  await expect(phone.screen.getByLabel(/^Close (?!sheet)/).first()).toBeEnabled();
   adb(phone, 'shell', 'input keyevent KEYCODE_BACK');
   await expect(phone.screen.getByLabel('Drag handle')).not.toBeVisible();
 }
@@ -49,7 +51,7 @@ test('older posts load in a long channel', async ({ phones: { alice, bob } }) =>
   await expect(text(bob, `Post 55 ${tag}`)).toBeVisible({ timeout: 30_000 });
   const older = text(bob, `Post 1 ${tag}`);
   for (let i = 0; i < 25 && !(await older.isVisible()); i++) {
-    if (await text(bob, 'Load older messages').isVisible()) await text(bob, 'Load older messages').tap();
+    if (await text(bob, 'Load older messages').first().isVisible()) await text(bob, 'Load older messages').first().tap();
     await bob.screen.swipe('down');
   }
   await expect(older).toBeVisible();

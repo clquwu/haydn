@@ -18,6 +18,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.unit.dp
+import chat.haydn.ui.model.firstLetter
 import chat.haydn.ui.variants.codex.Mono
 
 internal val largeText: Boolean
@@ -45,7 +46,7 @@ internal fun SpaceAvatar(space: Space, active: Boolean, modifier: Modifier) {
                 }
             }
         } else if (space.shortName !in listOf("Research", "Team", "Family")) {
-            Text(space.shortName.take(1).uppercase(), style = MaterialTheme.typography.titleLarge,
+            Text(firstLetter(space.shortName), style = MaterialTheme.typography.titleLarge,
                 color = ink, modifier = Modifier.clearAndSetSemantics {})
         } else {
             val icon = when (space.shortName) {
@@ -84,7 +85,7 @@ internal fun MemberAvatar(name: String, small: Boolean = false) {
     }
     Box(Modifier.size(if (small) 26.dp else 40.dp).background(bg, CircleShape).clearAndSetSemantics {},
         contentAlignment = Alignment.Center) {
-        Text(name.take(1).uppercase(), style = if (small || largeText) MaterialTheme.typography.labelSmall
+        Text(firstLetter(name), style = if (small || largeText) MaterialTheme.typography.labelSmall
             else MaterialTheme.typography.titleMedium, color = fg)
     }
 }

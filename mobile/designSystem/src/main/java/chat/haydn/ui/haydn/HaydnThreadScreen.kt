@@ -89,6 +89,7 @@ import chat.haydn.ui.model.DeliveryState
 import chat.haydn.ui.model.FixtureState
 import chat.haydn.ui.model.HaydnFixture
 import chat.haydn.ui.model.TrustState
+import chat.haydn.ui.model.firstLetter
 import chat.haydn.ui.model.label
 import chat.haydn.ui.variants.codex.LocalShowcase
 import chat.haydn.ui.variants.codex.MessageContent
@@ -116,6 +117,8 @@ fun HaydnThreadScreen(
     darkTheme: Boolean = true,
     colorSchemeOverride: ColorScheme? = null,
     draftKey: String = fixture.activeConversationTitle,
+    /** Where the draft is kept. Without it, it is gone with the screen. */
+    draftState: TextFieldState? = null,
     sendEnabled: Boolean = true,
     showPrivacyBanner: Boolean = true,
     onBack: (() -> Unit)? = null,
@@ -255,6 +258,7 @@ fun HaydnThreadScreen(
                     val day = message.day(today)
                     val newDay = day != messages.getOrNull(messages.lastIndex - index - 1)?.day(today)
                     Column {
+                        if (onLoadOlder != null && message.id == fixture.messageAfterGap) LoadOlderButton(onLoadOlder)
                         if (newDay) DayHeader(dayLabel(day, today))
                         if (message.isNotice) {
                             Text(
@@ -286,7 +290,7 @@ fun HaydnThreadScreen(
                                             if (message.isLastInRun) {
                                                 val sender = message.senderName?.trim()?.takeIf { fixture.groupMemberNames != null && it.isNotEmpty() }
                                                 Monogram(
-                                                    sender?.take(1)?.uppercase() ?: initials,
+                                                    sender?.let { firstLetter(it) } ?: initials,
                                                     modifier = Modifier.size(36.dp).clearAndSetSemantics {
                                                         if (sender != null) contentDescription = sender
                                                     },
@@ -377,9 +381,7 @@ fun HaydnThreadScreen(
                     }
                 }
                 if (messages.isEmpty()) item { DayHeader("Today") }
-                if (onLoadOlder != null) item {
-                    TextButton(onLoadOlder, Modifier.fillMaxWidth().wrapContentWidth().heightIn(min = 48.dp)) { Text("Load older messages") }
-                }
+                if (onLoadOlder != null) item { LoadOlderButton(onLoadOlder) }
                 item {
                     HaydnReveal(showPrivacyBanner && !paused) {
                         val privateChat = fixture.privacyClaims && !fixture.hasPreEnrollmentPlaintextIntro
@@ -424,6 +426,7 @@ fun HaydnThreadScreen(
             HaydnFloatingComposer(
                 placeholder = fixture.composerPlaceholder(fixture.activeConversationFirstName),
                 draftKey = draftKey,
+                draftState = draftState,
                 sendEnabled = sendEnabled,
                 onSendMessage = onSendMessage,
                 onSendMessageConfirmed = onSendMessageConfirmed,
@@ -900,4 +903,9 @@ internal fun HaydnFloatingComposer(
             }
         }
     }
+}
+
+@Composable
+private fun LoadOlderButton(load: () -> Unit) {
+    TextButton(load, Modifier.fillMaxWidth().wrapContentWidth().heightIn(min = 48.dp)) { Text("Load older messages") }
 }

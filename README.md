@@ -1,6 +1,6 @@
 # Haydn
 
-Open-source (AGPL-3.0) private messenger with post-quantum encryption from **`QuilibriumNetwork/coppice-client`**. Messages go through Haydn servers that anybody can run. Using the Quilibrium network instead is planned, and not part of the app yet.
+Open-source (AGPL-3.0) private messenger. Its messages have post-quantum encryption from **`QuilibriumNetwork/coppice-client`**; [calls and username requests don't yet](docs/PRIVACY.md#computers-of-the-future). Messages go through Haydn servers that anybody can run. Using the Quilibrium network instead is planned, and not part of the app yet.
 
 > **Start here for a new session:** read [docs/START-HERE.md](docs/START-HERE.md) and [docs/HAYDN-UNIFIED-PLAN.md](docs/HAYDN-UNIFIED-PLAN.md).
 
@@ -12,7 +12,7 @@ haydn/
 ├── docs/                   # Product plan, feature tracker, quickstart, what is still untested, design renders
 ├── mobile/                 # Android app: designSystem/ (UI), shared/ (Kotlin Multiplatform engine), androidApp/
 ├── mobile-tests/           # Mobilewright tests that drive two or three emulators
-├── web/                    # Linked browser
+├── web/                    # Linked browser, not in the first version
 └── core/                   # Pinned Coppice SDK and the scripts that build it for Android and the browser
 ```
 

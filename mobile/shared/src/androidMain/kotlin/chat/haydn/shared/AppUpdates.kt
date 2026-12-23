@@ -24,6 +24,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
@@ -39,6 +40,8 @@ data class AppUpdateState(
     /** 0 to 1 while downloading. */
     val progress: Float? = null,
     val error: String? = null,
+    /** None of the user's servers answered, so the user can choose to ask a spare one directly. */
+    val canAskSpare: Boolean = false,
 )
 
 /**
@@ -50,29 +53,66 @@ class AppUpdates(
     private val controller: AndroidHaydnBetaController,
     private val publicKey: String,
     private val spareServers: List<String>,
+    /** Asks for a new list of servers. */
+    private val checkServers: suspend () -> Unit = {},
 ) {
     private val app = context.applicationContext
     private val installed = app.packageManager.getPackageInfo(app.packageName, 0).longVersionCode
     private val saved = app.getSharedPreferences("haydn_updates", Context.MODE_PRIVATE)
     private val working = Mutex()
+    /** The user let a spare server see their address. That counts for the update it told about too, until the next day. */
+    private var spareMayInstall = false
     private val _state = MutableStateFlow(AppUpdateState(checkedAtMs = saved.getLong(CHECKED, 0)))
     val state: StateFlow<AppUpdateState> = _state.asStateFlow()
 
+    init {
+        controller.spareServers = spareServers
+    }
+
     /** Shows the release found last, and checks once a day. Quiet when that fails. */
     suspend fun checkDaily() {
-        withContext(Dispatchers.IO) {
-            known().also { if (it == null) folder().deleteRecursively() }
-        }?.let(::show)
-        val age = System.currentTimeMillis() - saved.getLong(CHECKED, 0)
-        if (age in 0..DAY_MS) return
-        runCatching { check() }.onFailure { if (it is CancellationException) throw it }
+        // What the user started looks for news itself.
+        if (!working.tryLock()) return
+        try {
+            withContext(Dispatchers.IO) {
+                known().also { if (it == null) folder().deleteRecursively() }
+            }?.let(::show)
+            val age = System.currentTimeMillis() - saved.getLong(CHECKED, 0)
+            if (age in 0..DAY_MS) return
+            spareMayInstall = false
+            runCatching { check() }.onFailure { if (it is CancellationException) throw it }
+        } finally {
+            working.unlock()
+        }
     }
 
     suspend fun checkNow() = run("Couldn’t check for updates. Try again later.") { check() }
 
+    /** Only when the user asks for it: a spare server then sees the IP address of this phone, or of its proxy. */
+    suspend fun askSpareServer() {
+        spareMayInstall = true
+        askingSpare {
+            try {
+                checkServers()
+            } finally {
+                checkNow()
+            }
+        }
+    }
+
+    private suspend fun askingSpare(work: suspend () -> Unit) {
+        controller.asksSpareDirectly = true
+        try {
+            work()
+        } finally {
+            controller.asksSpareDirectly = false
+        }
+    }
+
     private suspend fun check() {
         // A server without releases is no error, but it can't tell us that there are none.
         val answers = controller.releaseFileFromEach(servers(_state.value.release), "latest.json")
+        if (answers.isEmpty() && !controller.asksSpareDirectly && spareServers.isNotEmpty()) throw NobodyAnswered()
         val found = answers.mapNotNull { text -> verified(text)?.let { it to text } }.maxByOrNull { it.first.versionCode }
             ?: throw IOException("No server has a release of ours")
         // A server may show an old release that we signed. The newest one ever seen counts.
@@ -82,7 +122,7 @@ class AppUpdates(
         val now = System.currentTimeMillis()
         saved.edit().putLong(CHECKED, now).apply()
         val newest = known()
-        if (newest != null) show(newest) else _state.value = AppUpdateState(checkedAtMs = now)
+        if (newest != null) show(newest) else _state.value = AppUpdateState(checkedAtMs = now, busy = _state.value.busy)
     }
 
     /** Asks again in three days, or tomorrow if the update is needed. */
@@ -95,14 +135,17 @@ class AppUpdates(
     /** Downloads the update, checks it, and opens Android's installer. */
     suspend fun install() {
         run("Couldn’t download the update. Try again later.") {
-            // There may be a newer one by now, and servers don't keep the old ones forever.
-            runCatching { check() }.onFailure { if (it is CancellationException) throw it }
-            val release = _state.value.release ?: return@run
-            _state.value = _state.value.copy(busy = true)
-            val apk = download(release)
-            _state.value = _state.value.copy(progress = null)
-            openInstaller(apk)
+            if (spareMayInstall) askingSpare(::downloadAndOpen) else downloadAndOpen()
         }
+    }
+
+    private suspend fun downloadAndOpen() {
+        // There may be a newer one by now, and servers don't keep the old ones forever.
+        val problem = runCatching { check() }.onFailure { if (it is CancellationException) throw it }.exceptionOrNull()
+        val release = _state.value.release ?: return
+        val apk = try { download(release) } catch (e: IOException) { throw if (problem is NobodyAnswered) problem else e }
+        _state.value = _state.value.copy(progress = null)
+        openInstaller(apk, release)
     }
 
     private suspend fun download(release: AppRelease): File = withContext(Dispatchers.IO) {
@@ -118,9 +161,10 @@ class AppUpdates(
         if (complete) apk else throw IOException("No server has the whole update")
     }
 
-    private suspend fun openInstaller(apk: File) = withContext(Dispatchers.IO) {
+    private suspend fun openInstaller(apk: File, release: AppRelease) = withContext(Dispatchers.IO) {
         val found = app.packageManager.getPackageArchiveInfo(apk.path, 0)
-        if (found?.packageName != app.packageName || found.longVersionCode <= installed) {
+        // One with another number than announced would be offered again and again.
+        if (found?.packageName != app.packageName || found.longVersionCode != release.versionCode || found.longVersionCode <= installed) {
             apk.delete()
             throw UpdateProblem("The update doesn’t fit this app.")
         }
@@ -130,17 +174,33 @@ class AppUpdates(
         val options = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL)
         options.setAppPackageName(app.packageName)
         val id = installer.createSession(options)
-        installer.openSession(id).use { session ->
-            session.openWrite("haydn", 0, apk.length()).use { out ->
-                apk.inputStream().use { it.copyTo(out) }
-                session.fsync(out)
+        var receiver: BroadcastReceiver? = null
+        try {
+            installer.openSession(id).use { session ->
+                session.openWrite("haydn", 0, apk.length()).use { out ->
+                    apk.inputStream().use { it.copyTo(out) }
+                    session.fsync(out)
+                }
+                receiver = awaitResult(id)
+                session.commit(resultIntent(id).intentSender)
             }
-            session.commit(resultIntent(id).intentSender)
+        } catch (e: Exception) {
+            // Otherwise Android keeps the copy of the app until the next try.
+            runCatching { installer.abandonSession(id) }
+            receiver?.let { runCatching { app.unregisterReceiver(it) } }
+            throw e
         }
     }
 
+    private val resultAction = "${app.packageName}.UPDATE_RESULT"
+
     private fun resultIntent(session: Int): PendingIntent {
-        val action = "${app.packageName}.UPDATE_RESULT"
+        // The installer adds the result, so it has to be able to change the intent.
+        val mutable = if (Build.VERSION.SDK_INT >= 31) PendingIntent.FLAG_MUTABLE else 0
+        return PendingIntent.getBroadcast(app, session, Intent(resultAction).setPackage(app.packageName), PendingIntent.FLAG_UPDATE_CURRENT or mutable)
+    }
+
+    private fun awaitResult(session: Int): BroadcastReceiver {
         val receiver = object : BroadcastReceiver() {
             override fun onReceive(context: Context, intent: Intent) {
                 if (intent.getIntExtra(PackageInstaller.EXTRA_SESSION_ID, -1) != session) return
@@ -160,31 +220,31 @@ class AppUpdates(
             }
         }
         if (Build.VERSION.SDK_INT >= 33) {
-            app.registerReceiver(receiver, IntentFilter(action), Context.RECEIVER_NOT_EXPORTED)
+            app.registerReceiver(receiver, IntentFilter(resultAction), Context.RECEIVER_NOT_EXPORTED)
         } else {
             // Only this app has the permission, which comes with androidx.core. Its own PendingIntent counts as this app.
             @Suppress("UnspecifiedRegisterReceiverFlag")
-            app.registerReceiver(receiver, IntentFilter(action), "${app.packageName}.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION", null)
+            app.registerReceiver(receiver, IntentFilter(resultAction), "${app.packageName}.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION", null)
         }
-        // The installer adds the result, so it has to be able to change the intent.
-        val mutable = if (Build.VERSION.SDK_INT >= 31) PendingIntent.FLAG_MUTABLE else 0
-        return PendingIntent.getBroadcast(app, session, Intent(action).setPackage(app.packageName), PendingIntent.FLAG_UPDATE_CURRENT or mutable)
+        return receiver
     }
 
     private suspend fun run(failed: String, work: suspend () -> Unit) {
-        if (!working.tryLock()) return
-        _state.value = _state.value.copy(busy = true, error = null)
+        // Said before waiting for the daily check, so that a second tap does nothing.
+        if (_state.value.busy) return
+        _state.value = _state.value.copy(busy = true, error = null, canAskSpare = false)
         try {
-            work()
+            working.withLock { work() }
         } catch (e: CancellationException) {
             throw e
+        } catch (_: NobodyAnswered) {
+            _state.value = _state.value.copy(error = "None of your servers answers.", canAskSpare = true)
         } catch (e: UpdateProblem) {
             _state.value = _state.value.copy(error = e.message)
         } catch (_: Exception) {
             _state.value = _state.value.copy(error = failed)
         } finally {
             _state.value = _state.value.copy(busy = false, progress = null)
-            working.unlock()
         }
     }
 
@@ -213,6 +273,7 @@ class AppUpdates(
     private fun verified(text: String): AppRelease? = runCatching { verifiedRelease(text, publicKey) }.getOrNull()
 
     private class UpdateProblem(message: String) : Exception(message)
+    private class NobodyAnswered : IOException()
 
     private companion object {
         const val DAY_MS = 24 * 3_600_000L
@@ -275,7 +336,8 @@ internal suspend fun fetchRelease(release: AppRelease, apk: File, servers: List<
             }.onFailure { if (it is CancellationException) throw it }.isSuccess
             if (complete) {
                 if (apk.sha256() == release.sha256) return true
-                apk.delete()
+                // Fails when the file can't be changed. A failed delete() would go unnoticed, and this would never end.
+                apk.writeBytes(ByteArray(0))
             }
             // The damaged part may have been there before, so this server may send all of it once.
         } while (complete && resumed)
@@ -297,6 +359,14 @@ internal suspend fun AndroidHaydnBetaController.releaseFileFromEach(servers: Lis
 /** Null when [server] doesn't have it. */
 internal suspend fun AndroidHaydnBetaController.releasePiece(server: String, name: String, from: Long): ByteArray? {
     val own = bundle.appState.relayUrls
-    val client = if (own.any { it.trim().trimEnd('/') == server }) relayClient() else relayClientFor(listOf(server), through = own)
+    val client = when {
+        own.any { it.trim().trimEnd('/') == server } -> relayClient()
+        asksSpareDirectly && server in spareServers -> relayClientFor(listOf(server))
+        else -> relayClientFor(listOf(server), through = own, gateway = bundle.appState.ohttpGatewayUrl.ifBlank { onlyServer(own) })
+    }
     return client.fetchReleasePiece(server, name, from)
 }
+
+/** Whoever has only one server still doesn't show the IP address to others: that one passes the request on. */
+internal fun onlyServer(own: List<String>): String =
+    own.map(OhttpRoutingPolicy::normalizeOrigin).distinct().singleOrNull()?.takeIf(OhttpRoutingPolicy::isProductionHttpsOrigin).orEmpty()

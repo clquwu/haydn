@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.input.TextFieldState
+import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AlternateEmail
 import androidx.compose.material.icons.rounded.Dns
@@ -47,6 +48,7 @@ import kotlinx.coroutines.launch
 internal fun PasskeyRow(state: HaydnAppState, controller: HaydnBetaController, inset: Modifier) {
     val activity = LocalActivity.current as MainActivity
     val action = rememberEditorAction()
+    var isLost by remember(state.passkeyEnabled) { mutableStateOf(false) }
     SettingSwitchRow(
         title = "Passkey for login & linking",
         subtitle = "Confirm twice with your fingerprint. Your passkey stays on this phone.",
@@ -55,11 +57,19 @@ internal fun PasskeyRow(state: HaydnAppState, controller: HaydnBetaController, i
         modifier = inset,
     ) { enable ->
         action.run("Confirm your identity…", "Couldn’t change your passkey settings. Try again.") {
-            changePasskeySetting(activity, controller, state, enable)
+            try {
+                changePasskeySetting(activity, controller, state, enable)
+            } catch (e: AuthError) {
+                isLost = e.passkeyLost
+                throw e
+            }
             null
         }
     }
-    Column(Modifier.padding(horizontal = 16.dp)) { action.Feedback() }
+    Column(Modifier.padding(horizontal = 16.dp)) {
+        action.Feedback()
+        if (isLost) LostPasskey(controller, onCancel = { isLost = false })
+    }
 }
 
 @Composable
@@ -208,7 +218,7 @@ internal fun ServerRow(state: HaydnAppState, list: ServerList?, onSave: suspend 
         SheetTextField(
             state = field,
             label = "Server addresses",
-            supportingText = { Text("Separate addresses with commas.") },
+            supportingText = { Text("Separate addresses with commas. A server that isn’t on Haydn’s list can see your IP address once, when you add it.") },
             keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, keyboardType = KeyboardType.Uri),
         )
         val urls = field.text.split(',').map { it.trim() }.filter { it.isNotEmpty() }
@@ -239,7 +249,11 @@ internal fun ServerRow(state: HaydnAppState, list: ServerList?, onSave: suspend 
             },
             isError = outcome?.isFailure == true,
         )
-        if (list != null) ListedServers(state.relayUrls, list, enabled = !saving) { save(state.relayUrls + it.address) }
+        if (list != null) ListedServers(state.relayUrls, list, enabled = !saving) {
+            val wanted = state.relayUrls + it.address
+            field.setTextAndPlaceCursorAtEnd(wanted.joinToString(", "))
+            save(wanted)
+        }
     }
 }
 

@@ -6,6 +6,11 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.yield
 import kotlinx.serialization.json.Json
 
 class LocalHistoryTest {
@@ -55,7 +60,9 @@ class LocalHistoryTest {
         fun expire(now: Long) = expireHistoryPages(history, now, { _, file -> files[file] }, { _, messages -> write(messages) })
 
         assertEquals(history to emptyMap(), expire(10_000))
-        val (left, expired) = expire(10_251)
+        val rewritten = mutableListOf<String>()
+        val (left, expired) = expireHistoryPages(history, 10_251, { _, file -> files[file] }, { _, messages -> write(messages) }) { old, _ -> rewritten += old }
+        assertEquals(listOf(history.getValue("g").pages[1].file), rewritten, "it stays loaded under its new name")
         assertEquals((1..251).map { "m$it" }.toSet(), expired["g"])
         val chat = left.getValue("g")
         assertEquals(split.pages.flatten().drop(251), chat.pages.flatMap { files.getValue(it.file) })
@@ -80,8 +87,7 @@ class LocalHistoryTest {
             File(dir, name).copyTo(File(dir, second), overwrite = true)
             assertNull(files.read(key, "chat", second))
             File(dir, "state.g1.enc").writeText("")
-            files.deleteAllExcept(setOf(name))
-            assertEquals(setOf(name, "state.g1.enc"), dir.list()!!.toSet())
+            assertEquals(listOf(second), dir.list()!!.filter { files.isLeftOver(it, setOf(name)) })
         } finally {
             dir.deleteRecursively()
         }
@@ -111,5 +117,114 @@ class LocalHistoryTest {
     @Test
     fun historySavedByAnOlderVersionStillLoads() {
         assertEquals(LocalHistory(hiddenEventIds = listOf("m1")), Json.decodeFromString("""{"pages":[],"hiddenEventIds":["m1"]}"""))
+    }
+
+    @Test
+    fun onlyTheOpenChatKeepsItsOlderMessagesInMemory() {
+        val history = mapOf("a" to LocalHistory(listOf(HistoryPage("a1", 1), HistoryPage("a2", 2))), "b" to LocalHistory(listOf(HistoryPage("b1", 1))))
+        val messages = mutableMapOf("a" to listOf(message(1)), "b" to listOf(message(2)))
+        val cursors = mutableMapOf("a" to 5L, "b" to 6L)
+        val loaded = mutableSetOf("a2", "b1")
+        forgetOtherChats("a", history["a"], messages, cursors, loaded)
+        assertEquals(setOf("a") to setOf("a"), messages.keys.toSet() to cursors.keys.toSet())
+        assertEquals(setOf("a2"), loaded, "b's page is loaded again when somebody scrolls up there")
+        forgetOtherChats("c", null, messages, cursors, loaded)
+        assertTrue(messages.isEmpty() && cursors.isEmpty() && loaded.isEmpty())
+    }
+
+    @Test
+    fun aRemovedReactionStaysRemovedForAnOlderMessage() {
+        // Its page on the disk still says that ada reacted.
+        val paged = message(1).copy(reactions = mapOf("ada" to "👍"))
+        for (loaded in listOf(true, false)) {
+            val before = mapOf(paged.eventIdHex to paged.reactions)
+            val index = before.withReaction(paged.eventIdHex, "ada", null, known = if (loaded) setOf(paged.eventIdHex) else emptySet())
+            val bundle = Json.decodeFromString<PersistedBetaBundle>(Json.encodeToString(PersistedBetaBundle(reactionIndex = mapOf("dm" to index))))
+            assertEquals(emptyMap(), bundle.reactionIndex["dm"]?.get(paged.eventIdHex), "and not missing, which would show the old one")
+        }
+    }
+
+    @Test
+    fun aRemovedReactionStaysRemovedHoweverManyComeAfterIt() {
+        val files = mutableMapOf<String, List<BetaMessage>>()
+        fun save(bundle: PersistedBetaBundle) = bundle.withOlderMessagesInPages { _, messages -> "${files.size}".also { files[it] = messages } }
+        fun PersistedBetaBundle.react(id: String, person: String, emoji: String?) =
+            copy(reactionIndex = mapOf("g" to reactionIndex["g"].orEmpty().withReaction(id, person, emoji, known = emptySet())))
+        fun chat(messages: List<BetaMessage>) = HaydnAppState(conversations = listOf(BetaConversation("g", "g", "Group", "", messages = messages)))
+        var bundle = PersistedBetaBundle(appState = chat((1..800).map(::message))).react("m1", "ada", "👍").react("m2", "ada", "👍").react("m2", "bob", "👍")
+        bundle = save(bundle)
+        assertEquals(listOf(mapOf("ada" to "👍"), mapOf("ada" to "👍", "bob" to "👍")), files.getValue("0").take(2).map { it.reactions }, "the page has them too")
+        bundle = bundle.react("m1", "ada", null).react("m2", "ada", null)
+        for (n in 801..5_000) {
+            bundle = bundle.react("m$n", if (n % 3 == 0) "ada" else "bob", "👍")
+            val now = bundle.appState.conversations.single().messages + message(n)
+            bundle = if (now.size < 750) bundle.copy(appState = chat(now)) else save(bundle.copy(appState = chat(now)))
+        }
+        val index = bundle.reactionIndex.getValue("g")
+        assertEquals(MAX_REACTED_MESSAGES, index.size)
+        assertEquals(listOf(emptyMap(), mapOf("bob" to "👍")), listOf(index["m1"], index["m2"]))
+    }
+
+    @Test
+    fun aPageThatCannotBeReadIsTriedAgainAndDoesNotHideTheOthers() {
+        val pages = (1..3).map { HistoryPage("p$it", it.toLong()) }
+        var works = false
+        val loaded = mutableSetOf("p3")
+        fun load() = pages.loadPages(loaded, { if (it == "p2" && !works) null else listOf(message(it.drop(1).toInt())) }) { true }.also { loaded += it.files }
+        assertEquals(listOf("m1"), load().messages.map { it.eventIdHex })
+        assertEquals(false to setOf("p1", "p3"), load().reached to loaded, "it isn't taken for loaded")
+        works = true
+        assertEquals(listOf("m2"), load().messages.map { it.eventIdHex })
+    }
+
+    @Test
+    fun aSearchFindsEverythingWhenAPageDisappearsInBetween() = runBlocking {
+        var pages = listOf(HistoryPage("a", 10), HistoryPage("b", 20), HistoryPage("c", 20), HistoryPage("d", 30))
+        val found = mutableListOf<String>()
+        suspend fun search(start: Long, maxSteps: Int) = readInSteps(start, maxSteps, { false }, { at, read ->
+            val next = pages.nextAfter(at)
+            if (next.isEmpty()) null else if (!read) SearchStep(null, at) else SearchStep(next.map { message(0).copy(eventIdHex = it.file) }, next.first().newestAtMs)
+        }) { part -> found += part.map { it.eventIdHex } }
+        val at = search(0, 1)
+        pages = pages.drop(1)
+        assertNull(search(at!!, 10))
+        assertEquals(listOf("a", "b", "c", "d"), found)
+    }
+
+    @Test
+    fun aChatThatGrewHereNeedsNothingFromTheSdk() {
+        fun save(bundle: PersistedBetaBundle) = bundle.withOlderMessagesInPages { _, _ -> "page" }
+        fun chat(upTo: Int) = HaydnAppState(conversations = listOf(BetaConversation("dm", "dm", "Ada", "ada", messages = (1..upTo).map { message(it).copy(coppiceCursor = it + 2L) })))
+        fun PersistedBetaBundle.from() = localHistory["dm"]?.sdkUpTo
+        var bundle = PersistedBetaBundle(conversationMeta = mapOf("dm" to ConversationCryptoMeta("dm", isOwner = true, ownerContactHex = "", ownerPublicKeyHex = "", peerAccountIdHex = "ada", messageCursor = 802)))
+        for (upTo in listOf(100, 300, 499, 600, 800)) bundle = save(bundle.copy(appState = chat(upTo)))
+        assertEquals(2L, bundle.from())
+        assertEquals(802L, save(PersistedBetaBundle(conversationMeta = bundle.conversationMeta, appState = chat(800))).from(), "an older version may have left some there")
+    }
+
+    @Test
+    fun aSearchReadsOneStepAtATimeAndGoesOnWhereItStopped() = runBlocking {
+        val pages = List(5) { listOf(message(it).copy(eventIdHex = "p$it")) }
+        val turn = Mutex()
+        val log = mutableListOf<String>()
+        var unreadable = -1L
+        suspend fun search(start: Long, maxSteps: Int, enough: Int = Int.MAX_VALUE): Pair<Long?, List<String>> {
+            val found = mutableListOf<String>()
+            val next = readInSteps(start, maxSteps, { found.size >= enough }, { at, read ->
+                turn.withLock {
+                    log += "step $at"
+                    if (at == 1L) launch { turn.withLock { log += "message sent" } }
+                    if (at >= pages.size) null else if (!read || at == unreadable) SearchStep(null, at) else SearchStep(pages[at.toInt()], at + 1)
+                }.also { yield() }
+            }) { part -> found += part.map { it.eventIdHex } }
+            return next to found
+        }
+        assertEquals(null to listOf("p0", "p1", "p2", "p3", "p4"), search(0, 10))
+        assertEquals(listOf("step 0", "step 1", "message sent", "step 2"), log.take(4), "nobody waits for the whole search")
+        assertEquals(3L to listOf("p0", "p1", "p2"), search(0, 3))
+        assertEquals(null to listOf("p3", "p4"), search(3, 2), "exactly all of them, so there is nothing to go on with")
+        assertEquals(2L to listOf("p0", "p1"), search(0, 10, enough = 2))
+        unreadable = 1
+        assertEquals(1L to listOf("p0"), search(0, 10), "never a silent gap")
     }
 }

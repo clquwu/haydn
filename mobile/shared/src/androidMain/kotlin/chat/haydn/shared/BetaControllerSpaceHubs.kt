@@ -1,8 +1,10 @@
 package chat.haydn.shared
 
 import java.io.IOException
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -20,15 +22,89 @@ internal class SpaceHubUpkeep {
     val nextCleanUpAtMs = AtomicLong()
     /** The regular copies must not work with a list of hubs that is just changing. */
     val lock = Mutex()
-    /** The Space and channel that the user opened last. */
-    @Volatile var opening: Pair<String, String>? = null
+    /** One sender per Space, so that posts keep their order. */
+    val sending = ConcurrentHashMap<String, Mutex>()
+    val nextSendAtMs = AtomicLong()
+    private val changing = ConcurrentHashMap<String, Mutex>()
+    private val shown = AtomicReference<Pair<String, String>?>()
     /** Which hubs didn't answer a moment ago. */
     val outages = ServerOutages()
+    /** For the hubs of restored Spaces, which one search at a time asks. */
+    val restoring = Mutex()
+    val restorePauses = RestorePauses()
     /** Spaces whose hub just left a request without an answer, while their open channel may still wait for it. */
     val unanswered = MutableSharedFlow<String>(extraBufferCapacity = 16, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+
+    /** One change after the other in each Space. Always outside the transaction lock. */
+    suspend fun <T> inTurn(spaceId: String, work: suspend () -> T): T = changing.computeIfAbsent(spaceId) { Mutex() }.withLock { work() }
+
+    /** Runs [work] for as long as a channel is on the screen. */
+    suspend fun whileOnScreen(spaceId: String, channelId: String, work: suspend () -> Unit) {
+        val here = spaceId to channelId
+        shown.set(here)
+        // The next channel may already be open when this one is done closing.
+        try { work() } finally { shown.compareAndSet(here, null) }
+    }
+
+    fun channelOnScreen(spaceId: String): String? = shown.get()?.takeIf { it.first == spaceId }?.second
+}
+
+/** Hubs of restored Spaces that didn't answer are asked again after a minute, then after twice as long each time, up to an hour. */
+internal class RestorePauses {
+    private class Pause(val sinceMs: Long, val lengthMs: Long)
+    private val pauses = ConcurrentHashMap<String, Pause>()
+
+    // The clock may have been set back.
+    fun isOver(hub: String, nowMs: Long): Boolean = pauses[hub]?.let { nowMs - it.sinceMs !in 0..<it.lengthMs } ?: true
+
+    /** While the phone is [offline] nobody can answer, which says nothing about the hub. */
+    fun failed(hub: String, nowMs: Long, offline: Boolean) {
+        val before = pauses[hub]?.lengthMs
+        pauses[hub] = Pause(nowMs, if (before == null) FIRST_MS else if (offline) before else minOf(before * 2, LONGEST_MS))
+    }
+
+    fun end(hub: String) { pauses.remove(hub) }
+
+    private companion object {
+        const val FIRST_MS = 60_000L
+        const val LONGEST_MS = 60 * 60_000L
+    }
 }
 
 private const val CLEAN_UP_EVERY_MS = 30 * 60_000L
+
+/** Called with every sync, and doesn't hold it up. */
+internal fun AndroidHaydnBetaController.reopenRestoredSpaces() {
+    if (state.value.waitingSpaces.isEmpty() || spaceHubUpkeep.restoring.isLocked) return
+    controllerScope.launch { spaceHubUpkeep.restoring.withLock { askHubsOfRestoredSpaces() } }
+}
+
+/** The user asked for it, so the pause of its hub is over. */
+internal suspend fun AndroidHaydnBetaController.retryWaitingSpaceNow(spaceId: String) {
+    val hub = state.value.waitingSpaces.firstOrNull { it.spaceId == spaceId }?.hubUrl ?: return
+    spaceHubUpkeep.restoring.withLock {
+        spaceHubUpkeep.restorePauses.end(hub)
+        spaceHubUpkeep.outages.forget(hub)
+        askHubsOfRestoredSpaces(only = hub)
+    }
+    if (state.value.waitingSpaces.any { it.spaceId == spaceId }) throw NotDoneException("The server still doesn’t answer. Haydn tries again later.")
+}
+
+private suspend fun AndroidHaydnBetaController.askHubsOfRestoredSpaces(only: String? = null) {
+    val pauses = spaceHubUpkeep.restorePauses
+    for ((hub, entries) in state.value.waitingSpaces.groupBy { it.hubUrl }) {
+        if (only != null && hub != only || !pauses.isOver(hub, System.currentTimeMillis())) continue
+        // Signing in could bring back an account that is just being deleted.
+        if (state.value.accountDeletion != null) return
+        // The hub's list also carries the current invite code, which may have changed since the backup.
+        val mine = quietly { spaceClient().listSpaces(listOf(hub), state.value.meAccountIdHex).second }
+        val left = if (mine == null) entries else entries.filter { entry ->
+            quietly { reopenSpace(entry, mine.firstOrNull { it.spaceId == entry.spaceId }) } == null
+        }
+        if (left.isEmpty()) pauses.end(hub)
+        else pauses.failed(hub, System.currentTimeMillis(), offline = !state.value.relayConnected)
+    }
+}
 
 /**
  * Copies this account's own Spaces between their hubs, and moves back to a Space's first hub once it answers again.
@@ -138,6 +214,7 @@ private suspend fun HttpSpaceClient.copy(
 ): Boolean {
     var page = ""
     var same = false
+    var whole = true
     do {
         val part = exportReplicationSnapshot(from, me, spaceId, sinceMs, page)
         val read = JSONObject(part)
@@ -145,9 +222,11 @@ private suspend fun HttpSpaceClient.copy(
             val theirs = manifestIn(read)
             same = theirs == if (trusted(theirs)) applyCopy(to, me, spaceId, part) else applyReplicationSnapshot(to, me, spaceId, part, messagesOnly = true)
         } else applyReplicationSnapshot(to, me, spaceId, part, messagesOnly = true)
+        // The hub has a damaged channel. Once it's repaired, its older messages have to come too.
+        if (read.has("unreadable")) whole = false
         page = read.optString("next_page")
     } while (page.isNotEmpty())
-    return same
+    return same && whole
 }
 
 private fun SpaceManifestInfo.sameOwnerAndAdmins(other: SpaceManifestInfo): Boolean =

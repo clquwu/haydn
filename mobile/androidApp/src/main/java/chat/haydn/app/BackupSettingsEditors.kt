@@ -300,7 +300,7 @@ internal fun MessageBackupRow(state: HaydnAppState, controller: HaydnBetaControl
                 }
                 if (state.messageBackupKeepsSinceMs > 0L) {
                     val date = DateFormat.getDateInstance(DateFormat.MEDIUM).format(Date(state.messageBackupKeepsSinceMs))
-                    SheetHint("Your message backup is full. It keeps your newest messages, from $date on. Older ones stay on this phone but aren’t backed up.")
+                    SheetHint("Your message backup is full. In your largest chats, messages from before $date aren’t backed up any more. They stay on this phone.")
                 }
             } else if (state.oldBackupsToDelete > 0) {
                 SheetHint(

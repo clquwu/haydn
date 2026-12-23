@@ -139,6 +139,46 @@ class HaydnSharedTest {
     }
 
     @Test
+    fun aDelayedAnswerOrHangUpLeavesTheNextCallAlone() {
+        val sm = CallStateMachine()
+        fun ring(id: String) = sm.onIncomingOffer(id, "chat", "Amara", video = false, peerRequestsRelayOnly = false, localHideIp = false, sdp = "v=0")
+        ring("a")
+        assertEquals("a", sm.endOnly("a", "hangup")?.callIdHex)
+        val next = ring("b")
+        assertTrue(sm.acceptIncomingMultiTurn(withVideo = false, turnServers = emptyList(), callIdHex = "a").isFailure)
+        assertNull(sm.endOnly("a", "ice_failed"))
+        assertEquals(next, sm.state)
+        assertTrue(sm.acceptIncomingMultiTurn(withVideo = false, turnServers = emptyList(), callIdHex = "b").isSuccess)
+    }
+
+    @Test
+    fun aButtonTappedAsTheCallEndsDoesNotBringItBack() {
+        val sm = CallStateMachine()
+        sm.onIncomingOffer("a", "chat", "Amara", video = true, peerRequestsRelayOnly = false, localHideIp = false, sdp = "v=0")
+        sm.endCall("hangup")
+        val idle = sm.resetToIdle()
+        for (tapped in listOf(sm.toggleMute(), sm.toggleSpeaker(), sm.toggleVideo(), sm.toggleCameraFacing())) assertEquals(idle, tapped)
+    }
+
+    @Test
+    fun theOtherPersonsVideoDoesNotDependOnThisCamera() {
+        val sm = CallStateMachine()
+        fun call(id: String) = sm.startOutgoing(id, "chat", "Amara", video = true, hideIpFromContacts = false, turn = null).getOrThrow()
+        call("a")
+        assertTrue(sm.onRemoteAnswerConnecting("a", video = true).remoteVideo)
+        val cameraOff = sm.toggleVideo()
+        assertEquals(false to true, cameraOff.videoEnabled to cameraOff.remoteVideo)
+        sm.endCall("hangup")
+        sm.resetToIdle()
+        call("b")
+        assertFalse(sm.onRemoteAnswerConnecting("b", video = false).remoteVideo, "answered without video")
+        sm.endCall("hangup")
+        sm.resetToIdle()
+        sm.onIncomingOffer("c", "chat", "Amara", video = true, peerRequestsRelayOnly = false, localHideIp = false, sdp = "v=0")
+        assertTrue(sm.acceptIncomingMultiTurn(withVideo = true, turnServers = emptyList(), callIdHex = "c").getOrThrow().remoteVideo)
+    }
+
+    @Test
     fun callStateMachineEnforcesTurnOnlyIpProtectionAndLifecycle() {
         val sm = CallStateMachine()
         val callId = "42".repeat(16)
@@ -464,14 +504,6 @@ class HaydnSharedTest {
         val encoded = ev.encode()
         val decoded = HaydnEvent.decode(encoded)
         assertEquals(ev, decoded)
-
-        // Introduction strictly capped at 512 bytes
-        val oversizedIntro = HaydnEvent(
-            eventIdHex = id,
-            createdAtMs = 1_765_900_000_000L,
-            kind = EventKind.Introduction(body = "a".repeat(513)),
-        )
-        assertFailsWith<IllegalArgumentException> { oversizedIntro.encode() }
     }
 
     @Test
@@ -1205,6 +1237,14 @@ class HaydnSharedTest {
                 targetUrl = "http://127.0.0.1:8788/v1/ohttp/key",
                 configuredRelayUrls = listOf("http://127.0.0.1:8787"),
                 explicitGatewayUrl = "http://127.0.0.1:8788/",
+            ),
+        )
+        assertEquals(
+            listOf("https://op1.haydn.example"),
+            OhttpRoutingPolicy.resolveGatewaysForTarget(
+                targetUrl = "https://op2.haydn.example/v1/health",
+                configuredRelayUrls = prodNodes,
+                explicitGatewayUrl = "https://op2.haydn.example",
             ),
         )
     }

@@ -8,6 +8,13 @@ test.describe.configure({ mode: 'serial' });
 const RELAY = process.env.HAYDN_RELAY_URL ?? 'http://10.0.2.2:8787';
 const username = `alice_${Date.now().toString(36).slice(-5)}`;
 let words = '';
+let oldPhone = '';
+
+/** Which phone signed the key that requests to the username are locked with. Nobody can send one if it isn't linked any more. */
+async function signedBy() {
+  const found = await (await fetch(`${RELAY.replace('10.0.2.2', '127.0.0.1')}/v1/handles/${username}`)).json();
+  return JSON.parse(found.sealed_intro_proof_json).device as string;
+}
 
 test('Alice publishes a username and reads her recovery words', async ({ phones: { alice } }) => {
   await openTab(alice, 'You');
@@ -16,6 +23,8 @@ test('Alice publishes a username and reads her recovery words', async ({ phones:
   await alice.screen.keyboard.hide();
   await text(alice, /^(Publish|Update) username|^Publish/).last().tap();
   await expect(text(alice, new RegExp(`@${username}`)).first()).toBeVisible();
+  await expect.poll(() => signedBy().catch(() => '')).not.toBe('');
+  oldPhone = await signedBy();
 
   const row = text(alice, /24 recovery words|Recovery words saved/).first();
   for (let i = 0; i < 5 && !(await row.isVisible()); i++) await alice.screen.swipe('up');
@@ -78,6 +87,7 @@ test('a request sent while the phone is lost survives a restore from 24 words', 
   await expect(text(alice, 'Accept')).toBeVisible();
   await text(alice, 'Accept').tap();
   await send(alice, 'Back on a new phone');
+  await expect.poll(signedBy, { timeout: 60_000 }).not.toBe(oldPhone);
   await expect(text(bob, /Back on a new phone/).first()).toBeVisible();
 });
 

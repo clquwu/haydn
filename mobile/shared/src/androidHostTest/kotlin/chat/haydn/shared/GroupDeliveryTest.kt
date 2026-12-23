@@ -1,7 +1,10 @@
 package chat.haydn.shared
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -95,15 +98,52 @@ class GroupDeliveryTest {
         Unit
     }
 
+    private fun timer(seconds: Int, atMs: Long, id: String) = HaydnEvent(eventIdHex = id.repeat(16), createdAtMs = atMs, kind = EventKind.DisappearingTimer(seconds))
+
     @Test
     fun twoTimerChangesAtTheSameMomentEndTheSameEverywhere() {
         val chat = BetaConversation("c", "c", "Ada", "ada")
-        val mine = chat.withTimer(60, 5, "aa").withTimer(3_600, 5, "bb")
-        val theirs = chat.withTimer(3_600, 5, "bb").withTimer(60, 5, "aa")
+        val mine = chat.withTimer(timer(60, 5, "aa")).withTimer(timer(3_600, 5, "bb"))
+        val theirs = chat.withTimer(timer(3_600, 5, "bb")).withTimer(timer(60, 5, "aa"))
         assertEquals(3_600, mine.disappearingSeconds)
         assertEquals(mine, theirs)
-        assertEquals(60, mine.withTimer(60, 6, "00").disappearingSeconds)
-        assertEquals(mine, mine.withTimer(60, 4, "ff"))
+        assertEquals(60, mine.withTimer(timer(60, 6, "01")).disappearingSeconds)
+        assertEquals(mine, mine.withTimer(timer(60, 4, "ff")))
+    }
+
+    @Test
+    fun everyPhoneEndsWithTheSameTimerWhateverItsClockSays() {
+        val start = 1_800_000_000_000L
+        val year = 365 * 86_400_000L
+        class Phone(val aheadMs: Long) {
+            var chat = BetaConversation("c", "c", "Trip", "", isGroup = true)
+            fun change(seconds: Int, atMs: Long, id: String) =
+                timer(seconds, chat.nextTimerAtMs(atMs + aheadMs), id).let { HaydnEvent.decode(it.encode()) }.also { chat = chat.withTimer(it) }
+        }
+        for (ahead in listOf(20 * 60_000L, -20 * 60_000L, 50 * year, -50 * year)) {
+            val phones = listOf(Phone(ahead), Phone(0), Phone(-ahead / 100))
+            // One after the other, each a second after the last one arrived.
+            for (n in 0 until 9) {
+                val event = phones[n % 3].change(60 * (n + 1), start + n * 1_000L, "0${9 - n}")
+                phones.forEach { if (it !== phones[n % 3]) it.chat = it.chat.withTimer(event) }
+                assertEquals(listOf(60 * (n + 1)), phones.map { it.chat.disappearingSeconds }.distinct(), "change $n, $ahead ms ahead")
+            }
+            // All of them without a connection. Then each phone gets the changes of the others in another order.
+            val offline = phones.mapIndexed { n, phone -> listOf(phone.change(3_600, start + 20_000 + n, "a$n"), phone.change(7_200 + 60 * n, start + 30_000 - n, "b$n")) }
+            phones.forEachIndexed { n, phone -> phone.chat = (offline.drop(n + 1) + offline.take(n)).flatten().fold(phone.chat) { chat, event -> chat.withTimer(event) } }
+            assertEquals(1, phones.map { it.chat }.distinct().size, "$ahead ms ahead")
+        }
+    }
+
+    @Test
+    fun noTimerChangeIsTheLastOne() {
+        var chat = BetaConversation("c", "c", "Ada", "ada")
+        repeat(100) {
+            chat = chat.withTimer(timer(3_600, Long.MAX_VALUE, "ff"))
+            val next = timer(60, chat.nextTimerAtMs(1_800_000_000_000L), "01")
+            chat = chat.withTimer(next)
+            assertEquals(60, chat.disappearingSeconds)
+        }
     }
 
     @Test
@@ -121,12 +161,16 @@ class GroupDeliveryTest {
         val queued = bundle(BetaDeliveryStatus.SENDING, "ada", "bob").withWaiting(listOf("ada"), event)
         assertEquals(BetaDeliveryStatus.QUEUED_OFFLINE, queued.withSettledGroupMessages().status())
         assertEquals(BetaDeliveryStatus.FAILED, queued.withoutWaiting("ada", event).withSettledGroupMessages().status())
-        val draft = PersistedOutboxDraft(1, "w", "", "queued")
-        val inOutbox = queued.withoutWaiting("ada", event).copy(
-            conversationMeta = mapOf("dm" to ConversationCryptoMeta("dm", true, "", "", "ada")),
-            outboxDrafts = mapOf("dm" to listOf(draft)),
-        )
-        assertEquals(BetaDeliveryStatus.QUEUED_OFFLINE, inOutbox.withSettledGroupMessages().status())
+    }
+
+    @Test
+    fun onlyItsOwnCopiesInTheOutboxKeepAGroupMessageWaiting() {
+        fun settled(vararg events: ByteArray) = statesWhileSending()[1].copy(
+            waitingGroupEvents = emptyMap(), outboxDrafts = mapOf(dm to events.mapIndexed { n, event -> draft(n + 1L, event) }),
+        ).withSettledGroupMessages().groupMessage().delivery
+        assertEquals(BetaDeliveryStatus.QUEUED_OFFLINE, settled(copyFor(groupId)))
+        val privateMessage = HaydnEvent(eventIdHex = messageId, createdAtMs = 1, kind = EventKind.Text("Hi")).encode()
+        assertEquals(BetaDeliveryStatus.FAILED, settled(privateMessage, copyFor(groupId, id = "ba".repeat(16)), copyFor("dc".repeat(32)), copyFor(groupId, "call")))
     }
 
     @Test
@@ -178,5 +222,183 @@ class GroupDeliveryTest {
         assertEquals("m", uncertain.eventIdHex, "so the app looks for it instead of offering to send it again")
         assertFailsWith<IllegalArgumentException> { saveThenDeliver("m", { throw IllegalArgumentException("Full") }) { delivered++ } }
         assertEquals(1, delivered)
+    }
+
+    private val dm = "dm"
+    private val groupId = "cd".repeat(32)
+    private val messageId = "ab".repeat(16)
+
+    private fun copyFor(group: String, action: String = "message", id: String = messageId) = HaydnEvent(
+        eventIdHex = "ef".repeat(16), createdAtMs = 1,
+        kind = EventKind.GroupSync(
+            groupId = group, action = action,
+            payloadJson = HaydnEvent(eventIdHex = id, createdAtMs = 1, kind = EventKind.Text("Hi")).encode().toHexLower(),
+        ),
+    ).encode()
+
+    private fun draft(sequence: Long, event: ByteArray, status: String = "queued") =
+        PersistedOutboxDraft(sequence, "ef".repeat(16), java.util.Base64.getEncoder().encodeToString(event), status)
+
+    /** Every state that is on the disk while a message goes to ada and bob, so what an app finds that was killed there. */
+    private fun statesWhileSending(): List<PersistedBetaBundle> {
+        val waiting = WaitingGroupEvent(groupId, messageId, "00")
+        val saved = bundle(BetaDeliveryStatus.SENDING, "ada", "bob").let { b ->
+            val chat = b.appState.conversations.single()
+            b.copy(
+                smallGroups = mapOf(groupId to b.smallGroups.getValue("g").copy(groupIdHex = groupId)),
+                conversationMeta = mapOf(dm to ConversationCryptoMeta(dm, true, "", "", "ada")),
+                appState = b.appState.copy(conversations = listOf(
+                    chat.copy(id = groupId, messages = chat.messages.map { it.copy(eventIdHex = messageId) }),
+                    BetaConversation(dm, dm, "Ada", "ada"),
+                )),
+            )
+        }.withWaiting(listOf("ada", "bob"), waiting)
+        val inOutbox = saved.withoutWaiting("ada", waiting).copy(outboxDrafts = mapOf(dm to listOf(draft(1, copyFor(groupId)))))
+        val encrypted = inOutbox.withDraftOutcome(dm, 1, BetaDeliveryStatus.QUEUED_OFFLINE, "id", null)
+        val adaHasIt = encrypted.withDraftOutcome(dm, 1, BetaDeliveryStatus.SENT_TO_RELAY, "id", null).withCopySent(copyFor(groupId), "ada")
+        return listOf(saved, inOutbox, encrypted, adaHasIt)
+    }
+
+    private fun PersistedBetaBundle.groupMessage() = appState.conversations.first { it.id == groupId }.messages.single()
+
+    @Test
+    fun killedAtAnyPointAGroupMessageIsNeitherLostNorSentTwice() {
+        for ((step, state) in statesWhileSending().withIndex()) {
+            val waiting = state.waitingGroupEvents["ada"].orEmpty().size
+            val inOutbox = state.outboxDrafts[dm].orEmpty().count { it.status == "queued" || it.status == "prepared" }
+            val sent = if ("ada" in state.groupMessage().notSentTo) 0 else 1
+            assertEquals(1, waiting + inOutbox + sent, "ada at step $step")
+            val shown = state.withSettledGroupMessages().groupMessage()
+            assertEquals(if (step == 3) BetaDeliveryStatus.SENT_TO_SOME else BetaDeliveryStatus.QUEUED_OFFLINE, shown.delivery)
+            assertEquals(if (step == 3) listOf("bob") else listOf("ada", "bob"), shown.notSentTo)
+            assertTrue(shown.copiesWaiting)
+        }
+    }
+
+    @Test
+    fun nothingGoesOutOnceTheGroupIsArchived() {
+        for ((step, state) in statesWhileSending().withIndex()) {
+            val other = WaitingGroupEvent("other group", "n", "00")
+            val archived = state.withWaiting(listOf("bob"), other).withArchivedChat(groupId)
+            assertEquals(mapOf("bob" to listOf(other)), archived.waitingGroupEvents, "only the other group still sends")
+            val pending = archived.outboxDrafts[dm].orEmpty().filter { it.status == "queued" || it.status == "prepared" }
+            assertEquals(pending, archived.copiesToStop(dm), "step $step")
+            assertEquals(setOf(groupId), archived.archivedGroups())
+            val message = archived.groupMessage()
+            assertEquals(if (step == 3) BetaDeliveryStatus.SENT_TO_SOME else BetaDeliveryStatus.QUARANTINED_REVOKED, message.delivery)
+            assertEquals(if (step == 3) listOf("bob") else listOf("ada", "bob"), message.notSentTo)
+            assertEquals(false, message.copiesWaiting)
+            assertEquals(archived, archived.withSettledGroupMessages(), "nothing starts to wait again")
+        }
+        // Stopped before a server had it, so it is never tried again.
+        val stopped = statesWhileSending()[1].withArchivedChat(groupId).withDraftOutcome(dm, 1, BetaDeliveryStatus.FAILED, null, null)
+        assertEquals("abandoned", stopped.outboxDrafts.getValue(dm).single().status)
+        assertEquals(emptyList(), stopped.copiesToStop(dm))
+        // Ada's server had it already.
+        val late = statesWhileSending()[2].withArchivedChat(groupId).withCopySent(copyFor(groupId), "ada").groupMessage()
+        assertEquals(Triple(BetaDeliveryStatus.SENT_TO_SOME, listOf("bob"), false), Triple(late.delivery, late.notSentTo, late.copiesWaiting))
+    }
+
+    @Test
+    fun archivingOneGroupOnlyStopsWhatBelongsToIt() {
+        val event = HaydnEvent(eventIdHex = messageId, createdAtMs = 1, kind = EventKind.Text("Hi")).encode()
+        val state = statesWhileSending()[1].let {
+            it.copy(outboxDrafts = mapOf(dm to listOf(draft(1, event), draft(2, copyFor("aa".repeat(32))), draft(3, copyFor(groupId)), draft(4, copyFor(groupId, "call")))))
+        }
+        assertEquals(emptyList(), state.copiesToStop(dm))
+        assertEquals(listOf(3L), state.withArchivedChat(groupId).copiesToStop(dm).map { it.sequence })
+        val ownerLost = state.withArchivedChat(groupId).let { it.copy(smallGroups = it.smallGroups.mapValues { (_, g) -> g.copy(ownerLostReadOnly = true) }) }
+        assertEquals(emptyList(), ownerLost.copiesToStop(dm), "a message sent before the owner was lost still arrives")
+    }
+
+    @Test
+    fun archivingAChatStopsItsOutbox() {
+        val chat = BetaConversation(dm, dm, "Ada", "ada", messages = listOf(
+            BetaMessage("m", fromMe = true, senderName = null, text = "Hi", createdAtMs = 1, timeLabel = "", delivery = BetaDeliveryStatus.QUEUED_OFFLINE),
+        ))
+        val archived = PersistedBetaBundle(
+            conversationMeta = mapOf(dm to ConversationCryptoMeta(dm, true, "", "", "ada")),
+            outboxDrafts = mapOf(dm to listOf(PersistedOutboxDraft(1, "l", "", "uploaded"), PersistedOutboxDraft(2, "m", "", "prepared"))),
+            appState = HaydnAppState(conversations = listOf(chat)),
+        ).withArchivedChat(dm)
+        assertEquals(listOf("uploaded", "quarantined"), archived.outboxDrafts.getValue(dm).map { it.status })
+        assertTrue(archived.conversationMeta.getValue(dm).egressFenced)
+        assertEquals(BetaDeliveryStatus.QUARANTINED_REVOKED, archived.message().delivery)
+        assertTrue(archived.appState.conversations.single().isReadOnlyArchive)
+    }
+
+    @Test
+    fun aFailedArchiveChangesNothingAndAnUncertainOneAsksTheDisk() {
+        var reloaded = 0
+        assertFailsWith<IllegalStateException> { saveOrReload({ error("the disk is full") }, { reloaded++ }) { true } }
+        assertEquals(0, reloaded)
+        val uncertain = { throw UncertainWitnessCommitException("Maybe saved") }
+        saveOrReload(uncertain, { reloaded++ }) { reloaded == 1 }
+        assertFailsWith<UncertainWitnessCommitException> { saveOrReload(uncertain, { reloaded++ }) { false } }
+        assertFailsWith<IllegalArgumentException>("nothing is sent until the disk could be read") {
+            saveOrReload(uncertain, { throw IllegalArgumentException("locked") }) { true }
+        }
+        assertEquals(2, reloaded)
+    }
+
+    @Test
+    fun everybodyWaitsForOneCopyAtMost() = runBlocking {
+        val turn = Mutex()
+        val done = mutableListOf<String>()
+        sendInTurns(listOf("ada", "bob", "cleo")) { account ->
+            turn.withLock {
+                if (done.isEmpty()) launch { turn.withLock { done += "user" } }
+                done += account
+                done.count { it == account } < 2
+            }
+        }
+        assertEquals(listOf("ada", "user", "bob", "cleo", "ada", "bob", "cleo"), done)
+    }
+
+    @Test
+    fun tryingAgainWithoutAConnectionChangesNothing() {
+        val waiting = (1..100L).map { PersistedOutboxDraft(it, "m$it", "", "queued") }
+        val chat = BetaConversation(dm, dm, "Ada", "ada", messages = waiting.map {
+            BetaMessage(it.eventIdHex, fromMe = true, senderName = null, text = "Hi", createdAtMs = 1, timeLabel = "", delivery = BetaDeliveryStatus.QUEUED_OFFLINE)
+        })
+        val state = PersistedBetaBundle(
+            conversationMeta = mapOf(dm to ConversationCryptoMeta(dm, true, "", "", "ada")),
+            outboxDrafts = mapOf(dm to waiting),
+            appState = HaydnAppState(conversations = listOf(chat)),
+        )
+        fun tried(n: Int, delivery: BetaDeliveryStatus, id: String? = null, reason: String? = null) =
+            state.withDraftOutcome(dm, n + 1L, delivery, id, reason).withMessageOutcome(dm, chat.messages[n], delivery, id, nowMs = 1)
+        for (n in waiting.indices) assertEquals(state, tried(n, BetaDeliveryStatus.QUEUED_OFFLINE), "so nothing is written")
+        assertEquals("prepared", tried(4, BetaDeliveryStatus.QUEUED_OFFLINE, "id").outboxDrafts.getValue(dm)[4].status)
+        val sent = tried(4, BetaDeliveryStatus.SENT_TO_RELAY, "id")
+        assertEquals("uploaded" to BetaDeliveryStatus.SENT_TO_RELAY, sent.outboxDrafts.getValue(dm)[4].status to sent.appState.conversations.single().messages[4].delivery)
+        val stopped = tried(4, BetaDeliveryStatus.QUARANTINED_REVOKED, reason = "revoked")
+        assertTrue(stopped.conversationMeta.getValue(dm).egressFenced && stopped.outboxDrafts.getValue(dm).all { it.status == "quarantined" })
+        assertTrue(stopped.appState.conversations.single().messages.all { it.delivery == BetaDeliveryStatus.QUARANTINED_REVOKED })
+    }
+
+    @Test
+    fun whatArrivedInTheBackgroundIsReadOnceTheChatIsOnTheScreen() {
+        val chat = BetaConversation(dm, dm, "Ada", "ada", unreadCount = 2, unreadIds = listOf("m", "n"))
+        val state = PersistedBetaBundle(
+            unnotifiedIncomingKeys = listOf("msg|dm|m", "msg|other|m"),
+            appState = HaydnAppState(conversations = listOf(chat, chat.copy(id = "other"))),
+        )
+        val read = state.withChatRead(dm)
+        assertEquals(listOf(0, 2), read.appState.conversations.map { it.unreadCount })
+        assertEquals(listOf("msg|other|m"), read.unnotifiedIncomingKeys)
+        assertEquals(read, read.withChatRead(dm), "nothing to write the second time")
+    }
+
+    @Test
+    fun aUsernameThatIsGoneIsNotAskedForAllTheTime() {
+        val day = 86_400_000L
+        val request = PendingOutgoingHandleRequest("bob", "b", "Bob", requestId = "ab".repeat(32), createdAtMs = day, introProofJson = "{}")
+        assertTrue(request.isToSend(day))
+        val later = request.triedInVain(day)
+        assertEquals(false, later.isToSend(day + 60_000))
+        assertTrue(later.isToSend(day + day / 4), "the username may be back")
+        assertEquals(false, request.isToSend(32 * day), "no server keeps it for longer than 30 days")
+        assertEquals(false, request.copy(submitted = true).isToSend(day))
     }
 }

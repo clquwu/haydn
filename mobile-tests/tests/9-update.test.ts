@@ -1,5 +1,5 @@
 import { sign } from 'node:crypto';
-import { copyFileSync, renameSync, writeFileSync, readFileSync } from 'node:fs';
+import { copyFileSync, existsSync, renameSync, writeFileSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { APP, expect, test, type Phone } from './support/phones';
 import { adb, openChat, openTab, text } from './support/haydn';
@@ -22,20 +22,29 @@ async function openUpdates(bob: Phone, open = true) {
   await row.tap();
 }
 
-test.beforeEach(() => test.skip(!folder, 'HAYDN_RELEASES is not set'));
+// Kept while a test shows the phone something else. A test that was cut off may have left it.
+const KEPT = '.kept';
+const keep = (name: string) => copyFileSync(file(name), file(name + KEPT));
+const putBack = (name: string) => { if (existsSync(file(name + KEPT))) renameSync(file(name + KEPT), file(name)); };
+
+test.beforeEach(() => {
+  test.skip(!folder, 'HAYDN_RELEASES is not set');
+  putBack('latest.json');
+  putBack(JSON.parse(Buffer.from(JSON.parse(readFileSync(file('latest.json'), 'utf8')).release, 'base64').toString()).file);
+});
 
 test('a release that somebody else made is ignored', async ({ phones: { bob } }) => {
   test.setTimeout(90_000);
   const real = JSON.parse(readFileSync(file('latest.json'), 'utf8'));
   const release = JSON.parse(Buffer.from(real.release, 'base64').toString());
-  copyFileSync(file('latest.json'), file('real.json'));
+  keep('latest.json');
   try {
     writeFileSync(file('latest.json'), JSON.stringify({ ...real, release: Buffer.from(JSON.stringify({ ...release, version_code: 99 })).toString('base64') }));
     await openUpdates(bob);
     await text(bob, 'Check for updates').tap();
     await expect(text(bob, /Couldn.t check for updates/)).toBeVisible();
   } finally {
-    renameSync(file('real.json'), file('latest.json'));
+    putBack('latest.json');
   }
 });
 
@@ -49,7 +58,7 @@ test('an update is offered once, and again only after a few days', async ({ phon
     writeFileSync(file('latest.json'), JSON.stringify({ release: release.toString('base64'), signature: signature.toString('base64') }));
   };
   const restart = async () => { adb(bob, 'shell', 'am', 'force-stop', APP); await bob.launchApp(APP); };
-  copyFileSync(file('latest.json'), file('real.json'));
+  keep('latest.json');
   try {
     publish({});
     await openUpdates(bob, false);
@@ -60,13 +69,15 @@ test('an update is offered once, and again only after a few days', async ({ phon
     await openTab(bob, 'You');
     await expect(text(bob, 'Update Haydn?')).not.toBeVisible();
 
-    // Too old to stay safe.
-    publish({ min_version_code: real.version_code });
-    await openUpdates(bob, false);
+    // Too old to stay safe. "Later" was about the release before.
+    publish({ version_code: real.version_code + 1, min_version_code: real.version_code + 1 });
+    adb(bob, 'shell', 'am', 'force-stop', APP);
+    adb(bob, 'shell', 'run-as', APP, 'sed', '-i', '/checked_at_ms/d', 'shared_prefs/haydn_updates.xml');
+    await bob.launchApp(APP);
     await expect(text(bob, 'Update needed')).toBeVisible();
     await text(bob, 'Later').tap();
   } finally {
-    renameSync(file('real.json'), file('latest.json'));
+    putBack('latest.json');
   }
 });
 
@@ -81,15 +92,15 @@ test('an update is checked, downloaded and installed, and nothing is lost', asyn
   await expect(text(bob, release.notes)).toBeVisible();
 
   // A damaged file is thrown away.
-  const apk = readFileSync(file(release.file));
-  const damaged = Buffer.from(apk);
+  keep(release.file);
+  const damaged = readFileSync(file(release.file));
   damaged[1000] ^= 1;
   writeFileSync(file(release.file), damaged);
   try {
     await text(bob, 'Update').tap();
     await expect(text(bob, /Couldn.t download the update/)).toBeVisible({ timeout: 90_000 });
   } finally {
-    writeFileSync(file(release.file), apk);
+    putBack(release.file);
   }
 
   await text(bob, 'Update').tap();

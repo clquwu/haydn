@@ -1,10 +1,12 @@
 package chat.haydn.shared
 
-import android.util.Base64
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -23,6 +25,7 @@ import java.net.SocketTimeoutException
 import java.net.URL
 import java.security.MessageDigest
 import java.security.SecureRandom
+import java.util.Base64
 import javax.net.ssl.HttpsURLConnection
 import javax.net.ssl.SNIHostName
 import javax.net.ssl.SSLSocket
@@ -42,7 +45,8 @@ internal data class SpaceVoiceSignalFrame(
  * - Honors fail-closed SOCKS5 proxy settings when configured.
  * - Multiplexes live channel chat events, Space-wide Audio VC presence (`voice_state`), and
  *   audio-only WebRTC signaling (`voice_signal`) over a single foreground connection.
- * - Sends `{"op":"park"}` + Close frame cleanly on disconnect/cancellation.
+ * - Sends `{"op":"park"}` + Close frame cleanly when it ends by itself. Cancelling closes the socket at once, which
+ *   tells the hub the same.
  */
 internal class SpaceWebSocketClient(
     private val socks5ProxyAddress: String = "",
@@ -70,9 +74,19 @@ internal class SpaceWebSocketClient(
         val port = if (parsed.port > 0) parsed.port else if (isTls) 443 else 80
         val hostHeader = if ((isTls && port == 443) || (!isTls && port == 80)) host else "$host:$port"
 
-        val socket = openSocket(host, port, isTls)
+        val rawSocket = newSocket()
+        // Connecting and reading don't notice that they were cancelled. Closing what is below TLS never waits for the hub.
+        val closer = launch(start = CoroutineStart.UNDISPATCHED) {
+            try {
+                awaitCancellation()
+            } finally {
+                runCatching { rawSocket.close() }
+            }
+        }
+        var socket = rawSocket
         val writeLock = Any()
         try {
+            socket = connect(rawSocket, host, port, isTls)
             socket.soTimeout = 4_000
             val input = BufferedInputStream(socket.getInputStream(), 16 * 1024)
             val output = socket.getOutputStream()
@@ -198,6 +212,10 @@ internal class SpaceWebSocketClient(
                     writerJob?.cancel()
                 }
             }
+        } catch (e: IOException) {
+            // Closing the socket looks like a failure too.
+            ensureActive()
+            throw e
         } finally {
             runCatching {
                 val out = socket.getOutputStream()
@@ -205,6 +223,7 @@ internal class SpaceWebSocketClient(
                 sendRawFrame(out, writeLock, SpaceWsFrameCodec.OPCODE_CLOSE, ByteArray(0))
             }
             runCatching { socket.close() }
+            closer.cancel()
         }
     }
 
@@ -254,20 +273,18 @@ internal class SpaceWebSocketClient(
         }
     }
 
-    private fun openSocket(host: String, port: Int, isTls: Boolean): Socket {
+    private fun newSocket(): Socket {
         val trimmedProxy = socks5ProxyAddress.trim()
-        val rawSocket = if (trimmedProxy.isNotEmpty()) {
-            val (pHost, pPort) = RelayAttestationVerifier.parseSocks5Address(trimmedProxy)
-                ?: throw IOException("Invalid SOCKS5 proxy address: $trimmedProxy")
-            val proxy = Proxy(Proxy.Type.SOCKS, InetSocketAddress.createUnresolved(pHost, pPort))
-            Socket(proxy).apply {
-                connect(InetSocketAddress.createUnresolved(host, port), 5_000)
-            }
-        } else {
-            Socket().apply {
-                connect(InetSocketAddress(host, port), 5_000)
-            }
-        }
+        if (trimmedProxy.isEmpty()) return Socket()
+        val (pHost, pPort) = RelayAttestationVerifier.parseSocks5Address(trimmedProxy)
+            ?: throw IOException("Invalid SOCKS5 proxy address: $trimmedProxy")
+        return Socket(Proxy(Proxy.Type.SOCKS, InetSocketAddress.createUnresolved(pHost, pPort)))
+    }
+
+    private fun connect(rawSocket: Socket, host: String, port: Int, isTls: Boolean): Socket {
+        // Through the proxy, the name must not be looked up here.
+        val address = if (socks5ProxyAddress.isBlank()) InetSocketAddress(host, port) else InetSocketAddress.createUnresolved(host, port)
+        rawSocket.connect(address, 5_000)
         if (!isTls) return rawSocket
         return try {
             val sslFactory = SSLSocketFactory.getDefault() as SSLSocketFactory
@@ -297,7 +314,7 @@ internal class SpaceWebSocketClient(
         path: String,
     ) {
         val keyBytes = ByteArray(16).also { rng.nextBytes(it) }
-        val wsKey = Base64.encodeToString(keyBytes, Base64.NO_WRAP)
+        val wsKey = Base64.getEncoder().encodeToString(keyBytes)
         val req = buildString {
             append("GET ").append(path).append(" HTTP/1.1\r\n")
             append("Host: ").append(hostHeader).append("\r\n")
@@ -328,10 +345,9 @@ internal class SpaceWebSocketClient(
                 }
             }
         }
-        val expectedAccept = Base64.encodeToString(
+        val expectedAccept = Base64.getEncoder().encodeToString(
             MessageDigest.getInstance("SHA-1")
                 .digest((wsKey + WS_GUID).toByteArray(Charsets.US_ASCII)),
-            Base64.NO_WRAP,
         )
         if (acceptHeader != expectedAccept) {
             throw IOException("Invalid Sec-WebSocket-Accept header")

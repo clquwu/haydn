@@ -49,9 +49,11 @@ private fun decodePhoto(source: ImageDecoder.Source, side: Int): Bitmap? = runCa
     }
 }.getOrNull()
 
+internal fun hasNoPreview(photoBytes: Long): Boolean = photoBytes < PREVIEW_FROM_BYTES
+
 /** A copy of about 50 KB. Null for a photo that is small anyway, or can't be read. */
 internal fun photoPreview(photo: ByteArray): ByteArray? {
-    if (photo.size < PREVIEW_FROM_BYTES) return null
+    if (hasNoPreview(photo.size.toLong())) return null
     val bitmap = decodePhoto(photo, side = PREVIEW_SIDE) ?: return null
     @Suppress("DEPRECATION")
     val webp = if (Build.VERSION.SDK_INT >= 30) Bitmap.CompressFormat.WEBP_LOSSY else Bitmap.CompressFormat.WEBP

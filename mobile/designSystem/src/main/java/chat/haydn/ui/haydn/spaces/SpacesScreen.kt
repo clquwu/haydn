@@ -39,12 +39,13 @@ fun HaydnSpacesScreen(
     initialPage: Int = 0,
     colorSchemeOverride: ColorScheme? = null,
     voiceJoinError: String? = null,
+    waitingSpaces: Int = 0,
 ) {
     HaydnTheme(darkTheme = true, colorSchemeOverride = colorSchemeOverride) {
         PixelFrame(Modifier.fillMaxSize()) {
             val space = spaces.find { it.id == spaceId } ?: spaces.firstOrNull()
             if (space == null) {
-                WelcomeCard(hub, onHubChange, actions)
+                WelcomeCard(hub, onHubChange, waitingSpaces, actions)
                 SpacesToolbar(actions)
                 return@PixelFrame
             }
@@ -108,7 +109,7 @@ private fun SpacesToolbar(actions: SpacesActions) {
 }
 
 @Composable
-private fun ColumnScope.WelcomeCard(hub: String, onChange: (String) -> Unit, actions: SpacesActions) {
+private fun ColumnScope.WelcomeCard(hub: String, onChange: (String) -> Unit, waitingSpaces: Int, actions: SpacesActions) {
     val c = MaterialTheme.colorScheme
     Column(
         Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()).padding(20.dp),
@@ -130,6 +131,9 @@ private fun ColumnScope.WelcomeCard(hub: String, onChange: (String) -> Unit, act
             }
             FilledTonalButton({ actions.sheet(SpaceSheet.Join) }, Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
                 Text("Join Space")
+            }
+            if (waitingSpaces > 0) TextButton({ actions.sheet(SpaceSheet.Add) }, Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
+                Text("Spaces from your backup ($waitingSpaces)")
             }
         }
     }

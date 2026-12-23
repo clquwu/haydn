@@ -1,6 +1,7 @@
 package chat.haydn.app
 
 import chat.haydn.shared.*
+import chat.haydn.ui.haydn.spaces.ChannelActions
 import chat.haydn.ui.haydn.spaces.Listener
 import chat.haydn.ui.haydn.spaces.Space
 import kotlinx.coroutines.runBlocking
@@ -154,6 +155,26 @@ class SpacesIntegrationTest {
         }
     }
 
+    @Test fun aVaultsUnreadMessagesAreThoseOfItsGroup() {
+        val counted = space.copy(manifest = manifest.copy(channels = manifest.channels.map { it.copy(unreadCount = if (it.channelId == "general") 2 else 0) }))
+        fun counts(unread: Int): List<Int> {
+            val groups = listOf(group.copy(unreadCount = unread))
+            val ui = counted.toSpace(null, groups)
+            return listOf(ui.channel("vault")!!.unread, ui.unread, HaydnAppState(spaces = listOf(counted), conversations = groups).unreadInSpaces())
+        }
+        assertEquals(listOf(3, 5, 5), counts(3))
+        assertEquals(listOf(0, 2, 2), counts(0))
+    }
+
+    @Test fun aPostShowsUntilItsHubHasIt() {
+        val post = WaitingPost("general", "Hi", "one", "two", atMs = 5, problem = "Slow mode")
+        val waiting = space.copy(waitingPosts = listOf(post, post.copy(channelId = "other", eventId = "three")))
+        val row = waiting.waitingMessages("general", "me", "Me", mapOf("one" to event)).single()
+        assertEquals(listOf("two", "Hi", "Me", "Slow mode", "Amara · Original"), listOf(row.id, row.body, row.author, row.problem, row.replyPreview))
+        assertTrue(row.waiting)
+        assertTrue(waiting.waitingMessages("general", "me", "Me", mapOf("two" to event)).isEmpty())
+    }
+
     @Test fun changedVaultKeyHidesPrivacyClaimsAndDisablesSending() {
         val changed = group.copy(trustStatus = BetaTrustStatus.KEY_CHANGED)
         val vault = space.toSpace(null, listOf(changed)).channel("vault")!!
@@ -192,6 +213,32 @@ class SpacesIntegrationTest {
         assertFalse(banned.channel("vault")!!.readOnly)
     }
 
+    @Test fun olderMessagesCanBeAskedForUntilThereReallyAreNone() {
+        val vault = group.copy(hasOlderMessages = true)
+        // A page of a vault can add nothing to show, although more follows.
+        assertTrue(hasOlder(vault, null, null))
+        assertFalse(olderMessagesNote(0, more = true) == olderMessagesNote(0, more = false))
+        assertNull(olderMessagesNote(3, more = true))
+        assertFalse(hasOlder(vault.copy(hasOlderMessages = false), null, null))
+        assertFalse(hasOlder(vault.copy(isLocked = true), null, null))
+
+        val first = HubPosition("https://a.example", 5)
+        assertTrue(hasOlder(null, first, null))
+        assertFalse(hasOlder(null, first, firstOfAll = first))
+        assertTrue(hasOlder(null, first.copy(hub = "https://b.example"), firstOfAll = first))
+        assertFalse(hasOlder(null, null, null))
+    }
+
+    @Test fun aGapInAVaultIsBetweenTheMessagesThatAreShown() {
+        fun message(at: Long) = BetaMessage("m$at", fromMe = true, senderName = null, text = "Hi", createdAtMs = at, timeLabel = "")
+        fun gap(vararg messages: BetaMessage) =
+            group.copy(messages = messages.toList()).vaultMessages("").firstAfterGap(250) { it.timestamp }?.id
+        assertEquals("m900", gap(message(5), message(900), message(901)))
+        assertNull(gap(message(5).copy(hiddenLocally = true), message(900)))
+        val actions = ChannelActions({}, { _, _ -> }, loadOlder = {}, replyingTo = null, cancelReply = {}, messageAfterGap = "m900")
+        assertEquals("m900", actions.withBar(null).messageAfterGap)
+    }
+
     @Test fun vaultHistoryIsLocalAndNeverMixesWithHostedEvents() {
         val message = BetaMessage("m", fromMe = true, senderName = null, text = "Private",
             createdAtMs = 10, timeLabel = "10:00", reactions = mapOf("a" to "🔥", "b" to "🔥"))
@@ -226,6 +273,24 @@ class SpacesIntegrationTest {
         assertTrue(deleted.reactions.isEmpty())
         assertEquals("Message deleted", reply.toMessage(manifest, mapOf("one" to event.copy(deleted = true))).replyPreview)
         assertEquals("Reply to an earlier message", reply.toMessage(manifest).replyPreview)
+        assertFalse("an older hub doesn't say", reply.toMessage(manifest).unsigned)
+        assertTrue(reply.copy(signatureVerified = false).toMessage(manifest).unsigned)
+        assertFalse(reply.copy(signatureVerified = false, deleted = true).toMessage(manifest).unsigned)
+        assertFalse(reply.copy(signatureVerified = false, privacyTier = SpaceChannelPrivacyTier.MEMBERS_ONLY).toMessage(manifest).unsigned)
+    }
+
+    @Test fun ownPermissionsNeedOnlyTheFirstPageOfMembers() = runBlocking {
+        fun member(n: Int, vararg roles: String) = SpaceMemberInfo(n.toString().padStart(5, '0'), "Member $n", roles.toList())
+        val people = List(1_000) { member(it, if (it == 999) "moderator" else "member") }
+        var asked = 0
+        suspend fun access(newHub: Boolean) = manifest.accessFor(people.last().accountIdHex) { cursor ->
+            asked++
+            SpaceMembersPage(people.drop(cursor).take(25), (cursor + 25).takeIf { it < people.size }, me = people.last().takeIf { newHub })
+        }
+        assertTrue(access(newHub = true).messages)
+        assertEquals(1, asked)
+        assertTrue(access(newHub = false).messages)
+        assertEquals(1 + 40, asked)
     }
 
     @Test fun restrictsManagementByPermissionAndOwnership() = runBlocking {

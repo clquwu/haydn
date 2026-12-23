@@ -1,5 +1,7 @@
 package chat.haydn.ui.model
 
+import java.text.BreakIterator
+
 import androidx.compose.runtime.Immutable
 
 // Immutable UI models shared by every Haydn variant. All user-facing wording comes from
@@ -181,6 +183,8 @@ data class HaydnFixture(
     val activeConversationTrust: TrustState,
     val activeConversationDevicesLabel: String,
     val threadMessages: List<ChatMessage>,
+    /** Right above it, messages are missing until they are loaded. Null if that is only above all of them. */
+    val messageAfterGap: String? = null,
     val parkedNote: String,
     val recoveryWords: List<String>,
     val devices: List<LinkedDevice>,
@@ -194,7 +198,7 @@ data class HaydnFixture(
     val groupMemberNames: List<String>? = null,
 ) {
     val activeConversationInitials: String
-        get() = activeConversationTitle.split(" ").take(2).joinToString("") { it.take(1) }
+        get() = activeConversationTitle.split(" ").take(2).joinToString("") { firstLetter(it) }
 
     val chatStatus: String
         get() = when {
@@ -249,4 +253,11 @@ data class HaydnFixture(
             "Only people in this chat can read new messages. The username service could read the first hello."
         const val TEST_BUILD_NOTE: String = "Preview only. Messages aren’t encrypted."
     }
+}
+
+/** An emoji is one letter here, however long it is. */
+fun firstLetter(name: String): String {
+    val text = name.trim()
+    val end = BreakIterator.getCharacterInstance().apply { setText(text) }.next()
+    return if (end == BreakIterator.DONE) "" else text.substring(0, end).uppercase()
 }

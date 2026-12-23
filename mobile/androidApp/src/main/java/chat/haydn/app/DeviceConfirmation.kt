@@ -15,9 +15,25 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import chat.haydn.shared.HaydnBetaController
 
 internal fun recoveryInput(text: CharSequence): List<String>? =
     RecoveryWord.findAll(text).map { it.value.lowercase() }.toList().takeIf { it.size == 24 }
+
+/** The way out when [AuthError.passkeyLost]. The PIN isn't enough, because whoever has it can add a fingerprint. */
+@Composable
+internal fun LostPasskey(controller: HaydnBetaController, onCancel: () -> Unit) {
+    val action = rememberEditorAction()
+    DeviceConfirmation("Turn off passkey", wordsSaved = true, busy = action.busy, onCancel = onCancel) { words ->
+        action.run("Turning off your passkey…", "Couldn’t turn off your passkey. Check your 24 words and try again.") {
+            val account = controller.state.value.meAccountIdHex
+            controller.turnOffLostPasskey(words.orEmpty()).getOrThrow()
+            runCatching { deleteHardwarePasskey(account) }
+            null
+        }
+    }
+    action.Feedback()
+}
 
 @Composable
 internal fun DeviceConfirmation(

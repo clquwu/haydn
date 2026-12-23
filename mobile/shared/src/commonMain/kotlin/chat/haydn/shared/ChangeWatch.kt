@@ -1,10 +1,20 @@
 package chat.haydn.shared
 
+import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
-/** A server's answer to `POST /v1/changes`: one mark for each name, in the order they were asked for. */
+/** `POST /v1/changes`. With [since] and [marks] from an earlier answer, this one may take [waitSeconds] when it would be the same. */
 @Serializable
-data class ChangeReply(val since: String, val marks: List<Long>)
+internal data class ChangeQuestion(
+    val names: List<String>,
+    val since: String? = null,
+    val marks: List<Long> = emptyList(),
+    @SerialName("wait_seconds") val waitSeconds: Int? = null,
+)
+
+/** One mark for each name, in the order they were asked for. [waits] is as in [WakeReport]. */
+@Serializable
+data class ChangeReply(val since: String, val marks: List<Long>, val waits: Boolean = false)
 
 /** The name under which a server marks changes to one's own account. It is only valid together with [since]. */
 @Serializable

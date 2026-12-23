@@ -23,6 +23,25 @@ class AccountDeletionTest {
     }
 
     @Test
+    fun serversThatTakeTurnsBeingDownAreAllDoneInTheEnd() {
+        val none: AccountDeletion? = null
+        val first = none.orNew(listOf(a, b)).after(a, listOf(DeletionAnswer.DELETED)).after(b, listOf(DeletionAnswer.NOT_CONFIRMED))
+        val second = first.orNew(listOf(a, b))
+        assertEquals(listOf(b), second.waitingFor)
+        assertEquals(AccountDeletion(emptyList(), begun = true), second.after(b, listOf(DeletionAnswer.DELETED)))
+    }
+
+    @Test
+    fun aLostAnswerLeavesADoubtUntilTheServerIsAskedAgain() {
+        val start = AccountDeletion(listOf(a, b))
+        val lost = start.asking(a).after(a, listOf(DeletionAnswer.NOT_CONFIRMED))
+        assertEquals(listOf(a), lost.unsure)
+        assertEquals(lost, lost.asking(a).after(a, listOf(DeletionAnswer.NOT_CONFIRMED)), "still no answer")
+        assertEquals(start, lost.after(a, listOf(DeletionAnswer.STILL_THERE)), "it refused")
+        assertEquals(AccountDeletion(listOf(b), begun = true), lost.after(a, listOf(DeletionAnswer.DELETED)))
+    }
+
+    @Test
     fun aServerThatIsARelayAndAHubHasToDoBoth() {
         val start = AccountDeletion(listOf(a))
         assertEquals(AccountDeletion(listOf(a), begun = true), start.after(a, listOf(DeletionAnswer.DELETED, DeletionAnswer.NOT_CONFIRMED)))

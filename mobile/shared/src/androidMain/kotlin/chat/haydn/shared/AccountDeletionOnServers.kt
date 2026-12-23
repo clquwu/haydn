@@ -63,18 +63,23 @@ internal suspend fun AndroidHaydnBetaController.deleteAccountNow() = syncMutex.w
     val me = state.value.meAccountIdHex
     check(state.value.isOnboarded && me.isNotBlank()) { "No account to delete" }
     val (hubs, relays) = serializedTx { bundle.hubsOfAccount() to bundle.relaysOfAccount() }
-    val servers = (hubs + relays).distinct()
     _deletingAccount.value = true
     try {
-        changeDeletion { AccountDeletion(servers, begun = it?.begun == true) }
+        changeDeletion { it.orNew((hubs + relays).distinct()) }
         runCatching { leaveSpaceVoice() }
         runCatching { endActiveCall() }
         val owners = ownersElsewhere(hubs)
         // On each hub in turn, so that all of them agree. What doesn't answer here goes with the account below.
-        for (space in state.value.spaces.filter { it.manifest.founderAccountHex == me }) runCatching { deleteSpaceNow(space.id) }
-        for (server in servers) {
+        for (space in state.value.spaces.filter { it.manifest.founderAccountHex == me }) {
+            changeDeletion { it?.copy(spaces = it.spaces + (space.id to space.name)) }
+            val problem = runCatching { deleteSpaceNow(space.id) }.exceptionOrNull()
+            // A server refused. A silent one may still have done it.
+            if (problem is NotDoneException && problem !is SpaceHubSilentException) changeDeletion { it?.copy(spaces = it.spaces - space.id) }
+        }
+        for (server in state.value.accountDeletion?.waitingFor.orEmpty()) {
             val answers = listOfNotNull(
-                if (server in hubs) answerOf { deleteOnHub(server, owners) } else null,
+                // A Space that is deleted by now may have been the only trace of its hub.
+                if (server in hubs || server !in relays) answerOf { deleteOnHub(server, owners) } else null,
                 if (server in relays) answerOf { deleteOnRelay(server) } else null,
             )
             changeDeletion { it?.after(server, answers) }
@@ -83,6 +88,24 @@ internal suspend fun AndroidHaydnBetaController.deleteAccountNow() = syncMutex.w
     } finally {
         _deletingAccount.value = false
     }
+}
+
+/** A server may have deleted the account although its answer got lost. Then there is no way back. */
+internal suspend fun AndroidHaydnBetaController.keepAccountNow() = syncMutex.withLock {
+    val (hubs, relays) = serializedTx { bundle.hubsOfAccount() to bundle.relaysOfAccount() }
+    for (server in state.value.accountDeletion?.unsure.orEmpty()) {
+        val answers = listOfNotNull(
+            if (server in hubs || server !in relays) answerOf { stateOnHub(server) } else null,
+            if (server in relays) answerOf { stateOnRelay(serializedTx { relayFor(server) }, server) } else null,
+        )
+        changeDeletion { it?.after(server, answers) }
+    }
+    val deletion = state.value.accountDeletion ?: return@withLock
+    if (deletion.begun) throw NotDoneException("A server has already deleted your account, so you can’t keep it.")
+    if (deletion.unsure.isNotEmpty()) {
+        throw NotDoneException("Haydn first has to ask ${deletion.unsure.joinToString(" and ")} whether your account is still there. Try again later.")
+    }
+    changeDeletion { null }
 }
 
 private suspend fun AndroidHaydnBetaController.changeDeletion(change: (AccountDeletion?) -> AccountDeletion?) = serializedTx {
@@ -97,30 +120,45 @@ private suspend fun answerOf(ask: suspend () -> DeletionAnswer): DeletionAnswer 
     DeletionAnswer.NOT_CONFIRMED
 }
 
+private fun AndroidHaydnBetaController.relayFor(server: String): HttpRelayClient {
+    serverOutages.forget(OhttpRoutingPolicy.normalizeOrigin(server))
+    return relayClientFor(listOf(server), through = bundle.appState.relayUrls)
+}
+
+private fun deletionAnswer(status: Int?): DeletionAnswer = when (status) {
+    200, 409 -> DeletionAnswer.STILL_THERE
+    404 -> DeletionAnswer.NEVER_THERE
+    410 -> DeletionAnswer.DELETED
+    else -> DeletionAnswer.NOT_CONFIRMED
+}
+
+private suspend fun AndroidHaydnBetaController.stateOnRelay(relay: HttpRelayClient, server: String) =
+    deletionAnswer(relay.accountStatus(server, state.value.meAccountIdHex))
+
+private suspend fun AndroidHaydnBetaController.stateOnHub(hub: String) =
+    deletionAnswer(spaceClient().accountStatus(hub, state.value.meAccountIdHex))
+
 private suspend fun AndroidHaydnBetaController.deleteOnRelay(server: String): DeletionAnswer {
     val me = state.value.meAccountIdHex
-    val relay = serializedTx { relayClientFor(listOf(server), through = bundle.appState.relayUrls) }
-    serverOutages.forget(OhttpRoutingPolicy.normalizeOrigin(server))
+    val relay = serializedTx { relayFor(server) }
     val route = "/v1/accounts/$me/delete"
     repeat(2) { attempt ->
+        // Asked first, so that a server that is down leaves no doubt.
+        stateOnRelay(relay, server).let { if (it != DeletionAnswer.STILL_THERE) return it }
+        // It is too old for this request, or misses the newest record and so doesn't believe it.
+        if (attempt > 0) serializedTx {
+            sharedAccountRecords.remove(server)
+            sendOwnRecordAgain()
+            shareAccountWithChatServer(server)
+        }
+        changeDeletion { it?.asking(server) }
         when (relay.deleteAccount(server, me, proofSigner("POST", route))) {
             204, 410 -> return DeletionAnswer.DELETED
             401, 404, 409 -> Unit
             else -> return DeletionAnswer.NOT_CONFIRMED
         }
-        // It never had the account, is too old for this request, or misses the newest record and so doesn't believe it.
-        when (relay.accountStatus(server, me)) {
-            404 -> return DeletionAnswer.NEVER_THERE
-            410 -> return DeletionAnswer.DELETED
-            200, 409 -> if (attempt == 0) serializedTx {
-                sharedAccountRecords.remove(server)
-                sendOwnRecordAgain()
-                shareAccountWithChatServer(server)
-            }
-            else -> return DeletionAnswer.NOT_CONFIRMED
-        }
     }
-    return DeletionAnswer.NOT_CONFIRMED
+    return DeletionAnswer.STILL_THERE
 }
 
 /**
@@ -146,18 +184,18 @@ private suspend fun AndroidHaydnBetaController.ownersElsewhere(hubs: List<String
 private suspend fun AndroidHaydnBetaController.deleteOnHub(hub: String, owners: Map<Pair<String, String>, String>): DeletionAnswer {
     val client = spaceClient()
     val me = state.value.meAccountIdHex
-    when (client.accountStatus(hub, me)) {
-        200 -> Unit
-        404 -> return DeletionAnswer.NEVER_THERE
-        410 -> return DeletionAnswer.DELETED
-        else -> return DeletionAnswer.NOT_CONFIRMED
-    }
+    stateOnHub(hub).let { if (it != DeletionAnswer.STILL_THERE) return it }
     for ((place, owner) in owners.filterKeys { it.first == hub }) client.transferOwner(listOf(hub), me, place.second, owner)
+    changeDeletion { it?.asking(hub) }
     return try {
         client.deleteAccount(hub, me)
         DeletionAnswer.DELETED
     } catch (e: SpaceHttpStatusException) {
-        if (e.statusCode == 410) DeletionAnswer.DELETED else DeletionAnswer.NOT_CONFIRMED
+        when (e.statusCode) {
+            410 -> DeletionAnswer.DELETED
+            in 400..499 -> DeletionAnswer.STILL_THERE
+            else -> DeletionAnswer.NOT_CONFIRMED
+        }
     }
 }
 
@@ -196,6 +234,7 @@ internal fun AndroidHaydnBetaController.eraseEverythingLocked() {
     cachedOwnerSessions.clear()
     verifiedStatementCache.clear()
     forgetLoadedHistory()
+    browserSessions.values.forEach { it.stop() }
     browserSessions.clear()
     browserChats.clear()
     unsavedMissedCalls.clear()

@@ -1,7 +1,7 @@
 package chat.haydn.shared
 
 /** Something that didn't work, in words for the user. */
-class NotDoneException(val userMessage: String) : IllegalStateException(userMessage)
+open class NotDoneException(val userMessage: String) : IllegalStateException(userMessage)
 
 /** Only show known, user-facing messages. Other failures can contain server replies or local paths. */
 object HaydnErrorCopy {
@@ -36,15 +36,10 @@ object HaydnErrorCopy {
     internal const val SPACE_MOVED = "This Space moved to another server. Ask for a new invite link."
     internal const val SPACE_DELETED = "The owner deleted this Space."
 
-    const val SLOW_MODE = "Slow mode is on. Wait a moment before you send again."
-    const val NO_POSTING = "You can’t post in this channel."
+    internal const val SLOW_MODE = "Slow mode is on. Wait a moment before you send again."
+    internal const val NO_POSTING = "You can’t post in this channel."
 
-    /** A failed Space message: the hub's own reason if it gave one. */
-    fun spaceSend(error: Throwable): String = when (error.message) {
-        SLOW_MODE -> SLOW_MODE
-        NO_POSTING -> NO_POSTING
-        else -> "Couldn’t send your message. Check your connection and try again."
-    }
+    internal const val NOT_POSTED = "Not sent. The server didn’t take this message."
 
     internal const val EMPTY_RECORDING = "This voice note is empty. Record it again."
     internal const val LONG_RECORDING = "This voice note is too large. Try a shorter recording."

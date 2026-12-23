@@ -51,6 +51,8 @@ internal suspend fun AndroidHaydnBetaController.backfillAccountHistoryToOperator
     through: List<String>? = null,
     /** With [requireAllDestinations]: enough that half of them have it. The others get it later, see `refreshOwnStatementsStrict`. */
     allowOutage: Boolean = false,
+    /** If set, only these can't be missing. */
+    mustAnswer: Set<String>? = null,
 ): List<String> {
     val historyByRev = java.util.TreeMap<Long, String>()
     val digestByRev = mutableMapOf<Long, String>()
@@ -65,7 +67,8 @@ internal suspend fun AndroidHaydnBetaController.backfillAccountHistoryToOperator
         historyByRev[info.revision] = stmtJson
     }
 
-    for (extra in extraKnownStatements) {
+    val ownHistory = bundle.myHistory.takeIf { it.accountIdHex == accountIdHex }?.statements.orEmpty()
+    for (extra in ownHistory + extraKnownStatements) {
         if (extra.isNotBlank()) recordStatement(extra)
     }
 
@@ -126,7 +129,7 @@ internal suspend fun AndroidHaydnBetaController.backfillAccountHistoryToOperator
         } catch (t: Throwable) {
             if (t is IllegalStateException) throw t
             lastDestErr = t
-            if (requireAllDestinations && !allowOutage) throw t
+            if (requireAllDestinations && !allowOutage || mustAnswer?.contains(dest) == true) throw t
         }
     }
     if (destsOk == 0 || (requireAllDestinations && destsOk * 2 < targetUrls.distinct().size)) {
@@ -634,7 +637,8 @@ internal suspend fun AndroidHaydnBetaController.resumePendingRestoreTransaction(
                 pendingHandlePublications = onboardingPublications(chosenHandle, cleanName, tx.relayUrls),
                 // Audit Codex R12-H04: restored accounts start with handleDiscoveryReconciled=false so we never falsely report invitation-only!
                 handleDiscoveryReconciled = tx.isFreshCreate,
-            ).let { if (tx.isFreshCreate || !tx.revokeOtherDevices) it else it.withOtherDevicesRemoved() },
+            ).let { if (tx.isFreshCreate) it else it.withNothingRestoredYet() }
+                .let { if (tx.isFreshCreate || !tx.revokeOtherDevices) it else it.withOtherDevicesRemoved() },
         )
     }
     // The account can't make these again, so it only counts as ready once they are saved.
@@ -770,3 +774,31 @@ internal fun AndroidHaydnBetaController.reopenExistingAccountStatus(loaded: Pers
     }
 }
 
+/** Fills [PersistedBetaBundle.myHistory] while there are servers that still know everything. */
+internal suspend fun AndroidHaydnBetaController.keepOwnHistory() {
+    val me = bundle.appState.meAccountIdHex
+    val latest = bundle.myLatestStatementJson ?: return
+    val last = verifyStatementJsonAndMeta(me, latest, previousJson = null)
+    val known = bundle.myHistory.with(me, latest, last.revision)
+    if (known != null) {
+        if (known != bundle.myHistory) commitBundle(bundle.copy(myHistory = known))
+        return
+    }
+    val now = PlatformCrypto.nowEpochMillis()
+    if (now < nextHistoryAtMs) return
+    nextHistoryAtMs = now + 10 * 60_000L
+    val all = relayClientForOwnRecord().fetchAccountStatementsFromChecked(
+        accountIdHex = me, fromRevision = 1L, verifier = statementVerifier(), requireAllOperators = false,
+    ).getOrThrow()
+    var history = OwnHistory(me)
+    var before: String? = null
+    for (statement in all) {
+        val info = verifyStatementJsonAndMeta(me, statement, previousJson = before)
+        if (info.revision > last.revision) break
+        history = history.with(me, statement, info.revision) ?: return
+        before = statement
+    }
+    if (before?.let { verifyStatementJsonAndMeta(me, it, previousJson = null) }?.digestHex == last.digestHex) {
+        commitBundle(bundle.copy(myHistory = history))
+    }
+}

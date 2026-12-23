@@ -238,6 +238,11 @@ internal fun AndroidHaydnBetaController.mayContact(server: String): Boolean {
 }
 
 internal fun AndroidHaydnBetaController.useOfferedServerLocked(conversationId: String) {
+    if (conversationId in bundle.smallGroups) {
+        val server = bundle.serverOfMember(conversationId)
+        val agreed = bundle.groupIntroductions.mapValues { (_, it) -> if (it.otherServer == server) it.copy(agreed = true) else it }
+        return commitBundle(bundle.copy(groupIntroductions = agreed))
+    }
     val meta = requireNotNull(bundle.conversationMeta[conversationId]) { "Chat not found" }
     if (meta.offeredServers.isEmpty()) return
     val moved = meta.onServers(meta.offeredServers).copy(offeredServers = emptyList())
@@ -283,3 +288,7 @@ private suspend fun AndroidHaydnBetaController.registerOnServer(meta: Conversati
         )
     }
 }
+
+/** The server of a group's member that this phone would have to use to reach them, if the user didn't agree to it yet. */
+internal fun PersistedBetaBundle.serverOfMember(groupIdHex: String): String =
+    groupIntroductions.values.firstOrNull { it.waitsForYes && it.groupIdHex == groupIdHex }?.otherServer.orEmpty()

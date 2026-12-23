@@ -57,10 +57,17 @@ class SpacesScreenHostTest {
         assertEquals("Its owner deleted it, so nobody can open it any more.", mine.copy(byMe = false).explanation())
     }
 
+    @Test fun whoeverKeepsTheAccountHearsWhichSpacesAreGone() {
+        val deletion = AccountDeletion(waitingFor = listOf("https://b.example"), spaces = mapOf("a" to "Club", "b" to "Choir"))
+        assertEquals(listOf("Already deleted for all members: Club", "May already be deleted for all members: Choir"), deletion.spacesNotes(listOf("b")))
+        assertEquals(emptyList<String>(), deletion.copy(spaces = emptyMap()).spacesNotes(listOf("b")))
+    }
+
     @Test fun theDeletionScreenNeverClaimsMoreThanWasDone() {
         val waiting = AccountDeletion(waitingFor = listOf("https://b.example"))
         assertEquals("Deleting your account", waiting.title(deleting = true))
         assertEquals("Your account wasn’t deleted", waiting.title(deleting = false))
+        assertEquals("Your account may already be deleted", waiting.copy(unsure = waiting.waitingFor).title(deleting = false))
         assertEquals("Your account isn’t deleted everywhere yet", waiting.copy(begun = true).title(deleting = false))
         assertEquals("This phone isn’t erased yet", AccountDeletion(begun = true).title(deleting = false))
     }

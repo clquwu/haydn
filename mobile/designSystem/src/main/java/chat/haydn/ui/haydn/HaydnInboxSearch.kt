@@ -172,8 +172,10 @@ internal fun InboxSearchLayout(
             ) {
                 val query = field.text.toString().trim()
                 val history = if (query.isNotEmpty() && onSearchMessages != null && onOpenMessageHit != null) {
-                    // A new query/session replaces the entire page chain, including any pending older page.
-                    val search = remember(field, query, conversations) { MessageSearchState() }
+                    // A new query/session replaces the entire page chain, including any pending older page. So does a deleted chat,
+                    // but not a new message.
+                    val chats = conversations.map { it.id }.toSet()
+                    val search = remember(field, query, chats) { MessageSearchState() }
                     if (active && search.loading) {
                         LaunchedEffect(search) { search.load(query, onSearchMessages) }
                     }

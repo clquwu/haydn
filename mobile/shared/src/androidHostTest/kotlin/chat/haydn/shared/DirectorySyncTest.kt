@@ -2,6 +2,8 @@ package chat.haydn.shared
 
 import java.io.IOException
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -29,6 +31,11 @@ class DirectorySyncTest {
             if (revision <= (slots[slotId]?.first ?: 0L)) throw IllegalStateException("409")
             takesMore--
             slots[slotId] = revision to sealed
+        }
+        override suspend fun delete(slotId: String) {
+            if (!up || takesMore <= 0) throw IOException("down")
+            takesMore--
+            slots -= slotId
         }
     }
 
@@ -89,6 +96,119 @@ class DirectorySyncTest {
         phone.commitBundle(phone.bundle.copy(pendingSpaceRestores = spaces(500)))
         phone.sync()
         assertEquals(500, phone.bundle.appState.spacesNotInBackup + phone.read().payload!!.spaces.size, "the user hears about the others")
+    }
+
+    @Test
+    fun aSpaceThatWasRemovedFromThePhoneStaysGone() {
+        fun space(id: String, hub: String, vararg backups: String) =
+            BetaSpace(SpaceManifestInfo(id, id, activeHubs = listOf(hub, *backups)), activeHubUrl = hub, agreedHubs = listOf(hub, *backups))
+        val phone = Phone(A)
+        val spaces = listOf(space("gone", "https://dead.example", "https://shared.example"), space("kept", "https://shared.example"))
+        phone.commitBundle(
+            phone.bundle.copy(
+                appState = phone.bundle.appState.copy(spaces = spaces, activeSpaceId = "gone"),
+                pendingSpaceRestores = listOf(RecoverySpaceEntry("gone", "https://dead.example")),
+                knownSpaceHubs = listOf("https://earlier.example"),
+            ).rememberingSpaceHubs(),
+        )
+        phone.sync()
+        assertEquals(listOf("gone", "kept"), phone.read().payload?.spaces?.map { it.spaceId })
+
+        val saved = Json.encodeToString(phone.bundle.withoutSpace("gone"))
+        assertFalse("dead.example" in saved, "nothing is left that the phone could ask")
+        phone.commitBundle(Json.decodeFromString(saved))
+        assertEquals("kept", phone.bundle.appState.activeSpaceId)
+        phone.sync(force = false)
+        val restored = checkNotNull(phone.read().payload)
+        assertEquals(listOf("kept"), restored.spaces.map { it.spaceId })
+        assertEquals(setOf("https://earlier.example", "https://shared.example"), restored.knownSpaceHubs.toSet())
+    }
+
+    @Test
+    fun aRestoredSpaceThatStillWaitsCanBeRemoved() {
+        val dead = RecoverySpaceEntry("dead", "https://dead.example")
+        val alone = RecoverySpaceEntry("alone", "https://alone.example")
+        val other = RecoverySpaceEntry("other", "https://dead.example")
+        val restored = PersistedBetaBundle(
+            pendingSpaceRestores = listOf(dead, alone, other), knownSpaceHubs = listOf("https://dead.example", "https://alone.example"),
+        )
+        val left = restored.withoutSpace("alone").withoutSpace("dead")
+        assertEquals(listOf(other), left.pendingSpaceRestores)
+        assertEquals(listOf("https://dead.example"), left.knownSpaceHubs, "another Space still waits for this one")
+        val answer = BetaSpace(SpaceManifestInfo("dead", "Club"), activeHubUrl = "https://dead.example")
+        assertEquals(left, left.withReopened(dead, answer), "an answer that comes late doesn't bring it back")
+    }
+
+    @Test
+    fun aRestoredSpaceOpensWithoutLeavingTheOneOnTheScreen() {
+        fun space(id: String) = BetaSpace(SpaceManifestInfo(id, id), activeHubUrl = "https://hub.example", activeChannelId = "c-$id")
+        val entries = listOf("a", "b", "gone").map { RecoverySpaceEntry(it, "https://hub.example") }
+        val first = PersistedBetaBundle(pendingSpaceRestores = entries).withReopened(entries[0], space("a"))
+        assertEquals("a" to "c-a", first.appState.activeSpaceId to first.appState.activeSpaceChannelId)
+        val all = first.withReopened(entries[1], space("b")).withReopened(entries[2], null)
+        assertEquals("a" to "c-a", all.appState.activeSpaceId to all.appState.activeSpaceChannelId)
+        assertEquals(listOf("a", "b"), all.appState.spaces.map { it.id })
+        assertEquals(emptyList(), all.pendingSpaceRestores)
+    }
+
+    @Test
+    fun aHubThatStaysSilentIsAskedLessAndLess() {
+        val hub = "https://dead.example"
+        val pauses = RestorePauses()
+        var now = 1_000_000L
+        fun minutesUntilNextTry(offline: Boolean = false): Int {
+            pauses.failed(hub, now, offline)
+            return generateSequence(1) { it + 1 }.first { pauses.isOver(hub, now + it * 60_000L) }.also { now += it * 60_000L }
+        }
+        assertTrue(pauses.isOver(hub, now))
+        assertEquals(listOf(1, 2, 4), List(3) { minutesUntilNextTry() })
+        assertEquals(4, minutesUntilNextTry(offline = true), "without a connection the hub isn't to blame")
+        assertEquals(listOf(8, 16, 32, 60, 60), List(5) { minutesUntilNextTry() })
+        pauses.failed(hub, now, offline = false)
+        assertTrue(pauses.isOver("https://other.example", now))
+        pauses.end(hub)
+        assertTrue(pauses.isOver(hub, now), "the user asked for it")
+    }
+
+    /** Its first message lets a group into a full list. Which chats are in it decides, not every message. */
+    @Test
+    fun aGroupThatIsUsedNowGetsIntoAFullList() {
+        val groups = (100..500).map { chat(it).copy(isGroup = true, peerAccountIdHex = "", memberNames = List(8) { "Somebody with a long name" }, messages = emptyList()) }
+        val phone = Phone(A)
+        phone.knows(groups)
+        phone.sync(force = false)
+        val leftOut = groups.first { it.title !in names(phone) }
+        fun write(id: String, n: Int) = phone.knows(phone.bundle.appState.conversations.map {
+            if (it.id == id) it.copy(messages = it.messages + chat(n).messages) else it
+        })
+        write(leftOut.id, 1)
+        assertTrue(phone.sync(force = false))
+        assertTrue(leftOut.title in names(phone))
+        write(leftOut.id, 2)
+        assertFalse(phone.sync(force = false), "nothing else moved")
+    }
+
+    /** The app was closed after the account was there and before anything was restored. */
+    @Test
+    fun aRestoreThatWasCutOffDoesNotEraseWhatAServerThatWasDownHas() {
+        val old = Phone(A, B)
+        old.knows(listOf(chat(1)))
+        old.sync()
+        b.up = false
+        old.knows(listOf(chat(1), chat(2)))
+        old.sync()
+
+        val new = Phone(A, B)
+        new.commitBundle(new.bundle.withNothingRestoredYet())
+        a.up = false
+        b.up = true
+        new.sync()
+        new.knows(new.bundle.appState.conversations + chat(3))
+        new.sync()
+        a.up = true
+        new.memory.directoryRetryAtMs.clear()
+        new.sync()
+        assertEquals(setOf("Ada 1", "Ada 2", "Ada 3"), names(new))
     }
 
     private fun names(phone: Phone) = phone.read().payload?.contacts.orEmpty().map { it.title }.toSet()
@@ -212,6 +332,102 @@ class DirectorySyncTest {
         val stored = Phone(A).read()
         assertFalse(stored.incomplete)
         assertEquals(setOf("zero", "page 1", "page 2", "page 3", "page 4", "page 5"), stored.payload!!.contacts.map { it.title }.toSet())
+    }
+
+    /** With the message backup, six old pages leave one slot, and the new list needs three. */
+    @Test
+    fun theFirstUploadAfterAnOldAppFindsRoomAndNeverLosesAnything() {
+        val chats = (1..330).map { chat(it) }
+        val all = chats.map { it.title }.toSet()
+        fun oldList(pages: Int) {
+            a.slots.clear()
+            a.takesMore = Int.MAX_VALUE
+            for ((page, some) in chats.chunked(55).withIndex()) {
+                val slot = RecoveryBackupCrypto.directoryPageSlotId(key, page)
+                val payload = RecoveryDirectoryPayload(revision = 7, updatedAtMs = 7, pages = pages,
+                    contacts = some.map { RecoveryContactEntry(it.id, it.peerAccountIdHex, it.title) })
+                a.slots[slot] = 7L to RecoveryBackupCrypto.sealDirectory(key, account, slot, payload)
+            }
+        }
+        var steps = 0
+        while (true) {
+            oldList(pages = 6)
+            val phone = Phone(A)
+            phone.commitBundle(phone.bundle.copy(directoryRevision = 7, directoryOn = mapOf(A to "from the old app")))
+            phone.knows(chats)
+            assertEquals(all, names(phone))
+            a.takesMore = steps
+            val done = runCatching { phone.sync() }.isSuccess
+            val stored = phone.read()
+            assertEquals(all, stored.payload!!.contacts.map { it.title }.toSet(), "cut off after $steps steps")
+            assertFalse(stored.incomplete || stored.lost)
+            a.takesMore = Int.MAX_VALUE
+            repeat(3) { phone.sync() }
+            assertEquals(all, names(phone))
+            if (done) break
+            steps++
+        }
+        assertEquals(8, steps, "two pages moved, two deleted, four new ones")
+
+        // The old list became shorter, but its old pages were never deleted.
+        oldList(pages = 2)
+        val phone = Phone(A)
+        phone.knows(chats)
+        phone.sync()
+        assertEquals(all, names(phone))
+    }
+
+    @Test
+    fun aListWithALostPageIsNotReplacedAtOnce() {
+        val chats = (1..400).map { chat(it) }
+        val all = chats.map { it.title }.toSet()
+        val old = Phone(A, B)
+        old.knows(chats)
+        old.sync()
+        val head = RecoveryBackupCrypto.directoryPageSlotId(key, 0)
+        val page = RecoveryBackupCrypto.directoryPageSlotId(key, 1)
+        val before = servers.values.map { it.slots.toMap() }
+        fun restored(): Phone {
+            servers.values.forEachIndexed { n, server -> server.slots.clear(); server.slots += before[n] - page }
+            return Phone(A, B).also { new ->
+                new.restore()
+                assertTrue(new.bundle.appState.conversations.size in 1..<400)
+                new.knows(new.bundle.appState.conversations + chat(401))
+                assertFailsWith<IOException> { new.sync(force = false) }
+                assertEquals(before[0][head], a.slots[head], "the server may still be repaired")
+                new.memory.directoryRetryAtMs.clear()
+            }
+        }
+        val repaired = restored()
+        a.slots[page] = before[0].getValue(page)
+        repaired.sync(force = false)
+        assertEquals(all + "Ada 401", names(repaired))
+
+        val waited = restored()
+        waited.commitBundle(waited.bundle.copy(directoryLostSinceMs = PlatformCrypto.nowEpochMillis() - 25 * 3_600_000L))
+        assertTrue(waited.sync(force = false), "new contacts don't wait for ever")
+        assertTrue("Ada 401" in names(waited))
+        assertTrue(restored().sync(force = true), "the user asked for it")
+    }
+
+    @Test
+    fun aServerThatWentBackToAnOlderListGetsTheNewOneAgain() {
+        val phone = Phone(A)
+        phone.knows(listOf(chat(1)))
+        phone.sync()
+        val backup = a.slots.toMap()
+        phone.knows(listOf(chat(1), chat(2)))
+        phone.sync()
+        a.slots.clear()
+        a.slots += backup
+        phone.memory.directoryReadAtMs[A] = phone.memory.nowMs() - 25 * 3_600_000L
+        assertTrue(phone.sync(force = false))
+        assertEquals(setOf("Ada 1", "Ada 2"), names(phone))
+        phone.memory.directoryReadAtMs.clear()
+        assertFalse(phone.sync(force = false), "nothing is missing")
+
+        a.takesMore = 0
+        assertFailsWith<IOException>("an earlier upload doesn't count when the user asks for one") { phone.sync(force = true) }
     }
 
     /** An old app could have left a page number that a server made up. */

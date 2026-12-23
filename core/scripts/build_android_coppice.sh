@@ -48,8 +48,11 @@ for abi in "$@"; do
         cargo build --manifest-path "$coppice_root/Cargo.toml" -p coppice-mobile --target "$target" --release
 
     out="$out_jni_libs/$abi"
-    mkdir -p "$out"
-    cp "$CARGO_TARGET_DIR/$target/release/libcoppice_mobile.so" "$out/"
+    # Both libraries are made here and only then replace the old ones, because the two only work together.
+    new="$CARGO_TARGET_DIR/$target/release/jni-libs"
+    rm -rf "$new"
+    mkdir -p "$new" "$out_jni_libs"
+    cp "$CARGO_TARGET_DIR/$target/release/libcoppice_mobile.so" "$new/"
 
     "$clang" -std=c11 -fPIC -shared -Wall -Wextra -Werror \
         -Wl,--no-undefined -Wl,-z,relro,-z,now \
@@ -58,7 +61,18 @@ for abi in "$@"; do
         -I "$coppice_root/include" \
         "$coppice_root/mobile/android/jni/coppice_mobile_jni.c" \
         "$coppice_root/mobile/android/jni/coppice_android_keystore.c" \
-        -L "$out" -lcoppice_mobile \
-        -o "$out/libcoppice_mobile_jni.so"
+        -L "$new" -lcoppice_mobile \
+        -o "$new/libcoppice_mobile_jni.so"
+    # What they were built from and their hashes, for mobile/release/release.sh.
+    changed=""
+    [ -z "$(git -C "$coppice_root" status --porcelain)" ] || changed="-changed"
+    {
+        echo "$(git -C "$coppice_root" rev-parse HEAD)$changed"
+        for library in libcoppice_mobile.so libcoppice_mobile_jni.so; do
+            openssl dgst -sha256 -r "$new/$library" | cut -d' ' -f1
+        done
+    } >"$new/built-from"
+    rm -rf "$out"
+    mv "$new" "$out"
     ls -l "$out"
 done

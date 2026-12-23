@@ -55,7 +55,7 @@ class MessageTextTest {
         assertEquals(MAX_REACTED_MESSAGES, reactions.size)
         assertTrue("mine" in reactions && "older" in reactions, "mallory's own go first")
         assertEquals(mapOf("ada" to "👍", "mallory" to "❤️"), reactions.withReaction("mine", "mallory", "❤️", known)["mine"])
-        assertFalse("mine" in reactions.withReaction("mine", "ada", null, known))
+        assertEquals(emptyMap(), reactions.withReaction("mine", "ada", null, known)["mine"])
         assertEquals(mapOf("bob" to "👍"), emptyMap<String, Map<String, String>>().withReaction("x", "ada", null, known, before = mapOf("ada" to "👍", "bob" to "👍"))["x"])
     }
 

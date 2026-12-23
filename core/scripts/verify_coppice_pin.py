@@ -34,6 +34,9 @@ def main() -> None:
     if head != EXPECTED_COMMIT:
         raise SystemExit(f"Pinned commit mismatch: got {head}, expected {EXPECTED_COMMIT}")
 
+    if subprocess.check_output(["git", "-C", str(coppice), "status", "--porcelain"], text=True).strip():
+        raise SystemExit("core/vendor/coppice-client has changes that aren't committed")
+
     original = json.loads((coppice / "engine-origin.json").read_text("utf-8"))["files"]
     engine = coppice / "engine"
     missing = [name for name in original if not (engine / name).is_file()]

@@ -57,6 +57,7 @@ test('Space messages can be reacted to, answered, edited, pinned and deleted', a
   await bob.screen.keyboard.hide();
   await text(bob, 'Save changes').tap();
   await expect(text(alice, `Final ${tag}`).first()).toBeVisible();
+  await expect(text(alice, 'Not signed by the author')).not.toBeVisible();
 
   await bob.screen.getByLabel('Pinned messages').tap();
   await expect(text(bob, `Final ${tag}`).last()).toBeVisible();
@@ -85,9 +86,8 @@ test('a channel can be created, slowed down, renamed and deleted', async ({ phon
   await closeSheet(alice);
   await send(bob, 'One');
   await expect(text(alice, 'One')).toBeVisible();
-  // Refused, so the text stays in the field.
-  await fill(bob.screen.getByRole('textfield').last(), 'Two');
-  await bob.screen.getByLabel('Send message').tap();
+  // Refused, so it says why below the message.
+  await send(bob, 'Two');
   await expect(text(bob, /^Slow mode is on/)).toBeVisible();
   await expect(text(alice, 'Two')).not.toBeVisible();
 

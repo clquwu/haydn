@@ -33,6 +33,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.withResumed
 import chat.haydn.shared.HaydnAppState
+import chat.haydn.shared.HaydnBetaController
 import chat.haydn.ui.haydn.HaydnTheme
 
 /** Activity memory only. Neither saved instance state nor a deep link can grant access. */
@@ -68,7 +69,12 @@ internal class AuthSession : ViewModel() {
 }
 
 @Composable
-internal fun HaydnAuthLockScreen(activity: MainActivity, state: HaydnAppState, onUnlocked: () -> Unit) {
+internal fun HaydnAuthLockScreen(
+    activity: MainActivity,
+    state: HaydnAppState,
+    controller: HaydnBetaController,
+    onUnlocked: () -> Unit,
+) {
     var attempt by remember { mutableIntStateOf(0) }
     var failure by remember { mutableStateOf<AuthError?>(null) }
     val description = if (state.passkeyEnabled) {
@@ -115,6 +121,12 @@ internal fun HaydnAuthLockScreen(activity: MainActivity, state: HaydnAppState, o
                         if (state.passkeyEnabled) "Unlock with fingerprint and passkey" else "Unlock with fingerprint",
                         textAlign = TextAlign.Center,
                     )
+                }
+                if (failure?.passkeyLost == true) {
+                    Column(
+                        Modifier.widthIn(max = 400.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) { LostPasskey(controller, onCancel = { failure = AuthError("Haydn stays locked. Try again.") }) }
                 }
                 if (failure?.offerSettings == true) {
                     OutlinedButton(

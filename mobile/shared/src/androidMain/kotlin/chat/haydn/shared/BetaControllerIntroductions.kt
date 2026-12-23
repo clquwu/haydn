@@ -467,8 +467,9 @@ internal fun AndroidHaydnBetaController.parseInviteLinkPins(
     // or `http(s)://<origin>/i/<token>`, and REQUIRE it matches a configured operator URL (fail closed)!
     val beforeQuery = beforeFrag.substringBefore('?')
     val queryPart = if (beforeFrag.contains('?')) beforeFrag.substringAfter('?') else null
+    val isWebLink = beforeQuery.startsWith("https://", ignoreCase = true) || beforeQuery.startsWith("http://", ignoreCase = true)
     val explicitOriginRaw: String? = when {
-        beforeQuery.startsWith("haydn://", ignoreCase = true) -> {
+        isWebLink || beforeQuery.startsWith("haydn://", ignoreCase = true) -> {
             var relayParam: String? = null
             if (!queryPart.isNullOrBlank()) {
                 for (part in queryPart.split('&')) {
@@ -487,10 +488,9 @@ internal fun AndroidHaydnBetaController.parseInviteLinkPins(
                     }
                 }
             }
-            relayParam
+            // A page on another server can show the invite too.
+            relayParam ?: beforeQuery.takeIf { isWebLink }
         }
-        beforeQuery.startsWith("https://", ignoreCase = true) ||
-            beforeQuery.startsWith("http://", ignoreCase = true) -> beforeQuery
         else -> null
     }
     val strictOriginUrl = if (explicitOriginRaw != null) {

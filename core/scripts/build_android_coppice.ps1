@@ -1,6 +1,6 @@
 param(
     [string[]]$Abis = @("arm64-v8a", "x86_64"),
-    [string]$Profile = "release",
+    [ValidateSet("debug", "release")][string]$Profile = "release",
     [string]$AndroidSdk = $(if ($env:ANDROID_HOME) { $env:ANDROID_HOME } else { "$env:LOCALAPPDATA\Android\Sdk" }),
     [string]$NdkRoot = $(if ($env:ANDROID_NDK_HOME) { $env:ANDROID_NDK_HOME } elseif ($env:ANDROID_NDK_ROOT) { $env:ANDROID_NDK_ROOT } else { "" })
 )
@@ -70,13 +70,15 @@ foreach ($abi in $Abis) {
     $engineSo = Join-Path $env:CARGO_TARGET_DIR "$target\$Profile\libcoppice_mobile.so"
     if (-not (Test-Path $engineSo)) { throw "Expected built library missing: $engineSo" }
 
-    $abiOutDir = Join-Path $OutJniLibs $abi
-    New-Item -ItemType Directory -Force -Path $abiOutDir | Out-Null
+    # Both libraries are made here and only then replace the old ones, because the two only work together.
+    $newDir = Join-Path $env:CARGO_TARGET_DIR "$target\$Profile\jni-libs"
+    if (Test-Path $newDir) { Remove-Item -Recurse -Force $newDir }
+    New-Item -ItemType Directory -Force -Path $newDir, $OutJniLibs | Out-Null
 
-    $destEngineSo = Join-Path $abiOutDir "libcoppice_mobile.so"
+    $destEngineSo = Join-Path $newDir "libcoppice_mobile.so"
     Copy-Item -Force $engineSo $destEngineSo
 
-    $destJniSo = Join-Path $abiOutDir "libcoppice_mobile_jni.so"
+    $destJniSo = Join-Path $newDir "libcoppice_mobile_jni.so"
     Write-Host "Linking libcoppice_mobile_jni.so for $abi..."
 
     $jniDir = Join-Path $CoppiceRoot "mobile\android\jni"
@@ -91,12 +93,23 @@ foreach ($abi in $Abis) {
         -I $incDir `
         (Join-Path $jniDir "coppice_mobile_jni.c") `
         (Join-Path $jniDir "coppice_android_keystore.c") `
-        -L $abiOutDir -lcoppice_mobile `
+        -L $newDir -lcoppice_mobile `
         -o $destJniSo
 
     if ($LASTEXITCODE -ne 0) { throw "JNI link failed for $abi" }
 
-    Get-Item $destEngineSo, $destJniSo | Format-Table Name, Length -AutoSize
+    # What they were built from and their hashes, for mobile/release/release.sh.
+    $builtFrom = "$(git -C $CoppiceRoot rev-parse HEAD)"
+    if ($LASTEXITCODE -ne 0) { throw "git can't read $CoppiceRoot" }
+    if (git -C $CoppiceRoot status --porcelain) { $builtFrom += "-changed" }
+    if ($Profile -ne "release") { $builtFrom += "-$Profile" }
+    $lines = @($builtFrom) + @($destEngineSo, $destJniSo | ForEach-Object { (Get-FileHash -Algorithm SHA256 $_).Hash.ToLower() })
+    [IO.File]::WriteAllText((Join-Path $newDir "built-from"), ($lines -join "`n") + "`n")
+
+    $abiOutDir = Join-Path $OutJniLibs $abi
+    if (Test-Path $abiOutDir) { Remove-Item -Recurse -Force $abiOutDir }
+    Move-Item $newDir $abiOutDir
+    Get-ChildItem $abiOutDir | Format-Table Name, Length -AutoSize
 }
 
 Write-Host "`nAll requested Android Coppice native libraries built successfully!" -ForegroundColor Green

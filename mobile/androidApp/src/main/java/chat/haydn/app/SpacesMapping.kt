@@ -52,6 +52,14 @@ internal fun BetaSpace.vaultConversation(channelId: String, conversations: List<
         conversations.firstOrNull { it.id == id && it.isLocalCoppiceBacked }
     }
 
+/** A vault's messages are in its group. Its hub knows nothing about them. */
+private fun BetaSpace.unread(channel: SpaceChannelInfo, conversations: List<BetaConversation>) =
+    if (channel.privacyTier != SpaceChannelPrivacyTier.PRIVATE_VAULT) channel.unreadCount
+    else vaultConversation(channel.channelId, conversations)?.unreadCount ?: 0
+
+internal fun HaydnAppState.unreadInSpaces() =
+    spaces.sumOf { space -> space.manifest.channels.distinctBy { it.channelId }.sumOf { space.unread(it, conversations) } }
+
 internal fun BetaSpace.toSpace(
     voice: VoiceSession?,
     conversations: List<BetaConversation> = emptyList(),
@@ -80,7 +88,7 @@ internal fun BetaSpace.toSpace(
             val vault = if (kind == ChannelKind.Vault) vaultConversation(ch.channelId, conversations) else null
             val participants = voiceParticipantsByChannel[ch.channelId]
             SpaceChannel(
-                name = ch.name, id = ch.channelId, kind = kind, unread = ch.unreadCount,
+                name = ch.name, id = ch.channelId, kind = kind, unread = unread(ch, conversations),
                 listeners = when {
                     kind != ChannelKind.Stage -> emptyList()
                     participants != null -> {
@@ -127,11 +135,18 @@ internal fun SpaceMessageInfo.toMessage(manifest: SpaceManifestInfo, byId: Map<S
     }
     return SpaceMessage(authorName, time, if (deleted) "" else body, tag, authorAccountHex, createdAtMs, eventId,
         replyPreview = preview.takeUnless { deleted },
-        edited = editedAtMs != null, deleted = deleted, pinned = pinned,
+        edited = editedAtMs != null, deleted = deleted, pinned = pinned, unsigned = lacksSignature,
         reactions = if (deleted) emptyList() else reactions.mapNotNull { (emoji, accounts) ->
             if (accounts.isEmpty()) null else emoji to accounts.size
         })
 }
+
+/** What was written here and isn't on the hub yet. */
+internal fun BetaSpace.waitingMessages(channelId: String, me: String, myName: String, byId: Map<String, SpaceMessageInfo>): List<SpaceMessage> =
+    waitingPosts.filter { it.channelId == channelId && it.eventId !in byId }.map { post ->
+        SpaceMessageInfo(0, id, channelId, post.eventId, me, myName, createdAtMs = post.atMs, body = post.body, replyToEventId = post.replyToEventId)
+            .toMessage(manifest, byId).copy(waiting = true, problem = post.problem)
+    }
 
 private val messageTime = DateTimeFormatter.ofPattern("HH:mm")
 
@@ -157,6 +172,20 @@ internal fun matchesSearch(query: String, vararg texts: String): Boolean {
 
 private val notAWord = Regex("[^\\p{L}\\p{N}]+")
 
+/** Each hub numbers messages itself. */
+internal data class HubPosition(val hub: String, val seq: Long)
+
+/** Whether older messages may follow. The phone knows that for a vault, and a hub said it when nothing came before [firstOfAll]. */
+internal fun hasOlder(vault: BetaConversation?, oldest: HubPosition?, firstOfAll: HubPosition?): Boolean =
+    if (vault != null) vault.hasOlderMessages && !vault.isLocked else oldest != null && oldest != firstOfAll
+
+/** Said after looking for older messages. A long part of a vault can hold nothing to show. */
+internal fun olderMessagesNote(added: Int, more: Boolean): String? = when {
+    added > 0 -> null
+    more -> "Nothing to show from that time. There may be more before it."
+    else -> "No older messages."
+}
+
 internal fun BetaConversation.vaultMessages(query: String): List<SpaceMessage> {
     if (!isLocalCoppiceBacked || isLocked) return emptyList()
     return messages.asSequence().filterNot { it.hiddenLocally || it.isPreEnrollmentPlaintextIntro }
@@ -166,7 +195,7 @@ internal fun BetaConversation.vaultMessages(query: String): List<SpaceMessage> {
         .distinctBy { it.eventIdHex }.map { msg ->
             val author = if (msg.fromMe) "You" else msg.senderName ?: "Member"
             SpaceMessage(
-                author, msg.timeLabel, msg.text ?: msg.fileName ?: msg.voiceCaption
+                author, clockTimeOf(msg.createdAtMs), msg.text ?: msg.fileName ?: msg.voiceCaption
                     ?: if (msg.voiceDurationMs != null) "Voice note" else "Attachment",
                 authorId = if (msg.fromMe) "self" else "member:$author", timestamp = msg.createdAtMs,
                 id = msg.eventIdHex, replyPreview = msg.replyPreviewText,

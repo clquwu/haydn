@@ -5,6 +5,8 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.decodeFromJsonElement
+import kotlinx.serialization.json.jsonArray
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
@@ -25,7 +27,6 @@ import java.util.concurrent.TimeUnit
  *   and mandatory Falcon-512 signatures on `PublicSigned` messages.
  * - Automatic failover across ordered hubs `[Big Primary, Backup 1, Backup 2]`.
  * - Shared per-hub HMAC-SHA256 session token caching (`tokensByHub`) with automatic 401 refresh.
- * - Selective Multi-Hub Hibernation (`/v1/session/park` for background hubs).
  * - Optional fail-closed SOCKS5 proxy support.
  */
 internal class SpaceHttpStatusException(
@@ -337,7 +338,8 @@ class HttpSpaceClient(
     ): Pair<String, List<SpaceManifestInfo>> = withHubFailover(hubs) { hub ->
         val tok = sessionTokenFor(hub, accountIdHex)
         val raw = requestJson("GET", "$hub/v1/spaces", null, tok)
-        json.decodeFromString<List<SpaceManifestInfo>>(raw)
+        // One that this app can't read must not hide the others. Nothing takes it for removed: the hub still has it.
+        json.parseToJsonElement(raw).jsonArray.mapNotNull { runCatching { json.decodeFromJsonElement<SpaceManifestInfo>(it) }.getOrNull() }
     }
 
     /** True only if this hub still has the Space, which anyone may ask. */
@@ -484,14 +486,17 @@ class HttpSpaceClient(
         channelId: String,
         eventId: String,
         newBody: String,
+        privacyTier: SpaceChannelPrivacyTier,
     ): Pair<String, SpaceMessageInfo> {
         val safeSpaceId = requireSafeId(spaceId, "spaceId")
         val safeChannelId = requireSafeId(channelId, "channelId")
         val safeEventId = requireSafeId(eventId, "eventId")
         return withHubFailover(hubs) { hub ->
             val tok = sessionTokenFor(hub, accountIdHex)
-            val req = JSONObject().put("body", newBody).toString()
-            val raw = requestJson("POST", "$hub/v1/spaces/$safeSpaceId/channels/$safeChannelId/events/$safeEventId/edit", req, tok)
+            val req = JSONObject().put("body", newBody).toString().toByteArray(Charsets.UTF_8)
+            val routeTarget = "/v1/spaces/$safeSpaceId/channels/$safeChannelId/events/$safeEventId/edit"
+            val proof = if (privacyTier == SpaceChannelPrivacyTier.PUBLIC_SIGNED) proofSigner("POST", originAuthority(hub), routeTarget, req) else null
+            val raw = requestJsonBytes("POST", "$hub$routeTarget", req, tok, proof)
             json.decodeFromString<SpaceMessageInfo>(raw)
         }
     }
@@ -649,15 +654,6 @@ class HttpSpaceClient(
         }
         val raw = requestJson("POST", "$hub/v1/digests", JSONObject().put("cursors", arr).toString(), tok)
         json.decodeFromString<List<SpaceDigestInfo>>(raw)
-    }
-
-    suspend fun parkHubSession(hubUrl: String, accountIdHex: String) = withContext(Dispatchers.IO) {
-        runCatching {
-            val hub = hubUrl.trim().trimEnd('/')
-            val tok = sessionTokenFor(hub, accountIdHex)
-            requestJson("POST", "$hub/v1/session/park", "{}", tok)
-        }
-        Unit
     }
 
     suspend fun banMember(

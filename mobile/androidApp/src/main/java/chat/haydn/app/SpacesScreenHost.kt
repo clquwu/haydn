@@ -25,6 +25,7 @@ internal class SpaceSheetRequest(
 internal fun SpacesScreenHost(
     appState: HaydnAppState,
     controller: HaydnBetaController,
+    drafts: Drafts,
     onChats: () -> Unit,
     onYou: () -> Unit,
     onShare: (String) -> Unit,
@@ -73,7 +74,7 @@ internal fun SpacesScreenHost(
     val vault = if (channel?.kind == ChannelKind.Vault) {
         space?.vaultConversation(channel.id, appState.conversations)
     } else null
-    val feed = rememberSpacesFeed(space, channel, vault, controller, appState.meAccountIdHex, visible) { barMessageId = it.id }
+    val feed = rememberSpacesFeed(space, channel, vault, controller, appState.meAccountIdHex, appState.nameInSpaces, visible) { barMessageId = it.id }
     val messageBar = spaceMessageBar(space, cid, appState.meAccountIdHex, controller, feed, access, barMessageId,
         dismiss = { barMessageId = null }) { id ->
         sheet = SpaceSheetRequest(SpaceSheet.Message, channelId = cid, messageId = id)
@@ -102,12 +103,12 @@ internal fun SpacesScreenHost(
     // A private vault is also a chat, so reading it here has to clear its unread mark there.
     LaunchedEffect(lifecycle, controller, vault?.id, visible, (vault?.unreadCount ?: 0) > 0) {
         if (!visible || vault == null || vault.unreadCount == 0) return@LaunchedEffect
-        lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) { saveOrSay({}) { controller.selectConversation(vault.id) } }
+        lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) { saveOrSay({}) { controller.markRead(vault.id) } }
     }
     HaydnSpacesScreen(
         spaces, sid, cid, feed.messages, voice,
         hub = hub, onHubChange = { hub = it }, searchQuery = feed.query, status = feed.status, sending = feed.sending,
-        voiceJoinError = voiceJoinError,
+        voiceJoinError = voiceJoinError, waitingSpaces = appState.waitingSpaces.size,
         actions = SpacesActions(
             canManageChannels = access.channels,
             useOfferedGroup = { if (sid != null && cid != null) scope.launch { controller.useOfferedVault(sid, cid) } },
@@ -115,7 +116,8 @@ internal fun SpacesScreenHost(
             sheet = { sheet = SpaceSheetRequest(it, channelId = cid) },
             selectChannel = { channelId = it }, chatVisible = { visible = it },
             search = feed.search, searchEverywhere = feed.everywhere, setSearchEverywhere = feed.setEverywhere,
-            send = feed.send, channel = feed.actions?.withBar(messageBar),
+            send = feed.send, draft = sid?.let { { id -> drafts.inSpace(appState.meAccountIdHex, it, id) } },
+            channel = feed.actions?.withBar(messageBar),
             joinVoice = joinVoice, mute = controller::toggleSpaceVoiceMute, speaker = controller::toggleSpaceVoiceSpeaker,
             leaveVoice = {
                 scope.launch {

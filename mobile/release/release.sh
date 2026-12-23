@@ -9,23 +9,49 @@ settings=${1:?usage: release.sh SETTINGS VERSION NOTES}
 version=${2:?usage: release.sh SETTINGS VERSION NOTES}
 notes=${3:?usage: release.sh SETTINGS VERSION NOTES}
 . "$settings"
+type=${BUILD_TYPE:-release}
 : "${RELEASE_KEY:?}" "${KEYSTORE:?}" "${KEY_ALIAS:?}" "${OUT:?}" "${SERVER_LIST:?}" "${LIST_KEYS:?}"
 here=$(cd "$(dirname "$0")" && pwd)
 mobile=$(dirname "$here")
 tools=$(ls -d "${ANDROID_HOME:?}"/build-tools/* | sort -V | tail -1)
 fail() { echo "$*" >&2; exit 1; }
 case $version in *[!0-9.]* | '') fail "The version must look like 0.3.0" ;; esac
-[ -n "${HAYDN_ALLOW_CHANGES:-}" ] || [ -z "$(git -C "$mobile" status --porcelain)" ] || fail "Commit your changes first, so the release can be traced to its source"
+
+# A test build can be opened up by anybody who holds the phone, so it never goes to a server.
+[ "$type" = release ] || [ -n "${HAYDN_ALLOW_CHANGES:-}" ] && [ "$type" = release -o -z "${PUBLISH_TO:-}" ] ||
+  fail "BUILD_TYPE is $type. Only for a test on your own computer: with HAYDN_ALLOW_CHANGES=1 and without PUBLISH_TO"
 
 mkdir -p "$OUT"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
+if [ -z "${HAYDN_ALLOW_CHANGES:-}" ]; then
+  [ -z "$(git -C "$mobile" status --porcelain)" ] || fail "Commit your changes first, so the release can be traced to its source"
+  # The libraries aren't in the repository, so nobody would notice old or foreign ones.
+  core=$mobile/../core
+  libraries=$mobile/shared/src/androidMain/jniLibs/arm64-v8a
+  python3 -I "$core/scripts/verify_coppice_pin.py" || fail "core/vendor/coppice-client isn't what this app was checked with. Look at the message above"
+  {
+    git -C "$core/vendor/coppice-client" rev-parse HEAD
+    for library in libcoppice_mobile.so libcoppice_mobile_jni.so; do openssl dgst -sha256 -r "$libraries/$library" | cut -d' ' -f1; done
+  } > "$work/built-from"
+  cmp -s "$work/built-from" "$libraries/built-from" ||
+    fail "The encryption library wasn't built from core/vendor/coppice-client as it is now. Build it with core/scripts/build_android_coppice.sh arm64-v8a, then run this script again"
+fi
 # Two releases at once would get the same number, and phones would ignore one of them.
 mkdir "$OUT/.running" || fail "Another release is being made. If that isn't so, one was cut off: delete the folder $OUT/.running and try again"
 trap 'rm -rf "$work" "$OUT/.running"' EXIT
 last=0
 [ ! -e "$OUT/last-version-code" ] || last=$(cat "$OUT/last-version-code")
 case $last in '' | *[!0-9]*) fail "$OUT/last-version-code is damaged. Write the highest number into it that a file haydn-NUMBER.apk in $OUT has" ;; esac
+# After a restore, the number can be older than the files. Phones ignore an app with a number they already have.
+highest=0
+for built in "$OUT"/haydn-*.apk; do
+  number=${built##*/haydn-}
+  number=${number%.apk}
+  case $number in '' | *[!0-9]*) continue ;; esac
+  [ "$number" -le "$highest" ] || highest=$number
+done
+[ "$highest" -le "$last" ] || fail "$OUT/last-version-code says $last, but haydn-$highest.apk is there. Write $highest into it"
 code=$((last > ${FIRST_VERSION_CODE:-1} - 1 ? last + 1 : ${FIRST_VERSION_CODE:-1}))
 # Phones refuse a release that breaks these rules, see AppRelease.kt. Nobody would get the update.
 case ${MIN_VERSION_CODE:-0} in *[!0-9]*) fail "MIN_VERSION_CODE must be a number" ;; esac
@@ -33,9 +59,22 @@ case ${MIN_VERSION_CODE:-0} in *[!0-9]*) fail "MIN_VERSION_CODE must be a number
 "$here/with-key.sh" public "$RELEASE_KEY" > "$work/public"
 public=$(sed '/^-/d' "$work/public" | tr -d '\n')
 [ -n "$public" ] || fail "The release key can't be read"
+# Phones only take an update that is signed with the same two keys as the app they have.
+other_key="Phones that have Haydn would refuse this release. Correct the settings"
+if [ -e "$OUT/latest.json" ]; then
+  python3 -I - "$OUT/latest.json" "$work" <<'P'
+import base64, json, sys
+from pathlib import Path
+file, work = json.load(open(sys.argv[1])), Path(sys.argv[2])
+(work / "last").write_bytes(b"haydn-app-release-v1\n" + base64.b64decode(file["release"]))
+(work / "last-signature").write_bytes(base64.b64decode(file["signature"]))
+P
+  openssl dgst -sha256 -verify "$work/public" -signature "$work/last-signature" "$work/last" > /dev/null 2>&1 ||
+    fail "RELEASE_KEY isn't the key of the last release in $OUT. $other_key"
+fi
 
 # A new user gets their first servers from this list, so the app is useless without a list that it accepts.
-listed=$(python3 -I - "$SERVER_LIST" "$work" <<'P'
+listed=$(python3 -I - "$SERVER_LIST" "$work" "$type" <<'P'
 import base64, json, sys
 from pathlib import Path
 file, work = json.load(open(sys.argv[1])), Path(sys.argv[2])
@@ -43,17 +82,26 @@ text = base64.b64decode(file["list"])
 (work / "list").write_bytes(b"haydn-list-release-v1\n" + text)
 for n, signature in enumerate(file["signatures"]):
     (work / f"list-signature-{n}").write_bytes(base64.b64decode(signature))
-print(", ".join(s["address"] for s in json.loads(text)["servers"]))
+servers = json.loads(text)["servers"]
+# Released apps refuse to talk without encryption.
+bad = [a for s in servers for a in (s["address"], s.get("spaces") or "https://") if sys.argv[3] == "release" and not a.startswith("https://")]
+if bad:
+    sys.exit("Not with https://: " + ", ".join(bad))
+print(", ".join(s["address"] for s in servers))
 P
-) && [ -n "$listed" ] || fail "$SERVER_LIST names no server"
+) && [ -n "$listed" ] || fail "$SERVER_LIST names no server, or one that the app can't reach"
 list_keys='' keys=0 signed=0
 for key in $LIST_KEYS; do
-  list_keys="$list_keys${list_keys:+,}$(sed '/^-/d' "$key" | tr -d '\n')"
+  public_key=$(sed '/^-/d' "$key" | tr -d '\n')
+  # The same key twice would let one person decide alone.
+  case ",$list_keys," in *",$public_key,"*) fail "LIST_KEYS names the same key twice: $key" ;; esac
+  list_keys="$list_keys${list_keys:+,}$public_key"
   keys=$((keys + 1))
   for signature in "$work"/list-signature-*; do
     openssl dgst -sha256 -verify "$key" -signature "$signature" "$work/list" > /dev/null 2>&1 && signed=$((signed + 1)) && break
   done
 done
+[ "$type" != release ] || [ "$keys" -ge 3 ] || fail "LIST_KEYS names only $keys of the three people"
 [ "$signed" -ge $((keys / 2 + 1)) ] || fail "Only $signed of $keys people have signed $SERVER_LIST"
 echo "Servers in this release: $listed"
 # Phones that lose all their servers find updates and new servers only here, and it can't be changed on them later.
@@ -74,17 +122,40 @@ Correct it, then make and sign the list again with list.sh."
 echo "$code" > "$OUT/last-version-code.part"
 mv "$OUT/last-version-code.part" "$OUT/last-version-code"
 
-type=${BUILD_TYPE:-release}
+# An app from an earlier build must not be taken for the new one.
+rm -f "$mobile/androidApp/build/outputs/apk/$type/"*.apk
 (cd "$mobile" && sh gradlew -q ":androidApp:assemble$(printf '%s' "$type" | cut -c1 | tr a-z A-Z)$(printf '%s' "$type" | cut -c2-)" \
   "-Phaydn.releaseKey=$public" "-Phaydn.releaseServers=${SERVERS:-}" \
   "-Phaydn.listKeys=$list_keys" "-Phaydn.serverList=$work/assets" "-Phaydn.versionCode=$code" "-Phaydn.version=$version")
-built=$(ls "$mobile/androidApp/build/outputs/apk/$type/"*.apk | head -1)
+set -- "$mobile/androidApp/build/outputs/apk/$type/"*.apk
+[ $# = 1 ] && [ -e "$1" ] || fail "Gradle made no app, or more than one: $*"
+built=$1
+"$tools/aapt2" dump badging "$built" > "$work/badging"
+[ "$type" != release ] || ! grep -q '^application-debuggable' "$work/badging" || fail "Gradle made a test build"
+inside=$(sed -n 1p "$work/badging")
+case $inside in
+"package: name='chat.haydn.app' versionCode='$code' versionName='$version'"*) ;;
+*) fail "Gradle made another app than version $version ($code): $inside" ;;
+esac
+# They aren't in the repository, and Gradle builds an app without them that can't open any account.
+for library in libcoppice_mobile.so libcoppice_mobile_jni.so; do
+  python3 -I -c 'import sys, zipfile; sys.exit(sys.argv[2] not in zipfile.ZipFile(sys.argv[1]).namelist())' "$built" "lib/arm64-v8a/$library" ||
+    fail "$library is missing in the app. Build it with core/scripts/build_android_coppice.sh arm64-v8a, then run this script again"
+done
 "$tools/zipalign" -f -P 16 4 "$built" "$work/aligned.apk"
 apk=haydn-$code.apk
 # The password comes from KEYSTORE_PASSWORD, or apksigner asks for it.
+[ -z "${KEYSTORE_PASSWORD:-}" ] || export KEYSTORE_PASSWORD
 "$tools/apksigner" sign --ks "$KEYSTORE" --ks-key-alias "$KEY_ALIAS" ${KEYSTORE_PASSWORD:+--ks-pass env:KEYSTORE_PASSWORD} \
   --v4-signing-enabled false --out "$work/$apk" "$work/aligned.apk"
 "$tools/apksigner" verify --min-sdk-version 28 "$work/$apk"
+if [ -e "$OUT/haydn-$highest.apk" ]; then
+  for signed_app in "$OUT/haydn-$highest.apk" "$work/$apk"; do
+    "$tools/apksigner" verify --min-sdk-version 28 --print-certs "$signed_app" | grep 'certificate SHA-256' > "$work/$(basename "$signed_app").certificate" ||
+      fail "The certificate of $signed_app can't be read"
+  done
+  cmp -s "$work/haydn-$highest.apk.certificate" "$work/$apk.certificate" || fail "KEYSTORE isn't the one of the last release in $OUT. $other_key"
+fi
 [ "$(wc -c < "$work/$apk")" -le $((400 * 1024 * 1024)) ] || fail "The app is bigger than the 400 MB that phones accept"
 
 python3 -I - "$code" "$version" "${MIN_VERSION_CODE:-0}" "$apk" "$work/$apk" "$notes" "${SERVERS:-}" > "$work/release.json" <<'P'
@@ -106,7 +177,8 @@ hash=$(openssl dgst -sha256 -r "$work/$apk" | cut -d' ' -f1)
 megabytes=$((($(wc -c < "$work/$apk") + 999999) / 1000000))
 sed -e "s/@APK@/$apk/g" -e "s/@VERSION@/$version/g" -e "s/@SHA256@/$hash/g" -e "s/@SIZE@/$megabytes MB/g" "$here/download.html" > "$work/index.html"
 
-for file in "$apk" index.html latest.json; do
+cp "$SERVER_LIST" "$work/servers.json"
+for file in "$apk" index.html servers.json latest.json; do
   # On lines of their own: in `a && b`, sh goes on when a fails.
   cp "$work/$file" "$OUT/$file.part"
   chmod 644 "$OUT/$file.part"
@@ -115,7 +187,7 @@ done
 echo "Version $version ($code) is in $OUT"
 
 # The file that announces the release goes last, when every server already has the app itself.
-for step in "$apk index.html" latest.json; do
+for step in "$apk index.html servers.json" latest.json; do
   for target in ${PUBLISH_TO:-}; do
     host=${target%%:*}
     dir=${target#*:}

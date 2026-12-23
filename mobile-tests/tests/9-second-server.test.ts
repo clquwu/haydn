@@ -1,5 +1,5 @@
 import { expect, test } from './support/phones';
-import { createAccount, openChat, openTab, scanQr, send, servers, text } from './support/haydn';
+import { createAccount, openChat, openTab, scanQr, send, startOver, text } from './support/haydn';
 import { address, localServers } from './support/local-servers';
 
 test.describe.configure({ mode: 'serial' });
@@ -10,7 +10,7 @@ const TWO = 8798;
 const { start, stop, allow, cutOff, ask, stopAll } = localServers('second');
 const kept = () => [ONE, TWO].map((port) => ask(port, 'SELECT COUNT(*) FROM mirrors')).join(' ');
 
-test.beforeAll(() => servers('apps'));
+test.beforeAll(({ phones: { alice, bob } }) => startOver(alice, bob));
 test.beforeAll(async ({ phones: { alice, bob } }) => {
   await start(ONE, TWO);
   await start(TWO, ONE);

@@ -15,7 +15,7 @@
 | :--- | :--- | :--- |
 | Your account number and the public keys of your devices | Yes | As long as the account exists |
 | Your public username and the name shown with it, if you choose one | Yes, and so can anybody who types it | Until you remove it. The server notes the name for about 10 days more, or as long as it has a backup from before, so that a restored backup doesn't bring it back. The same goes for people you block |
-| Which accounts are in a chat together, and when messages pass | Yes | As long as the chat exists |
+| Which accounts are in a chat together, when messages pass, and when a call starts and ends | Yes | As long as the chat exists |
 | Private messages | No | At least 14 days, then deleted once they aren't needed any more. Each chat is on two servers, unless that is turned off. In each chat, the person who accepted the request decides this for both |
 | Photos, files and voice notes | No, only their size | 7 days, or what the server's operator has set |
 | Invites and requests to chat | Which account sent them and when, not the name or text | Up to 30 days. One that is accepted late can stay for about 60 days, or longer if the answer is sent again |
@@ -25,16 +25,27 @@
 
 Servers keep encrypted backups of all this for about 8 days, and of message backups a day longer. If no newer backup could be made, the last one stays. Before an update or a restore, a server also keeps a copy of its data on its own disk for up to 7 days. Unused files can move to Sia, a storage network of many independent hosts. They are encrypted before they leave your phone.
 
-**Servers don't keep a log of requests or IP addresses.** While a request is being answered, a server has to know the address it came from. Its firewall also counts new connections per address for a short time, to stop attacks. The server also counts open downloads and linking attempts per address, only in memory.
+**Servers don't keep a log of requests or IP addresses.** While a request is being answered, a server has to know the address it came from. Its firewall also counts new connections per address for a short time, to stop attacks. The server also counts open downloads, waiting questions, new accounts and linking attempts per address, only in memory.
 
 ## Your IP address
 
-- With two or more servers, the app never contacts one directly for private chats. (Spaces are different, see below.) One server sees your IP address but can't open the request. The other one opens it but doesn't see your address. **If the same people run both, they could put the two together.** This only protects you fully once somebody independent runs one of them. If none of your other servers answers, another server from Haydn's signed list passes the request on in the same way.
+- With two or more servers, the app never contacts one directly for messages and files. (Calls and Spaces are different, see below.) One server sees your IP address but can't open the request. The other one opens it but doesn't see your address. The first one does see when an answer comes back, so it can guess when you get something, but not what or from whom. **If the same people run both, they could put the two together.** This only protects you fully once somebody independent runs one of them. If none of your other servers answers, another server from Haydn's signed list, or Haydn's spare server, passes the request on in the same way.
+- To do that, the phone needs each server's key. Servers on Haydn's signed list have theirs in it. For any other server that you add, the phone asks that server itself once, unless two of your other servers name the same key. It then sees your IP address, but not your account. If you enter a gateway under **Network privacy**, that one server tells the phone the keys of servers that aren't on the list, so choose one you trust.
 - With only one server, that server sees your IP address.
+- Once a day the app asks your servers, and Haydn's spare server through them, for updates and the signed list of servers. If none of your servers answers, you can choose under **App updates** to ask the spare server directly. It then sees your IP address, but not your account.
 - With a proxy such as Tor, the servers see the proxy's address. Calls and voice channels don't use it.
-- **A linked browser contacts one server directly.** That server sees the computer's IP address together with your account number, even if your phone uses two servers or a proxy. To hide it, use a VPN or Tor on the computer too.
+- **A linked browser contacts one server directly.** (The first version of the app can't link one yet.) That server sees the computer's IP address together with your account number, even if your phone uses two servers or a proxy. To hide it, use a VPN or Tor on the computer too.
 - If you remove a browser that is offline, the chats on its screen stay readable there until it's online again or the tab is closed.
-- Your contacts don't see your IP address while **Hide my IP address from contacts** is on. Calls then go through a call server, which sees the addresses and the amount of data, but can't listen.
+- Your contacts don't see your IP address while **Hide my IP address from contacts** is on. Calls then go through a call server, which can't listen.
+- **During a call, one server can link your IP address and your account.** The app contacts the call server directly. It runs on one of your chat's servers, which also knows which account asked for it. It sees the addresses and the amount of data.
+
+## Computers of the future
+
+Messages, files and invites by link are protected against quantum computers. Three things aren't yet. Somebody who records them today could open them if such a computer is ever built:
+
+- the name and the short text of a request to chat **by username**
+- the outer layer that hides from the passing server what your phone asks another server for. The messages inside have their own protection.
+- **calls**, which use the usual encryption of WebRTC
 
 ## Spaces
 
@@ -42,6 +53,8 @@ A Space is not a private chat. The server that hosts it can read its channels, i
 
 - **A Space's servers see your IP address** together with your account, because the app contacts them directly. With a proxy they see the proxy's address.
 - Voice channels in a Space aren't end-to-end encrypted: the Space's server hands out their keys, so whoever runs it could listen.
+
+Posts and edits in public channels carry a signature of their author. So whoever kept a copy can prove who wrote it, also after it was deleted.
 
 What people edit or delete in a Space leaves the server's disk within a few minutes, and its backups after about 9 days.
 
@@ -53,7 +66,7 @@ In the app: **You**, then **Delete account**. The app asks every server it knows
 
 - **What goes:** your account, username, requests, invites, message backup and files on those servers, your chats there, the Spaces you own, and what you wrote in other people's Spaces. There, your posts show "Deleted account" without their text.
 - **What stays:** messages and files that people already received, and anything they saved. Your number stays on the servers as a mark. Backups of the servers are gone after about 9 days. If a server was restarted after you opened a new chat, it can't tell which mailbox was yours: the encrypted messages in it stay for up to 7 days, and the empty mailbox for up to 30. If you once handed a Space to somebody else, the keys that prove it may stay.
-- **If a server doesn't answer,** the app names it. You can try again later, or erase the phone anyway. Then that server keeps what it has. The app can't ask servers that it has forgotten, for example after a restore from the 24 words.
+- **If a server doesn't answer,** the app names it. You can try again later, or erase the phone anyway. Then that server keeps what it has. The app can't ask servers that it has forgotten, for example after a restore from the 24 words, or after you removed a Space from the phone because its server didn't answer.
 - Your contacts see that you deleted your account.
 
 ## Searching for GIFs
@@ -73,4 +86,4 @@ Messages and keys are stored encrypted, and Android leaves them out of its cloud
 - Delete an account without the app or its 24 recovery words. Nobody else can prove that it is yours. Uninstalling the app only deletes what is on the phone.
 - Make a server delete something while it is down, or one that runs an old version. The app tells you when a server hasn't confirmed it.
 - Hide who chats with whom from the servers.
-- Promise what other people's servers do. Each server says who runs it, in which country, and how to reach them: in the app under **Other servers**, or at `https://SERVER/v1/node`. Ask them about your data there.
+- Promise what other people's servers do. Each server says who runs it, in which country, and how to reach them, at `https://SERVER/v1/node`. For the servers on Haydn's list, the app shows the first two under **Other servers**. Ask them about your data there.

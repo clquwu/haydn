@@ -23,6 +23,8 @@ const listening = () => new Promise<boolean>((done) => {
 });
 
 async function start() {
+  // Or the test would talk to somebody else's server.
+  expect(await listening(), `port ${PORT} is in use`).toBe(false);
   const server = spawn(program, ['--listen', `127.0.0.1:${PORT}`, '--public-origin', ADDRESS, '--data-dir', data, '--operator', 'Haydn-Test-Restore'],
     { stdio: 'ignore', detached: true });
   server.unref();

@@ -80,7 +80,7 @@ class BrowserCompanionTest {
         val many = (1..200).map { message("m$it", text = "x".repeat(5_000), at = it.toLong()) }.toTypedArray()
         val chats = BrowserCompanion.chatsFor(HaydnAppState(conversations = List(8) { chat("c$it", *many) }), 0)
         assertEquals("m200", chats.first().messages.last().id)
-        assertTrue(chats.all { c -> c.messages.sumOf { it.text.length } <= BrowserCompanion.MAX_CHAT_CHARS })
+        assertTrue(chats.all { c -> c.messages.sumOf { it.text.length } <= BrowserCompanion.MAX_CHAT_BYTES })
         val batches = BrowserCompanion.batches(chats)
         assertEquals(chats, batches.flatten())
         for (batch in batches) {
@@ -88,6 +88,22 @@ class BrowserCompanionTest {
             assertTrue(bytes.size < 512 * 1024)
         }
         assertFalse(BrowserCompanion.digest(chats[0]) == BrowserCompanion.digest(chats[0].copy(unread = 1)))
+    }
+
+    @Test
+    fun updatesFitTheRelayWhateverIsWrittenInThem() {
+        val order = List(1_000) { it.toString().padStart(64, '0') }
+        for (text in listOf("\u0001".repeat(800), "語".repeat(5_000), "\"".repeat(8_000), "x".repeat(28_000))) {
+            val messages = (1..59).map { message("m$it", text = text, at = it.toLong()).copy(replyPreviewText = text.take(120)) }.toTypedArray()
+            val chats = BrowserCompanion.chatsFor(HaydnAppState(conversations = List(5) { chat("c$it", *messages) }), 0)
+            assertTrue(chats.all { it.messages.last().id == "m59" })
+            val batches = BrowserCompanion.batches(chats, order)
+            assertEquals(chats, batches.flatten())
+            for (batch in batches) {
+                val update = BrowserUpdate(epoch = epoch, n = Long.MAX_VALUE, type = "chats", me = "Ada", order = order, chats = batch, now = Long.MAX_VALUE)
+                assertTrue(BrowserCompanion.sealUpdate(link, update).size <= BrowserCompanion.MAX_UPDATE_BYTES)
+            }
+        }
     }
 
     @Test

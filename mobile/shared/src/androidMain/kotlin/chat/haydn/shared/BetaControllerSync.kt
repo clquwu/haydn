@@ -58,7 +58,10 @@ internal suspend fun AndroidHaydnBetaController.syncNowInternal(): Result<Unit> 
         val mail = async { runCatching { readLinkedBrowsers() }.getOrDefault(emptyMap()) }
         askWhatChanged() to mail.await()
     }
-    val sync = serializedTx { runCatching { beginSync(news, mail) } }.getOrElse { return@withLock Result.failure(it) }
+    val sync = serializedTx {
+        changeMemory.last = news
+        runCatching { beginSync(news, mail) }
+    }.getOrElse { return@withLock Result.failure(it) }
         ?: return@withLock Result.success(Unit)
     for (groupId in sync.only ?: serializedTx { bundle.conversationMeta.keys.toList() }) {
         serializedTx {
@@ -81,8 +84,7 @@ internal suspend fun AndroidHaydnBetaController.syncNowInternal(): Result<Unit> 
 private suspend fun AndroidHaydnBetaController.beginSync(news: News?, mail: Map<String, BrowserMail>): SyncRound? {
     // A save was cut off, for example by locking the phone. Only the disk knows whether it went through.
     if (stateStore.needsReload) {
-        bundle = syncHandleDiscoveryFields(reopenExistingAccountStatus(stateStore.load()))
-        publishUiState(bundle)
+        reloadState()
     }
     val app = bundle.appState
     if (!app.isOnboarded || app.storageInitState != StorageInitState.READY) return null
@@ -116,9 +118,9 @@ private suspend fun AndroidHaydnBetaController.beginSync(news: News?, mail: Map<
         hasUnfinishedRequests(nowTickMs) ||
         bundle.pendingOutgoingInvites.values.any { !it.groupOnly } ||
         bundle.heldInviteRequests.values.any { !it.groupOnly } ||
-        bundle.pendingOutgoingHandles.any { (key, request) -> !request.submitted || isTimeToAsk(key, request.createdAtMs, nowTickMs) }
+        bundle.pendingOutgoingHandles.any { (key, request) -> request.isToSend(nowTickMs) || isTimeToAsk(key, request.createdAtMs, nowTickMs) }
     val canUseActiveThreadFastPath =
-        news == null &&
+        (news == null || news.silent.isNotEmpty()) &&
         fgId != null &&
         fgMeta != null &&
         fgMeta.enrollmentComplete &&
@@ -140,7 +142,7 @@ private suspend fun AndroidHaydnBetaController.beginSync(news: News?, mail: Map<
                 refreshPeerStatementsStrict(activeMeta.peerAccountIdHex)
                 !isConversationFenced(activeId)
             }
-            if (!reconcileOk) {
+            if (!reconcileOk || hasUnsent(activeId)) {
                 if (isConversationFenced(activeId)) return@runCatching
                 error("Active-chat reconciliation incomplete")
             }
@@ -242,8 +244,16 @@ private suspend fun AndroidHaydnBetaController.beginSync(news: News?, mail: Map<
             )
         }.onFailure { syncIssues += "sending an invite request" }
         // Once sealed, the request is retried below like any other.
-        if (tried.isSuccess || held.token in bundle.pendingOutgoingInvites || held.expiresAtMs <= nowMs) {
-            commitBundle(bundle.copy(heldInviteRequests = bundle.heldInviteRequests - held.token))
+        val sealed = held.token in bundle.pendingOutgoingInvites
+        if (tried.isSuccess || sealed || held.expiresAtMs <= nowMs) {
+            // Used, withdrawn or expired meanwhile. The user was told that it's on its way.
+            val lost = tried.getOrDefault(false) != true && !sealed && !held.groupOnly
+            commitBundle(
+                bundle.copy(
+                    heldInviteRequests = bundle.heldInviteRequests - held.token,
+                    appState = bundle.appState.copy(requestNotSent = bundle.appState.requestNotSent || lost),
+                ),
+            )
         }
     }
 
@@ -365,7 +375,7 @@ private suspend fun AndroidHaydnBetaController.syncChat(groupId: String, sync: S
             if (unsent) reconcileOutboxDrafts(latestMeta) else { retireResolvedPrefixIfNeeded(groupId, forceIfAny = false); true }
         }
         val reconcileOk = reconcileRes.getOrDefault(false)
-        if (reconcileRes.isFailure || !reconcileOk) {
+        if (!reconcileOk || hasUnsent(groupId)) {
             syncIssues += "sending queued messages"
         }
         val afterReconcile = bundle.conversationMeta[groupId] ?: latestMeta
@@ -397,18 +407,12 @@ private val finishingSteps: List<suspend AndroidHaydnBetaController.(SyncRound) 
             )
         }.onFailure { sync.issues += "clearing old sending records" }
     },
-    {
-        val spaceRetryMs = PlatformCrypto.nowEpochMillis()
-        if (bundle.pendingSpaceRestores.isNotEmpty() && spaceRetryMs >= nextSpaceRestoreMs) {
-            nextSpaceRestoreMs = spaceRetryMs + 60_000L
-            restorePendingSpacesLocked()
-        }
-    },
     // Layer 2: event-driven recovery directory sync (ONLY uploads when contacts/profile/relays changed!)
     { syncRecoveryDirectoryLocked(force = false) },
     // Layer 3: the message backup, or what is left to delete of one that was turned off.
     { syncMessageArchiveLocked() },
     { closeOldChats() },
+    { keepOwnHistory() },
     // Seed-free device linking: poll active 5-minute pairing session if user opened QR/code!
     { if (bundle.appState.activeDeviceLinkSession != null) pollDeviceLinkSessionLocked() },
 )
@@ -567,6 +571,12 @@ private suspend fun AndroidHaydnBetaController.publishAccountChanges(
                 val found = probe.getOrNull()
                 if (found != null && found.accountId == app.meAccountIdHex) {
                     if (bundle.sealedIntroPrivHex.isEmpty()) republishRestoredHandle(relay, found.handle)
+                    else if (needsNewProof(found)) {
+                        runCatching { registerHandle(relay, found.handle, app.meName) }.onFailure {
+                            if (it is kotlinx.coroutines.CancellationException) throw it
+                            syncIssues += CHECKING_USERNAME
+                        }
+                    }
                     val existingTs = bundle.publishedHandleBindings
                         .firstOrNull { it.handle == found.handle && it.originOperatorUrl == op }
                         ?.publishedAtMs ?: nowRefreshMs
@@ -1114,19 +1124,14 @@ private suspend fun AndroidHaydnBetaController.advanceOutgoingHandles(
             commitBundle(bundle.copy(pendingOutgoingHandles = bundle.pendingOutgoingHandles - handleKey))
             continue
         }
-        var submitSawNotFound = false
-        if (!pendingHandle.submitted &&
-            reqAgeMs <= 30L * 86_400_000L &&
-            nowMs >= pendingHandle.retryAfterMs &&
-            pendingHandle.introProofJson.isNotBlank() &&
-            hasDurableReqId
-        ) {
+        val sendsNow = pendingHandle.isToSend(nowMs)
+        if (sendsNow) {
             val target = "/v1/handles/${pendingHandle.handle}/request"
             val retryHandle = runCatching {
                 if (pendingHandle.sealedRequestJson.isBlank()) {
                     // Saved by an older version, in a form the server could read.
                     val sealed = sealWaitingUsernameRequest(relay, pendingHandle)
-                    pendingHandle = sealed ?: pendingHandle.copy(retryAfterMs = nowMs + 6L * 3_600_000L)
+                    pendingHandle = sealed ?: pendingHandle.triedInVain(nowMs)
                     commitBundle(bundle.copy(pendingOutgoingHandles = bundle.pendingOutgoingHandles + (handleKey to pendingHandle)))
                     if (sealed == null) return@runCatching null
                 }
@@ -1161,11 +1166,10 @@ private suspend fun AndroidHaydnBetaController.advanceOutgoingHandles(
                             ),
                         )
                     }
-                    is HandleSubmitResult.NotFound -> {
-                        // Audit Codex R12-M05: handle may have been removed AFTER accepting our earlier ambiguous PUT!
-                        // Check decision FIRST below before deleting!
-                        submitSawNotFound = true
-                    }
+                    // Somebody may have accepted it before the username went away, so the answer is still checked below.
+                    is HandleSubmitResult.NotFound -> commitBundle(
+                        bundle.copy(pendingOutgoingHandles = bundle.pendingOutgoingHandles + (handleKey to pendingHandle.triedInVain(nowMs))),
+                    )
                     is HandleSubmitResult.RateLimited -> {
                         commitBundle(
                             bundle.copy(
@@ -1186,7 +1190,7 @@ private suspend fun AndroidHaydnBetaController.advanceOutgoingHandles(
             continue
         }
         val livePendingHandle = bundle.pendingOutgoingHandles[handleKey] ?: continue
-        if (pendingHandle.submitted && !hasNews && !isTimeToAsk(handleKey, pendingHandle.createdAtMs, nowMs)) continue
+        if (!sendsNow && !hasNews && !isTimeToAsk(handleKey, pendingHandle.createdAtMs, nowMs)) continue
         handleAskedAtMs[handleKey] = nowMs
         val reqId = livePendingHandle.requestId.takeIf { Regex("^[0-9a-f]{64}$").matches(it) }
         val decisionFetch = runCatching {
@@ -1215,11 +1219,6 @@ private suspend fun AndroidHaydnBetaController.advanceOutgoingHandles(
                     decisionJson = decisionResp.decisionPayload,
                 )
             }.onFailure { syncIssues += "starting a chat by username" }
-        } else if (submitSawNotFound && decisionFetch.isSuccess && !hasDurableReqId) {
-            // Audit Codex R13-M01: ONLY discard immediately on submit 404 when no durable 64-hex requestId
-            // exists; an ambiguous prior submit whose target later renamed/unpublished may still be pending
-            // in the recipient's inbox and accepted within the 60d reconciliation window!
-            commitBundle(bundle.copy(pendingOutgoingHandles = bundle.pendingOutgoingHandles - handleKey))
         }
     }
 }

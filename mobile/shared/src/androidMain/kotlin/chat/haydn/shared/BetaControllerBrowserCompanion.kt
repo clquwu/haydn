@@ -1,9 +1,12 @@
 package chat.haydn.shared
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.joinAll
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 
 /** Live state for one linked browser. Losing it is safe: the browser asks for everything again. */
@@ -20,12 +23,40 @@ internal class BrowserSession {
     var shown: Any? = null
     var shownUntilMs = 0L
 
+    private var sending: Job? = null
+
+    /** Something is still on its way to the browser. Until it is through, nothing more is made for it. */
+    val isBusy: Boolean get() = sending?.isActive == true
+
+    /** Sends [updates] one after the other, without holding up anything else. */
+    fun send(scope: CoroutineScope, updates: List<ByteArray>, post: suspend (ByteArray) -> Unit, failed: suspend () -> Unit) {
+        if (updates.isEmpty()) return
+        sending = scope.launch {
+            try {
+                updates.forEach { post(it) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                failed()
+            }
+        }
+    }
+
+    fun stop() {
+        sending?.cancel()
+    }
+
     fun restart(newEpoch: String?) {
         epoch = newEpoch
         sent = 0L
         order = emptyList()
         me = null
         digests.clear()
+        shown = null
+    }
+
+    fun sendAgain(chatId: String) {
+        digests -= chatId
         shown = null
     }
 
@@ -74,7 +105,8 @@ internal suspend fun AndroidHaydnBetaController.readLinkedBrowsers(): Map<String
 
 /**
  * Serves linked browsers: carries out their requests in [mail], then sends them the chats that changed.
- * Runs inside the controller's lock at the start of each sync. A failure never stops the sync.
+ * Runs inside the controller's lock at the start of each sync, but nothing is sent before it is released.
+ * A failure never stops the sync.
  */
 internal suspend fun AndroidHaydnBetaController.serveLinkedBrowsersLocked(mail: Map<String, BrowserMail>) {
     if (bundle.browserLinks.isEmpty() || !bundle.appState.relayConnected) return
@@ -83,22 +115,31 @@ internal suspend fun AndroidHaydnBetaController.serveLinkedBrowsersLocked(mail: 
         // The browser may have been removed or linked again since it was asked.
         val requests = mail[deviceId]?.takeIf { it.tokenHex == link.tokenHex }?.requests ?: continue
         val session = browserSessions.getOrPut(deviceId) { BrowserSession() }
-        runCatching { serveBrowserLocked(relay, deviceId, link, session, requests.getOrThrow()) }
-            // Start over on the next request instead of guessing what arrived.
-            .onFailure { session.restart(null) }
+        // The server keeps what the browser asked until the next round.
+        if (session.isBusy) continue
+        runCatching {
+            val updates = answerBrowserLocked(deviceId, link, session, requests.getOrThrow())
+            session.send(
+                controllerScope, updates,
+                post = { relay.postCompanion("browser", link.tokenHex, it, link.relayUrl) },
+                // Start over on the next request instead of guessing what arrived.
+                failed = { serializedTx { session.restart(null) } },
+            )
+        }.onFailure { session.restart(null) }
     }
 }
 
-private suspend fun AndroidHaydnBetaController.serveBrowserLocked(
-    relay: HttpRelayClient,
+/** What to send to the browser, in this order. */
+private suspend fun AndroidHaydnBetaController.answerBrowserLocked(
     deviceId: String,
     link: BrowserLink,
     session: BrowserSession,
     requests: List<Pair<Long, ByteArray>>,
-) {
+): List<ByteArray> {
     val nowMs = PlatformCrypto.nowEpochMillis()
-    suspend fun reply(update: (Long) -> BrowserUpdate) {
-        relay.postCompanion("browser", link.tokenHex, BrowserCompanion.sealUpdate(link, update(session.sent + 1).copy(now = nowMs)), link.relayUrl)
+    val updates = mutableListOf<ByteArray>()
+    fun reply(update: (Long) -> BrowserUpdate) {
+        updates += BrowserCompanion.sealUpdate(link, update(session.sent + 1).copy(now = nowMs))
         session.sent++
     }
     for ((seq, bytes) in requests) {
@@ -108,7 +149,7 @@ private suspend fun AndroidHaydnBetaController.serveBrowserLocked(
         if (request.type == "bye") {
             commitBundle(bundle.copy(browserLinks = bundle.browserLinks - deviceId))
             browserSessions.remove(deviceId)
-            return
+            return emptyList()
         }
         session.lastHeardMs = nowMs
         if (!link.used && bundle.browserLinks[deviceId]?.used == false) {
@@ -120,16 +161,21 @@ private suspend fun AndroidHaydnBetaController.serveBrowserLocked(
             "send" -> {
                 val recent = kotlin.math.abs(nowMs - request.at) < BrowserCompanion.MAX_REQUEST_AGE_MS
                 val ok = recent && sendForBrowserLocked(deviceId, request)
+                // The browser shows what it sent until the chat comes, also when the message is not among the newest any more.
+                session.sendAgain(request.chat)
                 reply { n -> BrowserUpdate(epoch = request.epoch, n = n, type = "sent", id = request.id, ok = ok) }
             }
         }
     }
-    val epoch = session.epoch ?: return
-    if (nowMs - session.lastHeardMs > KEEP_SESSION_MS) return session.restart(null)
+    val epoch = session.epoch ?: return updates
+    if (nowMs - session.lastHeardMs > KEEP_SESSION_MS) {
+        session.restart(null)
+        return updates
+    }
 
     val me = bundle.appState.meName
     val now = Triple(bundle.appState.conversations, me, bundle.reactionIndex)
-    if (nowMs < session.shownUntilMs && session.shown == now) return
+    if (nowMs < session.shownUntilMs && session.shown == now) return updates
     session.shown = null
     val chats = browserChats.of(bundle.appState, nowMs, bundle.reactionIndex)
     val order = chats.map { it.shown.id }
@@ -138,8 +184,11 @@ private suspend fun AndroidHaydnBetaController.serveBrowserLocked(
         session.shown = now
         session.shownUntilMs = now.first.minOfOrNull { c -> c.messages.minOfOrNull { it.expiresAtMs ?: Long.MAX_VALUE } ?: Long.MAX_VALUE } ?: Long.MAX_VALUE
     }
-    if (changed.isEmpty() && session.has(order, me)) return upToDate()
-    val batches = BrowserCompanion.batches(changed.map { it.first }).ifEmpty { listOf(emptyList()) }
+    if (changed.isEmpty() && session.has(order, me)) {
+        upToDate()
+        return updates
+    }
+    val batches = BrowserCompanion.batches(changed.map { it.first }, order).ifEmpty { listOf(emptyList()) }
     val digests = changed.associate { (chat, digest) -> chat.id to digest }
     for (batch in batches.take(BrowserCompanion.MAX_UPDATES_AT_ONCE)) {
         reply { n ->
@@ -152,6 +201,7 @@ private suspend fun AndroidHaydnBetaController.serveBrowserLocked(
     session.order = order
     session.me = me
     if (batches.size <= BrowserCompanion.MAX_UPDATES_AT_ONCE) upToDate()
+    return updates
 }
 
 private suspend fun AndroidHaydnBetaController.sendForBrowserLocked(deviceId: String, request: BrowserRequest): Boolean {

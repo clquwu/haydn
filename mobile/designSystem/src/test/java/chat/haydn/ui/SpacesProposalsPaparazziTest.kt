@@ -1,9 +1,18 @@
 package chat.haydn.ui
 
+import androidx.compose.foundation.layout.Box
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.node.RootForTest
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.semantics.SemanticsNode
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.getOrNull
 import app.cash.paparazzi.DeviceConfig
 import app.cash.paparazzi.Paparazzi
 import chat.haydn.ui.haydn.HaydnFallbackDarkColorScheme
 import chat.haydn.ui.haydn.spaces.*
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TestName
@@ -46,6 +55,30 @@ class SpacesProposalsPaparazziTest {
 
     @Test fun spaces_discord_channels_list() = record(0)
     @Test fun spaces_discord_channel_chat() = record(1)
+
+    @Test fun olderMessagesCanBeLoadedWhenNoneAreShown() {
+        val shown = mutableSetOf<String>()
+        paparazzi.snapshot {
+            val view = LocalView.current as RootForTest
+            Box(Modifier.drawWithContent {
+                drawContent()
+                fun read(node: SemanticsNode) {
+                    node.config.getOrNull(SemanticsProperties.Text)?.forEach { shown += it.text }
+                    node.children.forEach(::read)
+                }
+                read(view.semanticsOwner.unmergedRootSemanticsNode)
+            }) {
+                HaydnSpacesScreen(
+                    SpacesSample.spaces, "Quilibrium", "core-vault", emptyList(), voice = null,
+                    actions = SpacesActions({}, {}, {}, {}, {}, {}, {}, { _, _ -> }, {}, canManageChannels = true,
+                        channel = ChannelActions({}, { _, _ -> }, loadOlder = {}, replyingTo = null, cancelReply = {})),
+                    hub = "", onHubChange = {}, initialPage = 1,
+                    colorSchemeOverride = HaydnFallbackDarkColorScheme,
+                )
+            }
+        }
+        assertTrue("$shown", "Load older messages" in shown)
+    }
 
     private fun record(page: Int) {
         paparazzi.snapshot {

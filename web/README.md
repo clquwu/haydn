@@ -7,6 +7,8 @@ core/scripts/build_web_coppice.sh                 # once: builds the Coppice bro
 python3 -m http.server 8790 --bind 127.0.0.1 --directory web
 ```
 
+The first version of the app hides the linked browser. For a phone that can link one, build the app with it, in `mobile/`: `./gradlew :androidApp:assembleDebug -Phaydn.linkedBrowser=true`.
+
 Open `http://localhost:8790`. On the phone choose **You → Linked devices & browsers → Link browser or device**, copy the link and paste it in the browser. The browser must be able to reach the relay named in the link. Anywhere except `localhost`, serve the page over HTTPS, or the browser refuses to create keys.
 
 ## How it works

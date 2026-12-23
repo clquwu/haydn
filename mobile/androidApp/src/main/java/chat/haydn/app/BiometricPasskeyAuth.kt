@@ -6,6 +6,7 @@ import android.os.Build
 import android.provider.Settings
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyInfo
+import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
 import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricManager.Authenticators.BIOMETRIC_STRONG
@@ -30,6 +31,7 @@ import java.security.KeyStore
 import java.security.PrivateKey
 import java.security.SecureRandom
 import java.security.Signature
+import java.security.UnrecoverableKeyException
 import java.security.spec.ECGenParameterSpec
 import java.security.spec.X509EncodedKeySpec
 import kotlin.coroutines.resume
@@ -65,12 +67,13 @@ internal object AuthRequirementPolicy {
     }
 }
 
-internal class AuthError(val userMessage: String, val offerSettings: Boolean = false) :
+internal class AuthError(val userMessage: String, val offerSettings: Boolean = false, val passkeyLost: Boolean = false) :
     Exception(userMessage)
 
 private const val STORE = "AndroidKeyStore"
 private const val SIGNATURE = "SHA256withECDSA"
 private const val PASSKEY_ERROR = "Couldn’t verify this phone’s passkey. Try again on the phone where you set it up."
+private const val PASSKEY_LOST = "Your phone’s fingerprints changed, so your passkey stopped working. Turn it off with your 24 recovery words."
 private const val SCREEN_LOCK = BIOMETRIC_STRONG or DEVICE_CREDENTIAL
 private const val SETUP = "Set up a fingerprint or PIN in your phone’s security settings, then try again."
 
@@ -217,9 +220,17 @@ internal suspend fun verifyHardwarePasskey(
     val signer = withContext(Dispatchers.IO) {
         val store = keyStore()
         val name = alias(accountIdHex)
-        val privateKey = store.getKey(name, null) as? PrivateKey ?: throw AuthError(PASSKEY_ERROR)
-        check(store.getCertificate(name).publicKey.encoded.contentEquals(expectedPublicKeyHex.hexToByteArray()))
-        Signature.getInstance(SIGNATURE).apply { initSign(privateKey) }
+        // Android destroys the key when a fingerprint is added or all are removed.
+        val lost = AuthError(PASSKEY_LOST, passkeyLost = true)
+        try {
+            val privateKey = store.getKey(name, null) as? PrivateKey ?: throw lost
+            check(store.getCertificate(name).publicKey.encoded.contentEquals(expectedPublicKeyHex.hexToByteArray()))
+            Signature.getInstance(SIGNATURE).apply { initSign(privateKey) }
+        } catch (_: KeyPermanentlyInvalidatedException) {
+            throw lost
+        } catch (_: UnrecoverableKeyException) {
+            throw lost
+        }
     }
     prompt(activity, "Confirm with passkey", "Use your fingerprint again to confirm your device passkey.", signature = signer)
     withContext(Dispatchers.IO) {
@@ -247,6 +258,9 @@ internal suspend fun changePasskeySetting(
     val account = state.meAccountIdHex
     val generation = activity.authSession.generation
     check(state.sameAuthAs(controller.state.value) && enable != state.passkeyEnabled)
+    if (enable && !state.wordsSaved) {
+        throw AuthError("Save your 24 recovery words first. You need them if the fingerprints on this phone change.")
+    }
     authenticateForLoginOrLinking(
         activity, state, AuthAction.SECURITY_SETTINGS,
         if (enable) "Turn on passkey" else "Turn off passkey",

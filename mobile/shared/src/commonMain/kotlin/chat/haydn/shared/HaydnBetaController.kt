@@ -53,6 +53,8 @@ interface HaydnBetaController {
         keepChatsOnTwoServers: Boolean? = null,
     )
     suspend fun setAppLockEnabled(enabled: Boolean): Result<Unit> = Result.success(Unit)
+    /** For a passkey that the phone destroyed. Only works with the words of this account. */
+    suspend fun turnOffLostPasskey(words: List<String>): Result<Unit> = Result.failure(UnsupportedOperationException())
     suspend fun setPasskeyAuthConfig(
         enabled: Boolean,
         label: String = "",
@@ -84,6 +86,8 @@ interface HaydnBetaController {
 
     // Conversations, small groups & messaging
     suspend fun selectConversation(conversationId: String)
+    /** For a chat that is shown somewhere else than in [setForegroundThread], like a vault. */
+    suspend fun markRead(conversationId: String) = Unit
     /** Audit R7-M19: track whether a thread screen is actually visible in foreground (separate from activeConversationId). */
     fun setForegroundThread(conversationId: String?)
     suspend fun createSmallGroup(title: String, memberConversationIds: List<String>): Result<String>
@@ -142,8 +146,10 @@ interface HaydnBetaController {
     fun attachLocalVideoSink(sink: Any?) = Unit
     fun attachRemoteVideoSink(sink: Any?) = Unit
     suspend fun startCall(conversationId: String, video: Boolean): Result<ActiveCallState>
-    suspend fun answerIncomingCall(withVideo: Boolean): Result<ActiveCallState>
-    suspend fun endActiveCall(reason: String = "hangup")
+    /** Fails if [callIdHex] is over by the time this gets its turn, also when another call rings by then. */
+    suspend fun answerIncomingCall(callIdHex: String, withVideo: Boolean): Result<ActiveCallState>
+    /** Ends [callIdHex] and leaves any other call alone. Without it, ends whatever call there is. */
+    suspend fun endActiveCall(reason: String = "hangup", callIdHex: String? = null)
     fun toggleCallMute()
     fun toggleCallSpeaker()
     fun toggleCallVideo()
@@ -226,7 +232,7 @@ interface HaydnBetaController {
     /** Erases this phone although some servers didn't confirm the deletion. */
     suspend fun eraseThisPhone(): Result<Unit> =
         Result.failure(UnsupportedOperationException("Not supported on this platform"))
-    /** Only while no server has deleted it. */
+    /** Only while no server has deleted it. Asks those again that gave no clear answer, and fails if they don't say. */
     suspend fun keepAccount() = Unit
 
     // Zero-SPOF Multi-Hub Spaces (Quilibrium control plane + federated haydn-space-node hubs)
@@ -234,16 +240,20 @@ interface HaydnBetaController {
     suspend fun setSpaceHubUrls(urls: List<String>): Result<Unit> = Result.success(Unit)
     suspend fun createSpace(name: String, description: String = ""): Result<BetaSpace> =
         Result.failure(UnsupportedOperationException("Not supported on this platform"))
-    suspend fun joinSpace(spaceId: String, inviteCode: String, hubUrl: String? = null): Result<BetaSpace> =
+    /** [backupHubUrls] are only asked when the hub at [hubUrl] doesn't answer. */
+    suspend fun joinSpace(spaceId: String, inviteCode: String, hubUrl: String? = null, backupHubUrls: List<String> = emptyList()): Result<BetaSpace> =
         Result.failure(UnsupportedOperationException("Not supported on this platform"))
-    suspend fun selectSpaceChannel(spaceId: String, channelId: String): Result<Unit> = Result.success(Unit)
+    /** Done as soon as the post is saved. It is among the Space's `waitingPosts` until its hub has it. */
     suspend fun sendSpaceMessage(
         spaceId: String,
         channelId: String,
         body: String,
         replyToEventId: String? = null,
-    ): Result<SpaceMessageInfo> =
+    ): Result<Unit> =
         Result.failure(UnsupportedOperationException("Not supported on this platform"))
+    /** Sends a post again that the hub turned down. */
+    suspend fun retrySpacePost(spaceId: String, eventId: String): Result<Unit> = Result.success(Unit)
+    suspend fun discardSpacePost(spaceId: String, eventId: String): Result<Unit> = Result.success(Unit)
     suspend fun loadOlderSpaceMessages(spaceId: String, channelId: String, beforeSeq: Long, limit: Int = 50): Result<Int> =
         Result.success(0)
     suspend fun editSpaceMessage(spaceId: String, channelId: String, eventId: String, newBody: String): Result<SpaceMessageInfo> =
@@ -299,8 +309,15 @@ interface HaydnBetaController {
     /** For its owner: deletes the Space on all of its hubs. */
     suspend fun deleteSpace(spaceId: String): Result<Unit> =
         Result.failure(UnsupportedOperationException("Not supported on this platform"))
+    /** Only on this phone. For when leaving or deleting failed with [SpaceHubSilentException], and for [HaydnAppState.waitingSpaces]. */
+    suspend fun forgetSpace(spaceId: String): Result<Unit> =
+        Result.failure(UnsupportedOperationException("Not supported on this platform"))
+    /** Asks the server of one of the [HaydnAppState.waitingSpaces] now. */
+    suspend fun retryWaitingSpace(spaceId: String): Result<Unit> =
+        Result.failure(UnsupportedOperationException("Not supported on this platform"))
     /** The user has seen that a Space is gone. */
     suspend fun acknowledgeDeletedSpace(spaceId: String) = Unit
+    suspend fun acknowledgeRequestNotSent() = Unit
     /** For its owner: the hubs a Space is on from now on, the main one first. */
     suspend fun changeSpaceHubs(spaceId: String, hubs: List<String>): Result<Unit> =
         Result.failure(UnsupportedOperationException("Not supported on this platform"))

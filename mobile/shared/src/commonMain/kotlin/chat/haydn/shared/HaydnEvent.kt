@@ -52,20 +52,9 @@ data class HaydnEvent(
                 require(len in 1..MAX_TEXT_BODY_BYTES) { "text body must be 1..$MAX_TEXT_BODY_BYTES bytes" }
                 kind.replyToHex?.let { require(isNonZeroHex32(it)) { "invalid reply_to hex" } }
             }
-            is EventKind.Introduction -> {
-                val len = kind.body.encodeToByteArray().size
-                require(len in 1..HaydnConstants.MAX_INTRO_TEXT_BYTES) {
-                    "introduction must be 1..${HaydnConstants.MAX_INTRO_TEXT_BYTES} bytes"
-                }
-            }
             is EventKind.Reaction -> {
                 require(isNonZeroHex32(kind.targetIdHex))
                 kind.emoji?.let { require(it.isNotEmpty() && it.encodeToByteArray().size <= 32) }
-            }
-            is EventKind.Edit -> {
-                require(isNonZeroHex32(kind.targetIdHex) && kind.revision > 0)
-                val len = kind.newBody.encodeToByteArray().size
-                require(len in 1..MAX_TEXT_BODY_BYTES)
             }
             is EventKind.VoiceNote -> {
                 require(kind.durationMs in 1..MAX_VOICE_NOTE_MS) { "voice note duration out of bounds" }
@@ -91,9 +80,6 @@ data class HaydnEvent(
                 ) { "invalid file card metadata" }
                 kind.objectRef.validate()
             }
-            is EventKind.DeleteForEveryone -> require(isNonZeroHex32(kind.targetIdHex))
-            is EventKind.DeliveryReceipt -> require(isNonZeroHex32(kind.targetIdHex))
-            is EventKind.ReadReceipt -> require(isNonZeroHex32(kind.targetIdHex))
             is EventKind.CallOffer -> {
                 require(isNonZeroHex32(kind.callIdHex))
                 require(kind.sdp.isNotEmpty() && kind.sdp.encodeToByteArray().size <= MAX_TEXT_BODY_BYTES)
@@ -252,10 +238,6 @@ sealed class EventKind {
     ) : EventKind()
 
     @Serializable
-    @SerialName("introduction")
-    data class Introduction(val body: String) : EventKind()
-
-    @Serializable
     @SerialName("reaction")
     data class Reaction(
         @SerialName("target_id") val targetIdHex: String,
@@ -281,26 +263,6 @@ sealed class EventKind {
         @SerialName("size_bytes") val sizeBytes: Long,
         @SerialName("object_ref") val objectRef: EncryptedMediaRef,
     ) : EventKind()
-
-    @Serializable
-    @SerialName("edit")
-    data class Edit(
-        @SerialName("target_id") val targetIdHex: String,
-        val revision: Int,
-        @SerialName("new_body") val newBody: String,
-    ) : EventKind()
-
-    @Serializable
-    @SerialName("delete_for_everyone")
-    data class DeleteForEveryone(@SerialName("target_id") val targetIdHex: String) : EventKind()
-
-    @Serializable
-    @SerialName("delivery_receipt")
-    data class DeliveryReceipt(@SerialName("target_id") val targetIdHex: String) : EventKind()
-
-    @Serializable
-    @SerialName("read_receipt")
-    data class ReadReceipt(@SerialName("target_id") val targetIdHex: String) : EventKind()
 
     @Serializable
     @SerialName("call_offer")

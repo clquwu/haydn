@@ -5,6 +5,9 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.channelFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 
 /*
  * Looking at every chat takes several requests for each. So the app first asks each server one question about all of
@@ -16,8 +19,8 @@ import kotlinx.coroutines.coroutineScope
 internal const val FULL_LOOK_MS = 30_000L
 private const val ASK_AGAIN_MS = 10 * 60_000L
 
-/** The newest marks: [chats] by group ID, and one for the own account from each server. */
-internal class News(val chats: Map<String, ChangeMark>, val account: Map<String, ChangeMark>)
+/** The newest marks: [chats] by group ID, and one for the own account from each server. [silent] servers didn't answer. */
+internal data class News(val chats: Map<String, ChangeMark>, val account: Map<String, ChangeMark>, val silent: Set<String> = emptySet())
 
 /** What is remembered between two rounds. Only touched inside `serializedTx`. */
 internal class ChangeMemory {
@@ -25,18 +28,37 @@ internal class ChangeMemory {
     val names = mutableMapOf<String, ChangeName>()
     /** Servers with an older version, and when they were asked. */
     val cannotTell = mutableMapOf<String, Long>()
+    /** What the last round knew before it looked. Null if it couldn't ask. */
+    var last: News? = null
+        set(value) {
+            changedSince = value != field
+            field = value
+        }
+    /** Whether [last] is something else than in the round before. */
+    var changedSince = true
+        private set
 }
 
 private class Question(val server: String, val relay: HttpRelayClient, val name: ChangeName?, val chats: List<String>)
 
-/** Null when a server can't be reached or can't tell. Then everything has to be looked at. */
+/** Null when no server can be reached or one can't tell. Then everything has to be looked at. */
 internal suspend fun AndroidHaydnBetaController.askWhatChanged(): News? {
     val questions = serializedTx { changeQuestions() } ?: return null
     return try {
-        val answers = coroutineScope { questions.map { async { askEither(it) } }.awaitAll() }
+        val first = askAll(questions)
+        val silent = questions.filter { first[it] == null }
+        if (silent.size == questions.size) return null
+        val down = silent.map { it.server }.toSet()
+        // The second servers of its chats know the same.
+        val instead = questions.filter { it.server !in down }.mapNotNull { other ->
+            val chats = silent.flatMap { it.chats }.filter { bundle.conversationMeta[it]?.secondOperatorUrl == other.server }
+            if (chats.isEmpty()) null else Question(other.server, other.relay, changeMemory.names["${bundle.appState.meAccountIdHex}|${other.server}"], chats)
+        }
+        val second = askAll(instead).values
         News(
-            chats = answers.flatMap { it.chats.entries }.associate { it.key to it.value },
-            account = answers.flatMap { it.account.entries }.associate { it.key to it.value },
+            chats = (first.values + second).flatMap { it?.chats.orEmpty().entries }.associate { it.key to it.value },
+            account = first.values.flatMap { it?.account.orEmpty().entries }.associate { it.key to it.value },
+            silent = down,
         )
     } catch (e: CancellationException) {
         throw e
@@ -63,16 +85,9 @@ private fun AndroidHaydnBetaController.watchedChats(): List<ConversationCryptoMe
     return bundle.conversationMeta.values.filter { it.groupIdHex !in archived }
 }
 
-/** When a server doesn't answer, the second servers of its chats know the same. */
-private suspend fun AndroidHaydnBetaController.askEither(question: Question): News = try {
-    ask(question)
-} catch (e: IOException) {
-    val chats = question.chats.groupBy { bundle.conversationMeta[it]?.secondOperatorUrl.orEmpty() }
-    if (chats.isEmpty() || "" in chats) throw e
-    val answers = chats.map { (second, ids) ->
-        ask(Question(second, relayClientForChat(second), changeMemory.names["${bundle.appState.meAccountIdHex}|$second"], ids))
-    }
-    News(answers.flatMap { it.chats.entries }.associate { it.key to it.value }, emptyMap())
+/** Null for servers that don't answer. */
+private suspend fun AndroidHaydnBetaController.askAll(questions: List<Question>): Map<Question, News?> = coroutineScope {
+    questions.map { async { it to try { ask(it) } catch (_: IOException) { null } } }.awaitAll().toMap()
 }
 
 private suspend fun AndroidHaydnBetaController.ask(question: Question): News {
@@ -105,13 +120,62 @@ private suspend fun AndroidHaydnBetaController.askForName(question: Question): C
 /** The chats to look at now, or null for everything. */
 internal fun AndroidHaydnBetaController.chatsWithNews(news: News): List<String>? {
     val now = PlatformCrypto.nowEpochMillis()
-    val app = bundle.appState
-    if (now - lastFullHousekeepingAtMs !in 0 until FULL_LOOK_MS || app.lastError != null || hasAccountWork(now)) return null
+    return if (now - lastFullHousekeepingAtMs !in 0 until FULL_LOOK_MS) null else chatsWithNews(news, now)
+}
+
+private fun AndroidHaydnBetaController.chatsWithNews(news: News, now: Long): List<String>? {
+    if (bundle.appState.lastError != null || hasAccountWork(now)) return null
     if (news.account.any { (name, mark) -> changeMemory.watch.hasNews(name, mark) }) return null
     return watchedChats().map { it.groupIdHex }.filter { chat ->
         val mark = news.chats[chat]
         mark == null || changeMemory.watch.hasNews(chat, mark) || hasUnsent(chat) || chat in bundle.chatsWithOldName ||
             bundle.conversationMeta[chat]?.let { serversNeedWork(it) } == true
+    }
+}
+
+private class HeldChanges(val server: String, val relay: HttpRelayClient, val names: List<String>, val since: String, val marks: List<Long>)
+
+/**
+ * After [AndroidHaydnBetaController.syncNow]: returns once there is news for another round, or after a minute or so. False when
+ * the servers can't tell or this phone has something left to do, so the next round shouldn't take that long.
+ */
+suspend fun AndroidHaydnBetaController.awaitNews(): Boolean {
+    val questions = serializedTx { changesToHold() } ?: return false
+    return channelFlow {
+        for (question in questions) launch {
+            send(
+                try {
+                    val reply = holdForNews { question.relay.awaitChanges(question.names, question.server, question.since, question.marks, it) }
+                    reply.waits || reply.since != question.since || reply.marks != question.marks
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    false
+                },
+            )
+        }
+    }.first()
+}
+
+private fun AndroidHaydnBetaController.changesToHold(): List<HeldChanges>? {
+    val last = changeMemory.last ?: return null
+    // A linked browser can ask for something at any time.
+    if (bundle.browserLinks.isNotEmpty() || state.value.accountDeletion != null) return null
+    val now = PlatformCrypto.nowEpochMillis()
+    if (last.silent.isEmpty()) {
+        if (chatsWithNews(last, now)?.isEmpty() != true) return null
+    } else {
+        // Something always stays undone then, and is tried again in the next round. Two rounds without anything new have to do.
+        if (changeMemory.changedSince || hasAccountWork(now) || last.chats.keys.any(::hasUnsent)) return null
+    }
+    return changeQuestions()?.filter { it.server !in last.silent }?.takeIf { it.size <= MOST_HELD }?.map { question ->
+        val name = question.name ?: return null
+        // With the chats that it answered for instead of another server.
+        val chats = last.chats.filterValues { it.server == question.server }
+        val marks = listOf(last.account[name.name]) + chats.values
+        // Otherwise it was restarted, or there is a new chat.
+        if (marks.any { it?.since != name.since } || !chats.keys.containsAll(question.chats)) return null
+        HeldChanges(question.server, question.relay, listOf(name.name) + chats.keys, name.since, marks.map { it!!.number })
     }
 }
 
@@ -121,7 +185,17 @@ internal fun AndroidHaydnBetaController.hasUnsent(chat: String): Boolean =
 /** Something about the account or a new chat that this phone itself still has to do. An answer from others is news. */
 private fun AndroidHaydnBetaController.hasAccountWork(nowMs: Long): Boolean =
     hasUnfinishedRequests(nowMs) ||
-        bundle.pendingOutgoingInvites.values.any { !it.submitted || (it.expiresAtMs in 1..nowMs) } ||
+        bundle.pendingOutgoingInvites.values.any { !it.submitted } ||
         bundle.heldInviteRequests.values.any { it.notBeforeSecs <= nowMs / 1000L } ||
-        bundle.pendingOutgoingHandles.values.any { !it.submitted && it.retryAfterMs <= nowMs } ||
+        bundle.pendingOutgoingHandles.values.any { it.isToSend(nowMs) } ||
         bundle.appState.activeDeviceLinkSession != null
+
+private const val SEND_REQUEST_FOR_MS = 30L * 86_400_000L
+private val REQUEST_ID = Regex("^[0-9a-f]{64}$")
+
+/** A server keeps a request by username for 30 days, so after that there is no use in sending it. */
+internal fun PendingOutgoingHandleRequest.isToSend(nowMs: Long): Boolean =
+    !submitted && nowMs >= retryAfterMs && nowMs - createdAtMs <= SEND_REQUEST_FOR_MS && introProofJson.isNotBlank() && REQUEST_ID.matches(requestId)
+
+/** Its username isn't there right now. It may come back, but nobody has to ask all the time. */
+internal fun PendingOutgoingHandleRequest.triedInVain(nowMs: Long) = copy(retryAfterMs = nowMs + 6L * 3_600_000L)

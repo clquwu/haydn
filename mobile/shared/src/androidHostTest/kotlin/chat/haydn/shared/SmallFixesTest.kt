@@ -5,15 +5,20 @@ import java.net.DatagramSocket
 import java.net.HttpURLConnection
 import java.net.InetAddress
 import java.net.URL
+import java.util.Collections
 import java.util.Locale
 import java.util.TimeZone
 import kotlin.concurrent.thread
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
 
 class UsernameRequestTest {
@@ -60,6 +65,23 @@ class TurnCheckTest {
         for (other in listOf("turn:turn.example:3478?transport=tcp", "turns:turn.example:5349?transport=tcp", "stun:turn.example", "turn:turn.example:0")) {
             assertNull(turnUdpAddress(other), other)
         }
+    }
+
+    @Test
+    fun asManyServersAreAskedAtOnceAsAreNeeded() = runBlocking {
+        val asked = Collections.synchronizedList(mutableListOf<String>())
+        val both = CompletableDeferred<Unit>()
+        val answers = withTimeout(5_000) {
+            firstAnswers(listOf("a", "b", "c", "d"), needed = 2) { server ->
+                asked += server
+                // The first two only answer once both were asked.
+                if (server == "b") both.complete(Unit)
+                both.await()
+                server.takeIf { it != "a" }
+            }
+        }
+        assertEquals(listOf("b", "c"), answers)
+        assertEquals(listOf("a", "b", "c"), asked, "not more than needed")
     }
 
     @Test
@@ -127,6 +149,25 @@ class HangUpWatchTest {
         assertTrue(watch.hungUp("one", "me", listOf(answer("a", 101))))
         assertFalse(watch.hungUp("two", "me", listOf(answer("a", 101))))
         assertTrue(watch.hungUp("two", "me", listOf(answer("a", 102))))
+    }
+}
+
+class FirstKeysTest {
+    private val real = SealedServerKeys(ByteArray(32) { 1 }, ByteArray(32) { 2 })
+    private val madeUp = SealedServerKeys(ByteArray(32) { 3 }, ByteArray(32) { 4 })
+    private fun keys(vararg named: SealedServerKeys, trustsOne: Boolean = false, itself: (() -> SealedServerKeys?)? = null) =
+        firstKeys("https://new.example", named.toList(), trustsOne, itself)
+
+    @Test
+    fun oneServerAloneIsNotBelieved() {
+        assertNull(keys(madeUp))
+        assertNull(keys(madeUp, itself = { null }))
+        assertFailsWith<ServerKeyChangedException> { keys(madeUp, itself = { real }) }
+        assertFailsWith<ServerKeyChangedException> { keys(madeUp, real) }
+        assertSame(real, keys(real, itself = { real }))
+        assertSame(real, keys(itself = { real }))
+        assertSame(real, keys(real, real, itself = { error("not needed") }))
+        assertSame(real, keys(real, trustsOne = true))
     }
 }
 

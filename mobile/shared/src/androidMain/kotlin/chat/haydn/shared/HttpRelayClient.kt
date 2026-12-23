@@ -1,7 +1,11 @@
 package chat.haydn.shared
 
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import org.json.JSONArray
 import org.json.JSONObject
@@ -11,6 +15,7 @@ import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.InetSocketAddress
 import java.net.Proxy
+import java.net.SocketTimeoutException
 import java.net.URL
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
@@ -144,17 +149,31 @@ class HttpRelayClient(
     }
 
     /** When something last happened on each of [channels]. */
-    suspend fun checkWake(channels: List<String>, relayUrl: String): WakeReport = withContext(Dispatchers.IO) {
-        val body = org.json.JSONObject().put("channels", org.json.JSONArray(channels))
-        val reply = postBytes("${relayUrl.trimEnd('/')}/v1/wake/check", body.toString().toByteArray(), "application/json")
-        json.decodeFromString<WakeReport>(reply.toString(Charsets.UTF_8))
+    suspend fun checkWake(channels: List<String>, relayUrl: String): WakeReport =
+        withContext(Dispatchers.IO) { checkWake(WakeQuestion(channels), relayUrl, null) }
+
+    /** The same, once something is newer than [since], or after [seconds]. Without [since] the answer comes at once. */
+    internal suspend fun awaitWake(channels: List<String>, relayUrl: String, since: Long?, seconds: Int): WakeReport =
+        hold(if (since == null) 0 else seconds) { checkWake(WakeQuestion(channels, since, seconds), relayUrl, it) }
+
+    private fun checkWake(question: WakeQuestion, relayUrl: String, held: HeldQuestion?): WakeReport {
+        val url = "${relayUrl.trimEnd('/')}/v1/wake/check"
+        val reply = postBytes(url, json.encodeToString(question).toByteArray(), "application/json", held = held)
+        return json.decodeFromString<WakeReport>(reply.toString(Charsets.UTF_8))
     }
 
     /** Marks for all [names] at once. See [ChangeReply]. */
-    suspend fun askWhatChanged(names: List<String>, relayUrl: String): ChangeReply = withContext(Dispatchers.IO) {
-        val body = org.json.JSONObject().put("names", org.json.JSONArray(names))
-        val reply = postBytes("${relayUrl.trimEnd('/')}/v1/changes", body.toString().toByteArray(), "application/json")
-        json.decodeFromString<ChangeReply>(reply.toString(Charsets.UTF_8))
+    suspend fun askWhatChanged(names: List<String>, relayUrl: String): ChangeReply =
+        withContext(Dispatchers.IO) { askWhatChanged(ChangeQuestion(names), relayUrl, null) }
+
+    /** The same, once the answer differs from an earlier one with [since] and [marks], or after [seconds]. */
+    internal suspend fun awaitChanges(names: List<String>, relayUrl: String, since: String, marks: List<Long>, seconds: Int): ChangeReply =
+        hold(seconds) { askWhatChanged(ChangeQuestion(names, since, marks, seconds), relayUrl, it) }
+
+    private fun askWhatChanged(question: ChangeQuestion, relayUrl: String, held: HeldQuestion?): ChangeReply {
+        val url = "${relayUrl.trimEnd('/')}/v1/changes"
+        val reply = postBytes(url, json.encodeToString(question).toByteArray(), "application/json", held = held)
+        return json.decodeFromString<ChangeReply>(reply.toString(Charsets.UTF_8))
     }
 
     /** The name for one's own account in [askWhatChanged]. Null from a server that is too old to know. */
@@ -1506,29 +1525,23 @@ class HttpRelayClient(
     override suspend fun fetchAllTurnCredentials(proofForOp: OperatorProofSigner): List<TurnCredentials> =
         withContext(Dispatchers.IO) {
             val now = System.currentTimeMillis()
-            val results = mutableListOf<TurnCredentials>()
-            for (base in failoverPool.orderedFor(OperatorCapability.TURN, now)) {
-                if (results.size == SERVERS_PER_CALL) break
+            val signing = Any()
+            val results = firstAnswers(failoverPool.orderedFor(OperatorCapability.TURN, now), SERVERS_PER_CALL) { base ->
                 // The relay issues only a few credentials per account in each lifetime, so reuse one
                 // across calls while at least half of its lifetime is left.
                 val held = cachedTurn[base]?.takeIf { (_, reuseUntil) -> now < reuseUntil }?.first
-                if (held != null) {
-                    results += held
-                    continue
-                }
+                if (held != null) return@firstAnswers held
                 runCatching {
-                    val (code, body) = getRaw(
-                        "$base/v1/turn/credentials",
-                        MAX_JSON_BYTES,
-                        extraHeaders = proofHeaderFor(base, proofForOp),
-                    )
+                    // Signing uses the account, which only one thread at a time may.
+                    val proof = synchronized(signing) { proofHeaderFor(base, proofForOp) }
+                    val (code, body) = getRaw("$base/v1/turn/credentials", MAX_JSON_BYTES, extraHeaders = proof)
                     when (code) {
                         200 -> {
                             val creds = json.decodeFromString<TurnCredentials>(body.toString(Charsets.UTF_8))
                             if (creds.urls.isNotEmpty()) {
                                 failoverPool.recordSuccess(base, OperatorCapability.TURN)
                                 cachedTurn[base] = creds to now + creds.ttlSeconds * 1000 / 2
-                                results += creds
+                                return@firstAnswers creds
                             }
                         }
                         503 -> failoverPool.recordFailure(base, OperatorCapability.TURN, now)
@@ -1536,6 +1549,7 @@ class HttpRelayClient(
                 }.onFailure {
                     failoverPool.recordFailure(base, OperatorCapability.TURN, now)
                 }
+                null
             }
             withoutNeedlessTcp(results)
         }
@@ -2116,8 +2130,9 @@ class HttpRelayClient(
         readTimeoutMs: Int = 12_000,
         maxResp: Int = MAX_JSON_BYTES,
         extraHeaders: Map<String, String> = emptyMap(),
+        held: HeldQuestion? = null,
     ): ByteArray {
-        val (code, resp) = sendRaw("POST", url, body, contentType, readTimeoutMs, maxResp, extraHeaders)
+        val (code, resp) = sendRaw("POST", url, body, contentType, held?.readTimeoutMs ?: readTimeoutMs, maxResp, extraHeaders, held)
         if (code == 503) throw SubsystemUnavailableException(code)
         if (code !in 200..299) {
             throw IOException("POST ${safeHostLabel(url)} -> HTTP $code")
@@ -2133,6 +2148,7 @@ class HttpRelayClient(
         readTimeoutMs: Int = 10_000,
         maxResp: Int = MAX_JSON_BYTES,
         extraHeaders: Map<String, String> = emptyMap(),
+        held: HeldQuestion? = null,
     ): Pair<Int, ByteArray> {
         val gateways = OhttpRoutingPolicy.resolveGatewaysForTarget(
             targetUrl = url,
@@ -2141,9 +2157,9 @@ class HttpRelayClient(
             autoTwoHopEnabled = autoTwoHopOhttp,
         )
         if (gateways.isNotEmpty()) {
-            return sendSealed(gateways, method, url, body, contentType, readTimeoutFor(url, readTimeoutMs), maxResp, extraHeaders)
+            return sendSealed(gateways, method, url, body, contentType, readTimeoutFor(url, readTimeoutMs), maxResp, extraHeaders, held = held)
         }
-        return sendRawDirect(method, url, body, contentType, readTimeoutFor(url, readTimeoutMs), maxResp, extraHeaders)
+        return sendRawDirect(method, url, body, contentType, readTimeoutFor(url, readTimeoutMs), maxResp, extraHeaders, held)
     }
 
     private fun sendRawDirect(
@@ -2154,11 +2170,12 @@ class HttpRelayClient(
         readTimeoutMs: Int = 10_000,
         maxResp: Int = MAX_JSON_BYTES,
         extraHeaders: Map<String, String> = emptyMap(),
+        held: HeldQuestion? = null,
     ): Pair<Int, ByteArray> {
         val server = OhttpRoutingPolicy.normalizeOrigin(url)
         requireNoOutage(server)
-        // Sending something large says little about whether the server is up.
-        val quick = !isFile(url) && (body?.size ?: 0) < 64 * 1024
+        // Sending something large says little about whether the server is up, and neither does an answer that may take long.
+        val quick = held == null && !isFile(url) && (body?.size ?: 0) < 64 * 1024
         val conn = openDirectConnection(url).apply {
             requestMethod = method
             connectTimeout = outages.timeoutMs(server, connectTimeoutFor(url))
@@ -2183,18 +2200,22 @@ class HttpRelayClient(
             }, UNDISTURBED_UPLOAD_MS, 250L, TimeUnit.MILLISECONDS)
         }
         return try {
+            held?.started(conn)
             if (body != null) {
                 conn.outputStream.use { it.write(body) }
             }
+            held?.sent()
             val code = conn.responseCode
             outages.answered(server, System.currentTimeMillis())
             val stream = if (code in 200..299) conn.inputStream else conn.errorStream
             val resp = stream?.use { readBounded(it, maxResp) } ?: ByteArray(0)
+            held?.answered()
             code to resp
         } catch (t: Throwable) {
             runCatching { conn.disconnect() }
             if (gaveWay.get()) throw GaveWayException()
-            if (t is IOException && quick) outages.failed(server, sentAtMs, System.currentTimeMillis())
+            if (held?.arrived == true && t is SocketTimeoutException) throw NoAnswerException()
+            if (t is IOException && (quick || held?.arrived == false)) outages.failed(server, sentAtMs, System.currentTimeMillis())
             throw t
         } finally {
             watch?.cancel(false)
@@ -2211,6 +2232,7 @@ class HttpRelayClient(
         maxResp: Int,
         extraHeaders: Map<String, String>,
         onBackupRevision: (Long) -> Unit = {},
+        held: HeldQuestion? = null,
     ): Pair<Int, ByteArray> {
         val target = OhttpRoutingPolicy.normalizeOrigin(targetUrl)
         requireNoOutage(target)
@@ -2236,7 +2258,8 @@ class HttpRelayClient(
                         contentType = SEALED_TYPE,
                         readTimeoutMs = readTimeoutMs + 5_000,
                         maxResp = maxResp + SealedRequest.OVERHEAD_BYTES,
-                        extraHeaders = mapOf(FORWARD_TO to target),
+                        extraHeaders = mapOf(FORWARD_TO to target) + listOfNotNull(held?.let { WAIT_HEADER to "${HoldTimes.MOST_SECONDS}" }),
+                        held = held,
                     )
                     answered = true
                     if (code == 200) {
@@ -2246,7 +2269,7 @@ class HttpRelayClient(
                         opened.backupRevision.takeIf { it > 0L }?.let(onBackupRevision)
                         return opened.status to opened.body
                     }
-                    if (code == 502 || code == 504) outages.failed(target, sentAtMs, System.currentTimeMillis())
+                    if (held == null && (code == 502 || code == 504)) outages.failed(target, sentAtMs, System.currentTimeMillis())
                     if (code != 421) throw IOException("The request was not passed on (HTTP $code)")
                     keyring.forgetCurrent(target)
                 }
@@ -2254,6 +2277,8 @@ class HttpRelayClient(
             } catch (e: GaveWayException) {
                 throw e
             } catch (e: IOException) {
+                // Through another server it could take as long again.
+                if (e is NoAnswerException) throw e
                 if (error !is ServerKeyChangedException) error = e
             }
         }
@@ -2261,27 +2286,35 @@ class HttpRelayClient(
         throw error ?: IOException("No server can pass the request on.")
     }
 
-    /** The keys of [target], asked through [forwarder]. The first time, every forwarder must name the same identity. */
+    /** The keys of [target], asked through [forwarder] if this phone already knows which identity belongs to it. */
     private fun keysOf(target: String, forwarder: String, forwarders: List<String>): SealedServerKeys {
         keyring.get(target)?.let { return it }
-        val asked = if (keyring.identityOf(target) == null) listOf(forwarder) + (forwarders - forwarder) else listOf(forwarder)
-        var error: IOException? = null
-        val answers = asked.mapNotNull {
-            try {
-                askForKeys(it, target)
-            } catch (e: IOException) {
-                error = e
-                null
-            }
-        }
-        val keys = answers.firstOrNull() ?: throw error ?: IOException("The server's keys are not available.")
-        if (answers.any { !it.identity.contentEquals(keys.identity) }) throw ServerKeyChangedException(target)
+        val keys = if (keyring.identityOf(target) != null) askForKeys(forwarder, target) else firstKeysOf(target, forwarders)
         keyring.remember(target, keys)
         return keys
     }
 
-    private fun askForKeys(forwarder: String, target: String): SealedServerKeys {
-        val (code, body) = getRawDirect("$forwarder/v1/forward/key", 4096, mapOf(FORWARD_TO to target))
+    /**
+     * One forwarder alone could name its own key, and then read everything. So two have to agree, or one of the user's own
+     * servers is asked itself, once. That request says nothing about the account, and TLS shows that it is that server.
+     */
+    private fun firstKeysOf(target: String, forwarders: List<String>): SealedServerKeys {
+        var error: IOException? = null
+        fun ask(servers: List<String>): List<SealedServerKeys> = runBlocking {
+            servers.map { async(Dispatchers.IO) { runCatching { askForKeys(it, target) } } }.awaitAll()
+        }.mapNotNull { result -> result.getOrElse { error = it as? IOException ?: throw it; null } }
+
+        val isOwn = target in routingUrls.map(OhttpRoutingPolicy::normalizeOrigin)
+        // The user chose this one gateway for everything, and nothing may go around it.
+        val trustsOne = ohttpGatewayUrl.isNotBlank()
+        return firstKeys(target, ask(forwarders), trustsOne, if (isOwn && !trustsOne) ({ ask(listOf(target)).firstOrNull() }) else null)
+            ?: throw error ?: IOException("Too few servers could name the keys of ${safeHostLabel(target)}.")
+    }
+
+    /** [from] passes the question on, unless it is [target] itself. */
+    private fun askForKeys(from: String, target: String): SealedServerKeys {
+        val (code, body) = if (from == target) getRawDirect("$target/v1/sealed/key", 8 * 1024)
+            else getRawDirect("$from/v1/forward/key", 8 * 1024, mapOf(FORWARD_TO to target))
         if (code != 200) throw IOException("The server's keys are not available (HTTP $code)")
         return try {
             val reply = JSONObject(body.decodeToString())

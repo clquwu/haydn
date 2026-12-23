@@ -563,7 +563,7 @@ internal class SpaceVoiceController(
     private suspend fun leaveLocked() {
         sessionGen.incrementAndGet()
         activeCallId = ""
-        // At once: closing the connection below can take seconds.
+        // At once: the connection below can still be busy with a request to the hub.
         teardownMeshMedia()
         sawSelfInRoom = false
         latestRoomSpeakers = emptySet()

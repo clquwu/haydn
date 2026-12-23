@@ -8,6 +8,9 @@ internal fun AndroidHaydnBetaController.disappearingDeadline(conversationId: Str
         bundle.appState.conversations.firstOrNull { it.id == conversationId }?.disappearingSeconds ?: 0,
     )
 
+/** A phone's clock never goes beyond this, the year 2100. */
+private const val LAST_CLOCK_MS = 4_102_444_800_000L
+
 /** Tells everyone in the chat about the new timer, then uses it for messages sent from now on. */
 internal suspend fun AndroidHaydnBetaController.setDisappearingTimerLocked(
     conversationId: String,
@@ -17,16 +20,15 @@ internal suspend fun AndroidHaydnBetaController.setDisappearingTimerLocked(
     val chat = bundle.appState.conversations.firstOrNull { it.id == conversationId }
         ?: return Result.failure(IllegalStateException("Chat not found."))
     if (chat.disappearingSeconds == seconds) return Result.success(Unit)
-    // Two people can change the timer at once. The later change wins on every phone, so never go back in time.
-    val setAtMs = maxOf(PlatformCrypto.nowEpochMillis(), chat.disappearingSetAtMs + 1)
+    val nowMs = PlatformCrypto.nowEpochMillis()
     val event = HaydnEvent(
         eventIdHex = PlatformCrypto.randomBytes(16).toHexLower(),
-        createdAtMs = setAtMs,
+        createdAtMs = chat.nextTimerAtMs(nowMs),
         kind = EventKind.DisappearingTimer(seconds),
     )
-    val notice = timerNotice(event.eventIdHex, who = null, seconds = seconds, atMs = setAtMs)
+    val notice = timerNotice(event.eventIdHex, who = null, seconds = seconds, atMs = nowMs)
     // Saved together with the event. Otherwise the others could hear of a timer that this phone doesn't use.
-    val set = { b: PersistedBetaBundle -> b.withTimer(conversationId, seconds, setAtMs, event.eventIdHex) }
+    val set = { b: PersistedBetaBundle -> b.withTimer(conversationId, event) }
     return if (conversationId in bundle.smallGroups) {
         sendGroupInnerEvent(conversationId, event, alongside = set, localPreviewMessage = { notice.copy(delivery = it) })
     } else {
@@ -47,14 +49,25 @@ internal fun AndroidHaydnBetaController.timerNotice(eventIdHex: String, who: Str
         isNotice = true,
     )
 
-/** Applies a timer change, unless there already is a later one. Of two at the same moment, every phone picks the same. */
-internal fun BetaConversation.withTimer(seconds: Int, setAtMs: Long, eventIdHex: String): BetaConversation =
-    if (compareValuesBy(setAtMs to eventIdHex, disappearingSetAtMs to disappearingSetBy, { it.first }, { it.second }) < 0) this
-    else copy(disappearingSeconds = seconds, disappearingSetAtMs = setAtMs, disappearingSetBy = eventIdHex)
+/** The time that a new change says. It comes after the last one, also when that is from a phone whose clock is ahead. */
+internal fun BetaConversation.nextTimerAtMs(nowMs: Long): Long = maxOf(nowMs, disappearingSetAtMs + 1)
 
-internal fun PersistedBetaBundle.withTimer(conversationId: String, seconds: Int, setAtMs: Long, eventIdHex: String) = copy(
+/**
+ * Applies a timer change, unless there already is a later one. Of two at the same moment, every phone picks the same.
+ * They compare the times as they were sent, however wrong those are, because each phone has to see the same numbers.
+ */
+internal fun BetaConversation.withTimer(change: HaydnEvent): BetaConversation {
+    val timer = change.kind as? EventKind.DisappearingTimer ?: return this
+    // Nobody can use up the numbers, so there is always room for the next change.
+    val setAtMs = minOf(change.createdAtMs, maxOf(disappearingSetAtMs, LAST_CLOCK_MS) + 1_000)
+    val isOlder = setAtMs < disappearingSetAtMs || (setAtMs == disappearingSetAtMs && change.eventIdHex < disappearingSetBy)
+    return if (isOlder) this
+    else copy(disappearingSeconds = timer.seconds, disappearingSetAtMs = setAtMs, disappearingSetBy = change.eventIdHex)
+}
+
+internal fun PersistedBetaBundle.withTimer(conversationId: String, change: HaydnEvent) = copy(
     appState = appState.copy(
-        conversations = appState.conversations.map { if (it.id == conversationId) it.withTimer(seconds, setAtMs, eventIdHex) else it },
+        conversations = appState.conversations.map { if (it.id == conversationId) it.withTimer(change) else it },
     ),
 )
 
@@ -67,7 +80,9 @@ internal suspend fun AndroidHaydnBetaController.purgeExpiredMessagesLocked(nowMs
     purgeQueuedGroupEvents(nowMs)
     val drafts = bundle.outboxDrafts.withoutExpiredText(nowMs)
     if (drafts != bundle.outboxDrafts) commitBundle(bundle.copy(outboxDrafts = drafts))
-    val (history, expiredInPages) = expireHistoryPages(bundle.localHistory, nowMs, stateStore::readHistoryPage, stateStore::writeHistoryPage)
+    val (history, expiredInPages) = expireHistoryPages(bundle.localHistory, nowMs, stateStore::readHistoryPage, stateStore::writeHistoryPage) { old, new ->
+        if (old in loadedHistoryPages) loadedHistoryPages += new
+    }
     val expiredByChat = bundle.appState.conversations.mapNotNull { chat ->
         val ids = (chat.messages + hydratedOlderMessages[chat.id].orEmpty())
             .filter { it.isExpired(nowMs) }.map { it.eventIdHex }.toSet() + expiredInPages[chat.id].orEmpty()

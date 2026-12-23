@@ -2,7 +2,7 @@ import { spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { APP, expect, test, type Phone } from './support/phones';
-import { adb, fill, openChannel, openTab, send, servers, text } from './support/haydn';
+import { adb, fill, joinSpace, openActions, openChannel, openChat, openTab, send, servers, text } from './support/haydn';
 
 // Needs Alice and Bob from 1-chat.test.ts and the Space from 4-groups-spaces.test.ts. Makes Spaces of its own.
 const FIRST = 'http://10.0.2.2:8788';
@@ -43,12 +43,12 @@ async function confirm(phone: Phone, label: string, lastRow = false) {
   await text(phone, label).last().tap();
 }
 
-async function createSpace(phone: Phone, name: string) {
+async function createSpace(phone: Phone, name: string, hub = FIRST) {
   await openTab(phone, 'Spaces');
   await text(phone, 'Add').first().tap();
   await text(phone, 'Create Space').first().tap();
   await fill(phone.screen.getByRole('textfield').first(), name);
-  await fill(phone.screen.getByRole('textfield').last(), FIRST);
+  await fill(phone.screen.getByRole('textfield').last(), hub);
   await phone.screen.keyboard.hide();
   await text(phone, 'Create Space').last().tap();
   await text(phone, 'Invite').first().tap();
@@ -146,4 +146,47 @@ test('a hub that is away deletes the Space once it is back', async ({ phones: { 
   await alice.launchApp(APP);
   await expect(alice.screen.getByLabel('New chat').or(text(alice, 'Spaces')).first()).toBeVisible();
   await expect.poll(() => existsSync(folder('space2', second.id)), { timeout: 100_000 }).toBe(false);
+});
+
+test('a Space whose server is gone holds up no chats and can be removed', async ({ phones: { alice, bob } }) => {
+  test.setTimeout(260_000);
+  const name = `Lost ${tag}`;
+  const lost = await createSpace(alice, name, SECOND);
+  await openTab(bob, 'Spaces');
+  await joinSpace(bob, name, `haydn://space/${lost.id}?code=${lost.code}&hub=${encodeURIComponent(SECOND)}`);
+  await openChannel(alice, 'general');
+  await openChannel(bob, 'general');
+  await send(alice, `Last words ${tag}`);
+  await expect(text(bob, `Last words ${tag}`)).toBeVisible({ timeout: 30_000 });
+  await openTab(alice, 'Chats');
+  await openChat(alice, 'Bob');
+
+  servers('pause', 'space2');
+  await openActions(bob, `Last words ${tag}`);
+  await text(bob, '👍').tap();
+  await openTab(bob, 'Chats');
+  await openChat(bob, 'Alice');
+  await send(bob, `Not held up ${tag}`);
+  await expect(text(alice, `Not held up ${tag}`)).toBeVisible({ timeout: 8_000 });
+
+  await openTab(bob, 'Spaces');
+  await bob.screen.getByLabel('Space info and members').first().tap();
+  await confirm(bob, 'Leave Space');
+  await expect(text(bob, /The server didn’t confirm it/)).toBeVisible({ timeout: 60_000 });
+  await confirm(bob, 'Remove from this phone');
+  await expect(text(bob, name)).not.toBeVisible();
+  adb(bob, 'shell', 'am', 'force-stop', APP);
+  servers('resume', 'space2');
+  await bob.launchApp(APP);
+  await openTab(bob, 'Spaces');
+  // Long enough to ask the servers, one of which still has him as a member.
+  await new Promise((done) => setTimeout(done, 25_000));
+  await expect(text(bob, name)).not.toBeVisible();
+
+  // The tests after this one expect both phones in the same Space.
+  await openTab(alice, 'Spaces');
+  await alice.screen.getByLabel('Space info and members').first().tap();
+  await confirm(alice, 'Delete Space');
+  await text(alice, 'OK').tap();
+  await expect(text(alice, name)).not.toBeVisible();
 });

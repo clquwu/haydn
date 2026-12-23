@@ -45,12 +45,11 @@ internal fun AndroidHaydnBetaController.addIncomingMessage(conversationId: Strin
 /** Ends the current call if [end] is about it, and returns how it stood. An end for any other call changes nothing. */
 internal fun AndroidHaydnBetaController.endCallFromPeer(end: EventKind.CallEnd): ActiveCallState? {
     val current = synchronized(callSm) {
-        val current = callSm.state.takeIf { it.callIdHex == end.callIdHex && it.phase != CallPhase.IDLE } ?: return null
-        callSm.endCall(end.reason)
+        val current = callSm.endOnly(end.callIdHex, end.reason) ?: return null
         _activeCall.value = callSm.resetToIdle()
         current
     }
     groupCall.endCall()
-    webRtcEngine.endSession()
+    webRtcEngine.endSession(end.callIdHex)
     return current
 }

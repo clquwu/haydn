@@ -320,15 +320,10 @@ class HaydnComprehensiveUnitTest {
         )
         val kinds = listOf(
             EventKind.Text("Hello", replyToHex = "1".repeat(32)),
-            EventKind.Introduction("Hi there!"),
             EventKind.Reaction("2".repeat(32), "❤️"),
             EventKind.Reaction("2".repeat(32), null),
-            EventKind.Edit(targetIdHex = "2".repeat(32), revision = 2, newBody = "Updated text"),
             EventKind.VoiceNote(durationMs = 3_500, waveform = listOf(10, 40, 80), objectRef = validMedia, caption = "caption"),
             EventKind.FileCard("report.pdf", "application/pdf", 12_345L, validMedia),
-            EventKind.DeleteForEveryone("3".repeat(32)),
-            EventKind.DeliveryReceipt("3".repeat(32)),
-            EventKind.ReadReceipt("3".repeat(32)),
             EventKind.CallOffer("4".repeat(32), video = true, relayOnly = true, sdp = "v=0"),
             EventKind.CallAnswer("4".repeat(32), video = false, relayOnly = true, sdp = "v=0"),
             EventKind.CallIce(callIdHex = "4".repeat(32), candidate = "candidate:1 typ relay", sdpMlineIndex = 0, sdpMid = "0"),

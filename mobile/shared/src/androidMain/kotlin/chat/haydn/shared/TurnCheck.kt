@@ -19,6 +19,18 @@ internal const val SERVERS_PER_CALL = 2
 private const val TRIES = 2
 private const val ANSWER_MS = 400
 
+/** Up to [needed] answers in the order of [servers]. Asks only as many at once as are still missing. */
+internal suspend fun <T : Any> firstAnswers(servers: List<String>, needed: Int, ask: suspend (String) -> T?): List<T> {
+    val answers = mutableListOf<T>()
+    var next = 0
+    while (answers.size < needed && next < servers.size) {
+        val asked = servers.drop(next).take(needed - answers.size)
+        next += asked.size
+        answers += coroutineScope { asked.map { async { ask(it) } }.awaitAll() }.filterNotNull()
+    }
+    return answers
+}
+
 internal suspend fun withoutNeedlessTcp(servers: List<TurnCredentials>): List<TurnCredentials> = withContext(Dispatchers.IO) {
     coroutineScope {
         servers.map { server ->

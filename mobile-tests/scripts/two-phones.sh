@@ -32,15 +32,19 @@ third=haydn_c
 third_port=5574
 mkdir -p "$run"
 
+# After a restart of the computer, the number can belong to another program.
+is_running() { # name; ours, and not one with the same number
+    local what="$run/$1-data"
+    case "$1" in turn) what="$run/turnserver.pid" ;; haydn_*) what="-avd $1 " ;; esac
+    case "$(ps -p "$(cat "$run/$1.pid" 2>/dev/null || echo 0)" -o command= 2>/dev/null)" in *"$what"*) return 0 ;; esac
+    return 1
+}
+
 stop_pid() { # name
     local file="$run/$1.pid"
     [ -f "$file" ] || return 0
     local pid; pid="$(cat "$file")"
-    # After a restart of the computer, the number can belong to another program.
-    case "$(ps -p "$pid" -o command= 2>/dev/null)" in
-        *haydn*|*turnserver*) ;;
-        *) rm -f "$file"; return 0 ;;
-    esac
+    is_running "$1" || { rm -f "$file"; return 0; }
     kill "$pid" 2>/dev/null || true
     # A paused one can't stop before it goes on.
     kill -CONT "$pid" 2>/dev/null || true
@@ -54,13 +58,13 @@ stop_pid() { # name
 
 start_servers() { # [keep]
     stop_pid relay; stop_pid relay2; stop_pid space; stop_pid space2; stop_pid turn
-    # Only the data this script created.
-    [ "${1:-}" = keep ] || rm -rf "$run/relay-data" "$run/relay2-data" "$run/space-data" "$run/space2-data"
     for port in 8787 8788 8789 8791; do
         if lsof -nP -iTCP:$port -sTCP:LISTEN >/dev/null 2>&1; then
             echo "Port $port is already in use by another program. Stop it first." >&2; exit 1
         fi
     done
+    # Only the data this script created.
+    [ "${1:-}" = keep ] || rm -rf "$run/relay-data" "$run/relay2-data" "$run/space-data" "$run/space2-data"
     # Calls hide IP addresses by default, so they need a TURN server. It only listens on this machine.
     if command -v turnserver >/dev/null; then
         export HAYDN_TURN_SECRET=local-test-only HAYDN_TURN_URLS="turn:10.0.2.2:3478?transport=udp" \
@@ -91,6 +95,14 @@ start_hub() { # name port
         --data-dir "$run/$1-data" --operator "Haydn-Test-$1" >"$run/$1.log" 2>&1 & echo $! >"$run/$1.pid"
 }
 
+is_ours() { # port; another emulator may use it, and it must not lose its data or settings
+    local want="$third" found
+    for i in 0 1; do [ "${ports[$i]}" != "$1" ] || want="${names[$i]}"; done
+    found="$("$adb" -s "emulator-$1" emu avd name 2>/dev/null | head -1 | tr -d '\r')"
+    [ "$found" = "$want" ] && return 0
+    echo "The emulator on port $1 is ${found:-unknown}, not $want. Close it first." >&2; return 1
+}
+
 boot() { # name port
     if [ "$("$adb" -s "emulator-$2" get-state 2>/dev/null || true)" != device ]; then
         if [ ! -d "$HOME/.android/avd/$1.avd" ]; then
@@ -108,6 +120,7 @@ boot() { # name port
 
 prepare() { # port
     local s="emulator-$1"
+    is_ours "$1" || return 1
     # Haydn needs a screen lock for unlock, restore and device linking.
     if ! "$adb" -s "$s" shell locksettings verify --old "$pin" >/dev/null 2>&1; then
         "$adb" -s "$s" shell locksettings set-pin "$pin" >/dev/null
@@ -121,7 +134,8 @@ prepare() { # port
 
 reset_app() { # port
     local s="emulator-$1"
-    "$adb" -s "$s" reverse --remove-all
+    is_ours "$1" || return 1
+
     "$adb" -s "$s" shell pm clear "$app" >/dev/null
     for p in POST_NOTIFICATIONS RECORD_AUDIO CAMERA; do
         "$adb" -s "$s" shell pm grant "$app" "android.permission.$p"
@@ -130,7 +144,12 @@ reset_app() { # port
     unlock "$s"
 }
 
-locked() { "$adb" -s "$1" shell dumpsys window | grep -qE "(isKeyguardShowing|KeyguardShowing|mShowingLockscreen|isStatusBarKeyguard)=true|mCurrentFocus=.*(NotificationShade|Bouncer)"; }
+locked() { # serial; also when the phone doesn't answer
+    local windows
+    # All of it first: when grep stops reading early, adb fails, and with pipefail a locked phone would count as unlocked.
+    windows="$("$adb" -s "$1" shell dumpsys window)" && [ -n "$windows" ] || return 0
+    grep -qE "(isKeyguardShowing|KeyguardShowing|mShowingLockscreen|isStatusBarKeyguard)=true|mCurrentFocus=.*(NotificationShade|Bouncer)" <<<"$windows"
+}
 
 unlock() { # serial
     for _ in 1 2 3 4 5; do
@@ -140,6 +159,7 @@ unlock() { # serial
         "$adb" -s "$1" shell input text "$pin"; "$adb" -s "$1" shell input keyevent KEYCODE_ENTER
         sleep 2
     done
+    locked "$1" || return 0
     echo "$1 is still locked" >&2; return 1
 }
 
@@ -157,11 +177,12 @@ reset_apps() {
 
 case "${1:-}" in
     up) both boot; start_servers; both prepare; "$adb" devices ;;
-    boot) both boot; for p in "${ports[@]}"; do unlock "emulator-$p"; done ;;
+    boot) both boot; for p in "${ports[@]}"; do is_ours "$p"; unlock "emulator-$p"; done ;;
     servers) start_servers keep ;;
     stop) case "${2:-}" in relay|relay2|space|space2) stop_pid "$2" ;; *) echo "Stop which server?" >&2; exit 2 ;; esac ;;
     pause|resume)
         case "${2:-}" in relay|relay2|space|space2) ;; *) echo "$1 which server?" >&2; exit 2 ;; esac
+        is_running "$2" || { echo "$2 isn't running" >&2; exit 1; }
         if [ "$1" = pause ]; then kill -STOP "$(cat "$run/$2.pid")"; else kill -CONT "$(cat "$run/$2.pid")"; fi ;;
     third) boot "$third" "$third_port" 1536; prepare "$third_port" ;;
     reset)

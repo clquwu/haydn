@@ -52,6 +52,8 @@ fun HaydnRecoveryScreen(
     darkTheme: Boolean = true,
     colorSchemeOverride: ColorScheme? = null,
     initialRevealedCount: Int = 9,
+    /** With a message backup. */
+    opensMessages: Boolean = false,
     onLater: (() -> Unit)? = null,
     onConfirmed: (() -> Unit)? = null,
     onExportEncryptedBackup: (() -> Unit)? = null,
@@ -126,7 +128,8 @@ fun HaydnRecoveryScreen(
                     }
                 }
                 Text(
-                    "Keep these words secret. They restore your account, not old messages.",
+                    if (opensMessages) "Keep these words secret. Whoever has them can open your account and read your backed-up messages."
+                    else "Keep these words secret. They restore your account, not old messages.",
                     modifier = Modifier
                         .fillMaxWidth()
                         .background(colors.secondaryContainer, RoundedCornerShape(16.dp))

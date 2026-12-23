@@ -1,5 +1,6 @@
 package chat.haydn.shared
 
+import java.io.IOException
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -8,10 +9,17 @@ import kotlin.test.assertTrue
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.currentTime
+import kotlinx.coroutines.test.runTest
 
+@OptIn(ExperimentalCoroutinesApi::class)
 class BrowserSessionTest {
     @Test
     fun aNewNameAloneIsNewsForTheBrowser() {
@@ -23,6 +31,38 @@ class BrowserSessionTest {
         assertFalse(session.has(listOf("chat"), "Grace"))
         session.restart("epoch")
         assertFalse(session.has(emptyList(), "Ada"))
+    }
+
+    @Test
+    fun aSlowServerHoldsUpNothingButItsOwnBrowser() = runTest {
+        val session = BrowserSession()
+        val sent = mutableListOf<Byte>()
+        var failures = 0
+        fun send(post: suspend (ByteArray) -> Unit) =
+            session.send(this, List(8) { byteArrayOf(it.toByte()) }, post = { post(it); sent += it[0] }, failed = { failures++ })
+        send { delay(20_000) }
+        assertEquals(0, currentTime, "whoever asked goes on at once")
+        assertTrue(session.isBusy)
+        advanceTimeBy(100_000)
+        assertTrue(session.isBusy)
+        advanceUntilIdle()
+        assertFalse(session.isBusy)
+        assertEquals(List(8) { it.toByte() }, sent)
+
+        sent.clear()
+        send { if (it[0] == 2.toByte()) throw IOException("no answer") }
+        advanceUntilIdle()
+        assertEquals(listOf<Byte>(0, 1), sent, "nothing follows what got lost")
+        assertEquals(1, failures)
+
+        // Removed on the phone.
+        sent.clear()
+        send { delay(1_000) }
+        advanceTimeBy(1_500)
+        session.stop()
+        advanceUntilIdle()
+        assertEquals(listOf<Byte>(0), sent)
+        assertEquals(1, failures)
     }
 }
 

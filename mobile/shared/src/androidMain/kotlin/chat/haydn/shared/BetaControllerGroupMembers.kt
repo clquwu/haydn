@@ -1,5 +1,8 @@
 package chat.haydn.shared
 
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.launch
+
 /**
  * Connects the members of a group with each other.
  *
@@ -130,9 +133,19 @@ internal fun AndroidHaydnBetaController.receiveIntroduction(sender: String, even
         val others = bundle.groupInvitesToPass.filterNot { it.groupIdHex == event.groupId && it.from == from && it.to == to }
         commitBundle(bundle.copy(groupInvitesToPass = others + invite))
     } else if (sender == group.ownerAccountIdHex && to == me && chatsWith(from).isEmpty()) {
-        val pins = runCatching { parseInviteLinkPins(link) }.getOrNull() ?: return
+        var otherServer = ""
+        val pins = runCatching {
+            try {
+                parseInviteLinkPins(link)
+            } catch (other: OtherServerException) {
+                otherServer = other.server
+                parseInviteLinkPins(link, allowServer = other.server)
+            }
+        }.getOrNull() ?: return
         if (pins.accountPin != from) return
-        val introduction = GroupIntroduction(from, event.groupId, pins.token, link, expiresAtMs = PlatformCrypto.nowEpochMillis() + GROUP_INVITE_LIFE_MS)
+        val expiresAtMs = PlatformCrypto.nowEpochMillis() + GROUP_INVITE_LIFE_MS
+        val agreed = bundle.groupIntroductions[from]?.let { it.agreed && it.otherServer == otherServer } == true
+        val introduction = GroupIntroduction(from, event.groupId, pins.token, link, expiresAtMs = expiresAtMs, otherServer = otherServer, agreed = agreed)
         commitBundle(bundle.copy(groupIntroductions = bundle.groupIntroductions + (from to introduction)))
     }
 }
@@ -156,10 +169,8 @@ internal suspend fun AndroidHaydnBetaController.connectGroupMembers() {
             }
         }
     }
-    serializedTx {
-        sendWaitingEvents(bundle.waitingGroupEvents.keys)
-        settleGroupMessages()
-    }
+    val (me, waiting) = serializedTx { bundle.appState.meAccountIdHex to bundle.waitingGroupEvents.keys.toList() }
+    deliverWaitingEvents(me, waiting)
 }
 
 private fun AndroidHaydnBetaController.note(introduction: GroupIntroduction) = commitBundle(
@@ -207,7 +218,8 @@ private suspend fun AndroidHaydnBetaController.advance(introduction: GroupIntrod
         // The other member makes the invite.
         if (introduction.link.isEmpty() || introduction.sent) return
         if (introduction.expiresAtMs <= now) return note(GroupIntroduction(account, introduction.groupIdHex))
-        val pins = parseInviteLinkPins(introduction.link)
+        if (introduction.waitsForYes) return
+        val pins = parseInviteLinkPins(introduction.link, allowServer = introduction.otherServer.ifEmpty { null })
         check(
             reserveInviteInternal(
                 token = pins.token,
@@ -251,28 +263,37 @@ private suspend fun AndroidHaydnBetaController.advance(introduction: GroupIntrod
     }
 }
 
-internal suspend fun AndroidHaydnBetaController.sendWaitingEvents(accounts: Collection<String>) {
-    for (account in accounts) runCatching { sendWaitingEvents(account) }.onFailure {
-        if (it is kotlinx.coroutines.CancellationException) throw it
-    }
+/** Everything here is saved, so nobody has to wait for it. The next sync finishes what is cut off. */
+internal fun AndroidHaydnBetaController.deliverInBackground(accounts: List<String>) {
+    val me = bundle.appState.meAccountIdHex
+    controllerScope.launch { runCatching { deliverWaitingEvents(me, accounts) } }
 }
 
-private suspend fun AndroidHaydnBetaController.sendWaitingEvents(account: String) {
-    val chat = findActiveDmMetaForAccount(account) ?: return
-    while (true) {
-        val event = bundle.waitingGroupEvents[account]?.firstOrNull() ?: return
-        val wrapped = event.wrapped(bundle.smallGroups[event.groupIdHex])
-        // One that can't be sent at all must not hold up the ones behind it.
-        if (wrapped == null || (event.expiresAtMs ?: Long.MAX_VALUE) <= PlatformCrypto.nowEpochMillis()) {
-            commitBundle(bundle.withoutWaiting(account, event))
-            continue
+private suspend fun AndroidHaydnBetaController.deliverWaitingEvents(me: String, accounts: List<String>) {
+    sendInTurns(accounts) { account ->
+        serializedTx {
+            runCatching { bundle.appState.meAccountIdHex == me && sendNextWaitingEvent(account) }
+                .getOrElse { if (it is CancellationException) throw it else false }
         }
-        // It marks the message as sent to this member. If that has to wait, the outbox does so once it gets through.
-        val delivery = enqueueAndTransmitControlEvent(ensureConversationAuthorizedForSend(chat.groupIdHex), wrapped) {
-            it.withoutWaiting(account, event)
-        }
-        if (delivery == BetaDeliveryStatus.QUARANTINED_REVOKED) return
     }
+    serializedTx { settleGroupMessages() }
+}
+
+/** False when nothing more can go to [account] now. */
+private suspend fun AndroidHaydnBetaController.sendNextWaitingEvent(account: String): Boolean {
+    val chat = findActiveDmMetaForAccount(account) ?: return false
+    val event = bundle.waitingGroupEvents[account]?.firstOrNull() ?: return false
+    val wrapped = event.takeIf { it.groupIdHex !in bundle.archivedGroups() }?.wrapped(bundle.smallGroups[event.groupIdHex])
+    // One that can't be sent at all must not hold up the ones behind it.
+    if (wrapped == null || (event.expiresAtMs ?: Long.MAX_VALUE) <= PlatformCrypto.nowEpochMillis()) {
+        commitBundle(bundle.withoutWaiting(account, event))
+        return true
+    }
+    // It marks the message as sent to this member. If that has to wait, the outbox does so once it gets through.
+    val delivery = enqueueAndTransmitControlEvent(ensureConversationAuthorizedForSend(chat.groupIdHex), wrapped) {
+        it.withoutWaiting(account, event)
+    }
+    return delivery != BetaDeliveryStatus.QUARANTINED_REVOKED
 }
 
 /** Null if there is nothing to send, or nothing that another phone would accept. */

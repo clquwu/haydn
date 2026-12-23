@@ -1,5 +1,8 @@
 package chat.haydn.shared
 
+import java.util.Base64
+import kotlinx.coroutines.yield
+
 /**
  * A group message is saved for every member before the first copy goes out, so one that is interrupted halfway is
  * finished with the next sync. The message knows who still has no copy.
@@ -34,14 +37,80 @@ internal fun PersistedBetaBundle.withoutWaiting(account: String, event: WaitingG
     return copy(waitingGroupEvents = if (left.isEmpty()) waitingGroupEvents - account else waitingGroupEvents + (account to left))
 }
 
+/** Groups that the user archived, which stops everything that isn't sent yet. One that lost its owner still delivers. */
+internal fun PersistedBetaBundle.archivedGroups(): Set<String> = appState.conversations
+    .filter { it.isReadOnlyArchive && smallGroups[it.id]?.ownerLostReadOnly == false }.mapTo(HashSet()) { it.id }
+
+/** Copies in the outbox of [conversationId] for groups that were archived since. */
+internal fun PersistedBetaBundle.copiesToStop(conversationId: String): List<PersistedOutboxDraft> {
+    val archived = archivedGroups()
+    if (archived.isEmpty()) return emptyList()
+    return outboxDrafts[conversationId].orEmpty().filter { draft ->
+        (draft.status == "queued" || draft.status == "prepared") &&
+            runCatching { HaydnEvent.decode(Base64.getDecoder().decode(draft.eventBytesB64)).kind as? EventKind.GroupSync }.getOrNull()
+                ?.let { it.groupId in archived && (it.action == "message" || it.action == GROUP_CREATE) } == true
+    }
+}
+
+/** Archives a chat or group in one step with everything in it that waits to be sent. */
+internal fun PersistedBetaBundle.withArchivedChat(id: String): PersistedBetaBundle {
+    val everybodyElse = (smallGroups[id]?.memberAccountIds?.size ?: 0) - 1
+    fun stopped(message: BetaMessage): BetaMessage = when {
+        !message.isUndelivered -> message
+        message.delivery == BetaDeliveryStatus.SENT_TO_SOME || message.notSentTo.size in 1 until everybodyElse ->
+            message.copy(delivery = BetaDeliveryStatus.SENT_TO_SOME, copiesWaiting = false)
+        else -> message.copy(delivery = BetaDeliveryStatus.QUARANTINED_REVOKED, copiesWaiting = false)
+    }
+    val title = appState.conversations.firstOrNull { it.id == id }?.title.orEmpty()
+    return copy(
+        waitingGroupEvents = waitingGroupEvents.mapValues { (_, events) -> events.filter { it.groupIdHex != id } }.filterValues { it.isNotEmpty() },
+        conversationMeta = conversationMeta[id]?.let { conversationMeta + (id to it.copy(egressFenced = true)) } ?: conversationMeta,
+        outboxDrafts = outboxDrafts[id]?.let { drafts ->
+            outboxDrafts + (id to drafts.map { d ->
+                if (d.status == "queued" || d.status == "prepared") d.copy(status = "quarantined", quarantineReason = "Archived for replacement chat") else d
+            })
+        } ?: outboxDrafts,
+        appState = appState.copy(
+            conversations = appState.conversations.map { chat ->
+                if (chat.id != id) chat
+                else chat.copy(isReadOnlyArchive = true, archiveDividerNote = "Archived · Share a new invite to chat again", messages = chat.messages.map(::stopped))
+            },
+            lastSyncLabel = "Chat archived · Send $title a new invite to chat again",
+        ),
+    )
+}
+
+/** Throws if [save] didn't work. When only the disk knows that, it is asked before anything else can happen. */
+internal fun saveOrReload(save: () -> Unit, reload: () -> Unit, isSaved: () -> Boolean) {
+    try {
+        save()
+    } catch (uncertain: UncertainWitnessCommitException) {
+        reload()
+        if (!isSaved()) throw uncertain
+    }
+}
+
+/**
+ * [sendNext] sends one copy to a member and is false after the last. Each member gets one per round, so nobody waits for all
+ * that another one missed. In between, others get their turn.
+ */
+internal suspend fun sendInTurns(accounts: List<String>, sendNext: suspend (String) -> Boolean) {
+    var left = accounts
+    while (left.isNotEmpty()) left = left.filter {
+        yield()
+        sendNext(it)
+    }
+}
+
 /** [account] has its copy of a group message now. */
 internal fun PersistedBetaBundle.withGroupCopySent(groupIdHex: String, eventIdHex: String, account: String): PersistedBetaBundle =
     mapGroupMessages(groupIdHex) { message ->
-        if (message.eventIdHex != eventIdHex || !message.isUndelivered) return@mapGroupMessages message
+        // It may have been on its way already when the group was archived.
+        if (message.eventIdHex != eventIdHex || !(message.isUndelivered || account in message.notSentTo)) return@mapGroupMessages message
         val missing = message.notSentTo - account
         message.copy(
             notSentTo = missing,
-            copiesWaiting = missing.isNotEmpty(),
+            copiesWaiting = missing.isNotEmpty() && groupIdHex !in archivedGroups(),
             delivery = when {
                 missing.isEmpty() -> BetaDeliveryStatus.SENT_TO_RELAY
                 // Its other copies are on their way right now.
@@ -53,23 +122,35 @@ internal fun PersistedBetaBundle.withGroupCopySent(groupIdHex: String, eventIdHe
 
 /** [account] has the event with these bytes now, which may be a copy of a group message. */
 internal fun PersistedBetaBundle.withCopySent(eventBytes: ByteArray, account: String): PersistedBetaBundle {
+    val (group, message) = groupMessageIn(eventBytes) ?: return this
+    return withGroupCopySent(group, message, account)
+}
+
+/** The IDs of the group and of its message that these bytes are a copy of. */
+private fun groupMessageIn(eventBytes: ByteArray): Pair<String, String>? {
     val copy = runCatching { HaydnEvent.decode(eventBytes).kind }.getOrNull() as? EventKind.GroupSync
-    if (copy?.action != "message") return this
-    val message = runCatching { copy.payloadJson?.let { HaydnEvent.decode(it.hexToBytes()) } }.getOrNull() ?: return this
-    return withGroupCopySent(copy.groupId, message.eventIdHex, account)
+    if (copy?.action != "message") return null
+    val message = runCatching { copy.payloadJson?.let { HaydnEvent.decode(it.hexToBytes()) } }.getOrNull() ?: return null
+    return copy.groupId to message.eventIdHex
 }
 
 /** Says of every group message that isn't with everybody whether it is still waiting, partly sent or not sent. */
 internal fun PersistedBetaBundle.withSettledGroupMessages(): PersistedBetaBundle {
-    val busyAccounts = conversationMeta.values
-        .filter { meta -> outboxDrafts[meta.groupIdHex].orEmpty().any { it.status == "queued" || it.status == "prepared" } }
-        .mapTo(HashSet()) { it.peerAccountIdHex }
-    return smallGroups.keys.fold(this) { next, groupId ->
+    // Which copies the outbox still has for whom. Something else that waits there says nothing about a group message.
+    val inOutbox by lazy {
+        conversationMeta.values.flatMapTo(HashSet()) { meta ->
+            outboxDrafts[meta.groupIdHex].orEmpty().filter { it.status == "queued" || it.status == "prepared" }.mapNotNull { draft ->
+                runCatching { Base64.getDecoder().decode(draft.eventBytesB64) }.getOrNull()?.let(::groupMessageIn)?.let { meta.peerAccountIdHex to it }
+            }
+        }
+    }
+    return (smallGroups.keys - archivedGroups()).fold(this) { next, groupId ->
         next.mapGroupMessages(groupId) { message ->
             if (!message.isUndelivered || message.notSentTo.isEmpty()) return@mapGroupMessages message
             val others = smallGroups.getValue(groupId).memberAccountIds.size - 1
             val waiting = message.notSentTo.any { account ->
-                account in busyAccounts || waitingGroupEvents[account].orEmpty().any { it.eventIdHex == message.eventIdHex }
+                waitingGroupEvents[account].orEmpty().any { it.eventIdHex == message.eventIdHex } ||
+                    (account to (groupId to message.eventIdHex)) in inOutbox
             }
             message.copy(
                 delivery = when {

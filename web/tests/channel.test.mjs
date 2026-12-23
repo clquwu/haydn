@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { afterEach, test } from 'node:test';
-import { LinkError, PhoneChannel, eraseLink, parseLink, waitForReply, wasRemoved } from '../channel.js';
+import { LinkError, PhoneChannel, UnreadableError, eraseLink, finishErasing, loadLink, loadWaiting, parseLink, readJson, saveLink, saveWaiting, waitForReply, wasRemoved } from '../channel.js';
+import { Keeper, Outbox } from '../messages.js';
 
 const realFetch = globalThis.fetch;
 afterEach(() => { globalThis.fetch = realFetch; });
@@ -121,7 +122,7 @@ test('a phone that never answers is reported soon, even if the server works', as
 });
 
 test('unlinking says so when the link can’t be deleted', async (t) => {
-  const transaction = { error: new Error('storage'), objectStore: () => ({ clear: () => { queueMicrotask(() => transaction.onabort()); return {}; } }) };
+  const transaction = { error: new Error('storage'), objectStore: () => ({ clear: () => ({}), put: () => { queueMicrotask(() => transaction.onabort()); return {}; } }) };
   globalThis.indexedDB = { open: () => {
     const request = { result: { transaction: () => transaction, close: () => {} } };
     queueMicrotask(() => request.onsuccess());
@@ -129,6 +130,174 @@ test('unlinking says so when the link can’t be deleted', async (t) => {
   } };
   t.after(() => { delete globalThis.indexedDB; });
   await assert.rejects(eraseLink(), /storage/);
+});
+
+/** As much of IndexedDB as the page uses. While `full` is set, nothing can be written. */
+class Database {
+  kept = new Map();
+  full = false;
+
+  transaction(_name, mode) {
+    const now = new Map(this.kept);
+    const copy = (value) => (ArrayBuffer.isView(value) ? value.slice() : value && { ...value });
+    const requests = [];
+    const request = (work) => { requests.push({ work }); return requests.at(-1); };
+    const store = {
+      get: (id) => request(() => copy(now.get(id))),
+      put: (value, id) => request(() => { now.set(id, copy(value)); }),
+      delete: (id) => request(() => { now.delete(id); }),
+      clear: () => request(() => { now.clear(); }),
+    };
+    const transaction = { error: null, objectStore: () => store };
+    queueMicrotask(() => {
+      for (const one of requests) { one.result = one.work(); one.onsuccess?.(); }
+      if (mode === 'readwrite' && this.full) { transaction.error = new Error('full'); return transaction.onabort(); }
+      this.kept = now;
+      transaction.oncomplete();
+    });
+    return transaction;
+  }
+
+  close() {}
+}
+
+async function newDatabase(t) {
+  const database = new Database();
+  globalThis.indexedDB = { open: () => {
+    const request = { result: database };
+    queueMicrotask(() => request.onsuccess());
+    return request;
+  } };
+  t.after(() => { delete globalThis.indexedDB; });
+  await saveLink(await newLink());
+  return database;
+}
+
+test('unlinking only succeeds once the device key is gone, and goes on after a reload', async (t) => {
+  const database = await newDatabase(t);
+  const databases = new Set(['coppice-keyring', 'coppice-keyring-approvals']);
+  let refuse = 'coppice-keyring';
+  indexedDB.deleteDatabase = (name) => {
+    const request = { error: new Error('refused') };
+    queueMicrotask(() => { if (name === refuse) return request.onerror(); databases.delete(name); request.onsuccess(); });
+    return request;
+  };
+  let files = true;
+  const getDirectory = async () => ({ removeEntry: async () => {
+    if (!files) throw new DOMException('none', 'NotFoundError');
+    files = false;
+  } });
+  const before = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { storage: { getDirectory } } });
+  t.after(() => { delete globalThis.navigator; if (before) Object.defineProperty(globalThis, 'navigator', before); });
+
+  await assert.rejects(eraseLink(), /refused/);
+  assert.equal(await loadLink(), undefined, 'the link goes first');
+  await assert.rejects(finishErasing(), /refused/);
+  refuse = null;
+  await finishErasing();
+  assert.deepEqual([databases.size, files, database.kept.size], [0, false, 0]);
+
+  databases.add('coppice-keyring');
+  await saveLink(await newLink());
+  await finishErasing();
+  assert.ok(databases.has('coppice-keyring'), 'the key of a new link stays');
+});
+
+/** The page as it opens. */
+async function open() {
+  const link = await loadLink();
+  const outbox = new Outbox();
+  return { link, outbox, keeper: new Keeper(outbox, { load: () => loadWaiting(link), save: (messages) => saveWaiting(link, messages) }) };
+}
+
+test('unsent messages that don’t open once are not replaced', async (t) => {
+  await newDatabase(t);
+  const first = await open();
+  for (const id of ['1', '2', '3']) await first.keeper.add(id, 'a', id, 5);
+
+  const second = await open();
+  const decrypt = t.mock.method(crypto.subtle, 'decrypt', async () => { throw new Error('operation failed'); });
+  await second.keeper.keep();
+  await assert.rejects(second.keeper.add('4', 'a', '4', 6), UnreadableError);
+  second.outbox.update([], ['a']);
+  await second.keeper.keep();
+  decrypt.mock.restore();
+  await second.keeper.add('4', 'a', '4', 6);
+  assert.deepEqual(second.outbox.of('a').map((m) => m.id), ['1', '2', '3', '4']);
+
+  const third = await open();
+  await third.keeper.keep();
+  assert.deepEqual(third.outbox.of('a').map((m) => m.text), ['1', '2', '3', '4']);
+});
+
+test('a page with an old link leaves the messages of the new one alone', async (t) => {
+  await newDatabase(t);
+  const before = await open();
+  await before.keeper.add('m', 'a', 'old', 5);
+  await saveLink({ ...await newLink(), token: 'new' });
+  const after = await open();
+  await after.keeper.add('n', 'a', 'new', 6);
+  await before.keeper.add('o', 'a', 'late', 7);
+  before.outbox.update([], []);
+  await before.keeper.keep();
+
+  const reloaded = await open();
+  await reloaded.keeper.keep();
+  assert.deepEqual(reloaded.outbox.of('a').map((m) => m.text), ['new']);
+});
+
+test('a browser linked by an older version keeps what it says it saved', async (t) => {
+  const database = await newDatabase(t);
+  const first = await open();
+  database.full = true;
+  await first.keeper.keep();
+  await assert.rejects(first.keeper.add('m', 'a', 'hi', 5), /full/);
+  database.full = false;
+  await first.keeper.add('m', 'a', 'hi', 5);
+
+  const second = await open();
+  await second.keeper.keep();
+  assert.deepEqual(second.outbox.due(60_000), ['m']);
+});
+
+test('a quiet page asks less often, and at once when somebody uses it', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000_000_000 });
+  let hidden = false;
+  let polls = 0;
+  const link = await newLink();
+  const channel = new PhoneChannel(link, { onUpdate: () => {}, onPhone: () => {}, onRemoved: () => {}, hidden: () => hidden });
+  channel.checked = Infinity;
+  let answers = true;
+  let n = 0;
+  globalThis.fetch = async (url) => {
+    if (!url.includes('/browser?')) return new Response(null, { status: 201 });
+    polls++;
+    return Response.json(answers ? [{ seq: polls, data: await sealed(link, { type: 'pong', epoch: channel.epoch, n: ++n }) }] : []);
+  };
+  const pollsIn = async (ms) => {
+    polls = 0;
+    channel.stopped = false;
+    const end = Date.now() + ms;
+    channel.pause = async (pause) => { t.mock.timers.tick(pause); if (Date.now() >= end) channel.stop(); };
+    await channel.run();
+    return polls;
+  };
+  assert.equal(await pollsIn(60_000), 60, 'it was just opened');
+  assert.equal(await pollsIn(3_600_000), 1_200);
+  hidden = true;
+  assert.equal(await pollsIn(3_600_000), 360);
+  answers = false;
+  await pollsIn(60_000);
+  assert.equal(await pollsIn(3_600_000), 120);
+  hidden = false;
+  assert.equal(await pollsIn(3_600_000), 720);
+
+  channel.pause = PhoneChannel.prototype.pause;
+  const waiting = channel.pause(60_000);
+  channel.used();
+  await waiting;
+  assert.equal(channel.idle(), 1_000);
 });
 
 test('a Coppice worker that can’t start is ended', { skip: !existsSync(new URL('../vendor/coppice/connect.mjs', import.meta.url)) }, async (t) => {
@@ -142,4 +311,22 @@ test('a Coppice worker that can’t start is ended', { skip: !existsSync(new URL
   globalThis.fetch = async () => Response.json({ devices: [] });
   await assert.rejects(wasRemoved({ ...await newLink(), device: 'd' }), /coppice_start_failed/);
   assert.equal(ended, 1);
+});
+
+test('the page imports everything it uses', async () => {
+  const page = readFileSync(new URL('../app.js', import.meta.url), 'utf8');
+  for (const file of ['arrange', 'channel', 'messages']) {
+    const imported = page.match(new RegExp(`import \\{([^}]*)\\} from './${file}.js'`))[1].split(',').map((name) => name.trim());
+    for (const name of Object.keys(await import(`../${file}.js`))) {
+      if (new RegExp(`(?<![.\\w'])${name}\\(`).test(page)) assert.ok(imported.includes(name), name);
+    }
+  }
+});
+
+test('an answer that never ends is not kept', async () => {
+  let sent = 0;
+  const body = new ReadableStream({ pull(controller) { sent += 100_000; controller.enqueue(new Uint8Array(100_000)); } });
+  await assert.rejects(readJson(new Response(body), 1_000_000), /too long/);
+  assert.ok(sent < 2_000_000);
+  assert.deepEqual(await readJson(new Response('[{"é":1}]')), [{ 'é': 1 }]);
 });

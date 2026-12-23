@@ -6,6 +6,7 @@ import chat.haydn.shared.BetaMessage
 import chat.haydn.shared.BetaTrustStatus
 import chat.haydn.shared.HaydnAppState
 import chat.haydn.shared.HaydnErrorCopy
+import chat.haydn.shared.clockTimeOf
 import chat.haydn.shared.imageLabel
 import chat.haydn.shared.isGif
 import chat.haydn.shared.sentToSomeLabel
@@ -18,6 +19,7 @@ import chat.haydn.ui.model.FileTransport
 import chat.haydn.ui.model.HaydnFixture
 import chat.haydn.ui.model.LinkedDevice
 import chat.haydn.ui.model.TrustState
+import chat.haydn.ui.model.firstLetter
 
 internal fun BetaMessage.replyTargetText(): String = summary() ?: "Message"
 
@@ -25,6 +27,10 @@ internal fun BetaMessage.replyTargetText(): String = summary() ?: "Message"
  * Pure mapper from live KMP [HaydnAppState] to the locked Material 3 Expressive [HaydnFixture].
  * Preserves the strict honesty flag: `privacyClaims` is true ONLY when backed by real Coppice keys.
  */
+/** Messages up to [olderUpToMs] can be missing right above it. Null if that is only above all of them. */
+internal fun <T> List<T>.firstAfterGap(olderUpToMs: Long?, timeOf: (T) -> Long): T? =
+    olderUpToMs?.let { upTo -> indexOfFirst { timeOf(it) > upTo } }?.takeIf { it > 0 }?.let(::get)
+
 object HaydnFixtureMapper {
 
     fun toFixture(
@@ -36,8 +42,8 @@ object HaydnFixtureMapper {
         val convos = state.conversations.distinctBy { it.id }.newestFirst().map { it.toConversationItem() }
         val active = state.activeConversation
         val visibleMsgs = active?.messages?.filterNot { it.hiddenLocally }.orEmpty()
-        val visibleIds = visibleMsgs.map { it.eventIdHex }.toSet()
-        val mappedMsgs = mapMessagesWithRuns(visibleMsgs, visibleIds)
+        val hiddenIds = active?.messages.orEmpty().filter { it.hiddenLocally }.map { it.eventIdHex }.toSet()
+        val mappedMsgs = mapMessagesWithRuns(visibleMsgs, hiddenIds)
 
         val currentDevice = LinkedDevice(
             id = state.meDeviceIdHex.ifBlank { "this-phone" },
@@ -70,6 +76,7 @@ object HaydnFixtureMapper {
                 "Setting up chat"
             },
             threadMessages = mappedMsgs,
+            messageAfterGap = visibleMsgs.firstAfterGap(active?.olderUpToMs) { it.createdAtMs }?.eventIdHex,
             parkedNote = "Waiting for the other person to come online.",
             // Audit M-15: NEVER substitute fake "Saved" words when pending recovery words are absent!
             recoveryWords = pendingRecoveryWords,
@@ -121,7 +128,7 @@ object HaydnFixtureMapper {
             trust = toTrustState(),
             previewText = preview,
             previewSender = if (isReadOnlyArchive || last?.isNotice == true) null else if (last?.fromMe == true) "You" else if (isGroup) last?.senderName else null,
-            timeLabel = last?.timeLabel ?: "",
+            timeLabel = last?.let { clockTimeOf(it.createdAtMs) }.orEmpty(),
             unreadCount = unreadCount,
             tailState = last?.takeUnless { isReadOnlyArchive || it.isNotice }?.toDeliveryState(),
             hasKeyChangeWarning = trustStatus == BetaTrustStatus.KEY_CHANGED,
@@ -147,7 +154,7 @@ object HaydnFixtureMapper {
         BetaDeliveryStatus.FAILED -> DeliveryState.Failed
     }
 
-    private fun mapMessagesWithRuns(messages: List<BetaMessage>, visibleIds: Set<String>): List<ChatMessage> =
+    private fun mapMessagesWithRuns(messages: List<BetaMessage>, hiddenIds: Set<String>): List<ChatMessage> =
         messages.mapIndexed { idx, msg ->
             val prev = messages.getOrNull(idx - 1)
             val next = messages.getOrNull(idx + 1)
@@ -181,12 +188,10 @@ object HaydnFixtureMapper {
                 senderName = if (msg.fromMe) null else msg.senderName,
                 fromMe = msg.fromMe,
                 text = renderedText,
-                // Audit L-02: never surface a locally hidden parent through a quote.
-                replyPreview = msg.replyPreviewText?.takeIf {
-                    it.isNotBlank() && (msg.replyToEventIdHex == null || msg.replyToEventIdHex in visibleIds)
-                },
+                // Audit L-02: never surface a locally hidden parent through a quote. One that isn't loaded was checked before.
+                replyPreview = msg.replyPreviewText?.takeIf { it.isNotBlank() && msg.replyToEventIdHex !in hiddenIds },
                 file = file,
-                timeLabel = msg.timeLabel,
+                timeLabel = clockTimeOf(msg.createdAtMs),
                 delivery = msg.toDeliveryState(),
                 isFirstInRun = isFirst,
                 isLastInRun = isLast,
@@ -198,7 +203,6 @@ object HaydnFixtureMapper {
 
     private fun initialsFor(name: String): String =
         name.trim().split(Regex("\\s+")).take(2)
-            .mapNotNull { it.firstOrNull()?.uppercaseChar() }
-            .joinToString("")
+            .joinToString("") { firstLetter(it) }
             .ifBlank { "H" }
 }

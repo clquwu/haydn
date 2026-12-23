@@ -1,5 +1,5 @@
 import { expect, test } from './support/phones';
-import { createAccount, openChat, openTab, scanQr, send, servers, text } from './support/haydn';
+import { createAccount, openChat, openTab, scanQr, send, servers, startOver, text } from './support/haydn';
 
 // Starts over with two new accounts that both use two relays. Runs last.
 // Real relays also hide IP addresses by passing requests on to each other. That needs HTTPS, so it is not covered here.
@@ -10,7 +10,7 @@ let own = 'relay';
 let other = 'relay2';
 
 test.describe.configure({ mode: 'serial' });
-test.beforeAll(() => servers('apps'));
+test.beforeAll(({ phones: { alice, bob } }) => startOver(alice, bob));
 test.afterAll(() => { for (const name of ['relay', 'relay2']) servers('resume', name); });
 
 test('two people with two relays can chat', async ({ phones: { alice, bob } }) => {

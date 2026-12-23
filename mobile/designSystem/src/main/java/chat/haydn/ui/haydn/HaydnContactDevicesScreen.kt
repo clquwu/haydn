@@ -20,7 +20,6 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import chat.haydn.ui.model.FixtureState
 import chat.haydn.ui.model.HaydnFixture
-import chat.haydn.ui.model.TrustState
 import chat.haydn.ui.variants.codex.ContactName
 import chat.haydn.ui.variants.codex.DeviceProgress
 import chat.haydn.ui.variants.codex.LinkedDevices
@@ -100,9 +99,6 @@ fun HaydnContactDevicesScreen(
                         }
                         // Audit R4-L04: hide decorative placeholder QR until a real invite QR encoder is wired!
                     }
-                }
-                if (fixture.activeConversationTrust is TrustState.KeyChanged) {
-                    DeviceChangedCard(fixture.activeConversationTitle)
                 }
                 LinkedDevices(fixture, DeviceProgress.Ticks, onLinkBrowser = null)
                 footerContent?.invoke()

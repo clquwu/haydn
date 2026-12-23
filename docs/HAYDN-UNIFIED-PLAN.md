@@ -76,6 +76,8 @@ Android (Compose M3E)          iOS (SwiftUI)               PC Browser (React + V
 
 Ordered strictly by dependency — **nothing else should be built before P0 passes**.
 
+> This is the plan as first written. [FEATURE-TRACKER.md](FEATURE-TRACKER.md) says what exists. Three things were built differently: files always go through servers instead of directly between phones (`iroh`), which would show IP addresses; phones hold a connection to the servers instead of using UnifiedPush; and the iPhone app comes after the Android launch.
+
 ### Step 0 — Repo & Toolchain Setup (1–2 days)
 - [ ] Create the dedicated **`haydn`** git repository (AGPL-3.0) with `core/`, `mobile/` (moving our locked Compose `designSystem` + `androidApp`), `web/`, and `services/`.
 - [ ] Pin exact commit of `QuilibriumNetwork/coppice-client` (record commit SHA + `engine-origin.json` verification).

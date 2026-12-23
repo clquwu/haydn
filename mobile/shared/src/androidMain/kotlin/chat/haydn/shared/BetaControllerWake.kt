@@ -16,14 +16,27 @@ internal fun wakeChannel(groupIdHex: String, recipientAccountIdHex: String): Str
 
 /** Best effort and never waited for: the message is already delivered, this only alerts a locked phone. */
 internal fun AndroidHaydnBetaController.wakePeer(meta: ConversationCryptoMeta, eventBytes: ByteArray) {
-    val kind = runCatching { WakeUps.kindOf(HaydnEvent.decode(eventBytes), PlatformCrypto.nowEpochMillis()) }.getOrNull() ?: return
+    val event = runCatching { HaydnEvent.decode(eventBytes) }.getOrNull() ?: return
     val relay = relayClient()
     val channel = wakeChannel(meta.groupIdHex, meta.peerAccountIdHex)
     // Both know, because the other phone asks the second one when the first is down.
-    for (server in listOf(meta.originOperatorUrl, meta.secondOperatorUrl).filter { it.isNotEmpty() }) {
-        controllerScope.launch { runCatching { relay.postWake(channel, kind, server) } }
+    val servers = listOf(meta.originOperatorUrl, meta.secondOperatorUrl).filter { it.isNotEmpty() }
+    controllerScope.launch {
+        val kind = WakeUps.kindOf(event, PlatformCrypto.nowEpochMillis(), callWith(meta)) ?: return@launch
+        for (server in servers) launch { runCatching { relay.postWake(channel, kind, server) } }
     }
 }
+
+/** The call this phone is on with the other person of [meta], alone or in a group. */
+private fun AndroidHaydnBetaController.callWith(meta: ConversationCryptoMeta): String? = activeCall.value.takeIf {
+    it.phase != CallPhase.IDLE && it.phase != CallPhase.ENDED &&
+        (it.conversationId == meta.groupIdHex || meta.peerAccountIdHex in bundle.smallGroups[it.conversationId]?.memberAccountIds.orEmpty())
+}?.callIdHex
+
+/** Where [call] was announced while this phone was locked. A group call comes over the chat with the caller. */
+fun AndroidHaydnBetaController.wakeChannelsOf(call: ActiveCallState): Set<String> = bundle.conversationMeta.values
+    .filter { it.groupIdHex == call.conversationId || (call.isGroupCall && it.peerAccountIdHex == call.callerAccountIdHex) }
+    .mapTo(HashSet()) { wakeChannel(it.groupIdHex, bundle.appState.meAccountIdHex) }
 
 suspend fun AndroidHaydnBetaController.wakeChannels(): WakeChannels = serializedTx {
     val me = bundle.appState.meAccountIdHex
@@ -37,7 +50,7 @@ suspend fun AndroidHaydnBetaController.wakeChannels(): WakeChannels = serialized
 /** Asks one relay what happened on [channels]. Needs no key, so it also works while the phone is locked. */
 suspend fun AndroidHaydnBetaController.checkWake(relayUrl: String, channels: List<String>): List<WakeAnswer> {
     val relay = relayClient()
-    suspend fun ask(server: String, those: List<String>) = those.chunked(128).map { WakeAnswer(server, it, relay.checkWake(it, server)) }
+    suspend fun ask(server: String, those: List<String>) = those.chunked(WakeWatch.MOST_CHANNELS).map { WakeAnswer(server, it, relay.checkWake(it, server)) }
     return try {
         ask(relayUrl, channels)
     } catch (e: IOException) {
@@ -45,6 +58,17 @@ suspend fun AndroidHaydnBetaController.checkWake(relayUrl: String, channels: Lis
         if (seconds.isEmpty()) throw e
         seconds.flatMap { (second, those) -> ask(second, those) }
     }
+}
+
+/**
+ * The same for up to [WakeWatch.MOST_CHANNELS] [channels], once there is news after the [last] answer or after a minute or so. When the server
+ * can't be reached, this asks the second servers of those chats too, and the answer comes at once.
+ */
+suspend fun AndroidHaydnBetaController.awaitWake(relayUrl: String, channels: List<String>, last: WakeAnswer?): List<WakeAnswer> = try {
+    val report = holdForNews { relayClient().awaitWake(channels, relayUrl, last?.report?.now, it) }
+    listOf(WakeAnswer(relayUrl, channels, report))
+} catch (_: IOException) {
+    checkWake(relayUrl, channels)
 }
 
 /** Compares with what each server said when the call was new, because servers have their own clocks. */

@@ -10,8 +10,8 @@ import kotlinx.serialization.Serializable
 /** The list of chunks has a fixed size and holds about 67. */
 internal const val MAX_ARCHIVE_CHUNKS = 64
 
-/** A chat with more chunks than this makes room before the others do. */
-private const val FAIR_SHARE_CHUNKS = MAX_ARCHIVE_CHUNKS / 8
+/** Whoever has more than this part of the text makes room before the others do. */
+private const val FAIR_SHARE = 8
 
 internal const val EVERY_CHAT = ""
 
@@ -170,7 +170,7 @@ internal fun PersistedBetaBundle.withoutMessageBackup(servers: List<String>, now
         partlySentInBackup = emptySet(),
         hiddenInBackup = emptyMap(),
         backupKeepsSince = emptyMap(),
-        backupChunkChats = emptyMap(),
+        backupChunkText = emptyMap(),
         restoredBackupRevision = 0L,
         pendingBackup = null,
         missingBackupChunks = emptyMap(),
@@ -195,24 +195,40 @@ private fun List<ArchivedTextMessage>.without(hidden: Set<String>): List<Archive
 
 private val ArchivedTextMessage.key get() = conversationId to eventIdHex
 
-/** The chat that more than half of the text is from. */
-internal fun List<ArchivedTextMessage>.mainChat(): String? {
+/** How much of the text is from which chat, without the ones that have next to nothing in it. */
+internal fun List<ArchivedTextMessage>.textByChat(): Map<String, Int> {
     val sizes = groupBy { it.conversationId }.mapValues { (_, messages) -> messages.sumOf { it.text.length + 300 } }
-    return sizes.entries.firstOrNull { it.value * 2 > sizes.values.sum() }?.key
+    val total = sizes.values.sum()
+    return sizes.filterValues { it * 32L >= total }
 }
 
-/** A chunk that is mostly from [chat]: one in the backup, or the [messages] of one that isn't uploaded yet. */
-internal class CrowdedChunk(val chat: String, val newestAtMs: Long, val ref: ArchiveChunkRef?, val messages: List<ArchivedTextMessage>?)
+/**
+ * Who can fill a chat. Everything that somebody started, a private chat or groups, counts as one. The user's own groups
+ * and restored chats stand for themselves.
+ */
+internal fun PersistedBetaBundle.whoFills(chat: String): String {
+    val person = smallGroups[chat]?.ownerAccountIdHex ?: appState.conversations.firstOrNull { it.id == chat }?.peerAccountIdHex
+    return person?.takeIf { it.isNotEmpty() && it != appState.meAccountIdHex } ?: chat
+}
+
+/** A chunk with text of the [person] who has the most: one in the backup, or the [messages] of one that isn't uploaded yet. */
+internal class CrowdedChunk(val person: String, val ref: ArchiveChunkRef?, val messages: List<ArchivedTextMessage>?)
 
 /** What to do with new messages: which chunks stay, which are packed again, and what goes into new ones. */
 internal class ChunkPlan(val kept: List<ArchiveChunkRef>, val batches: List<List<ArchivedTextMessage>>) {
     val isTooBig get() = kept.size + batches.size > MAX_ARCHIVE_CHUNKS
 
-    /** The oldest chunk of the chat that has the most, if those are more than its share. [chats] says whose the kept ones are. */
-    fun oldestOfLargestChat(chats: Map<String, String>): CrowdedChunk? {
-        val chunks = kept.mapNotNull { ref -> chats[ref.objectIdHex]?.let { CrowdedChunk(it, ref.maxCreatedAtMs, ref, null) } } +
-            batches.mapNotNull { batch -> batch.mainChat()?.let { CrowdedChunk(it, batch.maxOf { m -> m.createdAtMs }, null, batch) } }
-        return chunks.groupBy { it.chat }.values.maxByOrNull { it.size }?.takeIf { it.size > FAIR_SHARE_CHUNKS }?.minBy { it.newestAtMs }
+    /** The oldest chunk with text of whoever has the most, if that is more than a fair share. [texts] is for the kept ones. */
+    fun oldestOfLargest(texts: Map<String, Map<String, Int>>, whoFills: (String) -> String): CrowdedChunk? {
+        class Part(val newestAtMs: Long, val text: Map<String, Int>, val ref: ArchiveChunkRef?, val messages: List<ArchivedTextMessage>?)
+        val parts = kept.map { Part(it.maxCreatedAtMs, texts[it.objectIdHex].orEmpty(), it, null) } +
+            batches.map { batch -> Part(batch.maxOf { it.createdAtMs }, batch.textByChat(), null, batch) }
+        val byPerson = HashMap<String, Long>()
+        parts.forEach { part -> part.text.forEach { (chat, size) -> byPerson.merge(whoFills(chat), size.toLong(), Long::plus) } }
+        val (person, size) = byPerson.maxByOrNull { it.value } ?: return null
+        if (size * FAIR_SHARE <= byPerson.values.sum()) return null
+        val oldest = parts.filter { part -> part.text.keys.any { whoFills(it) == person } }.minBy { it.newestAtMs }
+        return CrowdedChunk(person, oldest.ref, oldest.messages)
     }
 
     /** Lets go of the oldest chunks, whoever they are from. Also returns up to when. */

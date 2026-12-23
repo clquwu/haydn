@@ -1,5 +1,5 @@
 import { APP, expect, test } from './support/phones';
-import { createAccount, openChat, scanQr, send, servers, text } from './support/haydn';
+import { createAccount, openChat, scanQr, send, startOver, text } from './support/haydn';
 import { address, localServers } from './support/local-servers';
 
 test.describe.configure({ mode: 'serial' });
@@ -12,7 +12,7 @@ const { start, stop, allow, cutOff, ask, stopAll } = localServers('asked');
 let [shared, hers] = [ONE, TWO];
 const bobIsOn = (port: number) => ask(port, 'SELECT COUNT(DISTINCT account_id) FROM account_statements');
 
-test.beforeAll(() => servers('apps'));
+test.beforeAll(({ phones: { alice, bob } }) => startOver(alice, bob));
 test.beforeAll(async ({ phones: { alice, bob } }) => {
   await start(ONE, TWO);
   await start(TWO, ONE);

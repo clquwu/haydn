@@ -12,6 +12,7 @@ import androidx.compose.animation.shrinkHorizontally
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
@@ -35,6 +36,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
@@ -95,7 +97,7 @@ fun HaydnInboxScreen(
 
             InboxSearchLayout(
                 initials = fixture.meInitials,
-                conversations = filtered,
+                conversations = fixture.conversations,
                 onOpenConversation = onOpenConversation,
                 onProfileClick = onProfileClick,
                 normalizeStartChatInput = normalizeStartChatInput,
@@ -106,7 +108,7 @@ fun HaydnInboxScreen(
                 LazyColumn(
                     modifier = Modifier.fillMaxSize(),
                     contentPadding = PaddingValues(bottom = 96.dp),
-                    verticalArrangement = if (filtered.isEmpty()) EmptyInboxArrangement else Arrangement.spacedBy(4.dp),
+                    verticalArrangement = if (filtered.isEmpty()) EmptyInboxArrangement else Arrangement.Top,
                 ) {
                     item(key = "header") {
                         InboxStatus(fixture, onOpenRequests ?: actions?.devices)
@@ -144,26 +146,31 @@ fun HaydnInboxScreen(
 
                     if (unread.isNotEmpty()) {
                         item(key = "unread") {
-                            Column(
+                            Text(
+                                "Unread",
                                 Modifier.animateItem()
                                     .fillMaxWidth()
-                                    .padding(horizontal = 16.dp, vertical = 4.dp)
-                                    .background(colors.surfaceContainer, RoundedCornerShape(28.dp))
-                                    .padding(vertical = 8.dp),
+                                    .padding(start = 16.dp, end = 16.dp, top = 4.dp)
+                                    .background(colors.surfaceContainer, RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp))
+                                    .padding(start = 16.dp, top = 14.dp, bottom = 2.dp),
+                                color = colors.primary,
+                                style = type.titleSmall,
+                            )
+                        }
+                        // One card, but only the rows on the screen are made.
+                        itemsIndexed(unread, key = { _, chat -> "chat-${chat.id}" }) { index, chat ->
+                            val last = index == unread.lastIndex
+                            Box(
+                                Modifier.animateItem()
+                                    .padding(start = 16.dp, end = 16.dp, bottom = if (last) 4.dp else 0.dp)
+                                    .background(colors.surfaceContainer, if (last) RoundedCornerShape(bottomStart = 28.dp, bottomEnd = 28.dp) else RectangleShape)
+                                    .padding(bottom = if (last) 8.dp else 0.dp),
                             ) {
-                                Text(
-                                    "Unread",
-                                    Modifier.padding(start = 16.dp, top = 6.dp, bottom = 2.dp),
-                                    color = colors.primary,
-                                    style = type.titleSmall,
+                                HaydnConversationRow(
+                                    chat = chat,
+                                    previewLines = 2,
+                                    onOpenConversation = onOpenConversation,
                                 )
-                                unread.forEach { chat ->
-                                    HaydnConversationRow(
-                                        chat = chat,
-                                        previewLines = 2,
-                                        onOpenConversation = onOpenConversation,
-                                    )
-                                }
                             }
                         }
                     }
@@ -172,7 +179,7 @@ fun HaydnInboxScreen(
                         item(key = "earlier") {
                             Text(
                                 "Earlier",
-                                Modifier.animateItem().padding(start = 32.dp, top = 10.dp, bottom = 4.dp),
+                                Modifier.animateItem().padding(start = 32.dp, top = 14.dp, bottom = 4.dp),
                                 color = colors.onSurfaceVariant,
                                 style = type.titleSmall,
                             )
@@ -181,7 +188,7 @@ fun HaydnInboxScreen(
                             val top = if (index == 0) 28.dp else 6.dp
                             val bottom = if (index == earlier.lastIndex) 28.dp else 6.dp
                             Surface(
-                                modifier = Modifier.animateItem().padding(horizontal = 16.dp),
+                                modifier = Modifier.animateItem().padding(start = 16.dp, end = 16.dp, top = 4.dp),
                                 shape = RoundedCornerShape(top, top, bottom, bottom),
                                 color = colors.surfaceContainerLow,
                             ) {

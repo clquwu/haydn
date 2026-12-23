@@ -84,6 +84,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import chat.haydn.shared.AndroidHaydnBetaController
 import chat.haydn.shared.AndroidVoiceRecorder
@@ -139,6 +140,9 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.IOException
 
+/** An invite is of no use without the app. */
+internal const val GET_HAYDN = "Get the app: https://haydn.chat"
+
 /**
  * Haydn Android Beta Activity.
  * - Hosts the locked Material 3 Expressive UI with Android 12+ Dynamic Phone Color.
@@ -148,6 +152,7 @@ import java.io.IOException
  */
 class MainActivity : FragmentActivity() {
     internal val authSession by viewModels<AuthSession>()
+    internal val drafts by viewModels<Drafts>()
     private var sensitiveScreen = false
     /** No longer in front. Android can take its picture for the list of recent apps from here on. */
     private var stopped = false
@@ -184,12 +189,7 @@ class MainActivity : FragmentActivity() {
         }
     }
 
-    // Audit Codex R9-L05: track monotonic intent ID alongside deep-link token so preview & consumption
-    // bind strictly to the exact intent instance without racing onboarding transitions!
-    private val deepLinkInviteToken = mutableStateOf<Pair<Long, String>?>(null)
-    private val deepLinkSpaceInvite = mutableStateOf<Pair<Long, ParsedSpaceInvite>?>(null)
-    private var nextDeepLinkIntentId: Long = 1L
-    private val answeredCall = mutableStateOf<String?>(null)
+    private val waiting by viewModels<WaitingActions>()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge(statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT))
@@ -198,31 +198,23 @@ class MainActivity : FragmentActivity() {
         // Android may restore the original launch URI from task history after process death.
         if (savedInstanceState == null && intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY == 0) {
             extractInviteFromIntent(intent)
-            answeredCall.value = HaydnConnectionService.answeredCall(intent)
+            HaydnConnectionService.answeredCall(intent)?.let { waiting.answer(it, SystemClock.elapsedRealtime()) }
         } else {
             intent.data = null
         }
         setContent {
             CompositionLocalProvider(LocalSimulatedDeviceFrame provides false) {
-                val currentDeepLink = deepLinkInviteToken.value
-                val spaceInvite = deepLinkSpaceInvite.value
+                val currentDeepLink = waiting.chatInvite
+                val spaceInvite = waiting.spaceInvite
                 HaydnBetaApp(
                     activity = this@MainActivity,
                     deepLinkIntentId = currentDeepLink?.first ?: 0L,
                     deepLinkToken = currentDeepLink?.second,
-                    onConsumeDeepLink = { consumedId ->
-                        if (deepLinkInviteToken.value?.first == consumedId) {
-                            deepLinkInviteToken.value = null
-                        }
-                    },
+                    onConsumeDeepLink = waiting::consumeInvite,
                     spaceInvite = spaceInvite,
-                    onConsumeSpaceInvite = {
-                        if (deepLinkSpaceInvite.value?.first == spaceInvite?.first) {
-                            deepLinkSpaceInvite.value = null
-                        }
-                    },
-                    answeredCall = answeredCall.value,
-                    onConsumeAnsweredCall = { answeredCall.value = null },
+                    onConsumeSpaceInvite = { spaceInvite?.let { waiting.consumeInvite(it.first) } },
+                    answeredCall = waiting.answeredCall,
+                    onConsumeAnsweredCall = { waiting.consumeAnswer(SystemClock.elapsedRealtime()) },
                     onSetSecureScreen = { secure ->
                         sensitiveScreen = secure
                         if (secure || stopped) {
@@ -246,7 +238,7 @@ class MainActivity : FragmentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         extractInviteFromIntent(intent)
-        HaydnConnectionService.answeredCall(intent)?.let { answeredCall.value = it }
+        HaydnConnectionService.answeredCall(intent)?.let { waiting.answer(it, SystemClock.elapsedRealtime()) }
     }
 
     private fun extractInviteFromIntent(intent: Intent?) {
@@ -255,15 +247,13 @@ class MainActivity : FragmentActivity() {
         intent.data = null
         if (data.host.equals("space", ignoreCase = true)) {
             val invite = SpaceInviteLink.parse(data.toString()) ?: return
-            deepLinkInviteToken.value = null
-            deepLinkSpaceInvite.value = (nextDeepLinkIntentId++) to invite
+            waiting.open(invite)
         } else if (data.host.equals("invite", ignoreCase = true)) {
             val token = data.lastPathSegment?.trim()?.lowercase()
             // Audit M-04 & R2-C01 / R8-M19: validate 32-char lowercase hex token strictly, preserve ?r= origin
             // and #a=&o= pins verbatim, AND clear intent.data so activity recreation never replays an invite!
             if (token != null && Regex("^[0-9a-f]{32}$").matches(token)) {
-                deepLinkSpaceInvite.value = null
-                deepLinkInviteToken.value = (nextDeepLinkIntentId++) to data.toString()
+                waiting.open(data.toString())
             }
         }
     }
@@ -372,7 +362,7 @@ object HaydnAppControllerHolder {
     /** Null in a build without the updater. Only used on the main thread. */
     fun updates(context: android.content.Context): AppUpdates? {
         if (BuildConfig.RELEASE_KEY.isEmpty()) return null
-        return updates ?: AppUpdates(context, get(context), BuildConfig.RELEASE_KEY, spareServers).also { updates = it }
+        return updates ?: AppUpdates(context, get(context), BuildConfig.RELEASE_KEY, spareServers) { servers(context)?.checkNow() }.also { updates = it }
     }
 
     private var servers: KnownServers? = null
@@ -452,7 +442,7 @@ private fun HaydnBetaApp(
     spaceInvite: Pair<Long, ParsedSpaceInvite>?,
     onConsumeSpaceInvite: () -> Unit,
     answeredCall: String?,
-    onConsumeAnsweredCall: () -> Unit,
+    onConsumeAnsweredCall: () -> Boolean,
     onSetSecureScreen: (Boolean) -> Unit,
     onShareText: (String) -> Unit,
 ) {
@@ -497,14 +487,16 @@ private fun HaydnBetaApp(
     // Keep launchers, deep links, dialogs and foreground work outside the locked composition.
     if (session.requiresUnlock(state) && !onboardingBusy) {
         DisposableEffect(Unit) {
+            activity.drafts.clear()
             onSetSecureScreen(true)
             onDispose { onSetSecureScreen(false) }
         }
         key(session.generation, state.meAccountIdHex, state.passkeyEnabled, state.passkeyPublicKeyHex) {
-            HaydnAuthLockScreen(activity, state) { session.unlock(state.meAccountIdHex) }
+            HaydnAuthLockScreen(activity, state, controller) { session.unlock(state.meAccountIdHex) }
         }
         return
     }
+    LaunchedEffect(state.meAccountIdHex, state.conversations, state.spaces) { activity.drafts.keepOnly(state) }
     state.accountDeletion?.let {
         AccountDeletionScreen(it, controller)
         return
@@ -893,15 +885,18 @@ private fun HaydnBetaApp(
         pendingFileSaveConvoId = null
         pendingFileSaveMsgId = null
         if (uri == null) return@rememberLauncherForActivityResult
-        if (convoId == null || msgId == null) {
+        val locked = session.requiresUnlock(controller.state.value)
+        if (convoId == null || msgId == null || locked) {
             // Audit Codex R11-L05 / R12-L02: if Activity state lost (convoId, msgId) while SAF created a placeholder URI,
             // clean up the empty SAF destination immediately and inform user if deletion failed!
-            scope.launch {
+            // The lock screen ends `scope`.
+            activity.lifecycleScope.launch {
                 val cleaned = withContext(NonCancellable + Dispatchers.IO) {
                     runCatching { DocumentsContract.deleteDocument(context.contentResolver, uri) }.getOrDefault(false)
                 }
                 val suffix = if (cleaned) "" else " An empty file may still be in the folder."
-                Toast.makeText(context, "Couldn’t finish saving. Tap “Save file” again.$suffix", Toast.LENGTH_LONG).show()
+                val why = if (locked) "Haydn was locked meanwhile, so the file wasn’t saved." else "Couldn’t finish saving."
+                Toast.makeText(context, "$why Tap “Save file” again.$suffix", Toast.LENGTH_LONG).show()
             }
             return@rememberLauncherForActivityResult
         }
@@ -914,6 +909,8 @@ private fun HaydnBetaApp(
                         controller.state.first { it.storageInitState != StorageInitState.INITIALIZING }
                     }
                 }
+                // Android may have closed the app while the user chose a place, and an old message isn't loaded any more.
+                controller.ensureMessageLoadedInThread(convoId, msgId)
                 val convo = controller.state.value.conversations.firstOrNull { it.id == convoId }
                 val targetMsg = convo?.messages?.firstOrNull { it.eventIdHex == msgId }
                 val objId = targetMsg?.fileObjectIdHex
@@ -1013,6 +1010,12 @@ private fun HaydnBetaApp(
 
     fun onAttachmentPicked(uri: Uri?, threadId: String?, scope: CoroutineScope) {
         val targetId = pendingAttachmentConvoId ?: return
+        if (uri != null && session.requiresUnlock(controller.state.value)) {
+            // The lock screen takes over in a moment, and nothing of an open chat outlives it.
+            dismissAttachmentSheet()
+            Toast.makeText(context, "Haydn was locked meanwhile. Unlock it, then choose the file again.", Toast.LENGTH_LONG).show()
+            return
+        }
         val target = state.activeConversation
         if (uri == null || targetId != threadId || target?.id != targetId) {
             dismissAttachmentSheet()
@@ -1183,8 +1186,7 @@ private fun HaydnBetaApp(
         val call = withTimeoutOrNull(15_000L) {
             controller.activeCall.first { it.phase == CallPhase.INCOMING_RINGING && (callId.isEmpty() || it.callIdHex == callId) }
         }
-        onConsumeAnsweredCall()
-        if (call != null) requestCall(CallAction.Answer(call.callIdHex, call.videoEnabled))
+        if (onConsumeAnsweredCall() && call != null) requestCall(CallAction.Answer(call.callIdHex, call.videoEnabled))
     }
 
     // Audit R8-M14: run foreground polling STRICTLY inside Lifecycle.State.RESUMED so stopped/backgrounded
@@ -1277,8 +1279,9 @@ private fun HaydnBetaApp(
                 }
                 Lifecycle.Event.ON_STOP -> {
                     controller.setForegroundThread(null)
-                    voiceRecorder.discard()
-                    pendingVoiceConvoId = null
+                    // The microphone stops, but what was said stays as a draft.
+                    voiceRecorder.stopForReview()
+                    voiceRecorder.pauseReview()
                     pendingRecoveryWords = emptyList()
                     if (screen == BetaScreen.Recovery) screen = BetaScreen.Inbox
                     releaseActiveAudio()
@@ -1415,8 +1418,10 @@ private fun HaydnBetaApp(
         screen = BetaScreen.Inbox
     }
 
-    val fixture = remember(state, pendingRecoveryWords) {
-        HaydnFixtureMapper.toFixture(state, pendingRecoveryWords)
+    // What happens in Spaces changes nothing in it, and a long chat takes a while.
+    val chatState = state.copy(spaces = emptyList())
+    val fixture = remember(chatState, pendingRecoveryWords) {
+        HaydnFixtureMapper.toFixture(chatState, pendingRecoveryWords)
     }
 
     HaydnTheme(darkTheme = true) {
@@ -1503,7 +1508,7 @@ private fun HaydnBetaApp(
                             onOpenRequests = { inviteSheet = InviteTab.Requests },
                             onNewChat = { inviteSheet = InviteTab.Invite },
                             onOpenSpaces = { screen = BetaScreen.Spaces },
-                            spacesUnreadCount = state.spaces.sumOf { it.totalUnread },
+                            spacesUnreadCount = state.unreadInSpaces(),
                             onSelectContacts = {
                                 inviteSheet = if (fixture.contactRequestsCount > 0) InviteTab.Requests else InviteTab.Invite
                             },
@@ -1516,6 +1521,7 @@ private fun HaydnBetaApp(
                         BetaScreen.Spaces -> SpacesScreenHost(
                             appState = state,
                             controller = controller,
+                            drafts = activity.drafts,
                             onChats = { screen = BetaScreen.Inbox },
                             onYou = { showSettingsSheet = true },
                             onShare = onShareText,
@@ -1583,10 +1589,15 @@ private fun HaydnBetaApp(
                                 onLoadOlder = if (canLoadOlder) {
                                     {
                                         val id = activeThreadConvo?.id ?: return@HaydnThreadScreen
-                                        scope.launch { controller.loadOlderMessages(id, pageLimit = 32) }
+                                        scope.launch {
+                                            controller.loadOlderMessages(id, pageLimit = 32).onFailure {
+                                                Toast.makeText(context, "Some older messages can’t be read right now.", Toast.LENGTH_SHORT).show()
+                                            }
+                                        }
                                     }
                                 } else null,
                                 draftKey = state.activeConversation?.id ?: "none",
+                                draftState = chatId?.let { activity.drafts.inChat(state.meAccountIdHex, it) },
                                 sendEnabled = screen == BetaScreen.Thread && !textSendBusy,
                                 showPrivacyBanner = state.showChatPrivacyBanner,
                                 onBack = {
@@ -1810,6 +1821,7 @@ private fun HaydnBetaApp(
                             fixture = fixture,
                             modifier = Modifier.fillMaxSize(),
                             initialRevealedCount = 0, // Audit M-03: tap-to-reveal only!
+                            opensMessages = state.messageBackupEnabled,
                             onExportEncryptedBackup = { showRecoveryKeyBackupSheet = true },
                             onLater = {
                                 showRecoveryKeyBackupSheet = false
@@ -1870,7 +1882,7 @@ private fun HaydnBetaApp(
                     }
                 },
                 onShareInviteLink = { link ->
-                    onShareText("Chat with me on Haydn. This invite works once. $link")
+                    onShareText("Chat with me on Haydn. This invite works once. $link\n$GET_HAYDN")
                 },
                 onAcceptRequest = { req ->
                     runInviteAction("Accepting request…", "Couldn’t accept this request. Wait a few seconds and try again.") {
@@ -1904,9 +1916,12 @@ private fun HaydnBetaApp(
                 title = { Text("Use another server?") },
                 text = {
                     Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text("${chat.title} also keeps this chat on a server you don’t use yet:")
+                        Text(if (chat.isGroup) "Somebody in ${chat.title} is on a server you don’t use yet:" else "${chat.title} also keeps this chat on a server you don’t use yet:")
                         Text(chat.offeredServer, style = MaterialTheme.typography.titleMedium)
-                        Text("With it, the chat goes on when the other server is down. It can see your IP address unless you use a proxy.")
+                        Text(
+                            (if (chat.isGroup) "Without it, the two of you can’t see each other’s messages here. " else "With it, the chat goes on when the other server is down. ") +
+                                "It can see your IP address unless you use a proxy.",
+                        )
                     }
                 },
                 confirmButton = { TextButton(onClick = { scope.launch { controller.useOfferedServer(chat.id) } }) { Text("Use it") } },
@@ -1932,6 +1947,16 @@ private fun HaydnBetaApp(
                     }) { Text("Send request") }
                 },
                 dismissButton = { TextButton(onClick = { otherServer = null }) { Text("Cancel") } },
+            )
+        }
+
+        if (state.requestNotSent) {
+            fun seen() { scope.launch { saveOrSay(context) { controller.acknowledgeRequestNotSent() } } }
+            AlertDialog(
+                onDismissRequest = ::seen,
+                title = { Text("Request not sent") },
+                text = { Text("The invite was already used or is no longer valid. Ask your friend for a new one.") },
+                confirmButton = { TextButton(onClick = ::seen) { Text("OK") } },
             )
         }
 
@@ -2107,7 +2132,7 @@ private fun HaydnBetaApp(
                     state.conversations.any { it.id == activeCall.conversationId && it.isLocalCoppiceBacked },
                 onAnswer = { video -> requestCall(CallAction.Answer(callId, video)) },
                 onResumeVideo = { requestCall(CallAction.ResumeVideo(callId)) },
-                onHangup = { scope.launch { controller.endActiveCall("hangup") } },
+                onHangup = { scope.launch { withContext(NonCancellable) { controller.endActiveCall("hangup", callId) } } },
             )
         }
     }

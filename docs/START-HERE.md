@@ -16,7 +16,7 @@ Read this file first, then [HAYDN-UNIFIED-PLAN.md](HAYDN-UNIFIED-PLAN.md).
 | **KMP Shared Engine (`mobile/shared`)** | **Built & tested (M1/Beta Android)** — BIP39 24-word seed, `AndroidHaydnBetaController` single-writer Coppice JNI (`CoppiceAccount`/`Owner`/`Bootstrap`/`Endpoint`), multi-operator `HttpRelayClient`, `AndroidEncryptedStateStore` (`noBackupFilesDir`), `AndroidVoiceRecorder` (tap-to-record/pause/review), `SafetyCode`, `OutboxCoordinator` | `mobile/shared/` · `mobile/androidApp/` · [docs/BETA-QUICKSTART.md](BETA-QUICKSTART.md) |
 | **Rust Core (`core/haydn-core`)** | **P0.2, P0.3, P0.4 PASS** — 108/108 crash-retry DM cycles (0 dupes, 0 revoked sends), Dispatch vs. Replicated Coppice Relay conformance decided, upstream purge & seed-free browser gates verified | haydn-nodes: `core/haydn-core/` · `docs/P0-CONFORMANCE-REPORT.md` |
 | **Beta Relay (`services/haydn-relay`)** | **Built & E2E HTTP PQ tested** — SQLite-backed Coppice `ReplicaServer`, Falcon `AccountStatement` registry, single-use zero-preview-consumption invite landing `/i/{token}`, sealed owner RPC bridge, 7-day encrypted media blobs | haydn-nodes: `services/haydn-relay/` |
-| **Browser (`web/`)** | **Built**: shows the chats of a linked phone, which stays the only one that can read and send | `web/` |
+| **Browser (`web/`)** | **Built**: shows the chats of a linked phone, which stays the only one that can read and send. Hidden in the first version of the app (`-Phaydn.linkedBrowser=true` shows it), until it had a security review of its own | `web/` |
 
 ## Where things stand (December 2026)
 
@@ -25,12 +25,15 @@ The Android app, the linked browser, private chats and groups, calls, Spaces, me
 Before the launch:
 
 1. Finish the review rounds (security, privacy, performance, architecture) until one finds nothing serious.
-2. Order the servers, set them up with `services/haydn-node/README.md` in `haydn-nodes`, and run the tests that need real servers and phones: [UNTESTED.md](UNTESTED.md).
-   Each of the three servers belongs on a domain of its own, best at different registrars, all with automatic renewal. Then one lost domain takes away one server, and everybody goes on with the other two. A spare address for updates and the list of servers (`SERVERS` in the release settings) belongs on one more domain, or on the independent operator's.
-3. Find the independent operator for one of the three servers.
-4. Get the independent audit that the [plan](HAYDN-UNIFIED-PLAN.md) asks for, or change the plan.
-5. Make the keys, the signed list of servers and the first release: [mobile/release/README.md](../mobile/release/README.md).
-6. Register with Google's [Android developer verification](https://developer.android.com/developer-verification) (an ID check, $25, the package name and the signing key). It doesn't stop installs from outside a store yet. Google plans to apply it to certified phones everywhere in 2027.
+2. Make the keys: the release key and the Android key with [mobile/release/README.md](../mobile/release/README.md), and the three keys for the list of servers. The first server release already needs them.
+3. Once the update of the Coppice SDK is out, order the servers, make the first server release and set them up with `services/haydn-node/README.md` in `haydn-nodes`, and run the tests that need real servers and phones: [UNTESTED.md](UNTESTED.md).
+   Each of the three servers belongs on a domain of its own, best at different registrars, all with automatic renewal. Then one lost domain takes away one server, and everybody goes on with the other two. `haydn.chat` is for the website and the first server: the website on the name itself, the server on names under it, such as `relay.haydn.chat` and `spaces.haydn.chat`. A server's address is part of every chat and invite, so it can never change, and the website has to be able to move without it. The spare address for updates and the list of servers (`SERVERS` in the release settings) is `haydnchat.org`, a small but full Haydn server, best at another provider. It can't be one of the three: it is there for the day they are all gone.
+4. Find the independent operator for one of the three servers.
+5. Get the independent audit that the [plan](HAYDN-UNIFIED-PLAN.md) asks for, or change the plan.
+6. Make the signed list of servers and the first release of the app: [mobile/release/README.md](../mobile/release/README.md).
+7. Put a page on `https://haydn.chat`, on any web host. Every invite and shared text of the app sends people there. It needs a button to `https://relay.haydn.chat/download/`, with the same page on the other servers as spares. Don't copy the app itself there, or people get an old version.
+8. Practise once to get a lost server back on another machine, with "The machine is gone" in `docs/WHEN-SOMETHING-BREAKS.md` of `haydn-nodes`.
+9. Register with Google's [Android developer verification](https://developer.android.com/developer-verification) (an ID check, $25, the package name and the signing key). It doesn't stop installs from outside a store yet. Google plans to apply it to certified phones everywhere in 2027.
 
 These tests have to pass before anybody gets the app. The rest of [UNTESTED.md](UNTESTED.md) can follow:
 

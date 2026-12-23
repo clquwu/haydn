@@ -43,7 +43,7 @@ class HaydnSyncWorker(
             val rings = (controller.state.value.stayConnected || call.phase.ongoing) && HaydnConnectionService.start(applicationContext)
             // Only the service rings, and ends the call when nobody answers.
             if (!rings && call.phase == CallPhase.INCOMING_RINGING && !HaydnConnectionService.appInFront.value) {
-                controller.endActiveCall(CALL_NOT_ANSWERED)
+                controller.endActiveCall(CALL_NOT_ANSWERED, call.callIdHex)
             }
             HaydnAlerts.postUnread(applicationContext, controller)
             // Audit R4 §2: retry background sync if partial/full sync failed!

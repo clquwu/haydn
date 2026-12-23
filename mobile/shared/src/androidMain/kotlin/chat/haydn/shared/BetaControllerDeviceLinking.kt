@@ -182,7 +182,8 @@ internal suspend fun AndroidHaydnBetaController.approveDeviceLinkRequestInternal
                             JSONObject()
                                 .put("op", "change_devices")
                                 .put("seed", seedHex)
-                                .put("previous", latestObj)
+                                // Not `latestObj`: that one gets the new device too, and then its signature is wrong.
+                                .put("previous", JSONObject(latestStmtJson))
                                 .put("devices", devices.put(companionAuthObj))
                                 .toString()
                                 .toByteArray(Charsets.UTF_8),
@@ -261,7 +262,7 @@ internal suspend fun AndroidHaydnBetaController.approveDeviceLinkRequestInternal
         runCatching { deliverPairingReplyLocked() }
         updateChatServers(now = true)
         bundle.appState.linkedDevices.first { it.deviceIdHex == req.deviceIdHex }
-    }
+    }.onFailure { if (isDebuggableBuild()) android.util.Log.w("HaydnLink", "not approved", it) }
 }
 
 /** Sends the saved answer until the server has it or no longer wants it. */
@@ -347,7 +348,7 @@ internal suspend fun AndroidHaydnBetaController.revokeLinkedDeviceInternal(
         val removedSession = browserSessions[targetId]
         // Stop sending it chats first, whatever happens to the requests below.
         commitBundle(bundle.copy(browserLinks = bundle.browserLinks - targetId))
-        browserSessions.remove(targetId)
+        browserSessions.remove(targetId)?.stop()
         val relay = relayClient()
         // Clears the chats from its screen, if it is open or opens in the next minutes. Later it finds out from the account.
         if (removedLink != null) runCatching {

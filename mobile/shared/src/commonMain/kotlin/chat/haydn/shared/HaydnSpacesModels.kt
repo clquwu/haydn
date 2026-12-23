@@ -130,6 +130,8 @@ data class SpaceMemberInfo(
 data class SpaceMembersPage(
     val members: List<SpaceMemberInfo>,
     @SerialName("next_cursor") val nextCursor: Int? = null,
+    /** This account, on every page. Null from a hub from before December 2026. */
+    val me: SpaceMemberInfo? = null,
 )
 
 @Serializable
@@ -173,6 +175,9 @@ data class DeletedSpace(
     val seen: Boolean = false,
 )
 
+/** Nobody confirmed that this account left a Space or deleted it. The user can still take it off this phone. */
+class SpaceHubSilentException(userMessage: String) : NotDoneException(userMessage)
+
 /** Moves to another Space if the open one is gone. */
 internal fun HaydnAppState.withActiveSpaceIn(spaces: List<BetaSpace>): HaydnAppState =
     if (spaces.any { it.id == activeSpaceId }) this else copy(activeSpaceId = spaces.firstOrNull()?.id)
@@ -182,6 +187,38 @@ internal fun HaydnAppState.withoutDeletedSpace(spaceId: String, waitingFor: List
     val left = spaces.filterNot { it.id == spaceId }
     val note = DeletedSpace(spaceId, space.name, byMe = space.manifest.founderAccountHex == meAccountIdHex, waitingFor)
     return copy(spaces = left, deletedSpaces = deletedSpaces.filterNot { it.id == spaceId } + note).withActiveSpaceIn(left)
+}
+
+/** What the hubs said about the Spaces that were here when they were [asked]. */
+internal class SpacesRefresh(asked: List<BetaSpace>) {
+    private val asked = asked.associateBy { it.id }
+    val newer = mutableMapOf<String, SpaceManifestInfo>()
+    /** By Space, then by channel. */
+    val digests = mutableMapOf<String, MutableMap<String, SpaceDigestInfo>>()
+    /** This account isn't in them any more. */
+    val removed = mutableSetOf<String>()
+    /** Those of them that their owner deleted. */
+    val deleted = mutableSetOf<String>()
+
+    /** Much can have happened [now]. */
+    fun takenInto(now: HaydnAppState): HaydnAppState {
+        val gone = mutableListOf<String>()
+        val spaces = now.spaces.mapNotNull { sp ->
+            // Moved to another hub, joined or left meanwhile: these answers are not about it.
+            val before = asked[sp.id]?.takeIf { it.activeHubUrl == sp.activeHubUrl } ?: return@mapNotNull sp
+            if (sp.id in removed) {
+                // Joining again changes the settings. If something else did, the next refresh finds out.
+                if (sp.manifest.manifestRevision != before.manifest.manifestRevision) return@mapNotNull sp
+                gone += sp.id
+                return@mapNotNull null
+            }
+            val manifest = newer[sp.id]?.takeIf { it.isNewsFor(sp.manifest) } ?: sp.manifest
+            // The count of a channel that was read meanwhile is out of date.
+            sp.copy(manifest = manifest).withDigests(digests[sp.id].orEmpty().filterKeys { sp.seenSeqByChannel[it] == before.seenSeqByChannel[it] })
+        }
+        val noted = gone.filter { it in deleted }.fold(now) { app, id -> app.withoutDeletedSpace(id) }
+        return noted.copy(spaces = spaces).withActiveSpaceIn(spaces)
+    }
 }
 
 /** Changes a note, and drops it once nothing is left to do or to say. */
@@ -239,7 +276,7 @@ internal fun HaydnAppState.withOlderMessages(spaceId: String, channelId: String,
 }
 
 /** The account's name, as far as a hub takes it. */
-internal val HaydnAppState.nameInSpaces: String get() = DisplayNamePolicy.clean(meName) ?: "Member"
+val HaydnAppState.nameInSpaces: String get() = DisplayNamePolicy.clean(meName) ?: "Member"
 
 /** Newest matches first. When not [complete], there may be older matches than these. */
 @Serializable
@@ -266,7 +303,12 @@ data class SpaceMessageInfo(
     val deleted: Boolean = false,
     val pinned: Boolean = false,
     val reactions: Map<String, List<String>> = emptyMap(),
-)
+    /** Whether the hub found the author's signature under this text. Null from a phone or a hub that doesn't say. */
+    @SerialName("signature_verified") val signatureVerified: Boolean? = null,
+) {
+    /** In a channel where people sign what they write, this one only has the word of whoever copied it to the hub. */
+    val lacksSignature: Boolean get() = signatureVerified == false && privacyTier == SpaceChannelPrivacyTier.PUBLIC_SIGNED && !deleted
+}
 
 /** New messages of a channel, and changes to older ones. A hub counts the two apart. */
 @Serializable
@@ -434,6 +476,18 @@ data class SpaceDigestInfo(
     @SerialName("latest_at_ms") val latestAtMs: Long = 0L,
 )
 
+/** Written here and not confirmed by a hub yet. It may be there all the same, so it is always sent with the same ID. */
+@Serializable
+data class WaitingPost(
+    val channelId: String,
+    val body: String,
+    val replyToEventId: String? = null,
+    val eventId: String,
+    val atMs: Long,
+    /** Why the hub turned it down, for the user. Then only the user sends it again. */
+    val problem: String? = null,
+)
+
 @Serializable
 data class BetaSpace(
     val manifest: SpaceManifestInfo,
@@ -464,6 +518,8 @@ data class BetaSpace(
      * Saved before the first hub is asked, so one that is still listed shows a change that was interrupted.
      */
     val leavingHubs: Map<String, Long> = emptyMap(),
+    /** The oldest first. */
+    val waitingPosts: List<WaitingPost> = emptyList(),
 ) {
     val id: String get() = manifest.spaceId
     /** All hubs in the Space's settings, the one everyone should use first. */
@@ -499,8 +555,13 @@ data class BetaSpace(
             seenChangeByChannel = seenChangeByChannel - gone,
             readUntilMsByChannel = readUntilMsByChannel - gone,
             voiceParticipantsByChannel = voiceParticipantsByChannel - gone,
+            waitingPosts = waitingPosts.filterNot { it.channelId in gone },
         )
     }
+
+    /** Without those that are on the hub. */
+    internal fun withoutPosts(eventIds: Set<String>): BetaSpace =
+        if (waitingPosts.none { it.eventId in eventIds }) this else copy(waitingPosts = waitingPosts.filterNot { it.eventId in eventIds })
 
     fun isAdmin(accountIdHex: String): Boolean =
         accountIdHex == manifest.founderAccountHex || accountIdHex in manifest.adminAccounts
@@ -538,25 +599,27 @@ data class BetaSpace(
         return changed.copy(agreedHubs = hubs).let { if (activeHubUrl in hubs) it else it.onHub(hubs.first()) }
     }
 
-    /** Takes in what the hub says about one of its channels. */
-    internal fun withDigest(digest: SpaceDigestInfo): BetaSpace {
-        val id = digest.channelId
-        val readUntil = readUntilMsByChannel[id].takeIf { id !in seenSeqByChannel }
-        // Read on another hub. The time says whether anything is new, but not how much.
-        val unread = if (readUntil == null) digest.unreadCount.coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
-            else if (digest.latestAtMs > readUntil) 1 else 0
-        return copy(
-            manifest = manifest.copy(channels = manifest.channels.map { ch ->
-                if (ch.channelId != id) ch
-                else ch.copy(unreadCount = unread, lastSeq = digest.latestSeq, lastPreview = digest.latestPreview.ifEmpty { ch.lastPreview })
-            }),
-            seenSeqByChannel = if (readUntil == null) seenSeqByChannel
-                else seenSeqByChannel + (id to (digest.latestSeq - unread).coerceAtLeast(0L)),
-        )
+    /** Takes in what the hub says about its channels, by their ID. */
+    internal fun withDigests(digests: Map<String, SpaceDigestInfo>): BetaSpace {
+        val seen = seenSeqByChannel.toMutableMap()
+        val channels = manifest.channels.map { ch ->
+            val id = ch.channelId
+            val digest = digests[id] ?: return@map ch
+            val readUntil = readUntilMsByChannel[id].takeIf { id !in seenSeqByChannel }
+            // Read on another hub. The time says whether anything is new, but not how much.
+            val unread = if (readUntil == null) digest.unreadCount.coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
+                else if (digest.latestAtMs > readUntil) 1 else 0
+            if (readUntil != null) seen[id] = (digest.latestSeq - unread).coerceAtLeast(0L)
+            ch.copy(unreadCount = unread, lastSeq = digest.latestSeq, lastPreview = digest.latestPreview.ifEmpty { ch.lastPreview })
+        }
+        return copy(manifest = manifest.copy(channels = channels), seenSeqByChannel = seen)
     }
 
     /** Adds a new message, or shows what changed in one that is here. */
-    internal fun withEvent(event: SpaceMessageInfo): BetaSpace {
+    internal fun withEvent(event: SpaceMessageInfo, onScreen: Boolean = true): BetaSpace =
+        withoutPosts(setOf(event.eventId)).withConfirmed(event, onScreen)
+
+    private fun withConfirmed(event: SpaceMessageInfo, onScreen: Boolean): BetaSpace {
         val id = event.channelId
         val held = messagesByChannel[id].orEmpty()
         // Something happened to one from before those that are here. Adding it would hide the gap in between.
@@ -568,7 +631,7 @@ data class BetaSpace(
             manifest = manifest.copy(channels = manifest.channels.map { ch ->
                 if (ch.channelId != id) ch
                 else ch.copy(
-                    unreadCount = 0,
+                    unreadCount = if (onScreen) 0 else ch.unreadCount,
                     lastSeq = maxOf(ch.lastSeq, event.seq),
                     lastPreview = when {
                         // Something happened to an older one.
@@ -584,8 +647,29 @@ data class BetaSpace(
         )
     }
 
+    /**
+     * With what [hub] answered to a change, although others may have changed something since this Space was [asked] about.
+     * If that isn't the hub its messages are from, they have to be loaded again.
+     */
+    internal fun withAnswer(asked: BetaSpace, hub: String, event: SpaceMessageInfo, onScreen: Boolean): BetaSpace {
+        fun BetaSpace.held() = messagesByChannel[event.channelId].orEmpty().firstOrNull { it.eventId == event.eventId }
+        val held = held()
+        return when {
+            activeHubUrl.isNotBlank() && activeHubUrl != hub -> if (activeHubUrl == asked.activeHubUrl) onHub(hub) else this
+            // The hub sends every change to the open channel, so what came meanwhile is newer or followed by this one.
+            held == asked.held() || event.deleted && held != null -> onHub(hub).withEvent(event, onScreen)
+            else -> this
+        }
+    }
+
+    /** With the settings that [hub] answered, unless newer ones came since this Space was [asked] about. */
+    internal fun withAnswer(asked: BetaSpace, hub: String, manifest: SpaceManifestInfo): BetaSpace = when {
+        activeHubUrl == hub -> if (manifest.manifestRevision < this.manifest.manifestRevision) this else copy(manifest = manifest)
+        activeHubUrl == asked.activeHubUrl -> copy(manifest = manifest).onHub(hub)
+        else -> this
+    }
+
     val name: String get() = manifest.name
-    val totalUnread: Int get() = manifest.channels.sumOf { it.unreadCount }
 
     // A send acknowledgement can arrive ahead of posts we have not fetched yet.
     // Only advance past our own message if the previous sequence is already known.
@@ -796,10 +880,6 @@ object SpaceManifestVerifier {
     }
 }
 
-/**
- * Pure-KMP Zero-SPOF multi-hub selection & Selective Multi-Hub Hibernation planner:
- * keeps exactly 1 foreground hub active while marking all backup/background hubs parked.
- */
 /** The last time one Space was copied to its other hubs. */
 internal data class SpaceCopy(val version: Long, val atMs: Long, val complete: Boolean) {
     /** Changes go out after a minute. Edits and reactions have no number of their own, so also copy now and then. */
@@ -816,11 +896,6 @@ internal data class SpaceCopy(val version: Long, val atMs: Long, val complete: B
 }
 
 object SpaceHubFailoverPolicy {
-    data class HubPlan(
-        val foregroundHub: String,
-        val parkedHubs: List<String>,
-    )
-
     /**
      * Audit C-05: validate every candidate hub URL through [canonicalizeOperatorOriginUrl]
      * (rejects cleartext non-loopback HTTP, SSRF metadata hosts, embedded credentials, paths, and queries).
@@ -829,30 +904,21 @@ object SpaceHubFailoverPolicy {
         (manifestHubs + fallbackHubs)
             .mapNotNull { canonicalizeOperatorOriginUrl(it, allowLanHttp = false) }
             .distinct()
-
-    fun planSelectiveHibernation(
-        activeSpaceHub: String,
-        allJoinedSpaceHubs: List<String>,
-    ): HubPlan {
-        val fg = activeSpaceHub.trim().trimEnd('/')
-        val parked = allJoinedSpaceHubs
-            .map { it.trim().trimEnd('/') }
-            .filter { it.isNotEmpty() && it != fg }
-            .distinct()
-        return HubPlan(foregroundHub = fg, parkedHubs = parked)
-    }
 }
 
 /**
- * Pure-KMP `haydn://space/{spaceId}?code={inviteCode}&hub={encodedHub}` deep-link builder & parser.
+ * Pure-KMP `haydn://space/{spaceId}?code={inviteCode}&hub={encodedHub}` deep-link builder & parser. The Space's backup hubs
+ * follow as `hub2` and `hub3`, so that a link outlives its first hub. Older apps ignore them.
  */
 data class ParsedSpaceInvite(
     val spaceId: String,
     val inviteCode: String,
     val hubUrl: String?,
+    val backupHubs: List<String> = emptyList(),
 )
 
 object SpaceInviteLink {
+    private val LINK_START = Regex("(haydn:/|https://[^/?#]+)/space/", RegexOption.IGNORE_CASE)
     private val SPACE_ID_RE = Regex("^[a-zA-Z0-9_-]{1,64}$")
     private val INVITE_CODE_RE = Regex("^[0-9a-fA-F]{16,64}$")
 
@@ -901,7 +967,7 @@ object SpaceInviteLink {
         return out.copyOf(outLen).decodeToString()
     }
 
-    fun build(spaceId: String, inviteCode: String, hubUrl: String? = null): String {
+    fun build(spaceId: String, inviteCode: String, hubUrl: String? = null, backupHubs: List<String> = emptyList()): String {
         val sid = spaceId.trim()
         val code = inviteCode.trim().lowercase()
         require(SPACE_ID_RE.matches(sid)) { "Invalid space ID" }
@@ -909,14 +975,17 @@ object SpaceInviteLink {
         val base = "haydn://space/$sid?code=$code"
         val cleanHub = hubUrl?.trim()?.takeIf { it.isNotEmpty() }
             ?.let { canonicalizeOperatorOriginUrl(it, allowLanHttp = true) }
-        return if (cleanHub != null) "$base&hub=${percentEncode(cleanHub)}" else base
+            ?: return base
+        val backups = backupHubs.mapNotNull { canonicalizeOperatorOriginUrl(it, allowLanHttp = true) }.distinct() - cleanHub
+        return base + "&hub=${percentEncode(cleanHub)}" +
+            backups.take(2).mapIndexed { i, hub -> "&hub${i + 2}=${percentEncode(hub)}" }.joinToString("")
     }
 
     fun parse(raw: String): ParsedSpaceInvite? {
-        val trimmed = raw.trim()
-        val prefix = "haydn://space/"
-        if (!trimmed.startsWith(prefix, ignoreCase = true)) return null
-        val rest = trimmed.substring(prefix.length)
+        // People paste the whole message that it came in. Nothing makes web links yet, but a newer app may.
+        val rest = raw.split(Regex("\\s+")).firstNotNullOfOrNull { word ->
+            LINK_START.matchAt(word, 0)?.let { word.substring(it.value.length) }
+        } ?: return null
         val qIdx = rest.indexOf('?')
         if (qIdx <= 0) return null
         val spaceId = rest.substring(0, qIdx).trimEnd('/')
@@ -928,6 +997,8 @@ object SpaceInviteLink {
             val eq = pair.indexOf('=')
             if (eq <= 0) continue
             val k = pair.substring(0, eq).lowercase()
+            // Something from a newer app that nobody may skip.
+            if (k.startsWith("!")) return null
             val v = percentDecode(pair.substring(eq + 1)) ?: return null
             params[k] = v
         }
@@ -939,7 +1010,8 @@ object SpaceInviteLink {
         } else {
             null
         }
-        return ParsedSpaceInvite(spaceId = spaceId, inviteCode = code, hubUrl = hubUrl)
+        val backups = listOf("hub2", "hub3").mapNotNull { params[it] }.mapNotNull { canonicalizeOperatorOriginUrl(it, allowLanHttp = true) }
+        return ParsedSpaceInvite(spaceId, code, hubUrl, if (hubUrl == null) emptyList() else backups.distinct() - hubUrl)
     }
 }
 

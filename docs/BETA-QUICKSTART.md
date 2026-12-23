@@ -2,7 +2,7 @@
 
 ## 1. Start One or Two Independent Beta Relays
 
-The servers are in the separate `haydn-nodes` repository. Run the `cargo` commands below in that folder.
+The servers are in the separate `haydn-nodes` repository. Run the commands of this part in its folder, and those of parts 2 and 3 in this repository's folder.
 
 > **Important (Origin-Bound Falcon Proofs):** `--public-origin` MUST match the exact `host[:port]` URL configured in the Android app so origin-scoped Falcon HTTP proofs verify cleanly.
 
@@ -24,7 +24,7 @@ Configure the app's Relay URL as `http://127.0.0.1:8787` (debug builds allow cle
 
 - **A real server (HTTPS):**
 Set one up as described in `services/haydn-node/README.md` in the `haydn-nodes` repository, and use its address (`https://relay.example.org`) as the app's Relay URL.
-> **With several servers:** each chat stays on the server where it was started. If that server stops, its chats wait until it is back, and the ones on other servers go on. With two or more public servers every request is passed on by another one, so use three: with exactly two, each is only reached through the other.
+> **With several servers:** each chat is on two of them, unless that is turned off. If one stops, the chat goes on with the other. With two or more public servers every request is passed on by another one, so use three: with exactly two, each is only reached through the other.
 
 Optional second local operator (adjust `--public-origin` to match emulator `10.0.2.2:8788` or USB `127.0.0.1:8788`):
 ```powershell
@@ -37,7 +37,7 @@ cargo run --release -p haydn-relay -- --listen 127.0.0.1:8788 --public-origin 10
 pwsh -NoProfile -ExecutionPolicy Bypass -File core\scripts\build_android_coppice.ps1
 ```
 
-Outputs `libcoppice_mobile.so` + `libcoppice_mobile_jni.so` (16 KiB ELF aligned, API 28+) for `arm64-v8a` and `x86_64`. The app only ships `arm64-v8a`.
+Outputs `libcoppice_mobile.so` + `libcoppice_mobile_jni.so` (16 KiB ELF aligned, API 28+) for `arm64-v8a` and `x86_64`. Releases only contain `arm64-v8a`. Test builds also contain `x86_64` if it was built, for emulators on Intel and AMD computers.
 
 ## 3. Build & Install the Android Beta APK (JDK 21)
 
@@ -47,7 +47,7 @@ cd mobile
 .\gradlew.bat :shared:jvmTest :designSystem:testDebugUnitTest :androidApp:assembleDebug
 ```
 
-Install on connected Android phones (API 28+, from inside `mobile\`):
+Install on connected Android phones (API 28+, still inside `mobile`):
 
 ```powershell
 adb devices
@@ -58,8 +58,8 @@ adb -s <PHONE_B_SERIAL> install -r androidApp\build\outputs\apk\debug\androidApp
 ## 4. Two-Phone Beta Test Checklist (<2 Minutes First Reply)
 
 1. **Phone A (Alice):** Open Haydn → enter name → tap **Continue** (generates 24-word BIP39 identity + Falcon-padded-512 root + `SealedKeyStore`, publishes signed rev-1 `AccountStatement`).
-2. **Phone A:** Tap **New chat** (FAB) or **My card → Invite** → **Create single-use invite** → share the full pinned link (`https://<relay>/i/<token>#a=<account>&o=<offer_sha256>` or `haydn://invite/<token>#a=...&o=...`).
+2. **Phone A:** Tap **New chat** → **Create one-time invite** → let the other phone scan the code, or tap **Copy link** and share the full pinned link (`https://<relay>/i/<token>#a=<account>&o=<offer_sha256>` or `haydn://invite/<token>#a=...&o=...`).
 3. **Phone B (Bob):** Tap a `haydn://invite/...` link directly (opens Haydn automatically), OR open/paste the full `https://.../i/<token>#a=...&o=...` link in Onboarding or the Invites sheet → enter name + short hello (`<= 512 B`) → tap **Continue & send hello**.
-4. **Phone A:** Tap **1 contact request** pill → **Accept** → creates real `CoppiceOwner` + `FixedAccounts::direct` PQ DM and completes Coppice bootstrap/inventory admission automatically during sync.
-5. **Exchange encrypted messages:** Send text, tap a message to **Reply / React / Decrypt & save file / Hide here**, tap **Mic** for accessible tap-to-record Voice Note (**Record → Pause → Resume → Review → Send**), tap **+** to attach a client-encrypted file.
-6. **Progressive recovery & verification:** After the first confirmed two-way exchange, tap **Set up** on the recovery banner (`FLAG_SECURE` active) to view/save your 24 words. Open **Contact & Devices** to compare or **Read code aloud** for `SafetyCode` verification, and inspect **Settings → Who can see what?**.
+4. **Phone A:** Tap **Requests (1)** → **Accept** → creates real `CoppiceOwner` + `FixedAccounts::direct` PQ DM and completes Coppice bootstrap/inventory admission automatically during sync.
+5. **Exchange encrypted messages:** Send text, hold a message to react, reply, save its file or hide it on this phone. Tap the microphone for a voice note, which can be paused, resumed and heard before it is sent. Tap **+** to attach an encrypted photo or file.
+6. **Recovery words:** After the first confirmed two-way exchange, tap **Save words** on the banner to see and save your 24 words (`FLAG_SECURE` active). Then read **You → Who can see what?**.

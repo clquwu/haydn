@@ -51,6 +51,7 @@ internal fun SpacesSheet(
             SpaceSheet.Add -> {
                 SheetRow("Create Space", Icons.Rounded.Add) { navigate(SpaceSheet.Create) }
                 SheetRow("Join Space", Icons.Rounded.GroupAdd) { navigate(SpaceSheet.Join) }
+                WaitingSpaces(state, controller, action)
             }
             SpaceSheet.Create, SpaceSheet.Join -> {
                 val create = page == SpaceSheet.Create
@@ -76,6 +77,10 @@ internal fun SpacesSheet(
                 SheetTextField(address, "Space hub address", enabled = !action.busy, singleLine = true,
                     isError = origin == null)
                 if (origin == null) SheetHint("Use an HTTPS address or a local test hub.")
+                val backups = fields.backupsOf(origin)
+                if (!create && backups.isNotEmpty()) {
+                    SheetHint("If it doesn’t answer, Haydn asks ${backups.joinToString(" or ") { it.substringAfter("://") }}.")
+                }
                 val valid = if (create) id.encodeToByteArray().size in 1..64
                     else id.matches(Regex("[a-zA-Z0-9_-]{1,64}")) && detail.value().isNotBlank()
                 Button(
@@ -86,7 +91,7 @@ internal fun SpacesSheet(
                                     controller.setSpaceHubUrls((listOf(origin) + state.spaceHubUrls.drop(1)).distinct()).getOrThrow()
                                 }
                                 controller.createSpace(id, detail.value())
-                            } else controller.joinSpace(id, detail.value(), origin)
+                            } else controller.joinSpace(id, detail.value(), origin, backups)
                             joined(result.getOrThrow())
                             null
                         }
@@ -138,12 +143,16 @@ internal fun SpacesSheet(
 
 private fun TextFieldState.value() = text.toString().trim()
 
-internal class SpaceFormFields(private val hub: String, invite: ParsedSpaceInvite?) {
+internal class SpaceFormFields(private val hub: String, private var invite: ParsedSpaceInvite?) {
     val name = TextFieldState(invite?.spaceId.orEmpty())
     val detail = TextFieldState(invite?.inviteCode.orEmpty())
     val address = TextFieldState(invite?.hubUrl ?: hub)
 
+    /** The backup hubs in the link. They don't belong to an address that was typed in. */
+    fun backupsOf(origin: String?): List<String> = invite?.takeIf { it.hubUrl != null && it.hubUrl == origin }?.backupHubs.orEmpty()
+
     fun fill(invite: ParsedSpaceInvite) {
+        this.invite = invite
         name.setTextAndPlaceCursorAtEnd(invite.spaceId)
         detail.setTextAndPlaceCursorAtEnd(invite.inviteCode)
         address.setTextAndPlaceCursorAtEnd(invite.hubUrl ?: hub)
@@ -203,9 +212,9 @@ private fun CreateChannel(spaceId: String, controller: HaydnBetaController, acti
 private fun InviteDetails(space: BetaSpace, action: EditorAction, share: (String) -> Unit) {
     val context = LocalContext.current
     val code = space.manifest.inviteCode
-    val link = remember(space.id, code, space.activeHubUrl) {
+    val link = remember(space.id, code, space.activeHubUrl, space.hubs) {
         try {
-            SpaceInviteLink.build(space.id, code, space.activeHubUrl)
+            SpaceInviteLink.build(space.id, code, space.activeHubUrl, space.hubs)
         } catch (_: IllegalArgumentException) {
             null
         }
@@ -221,7 +230,7 @@ private fun InviteDetails(space: BetaSpace, action: EditorAction, share: (String
             Spacer(Modifier.width(8.dp))
             Text("Copy invite link")
         }
-        Button({ share(link) }, SheetControl, enabled = !action.busy) {
+        Button({ share("Join ${space.name} on Haydn. $link\n$GET_HAYDN") }, SheetControl, enabled = !action.busy) {
             Icon(Icons.Rounded.Share, null)
             Spacer(Modifier.width(8.dp))
             Text("Share invite link")

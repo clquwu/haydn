@@ -177,7 +177,8 @@ fun HaydnOnboardingScreen(
                             SettingSwitchRow(
                                 title = "Remove all other devices",
                                 subtitle = if (revokeOtherDevices) {
-                                    "Your old phone and linked browsers lose access. Your contacts start a new chat with this phone."
+                                    (if (BuildConfig.LINKED_BROWSER) "Your old phone and linked browsers lose access." else "Your old phone loses access.") +
+                                        " Your contacts start a new chat with this phone."
                                 } else {
                                     "Your contacts keep writing to your old phone. Those messages won’t arrive here. Only choose this if you still use it."
                                 },

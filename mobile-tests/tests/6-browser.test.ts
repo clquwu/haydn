@@ -17,6 +17,7 @@ let browser: BrowserContext;
 let page: Page;
 
 test.beforeAll(async () => {
+  expect(await fetch(`http://localhost:${PORT}/`).then(() => true, () => false), `port ${PORT} is in use`).toBe(false);
   server = spawn('python3', ['-m', 'http.server', String(PORT), '--bind', '127.0.0.1', '--directory', join(__dirname, '../../web')], { stdio: 'ignore' });
   profile = mkdtempSync(join(tmpdir(), 'haydn-browser-'));
   // The phone's link names the relay as an emulator sees it.

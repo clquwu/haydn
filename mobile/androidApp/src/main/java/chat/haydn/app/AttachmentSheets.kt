@@ -2,6 +2,10 @@
 
 package chat.haydn.app
 
+import androidx.compose.ui.keepScreenOn
+import androidx.compose.runtime.DisposableEffect
+import androidx.activity.compose.LocalActivity
+import android.content.pm.ActivityInfo
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -62,6 +66,16 @@ fun VoiceRecorderBar(
     onDiscard: () -> Unit,
 ) {
     val visible = draft.phase != VoiceDraftState.Phase.IDLE || draft.error != null
+    // Otherwise the screen turns off while somebody talks, which ends the recording. So does turning the phone.
+    if (draft.phase == VoiceDraftState.Phase.RECORDING) {
+        val activity = LocalActivity.current
+        Box(Modifier.keepScreenOn())
+        DisposableEffect(activity) {
+            val before = activity?.requestedOrientation
+            activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LOCKED
+            onDispose { if (before != null) activity.requestedOrientation = before }
+        }
+    }
     HaydnReveal(visible) {
         // Keep only presentation data during exit. Never retain recorded bytes.
         val phase = rememberExitFrame(visible, draft.phase)

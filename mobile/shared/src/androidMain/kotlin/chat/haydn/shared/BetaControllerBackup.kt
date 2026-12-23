@@ -1,5 +1,9 @@
 package chat.haydn.shared
 
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.async
+import kotlinx.coroutines.CancellationException
 import java.io.IOException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -85,27 +89,25 @@ internal suspend fun AndroidHaydnBetaController.importEncryptedKeyBackupWithPass
     HaydnKeyBackup.importWithPasskeyPrf(rawBackupJson, prfDeriver)
 }
 
+/** The words as they are used, or an error if they aren't those of [accountIdHex]. */
+internal suspend fun AndroidHaydnBetaController.checkRecoveryWords(accountIdHex: String, words: List<String>): List<String> {
+    val cleaned = words.map { it.trim().lowercase() }
+    require(cleaned.size == 24 && Bip39.validate24Words(cleaned)) { HaydnErrorCopy.CHECK_WORDS }
+    val seed = Bip39.toSeed64(cleaned)
+    val seedHex = seed.toHexLower()
+    seed.fill(0)
+    val derived = p0Engine.deriveIdentity(HaydnConstants.IDENTITY_NAMESPACE, seedHex)
+    require(derived.accountIdHex == accountIdHex) { "Those 24 words belong to a different account." }
+    return cleaned
+}
+
 private suspend fun AndroidHaydnBetaController.resolveWordsForExport(
     meAccountIdHex: String,
     explicitWords: List<String>?,
 ): List<String> {
     val sealedWords = stateStore.readPendingRecoveryWords(meAccountIdHex)
     val chosen = when {
-        explicitWords != null && explicitWords.isNotEmpty() -> {
-            val cleaned = explicitWords.map { it.trim().lowercase() }
-            require(cleaned.size == 24 && Bip39.validate24Words(cleaned)) {
-                HaydnErrorCopy.CHECK_WORDS
-            }
-            // Verify supplied words match the active account before exporting!
-            val seed = Bip39.toSeed64(cleaned)
-            val seedHex = seed.toHexLower()
-            seed.fill(0)
-            val derived = p0Engine.deriveIdentity(HaydnConstants.IDENTITY_NAMESPACE, seedHex)
-            require(derived.accountIdHex == meAccountIdHex) {
-                "Those 24 words belong to a different account."
-            }
-            cleaned
-        }
+        explicitWords != null && explicitWords.isNotEmpty() -> checkRecoveryWords(meAccountIdHex, explicitWords)
         sealedWords != null -> sealedWords
         else -> error("Your 24 recovery words were already cleared from this phone. Enter them once to export an encrypted backup file.")
     }
@@ -136,6 +138,10 @@ private class RelaySlotServer(private val app: AndroidHaydnBetaController, addre
 
     override suspend fun put(slotId: String, revision: Long, sealed: ByteArray) {
         relay.putBackupSlot(slotId, revision, sealed, app.proofSigner("PUT", "/v1/backup/slots/$slotId", sealed))
+    }
+
+    override suspend fun delete(slotId: String) {
+        if (!relay.deleteBackupSlot(slotId, app.proofSigner("DELETE", "/v1/backup/slots/$slotId"))) throw IOException("The backup server didn’t answer")
     }
 }
 
@@ -181,7 +187,8 @@ private fun AndroidHaydnBetaController.restoreDirectory(stored: StoredDirectory,
         bundle.copy(
             directoryBackupOffAtMs = if (turnedOff) directory.updatedAtMs else 0L,
             // Another server's list may have named others that couldn't be reached yet. Their hub knows if they are gone.
-            pendingSpaceRestores = (directory.spaces + bundle.pendingSpaceRestores).distinctBy { it.spaceId },
+            pendingSpaceRestores = (directory.spaces + bundle.pendingSpaceRestores).distinctBy { it.spaceId }
+                .filter { entry -> bundle.appState.spaces.none { it.id == entry.spaceId } },
             knownSpaceHubs = (directory.knownSpaceHubs + bundle.knownSpaceHubs).distinct(),
             oldChatsToClose = bundle.withOldChats(directory.contacts),
             // A key this install made is already published with the username.
@@ -223,6 +230,12 @@ internal fun List<BetaConversation>.withRestoredContacts(contacts: List<Recovery
     return byId.values.toList()
 }
 
+/** Until the restore looked at a server, whatever that one has counts as unknown here, also after the app was closed in between. */
+internal fun PersistedBetaBundle.withNothingRestoredYet(): PersistedBetaBundle {
+    val servers = appState.relayUrls.map { it.trim().trimEnd('/') }
+    return copy(directoryUnchecked = servers.associateWith { 0L }, backupUnchecked = servers)
+}
+
 private suspend fun AndroidHaydnBetaController.restoreMessages(subkeys: RecoveryBackupCrypto.RecoverySubkeys) {
     val account = bundle.appState.meAccountIdHex
     val relay = relayClient()
@@ -245,20 +258,32 @@ private suspend fun AndroidHaydnBetaController.restoreMessages(subkeys: Recovery
 
     val messages = mutableListOf<ArchivedTextMessage>()
     val missing = mutableMapOf<String, Long>()
-    val chunkChats = mutableMapOf<String, String>()
+    val chunkText = mutableMapOf<String, Map<String, Int>>()
     // What was just read from a server doesn't have to be looked for there again.
     val copies = mutableMapOf<String, BackupCopy>()
-    for (ref in manifest?.chunks.orEmpty()) {
+    val fetched = manifest?.chunks.orEmpty().chunked(4).flatMap { some ->
+        coroutineScope {
+            some.map { ref ->
+                async {
+                    val id = ref.objectIdHex
+                    var server = ""
+                    ref to runCatching {
+                        relay.getBackupChunk(id, proofSigner("GET", "/v1/backup/chunks/$id"), onFound = { server = it.trim().trimEnd('/') })
+                    }.onFailure { if (it is CancellationException) throw it }.getOrNull()?.let { server to it }
+                }
+            }.awaitAll()
+        }
+    }
+    for ((ref, found) in fetched) {
         val id = ref.objectIdHex
         val opened = runCatching {
-            var server = ""
-            val ct = requireNotNull(relay.getBackupChunk(id, proofSigner("GET", "/v1/backup/chunks/$id"), onFound = { server = it.trim().trimEnd('/') }))
+            val (server, ct) = requireNotNull(found)
             RecoveryBackupCrypto.openArchiveChunk(subkeys.archiveKey, account, id, ref.sha256Hex, ct).messages
                 .also { copies[server] = (copies[server] ?: BackupCopy()).let { it.copy(chunks = it.chunks + id) } }
         }.getOrNull()
         if (opened == null) missing[id] = PlatformCrypto.nowEpochMillis() else {
             messages += opened
-            opened.mainChat()?.let { chunkChats[id] = it }
+            chunkText[id] = opened.textByChat()
         }
     }
     val ids = messages.map { it.backupId }.distinct()
@@ -269,7 +294,7 @@ private suspend fun AndroidHaydnBetaController.restoreMessages(subkeys: Recovery
             archiveManifestRevision = manifest?.revision ?: 0L,
             archivedChunkRefs = manifest?.chunks.orEmpty(),
             archivedMessageEventIds = ids,
-            backupChunkChats = chunkChats,
+            backupChunkText = chunkText,
             backupCopies = bundle.backupCopies + copies,
             restoredBackupRevision = manifest?.takeIf { it.complete }?.revision ?: 0L,
             missingBackupChunks = missing,
@@ -288,37 +313,4 @@ private suspend fun AndroidHaydnBetaController.restoreMessages(subkeys: Recovery
             ),
         ),
     )
-}
-
-/**
- * Reopens restored Spaces. A hub that cannot be reached stays queued for a later sync. A Space the hub
- * no longer lists for this account (left, removed or deleted) is dropped, not joined again.
- */
-internal suspend fun AndroidHaydnBetaController.restorePendingSpacesLocked() {
-    val selectedSpace = bundle.appState.activeSpaceId
-    val selectedChannel = bundle.appState.activeSpaceChannelId
-    for ((hub, entries) in bundle.pendingSpaceRestores.groupBy { it.hubUrl }) {
-        // The hub's list also carries the current invite code, which may have changed since the backup.
-        val mine = runCatching { spaceClient().listSpaces(listOf(hub), bundle.appState.meAccountIdHex).second }
-            .getOrNull() ?: continue
-        val settled = entries.filter { entry ->
-            val manifest = mine.firstOrNull { it.spaceId == entry.spaceId }
-            manifest == null || bundle.appState.spaces.any { it.id == entry.spaceId } ||
-                runCatching { joinSpaceLocked(entry.spaceId, manifest.inviteCode, hub) }.recoverCatching {
-                    if ((it as? NotDoneException)?.userMessage != HaydnErrorCopy.SPACE_MOVED) throw it
-                    // It moved since the backup. The user decides about hubs this phone doesn't know.
-                    val space = BetaSpace(manifest, activeHubUrl = hub, membershipVerified = true, agreedHubs = listOf(hub))
-                    commitBundle(bundle.copy(appState = bundle.appState.copy(spaces = bundle.appState.spaces + space)))
-                }.isSuccess
-        }
-        commitBundle(bundle.copy(pendingSpaceRestores = bundle.pendingSpaceRestores - settled.toSet()))
-    }
-    // Joining selects a Space. Do not switch away from one the user is already in.
-    if (selectedSpace != null && selectedSpace != bundle.appState.activeSpaceId) {
-        commitBundle(
-            bundle.copy(
-                appState = bundle.appState.copy(activeSpaceId = selectedSpace, activeSpaceChannelId = selectedChannel),
-            ),
-        )
-    }
 }

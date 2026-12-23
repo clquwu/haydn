@@ -3,6 +3,10 @@ package chat.haydn.shared
 import android.content.Context
 import android.os.Build
 import android.util.Base64
+import java.io.File
+import java.io.IOException
+import java.text.SimpleDateFormat
+import java.util.Date
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -15,6 +19,10 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.long
 import org.coppice.client.CoppiceAccount
 import org.coppice.client.CoppiceApprovalPolicy
 import org.coppice.client.CoppiceBootstrap
@@ -27,10 +35,6 @@ import org.coppice.client.CoppiceOwner
 import org.coppice.client.CoppiceStorage
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.File
-import java.io.IOException
-import java.text.SimpleDateFormat
-import java.util.Date
 
 internal suspend fun AndroidHaydnBetaController.reconcilePendingHandlePublicationsInternal(): Int {
     val pending = bundle.pendingHandlePublications
@@ -274,6 +278,21 @@ internal suspend fun AndroidHaydnBetaController.republishRestoredHandle(relay: H
         if (error is kotlinx.coroutines.CancellationException) throw error
     }
 }
+
+/** Nobody can send a request to a username whose key was signed by a phone that isn't this one any more, or long ago. */
+internal fun AndroidHaydnBetaController.needsNewProof(published: ExactHandleLookup): Boolean =
+    published.sealedIntroPubkeyHex.lowercase() != bundle.sealedIntroPubHex || usernameProofEnds(
+        published.sealedIntroProofJson,
+        bundle.appState.linkedDevices.map { it.deviceIdHex } + bundle.appState.meDeviceIdHex,
+        PlatformCrypto.nowEpochMillis() / 1000L,
+    )
+
+/** Any of the account's [devices] will do, or two phones would replace each other's proof for ever. */
+internal fun usernameProofEnds(proofJson: String, devices: List<String>, nowSecs: Long): Boolean = runCatching {
+    val proof = Json.parseToJsonElement(proofJson).jsonObject
+    fun field(name: String) = proof.getValue(name).jsonPrimitive
+    devices.none { it.equals(field("device").content, ignoreCase = true) } || field("expires").long < nowSecs + 60L * 86_400L
+}.getOrDefault(true)
 
 /** Caller holds the writer lock and has already persisted the intent for every target. */
 internal suspend fun AndroidHaydnBetaController.publishQueuedHandleInternal(clean: String) {

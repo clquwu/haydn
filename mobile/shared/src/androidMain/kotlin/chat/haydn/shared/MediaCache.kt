@@ -32,13 +32,17 @@ class MediaCache(private val folder: File, private val maxBytes: Long = MAX_BYTE
             folder.mkdirs()
             if (size < 0) size = files().sumOf { it.length() }
             val sealed = PlatformCrypto.aes256GcmEncrypt(secret, content, id.encodeToByteArray())
-            val unfinished = File(folder, "unfinished")
+            val unfinished = File(folder, UNFINISHED)
             unfinished.writeBytes(sealed)
             if (!unfinished.renameTo(file)) return@quietly
             size += sealed.size
             if (size > maxBytes) {
+                // Android may have deleted some of it meanwhile.
+                val files = files()
+                size = files.sumOf { it.length() }
+                if (size <= maxBytes) return@quietly
                 // A bit more than needed, so this doesn't happen again with the next picture.
-                for (old in files().sortedBy { it.lastModified() }) {
+                for (old in files.sortedBy { it.lastModified() }) {
                     if (size <= maxBytes * 9 / 10) break
                     remove(old)
                 }
@@ -55,7 +59,7 @@ class MediaCache(private val folder: File, private val maxBytes: Long = MAX_BYTE
         size = -1
     }
 
-    private fun files(): List<File> = folder.listFiles().orEmpty().toList()
+    private fun files(): List<File> = folder.listFiles().orEmpty().filter { it.name != UNFINISHED }
 
     private fun file(id: String, secret: ByteArray) = File(folder, PlatformCrypto.sha256(secret + id.encodeToByteArray()).toHexLower())
 
@@ -69,5 +73,6 @@ class MediaCache(private val folder: File, private val maxBytes: Long = MAX_BYTE
 
     companion object {
         const val MAX_BYTES = 100L * 1024 * 1024
+        private const val UNFINISHED = "unfinished"
     }
 }

@@ -39,7 +39,7 @@ internal suspend fun AndroidHaydnBetaController.memberAnsweredCall(account: Stri
     val call = synchronized(callSm) { callSm.state }
     // They hide their IP address, and no server can carry the call.
     if (answer.relayOnly && call.turnServers.isEmpty()) return groupCallPeerLeft(answer.callIdHex, account)
-    _activeCall.value = synchronized(callSm) { callSm.onRemoteAnswerConnecting(answer.callIdHex) }
+    synchronized(callSm) { _activeCall.value = callSm.onRemoteAnswerConnecting(answer.callIdHex) }
     if (answer.sdp.startsWith("v=")) {
         runCatching { webRtcEngine.applyRemoteAnswerSdp(answer.callIdHex, account, answer.sdp) }
             .onFailure { groupCallPeerLeft(answer.callIdHex, account) }
@@ -54,13 +54,15 @@ internal fun AndroidHaydnBetaController.groupCallPeerLeft(callIdHex: String, acc
     val ringing = synchronized(callSm) { callSm.state.phase } == CallPhase.OUTGOING_RINGING
     if (if (ringing) !groupCall.isEmpty() else groupCall.hasJoined()) return
     controllerScope.launch {
-        if (synchronized(callSm) { callSm.state.callIdHex } == callIdHex) endActiveCall("everyone left")
+        endActiveCall("everyone left", callIdHex)
     }
 }
 
 private suspend fun AndroidHaydnBetaController.answerIfWanted(callIdHex: String, account: String, offer: GroupCallPeers.Offer) {
     if (!groupCall.onOffer(callIdHex, bundle.appState.meAccountIdHex, account, offer)) return
     val call = synchronized(callSm) { callSm.state }
+    // Hung up, and the others are told next.
+    if (call.callIdHex != callIdHex) return
     val iceMode = if (offer.relayOnly) IceTransportMode.RELAY_ONLY else call.iceMode
     runCatching {
         check(iceMode != IceTransportMode.RELAY_ONLY || call.turnServers.isNotEmpty())
@@ -80,7 +82,7 @@ private suspend fun AndroidHaydnBetaController.answerIfWanted(callIdHex: String,
 
 private suspend fun AndroidHaydnBetaController.offerConnection(account: String) {
     val call = synchronized(callSm) { callSm.state }
-    if (findActiveDmMetaForAccount(account) == null) return
+    if (!groupCall.isIn(call.callIdHex) || findActiveDmMetaForAccount(account) == null) return
     groupCall.offered(account)
     runCatching {
         val sdp = webRtcEngine.createOutgoingOfferSdp(

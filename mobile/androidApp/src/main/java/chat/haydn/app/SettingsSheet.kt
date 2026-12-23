@@ -100,10 +100,12 @@ internal fun SettingsSheet(
                 SheetDivider()
                 SheetRow("My card", Icons.Rounded.Badge, onClick = onOpenDevices)
                 SheetDivider()
-                SheetRow("Linked devices & browsers", Icons.Rounded.Devices, state.deviceCountLabel) {
-                    linkedDevices = true
+                if (state.showsLinkedDevices()) {
+                    SheetRow(DEVICES_TITLE, Icons.Rounded.Devices, state.deviceCountLabel) {
+                        linkedDevices = true
+                    }
+                    SheetDivider()
                 }
-                SheetDivider()
                 SheetRow("Delete account", Icons.Rounded.DeleteForever) { deleteAccount = true }
             }
 
@@ -193,7 +195,13 @@ internal fun SettingsSheet(
                 }
             }
 
-            updates?.let { SheetGroup("App") { AppUpdateRow(it) } }
+            SheetGroup("App") {
+                updates?.let {
+                    AppUpdateRow(it)
+                    SheetDivider()
+                }
+                AboutRow()
+            }
 
             SheetGroup("Advanced") {
                 ExpandableRow("Device self-test", Icons.AutoMirrored.Rounded.FactCheck) {

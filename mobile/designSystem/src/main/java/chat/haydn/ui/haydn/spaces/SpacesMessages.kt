@@ -32,10 +32,9 @@ internal fun ColumnScope.ChannelChat(
     channel: SpaceChannel, messages: List<SpaceMessage>, voice: VoiceSession?, query: String,
     status: String?, sending: Boolean, actions: SpacesActions, back: () -> Unit,
 ) {
-    val draft = remember { TextFieldState() }
+    val draft = actions.draft?.invoke(channel.id) ?: remember { TextFieldState() }
     var searching by remember { mutableStateOf(false) }
-    val replying = actions.channel?.replyingTo
-    LaunchedEffect(replying) { if (replying != null) searching = false }
+    LaunchedEffect(actions.channel?.replyNumber) { if (actions.channel?.replyingTo != null) searching = false }
     val c = MaterialTheme.colorScheme
     val type = MaterialTheme.typography
     val controls = @Composable {
@@ -95,6 +94,7 @@ internal fun ColumnScope.ChannelChat(
         Text(status, Modifier.padding(horizontal = 16.dp, vertical = 4.dp).semantics { liveRegion = LiveRegionMode.Polite },
             style = type.bodyMedium, color = c.onSurfaceVariant)
     }
+    val loadOlder = actions.channel?.loadOlder.takeUnless { searching }
     if (messages.isEmpty()) {
         Box(Modifier.weight(1f).fillMaxWidth().padding(16.dp), contentAlignment = Alignment.Center) {
             if (unlinkedVault) {
@@ -111,6 +111,9 @@ internal fun ColumnScope.ChannelChat(
                 } else {
                     Text("Ask an admin to activate this private vault.", color = c.onSurfaceVariant)
                 }
+            } else if (loadOlder != null) {
+                // What is loaded can all be hidden.
+                LoadOlderButton(loadOlder)
             } else if (channel.canBrowse && status == null) {
                 Text(if (query.isBlank()) "No messages yet" else "No matches", color = c.onSurfaceVariant)
             }
@@ -137,22 +140,17 @@ internal fun ColumnScope.ChannelChat(
                 val grouped = query.isBlank() && !newDay && previous?.authorId == message.authorId &&
                     previous.role == message.role && message.timestamp - previous.timestamp in 0L..300_000L
                 Column {
+                    if (loadOlder != null && message.id == actions.channel?.messageAfterGap) LoadOlderButton(loadOlder)
                     if (newDay && day != null) DayHeader(dayLabel(day, today), Modifier.padding(top = 12.dp))
                     val found = message.foundIn
                     MessageRow(
-                        message, grouped, actions.channel.takeIf { channel.canChat && found == null },
+                        message, grouped, actions.channel.takeIf { (channel.canChat || message.waiting) && found == null },
                         time = if (day == null || day == today) message.time else "${dayLabel(day, today)}, ${message.time}",
                         openFound = found?.let { { actions.selectChannel(it.id) } },
                     )
                 }
             }
-            if (!searching) actions.channel?.loadOlder?.let { load ->
-                item {
-                    TextButton(load, Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
-                        Text("Load older messages")
-                    }
-                }
-            }
+            if (loadOlder != null) item { LoadOlderButton(loadOlder) }
         }
     }
     if (voice != null) VoiceBar(voice, actions)
@@ -168,12 +166,17 @@ internal fun ColumnScope.ChannelChat(
 }
 
 @Composable
+private fun LoadOlderButton(load: () -> Unit) {
+    TextButton(load, Modifier.fillMaxWidth().heightIn(min = 48.dp)) { Text("Load older messages") }
+}
+
+@Composable
 private fun MessageRow(
     message: SpaceMessage, grouped: Boolean, actions: ChannelActions?, time: String, openFound: (() -> Unit)?,
 ) {
     val c = MaterialTheme.colorScheme
     val type = MaterialTheme.typography
-    val available = actions?.takeUnless { message.deleted }
+    val available = actions?.takeUnless { message.deleted || message.waiting }
     val reply = available?.reply?.let { start -> { start(message) } }
     val interaction = if (openFound != null) {
         Modifier.heightIn(min = 48.dp).clickable(role = Role.Button, onClickLabel = "Open channel", onClick = openFound)

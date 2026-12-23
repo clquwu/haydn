@@ -1,5 +1,6 @@
 package chat.haydn.shared
 
+import kotlinx.serialization.json.Json
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNull
@@ -42,6 +43,22 @@ class GroupMessagesTest {
         // An older app only names the ID.
         assertNull(one.meant("x" to null))
         assertEquals("from vera", three.meant("x" to null))
+    }
+
+    /** Ana became Bea, and then somebody else took the name Ana. */
+    @Test
+    fun aMessageStaysWithItsSenderWhenNamesChange() {
+        val now = group.copy(memberDisplayNames = mapOf("me" to "Me", "vera" to "Bea", "mallory" to "Vera"))
+        val message = BetaMessage("x", fromMe = false, senderName = "Vera", senderAccount = "vera", text = "Hi", createdAtMs = 1, timeLabel = "")
+        val saved = Json.decodeFromString<BetaMessage>(Json.encodeToString(message))
+        val known = GroupMessages(now, "me", listOf(saved))
+        assertEquals("vera", known.senderOf("x"))
+        assertEquals("x", known.meant("x", "vera"))
+        assertNull(known.meant("x", "mallory"))
+        assertNull(known.newId("x", "vera", "Bea"), "the same message once more")
+        assertEquals("x:mallory", known.newId("x", "mallory", "Vera"))
+        // An older version only kept the name.
+        assertEquals("mallory", GroupMessages(now, "me", listOf(message.copy(senderAccount = null))).senderOf("x"))
     }
 
     @Test

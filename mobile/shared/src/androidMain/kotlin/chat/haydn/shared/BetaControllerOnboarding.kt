@@ -199,13 +199,14 @@ internal suspend fun AndroidHaydnBetaController.completeOnboardingInternal(
                             stateStore.saveBackupSubkeys(derived.accountIdHex, backupSubkeys.dirKey, backupSubkeys.archiveKey)
                             if (!inviteToken.isNullOrBlank()) {
                                 val parsed = parseInviteLinkPins(inviteToken, requirePins = true)
-                                reserveInviteInternal(
+                                val sent = reserveInviteInternal(
                                     token = parsed.token,
                                     introText = introText?.takeIf { it.isNotBlank() } ?: "Hi, I'm $cleanName on Haydn!",
                                     expectedCreatorAccount = parsed.accountPin!!,
                                     expectedOfferSha256 = parsed.offerSha256Pin!!,
                                     strictOriginUrl = parsed.strictOriginUrl,
                                 )
+                                if (!sent) commitBundle(bundle.copy(appState = bundle.appState.copy(requestNotSent = true)))
                             }
                             return@runCatching
                         }
@@ -569,7 +570,8 @@ internal suspend fun AndroidHaydnBetaController.completeOnboardingInternal(
                 pendingHandlePublications = onboardingPublications(chosenHandle, cleanName, effectiveRelayUrls),
                 handleDiscoveryReconciled = (restoreWords == null),
                 archiveManifestSlotIdHex = backupSubkeys.archiveManifestSlotIdHex,
-            ).let { if (restoreWords != null && revokeOtherDevicesOnRestore) it.withOtherDevicesRemoved() else it },
+            ).let { if (restoreWords != null) it.withNothingRestoredYet() else it }
+                .let { if (restoreWords != null && revokeOtherDevicesOnRestore) it.withOtherDevicesRemoved() else it },
         )
         liveFencedConversations.clear()
         cachedOwnerSessions.clear()

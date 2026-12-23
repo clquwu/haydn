@@ -83,8 +83,10 @@ data class BrowserMessage(
 
 object BrowserCompanion {
     const val MAX_MESSAGES_PER_CHAT = 60
-    const val MAX_CHAT_CHARS = 60_000
-    const val MAX_UPDATE_CHARS = 150_000
+    /** Of its messages as they are sent. A character can take six bytes there. */
+    const val MAX_CHAT_BYTES = 200_000
+    /** What the relay takes in one message. */
+    const val MAX_UPDATE_BYTES = 512 * 1024
     /** The relay holds 4 MB per browser, so a long list of chats goes out over several syncs. */
     const val MAX_UPDATES_AT_ONCE = 8
     const val MAX_REQUEST_AGE_MS = 10L * 60 * 1000
@@ -148,13 +150,13 @@ object BrowserCompanion {
 
     /** [chat] without what has expired. [reactions] are by message. */
     internal fun toBrowser(chat: BetaConversation, reactions: Map<String, Map<String, String>>?): BrowserChat {
-        var room = MAX_CHAT_CHARS
+        var room = MAX_CHAT_BYTES
         val expiry = chat.messages.filter { it.expiresAtMs != null }.associate { it.eventIdHex to it.expiresAtMs }
         val newest = chat.messages.asReversed().asSequence()
             .filter { !it.hiddenLocally }
             .take(MAX_MESSAGES_PER_CHAT)
             .map { toBrowser(it, reactions?.get(it.eventIdHex) ?: it.reactions, it.replyExpiresAtMs ?: expiry[it.replyToEventIdHex]) }
-            .takeWhile { room -= it.text.length + 200; room > 0 }
+            .takeWhile { room -= json.encodeToString(it).encodeToByteArray().size + 1; room > 0 }
             .toList()
         return BrowserChat(
             id = chat.id,
@@ -166,18 +168,19 @@ object BrowserCompanion {
         )
     }
 
-    /** Splits changed chats into updates small enough for one relay message each. */
-    fun batches(chats: List<BrowserChat>): List<List<BrowserChat>> {
+    /** Splits changed chats into updates small enough for one relay message each. Every update also names all chats in [order]. */
+    fun batches(chats: List<BrowserChat>, order: List<String> = emptyList()): List<List<BrowserChat>> {
+        val room = minOf(MAX_CHAT_BYTES, MAX_UPDATE_BYTES - 2_000 - json.encodeToString(order).length)
         val out = mutableListOf<MutableList<BrowserChat>>()
         var size = 0
         for (chat in chats) {
-            val chars = chat.messages.sumOf { it.text.length + 200 }
-            if (out.isEmpty() || size + chars > MAX_UPDATE_CHARS) {
+            val bytes = json.encodeToString(chat).encodeToByteArray().size + 1
+            if (out.isEmpty() || size + bytes > room) {
                 out += mutableListOf<BrowserChat>()
                 size = 0
             }
             out.last() += chat
-            size += chars
+            size += bytes
         }
         return out
     }

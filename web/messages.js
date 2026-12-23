@@ -9,19 +9,26 @@ export const tooLong = (text, group) =>
   bytes(text) > 28 * 1024 || bytes(JSON.stringify(text)) > (group ? 7_700 : 32_000);
 
 export class Outbox {
-  /** id -> {chat, text, at, tried, state}, where state is `waiting`, `failed` or `sent`. */
+  /**
+   * id -> {chat, text, at, tried, state}, where state is `waiting`, `failed` or `sent`. `sending` is true during a request,
+   * `tried` is when the last one ended, and `taken` whether the server took it then.
+   */
   #messages = new Map();
+  /** Another number whenever something here looks different. */
+  version = 0;
 
   add(id, chat, text, at) {
     this.#messages.set(id, { chat, text, at, tried: 0, state: 'waiting' });
+    this.version++;
   }
 
   get(id) { return this.#messages.get(id); }
-  delete(id) { this.#messages.delete(id); }
+  delete(id) { if (this.#messages.delete(id)) this.version++; }
 
   /** Puts back what an earlier page left behind. */
   restore(saved) {
     for (const { id, chat, text, at, state } of saved) if (!this.#messages.has(id)) this.#messages.set(id, { chat, text, at, tried: 0, state });
+    this.version++;
   }
 
   /** What has to survive a reload: everything the phone has not taken yet. */
@@ -30,23 +37,37 @@ export class Outbox {
   }
 
   of(chat) {
-    return [...this.#messages].filter(([, m]) => m.chat === chat).map(([id, m]) => ({ id, ...m }));
+    // Even when the phone has taken it, only the phone's own copy knows whether it was sent.
+    return [...this.#messages].filter(([, m]) => m.chat === chat)
+      .map(([id, m]) => ({ id, ...m, status: m.state === 'failed' ? 'Not sent' : 'Sending' }));
   }
 
-  /** The IDs to send again now. */
+  /** The IDs to send now, at most one for each chat: a message waits until the server has those written before it. */
   due(now) {
-    return [...this.#messages].filter(([, m]) => m.state === 'waiting' && now - m.tried > RETRY_MS).map(([id]) => id);
+    const ids = [];
+    const held = new Set();
+    for (const [id, m] of this.#messages) {
+      if (m.state !== 'waiting' || held.has(m.chat)) continue;
+      const pausing = now - m.tried <= RETRY_MS;
+      // The phone still has time to answer.
+      if (m.taken && pausing) continue;
+      held.add(m.chat);
+      if (!m.sending && !pausing) ids.push(id);
+    }
+    return ids;
   }
 
-  /** The phone's answer. After a yes the message is only shown until the phone's own copy arrives. */
+  /** The phone's answer. After a yes the message is only shown until the phone sends the chat, which it always does then. */
   answered(id, ok) {
     const message = this.#messages.get(id);
     if (message) message.state = ok ? 'sent' : 'failed';
+    this.version++;
   }
 
   retry(id) {
     const message = this.#messages.get(id);
     if (message) Object.assign(message, { state: 'waiting', tried: 0 });
+    this.version++;
   }
 
   /** The phone sent `chats`, and `order` names every chat there still is. */
@@ -55,8 +76,42 @@ export class Outbox {
     const fresh = new Set(chats.map((chat) => chat.id));
     const existing = new Set(order);
     for (const [id, m] of this.#messages) {
-      if (shown.has(id) || !existing.has(m.chat) || (m.state === 'sent' && fresh.has(m.chat))) this.#messages.delete(id);
+      if (shown.has(id) || !existing.has(m.chat) || (m.state === 'sent' && fresh.has(m.chat))) this.delete(id);
     }
+  }
+}
+
+/** Sends what waits with `post`, so that the phone gets a chat's messages in the order they were written. */
+export class Sender {
+  #outbox;
+  #post;
+  #refused;
+
+  constructor(outbox, post, refused) {
+    this.#outbox = outbox;
+    this.#post = post;
+    this.#refused = refused;
+  }
+
+  /** Call it whenever something may have to go out. */
+  run() { for (const id of this.#outbox.due(Date.now())) this.#send(id); }
+
+  async #send(id) {
+    const message = this.#outbox.get(id);
+    message.sending = true;
+    try {
+      // The phone ignores a repeated ID, so trying again can't send a message twice.
+      await this.#post({ id, chat: message.chat, text: message.text });
+      message.taken = true;
+    } catch (error) {
+      message.taken = false;
+      if (error.refused) {
+        this.#outbox.answered(id, false);
+        this.#refused();
+      }
+    }
+    Object.assign(message, { sending: false, tried: Date.now() });
+    this.run();
   }
 }
 
@@ -107,15 +162,28 @@ export class Keeper {
   }
 }
 
-/** Removes expired messages from `chats` and returns when the next one expires. `now` is the phone's time. */
+/** Tells whether any of `parts` is another one than at the last call. */
+export function watch() {
+  let last = [];
+  return (...parts) => {
+    const changed = parts.length !== last.length || parts.some((part, i) => part !== last[i]);
+    last = parts;
+    return changed;
+  };
+}
+
+/** Removes expired messages from `chats`, whose lists are new then, and returns when the next one expires. `now` is the phone's time. */
 export function dropExpired(chats, now) {
   let next = Infinity;
   for (const chat of chats) {
     let expired = false;
     for (const message of chat.messages) {
       const { expires, quote_expires: quoteExpires } = message;
-      if (quoteExpires && quoteExpires <= now) delete message.quote;
-      else if (quoteExpires) next = Math.min(next, quoteExpires);
+      if (quoteExpires && quoteExpires <= now) {
+        delete message.quote;
+        delete message.quote_expires;
+        expired = true;
+      } else if (quoteExpires) next = Math.min(next, quoteExpires);
       if (!expires) continue;
       if (expires <= now) expired = true;
       else next = Math.min(next, expires);

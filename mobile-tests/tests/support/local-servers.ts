@@ -18,12 +18,15 @@ const listening = (port: number) => new Promise<boolean>((done) => {
  * be cut off from one of them, and a server has the same address for phones and for other servers.
  */
 export function localServers(name: string) {
-  const data = mkdtempSync(join(tmpdir(), `haydn-${name}-`));
+  // Made with the first server, because listing the tests runs this too.
+  let folder = '';
+  const data = () => folder ||= mkdtempSync(join(tmpdir(), `haydn-${name}-`));
   const running = new Map<number, number>();
   // The test tool now and then drops these routes, so they are set again every second.
   const routes = new Map<Phone, Set<number>>();
   const route = (phone: Phone, port: number) => adb(phone, 'reverse', `tcp:${port}`, `tcp:${port}`);
-  const keepRoutes = setInterval(() => {
+  let keepRoutes: NodeJS.Timeout | undefined;
+  const keep = () => keepRoutes ??= setInterval(() => {
     for (const [phone, ports] of routes) for (const port of ports) try { route(phone, port); } catch { /* Next second. */ }
   }, 1_000);
 
@@ -36,8 +39,10 @@ export function localServers(name: string) {
   };
   return {
     async start(port: number, other: number) {
+      // Or the test would talk to somebody else's server.
+      expect(await listening(port), `port ${port} is in use`).toBe(false);
       const server = spawn(join(bin, 'haydn-relay'), [
-        '--listen', `127.0.0.1:${port}`, '--public-origin', `127.0.0.1:${port}`, '--data-dir', join(data, `${port}`), '--operator', `Haydn-Test-${port}`,
+        '--listen', `127.0.0.1:${port}`, '--public-origin', `127.0.0.1:${port}`, '--data-dir', join(data(), `${port}`), '--operator', `Haydn-Test-${port}`,
       ], { env: { ...process.env, HAYDN_OHTTP_ALLOWED_TARGETS: address(other) }, stdio: 'ignore', detached: true });
       server.unref();
       running.set(port, server.pid!);
@@ -47,6 +52,7 @@ export function localServers(name: string) {
     allow(phone: Phone, port: number) {
       routes.set(phone, (routes.get(phone) ?? new Set()).add(port));
       route(phone, port);
+      keep();
     },
     cutOff(phone: Phone, port: number) {
       routes.get(phone)?.delete(port);
@@ -54,11 +60,13 @@ export function localServers(name: string) {
     },
     /** Reads or, while the server is stopped, changes a server's database. */
     ask: (port: number, question: string) =>
-      execFileSync('sqlite3', [join(data, `${port}`, 'haydn_relay_meta.sqlite'), question], { encoding: 'utf8' }).trim(),
+      execFileSync('sqlite3', [join(data(), `${port}`, 'haydn_relay_meta.sqlite'), question], { encoding: 'utf8' }).trim(),
     async stopAll() {
       clearInterval(keepRoutes);
+      for (const [phone, ports] of routes) for (const port of ports) try { adb(phone, 'reverse', '--remove', `tcp:${port}`); } catch { /* Gone already. */ }
+      routes.clear();
       for (const port of [...running.keys()]) await stop(port);
-      rmSync(data, { recursive: true, force: true });
+      if (folder) rmSync(folder, { recursive: true, force: true });
     },
   };
 }

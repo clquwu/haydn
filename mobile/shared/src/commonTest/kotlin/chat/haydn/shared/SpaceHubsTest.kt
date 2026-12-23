@@ -56,6 +56,7 @@ class SpaceHubsTest {
     }
 
     private fun digest(seq: Long, unread: Long, atMs: Long) = SpaceDigestInfo("s", "general", seq, unread, "Hi", atMs)
+    private fun BetaSpace.with(digest: SpaceDigestInfo) = withDigests(mapOf(digest.channelId to digest))
     private val BetaSpace.unread get() = manifest.channels.single().unreadCount
 
     @Test
@@ -64,17 +65,17 @@ class SpaceHubsTest {
             messagesByChannel = mapOf("general" to listOf(message.copy(seq = 1_000, createdAtMs = 50))), seenSeqByChannel = mapOf("general" to 1_000L))
         val moved = held.onHub(second)
         // Asked from 0, so the hub counts everything.
-        val same = moved.withDigest(digest(400, unread = 400, atMs = 50))
+        val same = moved.with(digest(400, unread = 400, atMs = 50))
         assertEquals(0, same.unread)
         assertEquals(400L, same.seenSeqByChannel["general"])
-        assertEquals(1, same.withDigest(digest(401, unread = 1, atMs = 60)).unread)
-        val new = moved.withDigest(digest(401, unread = 401, atMs = 60))
+        assertEquals(1, same.with(digest(401, unread = 1, atMs = 60)).unread)
+        val new = moved.with(digest(401, unread = 401, atMs = 60))
         assertEquals(1, new.unread)
         assertEquals(400L, new.seenSeqByChannel["general"])
         // Back again before the channel was opened.
-        assertEquals(0, new.onHub(first).withDigest(digest(1_000, unread = 1_000, atMs = 50)).unread)
+        assertEquals(0, new.onHub(first).with(digest(1_000, unread = 1_000, atMs = 50)).unread)
         // Never opened, so everything in it is new.
-        assertEquals(12, held.copy(messagesByChannel = emptyMap(), seenSeqByChannel = emptyMap()).onHub(second).withDigest(digest(12, 12, 60)).unread)
+        assertEquals(12, held.copy(messagesByChannel = emptyMap(), seenSeqByChannel = emptyMap()).onHub(second).with(digest(12, 12, 60)).unread)
     }
 
     @Test
@@ -83,6 +84,19 @@ class SpaceHubsTest {
         fun BetaSpace.after(seq: Int) = withEvent(message.copy(seq = seq.toLong(), eventId = "e$seq")).messagesByChannel.getValue("general")
         assertEquals((1L..252L).toList(), with(251).after(252).map { it.seq })
         assertEquals((2L..201L).toList(), with(200).after(201).map { it.seq })
+    }
+
+    @Test
+    fun aPostThatGoesOutLateLeavesItsChannelUnread() {
+        val held = space.copy(
+            manifest = space.manifest.copy(channels = listOf(SpaceChannelInfo("general", "general", unreadCount = 3))),
+            messagesByChannel = mapOf("general" to listOf(message.copy(seq = 10))), seenSeqByChannel = mapOf("general" to 10L),
+        )
+        val mine = message.copy(seq = 14, eventId = "mine")
+        val elsewhere = held.withEvent(mine, onScreen = false)
+        assertEquals(3, elsewhere.unread)
+        assertEquals(10L, elsewhere.seenSeqByChannel["general"])
+        assertEquals(0, held.withEvent(mine).unread)
     }
 
     @Test
@@ -178,6 +192,43 @@ class SpaceHubsTest {
         assertEquals(listOf("https://mine.example"), follow(before, "https://mine.example/"))
         assertEquals(emptyList(), follow(before, "https://other.example"))
         assertEquals(listOf("https://other.example"), follow(before.copy(socks5ProxyAddress = "127.0.0.1:9050"), "https://other.example"))
+    }
+
+    @Test
+    fun aSlowAnswerDoesNotUndoWhatHappenedMeanwhile() {
+        fun BetaSpace.shown() = messagesByChannel["general"].orEmpty().singleOrNull()
+        fun BetaSpace.with(event: SpaceMessageInfo) = copy(messagesByChannel = mapOf("general" to listOf(event)))
+        val mine = message.copy(reactions = mapOf("👍" to listOf("me")))
+        val both = message.copy(reactions = mapOf("👍" to listOf("me", "bob")))
+        assertEquals(mine, space.withAnswer(space, first, mine, onScreen = true).shown())
+        assertEquals(both, space.with(both).withAnswer(space, first, mine, onScreen = true).shown())
+        // The text goes, whatever else happened to it.
+        val gone = message.copy(body = "", deleted = true)
+        assertEquals(gone, space.with(both).withAnswer(space, first, gone, onScreen = true).shown())
+        // Another hub answered, so its messages have to be loaded. But not if the Space has moved on by itself.
+        assertEquals(space.onHub(second), space.withAnswer(space, second, mine, onScreen = true))
+        val moved = space.onHub("https://three.example")
+        assertEquals(moved, moved.withAnswer(space, second, mine, onScreen = true))
+
+        fun settings(revision: Long, name: String) = space.manifest.copy(manifestRevision = revision, name = name)
+        val renamed = space.copy(manifest = settings(3, "Renamed"))
+        assertEquals("Mine", space.withAnswer(space, first, settings(2, "Mine")).name)
+        assertEquals("Renamed", renamed.withAnswer(space, first, settings(2, "Mine")).name)
+        assertEquals("Mine", renamed.withAnswer(space, first, settings(4, "Mine")).name)
+        assertEquals(space.onHub(second).copy(manifest = settings(2, "Mine")), space.withAnswer(space, second, settings(2, "Mine")))
+        assertEquals(moved, moved.withAnswer(space, second, settings(2, "Mine")))
+    }
+
+    @Test
+    fun aRefreshThatStartedEarlierDoesNotRemoveASpaceJoinedAgain() {
+        val app = HaydnAppState(meAccountIdHex = "bob", spaces = listOf(space), activeSpaceId = "s")
+        val refresh = SpacesRefresh(app.spaces).apply { removed += "s" }
+        assertEquals(emptyList(), refresh.takenInto(app).spaces)
+        val again = app.copy(spaces = listOf(space.copy(manifest = space.manifest.copy(manifestRevision = 3))))
+        assertEquals(again, refresh.takenInto(again))
+        refresh.deleted += "s"
+        assertEquals("s", refresh.takenInto(app).deletedSpaces.single().id)
+        assertEquals(again, refresh.takenInto(again))
     }
 
     @Test

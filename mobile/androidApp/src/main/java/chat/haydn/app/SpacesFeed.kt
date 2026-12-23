@@ -26,16 +26,17 @@ internal class SpacesFeed(
 @Composable
 internal fun rememberSpacesFeed(
     space: BetaSpace?, channel: SpaceChannel?, vault: BetaConversation?, controller: HaydnBetaController,
-    me: String, visible: Boolean, openMessage: (SpaceMessage) -> Unit,
+    me: String, myName: String, visible: Boolean, openMessage: (SpaceMessage) -> Unit,
 ): SpacesFeed = key(space?.id, channel?.id, channel?.kind, vault?.id, channel?.readOnly, channel?.canBrowse) {
     val scope = rememberCoroutineScope()
     var query by remember { mutableStateOf("") }
     var sending by remember { mutableStateOf(false) }
     var reply by remember { mutableStateOf<SpaceMessage?>(null) }
+    var replyNumber by remember { mutableIntStateOf(0) }
     var feedback by remember { mutableStateOf<String?>(null) }
     var loading by remember { mutableStateOf(false) }
     /** The oldest message when the hub had none before it. Older ones can leave the phone again, and then this isn't true any more. */
-    var firstOfAll by remember { mutableStateOf<Any?>(null) }
+    var firstOfAll by remember { mutableStateOf<HubPosition?>(null) }
     var changes by remember { mutableIntStateOf(0) }
     val sid = space?.id.orEmpty()
     val cid = channel?.id.orEmpty()
@@ -59,7 +60,8 @@ internal fun rememberSpacesFeed(
             .onFailure { searchError = (it as? NotDoneException)?.userMessage ?: if (everywhere) "Could not search this Space." else "Could not search this channel." }
     }
     val events = remember(recent, hosted) { space?.hostedEvents(cid, recent).orEmpty() }
-    val messages = remember(events, space?.manifest, vault, query, page) {
+    val waiting = space?.waitingPosts.orEmpty()
+    val messages = remember(events, waiting, space?.manifest, vault, query, page) {
         when {
             vault != null -> vault.vaultMessages(query)
             !hosted -> emptyList()
@@ -72,7 +74,7 @@ internal fun rememberSpacesFeed(
                         foundIn = if (row.channelId == cid) null
                             else space.manifest.channels.first { it.channelId == row.channelId }.let { SpaceChannelRef(it.channelId, it.name) },
                     )
-                }
+                } + if (query.isBlank()) space.waitingMessages(cid, me, myName, byId) else emptyList()
             }
         }
     }
@@ -90,9 +92,8 @@ internal fun rememberSpacesFeed(
         else -> feedback
     }
     val before = events.minOfOrNull { it.seq }
-    val oldest: Any? = before ?: vault?.messages?.firstOrNull()?.eventIdHex
-    val canPage = !loading && (oldest == null || oldest != firstOfAll) && query.isBlank() &&
-        (vault?.hasOlderMessages == true || (hosted && before != null))
+    val oldest = if (hosted && before != null) HubPosition(space?.activeHubUrl.orEmpty(), before) else null
+    val canPage = !loading && query.isBlank() && hasOlder(vault, oldest, firstOfAll)
     val loadOlder: () -> Unit = {
         if (browsing && !loading) {
             loading = true
@@ -101,7 +102,8 @@ internal fun rememberSpacesFeed(
                     else controller.loadOlderSpaceMessages(sid, cid, requireNotNull(before), 50)
                 result.onSuccess {
                     if (it == 0) firstOfAll = oldest
-                    feedback = if (it == 0) "No older messages." else null
+                    val now = controller.state.value.conversations.firstOrNull { chat -> chat.id == vault?.id }
+                    feedback = olderMessagesNote(it, more = hasOlder(now, null, null))
                 }.onFailure {
                     // It wouldn't work the next time either.
                     if (it is NotDoneException) firstOfAll = oldest
@@ -125,6 +127,7 @@ internal fun rememberSpacesFeed(
         if (active && !message.deleted) {
             query = ""
             reply = message
+            replyNumber++
         }
     }
     val change: (String, suspend () -> Unit) -> Unit = { failure, work ->
@@ -151,7 +154,7 @@ internal fun rememberSpacesFeed(
                             if (reply == target) reply = null
                             confirm()
                         }
-                        .onFailure { feedback = HaydnErrorCopy.spaceSend(it) }
+                        .onFailure { feedback = HaydnErrorCopy.send(it, "Couldn’t send your message. Try again.") }
                     sending = false
                 }
             }
@@ -163,6 +166,10 @@ internal fun rememberSpacesFeed(
             loadOlder = if (canPage) loadOlder else null,
             replyingTo = reply?.author, cancelReply = { reply = null },
             reply = if (active) startReply else null,
+            sendAgain = { change("Couldn’t send your message. Try again.") { controller.retrySpacePost(sid, it.id).getOrThrow() } },
+            discard = { change("Could not delete the message.") { controller.discardSpacePost(sid, it.id).getOrThrow() } },
+            replyNumber = replyNumber,
+            messageAfterGap = messages.firstAfterGap(vault?.olderUpToMs) { it.timestamp }?.id,
         ),
         reply = startReply, react = react, change = change,
     )

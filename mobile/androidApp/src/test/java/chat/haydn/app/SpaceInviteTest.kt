@@ -31,6 +31,13 @@ class SpaceInviteTest {
         }
     }
 
+    @Test fun backupHubsBelongToTheHubOfTheLink() {
+        val hubs = listOf("https://a.example", "https://b.example")
+        val fields = SpaceFormFields(defaultHub, SpaceInviteLink.parse(SpaceInviteLink.build("sp-1", code, hubs[0], hubs)))
+        assertEquals(listOf(hubs[1]), fields.backupsOf(hubs[0]))
+        assertEquals(emptyList<String>(), fields.backupsOf("https://typed.example"))
+    }
+
     @Test fun linksWithoutAHubUseTheConfiguredHubAndInvalidLinksCannotReplaceFields() {
         val fields = SpaceFormFields(defaultHub, ParsedSpaceInvite("other", code, "https://other.example"))
         fields.name.setTextAndPlaceCursorAtEnd(SpaceInviteLink.build("sp-1", code))

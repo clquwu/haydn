@@ -2,30 +2,48 @@ package chat.haydn.shared
 
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertTrue
 
 class WakeUpsTest {
     private fun event(kind: EventKind) = HaydnEvent(eventIdHex = "ab".repeat(16), createdAtMs = 1L, kind = kind)
-    private val offer = EventKind.CallOffer(callIdHex = "cd".repeat(16), video = false, relayOnly = true, sdp = "v=0")
+    private val call = "cd".repeat(16)
+    private val end = EventKind.CallEnd(callIdHex = call, reason = "x")
+    private val offer = EventKind.CallOffer(callIdHex = call, video = false, relayOnly = true, sdp = "v=0")
     private fun inGroup(kind: EventKind) =
         event(EventKind.GroupSync(groupId = "ef".repeat(32), action = "message", payloadJson = event(kind).encode().toHexLower()))
 
     @Test
     fun onlyMessagesAndCallsWakeAPhone() {
-        assertEquals(WakeKind.MESSAGE, WakeUps.kindOf(event(EventKind.Text("hi")), nowMs = 5))
-        assertEquals(WakeKind.CALL, WakeUps.kindOf(event(offer), nowMs = 5))
-        assertEquals(WakeKind.CALL, WakeUps.kindOf(inGroup(offer), nowMs = 5))
-        assertEquals(WakeKind.CALL_END, WakeUps.kindOf(event(EventKind.CallEnd(callIdHex = "cd".repeat(16), reason = "x")), nowMs = 5))
-        assertEquals(null, WakeUps.kindOf(event(EventKind.DisappearingTimer(60)), nowMs = 5))
-        assertEquals(null, WakeUps.kindOf(event(EventKind.GroupSync(groupId = "ef".repeat(32), action = "leave")), nowMs = 5))
+        assertEquals(WakeKind.MESSAGE, WakeUps.kindOf(event(EventKind.Text("hi")), nowMs = 5, onCall = call))
+        assertEquals(WakeKind.CALL, WakeUps.kindOf(event(offer), nowMs = 5, onCall = call))
+        assertEquals(WakeKind.CALL, WakeUps.kindOf(inGroup(offer), nowMs = 5, onCall = call))
+        assertEquals(WakeKind.CALL_END, WakeUps.kindOf(event(end), nowMs = 5, onCall = call))
+        assertEquals(null, WakeUps.kindOf(event(EventKind.DisappearingTimer(60)), nowMs = 5, onCall = call))
+        assertEquals(null, WakeUps.kindOf(event(EventKind.GroupSync(groupId = "ef".repeat(32), action = "leave")), nowMs = 5, onCall = call))
         // Never followed deeper than one level.
-        assertEquals(null, WakeUps.kindOf(inGroup(inGroup(offer).kind), nowMs = 5))
+        assertEquals(null, WakeUps.kindOf(inGroup(inGroup(offer).kind), nowMs = 5, onCall = call))
     }
 
     @Test
     fun whatHasDisappearedMeanwhileDoesNotWakeAPhone() {
         val late = event(EventKind.Text("hi")).copy(expiresAtMs = 10)
-        assertEquals(WakeKind.MESSAGE, WakeUps.kindOf(late, nowMs = 9))
-        assertEquals(null, WakeUps.kindOf(late, nowMs = 10))
+        assertEquals(WakeKind.MESSAGE, WakeUps.kindOf(late, nowMs = 9, onCall = null))
+        assertEquals(null, WakeUps.kindOf(late, nowMs = 10, onCall = null))
+    }
+
+    @Test
+    fun aCallThatWasSentLateIsAMissedCall() {
+        assertEquals(WakeKind.CALL, WakeUps.kindOf(event(offer), nowMs = 60_001, onCall = call))
+        for (late in listOf(event(offer), inGroup(offer))) assertEquals(WakeKind.MESSAGE, WakeUps.kindOf(late, nowMs = 61_001, onCall = call))
+        assertEquals(WakeKind.MESSAGE, WakeUps.kindOf(event(offer), nowMs = 5, onCall = null), "hung up before it was sent")
+    }
+
+    @Test
+    fun theEndOfAnEarlierCallIsNotAnnouncedDuringTheNext() {
+        assertEquals(WakeKind.CALL_END, WakeUps.kindOf(event(end), nowMs = 5, onCall = null))
+        for (late in listOf(event(end), inGroup(end))) assertEquals(null, WakeUps.kindOf(late, nowMs = 5, onCall = "ef".repeat(16)))
+        assertEquals(null, WakeUps.kindOf(event(end), nowMs = 61_001, onCall = null))
     }
 
     private val watch = WakeWatch(ringMs = 45_000)
@@ -43,6 +61,27 @@ class WakeUpsTest {
         assertEquals(nothing, take(3_000, answer("s", "a", 103_000, WakeTimes(call = 100_500, callEnd = 102_500))))
         assertEquals(ringing, take(4_000, answer("s", "a", 104_000, WakeTimes(call = 103_500, callEnd = 102_500))), "a second call")
         assertEquals(nothing, take(49_000, answer("s", "a", 149_000, WakeTimes(call = 103_500, callEnd = 102_500))))
+    }
+
+    @Test
+    fun onlyTheDeclinedCallIsTurnedAway() {
+        val alice = WakeTimes(call = 100_500)
+        assertEquals(ringing, take(1_000, answer("s", "alice", 101_000, alice)))
+        watch.decline(nowMs = 1_500)
+        assertEquals(nothing, take(2_000, answer("s", "alice", 102_000, alice)))
+        assertEquals(ringing, take(3_000, answer("s", "alice", 103_000, alice), answer("s", "bob", 103_000, WakeTimes(call = 102_500))), "someone else")
+        watch.clear()
+        assertFalse(watch.takeDeclined(setOf("bob"), nowMs = 4_000))
+        assertTrue(watch.takeDeclined(setOf("alice"), nowMs = 4_000))
+        assertFalse(watch.takeDeclined(setOf("alice"), nowMs = 5_000), "the next call")
+    }
+
+    @Test
+    fun aSecondCallAfterADeclinedOneRings() {
+        take(1_000, answer("s", "a", 101_000, WakeTimes(call = 100_500)))
+        watch.decline(nowMs = 1_500)
+        assertEquals(ringing, take(9_000, answer("s", "a", 109_000, WakeTimes(call = 108_500, callEnd = 105_000))))
+        assertFalse(watch.takeDeclined(setOf("a"), nowMs = 9_500))
     }
 
     @Test

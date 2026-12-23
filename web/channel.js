@@ -14,6 +14,20 @@ export class LinkError extends Error {}
 /** Every request gives up after `ms`, so a connection that hangs can't hold up what comes after it. */
 const request = (url, ms, options) => fetch(url, { credentials: 'omit', signal: AbortSignal.timeout(Math.max(1, ms)), ...options });
 
+/** A server that is broken or hostile must not fill the tab's memory. */
+export async function readJson(response, most = 8 * 1024 * 1024) {
+  const parts = [];
+  let size = 0;
+  for (const reader = response.body.getReader(); ;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.length;
+    if (size > most) { await reader.cancel().catch(() => {}); throw new Error('too long'); }
+    parts.push(value);
+  }
+  return JSON.parse(await new Blob(parts).text());
+}
+
 export const randomHex = (bytes) => toHex(crypto.getRandomValues(new Uint8Array(bytes)));
 const toHex = (bytes) => Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
 const fromHex = (hex) => Uint8Array.from(hex.match(/../g), (pair) => parseInt(pair, 16));
@@ -80,7 +94,7 @@ const okValue = (reply) => {
 const latestStatement = async (relay, account, ms) => {
   const found = await request(`${relay}/v1/accounts/${account}/statements/latest`, ms);
   if (!found.ok) throw new LinkError('Couldn’t reach your account’s server. Try again.');
-  return found.json();
+  return readJson(found);
 };
 
 /**
@@ -99,23 +113,17 @@ export async function wasRemoved(link) {
   }
 }
 
-/** Adds what links from older versions don't have yet. */
+/** Adds what links from older versions don't have yet. If that fails, it is tried again at the next start. */
 export async function completeLink(link) {
-  if (link.storage && link.device) return;
-  link.storage ??= await storageKey();
-  if (!link.device) {
-    const { sdk, stop } = await startSdk();
-    try {
-      const config = { version: 1, application: APPLICATION, deployment: DEPLOYMENT, mode: { kind: 'existing', account: link.account } };
-      const status = okValue(await sdk.call((await sdk.open('account', link.slot, config)).handle, { op: 'status' }));
-      Object.assign(link, { device: status.device.public_key, revision: status.revision });
-    } catch {
-      // Tried again at the next start.
-    } finally {
-      await stop();
-    }
+  if (link.device) return;
+  const { sdk, stop } = await startSdk();
+  try {
+    const config = { version: 1, application: APPLICATION, deployment: DEPLOYMENT, mode: { kind: 'existing', account: link.account } };
+    const status = okValue(await sdk.call((await sdk.open('account', link.slot, config)).handle, { op: 'status' }));
+    await addToLink(link, { device: status.device.public_key, revision: status.revision });
+  } finally {
+    await stop();
   }
-  await transact('readwrite', (store) => store.put(link, 'current'));
 }
 
 /** Makes this browser's own device key, asks the phone to approve it and returns the saved link. */
@@ -189,12 +197,12 @@ export async function waitForReply(url, deadline, pause = 1_500) {
 }
 
 /** How long to wait after so many failures in a row. The random part keeps browsers from all coming back at once. */
-const pauseAfter = (failures) => (failures ? Math.min(30_000, 1_000 * 2 ** (failures - 1)) * (0.5 + Math.random() / 2) : 1_000);
+const pauseAfter = (failures) => Math.min(30_000, 1_000 * 2 ** (failures - 1)) * (0.5 + Math.random() / 2);
 
 /** The sealed, unordered-safe channel to the phone. `onUpdate` receives updates in order. */
 export class PhoneChannel {
-  constructor(link, { onUpdate, onPhone, onRemoved }) {
-    Object.assign(this, { link, onUpdate, onPhone, onRemoved, stopped: false, heard: 0, asked: 0, checked: 0, skew: 0 });
+  constructor(link, { onUpdate, onPhone, onRemoved, hidden = () => false }) {
+    Object.assign(this, { link, onUpdate, onPhone, onRemoved, hidden, stopped: false, heard: 0, asked: 0, checked: 0, skew: 0, busy: Date.now() });
   }
 
   /** The phone's time, as far as it is known. */
@@ -219,8 +227,23 @@ export class PhoneChannel {
     await this.post('hello');
   }
 
-  /** Tries again now, if it is waiting. */
-  wake() { this.resume?.(); }
+  /** Asks for news now, and often for the next minute. */
+  wake() {
+    this.busy = Date.now();
+    this.resume?.();
+  }
+
+  /** Somebody is at this page. */
+  used() { if (Date.now() - this.busy > 30_000) this.wake(); }
+
+  /** How long to wait before asking again. The phone starts over with a browser that it hasn't heard for 150 seconds. */
+  idle() {
+    const now = Date.now();
+    const away = now - this.heard > 30_000;
+    if (this.hidden()) return away ? 30_000 : 10_000;
+    if (now - this.busy < 60_000) return 1_000;
+    return away ? 5_000 : 3_000;
+  }
 
   pause(ms) {
     return new Promise((resolve) => {
@@ -244,7 +267,7 @@ export class PhoneChannel {
         else if (now - this.asked > 10_000) { this.asked = now; await this.post('ping'); }
         const response = await request(`${this.link.relay}/v1/companion/browser?after=${this.link.cursor}`, 20_000, { headers: this.headers() });
         if (!response.ok) throw new Error('unavailable');
-        for (const { seq, data } of await response.json()) {
+        for (const { seq, data } of await readJson(response)) {
           if (this.stopped) return;
           this.link.cursor = seq;
           const update = await open(this.link.toBrowser, TO_BROWSER, Uint8Array.from(atob(data), (c) => c.charCodeAt(0))).catch(() => null);
@@ -255,6 +278,7 @@ export class PhoneChannel {
           if (update.n !== this.next) { await this.hello(); break; }
           this.next++;
           this.heard = Date.now();
+          if (update.type !== 'pong') this.busy = this.heard;
           this.onUpdate(update);
         }
         // Give the phone a moment to answer at the start before saying it can't be reached.
@@ -264,7 +288,7 @@ export class PhoneChannel {
         failures++;
         if (!this.stopped) this.onPhone(false);
       }
-      await this.pause(pauseAfter(failures));
+      await this.pause(failures ? pauseAfter(failures) : this.idle());
     }
   }
 
@@ -293,6 +317,18 @@ async function transact(mode, action) {
   }
 }
 
+/** Saves `fields` with the link, and only then adds them to it. */
+async function addToLink(link, fields) {
+  const saved = await transact('readwrite', (store) => {
+    const request = store.get('current');
+    request.onsuccess = () => { if (request.result?.token === link.token) store.put({ ...request.result, ...fields }, 'current'); };
+    return request;
+  });
+  // Another tab may just have unlinked this browser, or linked it again.
+  if (saved?.token !== link.token) throw new Error('unlinked');
+  Object.assign(link, fields);
+}
+
 export const loadLink = () => transact('readonly', (store) => store.get('current'));
 /** Saves a new link, and nothing of an earlier one stays. */
 export const saveLink = (link) => transact('readwrite', (store) => { store.clear(); return store.put(link, 'current'); });
@@ -305,26 +341,54 @@ export async function saveWaiting(link, messages) {
   const sealed = messages.length ? await seal(link.storage, WAITING, messages) : null;
   await transact('readwrite', (store) => {
     const saved = store.get('current');
-    // Another tab may just have unlinked this browser.
-    saved.onsuccess = () => { if (sealed && saved.result) store.put(sealed, 'waiting'); else store.delete('waiting'); };
+    saved.onsuccess = () => {
+      // Another tab may just have unlinked this browser, or linked it again. That link could never open these.
+      if (saved.result?.token !== link.token) return;
+      if (sealed) store.put(sealed, 'waiting'); else store.delete('waiting');
+    };
     return saved;
   });
 }
 
+/** The saved messages are there but don't open. */
+export class UnreadableError extends Error {}
+
+/** Nothing is saved before this has worked once, so a key that couldn't be saved never seals anything, and what doesn't open is never replaced. */
 export async function loadWaiting(link) {
+  if (!link.storage) await addToLink(link, { storage: await storageKey() }); // From an older version.
   const sealed = await transact('readonly', (store) => store.get('waiting'));
-  // What this key can't open is lost. Failing here every time would keep new messages from being saved.
-  return sealed ? open(link.storage, WAITING, sealed).catch(() => []) : [];
+  return sealed ? open(link.storage, WAITING, sealed).catch(() => { throw new UnreadableError(); }) : [];
 }
 
-const deleteDatabase = (name) => new Promise((resolve) => {
+const deleteDatabase = (name) => new Promise((resolve, reject) => {
+  // It waits for whatever still has the database open, like a worker that is just ending.
+  const timer = setTimeout(() => reject(new Error(`${name} is in use`)), 3_000);
   const request = indexedDB.deleteDatabase(name);
-  request.onsuccess = request.onerror = request.onblocked = resolve;
+  request.onsuccess = () => { clearTimeout(timer); resolve(); };
+  request.onerror = () => { clearTimeout(timer); reject(request.error); };
 });
 
-/** Deletes the link, the messages waiting for the phone and this browser's device key. Fails if the link is still there. */
+async function deleteFiles(tries = 6) {
+  try {
+    await (await navigator.storage.getDirectory()).removeEntry('coppice', { recursive: true });
+  } catch (error) {
+    if (error.name === 'NotFoundError') return;
+    if (tries === 1) throw error;
+    // The worker may be just ending here too.
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    await deleteFiles(tries - 1);
+  }
+}
+
+/** Deletes the link, the messages waiting for the phone and this browser's device key. Fails if any of it is still there. */
 export async function eraseLink() {
-  await transact('readwrite', (store) => store.clear());
-  await Promise.all(['coppice-keyring', 'coppice-keyring-approvals'].map(deleteDatabase));
-  await navigator.storage.getDirectory().then((root) => root.removeEntry('coppice', { recursive: true })).catch(() => {});
+  await transact('readwrite', (store) => { store.clear(); return store.put(true, 'erasing'); });
+  await finishErasing();
+}
+
+/** Goes on where `eraseLink` failed or was cut off, before this browser is linked again. */
+export async function finishErasing() {
+  if (!await transact('readonly', (store) => store.get('erasing'))) return;
+  await Promise.all([...['coppice-keyring', 'coppice-keyring-approvals'].map(deleteDatabase), deleteFiles()]);
+  await transact('readwrite', (store) => store.delete('erasing'));
 }

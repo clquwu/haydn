@@ -17,7 +17,7 @@ internal class GroupMessages(private val group: SmallGroupMeta, private val myAc
     /** The ID for a message that just arrived. Null if it is here already. */
     fun newId(sentId: String, sender: String, senderName: String): String? {
         val first = byId[sentId]
-        if (first != null && !first.fromMe && first.senderName == senderName) return null
+        if (first != null && !first.fromMe && (first.senderAccount?.let { it == sender } ?: (first.senderName == senderName))) return null
         val withSender = "$sentId$SENDER_MARK$sender"
         return if (withSender in byId) null else if (first == null) sentId else withSender
     }
@@ -30,12 +30,13 @@ internal class GroupMessages(private val group: SmallGroupMeta, private val myAc
         return sentId.takeIf { (senderOf(sentId) ?: sender) == sender }
     }
 
-    /** Null if the message isn't loaded, or if its sender has another name by now. */
+    /** Null if the message isn't loaded, or if an older version saved it and its sender has another name by now. */
     fun senderOf(eventIdHex: String): String? {
         val message = byId[eventIdHex] ?: return null
         return when {
             SENDER_MARK in eventIdHex -> eventIdHex.substringAfter(SENDER_MARK)
             message.fromMe -> myAccount
+            message.senderAccount != null -> message.senderAccount
             else -> group.memberDisplayNames.entries.firstOrNull { it.value == message.senderName }?.key
         }
     }

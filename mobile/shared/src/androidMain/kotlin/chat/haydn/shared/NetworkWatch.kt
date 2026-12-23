@@ -49,6 +49,8 @@ object NetworkWatch {
         }
     }
 
+    fun endAll() = endAll(closer)
+
     /** Only those open right now. By the time [closer] gets to them, new ones may use another network. */
     internal fun endAll(closer: Executor) {
         val waiting = synchronized(open) { open.toList().also { open.clear() } }

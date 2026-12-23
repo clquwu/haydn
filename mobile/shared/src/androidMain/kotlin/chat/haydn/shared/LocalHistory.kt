@@ -4,7 +4,6 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import java.io.File
 import java.io.FileOutputStream
-import java.io.IOException
 
 /** Older messages of a chat, which would make the saved state too large. */
 @Serializable
@@ -35,6 +34,10 @@ internal class HistorySplit(val kept: List<BetaMessage>, val pages: List<List<Be
 /** A message in a page only changes by disappearing, so one that is still being sent stays in the state. */
 internal fun splitForHistory(messages: List<BetaMessage>): HistorySplit {
     if (messages.size < KEPT_IN_STATE + HISTORY_PAGE_SIZE) return HistorySplit(messages, emptyList())
+    // Every save comes by here, so nothing is sorted before there is enough for a page.
+    val settledDisappearing = messages.count { it.expiresAtMs != null && !it.isUnderway }
+    val settledOthers = messages.count { it.expiresAtMs == null && !it.isUnderway }
+    if (maxOf(settledDisappearing, settledOthers) < KEPT_IN_STATE + HISTORY_PAGE_SIZE) return HistorySplit(messages, emptyList())
     val (disappearing, others) = messages.partition { it.expiresAtMs != null }
     // Pages of their own, because those are written again whenever something in them disappears.
     val pages = listOf(others, disappearing).flatMap { list ->
@@ -57,15 +60,25 @@ internal fun PersistedBetaBundle.withOlderMessagesInPages(
     write: (conversationId: String, messages: List<BetaMessage>) -> String,
 ): PersistedBetaBundle {
     val history = localHistory.toMutableMap()
+    val reactions = reactionIndex.toMutableMap()
     val chats = appState.conversations.map { chat ->
+        if (chat.id !in history && chat.messages.size in HISTORY_PAGE_SIZE until KEPT_IN_STATE) {
+            // What came after its first message is all here. With more messages, that can't be told from what an earlier version left.
+            chat.messages.mapNotNull { it.coppiceCursor }.minOrNull()?.let { history[chat.id] = LocalHistory(sdkUpTo = it - 1) }
+        }
         val split = splitForHistory(chat.messages)
         if (split.pages.isEmpty()) return@map chat
         val before = history[chat.id] ?: LocalHistory(sdkUpTo = conversationMeta[chat.id]?.messageCursor ?: 0L)
-        val pages = split.pages.map { pageOf(write(chat.id, it), it) }
+        val now = reactions[chat.id].orEmpty()
+        val pages = split.pages.map { page ->
+            val messages = page.map { message -> now[message.eventIdHex]?.let { message.copy(reactions = it) } ?: message }
+            pageOf(write(chat.id, messages), messages)
+        }
+        if (now.isNotEmpty()) reactions[chat.id] = now.withPaged(split.pages.flatMapTo(HashSet()) { page -> page.map { it.eventIdHex } })
         history[chat.id] = before.copy(pages = (before.pages + pages).sortedBy { it.newestAtMs })
         chat.copy(messages = split.kept)
     }
-    return copy(appState = appState.copy(conversations = chats), localHistory = history)
+    return copy(appState = appState.copy(conversations = chats), localHistory = history, reactionIndex = reactions)
 }
 
 private fun List<BetaMessage>.firstDeadline(): Long? = mapNotNull { it.expiresAtMs }.minOrNull()
@@ -79,6 +92,7 @@ internal fun expireHistoryPages(
     nowMs: Long,
     read: (conversationId: String, file: String) -> List<BetaMessage>?,
     write: (conversationId: String, messages: List<BetaMessage>) -> String,
+    rewritten: (old: String, new: String) -> Unit = { _, _ -> },
 ): Pair<Map<String, LocalHistory>, Map<String, Set<String>>> {
     val expired = mutableMapOf<String, Set<String>>()
     val next = history.mapValues { (chat, local) ->
@@ -87,7 +101,8 @@ internal fun expireHistoryPages(
             val messages = (if (page.isDue(nowMs)) read(chat, page.file) else null) ?: return@mapNotNull page
             val (gone, left) = messages.partition { it.isExpired(nowMs) }
             expired[chat] = expired[chat].orEmpty() + gone.map { it.eventIdHex }
-            if (left.isEmpty()) null else page.copy(file = write(chat, left), expiresAtMs = left.firstDeadline())
+            if (left.isEmpty()) null
+            else page.copy(file = write(chat, left).also { rewritten(page.file, it) }, expiresAtMs = left.firstDeadline())
         }
         local.copy(pages = pages, hiddenEventIds = local.hiddenEventIds - expired[chat].orEmpty())
     }
@@ -132,9 +147,8 @@ internal class HistoryPageFiles(private val dir: File, private val namespace: St
         }
     }
 
-    fun deleteAllExcept(names: Set<String>) {
-        dir.listFiles()?.forEach { if (it.name.startsWith(PREFIX) && it.name.endsWith(SUFFIX) && it.name !in names) it.delete() }
-    }
+    /** True for a page that isn't one of [used]. */
+    fun isLeftOver(name: String, used: Set<String>): Boolean = name.startsWith(PREFIX) && name.endsWith(SUFFIX) && name !in used
 
     private fun aad(conversationId: String, name: String) = "$namespace|history|$conversationId|$name".toByteArray(Charsets.UTF_8)
 
@@ -150,29 +164,86 @@ internal val PersistedBetaBundle.historyFiles: Set<String>
 internal fun PersistedBetaBundle.hiddenMessageIds(conversationId: String): Set<String> =
     (conversationMeta[conversationId]?.hiddenEventIds.orEmpty() + localHistory[conversationId]?.hiddenEventIds.orEmpty()).toSet()
 
-/** Null when it can't be read now. After a second try it counts as damaged, so that the rest stays within reach. */
+/** Only the open [chat] keeps its older messages in memory. Another one loads them again when somebody scrolls up. */
+internal fun forgetOtherChats(
+    chat: String,
+    history: LocalHistory?,
+    messages: MutableMap<String, List<BetaMessage>>,
+    cursors: MutableMap<String, Long>,
+    loadedPages: MutableSet<String>,
+) {
+    messages.keys.retainAll(setOf(chat))
+    cursors.keys.retainAll(setOf(chat))
+    loadedPages.retainAll(history?.pages.orEmpty().mapTo(HashSet()) { it.file })
+}
+
+/** For a search. Null when it can't be read now. After a second try it counts as damaged, so that the rest stays within reach. */
 internal fun AndroidHaydnBetaController.historyPage(conversationId: String, file: String): List<BetaMessage>? =
     stateStore.readHistoryPage(conversationId, file) ?: if (unreadHistoryPages.add(file)) null else emptyList()
 
+/** The pages a search reads next: the first one after [at], and any others that end at the same time. */
+internal fun List<HistoryPage>.nextAfter(at: Long): List<HistoryPage> {
+    val next = filter { it.newestAtMs > at }.minOfOrNull { it.newestAtMs } ?: return emptyList()
+    return filter { it.newestAtMs == next }
+}
+
+/** Some older messages, and where the next ones begin. [messages] is null when they weren't read. */
+internal class SearchStep(val messages: List<BetaMessage>?, val next: Long)
+
+/**
+ * Reads the older messages of a chat one [step] at a time. Each step takes the lock on its own, so nothing has to wait for a
+ * whole search, and one that nobody needs any more ends. Returns where to go on later, or null once everything was read.
+ */
+internal suspend fun readInSteps(
+    start: Long,
+    maxSteps: Int,
+    enough: () -> Boolean,
+    step: suspend (at: Long, read: Boolean) -> SearchStep?,
+    found: (List<BetaMessage>) -> Unit,
+): Long? {
+    var at = start
+    var steps = 0
+    while (true) {
+        val part = step(at, steps++ < maxSteps && !enough()) ?: return null
+        found(part.messages.orEmpty())
+        if (part.next <= at) return at
+        at = part.next
+    }
+}
+
+/** What [loadPages] read. [reached] means that the wanted message is in it. */
+internal class LoadedPages(val messages: List<BetaMessage>, val files: List<String>, val reached: Boolean)
+
+/**
+ * Reads the pages that aren't [loaded], newest first, up to one with a message that is [wanted]. One that can't be read
+ * doesn't keep the older ones out of reach. It still counts as not loaded, so it is tried again the next time.
+ */
+internal fun List<HistoryPage>.loadPages(
+    loaded: Set<String>,
+    read: (file: String) -> List<BetaMessage>?,
+    wanted: (BetaMessage) -> Boolean,
+): LoadedPages {
+    val found = mutableListOf<BetaMessage>()
+    val files = mutableListOf<String>()
+    for (page in asReversed()) {
+        if (page.file in loaded) continue
+        val messages = read(page.file) ?: continue
+        files += page.file
+        found += messages
+        if (messages.any(wanted)) return LoadedPages(found, files, reached = true)
+    }
+    return LoadedPages(found, files, reached = false)
+}
+
 /** Loads the next older pages into the open thread, up to one with a message that is [wanted]. True if there was one. */
 internal fun AndroidHaydnBetaController.loadHistoryPages(conversationId: String, wanted: (BetaMessage) -> Boolean): Boolean {
-    val found = mutableListOf<BetaMessage>()
-    var reached = false
-    try {
-        for (page in bundle.localHistory[conversationId]?.pages.orEmpty().asReversed()) {
-            if (page.file in loadedHistoryPages) continue
-            val messages = historyPage(conversationId, page.file) ?: throw IOException("Older messages can’t be read right now.")
-            loadedHistoryPages += page.file
-            found += messages
-            reached = messages.any(wanted)
-            if (reached) break
-        }
-    } finally {
-        if (found.isNotEmpty()) {
-            hydratedOlderMessages[conversationId] = (found + hydratedOlderMessages[conversationId].orEmpty())
-                .distinctBy { it.eventIdHex }
-                .sortedBy { it.createdAtMs }
-        }
+    val next = bundle.localHistory[conversationId]?.pages.orEmpty()
+        .loadPages(loadedHistoryPages, { stateStore.readHistoryPage(conversationId, it) }, wanted)
+    loadedHistoryPages += next.files
+    if (next.messages.isNotEmpty()) {
+        hydratedOlderMessages[conversationId] = (next.messages + hydratedOlderMessages[conversationId].orEmpty())
+            .distinctBy { it.eventIdHex }
+            .sortedBy { it.createdAtMs }
     }
-    return reached
+    return next.reached
 }

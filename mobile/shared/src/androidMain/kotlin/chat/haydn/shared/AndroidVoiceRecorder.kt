@@ -42,7 +42,11 @@ internal fun recordedMs(before: Int, startedAtMs: Long, nowMs: Long): Int =
 
 class AndroidVoiceRecorder(context: Context) {
     private val appContext = context.applicationContext
-    private val draftDir = File(appContext.noBackupFilesDir, "haydn-voice-drafts").apply { mkdirs() }
+    private val draftDir = File(appContext.noBackupFilesDir, "haydn-voice-drafts").apply {
+        mkdirs()
+        // From an app that was ended while recording. Nothing shows them any more.
+        listFiles()?.forEach { it.delete() }
+    }
     private val stateLock = Any()
     private var recorder: MediaRecorder? = null
     private var player: MediaPlayer? = null
@@ -196,6 +200,13 @@ class AndroidVoiceRecorder(context: Context) {
         )
     }
 
+    /** Stops playing the draft, which stays. */
+    fun pauseReview() {
+        synchronized(stateLock) {
+            if (_state.value.isPlayingReview) toggleReviewPlayback()
+        }
+    }
+
     fun toggleReviewPlayback() {
         synchronized(stateLock) {
             val file = activeFile ?: return
@@ -268,6 +279,7 @@ class AndroidVoiceRecorder(context: Context) {
             }
             stopPlayback()
             if (activeRecordingId != expectedRecordingId) return@synchronized null
+            if (_state.value.error != null) _state.value = _state.value.copy(error = null)
             val file = activeFile ?: return@synchronized null
             val duration = _state.value.elapsedMs.coerceAtLeast(500)
             val wave = _state.value.waveform.ifEmpty { listOf(20, 40, 65, 50, 30, 55, 35, 25) }
@@ -287,7 +299,14 @@ class AndroidVoiceRecorder(context: Context) {
                     true
                 }.getOrDefault(false)
             }
-            if (!loaded) return null
+            if (!loaded) {
+                synchronized(stateLock) {
+                    if (activeRecordingId == expectedRecordingId) {
+                        _state.value = _state.value.copy(error = "Couldn’t read this voice note. Try again, or record it again.")
+                    }
+                }
+                return null
+            }
 
             // Audit R8-M16: re-verify recording identity AFTER suspension; zeroize stale bytes if discarded mid-read!
             val stillValid = synchronized(stateLock) { activeRecordingId == expectedRecordingId }
@@ -340,5 +359,6 @@ class AndroidVoiceRecorder(context: Context) {
             runCatching { it.release() }
         }
         player = null
+        if (_state.value.isPlayingReview) _state.value = _state.value.copy(isPlayingReview = false)
     }
 }

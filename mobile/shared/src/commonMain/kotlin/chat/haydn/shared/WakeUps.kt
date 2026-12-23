@@ -1,5 +1,7 @@
 package chat.haydn.shared
 
+import kotlin.jvm.Synchronized
+import kotlin.math.abs
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
@@ -9,23 +11,35 @@ enum class WakeKind(val wire: String) { MESSAGE("message"), CALL("call"), CALL_E
 @Serializable
 data class WakeTimes(val message: Long = 0, val call: Long = 0, @SerialName("call_end") val callEnd: Long = 0)
 
+/** [now] is the server's time. [waits]: it holds the next question until there is news, so that can be asked at once. */
 @Serializable
-data class WakeReport(val now: Long, val channels: Map<String, WakeTimes> = emptyMap())
+data class WakeReport(val now: Long, val channels: Map<String, WakeTimes> = emptyMap(), val waits: Boolean = false)
+
+/** `POST /v1/wake/check`. [since] is the time of an earlier answer: without anything newer, this one may take [waitSeconds]. */
+@Serializable
+internal data class WakeQuestion(val channels: List<String>, val since: Long? = null, @SerialName("wait_seconds") val waitSeconds: Int? = null)
 
 /** What a locked phone should do now. */
 data class WakeSignal(val message: Boolean, val ringing: Boolean)
 
+/** The caller gives up after a minute. What arrives later is a missed call. */
+internal fun HaydnEvent.isCurrentCall(nowMs: Long) = abs(nowMs - createdAtMs) <= 60_000L
+
 object WakeUps {
-    /** What to tell a locked phone about [event]: null for anything that never alerts, such as a reaction or what has disappeared. */
-    fun kindOf(event: HaydnEvent, nowMs: Long): WakeKind? = if (event.expiresAtMs?.let { it <= nowMs } == true) null else when (val kind = event.kind) {
+    /**
+     * What to tell a locked phone about [event]: null for anything that never alerts, such as a reaction or what has disappeared.
+     * [onCall] is the call this phone is on with that person, if any. The other phone doesn't hear which call began or ended.
+     */
+    fun kindOf(event: HaydnEvent, nowMs: Long, onCall: String?): WakeKind? = if (event.expiresAtMs?.let { it <= nowMs } == true) null else when (val kind = event.kind) {
         is EventKind.Text, is EventKind.VoiceNote, is EventKind.FileCard -> WakeKind.MESSAGE
-        is EventKind.CallOffer -> WakeKind.CALL
-        is EventKind.CallEnd -> WakeKind.CALL_END
+        // One that was sent late doesn't ring, but the missed call is news.
+        is EventKind.CallOffer -> if (event.isCurrentCall(nowMs) && onCall == kind.callIdHex) WakeKind.CALL else WakeKind.MESSAGE
+        is EventKind.CallEnd -> WakeKind.CALL_END.takeIf { event.isCurrentCall(nowMs) && (onCall == null || onCall == kind.callIdHex) }
         // Joining a call that already rang is no reason to ring again.
         is EventKind.GroupSync -> kind.payloadJson?.takeIf { kind.action == "message" || kind.action == "call" }
             ?.let { runCatching { HaydnEvent.decode(it.hexToBytes()) }.getOrNull() }
             ?.takeIf { it.kind !is EventKind.GroupSync }
-            ?.let { kindOf(it, nowMs) }
+            ?.let { kindOf(it, nowMs, onCall) }
         else -> null
     }
 }
@@ -39,14 +53,30 @@ data class WakeAnswer(val server: String, val channels: List<String>, val report
  */
 class WakeWatch(private val ringMs: Long) {
     /** The times on one server up to which everything was alerted. */
-    private class Seen(var messages: Long, var calls: Long)
+    private class Seen(var messages: Long, var calls: Long, var ringing: Long = 0)
 
     private val seen = HashMap<Pair<String, String>, Seen>()
     /** When a channel was last asked about, on any server. */
     private val asked = HashMap<String, Long>()
     /** Channels with a call, and until when it rings. A server that doesn't answer for a moment doesn't end it. */
     private val ringing = HashMap<String, Long>()
+    /** Channels whose call was declined, and when. Outlives unlocking, because only then the caller can be told. */
+    private val declined = HashMap<String, Long>()
 
+    /** Stops the calls that ring now. Another call rings again, also on the same channel. */
+    @Synchronized
+    fun decline(nowMs: Long) {
+        for ((place, before) in seen) if (place.second in ringing) before.calls = maxOf(before.calls, before.ringing)
+        for (channel in ringing.keys) declined[channel] = nowMs
+        ringing.clear()
+    }
+
+    /** True once for a call that came over one of [channels] and was declined. The caller gives up after a minute. */
+    @Synchronized
+    fun takeDeclined(channels: Set<String>, nowMs: Long): Boolean =
+        channels.mapNotNull { declined.remove(it) }.any { nowMs - it < 60_000L }
+
+    @Synchronized
     fun clear() {
         seen.clear()
         asked.clear()
@@ -54,6 +84,7 @@ class WakeWatch(private val ringMs: Long) {
     }
 
     /** All times are the phone's. Everything up to [upToDateAtMs] was read before it was locked. */
+    @Synchronized
     fun take(answers: List<WakeAnswer>, upToDateAtMs: Long, askedAtMs: Long, nowMs: Long): WakeSignal {
         var message = false
         for (answer in answers) for (channel in answer.channels) {
@@ -68,13 +99,21 @@ class WakeWatch(private val ringMs: Long) {
             if (times.call > before.calls && times.call > times.callEnd && now - times.call < ringMs) {
                 // It counts as new until it stops ringing.
                 ringing[channel] = nowMs + ringMs - (now - times.call)
+                before.ringing = times.call
+                declined -= channel
             } else {
                 before.calls = now
+                if (times.callEnd > 0 && times.callEnd >= times.call) declined -= channel
                 ringing -= channel
             }
         }
         for (answer in answers) for (channel in answer.channels) asked[channel] = askedAtMs
         ringing.values.removeAll { it <= nowMs }
         return WakeSignal(message, ringing.isNotEmpty())
+    }
+
+    companion object {
+        /** A server only takes this many in one question. */
+        const val MOST_CHANNELS = 128
     }
 }

@@ -1,5 +1,6 @@
 package chat.haydn.ui.haydn.spaces
 
+import androidx.compose.foundation.text.input.TextFieldState
 import chat.haydn.ui.haydn.MessageBarActions
 
 enum class ChannelKind { Public, Members, Vault, Stage, Newer }
@@ -23,6 +24,12 @@ data class SpaceMessage(
     val reactions: List<Pair<String, Int>> = emptyList(),
     /** Where a search of the whole Space found this. Null for messages of the open channel. */
     val foundIn: SpaceChannelRef? = null,
+    /** Not on the hub yet. */
+    val waiting: Boolean = false,
+    /** Why it wasn't sent. */
+    val problem: String? = null,
+    /** Others sign what they write in this channel. The text or the name may not be the author's. */
+    val unsigned: Boolean = false,
 )
 
 data class SpaceChannelRef(val id: String, val name: String)
@@ -105,8 +112,16 @@ class ChannelActions(
     val reply: ((SpaceMessage) -> Unit)? = null,
     /** The bar on the held message, once [openMessage] has chosen one. */
     val messageBar: MessageBarActions? = null,
+    /** For a message that wasn't sent. */
+    val sendAgain: (SpaceMessage) -> Unit = {},
+    val discard: (SpaceMessage) -> Unit = {},
+    /** Another number for each reply that is started, also to the same person. */
+    val replyNumber: Int = 0,
+    /** Right above it, messages are missing until they are loaded. Null if that is only above all of them. */
+    val messageAfterGap: String? = null,
 ) {
-    fun withBar(bar: MessageBarActions?) = ChannelActions(openMessage, react, loadOlder, replyingTo, cancelReply, reply, bar)
+    fun withBar(bar: MessageBarActions?) =
+        ChannelActions(openMessage, react, loadOlder, replyingTo, cancelReply, reply, bar, sendAgain, discard, replyNumber, messageAfterGap)
 }
 
 class SpacesActions(
@@ -128,4 +143,6 @@ class SpacesActions(
     /** Whether search covers the whole Space. Null when there is only one channel to search. */
     val searchEverywhere: Boolean? = null,
     val setSearchEverywhere: (Boolean) -> Unit = {},
+    /** Where a channel's draft is kept, by channel ID. Without it, a draft is gone with the screen. */
+    val draft: ((String) -> TextFieldState)? = null,
 )

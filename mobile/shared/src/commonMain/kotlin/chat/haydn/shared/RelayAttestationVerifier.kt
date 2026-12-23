@@ -144,9 +144,8 @@ object OhttpRoutingPolicy {
         val targetOrigin = normalizeOrigin(targetUrl)
         if (targetOrigin.isEmpty()) return emptyList()
         val explicit = normalizeOrigin(explicitGatewayUrl)
-        if (explicit.isNotEmpty()) {
-            return if (explicit == targetOrigin) emptyList() else listOf(explicit)
-        }
+        // For the gateway itself, another of the user's servers passes the request on.
+        if (explicit.isNotEmpty() && explicit != targetOrigin) return listOf(explicit)
         if (!autoTwoHopEnabled || !isProductionHttpsOrigin(targetOrigin)) return emptyList()
         val distinctProd = configuredRelayUrls
             .map(::normalizeOrigin)

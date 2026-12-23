@@ -37,7 +37,7 @@ internal suspend fun SpaceManifestInfo.accessFor(
     var cursor = 0
     while (true) {
         val page = loadPage(cursor) ?: return defaultMemberAccess
-        val member = page.members.firstOrNull { it.accountIdHex == me }
+        val member = (listOfNotNull(page.me) + page.members).firstOrNull { it.accountIdHex == me }
         if (member != null) {
             if (member.banned) return SpaceAccess()
             val permissions = roles.filter { it.roleId in member.roleIds }.map { it.permissions }

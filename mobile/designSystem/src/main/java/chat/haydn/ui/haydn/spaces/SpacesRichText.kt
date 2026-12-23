@@ -4,19 +4,25 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.foundation.layout.*
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.produceState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import chat.haydn.ui.haydn.ReplyQuote
+import kotlinx.coroutines.delay
 
 @Composable
 internal fun SpaceMessageBody(message: SpaceMessage, actions: ChannelActions?) {
@@ -28,10 +34,22 @@ internal fun SpaceMessageBody(message: SpaceMessage, actions: ChannelActions?) {
     }
     message.replyPreview?.let { ReplyQuote(it, compact = true) }
     Text(message.body, style = type.bodyLarge)
-    if (message.pinned || message.edited) {
+    if (message.waiting) {
+        val problem = message.problem
+        // Most are there before anybody could read this.
+        val late by produceState(false, message.id) { delay(1_000); value = true }
+        if (problem != null || late) Text(problem ?: "Sending…", Modifier.semantics { if (problem != null) liveRegion = LiveRegionMode.Polite },
+            style = type.labelMedium, color = if (problem == null) c.onSurfaceVariant else c.error)
+        if (problem != null && actions != null) FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            TextButton({ actions.sendAgain(message) }, Modifier.heightIn(min = 48.dp)) { Text("Try again") }
+            TextButton({ actions.discard(message) }, Modifier.heightIn(min = 48.dp)) { Text("Delete") }
+        }
+    }
+    if (message.pinned || message.edited || message.unsigned) {
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
             if (message.pinned) Icon(Icons.Rounded.PushPin, "Pinned", Modifier.size(16.dp), c.primary)
             if (message.edited) Text("(edited)", style = type.labelSmall, color = c.onSurfaceVariant)
+            if (message.unsigned) Text("Not signed by the author", style = type.labelSmall, color = c.error)
         }
     }
     if (message.reactions.isNotEmpty()) {

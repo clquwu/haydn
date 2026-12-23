@@ -98,6 +98,12 @@ class SignedFilesTest {
             asked = 0
             assertFalse(fetch(ByteArray(10)))
             assertEquals(2, asked, "a server with a wrong file is asked once")
+
+            val stuck = object : File(apk.path) {
+                override fun delete(): Boolean = throw AssertionError("a file that can't be deleted would be checked again and again")
+            }
+            stuck.writeBytes(ByteArray(10) { 9 })
+            assertTrue(fetchRelease(release, stuck, listOf("https://fi.example")) { _, start -> good.copyOfRange(start.toInt(), 10) })
         } finally {
             folder.deleteRecursively()
         }
@@ -134,6 +140,13 @@ class SignedFilesTest {
             assertContentEquals(picture, cache.get("p6"))
             cache.put("large", ByteArray(3_000))
             assertNull(cache.get("large"), "one file never takes a large part")
+            // Android may delete some at any time. Then there is room again, and nothing else has to go.
+            val media = File(folder, "media")
+            media.listFiles()!!.sortedBy { it.lastModified() }.take(2).forEach { it.delete() }
+            val left = media.list()!!.toSet()
+            cache.put("p7", picture)
+            cache.put("p8", picture)
+            assertTrue(media.list()!!.toSet().containsAll(left) && media.list()!!.size == left.size + 2)
             cache.clear()
             key = ByteArray(32) { 6 }
             assertNull(cache.get("p6"))

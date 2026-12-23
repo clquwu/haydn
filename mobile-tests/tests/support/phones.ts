@@ -22,7 +22,8 @@ function closeApp(phone: Phone) {
 
 function textsOn(phone: Phone) {
   try {
-    const cli = join(__dirname, '../../node_modules/@mobilenext/mobilecli-darwin-arm64/mobilecli-darwin-arm64');
+    const program = `mobilecli-${process.platform}-${process.arch === 'x64' ? 'amd64' : process.arch}`;
+    const cli = join(__dirname, '../../node_modules/@mobilenext', program, program);
     const screen = execFileSync(cli, ['dump', 'ui', '--device', phone.id], { encoding: 'utf8', timeout: 20_000, stdio: 'pipe' });
     return [...screen.matchAll(/"(?:text|label)": *"([^"]+)"/g)].map((found) => found[1]).join('\n');
   } catch (e) {

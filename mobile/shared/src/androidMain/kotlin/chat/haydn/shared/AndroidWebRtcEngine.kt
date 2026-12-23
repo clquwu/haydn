@@ -55,6 +55,8 @@ class AndroidWebRtcEngine(
     private var factory: PeerConnectionFactory? = null
 
     private var activeCallId: String = ""
+    /** An offer or answer for it may still be in the making, and must not turn the microphone on again. */
+    private var endedCallId: String = ""
     private var activeIceMode: IceTransportMode = IceTransportMode.RELAY_ONLY
     private var activeIsGroup: Boolean = false
     // Audit H01/M20: persist mute/speaker preference across lazy audio track creation so muting
@@ -280,6 +282,7 @@ class AndroidWebRtcEngine(
     ): String {
         val effectiveVideo = if (isGroupCall) false else video
         val pc = synchronized(lock) {
+            check(callIdHex != endedCallId) { "This call has ended." }
             if (activeCallId.isNotEmpty() && activeCallId != callIdHex) {
                 endSessionLocked()
             }
@@ -310,6 +313,7 @@ class AndroidWebRtcEngine(
     ): String {
         val effectiveVideo = if (isGroupCall) false else withVideo
         val pc = synchronized(lock) {
+            check(callIdHex != endedCallId) { "This call has ended." }
             if (activeCallId.isNotEmpty() && activeCallId != callIdHex) {
                 endSessionLocked()
             }
@@ -434,8 +438,11 @@ class AndroidWebRtcEngine(
         }
     }
 
-    fun endSession() {
+    /** With [callIdHex], leaves the session of any other call alone. */
+    fun endSession(callIdHex: String? = null) {
         synchronized(lock) {
+            if (callIdHex != null) endedCallId = callIdHex
+            if (callIdHex != null && activeCallId.isNotEmpty() && activeCallId != callIdHex) return
             ringingIce.clear()
             endSessionLocked()
         }

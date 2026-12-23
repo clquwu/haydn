@@ -26,6 +26,8 @@ android {
         // Public keys of the people who sign the list of servers, separated by commas. Most of them have to sign.
         // The list itself is servers.json in the folder haydn.serverList, see release/release.sh.
         buildConfigField("String", "LIST_KEYS", "\"${providers.gradleProperty("haydn.listKeys").getOrElse("")}\"")
+        // Not in the first version. For tests: -Phaydn.linkedBrowser=true
+        buildConfigField("boolean", "LINKED_BROWSER", providers.gradleProperty("haydn.linkedBrowser").getOrElse("false").toBoolean().toString())
         manifestPlaceholders["installPermission"] =
             if (releaseKey.isEmpty()) "android.permission.INTERNET" else "android.permission.REQUEST_INSTALL_PACKAGES"
     }

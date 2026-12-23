@@ -85,10 +85,14 @@ data class HaydnAppState(
     val spaceHubUrls: List<String> = listOf("http://127.0.0.1:8788"),
     val spaces: List<BetaSpace> = emptyList(),
     val deletedSpaces: List<DeletedSpace> = emptyList(),
+    /** From a restore. Their servers haven't answered yet. */
+    val waitingSpaces: List<RecoverySpaceEntry> = emptyList(),
     val accountDeletion: AccountDeletion? = null,
     val activeSpaceId: String? = null,
     val activeSpaceChannelId: String? = null,
     val favoriteGifs: List<GifSearchItem> = emptyList(),
+    /** A request to chat that waited on this phone couldn't be sent. Stays until the user has seen it. */
+    val requestNotSent: Boolean = false,
     val lastSyncLabel: String = "Ready",
     val lastError: String? = null,
     /**
@@ -114,7 +118,7 @@ data class HaydnAppState(
         else -> if (inSettings) "No public username" else "Invite only · No public username"
     }
 
-    fun searchVisibleMessages(query: String): List<LocalSearchHit> {
+    fun searchVisibleMessages(query: String, timeOf: (BetaMessage) -> String = { it.timeLabel }): List<LocalSearchHit> {
         val needle = query.trim().lowercase()
         if (needle.isEmpty()) return emptyList()
         val hits = mutableListOf<LocalSearchHit>()
@@ -130,7 +134,7 @@ data class HaydnAppState(
                             conversationTitle = chat.title,
                             messageId = msg.eventIdHex,
                             snippet = text.take(120),
-                            timeLabel = msg.timeLabel,
+                            timeLabel = timeOf(msg),
                             expiresAtMs = msg.expiresAtMs,
                         ),
                     )
@@ -160,7 +164,7 @@ data class HaydnAppState(
                 socks5ProxyAddress.isNotBlank() ->
                     "Your IP address is routed through your SOCKS5 proxy. Servers can still see account and device IDs on signed requests, group registration, and message timing."
                 OhttpRoutingPolicy.isAutoTwoHopActive(relayUrls, ohttpGatewayUrl) ->
-                    "Your requests go through a second server, which sees your IP address but can’t read them. The server that reads them doesn’t see your IP address. If the same operator runs both, it could still link your IP address to your account. Haydn runs all of its own servers today. Servers can still see account and device IDs on signed requests, group registration, and message timing."
+                    "Your requests go through a second server, which sees your IP address but can’t read them. The server that reads them doesn’t see your IP address. If the same operator runs both, it could still link your IP address to your account. Haydn runs all of its own servers today. During a call, the call server sees both. Servers can still see account and device IDs on signed requests, group registration, and message timing."
                 else ->
                     "Servers can still see your IP address on a single-server connection (add a second HTTPS server from another operator to hide it, or set a Tor/SOCKS5 proxy), account and device IDs on signed requests, group registration, and message timing."
             }) + if (linkedDevices.any { !it.isCurrentDevice }) {
@@ -196,7 +200,8 @@ data class HaydnAppState(
         ),
         PrivacyObserverRow(
             observer = "Lock screen & Android backups",
-            visibility = "Notifications hide names and messages while locked. Android leaves your keys and chats out of cloud backups and transfers to other devices.",
+            visibility = (if (genericLockscreenAlerts) "Notifications hide names and messages while locked."
+                else "Notifications hide messages while locked, but a call shows who is calling.") + " Android leaves your keys and chats out of cloud backups and transfers to other devices.",
         ),
         PrivacyObserverRow(
             observer = "Message history backup",
@@ -237,9 +242,12 @@ data class BetaConversation(
     val isLocalCoppiceBacked: Boolean = false,
     /** Audit Codex R11-L07: computed atomically inside publishUiState() under stateMutex. */
     val hasOlderMessages: Boolean = false,
+    /** The newest time up to which messages can be missing in [messages] until they are loaded. */
+    val olderUpToMs: Long? = null,
     val messages: List<BetaMessage> = emptyList(),
     /** Timer for messages sent from now on. 0 means off. */
     val disappearingSeconds: Int = 0,
+    /** The time its sender gave the last change. Only for comparing: that clock can be wrong. */
     val disappearingSetAtMs: Long = 0L,
     /** The event that set it, which decides between two changes made at the same moment. */
     val disappearingSetBy: String = "",
@@ -265,6 +273,8 @@ data class BetaMessage(
     val outboxSequence: Long? = null,
     val fromMe: Boolean,
     val senderName: String?,
+    /** In a group, the account it really came from, because names change. Older versions didn't keep it. */
+    val senderAccount: String? = null,
     val text: String? = null,
     val replyToEventIdHex: String? = null,
     val replyPreviewText: String? = null,
@@ -280,6 +290,8 @@ data class BetaMessage(
     val fileName: String? = null,
     val fileMimeType: String? = null,
     val fileSizeLabel: String? = null,
+    /** A photo that is small anyway, so it has no preview. */
+    val isSmallPhoto: Boolean = false,
     val fileObjectIdHex: String? = null,
     val fileKeyHex: String? = null,
     val fileSha256Hex: String? = null,

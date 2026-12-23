@@ -444,7 +444,8 @@ internal suspend fun AndroidHaydnBetaController.enqueueAndTransmitControlEvent(
 /**
  * Audit H-03, H-04, R4-H01: reconcile pending/prepared encrypted drafts on startup/sync via
  * Coppice `send_operation(sequence, bytes)` without re-encoding, and retire ONLY the
- * contiguous resolved prefix! Returns `true` ONLY when freshness succeeded and fence remains clear.
+ * contiguous resolved prefix! Returns `true` ONLY when freshness succeeded and fence remains clear: then new messages may
+ * be fetched, also while a server doesn't take ours yet.
  */
 internal suspend fun AndroidHaydnBetaController.reconcileOutboxDrafts(meta: ConversationCryptoMeta): Boolean {
     if (isConversationFenced(meta.groupIdHex)) return false
@@ -483,13 +484,9 @@ internal suspend fun AndroidHaydnBetaController.reconcileOutboxDrafts(meta: Conv
 
     // Audit R8-H02: retire contiguous resolved prefix during normal reconciliation (propagating errors!)
     retireResolvedPrefixIfNeeded(meta.groupIdHex, forceIfAny = false)
-    // Audit R7-H07: return true ONLY when NO draft remains unresolved (queued/prepared/quarantined) AND unfenced,
-    // so pollConversationMessages NEVER runs over unresolved/unreconciled sends!
-    val postDrafts = bundle.outboxDrafts[meta.groupIdHex].orEmpty()
-    val hasUnresolved = postDrafts.any {
-        it.status == "queued" || it.status == "prepared" || it.status == "quarantined"
-    }
-    return !hasUnresolved && !isConversationFenced(meta.groupIdHex)
+    // Fetching also sends what still waits, so it must not run over anything that is quarantined.
+    val isQuarantined = bundle.outboxDrafts[meta.groupIdHex].orEmpty().any { it.status == "quarantined" }
+    return !isQuarantined && !isConversationFenced(meta.groupIdHex)
 }
 
 /**
@@ -641,6 +638,8 @@ internal suspend fun AndroidHaydnBetaController.transmitImmutableDraft(
     if (isConversationFenced(meta.groupIdHex)) {
         return BetaDeliveryStatus.QUARANTINED_REVOKED to draft.coppiceMessageIdHex
     }
+    // The chat may be archived on the disk already.
+    if (stateStore.needsReload) return BetaDeliveryStatus.QUEUED_OFFLINE to draft.coppiceMessageIdHex
     val myStmt = bundle.myLatestStatementJson ?: return BetaDeliveryStatus.QUEUED_OFFLINE to null
     val peerStmt = bundle.peerStatementsJson[meta.peerAccountIdHex]
         ?: return BetaDeliveryStatus.QUEUED_OFFLINE to null
@@ -681,6 +680,14 @@ internal suspend fun AndroidHaydnBetaController.transmitImmutableDraft(
             // Audit M-02 / R3-M02 / R4-H03 / R5-H09: reconcile & verify EXACT post-observe pins BEFORE send!
             observedApplied = reconcileEndpointAccountPins(ep, meta, myStmt, peerStmt)
 
+            // All of them first, because sending one message also sends every other one that is encrypted already.
+            var stopped = false
+            for (copy in bundle.copiesToStop(meta.groupIdHex)) {
+                val takenBack = takeBack(ep, copy.sequence)
+                if (copy.sequence == draft.sequence) stopped = takenBack
+            }
+            if (stopped) return@withEndpoint null
+
             // Audit H-03 / Neon M-04 / R7-H07: query `send_operation` WITHOUT swallowing errors!
             // Only treat explicit `operation == null` as absent; propagate any state/conflict/storage error
             // so unreadable or mismatched operations fail closed instead of silently calling `send` again.
@@ -711,6 +718,8 @@ internal suspend fun AndroidHaydnBetaController.transmitImmutableDraft(
                 decodeOk(ep.call(sendCmd))
             }
         }
+        // Never sent, and never will be.
+        if (reply == null) return BetaDeliveryStatus.FAILED to null
         val op = reply.getJSONObject("operation")
         val msgId = if (op.isNull("message_id")) null else op.optString("message_id", "").ifEmpty { null }
         val pending = op.optBoolean("upload_pending", true)
@@ -752,6 +761,21 @@ internal suspend fun AndroidHaydnBetaController.transmitImmutableDraft(
     }
 }
 
+/** Works offline. False if a server has the message already. */
+private fun AndroidHaydnBetaController.takeBack(ep: CoppiceEndpoint, sequence: Long): Boolean {
+    fun call(op: String) = decodeOk(ep.call(JSONObject().put("op", op).put("sequence", sequence).toString().toByteArray(Charsets.UTF_8)))
+    if (call("send_operation").isNull("operation")) return true
+    return try {
+        call("cancel_prepared_send")
+        true
+    } catch (e: CoppiceFailure) {
+        if (e.code != "conflict") throw e
+        false
+    } catch (e: CoppiceCommandError) {
+        if (e.code != "conflict") throw e
+        false
+    }
+}
 
 /** Throws only if [handle] was cancelled or if [failedSaves] went up meanwhile. */
 internal suspend fun skipUnless(failedSaves: () -> Int, handle: suspend () -> Unit) {
@@ -890,7 +914,7 @@ internal suspend fun AndroidHaydnBetaController.pollConversationMessages(meta: C
                         coppiceMessageIdHex = m.optString("id", ""),
                         coppiceCursor = msgCursor,
                         fromMe = false,
-                        senderName = convo.title,
+                        senderName = peerName,
                         text = k.body,
                         replyToEventIdHex = k.replyToHex,
                         replyPreviewText = quoted?.summary()?.take(80),
@@ -935,7 +959,7 @@ internal suspend fun AndroidHaydnBetaController.pollConversationMessages(meta: C
                         coppiceMessageIdHex = m.optString("id", ""),
                         coppiceCursor = msgCursor,
                         fromMe = false,
-                        senderName = convo.title,
+                        senderName = peerName,
                         voiceDurationMs = k.durationMs,
                         voiceObjectIdHex = k.objectRef.objectId,
                         voiceKeyHex = k.objectRef.keyHex,
@@ -961,10 +985,11 @@ internal suspend fun AndroidHaydnBetaController.pollConversationMessages(meta: C
                         coppiceMessageIdHex = m.optString("id", ""),
                         coppiceCursor = msgCursor,
                         fromMe = false,
-                        senderName = convo.title,
+                        senderName = peerName,
                         fileName = sanitizeAttachmentName(k.displayName),
                         fileMimeType = k.mimeType,
                         fileSizeLabel = formatBytes(k.sizeBytes),
+                        isSmallPhoto = hasNoPreview(k.sizeBytes),
                         fileObjectIdHex = k.objectRef.objectId,
                         fileKeyHex = k.objectRef.keyHex,
                         fileSha256Hex = k.objectRef.ciphertextSha256Hex,
@@ -982,23 +1007,20 @@ internal suspend fun AndroidHaydnBetaController.pollConversationMessages(meta: C
                 }
             }
             is EventKind.CallOffer -> {
-                // Audit R2-M10: ignore stale call offers older than 60 seconds
-                val incoming = if (kotlin.math.abs(nowMs - decoded.createdAtMs) > 60_000L) null else {
+                val incoming = if (!decoded.isCurrentCall(nowMs)) null else {
                     synchronized(callSm) {
                         callSm.onIncomingOffer(
                             callIdHex = k.callIdHex,
                             conversationId = convo.id,
-                            peerName = convo.title,
+                            peerName = peerName,
                             video = k.video,
                             peerRequestsRelayOnly = k.relayOnly,
                             localHideIp = bundle.appState.hideIpFromContacts,
                             sdp = k.sdp,
-                        )
+                        )?.also { _activeCall.value = it }
                     }
                 }
-                if (incoming != null) {
-                    _activeCall.value = incoming
-                } else {
+                if (incoming == null) {
                     // Too late, or on another call.
                     addNotice(missedCallNotice(decoded.eventIdHex, k.video, safeTs))
                 }
@@ -1007,15 +1029,15 @@ internal suspend fun AndroidHaydnBetaController.pollConversationMessages(meta: C
                 // Audit R2-M10 / Neon L-02 / R7-M18: enforce peer's RELAY_ONLY requirement & fail closed without TURN!
                 if (synchronized(callSm) { callSm.state.conversationId } != convo.id) continue
                 val nextCall = synchronized(callSm) {
-                    callSm.onRemoteAnswerConnecting(k.callIdHex, peerRequestsRelayOnly = k.relayOnly)
+                    callSm.onRemoteAnswerConnecting(k.callIdHex, peerRequestsRelayOnly = k.relayOnly, video = k.video)
+                        .also { _activeCall.value = it }
                 }
-                _activeCall.value = nextCall
                 // Turns the camera and microphone off and tells the other phone, once this chat has been read.
-                if (nextCall.phase == CallPhase.ENDED) controllerScope.launch { endActiveCall(nextCall.endReason ?: "hangup") }
+                if (nextCall.phase == CallPhase.ENDED) controllerScope.launch { endActiveCall(nextCall.endReason ?: "hangup", nextCall.callIdHex) }
                 if (nextCall.phase == CallPhase.CONNECTING && k.sdp.startsWith("v=")) {
                     runCatching {
                         webRtcEngine.applyRemoteAnswerSdp(k.callIdHex, meta.peerAccountIdHex, k.sdp)
-                    }.onFailure { controllerScope.launch { endActiveCall("connection failed") } }
+                    }.onFailure { controllerScope.launch { endActiveCall("connection failed", k.callIdHex) } }
                 }
             }
             is EventKind.CallIce -> {
@@ -1035,8 +1057,8 @@ internal suspend fun AndroidHaydnBetaController.pollConversationMessages(meta: C
                 }
             }
             is EventKind.DisappearingTimer -> {
-                mutableMsgs.add(timerNotice(decoded.eventIdHex, convo.title, k.seconds, safeTs))
-                timed = timed.withTimer(k.seconds, safeTs, decoded.eventIdHex)
+                mutableMsgs.add(timerNotice(decoded.eventIdHex, peerName, k.seconds, minOf(safeTs, nowMs)))
+                timed = timed.withTimer(decoded)
             }
             is EventKind.Unknown -> if (decoded.important) addNotice(updateNeededNotice(decoded.eventIdHex, peerName, safeTs))
             is EventKind.ChatServers -> servers = servers.withServersFrom(k, testBuild, ::mayContact)
@@ -1050,7 +1072,7 @@ internal suspend fun AndroidHaydnBetaController.pollConversationMessages(meta: C
                     skipUnlessUnsaved {
                         handleIncomingGroupSync(
                             senderAccountIdHex = meta.peerAccountIdHex,
-                            senderDisplayName = convo.title,
+                            senderDisplayName = peerName,
                             syncEvent = k,
                             createdAtMs = safeTs,
                         )
@@ -1150,8 +1172,8 @@ internal fun AndroidHaydnBetaController.persistDraftAndMessage(
 }
 
 /**
- * Audit R4-H01: atomically commit draft + message outcome AND (when `fenceReason != null`)
- * egress fence + quarantine remaining drafts + KEY_CHANGED in ONE SINGLE `commitBundle`!
+ * What came of sending one message, in one step with stopping the chat if [fenceReason] says so. Most tries without a
+ * connection change nothing, and then nothing is written.
  */
 internal fun AndroidHaydnBetaController.updateDraftAndMessageOutcome(
     conversationId: String,
@@ -1161,82 +1183,13 @@ internal fun AndroidHaydnBetaController.updateDraftAndMessageOutcome(
     msgIdHex: String?,
     fenceReason: String? = null,
 ) {
-    val shouldFence = fenceReason != null || delivery == BetaDeliveryStatus.QUARANTINED_REVOKED
-    if (shouldFence) liveFencedConversations.add(conversationId)
-    val draftStatus = when (delivery) {
-        BetaDeliveryStatus.SENT_TO_RELAY -> "uploaded"
-        BetaDeliveryStatus.QUARANTINED_REVOKED -> "quarantined"
-        else -> if (msgIdHex != null) "prepared" else "queued"
-    }
-    val updatedDrafts = bundle.outboxDrafts[conversationId].orEmpty().map { d ->
-        when {
-            d.sequence == sequence -> d.copy(
-                status = draftStatus,
-                coppiceMessageIdHex = msgIdHex ?: d.coppiceMessageIdHex,
-                quarantineReason = if (shouldFence) (fenceReason ?: d.quarantineReason) else d.quarantineReason,
-            )
-            shouldFence && (d.status == "queued" || d.status == "prepared") -> d.copy(
-                status = "quarantined",
-                quarantineReason = fenceReason ?: "Authorization revoked",
-            )
-            else -> d
-        }
-    }
-    val nextMessage = baseMessage.copy(coppiceMessageIdHex = msgIdHex ?: baseMessage.coppiceMessageIdHex, delivery = delivery)
-    val updatedConvos = bundle.appState.conversations.map { chat ->
-        if (chat.id != conversationId) chat
-        else {
-            val idx = chat.messages.indexOfFirst { it.eventIdHex == baseMessage.eventIdHex }
-            val baseList = if (idx >= 0) {
-                chat.messages.toMutableList().also { it[idx] = nextMessage }
-            } else if (nextMessage.isExpired(PlatformCrypto.nowEpochMillis())) {
-                chat.messages // It disappeared while waiting to be sent. Do not bring it back.
-            } else {
-                chat.messages + nextMessage
-            }
-            // Audit Neon R7-L02: when fencing, also quarantine sibling queued/sending UI bubbles!
-            val nextList = if (shouldFence) {
-                baseList.map { m ->
-                    if (m.fromMe && (m.delivery == BetaDeliveryStatus.QUEUED_OFFLINE || m.delivery == BetaDeliveryStatus.SENDING)) {
-                        m.copy(delivery = BetaDeliveryStatus.QUARANTINED_REVOKED)
-                    } else m
-                }
-            } else baseList
-            chat.copy(
-                messages = nextList,
-                trustStatus = if (shouldFence) BetaTrustStatus.KEY_CHANGED else chat.trustStatus,
-            )
-        }
-    }
-    val nextMetaMap = if (shouldFence) {
-        val curMeta = bundle.conversationMeta[conversationId]
-        if (curMeta != null) bundle.conversationMeta + (conversationId to curMeta.copy(egressFenced = true))
-        else bundle.conversationMeta
-    } else {
-        bundle.conversationMeta
-    }
-    // Audit R7-L02 / R8-L02: centralize idempotent two-way exchange nudge on ANY durable transition
-    // to SENT_TO_RELAY (including offline retries!) whenever an incoming message exists in this chat!
-    val updatedChat = updatedConvos.firstOrNull { it.id == conversationId }
-    val wasAlreadySent = baseMessage.delivery == BetaDeliveryStatus.SENT_TO_RELAY ||
-        baseMessage.delivery == BetaDeliveryStatus.DELIVERED_TO_DEVICE
-    val triggerNudge = !wasAlreadySent &&
-        delivery == BetaDeliveryStatus.SENT_TO_RELAY &&
-        updatedChat?.messages?.any { !it.fromMe } == true &&
-        !bundle.appState.wordsSaved
-    commitBundle(
-        bundle.copy(
-            conversationMeta = nextMetaMap,
-            outboxDrafts = bundle.outboxDrafts + (conversationId to updatedDrafts),
-            appState = bundle.appState.copy(
-                conversations = updatedConvos,
-                twoWayExchangesCompleted = if (triggerNudge) bundle.appState.twoWayExchangesCompleted + 1 else bundle.appState.twoWayExchangesCompleted,
-                showProgressiveRecoveryNudge = if (triggerNudge) true else bundle.appState.showProgressiveRecoveryNudge,
-            ),
-        ),
-    )
+    if (fenceReason != null || delivery == BetaDeliveryStatus.QUARANTINED_REVOKED) liveFencedConversations.add(conversationId)
+    val next = bundle.withDraftOutcome(conversationId, sequence, delivery, msgIdHex, fenceReason)
+        .withMessageOutcome(conversationId, baseMessage, delivery, msgIdHex, PlatformCrypto.nowEpochMillis())
+    if (next != bundle) commitBundle(next)
 }
 
+/** The same for what has no message of its own in this chat. */
 internal fun AndroidHaydnBetaController.updateDraftStatusOnly(
     conversationId: String,
     sequence: Long,
@@ -1244,14 +1197,32 @@ internal fun AndroidHaydnBetaController.updateDraftStatusOnly(
     msgIdHex: String?,
     fenceReason: String? = null,
 ) {
+    if (fenceReason != null || delivery == BetaDeliveryStatus.QUARANTINED_REVOKED) liveFencedConversations.add(conversationId)
+    val next = bundle.withDraftOutcome(conversationId, sequence, delivery, msgIdHex, fenceReason)
+    val sent = next.outboxDrafts[conversationId].orEmpty().firstOrNull { it.sequence == sequence && delivery == BetaDeliveryStatus.SENT_TO_RELAY }
+    val account = next.conversationMeta[conversationId]?.peerAccountIdHex
+    // Here, so that every way of sending also counts for the group message this may be a copy of.
+    val counted = if (sent == null || account == null) next else next.withCopySent(Base64.decode(sent.eventBytesB64, Base64.NO_WRAP), account)
+    if (counted != bundle) commitBundle(counted)
+}
+
+/** The outbox after a try to send [sequence]. When the chat has to stop, so does everything else that waits in it. */
+internal fun PersistedBetaBundle.withDraftOutcome(
+    conversationId: String,
+    sequence: Long,
+    delivery: BetaDeliveryStatus,
+    msgIdHex: String?,
+    fenceReason: String?,
+): PersistedBetaBundle {
     val shouldFence = fenceReason != null || delivery == BetaDeliveryStatus.QUARANTINED_REVOKED
-    if (shouldFence) liveFencedConversations.add(conversationId)
     val draftStatus = when (delivery) {
         BetaDeliveryStatus.SENT_TO_RELAY -> "uploaded"
         BetaDeliveryStatus.QUARANTINED_REVOKED -> "quarantined"
+        // It was stopped before any server had it.
+        BetaDeliveryStatus.FAILED -> "abandoned"
         else -> if (msgIdHex != null) "prepared" else "queued"
     }
-    val updatedDrafts = bundle.outboxDrafts[conversationId].orEmpty().map { d ->
+    val updatedDrafts = outboxDrafts[conversationId].orEmpty().map { d ->
         when {
             d.sequence == sequence -> d.copy(
                 status = draftStatus,
@@ -1265,17 +1236,15 @@ internal fun AndroidHaydnBetaController.updateDraftStatusOnly(
             else -> d
         }
     }
-    val nextMetaMap = if (shouldFence) {
-        val curMeta = bundle.conversationMeta[conversationId]
-        if (curMeta != null) bundle.conversationMeta + (conversationId to curMeta.copy(egressFenced = true))
-        else bundle.conversationMeta
-    } else {
-        bundle.conversationMeta
-    }
-    val nextConvos = if (shouldFence) {
-        bundle.appState.conversations.map { chat ->
-            if (chat.id == conversationId) {
-                chat.copy(
+    val next = copy(outboxDrafts = outboxDrafts + (conversationId to updatedDrafts))
+    if (!shouldFence) return next
+    val meta = conversationMeta[conversationId]
+    return next.copy(
+        conversationMeta = if (meta == null) conversationMeta else conversationMeta + (conversationId to meta.copy(egressFenced = true)),
+        appState = appState.copy(
+            conversations = appState.conversations.map { chat ->
+                if (chat.id != conversationId) chat
+                else chat.copy(
                     trustStatus = BetaTrustStatus.KEY_CHANGED,
                     messages = chat.messages.map { m ->
                         if (m.fromMe && (m.delivery == BetaDeliveryStatus.QUEUED_OFFLINE || m.delivery == BetaDeliveryStatus.SENDING)) {
@@ -1283,21 +1252,48 @@ internal fun AndroidHaydnBetaController.updateDraftStatusOnly(
                         } else m
                     },
                 )
-            } else chat
-        }
-    } else {
-        bundle.appState.conversations
-    }
-    val next = bundle.copy(
-        conversationMeta = nextMetaMap,
-        outboxDrafts = bundle.outboxDrafts + (conversationId to updatedDrafts),
-        appState = bundle.appState.copy(conversations = nextConvos),
+            },
+        ),
     )
-    val sent = updatedDrafts.firstOrNull { it.sequence == sequence && delivery == BetaDeliveryStatus.SENT_TO_RELAY }
-    val account = bundle.conversationMeta[conversationId]?.peerAccountIdHex
-    // Here, so that every way of sending also counts for the group message this may be a copy of.
-    commitBundle(if (sent == null || account == null) next else next.withCopySent(Base64.decode(sent.eventBytesB64, Base64.NO_WRAP), account))
 }
+
+internal fun PersistedBetaBundle.withMessageOutcome(
+    conversationId: String,
+    baseMessage: BetaMessage,
+    delivery: BetaDeliveryStatus,
+    msgIdHex: String?,
+    nowMs: Long,
+): PersistedBetaBundle {
+    val nextMessage = baseMessage.copy(coppiceMessageIdHex = msgIdHex ?: baseMessage.coppiceMessageIdHex, delivery = delivery)
+    val updatedConvos = appState.conversations.map { chat ->
+        if (chat.id != conversationId) return@map chat
+        val idx = chat.messages.indexOfFirst { it.eventIdHex == baseMessage.eventIdHex }
+        when {
+            idx >= 0 -> chat.copy(messages = chat.messages.toMutableList().also { it[idx] = nextMessage })
+            nextMessage.isExpired(nowMs) -> chat // It disappeared while waiting to be sent. Do not bring it back.
+            else -> chat.copy(messages = chat.messages + nextMessage)
+        }
+    }
+    // The first message that gets through to somebody who wrote too.
+    val wasAlreadySent = baseMessage.delivery == BetaDeliveryStatus.SENT_TO_RELAY || baseMessage.delivery == BetaDeliveryStatus.DELIVERED_TO_DEVICE
+    val triggerNudge = !wasAlreadySent && delivery == BetaDeliveryStatus.SENT_TO_RELAY && !appState.wordsSaved &&
+        updatedConvos.firstOrNull { it.id == conversationId }?.messages?.any { !it.fromMe } == true
+    return copy(
+        appState = appState.copy(
+            conversations = updatedConvos,
+            twoWayExchangesCompleted = appState.twoWayExchangesCompleted + if (triggerNudge) 1 else 0,
+            showProgressiveRecoveryNudge = triggerNudge || appState.showProgressiveRecoveryNudge,
+        ),
+    )
+}
+
+/** Somebody has [conversationId] on the screen. */
+internal fun PersistedBetaBundle.withChatRead(conversationId: String) = copy(
+    unnotifiedIncomingKeys = unnotifiedIncomingKeys.filterNot { it.startsWith("msg|$conversationId|") },
+    appState = appState.copy(
+        conversations = appState.conversations.map { if (it.id == conversationId) it.copy(unreadCount = 0, unreadIds = emptyList()) else it },
+    ),
+)
 
 internal fun AndroidHaydnBetaController.applyReactionLocally(
     conversationId: String,
