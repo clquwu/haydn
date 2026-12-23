@@ -14,18 +14,18 @@
 | What | Can the server read it? | How long |
 | :--- | :--- | :--- |
 | Your account number and the public keys of your devices | Yes | As long as the account exists |
-| Your public username and the name shown with it, if you choose one | Yes, and so can anybody who types it | Until you remove it |
+| Your public username and the name shown with it, if you choose one | Yes, and so can anybody who types it | Until you remove it. The server notes the name for about 10 days more, so that a restored backup doesn't bring it back. The same goes for people you block |
 | Which accounts are in a chat together, and when messages pass | Yes | As long as the chat exists |
 | Private messages | No | At least 14 days, then deleted once they aren't needed any more. Each chat is on two servers, unless you turn that off |
 | Photos, files and voice notes | No, only their size | 7 days, or what the server's operator has set |
-| Invites and requests to chat | Which account sent them and when, not the name or text | Up to 30 days |
-| Message backup, if it's on | No | Until you turn it off, or a year without use |
+| Invites and requests to chat | Which account sent them and when, not the name or text | Up to 30 days. One that is accepted late can stay for about 60 days, or longer if the answer is sent again |
+| Message backup, if it's on | No | Until you turn it off, or a year after your account was last used |
 | Your contact list for restoring your account | No | As long as the account exists |
 | The number of a deleted account or Space, and nothing else about it | Yes | For good, so that an old phone or a backup can't bring it back |
 
-Servers keep encrypted backups of all this for up to 7 days. Unused files can move to Sia, a storage network of many independent hosts. They are encrypted before they leave your phone.
+Servers keep encrypted backups of all this for about 8 days, and of message backups a day longer. If no newer backup could be made, the last one stays. Before an update or a restore, a server also keeps a copy of its data on its own disk for up to 7 days. Unused files can move to Sia, a storage network of many independent hosts. They are encrypted before they leave your phone.
 
-**Servers don't keep a log of requests or IP addresses.** While a request is being answered, a server has to know the address it came from. Its firewall also counts new connections per address for a short time, to stop attacks.
+**Servers don't keep a log of requests or IP addresses.** While a request is being answered, a server has to know the address it came from. Its firewall also counts new connections per address for a short time, to stop attacks. The server also counts open downloads and linking attempts per address, only in memory.
 
 ## Your IP address
 
@@ -48,13 +48,13 @@ The owner can delete a Space, or move it to other servers. A server that a Space
 In the app: **You**, then **Delete account**. The app asks every server it knows of, and then erases the phone.
 
 - **What goes:** your account, username, requests, invites, message backup and files on those servers, your chats there, the Spaces you own, and what you wrote in other people's Spaces. There, your posts show "Deleted account" without their text.
-- **What stays:** messages and files that people already received, and anything they saved. Your number stays on the servers as a mark. Encrypted backups are gone after 7 days. If you once handed a Space to somebody else, the keys that prove it may stay.
+- **What stays:** messages and files that people already received, and anything they saved. Your number stays on the servers as a mark. Backups of the servers are gone after about 9 days. If you once handed a Space to somebody else, the keys that prove it may stay.
 - **If a server doesn't answer,** the app names it. You can try again later, or erase the phone anyway. Then that server keeps what it has. The app can't ask servers that it has forgotten, for example after a restore from the 24 words.
 - Your contacts see that you deleted your account.
 
 ## Searching for GIFs
 
-Your search words go through our server to GifCities, a service of the Internet Archive. It sees our server, not you.
+Your search words go through our server to GifCities, a service of the Internet Archive. It sees our server, not you. The server holds the words in memory for a few minutes. It keeps GIFs and results on its disk until it needs the space, without noting who searched. Whoever runs a server can choose another GIF service, which then gets the search words.
 
 ## Notifications
 

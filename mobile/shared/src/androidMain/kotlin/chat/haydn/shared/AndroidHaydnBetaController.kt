@@ -609,7 +609,8 @@ class AndroidHaydnBetaController(
     }
 
     internal fun commitBundle(next: PersistedBetaBundle) {
-        val following = next.copy(appState = next.appState.followingSpaceOwners(bundle.appState))
+        val following = next.copy(appState = next.appState.followingSpaceOwners(bundle.appState).withSpaceMessagesInRoom(bundle.appState))
+            .rememberingSpaceHubs()
         val normalized = reconcileVaultBindings(following.copy(serverIdentities = next.identitiesInUse(serverKeyring.learned)))
         val persisted = stateStore.save(normalized)
         // Audit Codex R11-M09: whenever stateStore.save() compacts a >500-message chat while older history
@@ -3097,9 +3098,13 @@ class AndroidHaydnBetaController(
             // Audit Codex R10-M10 / R12-M08: remove hidden event's exact key atomically, AND mutate in-memory
             // hydratedOlderMessages ONLY AFTER commitBundle succeeds!
             val nextUnnotified = bundle.unnotifiedIncomingKeys.filterNot { it == "msg|$conversationId|$eventIdHex" }
+            val inBackup = eventIdHex in bundle.archivedMessageEventIds || eventIdHex in bundle.pendingBackup?.messageIds.orEmpty()
+            val hiddenAt = (hydratedOlderMessages[conversationId].orEmpty() + updated.firstOrNull { it.id == conversationId }?.messages.orEmpty())
+                .firstOrNull { it.eventIdHex == eventIdHex }?.createdAtMs?.takeIf { inBackup }
             commitBundle(
                 bundle.copy(
                     conversationMeta = nextMetaMap,
+                    hiddenInBackup = if (hiddenAt == null) bundle.hiddenInBackup else bundle.hiddenInBackup + (eventIdHex to hiddenAt),
                     unnotifiedIncomingKeys = nextUnnotified,
                     appState = bundle.appState.copy(conversations = updated),
                     localHistory = if (history == null || !inPages) bundle.localHistory

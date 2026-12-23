@@ -6,6 +6,11 @@ import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.decodeFromJsonElement
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.modules.SerializersModule
 
 const val MAX_VOICE_NOTE_MS = 30 * 60_000
@@ -208,12 +213,24 @@ data class HaydnEvent(
             }
             val jsonBytes = unpadEventJson(bytes)
             // Audit R5-L02: strict UTF-8 decoding (reject invalid byte sequences instead of U+FFFD replacement!)
-            val read = EventJson.decodeFromString<HaydnEvent>(jsonBytes.decodeToString(throwOnInvalidSequence = true))
-            // A later version changes what the fields mean, so nothing but its existence is shown.
-            val ev = if (read.version <= HaydnConstants.EVENT_ENVELOPE_VERSION) read
-            else read.copy(version = HaydnConstants.EVENT_ENVELOPE_VERSION, kind = EventKind.Unknown, important = true)
-            ev.validate()
-            return ev
+            val json = EventJson.parseToJsonElement(jsonBytes.decodeToString(throwOnInvalidSequence = true)).jsonObject
+            val known = runCatching { EventJson.decodeFromJsonElement<HaydnEvent>(json).also { it.validate() } }.getOrNull()
+            return known ?: fromNewerApp(json)
+        }
+
+        /** These say nothing that people would miss. */
+        private val QUIET_KINDS = setOf("reaction", "delivery_receipt", "read_receipt", "call_ice", "call_end", "profile")
+
+        /**
+         * A later version, or values that this app doesn't know in a kind that it does know, like a new group action.
+         * Nothing but its existence is shown.
+         */
+        private fun fromNewerApp(json: JsonObject): HaydnEvent {
+            val kind = json["kind"]?.jsonObject?.get("type")?.jsonPrimitive?.content
+            val shell = EventJson.decodeFromJsonElement<HaydnEvent>(
+                JsonObject(json + mapOf("version" to JsonPrimitive(HaydnConstants.EVENT_ENVELOPE_VERSION), "kind" to JsonObject(mapOf("type" to JsonPrimitive("unknown")))))
+            )
+            return shell.copy(important = kind != null && kind !in QUIET_KINDS).also { it.validate() }
         }
     }
 }

@@ -1285,14 +1285,15 @@ class HttpRelayClient(
             require(operators.isNotEmpty()) { "No anchor operators configured" }
             var sawNotFound = false
             var lastErr: Throwable? = null
-            // Audit Neon L-02: search across configured operators on 404 and record issuing origin!
+            // Each server gives out names by itself, so all of them are asked.
+            val found = mutableListOf<ExactHandleLookup>()
             for (base in operators) {
                 try {
                     val (code, body) = getRaw("$base/v1/handles/$clean", MAX_JSON_BYTES)
                     when (code) {
                         200 -> {
                             failoverPool.recordSuccess(base, OperatorCapability.QUIL_ANCHOR)
-                            return@withContext json
+                            found += json
                                 .decodeFromString<ExactHandleLookup>(body.toString(Charsets.UTF_8))
                                 .copy(originOperatorUrl = base)
                         }
@@ -1314,7 +1315,7 @@ class HttpRelayClient(
                     lastErr = t
                 }
             }
-            if (sawNotFound) null else throw (lastErr ?: IOException("Handle lookup failed across all operators"))
+            if (found.isNotEmpty()) oneAccount(clean, found) else if (sawNotFound) null else throw (lastErr ?: IOException("Handle lookup failed across all operators"))
         }
 
     override suspend fun deleteExactHandle(handle: String, proofForOp: OperatorProofSigner) =
@@ -1788,6 +1789,7 @@ class HttpRelayClient(
         revision: Long,
         ciphertext: ByteArray,
         proofForOp: OperatorProofSigner,
+        onConflict: (String) -> Unit,
     ): List<String> = withContext(Dispatchers.IO) {
         requireHex64(slotIdHex, "slotIdHex")
         require(revision >= 1L) { "Backup slot revision must be >= 1" }
@@ -1795,6 +1797,7 @@ class HttpRelayClient(
         require(operators.isNotEmpty()) { "No backup operators configured" }
         val succeeded = mutableListOf<String>()
         var lastErr: Throwable? = null
+        var conflict: IllegalStateException? = null
         val now = System.currentTimeMillis()
         for (base in operators) {
             try {
@@ -1815,7 +1818,9 @@ class HttpRelayClient(
                     failoverPool.recordSuccess(base, OperatorCapability.SIA)
                     succeeded += base
                 } else if (code == 409) {
-                    throw IllegalStateException("Backup slot revision conflict on ${safeHostLabel(base)}")
+                    failoverPool.recordSuccess(base, OperatorCapability.SIA)
+                    onConflict(base)
+                    conflict = IllegalStateException("Backup slot revision conflict on ${safeHostLabel(base)}")
                 } else {
                     throw IOException("PUT backup slot -> HTTP $code")
                 }
@@ -1826,7 +1831,7 @@ class HttpRelayClient(
             }
         }
         if (succeeded.isEmpty()) {
-            throw (lastErr ?: IOException("Failed to store encrypted backup slot on any operator"))
+            throw (conflict ?: lastErr ?: IOException("Failed to store encrypted backup slot on any operator"))
         }
         succeeded
     }

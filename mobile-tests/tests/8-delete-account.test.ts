@@ -46,7 +46,7 @@ async function createSpace(phone: Phone, name: string) {
   await phone.screen.keyboard.hide();
   await text(phone, 'Create Space').last().tap();
   await text(phone, 'Invite').first().tap();
-  const id = await text(phone, /^sp-[0-9a-f]{24}$/).getText();
+  const id = await text(phone, /^sp-[0-9a-f]{32}$/).getText();
   const code = await text(phone, /^[0-9a-f]{24}$/).getText();
   await phone.screen.getByLabel('Close sheet').first().tap();
   return `haydn://space/${id}?code=${code}&hub=${encodeURIComponent(HUB)}`;

@@ -175,7 +175,7 @@ async function inviteCode(phone: Phone) {
   const channels = phone.screen.getByLabel('Show channels or swipe right');
   if (await channels.isVisible()) await channels.tap();
   await text(phone, 'Invite').first().tap();
-  return { id: await text(phone, /^sp-[0-9a-f]{24}$/).getText(), code: await text(phone, /^[0-9a-f]{24}$/).getText() };
+  return { id: await text(phone, /^sp-[0-9a-f]{32}$/).getText(), code: await text(phone, /^[0-9a-f]{24}$/).getText() };
 }
 
 async function join(phone: Phone, id: string, code: string) {

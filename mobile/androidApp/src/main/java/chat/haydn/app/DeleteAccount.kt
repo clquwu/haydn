@@ -29,7 +29,7 @@ internal fun DeleteAccountSheet(state: HaydnAppState, controller: HaydnBetaContr
         Part("What goes", "Your account, username, requests, invites, backups and files on the servers this phone knows. " +
             "Your name and what you wrote in other people’s Spaces. Everything Haydn keeps on this phone.")
         Part("What stays", "Messages and files that people already received. " +
-            "Servers keep your account ID and nothing else, so the account can’t come back. Their encrypted backups are gone after 7 days.")
+            "Servers keep your account ID and nothing else, so the account can’t come back. Their encrypted backups are gone after about 9 days.")
         Part("You can’t undo this", "Your 24 recovery words won’t bring the account back.")
         if (owned.isNotEmpty()) {
             Part("Spaces you own", owned.joinToString("\n") { it.name })

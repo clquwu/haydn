@@ -373,6 +373,8 @@ interface HaydnRelayApi {
         revision: Long,
         ciphertext: ByteArray,
         proofForOp: OperatorProofSigner,
+        /** Called with a server that holds a newer copy. The others still get this one. */
+        onConflict: (String) -> Unit = {},
     ): List<String>
 
     /** Returns `(revision, opaqueCiphertext)` candidates from reachable operators sorted highest-revision first. */

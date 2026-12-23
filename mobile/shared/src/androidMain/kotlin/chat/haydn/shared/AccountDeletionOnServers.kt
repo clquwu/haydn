@@ -46,10 +46,16 @@ private fun PersistedBetaBundle.relaysOfAccount(): List<String> =
     (chatServers() + serversDownSinceMs.filterValues { it == REMOVED_BY_USER }.keys + appState.relayUrls).map { it.trim().trimEnd('/') }
         .filter { it.isNotEmpty() }.asReversed().distinct().asReversed()
 
+/** Leaving a Space forgets where it was, but its hub keeps the name and the posts. */
+internal fun PersistedBetaBundle.rememberingSpaceHubs(): PersistedBetaBundle {
+    val new = appState.spaces.flatMap { listOf(it.activeHubUrl) + it.agreedHubs.orEmpty() }.filter { it.isNotBlank() && it !in knownSpaceHubs }
+    return if (new.isEmpty()) this else copy(knownSpaceHubs = knownSpaceHubs + new.distinct())
+}
+
 private fun PersistedBetaBundle.hubsOfAccount(): List<String> = SpaceHubFailoverPolicy.orderedCandidateHubs(
     appState.spaces.flatMap { listOf(it.activeHubUrl) + it.hubs + it.leavingHubs.keys } + appState.deletedSpaces.flatMap { it.waitingFor } +
         // The address that is filled in before there is any hub isn't one that has the account.
-        pendingSpaceRestores.map { it.hubUrl } + (appState.spaceHubUrls - HaydnAppState().spaceHubUrls.toSet()),
+        pendingSpaceRestores.map { it.hubUrl } + knownSpaceHubs + (appState.spaceHubUrls - HaydnAppState().spaceHubUrls.toSet()),
     emptyList(),
 )
 

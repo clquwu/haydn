@@ -440,6 +440,8 @@ data class RecoveryDirectoryPayload(
     val usernameKeyPubHex: String = "",
     /** The contacts go on in this many pages, see [RecoveryBackupCrypto.directoryPageSlotId]. */
     val pages: Int = 1,
+    /** Hubs of Spaces that were left too, because deleting the account has to reach them. */
+    val knownSpaceHubs: List<String> = emptyList(),
 )
 
 @OptIn(ExperimentalSerializationApi::class)

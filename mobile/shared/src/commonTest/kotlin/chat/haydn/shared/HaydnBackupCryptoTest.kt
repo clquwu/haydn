@@ -72,6 +72,10 @@ class HaydnBackupCryptoTest {
         }
         assertEquals(words, imported.words)
         assertEquals("Alice Secret Name", imported.displayName)
+        assertEquals(emptyList(), imported.servers)
+        val withServers = HaydnKeyBackup.exportWithPassword(words, pass.copyOf(), servers = listOf("https://a.example"))
+        assertFalse(withServers.contains("a.example"))
+        assertEquals(listOf("https://a.example"), HaydnKeyBackup.importWithPassword(withServers, pass.copyOf()).servers)
         println("[BACKUP BENCH] argon2id_32mib_export=${exportDur.inWholeMilliseconds}ms | import=${importDur.inWholeMilliseconds}ms")
 
         // Wrong password MUST fail closed

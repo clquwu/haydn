@@ -144,6 +144,10 @@ internal fun newestChunks(chunks: List<ArchiveChunkRef>): List<ArchiveChunkRef> 
     return chunks.filterNot { it.objectIdHex in dropped }
 }
 
+private fun List<ArchivedTextMessage>.without(hidden: Set<String>) =
+    if (hidden.isEmpty()) this
+    else filterNot { it.eventIdHex in hidden }.map { if (it.replyToEventIdHex in hidden) it.copy(replyPreviewText = null) else it }
+
 /** What to do with new messages: which chunks stay, which are packed again, and what goes into new ones. */
 internal class ChunkPlan(
     val kept: List<ArchiveChunkRef>,
@@ -160,9 +164,11 @@ internal fun planChunks(
     refs: List<ArchiveChunkRef>,
     reopened: List<Pair<ArchiveChunkRef, List<ArchivedTextMessage>>>,
     new: List<ArchivedTextMessage>,
+    /** Messages that leave the backup, with what others quote of them. */
+    hidden: Set<String> = emptySet(),
 ): ChunkPlan {
     val packed = RecoveryBackupCrypto.batchMessagesForChunks(
-        (reopened.flatMap { it.second } + new.sortedBy { it.createdAtMs }).distinctBy { it.eventIdHex },
+        (reopened.flatMap { it.second.without(hidden) } + new.sortedBy { it.createdAtMs }).distinctBy { it.eventIdHex },
     )
     val unchanged = reopened.filter { (_, messages) -> messages in packed }
     val kept = refs - (reopened - unchanged.toSet()).map { it.first }.toSet()

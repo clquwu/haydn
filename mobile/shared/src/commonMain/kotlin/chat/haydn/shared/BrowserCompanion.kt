@@ -1,5 +1,6 @@
 package chat.haydn.shared
 
+import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -76,6 +77,8 @@ data class BrowserMessage(
     /** Something the browser cannot open yet, such as a photo or voice note. */
     val attachment: Boolean = false,
     val expires: Long? = null,
+    /** When the quoted message disappears. */
+    @SerialName("quote_expires") val quoteExpires: Long? = null,
 )
 
 object BrowserCompanion {
@@ -147,10 +150,11 @@ object BrowserCompanion {
         .sortedByDescending { it.messages.lastOrNull()?.createdAtMs ?: 0L }
         .map { chat ->
             var room = MAX_CHAT_CHARS
+            val expiry = chat.messages.filter { it.expiresAtMs != null }.associate { it.eventIdHex to it.expiresAtMs }
             val newest = chat.messages.asReversed().asSequence()
                 .filter { !it.hiddenLocally }
                 .take(MAX_MESSAGES_PER_CHAT)
-                .map { toBrowser(it, reactions[chat.id]?.get(it.eventIdHex) ?: it.reactions) }
+                .map { toBrowser(it, reactions[chat.id]?.get(it.eventIdHex) ?: it.reactions, expiry[it.replyToEventIdHex]) }
                 .takeWhile { room -= it.text.length + 200; room > 0 }
                 .toList()
             BrowserChat(
@@ -179,7 +183,7 @@ object BrowserCompanion {
         return out
     }
 
-    private fun toBrowser(m: BetaMessage, reactions: Map<String, String>): BrowserMessage {
+    private fun toBrowser(m: BetaMessage, reactions: Map<String, String>, quoteExpires: Long?): BrowserMessage {
         val attachment = if (m.voiceDurationMs != null) "Voice note" else m.imageLabel() ?: m.fileName
         return BrowserMessage(
             id = m.eventIdHex,
@@ -198,6 +202,7 @@ object BrowserCompanion {
             notice = m.isNotice,
             attachment = attachment != null,
             expires = m.expiresAtMs,
+            quoteExpires = quoteExpires.takeIf { m.replyPreviewText != null },
         )
     }
 }

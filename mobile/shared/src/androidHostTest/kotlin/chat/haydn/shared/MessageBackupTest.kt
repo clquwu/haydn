@@ -135,6 +135,66 @@ class MessageBackupTest {
         }
     }
 
+    /** Otherwise the next number would be too big for every other server. */
+    @Test
+    fun aListThatCannotBeOpenedDoesNotStopTheOtherServers() {
+        val phone = phone(A, B)
+        a.list = Long.MAX_VALUE - 1 to ByteArray(64)
+        phone.write(message("one"))
+        repeat(2) { runCatching { phone.sync() } }
+        assertEquals(setOf("one"), restorable(b))
+        phone.write(message("two"))
+        repeat(2) { runCatching { phone.sync() } }
+        assertEquals(setOf("one", "two"), restorable(b))
+        assertTrue(b.list!!.first < 100)
+    }
+
+    @Test
+    fun aMessageThatWasHiddenLaterLeavesTheBackup() {
+        val phone = phone(A, B)
+        phone.write(
+            message("one", at = 1), message("two", at = 2),
+            message("three", at = 3).copy(replyToEventIdHex = "two", replyPreviewText = "two"),
+        )
+        phone.sync()
+        phone.commitBundle(
+            phone.bundle.copy(
+                hiddenInBackup = mapOf("two" to 2L),
+                appState = phone.bundle.appState.copy(conversations = phone.bundle.appState.conversations.map { chat ->
+                    chat.copy(messages = chat.messages.map { if (it.eventIdHex == "two") it.copy(hiddenLocally = true) else it })
+                }),
+            ),
+        )
+        phone.sync()
+        phone.sync()
+        for (server in listOf(a, b)) {
+            assertEquals(setOf("one", "three"), restorable(server))
+            assertEquals(1, server.chunks.size, "the old chunk is deleted")
+        }
+        assertTrue(phone.bundle.hiddenInBackup.isEmpty())
+        val revision = a.list!!.first
+        phone.sync()
+        assertEquals(revision, a.list!!.first, "nothing left to do")
+    }
+
+    /** The only message of the backup. */
+    @Test
+    fun theBackupCanBecomeEmptyByHiding() {
+        val phone = phone(A)
+        phone.write(message("one", at = 1).copy())
+        phone.sync()
+        phone.commitBundle(
+            phone.bundle.copy(
+                hiddenInBackup = mapOf("one" to 1L),
+                appState = phone.bundle.appState.copy(conversations = phone.bundle.appState.conversations.map { chat ->
+                    chat.copy(messages = chat.messages.map { it.copy(hiddenLocally = true) })
+                }),
+            ),
+        )
+        phone.sync()
+        assertEquals(emptySet(), restorable(a))
+    }
+
     @Test
     fun aListNeverNamesAChunkTheServerDoesNotHave() {
         val phone = phone(A, B)

@@ -162,7 +162,7 @@ private fun CreateChannel(spaceId: String, controller: HaydnBetaController, acti
         supportingText = { Text("Use up to 48 letters, numbers, spaces, hyphens or underscores.") })
     SheetTextField(topic, "Topic (optional)", enabled = !action.busy)
     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        SpaceChannelKind.entries.forEach { option ->
+        (SpaceChannelKind.entries - SpaceChannelKind.UNKNOWN).forEach { option ->
             FilterChip(kind == option, {
                 kind = option
                 if (kind == SpaceChannelKind.AUDIO_STAGE && tier == SpaceChannelPrivacyTier.PRIVATE_VAULT) {
@@ -174,12 +174,13 @@ private fun CreateChannel(spaceId: String, controller: HaydnBetaController, acti
     }
     Text("Access", style = MaterialTheme.typography.titleSmall)
     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        SpaceChannelPrivacyTier.entries.forEach { option ->
+        (SpaceChannelPrivacyTier.entries - SpaceChannelPrivacyTier.UNKNOWN).forEach { option ->
             if (kind == SpaceChannelKind.TEXT || option != SpaceChannelPrivacyTier.PRIVATE_VAULT) {
                 FilterChip(tier == option, { tier = option }, { Text(when (option) {
                     SpaceChannelPrivacyTier.PUBLIC_SIGNED -> "Public"
                     SpaceChannelPrivacyTier.MEMBERS_ONLY -> "Members only"
                     SpaceChannelPrivacyTier.PRIVATE_VAULT -> "Private vault"
+                    SpaceChannelPrivacyTier.UNKNOWN -> ""
                 }) }, Modifier.heightIn(min = 48.dp), enabled = !action.busy)
             }
         }

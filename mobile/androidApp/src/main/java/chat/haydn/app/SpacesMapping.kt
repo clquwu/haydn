@@ -68,6 +68,7 @@ internal fun BetaSpace.toSpace(
             "$hubLabel · ${regions.joinToString("/").uppercase()}" else hubLabel,
         channels = manifest.channels.distinctBy { it.channelId }.map { ch ->
             val kind = when {
+                ch.needsUpdate -> ChannelKind.Newer
                 ch.kind == SpaceChannelKind.AUDIO_STAGE -> ChannelKind.Stage
                 ch.privacyTier == SpaceChannelPrivacyTier.PRIVATE_VAULT -> ChannelKind.Vault
                 ch.privacyTier == SpaceChannelPrivacyTier.MEMBERS_ONLY -> ChannelKind.Members
@@ -96,6 +97,7 @@ internal fun BetaSpace.toSpace(
                         vault?.trustStatus == BetaTrustStatus.KEY_CHANGED
                     ChannelKind.Public, ChannelKind.Members -> !access.canSend(ch)
                     ChannelKind.Stage -> false
+                    ChannelKind.Newer -> true
                 },
             )
         },

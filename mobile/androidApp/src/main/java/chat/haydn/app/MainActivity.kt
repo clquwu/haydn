@@ -337,13 +337,13 @@ object HaydnAppControllerHolder {
             }
         }
 
+    private val spareServers = BuildConfig.RELEASE_SERVERS.split(',').map { it.trim() }.filter { it.isNotEmpty() }
     private var updates: AppUpdates? = null
 
     /** Null in a build without the updater. Only used on the main thread. */
     fun updates(context: android.content.Context): AppUpdates? {
         if (BuildConfig.RELEASE_KEY.isEmpty()) return null
-        val spare = BuildConfig.RELEASE_SERVERS.split(',').map { it.trim() }.filter { it.isNotEmpty() }
-        return updates ?: AppUpdates(context, get(context), BuildConfig.RELEASE_KEY, spare).also { updates = it }
+        return updates ?: AppUpdates(context, get(context), BuildConfig.RELEASE_KEY, spareServers).also { updates = it }
     }
 
     private var servers: KnownServers? = null
@@ -353,7 +353,7 @@ object HaydnAppControllerHolder {
         if (BuildConfig.LIST_KEYS.isEmpty()) return null
         servers ?: run {
             val builtIn = runCatching { context.assets.open("servers.json").use { it.readBytes().decodeToString() } }.getOrDefault("")
-            KnownServers(context, get(context), BuildConfig.LIST_KEYS.split(','), builtIn).also { servers = it }
+            KnownServers(context, get(context), BuildConfig.LIST_KEYS.split(','), builtIn, spareServers).also { servers = it }
         }
     }
 }

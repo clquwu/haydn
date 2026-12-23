@@ -312,6 +312,11 @@ internal suspend fun AndroidHaydnBetaController.searchSpaceNow(
     return spaceClient().search(hubs, app.meAccountIdHex, spaceId, channelId, query).second
 }
 
+/** The same settings are read again after an update of the app, which may now understand all channels. */
+private fun SpaceManifestInfo.isNewsFor(known: SpaceManifestInfo): Boolean =
+    manifestRevision > known.manifestRevision ||
+        manifestRevision == known.manifestRevision && known.channels.any { it.needsUpdate } && channels.none { it.needsUpdate }
+
 /** Asks the hubs without the transaction lock, so a slow one holds up nothing. Only taking in the answers needs it. */
 internal suspend fun AndroidHaydnBetaController.refreshSpacesNow() {
     val app = serializedTx { bundle.appState }
@@ -332,12 +337,14 @@ internal suspend fun AndroidHaydnBetaController.refreshSpacesNow() {
         val missing = if (listed == null) emptyList() else hubSpaces.filter { it.id !in manifests }
         val gone = missing.filter { space ->
             val has = runCatching { client.hasSpace(hub, app.meAccountIdHex, space.id) }
-            if (has.saysDeleted()) deleted += space.id
-            space.id in deleted || (space.hubs.isEmpty() || space.hubs.first() == hub) && has.getOrDefault(false)
+            // An earlier owner can have deleted only the copy on a backup hub.
+            val first = space.hubs.isEmpty() || space.hubs.first() == hub
+            if (first && has.saysDeleted()) deleted += space.id
+            space.id in deleted || first && has.getOrDefault(false)
         }.map { it.id }.toSet()
         removed += gone
         val cursors = hubSpaces.filterNot { it.id in gone }.flatMap { sp ->
-            val next = manifests[sp.id]?.takeIf { it.manifestRevision > sp.manifest.manifestRevision }
+            val next = manifests[sp.id]?.takeIf { it.isNewsFor(sp.manifest) }
             if (next != null) newer[sp.id] = next
             (next ?: sp.manifest).channels.filter { it.hostedText }.map { ch ->
                 Triple(sp.id, ch.channelId, sp.seenSeqByChannel[ch.channelId] ?: 0L)
@@ -355,7 +362,7 @@ internal suspend fun AndroidHaydnBetaController.refreshSpacesNow() {
             // Moved to another hub, joined or left meanwhile: these answers are not about it.
             val before = asked[sp.id]?.takeIf { it.activeHubUrl == sp.activeHubUrl } ?: return@mapNotNull sp
             if (sp.id in removed) return@mapNotNull null
-            val manifest = newer[sp.id]?.takeIf { it.manifestRevision > sp.manifest.manifestRevision } ?: sp.manifest
+            val manifest = newer[sp.id]?.takeIf { it.isNewsFor(sp.manifest) } ?: sp.manifest
             sp.copy(manifest = manifest.copy(channels = manifest.channels.map { ch ->
                 // Read meanwhile, so this count is out of date.
                 val seenSame = sp.seenSeqByChannel[ch.channelId] == before.seenSeqByChannel[ch.channelId]
@@ -451,8 +458,8 @@ internal suspend fun AndroidHaydnBetaController.mergeIncomingSpaceEventLocked(
     val next = bundle.copy(appState = app.copy(spaces = app.spaces.map { if (it.id == spaceId) updatedSpace else it }))
     if (save) return commitBundle(next)
     // The hub keeps these messages and sends them again from the last saved position.
-    bundle = next
-    publishUiState(next)
+    bundle = next.copy(appState = next.appState.withSpaceMessagesInRoom(app))
+    publishUiState(bundle)
 }
 
 

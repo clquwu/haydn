@@ -45,7 +45,7 @@ test('a Space can be created, joined and used', async ({ phones: { alice, bob } 
   await text(alice, 'Invite').first().tap();
 
   // Haydn blocks screenshots here, so rebuild the link from the ID and code instead of scanning the QR code.
-  const id = await text(alice, /^sp-[0-9a-f]{24}$/).getText();
+  const id = await text(alice, /^sp-[0-9a-f]{32}$/).getText();
   const code = await text(alice, /^[0-9a-f]{24}$/).getText();
   await alice.screen.getByLabel('Close sheet').first().tap();
   await bob.openUrl(`haydn://space/${id}?code=${code}&hub=${encodeURIComponent(HUB)}`);

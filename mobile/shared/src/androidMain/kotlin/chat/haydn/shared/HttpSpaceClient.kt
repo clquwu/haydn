@@ -329,12 +329,12 @@ class HttpSpaceClient(
         }
     }
 
-    /** The status of a question for the account's record. Asking doesn't create it there. */
+    /** 200 if the account is there. Asks without signing in, because that would create it. Newer hubs then say 401. */
     suspend fun accountStatus(hub: String, accountIdHex: String): Int = try {
         withHubFailover(listOf(hub)) { requestJson("GET", "$it/v1/accounts/${requireHexAccount(accountIdHex, "accountIdHex")}/statement") }
         200
     } catch (e: SpaceHttpStatusException) {
-        e.statusCode
+        if (e.statusCode == 401) 200 else e.statusCode
     }
 
     /**
@@ -559,6 +559,7 @@ class HttpSpaceClient(
                 SpaceChannelPrivacyTier.PUBLIC_SIGNED -> "public_signed"
                 SpaceChannelPrivacyTier.MEMBERS_ONLY -> "members_only"
                 SpaceChannelPrivacyTier.PRIVATE_VAULT -> "private_vault"
+                SpaceChannelPrivacyTier.UNKNOWN -> error("not a kind that people can choose")
             }
             val req = JSONObject()
                 .put("channel_id", safeChannelId)

@@ -1,5 +1,6 @@
 package chat.haydn.shared
 
+import kotlinx.coroutines.CancellationException
 import java.io.IOException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -34,6 +35,7 @@ internal suspend fun AndroidHaydnBetaController.exportEncryptedKeyBackupInternal
                         passphrase = passCopy,
                         displayName = app.meName,
                         createdAtMs = PlatformCrypto.nowEpochMillis(),
+                        servers = app.relayUrls,
                     )
                 }
             } finally {
@@ -60,6 +62,7 @@ internal suspend fun AndroidHaydnBetaController.exportEncryptedKeyBackupWithPass
             prfDeriver = prfDeriver,
             displayName = app.meName,
             createdAtMs = PlatformCrypto.nowEpochMillis(),
+            servers = app.relayUrls,
         )
     }
 }
@@ -153,6 +156,7 @@ private fun AndroidHaydnBetaController.buildCurrentDirectorySnapshot(): Pair<Rec
             ).distinctBy { it.spaceId }.sortedBy { it.spaceId }.take(MAX_RECOVERY_SPACES),
         usernameKeyPrivHex = bundle.sealedIntroPrivHex,
         usernameKeyPubHex = bundle.sealedIntroPubHex,
+        knownSpaceHubs = bundle.knownSpaceHubs.takeLast(MAX_RECOVERY_SPACES),
     )
     // Deterministic change hash ignoring revision & updatedAtMs so idle syncs never upload duplicates!
     val fingerprintInput = backupFingerprintJson.encodeToString(
@@ -162,7 +166,7 @@ private fun AndroidHaydnBetaController.buildCurrentDirectorySnapshot(): Pair<Rec
     return payload to hashHex
 }
 
-internal suspend fun AndroidHaydnBetaController.syncRecoveryDirectoryLocked(force: Boolean): Boolean {
+internal suspend fun AndroidHaydnBetaController.syncRecoveryDirectoryLocked(force: Boolean, caughtUp: Boolean = false): Boolean {
     val app = bundle.appState
     if (!app.isOnboarded || app.storageInitState != StorageInitState.READY || !app.relayConnected) {
         return false
@@ -178,6 +182,7 @@ internal suspend fun AndroidHaydnBetaController.syncRecoveryDirectoryLocked(forc
             return false
         }
         val pages = RecoveryBackupCrypto.splitDirectory(payload)
+        var conflict = false
         try {
             var holders: Set<String>? = null
             // The first page says how many there are, so it goes last.
@@ -189,13 +194,21 @@ internal suspend fun AndroidHaydnBetaController.syncRecoveryDirectoryLocked(forc
                     revision = payload.revision,
                     ciphertext = ciphertext,
                     proofForOp = proofSigner("PUT", "/v1/backup/slots/$pageSlotId", ciphertext),
+                    onConflict = { conflict = true },
                 ).toSet()
                 holders = holders?.intersect(stored) ?: stored
                 if (holders.isEmpty()) throw IOException("No server has the whole contact list")
             }
-        } catch (conflict: IllegalStateException) {
-            catchUpWithStoredDirectory(dirKey, slotId, pages.size)
-            throw conflict
+        } catch (e: IllegalStateException) {
+            if (e is CancellationException) throw e
+            catchUpWithStoredDirectory(dirKey, slotId, pages.size, payload)
+            throw e
+        }
+        if (conflict && !caughtUp) {
+            catchUpWithStoredDirectory(dirKey, slotId, pages.size, payload)
+            // Once more on top of what was found. A server that still refuses then is only left out itself.
+            check(bundle.directoryRevision > 0L) { "The stored contact list can’t be read completely yet" }
+            return syncRecoveryDirectoryLocked(force = true, caughtUp = true)
         }
         commitBundle(
             bundle.copy(
@@ -216,10 +229,16 @@ internal suspend fun AndroidHaydnBetaController.syncRecoveryDirectoryLocked(forc
  * The server holds a newer copy than this phone knows of: an upload whose answer was lost, or a restore that never
  * got through. The next sync then uploads on top of it.
  */
-private suspend fun AndroidHaydnBetaController.catchUpWithStoredDirectory(dirKey: ByteArray, slotId: String, pages: Int) {
+private suspend fun AndroidHaydnBetaController.catchUpWithStoredDirectory(
+    dirKey: ByteArray,
+    slotId: String,
+    pages: Int,
+    mine: RecoveryDirectoryPayload,
+) {
     if (bundle.directoryRevision == 0L) {
         val directory = readDirectory(dirKey, slotId)
-        restoreDirectory(directory, late = true)
+        // Another server may just have taken this phone's own list.
+        if (directory?.payload?.updatedAtMs != mine.updatedAtMs) restoreDirectory(directory, late = true)
         if (bundle.directoryRevision > 0L || directory?.incomplete == true) return
     }
     val stored = (0 until pages).flatMap { page ->
@@ -286,6 +305,7 @@ private fun AndroidHaydnBetaController.restoreDirectory(stored: StoredDirectory?
             directoryRevision = if (stored.incomplete) 0L else directory.revision,
             directoryBackupOffAtMs = if (turnedOff) directory.updatedAtMs else 0L,
             pendingSpaceRestores = directory.spaces,
+            knownSpaceHubs = (directory.knownSpaceHubs + bundle.knownSpaceHubs).distinct(),
             oldChatsToClose = bundle.withOldChats(directory.contacts),
             // A key this install made is already published with the username.
             sealedIntroPrivHex = if (late && bundle.sealedIntroPrivHex.isNotEmpty()) bundle.sealedIntroPrivHex

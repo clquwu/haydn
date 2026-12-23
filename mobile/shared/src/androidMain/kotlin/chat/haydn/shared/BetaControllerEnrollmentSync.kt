@@ -120,7 +120,8 @@ internal suspend fun AndroidHaydnBetaController.completeJoinerBootstrapFromDecis
     val authoritativeOwnerMember = verifiedMember
 
     // Audit R5-H06: ONLY after full cryptographic verification passes, clean up duplicate pending entry if group exists!
-    if (bundle.conversationMeta.containsKey(groupId)) {
+    // A small group can have any ID, so the same one must not become a chat as well.
+    if (groupId in bundle.conversationMeta || groupId in bundle.smallGroups || bundle.appState.conversations.any { it.id == groupId }) {
         commitBundle(
             bundle.copy(
                 pendingOutgoingInvites = if (!isHandleFlow) bundle.pendingOutgoingInvites - pendingKey else bundle.pendingOutgoingInvites,

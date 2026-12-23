@@ -66,6 +66,14 @@ test('expired messages go at the phone’s time, and quiet chats are left alone'
   assert.equal(dropExpired([quiet, timed], 200), Infinity);
 });
 
+test('a quote goes when the quoted message expires', () => {
+  const answered = chat('a', { id: 'x', quote: 'secret', quote_expires: 100 });
+  assert.equal(dropExpired([answered], 99), 100);
+  assert.equal(answered.messages[0].quote, 'secret');
+  assert.equal(dropExpired([answered], 100), Infinity);
+  assert.equal(answered.messages[0].quote, undefined);
+});
+
 /** As much of a list element as `arrange` uses. */
 class List {
   children = [];

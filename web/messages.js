@@ -65,7 +65,10 @@ export function dropExpired(chats, now) {
   let next = Infinity;
   for (const chat of chats) {
     let expired = false;
-    for (const { expires } of chat.messages) {
+    for (const message of chat.messages) {
+      const { expires, quote_expires: quoteExpires } = message;
+      if (quoteExpires && quoteExpires <= now) delete message.quote;
+      else if (quoteExpires) next = Math.min(next, quoteExpires);
       if (!expires) continue;
       if (expires <= now) expired = true;
       else next = Math.min(next, expires);

@@ -1,13 +1,18 @@
 package chat.haydn.shared
 
+import kotlinx.serialization.KSerializer
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.descriptors.PrimitiveKind
+import kotlinx.serialization.descriptors.PrimitiveSerialDescriptor
+import kotlinx.serialization.encoding.Decoder
+import kotlinx.serialization.encoding.Encoder
 
 /**
  * Pure-KMP models, Merkle membership verifier, and Zero-SPOF multi-hub failover policy
  * for Haydn Spaces (matching `services/haydn-space-node` byte-for-byte).
  */
-@Serializable
+@Serializable(SpaceChannelPrivacyTier.Reader::class)
 enum class SpaceChannelPrivacyTier {
     @SerialName("public_signed")
     PUBLIC_SIGNED,
@@ -16,7 +21,16 @@ enum class SpaceChannelPrivacyTier {
     MEMBERS_ONLY,
 
     @SerialName("private_vault")
-    PRIVATE_VAULT;
+    PRIVATE_VAULT,
+
+    /** From a newer app. Nobody here can tell who reads such a channel, so it stays closed. */
+    @SerialName("unknown")
+    UNKNOWN;
+
+    internal object Reader : KSerializer<SpaceChannelPrivacyTier> by orUnknown(
+        "chat.haydn.SpaceChannelPrivacyTier", UNKNOWN,
+        mapOf("public_signed" to PUBLIC_SIGNED, "members_only" to MEMBERS_ONLY, "private_vault" to PRIVATE_VAULT),
+    )
 
     val e2eeActive: Boolean
         get() = this == PRIVATE_VAULT
@@ -26,6 +40,7 @@ enum class SpaceChannelPrivacyTier {
             PUBLIC_SIGNED -> "Public"
             MEMBERS_ONLY -> "Members only"
             PRIVATE_VAULT -> "Private vault · Encrypted"
+            UNKNOWN -> "Update needed"
         }
 
     val honestPrivacyLabel: String
@@ -33,10 +48,22 @@ enum class SpaceChannelPrivacyTier {
             PUBLIC_SIGNED -> "Public. Members and the hosting server can read messages."
             MEMBERS_ONLY -> "Members only. Hosting server enforces access and can read messages."
             PRIVATE_VAULT -> "Private vault. End-to-end encrypted for approved devices."
+            UNKNOWN -> NEWER_CHANNEL
         }
 }
 
-@Serializable
+/** For a channel of a kind that came after this version of the app. */
+const val NEWER_CHANNEL: String = "This version can’t show this channel. Update Haydn to use it."
+
+/** One new value must not make a whole list of Spaces unreadable. */
+private fun <T : Enum<T>> orUnknown(name: String, unknown: T, values: Map<String, T>) = object : KSerializer<T> {
+    override val descriptor = PrimitiveSerialDescriptor(name, PrimitiveKind.STRING)
+    override fun deserialize(decoder: Decoder): T = values[decoder.decodeString()] ?: unknown
+    override fun serialize(encoder: Encoder, value: T) =
+        encoder.encodeString(values.entries.firstOrNull { it.value == value }?.key ?: "unknown")
+}
+
+@Serializable(SpaceChannelKind.Reader::class)
 enum class SpaceChannelKind {
     @SerialName("text")
     TEXT,
@@ -44,6 +71,14 @@ enum class SpaceChannelKind {
     /** Hosted Spaces support Audio-Only Stage channels (video is excluded on hosted Spaces). */
     @SerialName("audio_stage")
     AUDIO_STAGE,
+
+    /** From a newer app. */
+    @SerialName("unknown")
+    UNKNOWN;
+
+    internal object Reader : KSerializer<SpaceChannelKind> by orUnknown(
+        "chat.haydn.SpaceChannelKind", UNKNOWN, mapOf("text" to TEXT, "audio_stage" to AUDIO_STAGE),
+    )
 }
 
 @Serializable
@@ -70,7 +105,11 @@ data class SpaceChannelInfo(
     val lastSeq: Long = 0L,
 ) {
     val hostedText: Boolean
-        get() = kind == SpaceChannelKind.TEXT && privacyTier != SpaceChannelPrivacyTier.PRIVATE_VAULT
+        get() = kind == SpaceChannelKind.TEXT && privacyTier != SpaceChannelPrivacyTier.PRIVATE_VAULT && !needsUpdate
+
+    /** Something about it came after this version of the app. */
+    val needsUpdate: Boolean
+        get() = kind == SpaceChannelKind.UNKNOWN || privacyTier == SpaceChannelPrivacyTier.UNKNOWN
 }
 
 @Serializable
@@ -153,6 +192,32 @@ internal fun HaydnAppState.followingSpaceOwners(before: HaydnAppState): HaydnApp
 }
 
 const val MAX_SPACE_HUBS = 5
+
+private const val SPACE_CHANNEL_ROOM = 4_000_000
+private const val ALL_CHANNELS_ROOM = 12_000_000
+
+private val SpaceMessageInfo.room: Int
+    get() = 500 + body.length + authorName.length + authorRoleIds.sumOf { it.length } + authorSignatureHex.length +
+        reactions.entries.sumOf { (emoji, who) -> emoji.length + who.sumOf { it.length } }
+
+private fun List<SpaceMessageInfo>.newestIn(room: Int): List<SpaceMessageInfo> {
+    var left = room
+    val fit = asReversed().takeWhile { left -= it.room; left >= 0 }.size
+    return if (fit == size) this else takeLast(fit)
+}
+
+/** Everything is read at each start, so a hub that sends huge messages must not fill the phone. The hub still has the older ones. */
+internal fun HaydnAppState.withSpaceMessagesInRoom(before: HaydnAppState): HaydnAppState {
+    val known = before.spaces.associateBy { it.id }
+    if (spaces.all { it.messagesByChannel === known[it.id]?.messagesByChannel }) return this
+    val channels = spaces.sumOf { it.messagesByChannel.size }
+    val used = spaces.sumOf { space -> space.messagesByChannel.values.sumOf { list -> list.sumOf { it.room.toLong() } } }
+    val room = if (used <= ALL_CHANNELS_ROOM) SPACE_CHANNEL_ROOM else minOf(SPACE_CHANNEL_ROOM, ALL_CHANNELS_ROOM / channels)
+    return copy(spaces = spaces.map { space ->
+        val fitted = space.messagesByChannel.mapValues { it.value.newestIn(room) }
+        if (fitted.all { (id, list) -> list === space.messagesByChannel[id] }) space else space.copy(messagesByChannel = fitted)
+    })
+}
 
 /** Newest matches first. When not [complete], there may be older matches than these. */
 @Serializable
@@ -564,6 +629,7 @@ object SpaceManifestVerifier {
                 SpaceChannelPrivacyTier.PUBLIC_SIGNED -> "public_signed"
                 SpaceChannelPrivacyTier.MEMBERS_ONLY -> "members_only"
                 SpaceChannelPrivacyTier.PRIVATE_VAULT -> "private_vault"
+                SpaceChannelPrivacyTier.UNKNOWN -> "unknown"
             }
             appendLengthPrefixed(buf, ch.channelId.encodeToByteArray())
             appendLengthPrefixed(buf, ch.name.encodeToByteArray())

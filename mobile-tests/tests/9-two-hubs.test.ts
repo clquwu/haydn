@@ -33,7 +33,7 @@ test('a Space keeps working when its first hub goes down', async ({ phones: { al
   await text(alice, 'Create Space').last().tap();
   await text(alice, 'Invite').first().tap();
   // Waits for the invite, so the new Space is the open one.
-  id = await text(alice, /^sp-[0-9a-f]{24}$/).getText();
+  id = await text(alice, /^sp-[0-9a-f]{32}$/).getText();
   const code = await text(alice, /^[0-9a-f]{24}$/).getText();
   await alice.screen.getByLabel('Close sheet').first().tap();
   await bob.openUrl(`haydn://space/${id}?code=${code}&hub=${encodeURIComponent(hubs[0])}`);

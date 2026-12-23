@@ -167,6 +167,14 @@ internal suspend fun AndroidHaydnBetaController.sendOwnRecordAgain() {
 }
 
 /** The address of the server in `@name@host`. The user has to agree to one they don't use yet. */
+/** Whoever took a name on one of the user's servers must not get what is meant for somebody else on another. */
+internal fun oneAccount(handle: String, found: List<ExactHandleLookup>): ExactHandleLookup {
+    val people = found.distinctBy { it.accountId.lowercase() }
+    if (people.size == 1) return found.first()
+    val choices = people.map { "@$handle@" + it.originOperatorUrl.substringAfter("://").trimEnd('/') }
+    throw NotDoneException("Your servers know different people as @$handle. Ask which one is right, then enter ${choices.dropLast(1).joinToString(", ")} or ${choices.last()}.")
+}
+
 internal fun AndroidHaydnBetaController.otherServerOf(host: String, allowServer: String?): String {
     val server = clean(
         requireNotNull(

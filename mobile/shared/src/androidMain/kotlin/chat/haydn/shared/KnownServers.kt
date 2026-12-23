@@ -12,7 +12,10 @@ import java.util.Base64
  * The signed list of servers. It comes with the app, and once a day from any server the user has. Most of [keys]
  * have to have signed it, and an older list never replaces a newer one, so no server can change it.
  */
-class KnownServers(context: Context, private val controller: AndroidHaydnBetaController, private val keys: List<String>, builtIn: String) {
+class KnownServers(context: Context, private val controller: AndroidHaydnBetaController, private val keys: List<String>, builtIn: String,
+    /** Asked too, so that new servers can still be learned of when all of the user's own are gone. */
+    private val spareServers: List<String> = emptyList(),
+) {
     private val saved = context.applicationContext.getSharedPreferences("haydn_server_list", Context.MODE_PRIVATE)
     private val _list = MutableStateFlow(listOfNotNull(verified(saved.getString(LIST, "").orEmpty()), verified(builtIn)).maxByOrNull { it.version })
     val list: StateFlow<ServerList?> = _list.asStateFlow()
@@ -23,7 +26,7 @@ class KnownServers(context: Context, private val controller: AndroidHaydnBetaCon
     suspend fun checkDaily() {
         val now = System.currentTimeMillis()
         if (now - saved.getLong(CHECKED, 0) in 0..DAY_MS) return
-        val answers = controller.state.value.relayUrls.map { it.trim().trimEnd('/') }.mapNotNull { server ->
+        val answers = (controller.state.value.relayUrls + spareServers).map { it.trim().trimEnd('/') }.distinct().mapNotNull { server ->
             runCatching { controller.releasePiece(server, "servers.json", 0) }
                 .onFailure { if (it is CancellationException) throw it }
                 .getOrNull()?.toString(Charsets.UTF_8)

@@ -310,6 +310,10 @@ data class PersistedBetaBundle(
     val archiveManifestRevision: Long = 0L,
     val archivedChunkRefs: List<ArchiveChunkRef> = emptyList(),
     val archivedMessageEventIds: List<String> = emptyList(),
+    /** Messages the user hid that are still in the backup, with their times. The next backup leaves them out. */
+    val hiddenInBackup: Map<String, Long> = emptyMap(),
+    /** Every hub that was ever used, because an account that is deleted has to be deleted there too. */
+    val knownSpaceHubs: List<String> = emptyList(),
     /** Which server has what of the message backup, by address. */
     val backupCopies: Map<String, BackupCopy> = emptyMap(),
     val pendingBackup: PendingBackup? = null,

@@ -205,14 +205,14 @@ internal suspend fun AndroidHaydnBetaController.completeOnboardingInternal(
         // Audit Neon H-09 / R2-H07 / R7-M15 / R8-M13 / Codex R11-M02 / Codex R15-H02 / Neon R15-I01:
         // Stage validated relay URLs locally (preserving replacementParentTx.relayUrls if user didn't pass new ones!)
         // WITHOUT mutating `bundle` until onboarding actually succeeds!
-        val effectiveRelayUrls = if (!relayUrls.isNullOrEmpty()) {
+        var effectiveRelayUrls = if (!relayUrls.isNullOrEmpty()) {
             canonicalizeConfiguredRelayUrls(relayUrls)
         } else if (replacementParentTx != null && replacementParentTx.relayUrls.isNotEmpty()) {
             canonicalizeConfiguredRelayUrls(replacementParentTx.relayUrls)
         } else {
             canonicalizeConfiguredRelayUrls(bundle.appState.relayUrls)
         }
-        val onboardingRelay = relayClientFor(effectiveRelayUrls)
+        var onboardingRelay = relayClientFor(effectiveRelayUrls)
 
         val priorStatementJson: String? = if (replacementParentTx != null) {
             // Audit Codex R15-H02: MANDATORY continuity from the durably preserved superseded checkpoint!
@@ -285,6 +285,16 @@ internal suspend fun AndroidHaydnBetaController.completeOnboardingInternal(
                     requireAllOperators = true,
                     allowOutage = true,
                 ) as? StatementFetchResult.Found)?.let { remoteCheck = it }
+            }
+            if (restoreWords != null && relayUrls.isNullOrEmpty() && remoteCheck is StatementFetchResult.NotFound) {
+                // The app may have come with other servers when the account was made.
+                val others = serverList?.servers.orEmpty().map { it.address.trim().trimEnd('/') } - effectiveRelayUrls.toSet()
+                val there = others.filter { onboardingRelay.accountStatus(it, derived.accountIdHex) == 200 }
+                if (there.isNotEmpty()) {
+                    effectiveRelayUrls = canonicalizeConfiguredRelayUrls(there)
+                    onboardingRelay = relayClientFor(effectiveRelayUrls)
+                    remoteCheck = onboardingRelay.fetchLatestAccountStatementChecked(derived.accountIdHex, statementVerifier(), requireAllOperators = true)
+                }
             }
             when (val remote = remoteCheck) {
                 is StatementFetchResult.Found -> {

@@ -2,7 +2,7 @@ package chat.haydn.ui.haydn.spaces
 
 import chat.haydn.ui.haydn.MessageBarActions
 
-enum class ChannelKind { Public, Members, Vault, Stage }
+enum class ChannelKind { Public, Members, Vault, Stage, Newer }
 
 enum class ChannelSection(val title: String) {
     Text("TEXT CHANNELS"), Vaults("PRIVATE VAULTS"), Voice("VOICE CHANNELS")
@@ -61,7 +61,7 @@ data class SpaceChannel(
     val canBrowse get() = when (kind) {
         ChannelKind.Public, ChannelKind.Members -> canReadHosted
         ChannelKind.Vault -> privacyClaims && !readOnly
-        ChannelKind.Stage -> false
+        ChannelKind.Stage, ChannelKind.Newer -> false
     }
     val canChat get() = canBrowse && !readOnly
     internal val notice get() = kind.notice(privacyClaims)
@@ -90,6 +90,7 @@ internal fun ChannelKind.notice(privacyClaims: Boolean) = when (this) {
         "Private vault · Encrypted", "Private vault. End-to-end encrypted for approved devices.",
     ) else ChannelNotice("Private vault", "Choose who can take part before sending messages.")
     ChannelKind.Stage -> ChannelNotice("Audio only", "Join to talk.")
+    ChannelKind.Newer -> ChannelNotice("Update needed", "This version can’t show this channel. Update Haydn to use it.")
 }
 
 enum class SpaceSheet { Add, Create, Join, Channel, Invite, Info, Vault, Pinned, Message }

@@ -50,6 +50,8 @@ object HaydnKeyBackup {
         val words: List<String>,
         val displayName: String = "",
         val createdAtMs: Long = 0L,
+        /** Where the account was then. Empty in files from before December 2026. */
+        val servers: List<String> = emptyList(),
     )
 
     private fun aadFor(env: KeyBackupEnvelope): ByteArray =
@@ -62,6 +64,7 @@ object HaydnKeyBackup {
         passphrase: CharArray,
         displayName: String = "",
         createdAtMs: Long = PlatformCrypto.nowEpochMillis(),
+        servers: List<String> = emptyList(),
         memoryKiB: Int = Argon2id.DEFAULT_MEMORY_KIB,
         iterations: Int = Argon2id.DEFAULT_ITERATIONS,
         parallelism: Int = Argon2id.DEFAULT_PARALLELISM,
@@ -97,7 +100,7 @@ object HaydnKeyBackup {
             ciphertextHex = "",
         )
         val plainBytes = json.encodeToString(
-            DecryptedKeyBackup(words = words, displayName = displayName.trim(), createdAtMs = createdAtMs),
+            DecryptedKeyBackup(words = words, displayName = displayName.trim(), createdAtMs = createdAtMs, servers = servers),
         ).encodeToByteArray()
         val ct = try {
             PlatformCrypto.aes256GcmEncrypt(
@@ -118,6 +121,7 @@ object HaydnKeyBackup {
         prfDeriver: PasskeyPrfKeyDeriver,
         displayName: String = "",
         createdAtMs: Long = PlatformCrypto.nowEpochMillis(),
+        servers: List<String> = emptyList(),
     ): String {
         require(words.size == 24 && Bip39.validate24Words(words)) {
             "Recovery words must be a valid 24-word recovery phrase."
@@ -146,7 +150,7 @@ object HaydnKeyBackup {
             ciphertextHex = "",
         )
         val plainBytes = json.encodeToString(
-            DecryptedKeyBackup(words = words, displayName = displayName.trim(), createdAtMs = createdAtMs),
+            DecryptedKeyBackup(words = words, displayName = displayName.trim(), createdAtMs = createdAtMs, servers = servers),
         ).encodeToByteArray()
         val ct = try {
             PlatformCrypto.aes256GcmEncrypt(

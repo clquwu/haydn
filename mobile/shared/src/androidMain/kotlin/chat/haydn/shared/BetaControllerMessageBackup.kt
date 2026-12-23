@@ -209,11 +209,11 @@ internal class ArchiveSync(
     }
 
     private suspend fun readList(server: String) {
-        val (revision, sealed) = app.server(server).list() ?: (0L to null)
-        val stored = sealed?.let {
-            runCatching { RecoveryBackupCrypto.openArchiveManifest(archiveKey, account, slotId, revision, it).chunks }.getOrNull()
-        }.orEmpty()
-        app.commitBundle(app.bundle.withStoredList(server, revision, stored, time()))
+        // The number is only true if the list opens. A server could make up one that leaves no room for the next.
+        val stored = app.server(server).list()?.let { (revision, sealed) ->
+            runCatching { RecoveryBackupCrypto.openArchiveManifest(archiveKey, account, slotId, revision, sealed) }.getOrNull()
+        }
+        app.commitBundle(app.bundle.withStoredList(server, stored?.revision ?: 0L, stored?.chunks.orEmpty(), time()))
         memory.listReadAtMs[server] = memory.nowMs()
     }
 
@@ -325,7 +325,8 @@ internal class ArchiveSync(
 
     private suspend fun addNew(): Int {
         val (messages, pages) = unarchivedMessages()
-        if (messages.isEmpty()) {
+        val hidden = app.bundle.hiddenInBackup
+        if (messages.isEmpty() && hidden.isEmpty()) {
             if (pages.isNotEmpty()) app.commitBundle(app.bundle.withPagesInBackup(pages))
             return 0
         }
@@ -333,11 +334,18 @@ internal class ArchiveSync(
         val refs = app.bundle.archivedChunkRefs
         val toFill = if (refs.size >= COMPACT_ARCHIVE_AT) (refs.filter { it.messageCount < SMALL_ARCHIVE_CHUNK } + refs.last()).distinct()
             else refs.takeLast(1)
-        val reopened = toFill.mapNotNull { ref ->
+        val withHidden = refs.filter { ref -> hidden.values.any { it in ref.minCreatedAtMs..ref.maxCreatedAtMs } }
+        val reopened = (toFill + withHidden).distinct().mapNotNull { ref ->
             memory.lastChunk?.takeIf { it.first == ref.objectIdHex }?.let { ref to it.second }
                 ?: find(ref).bytes?.let { bytes -> runCatching { ref to open(ref, bytes) }.getOrNull() }
         }
-        val plan = planChunks(refs, reopened, messages)
+        val plan = planChunks(refs, reopened, messages, hidden.keys)
+        val opened = reopened.map { it.first }.toSet()
+        val stillHidden = hidden.filterValues { at -> withHidden.any { it !in opened && at in it.minCreatedAtMs..it.maxCreatedAtMs } }
+        if (plan.kept == refs && plan.batches.isEmpty()) {
+            app.commitBundle(app.bundle.withPagesInBackup(pages).copy(hiddenInBackup = stillHidden))
+            return 0
+        }
         val new = plan.batches.map { batch ->
             val id = PlatformCrypto.randomBytes(32).toHexLower()
             val (sealed, sha) = RecoveryBackupCrypto.sealArchiveChunk(archiveKey, account, id, ArchiveChunkPayload(messages = batch))
@@ -370,6 +378,7 @@ internal class ArchiveSync(
                     messageIds = messages.map { it.eventIdHex },
                     pages = pages,
                 ),
+                hiddenInBackup = stillHidden,
                 appState = uploaded.appState.copy(
                     messageBackupKeepsSinceMs = maxOf(uploaded.appState.messageBackupKeepsSinceMs, plan.droppedUntilMs),
                 ),

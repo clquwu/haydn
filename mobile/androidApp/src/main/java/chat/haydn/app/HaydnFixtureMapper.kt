@@ -33,7 +33,7 @@ object HaydnFixtureMapper {
     ): HaydnFixture {
         val meName = state.meName.ifBlank { "You" }
         val meInitials = initialsFor(meName)
-        val convos = state.conversations.newestFirst().map { it.toConversationItem() }
+        val convos = state.conversations.distinctBy { it.id }.newestFirst().map { it.toConversationItem() }
         val active = state.activeConversation
         val visibleMsgs = active?.messages?.filterNot { it.hiddenLocally }.orEmpty()
         val visibleIds = visibleMsgs.map { it.eventIdHex }.toSet()

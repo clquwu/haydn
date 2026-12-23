@@ -158,6 +158,7 @@ fun HaydnOnboardingScreen(
                             ) { backup ->
                                 restoreWordsInput.setTextAndPlaceCursorAtEnd(backup.words.joinToString(" "))
                                 importedWords = true
+                                if (!relayEdited && backup.servers.isNotEmpty()) relayUrl.setTextAndPlaceCursorAtEnd(backup.servers.joinToString(", "))
                                 val name = backup.displayName.trim()
                                 if (displayName.text.isBlank() && name.isNotEmpty() && DisplayNamePolicy.fits(name)) {
                                     displayName.setTextAndPlaceCursorAtEnd(name)
