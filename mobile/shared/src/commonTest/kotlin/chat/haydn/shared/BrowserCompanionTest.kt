@@ -50,6 +50,32 @@ class BrowserCompanionTest {
     }
 
     @Test
+    fun groupReactionsAreShownAsOnThePhone() {
+        val state = HaydnAppState(conversations = listOf(
+            chat("group", message("a").copy(reactions = mapOf("old" to "👍")), message("b").copy(reactions = mapOf("own" to "🎉"))),
+        ))
+        fun reactions(index: Map<String, Map<String, String>>) =
+            BrowserCompanion.chatsFor(state, 0, mapOf("group" to index)).single()
+        val added = reactions(mapOf("a" to mapOf("bob" to "❤️")))
+        assertEquals(listOf(listOf("❤️"), listOf("🎉")), added.messages.map { it.reactions })
+        val replaced = reactions(mapOf("a" to mapOf("bob" to "😂")))
+        assertEquals(listOf("😂"), replaced.messages.first().reactions)
+        assertFalse(BrowserCompanion.digest(added) == BrowserCompanion.digest(replaced))
+    }
+
+    /** web/messages.js stops longer messages before they are sent. */
+    @Test
+    fun whatTheBrowserLetsThroughFits() {
+        fun event(body: String) = HaydnEvent(
+            eventIdHex = "ab".repeat(16), createdAtMs = Long.MAX_VALUE, expiresAtMs = Long.MAX_VALUE,
+            kind = EventKind.Text(body, replyToHex = "cd".repeat(16)),
+        ).encode()
+        event("x".repeat(HaydnEvent.MAX_TEXT_BODY_BYTES))
+        event("\n".repeat(15_999))
+        assertTrue(event("x".repeat(7_698)).size * 2 <= HaydnEvent.MAX_TEXT_BODY_BYTES)
+    }
+
+    @Test
     fun longChatsKeepTheNewestMessagesAndUpdatesStaySmall() {
         val many = (1..200).map { message("m$it", text = "x".repeat(5_000), at = it.toLong()) }.toTypedArray()
         val chats = BrowserCompanion.chatsFor(HaydnAppState(conversations = List(8) { chat("c$it", *many) }), 0)

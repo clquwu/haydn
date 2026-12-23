@@ -12,6 +12,8 @@ data class BrowserLink(
     val relayUrl: String,
     /** Send requests already carried out, so a repeated request never sends twice. */
     val doneRequestIds: List<String> = emptyList(),
+    /** Whether the browser has ever used this channel. Older links are not marked and count as used. */
+    val used: Boolean = true,
 )
 
 /** What a linked browser asks the phone to do. */
@@ -131,8 +133,15 @@ object BrowserCompanion {
     fun digest(chat: BrowserChat): String =
         PlatformCrypto.sha256(json.encodeToString(chat).encodeToByteArray()).toHexLower()
 
-    /** The chats a browser may see. Locked chats stay on the phone, and so does anything hidden or expired. */
-    fun chatsFor(state: HaydnAppState, nowMs: Long): List<BrowserChat> = state.conversations
+    /**
+     * The chats a browser may see. Locked chats stay on the phone, and so does anything hidden or expired.
+     * [reactions] by chat and message come before those kept with the message, as on the phone.
+     */
+    fun chatsFor(
+        state: HaydnAppState,
+        nowMs: Long,
+        reactions: Map<String, Map<String, Map<String, String>>> = emptyMap(),
+    ): List<BrowserChat> = state.conversations
         .filter { !it.isLocked && !it.groupOnly }
         .map { it.withoutExpired(nowMs) ?: it }
         .sortedByDescending { it.messages.lastOrNull()?.createdAtMs ?: 0L }
@@ -141,7 +150,7 @@ object BrowserCompanion {
             val newest = chat.messages.asReversed().asSequence()
                 .filter { !it.hiddenLocally }
                 .take(MAX_MESSAGES_PER_CHAT)
-                .map(::toBrowser)
+                .map { toBrowser(it, reactions[chat.id]?.get(it.eventIdHex) ?: it.reactions) }
                 .takeWhile { room -= it.text.length + 200; room > 0 }
                 .toList()
             BrowserChat(
@@ -170,7 +179,7 @@ object BrowserCompanion {
         return out
     }
 
-    private fun toBrowser(m: BetaMessage): BrowserMessage {
+    private fun toBrowser(m: BetaMessage, reactions: Map<String, String>): BrowserMessage {
         val attachment = when {
             m.voiceDurationMs != null -> "Voice note"
             m.fileMimeType == "image/gif" -> "GIF"
@@ -190,7 +199,7 @@ object BrowserCompanion {
                 else -> "Not sent"
             },
             quote = m.replyPreviewText,
-            reactions = m.reactions.values.toList(),
+            reactions = reactions.values.toList(),
             notice = m.isNotice,
             attachment = attachment != null,
             expires = m.expiresAtMs,

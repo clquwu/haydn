@@ -7,20 +7,28 @@ internal class BrowserSession {
     var sent = 0L
     var lastHeardMs = 0L
     var order: List<String> = emptyList()
+    var me: String? = null
     val digests = mutableMapOf<String, String>()
 
-    /** What the browser is up to date with, and until when nothing in it expires. */
-    var shown: Pair<List<BetaConversation>, String>? = null
+    /** Everything the browser's copy was made from, only to compare, and until when nothing in it expires. */
+    var shown: Any? = null
     var shownUntilMs = 0L
 
     fun restart(newEpoch: String?) {
         epoch = newEpoch
         sent = 0L
         order = emptyList()
+        me = null
         digests.clear()
         shown = null
     }
+
+    /** Whether the browser already has this list of chats and this name. */
+    fun has(newOrder: List<String>, newMe: String) = order == newOrder && me == newMe
 }
+
+/** Browsers slow a hidden tab down to one request a minute. Starting over each time would send every chat again. */
+private const val KEEP_SESSION_MS = 150_000L
 
 /**
  * Serves linked browsers: carries out their requests, then sends them the chats that changed.
@@ -58,6 +66,9 @@ private suspend fun AndroidHaydnBetaController.serveBrowserLocked(
             return
         }
         session.lastHeardMs = nowMs
+        if (!link.used && bundle.browserLinks[deviceId]?.used == false) {
+            commitBundle(syncLinkedDevicesState(bundle.copy(browserLinks = bundle.browserLinks + (deviceId to link.copy(used = true)))))
+        }
         if (request.type == "hello" || session.epoch != request.epoch) session.restart(request.epoch)
         when (request.type) {
             "ping" -> reply { n -> BrowserUpdate(epoch = request.epoch, n = n, type = "pong") }
@@ -69,30 +80,32 @@ private suspend fun AndroidHaydnBetaController.serveBrowserLocked(
         }
     }
     val epoch = session.epoch ?: return
-    if (nowMs - session.lastHeardMs > 60_000L) return session.restart(null)
+    if (nowMs - session.lastHeardMs > KEEP_SESSION_MS) return session.restart(null)
 
-    val now = bundle.appState.conversations to bundle.appState.meName
+    val me = bundle.appState.meName
+    val now = Triple(bundle.appState.conversations, me, bundle.reactionIndex)
     if (nowMs < session.shownUntilMs && session.shown == now) return
     session.shown = null
-    val chats = BrowserCompanion.chatsFor(bundle.appState, nowMs)
+    val chats = BrowserCompanion.chatsFor(bundle.appState, nowMs, bundle.reactionIndex)
     val order = chats.map { it.id }
     val changed = chats.map { it to BrowserCompanion.digest(it) }.filter { (chat, digest) -> session.digests[chat.id] != digest }
     fun upToDate() {
         session.shown = now
         session.shownUntilMs = now.first.minOfOrNull { c -> c.messages.minOfOrNull { it.expiresAtMs ?: Long.MAX_VALUE } ?: Long.MAX_VALUE } ?: Long.MAX_VALUE
     }
-    if (changed.isEmpty() && order == session.order) return upToDate()
+    if (changed.isEmpty() && session.has(order, me)) return upToDate()
     val batches = BrowserCompanion.batches(changed.map { it.first }).ifEmpty { listOf(emptyList()) }
     val digests = changed.associate { (chat, digest) -> chat.id to digest }
     for (batch in batches.take(BrowserCompanion.MAX_UPDATES_AT_ONCE)) {
         reply { n ->
-            BrowserUpdate(epoch = epoch, n = n, type = "chats", me = bundle.appState.meName, order = order, chats = batch)
+            BrowserUpdate(epoch = epoch, n = n, type = "chats", me = me, order = order, chats = batch)
         }
         // Whatever is left still counts as changed and goes out with the next sync.
         batch.forEach { session.digests[it.id] = digests.getValue(it.id) }
     }
     session.digests.keys.retainAll(order.toSet())
     session.order = order
+    session.me = me
     if (batches.size <= BrowserCompanion.MAX_UPDATES_AT_ONCE) upToDate()
 }
 

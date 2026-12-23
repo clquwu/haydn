@@ -112,6 +112,11 @@ internal fun LinkedDevicesSheet(state: HaydnAppState, controller: HaydnBetaContr
                         modifier = SheetControl, enabled = !action.busy,
                     ) { Text("Check for request") }
                     OutlinedButton(onClick = ::cancel, modifier = SheetControl, enabled = !action.busy) { Text("Cancel") }
+                } else if (session.sealedReplyHex != null) {
+                    DeviceIdentity(request.deviceLabel, request.deviceIdHex)
+                    // Every sync tries again.
+                    if (!action.busy) SheetHint("Approved, but your other device hasn’t been told yet. Haydn keeps trying.")
+                    OutlinedButton(onClick = ::cancel, modifier = SheetControl, enabled = !action.busy) { Text("Stop trying") }
                 } else {
                     LaunchedEffect(request) { if (!action.busy) action.clear() }
                     DeviceIdentity(request.deviceLabel, request.deviceIdHex)
@@ -124,7 +129,7 @@ internal fun LinkedDevicesSheet(state: HaydnAppState, controller: HaydnBetaContr
                                 ).getOrThrow()
                                 check(session.canApprove(controller.state.value.activeDeviceLinkSession, System.currentTimeMillis()))
                                 controller.approveDeviceLinkRequest(words).getOrThrow()
-                                "Device linked."
+                                "Device approved.".takeIf { controller.state.value.activeDeviceLinkSession == null }
                             }
                         }
                     }
@@ -186,6 +191,7 @@ private fun DeviceList(state: HaydnAppState, busy: Boolean, onRemove: (String) -
             ) {
                 val name = if (device.isCurrentDevice && device.label == "This phone") "Android phone" else device.label
                 DeviceIdentity(name, device.deviceIdHex)
+                if (device.notConnectedYet) SheetHint("Not connected yet. If this stays, remove it and link it again.")
                 if (device.isCurrentDevice) {
                     Surface(shape = SheetShape, color = MaterialTheme.colorScheme.secondaryContainer) {
                         Text("This phone", Modifier.padding(horizontal = 12.dp, vertical = 6.dp), style = MaterialTheme.typography.labelLarge)

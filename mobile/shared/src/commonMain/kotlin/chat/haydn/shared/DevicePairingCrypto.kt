@@ -23,6 +23,8 @@ data class LinkedDeviceInfo(
     val label: String,
     val isCurrentDevice: Boolean = false,
     val statementRevision: Long = 1L,
+    /** Approved, but this phone has not heard from it yet. */
+    val notConnectedYet: Boolean = false,
 )
 
 @Serializable
@@ -33,6 +35,8 @@ data class DeviceLinkSession(
     val originOperatorUrl: String,
     val expiresAtMs: Long,
     val pendingRequest: CompanionLinkRequest? = null,
+    /** The answer, once approved. Kept until the server has it, and always the same one. */
+    val sealedReplyHex: String? = null,
 )
 
 @Serializable
@@ -68,6 +72,23 @@ object DevicePairingCrypto {
     }
     private val HEX_32 = Regex("^[0-9a-f]{32}$")
     private val HEX_64 = Regex("^[0-9a-f]{64}$")
+
+    /** Whether the server has the phone's answer. Null when it is worth trying again. */
+    fun replyArrived(httpCode: Int): Boolean? = when (httpCode) {
+        // 409: an earlier attempt got through, only its confirmation was lost.
+        in 200..299, 409 -> true
+        // The server no longer knows this pairing: too late, or the browser has already picked the answer up.
+        400, 404, 410 -> false
+        else -> null
+    }
+
+    /** Whether the account has to authorize [publicKey]. An approval that was interrupted finds it among [devices] already. */
+    fun mustAuthorize(publicKey: String, devices: List<String>): Boolean {
+        require(publicKey.isNotEmpty()) { "The device has no key." }
+        if (publicKey in devices) return false
+        require(devices.size < 15) { "Maximum of 15 linked devices reached." }
+        return true
+    }
 
     fun buildPairingLink(
         sessionIdHex: String,

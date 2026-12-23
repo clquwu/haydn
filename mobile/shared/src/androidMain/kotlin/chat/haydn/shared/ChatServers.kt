@@ -35,6 +35,14 @@ internal fun PersistedBetaBundle.identitiesInUse(learned: Map<String, String>): 
 /** For everything about one chat or request on [server]. */
 internal fun AndroidHaydnBetaController.relayClientForChat(server: String?): HttpRelayClient = relayClientOn(setOfNotNull(server))
 
+/** For checking the user's own account. When none of their servers answers, the servers of their chats have its record too. */
+internal fun AndroidHaydnBetaController.relayClientForOwnRecord(): HttpRelayClient {
+    val own = relayClient()
+    val others = bundle.chatServers(includeArchived = false)
+    val allDown = others.isNotEmpty() && own.operatorUrls.all { serverOutages.isDown(OhttpRoutingPolicy.normalizeOrigin(it)) }
+    return if (allDown) relayClientFor(others.toList(), through = own.operatorUrls) else own
+}
+
 /** For checking someone's account. Servers they don't use have no record of them, and shouldn't learn that we know them. */
 internal fun AndroidHaydnBetaController.relayClientForPeer(accountIdHex: String): HttpRelayClient {
     val archived = bundle.appState.conversations.filter { it.isReadOnlyArchive }.map { it.id }.toSet()

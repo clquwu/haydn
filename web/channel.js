@@ -5,7 +5,14 @@ const APPLICATION = 'chat.haydn.account.v1';
 const DEPLOYMENT = 'ba3ba07ff2d7a05eb3dc5db259451a82a20d00ac9a3eeed3980d1cef3ec8fb80';
 const TO_PHONE = 'haydn.companion.v1|to-phone';
 const TO_BROWSER = 'haydn.companion.v1|to-browser';
+const PAIRING_MS = 5 * 60_000;
 const utf8 = new TextEncoder();
+
+/** An error whose text is meant for the person linking. */
+export class LinkError extends Error {}
+
+/** Every request gives up after `ms`, so a connection that hangs can't hold up what comes after it. */
+const request = (url, ms, options) => fetch(url, { credentials: 'omit', signal: AbortSignal.timeout(Math.max(1, ms)), ...options });
 
 export const randomHex = (bytes) => toHex(crypto.getRandomValues(new Uint8Array(bytes)));
 const toHex = (bytes) => Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
@@ -15,12 +22,13 @@ const isHex = (value, length) => typeof value === 'string' && value.length === l
 /** Reads `haydn://link/<session>?r=<relay>#k=<key>&a=<account>`. */
 export function parseLink(raw) {
   const match = /^haydn:\/\/link\/([0-9a-f]{32})\?r=([^#&]+)#(.+)$/i.exec(raw.trim());
-  if (!match) throw new Error('That isn’t a Haydn link. Copy it again from your phone.');
+  if (!match) throw new LinkError('That isn’t a Haydn link. Copy it again from your phone.');
   const secrets = new URLSearchParams(match[3]);
   const link = { session: match[1].toLowerCase(), key: secrets.get('k')?.toLowerCase(), account: secrets.get('a')?.toLowerCase() };
-  const relay = new URL(decodeURIComponent(match[2]));
-  if (!isHex(link.key, 64) || !isHex(link.account, 64) || !/^https?:$/.test(relay.protocol)) {
-    throw new Error('That link is incomplete. Copy it again from your phone.');
+  let relay = null;
+  try { relay = new URL(decodeURIComponent(match[2])); } catch { /* Reported below. */ }
+  if (!isHex(link.key, 64) || !isHex(link.account, 64) || !/^https?:$/.test(relay?.protocol)) {
+    throw new LinkError('That link is incomplete. Copy it again from your phone.');
   }
   return { ...link, relay: relay.origin };
 }
@@ -60,17 +68,56 @@ async function startSdk() {
 }
 
 const okValue = (reply) => {
-  if (reply?.status !== 0 || !reply.value?.ok) throw new Error('This browser couldn’t create its key. Reload and try again.');
+  if (reply?.status !== 0 || !reply.value?.ok) throw new LinkError('This browser couldn’t create its key. Reload and try again.');
   return reply.value.ok;
 };
+
+const latestStatement = async (relay, account, ms) => {
+  const found = await request(`${relay}/v1/accounts/${account}/statements/latest`, ms);
+  if (!found.ok) throw new LinkError('Couldn’t reach your account’s server. Try again.');
+  return found.json();
+};
+
+/**
+ * Whether the account has removed this browser. Only the account itself can say so: the server can't make up a
+ * signature, or pass off a list from before this browser was added.
+ */
+export async function wasRemoved(link) {
+  const statement = await latestStatement(link.relay, link.account, 10_000);
+  if (!link.device || statement.devices.some((device) => device.public_key === link.device)) return false;
+  const { sdk, stop } = await startSdk();
+  try {
+    const context = { application: APPLICATION, deployment: DEPLOYMENT, account: link.account, statement };
+    return okValue(await sdk.identity({ op: 'verify_statement', context, previous: null })).revision > link.revision;
+  } finally {
+    await stop();
+  }
+}
+
+/** Adds what links from older versions don't have yet. */
+export async function completeLink(link) {
+  if (link.storage && link.device) return;
+  link.storage ??= await storageKey();
+  if (!link.device) {
+    const { sdk, stop } = await startSdk();
+    try {
+      const config = { version: 1, application: APPLICATION, deployment: DEPLOYMENT, mode: { kind: 'existing', account: link.account } };
+      const status = okValue(await sdk.call((await sdk.open('account', link.slot, config)).handle, { op: 'status' }));
+      Object.assign(link, { device: status.device.public_key, revision: status.revision });
+    } catch {
+      // Tried again at the next start.
+    } finally {
+      await stop();
+    }
+  }
+  await transact('readwrite', (store) => store.put(link, 'current'));
+}
 
 /** Makes this browser's own device key, asks the phone to approve it and returns the saved link. */
 export async function pair(rawLink, label, onWaiting) {
   const link = parseLink(rawLink);
   await navigator.storage?.persist?.();
-  const found = await fetch(`${link.relay}/v1/accounts/${link.account}/statements/latest`, { credentials: 'omit' });
-  if (!found.ok) throw new Error('Couldn’t reach your account’s server. Try again.');
-  const { public_key: publicKey } = await found.json();
+  const { public_key: publicKey } = await latestStatement(link.relay, link.account, 20_000);
   const { sdk, stop } = await startSdk();
   try {
     const slot = randomHex(32);
@@ -79,7 +126,7 @@ export async function pair(rawLink, label, onWaiting) {
     okValue(opened);
     const status = okValue(await sdk.call(opened.handle, { op: 'status' }));
     // The SDK derives the account ID from the server's key. It must be the one in the phone's link.
-    if (status.account !== link.account) throw new Error('The server returned a different account. Don’t continue.');
+    if (status.account !== link.account) throw new LinkError('The server returned a different account. Don’t continue.');
 
     const [requestKey, replyKey] = await Promise.all([
       deriveKey(link.key, link.session, 'haydn.pairing.req.v1', ['encrypt']),
@@ -87,31 +134,33 @@ export async function pair(rawLink, label, onWaiting) {
     ]);
     const bind = (name) => `${name}|${link.session}|${link.account}`;
     const url = `${link.relay}/v1/pairing/${link.session}`;
-    const sent = await fetch(url, {
-      method: 'POST', credentials: 'omit', headers: { 'content-type': 'application/octet-stream' },
+    const deadline = Date.now() + PAIRING_MS;
+    const sent = await request(url, 20_000, {
+      method: 'POST', headers: { 'content-type': 'application/octet-stream' },
       body: await seal(requestKey, bind('haydn.pairing.req.v1'), {
         v: 1, device_label: label.trim() || 'Browser', device_id_hex: status.device_id, authorized_device_json: JSON.stringify(status.device),
       }),
     });
-    if (sent.status === 409) throw new Error('That link was already used. Make a new one on your phone.');
-    if (!sent.ok) throw new Error('The server refused the request. Make a new link on your phone.');
+    if (sent.status === 409) throw new LinkError('That link was already used. Make a new one on your phone.');
+    if (!sent.ok) throw new LinkError('The server refused the request. Make a new link on your phone.');
     onWaiting(status.device_id.slice(0, 12).match(/.{4}/g).join(' '));
 
-    const reply = await waitForReply(`${url}/reply`);
+    const reply = await waitForReply(`${url}/reply`, deadline);
     const answer = await open(replyKey, bind('haydn.pairing.resp.v1'), reply);
-    if (answer.status !== 'authorized') throw new Error('Your phone declined this browser.');
+    if (answer.status !== 'authorized') throw new LinkError('Your phone declined this browser.');
     if (answer.account_id_hex !== link.account || !isHex(answer.channel_key_hex, 64) || !isHex(answer.channel_token_hex, 64)) {
-      throw new Error('Your phone needs a newer version of Haydn.');
+      throw new LinkError('Your phone needs a newer version of Haydn.');
     }
     // Fails unless the account signed this statement and it lists this browser's key.
     const statement = JSON.parse(answer.statement_json);
     okValue(await sdk.call(opened.handle, { op: 'observe', statement }));
     if (!statement.devices.some((device) => device.public_key === status.device.public_key)) {
-      throw new Error('Your phone didn’t approve this browser.');
+      throw new LinkError('Your phone didn’t approve this browser.');
     }
     // The saved keys cannot be read back out of the browser, only used.
     return {
       relay: link.relay, account: link.account, slot, token: answer.channel_token_hex, cursor: 0,
+      device: status.device.public_key, revision: statement.revision, storage: await storageKey(),
       toPhone: await deriveKey(answer.channel_key_hex, answer.channel_token_hex, TO_PHONE, ['encrypt']),
       toBrowser: await deriveKey(answer.channel_key_hex, answer.channel_token_hex, TO_BROWSER, ['decrypt']),
     };
@@ -120,30 +169,38 @@ export async function pair(rawLink, label, onWaiting) {
   }
 }
 
-async function waitForReply(url) {
-  const deadline = Date.now() + 5 * 60_000;
-  while (Date.now() < deadline) {
-    await new Promise((resolve) => setTimeout(resolve, 1_500));
-    const response = await fetch(url, { credentials: 'omit' }).catch(() => null);
-    if (response?.ok) return new Uint8Array(await response.arrayBuffer());
+export async function waitForReply(url, deadline, pause = 1_500) {
+  for (;;) {
+    await new Promise((resolve) => setTimeout(resolve, pause));
+    const left = deadline - Date.now();
+    if (left <= 0) throw new LinkError('The link expired. Make a new one on your phone.');
+    try {
+      const response = await request(url, Math.min(left, 20_000));
+      if (response.ok) return new Uint8Array(await response.arrayBuffer());
+    } catch {
+      // The connection dropped. The answer may still be there.
+    }
   }
-  throw new Error('The link expired. Make a new one on your phone.');
 }
 
 /** The sealed, unordered-safe channel to the phone. `onUpdate` receives updates in order. */
 export class PhoneChannel {
-  constructor(link, { onUpdate, onRestart, onPhone }) {
-    Object.assign(this, { link, onUpdate, onRestart, onPhone, stopped: false, heard: 0, asked: 0 });
+  constructor(link, { onUpdate, onPhone, onRemoved }) {
+    Object.assign(this, { link, onUpdate, onPhone, onRemoved, stopped: false, heard: 0, asked: 0, checked: 0, skew: 0 });
   }
+
+  /** The phone's time, as far as it is known. */
+  now() { return Date.now() + this.skew; }
 
   headers() {
     return { 'x-haydn-companion-token': this.link.token, 'content-type': 'application/octet-stream' };
   }
 
-  async post(type, fields = {}) {
-    const body = await seal(this.link.toPhone, TO_PHONE, { v: 1, epoch: this.epoch ?? randomHex(16), type, at: Date.now() + (this.skew ?? 0), ...fields });
-    const response = await fetch(`${this.link.relay}/v1/companion/phone`, { method: 'POST', credentials: 'omit', headers: this.headers(), body });
-    if (!response.ok) throw new Error('unavailable');
+  async post(type, fields = {}, ms = 20_000) {
+    const body = await seal(this.link.toPhone, TO_PHONE, { v: 1, epoch: this.epoch ?? randomHex(16), type, at: this.now(), ...fields });
+    const response = await request(`${this.link.relay}/v1/companion/phone`, ms, { method: 'POST', headers: this.headers(), body });
+    // Trying again helps when the server is busy or gone, but not when it refuses this very message.
+    if (!response.ok) throw Object.assign(new Error('unavailable'), { refused: response.status === 400 || response.status === 413 });
   }
 
   /** Asks the phone for everything again, after opening or after a lost message. */
@@ -151,7 +208,6 @@ export class PhoneChannel {
     this.epoch = randomHex(16);
     this.next = 1;
     this.asked = Date.now();
-    this.onRestart();
     await this.post('hello');
   }
 
@@ -159,23 +215,32 @@ export class PhoneChannel {
     while (!this.stopped) {
       try {
         const now = Date.now();
+        // Before the first question to the phone, and again whenever the phone stays silent.
+        if (now - this.heard > 30_000 && now - this.checked > 60_000) {
+          this.checked = now;
+          if (await wasRemoved(this.link).catch(() => false)) return this.onRemoved();
+        }
         if (!this.epoch || (!this.heard && now - this.asked > 30_000)) await this.hello();
         else if (now - this.asked > 10_000) { this.asked = now; await this.post('ping'); }
-        const response = await fetch(`${this.link.relay}/v1/companion/browser?after=${this.link.cursor}`, { credentials: 'omit', headers: this.headers() });
+        const response = await request(`${this.link.relay}/v1/companion/browser?after=${this.link.cursor}`, 20_000, { headers: this.headers() });
         if (!response.ok) throw new Error('unavailable');
         for (const { seq, data } of await response.json()) {
+          if (this.stopped) return;
           this.link.cursor = seq;
           const update = await open(this.link.toBrowser, TO_BROWSER, Uint8Array.from(atob(data), (c) => c.charCodeAt(0))).catch(() => null);
+          // The phone says goodbye once, when it removes this browser, so it counts at any time.
+          if (update?.type === 'bye') return this.onRemoved();
           if (!update || update.epoch !== this.epoch) continue;
-          this.skew = update.now - Date.now();
+          if (update.now) this.skew = update.now - Date.now();
           if (update.n !== this.next) { await this.hello(); break; }
           this.next++;
           this.heard = Date.now();
           this.onUpdate(update);
         }
-        this.onPhone(Date.now() - this.heard < 30_000);
+        // Give the phone a moment to answer at the start before saying it can't be reached.
+        if (!this.stopped && (this.heard || Date.now() - this.asked > 10_000)) this.onPhone(Date.now() - this.heard < 30_000);
       } catch {
-        this.onPhone(false);
+        if (!this.stopped) this.onPhone(false);
       }
       await new Promise((resolve) => setTimeout(resolve, 1_000));
     }
@@ -199,7 +264,7 @@ async function transact(mode, action) {
       const transaction = db.transaction('link', mode);
       const request = action(transaction.objectStore('link'));
       transaction.oncomplete = () => resolve(request.result);
-      transaction.onerror = () => reject(transaction.error);
+      transaction.onerror = transaction.onabort = () => reject(transaction.error);
     });
   } finally {
     db.close();
@@ -207,12 +272,37 @@ async function transact(mode, action) {
 }
 
 export const loadLink = () => transact('readonly', (store) => store.get('current'));
-export const saveLink = (link) => transact('readwrite', (store) => store.put(link, 'current'));
+/** Saves a new link, and nothing of an earlier one stays. */
+export const saveLink = (link) => transact('readwrite', (store) => { store.clear(); return store.put(link, 'current'); });
 
-/** Deletes the link and this browser's device key. */
+// Messages the phone has not taken yet are kept too, sealed with a key that scripts cannot export either.
+const WAITING = 'haydn.browser.waiting.v1';
+const storageKey = () => crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+
+export async function saveWaiting(link, messages) {
+  const sealed = messages.length ? await seal(link.storage, WAITING, messages) : null;
+  await transact('readwrite', (store) => {
+    const saved = store.get('current');
+    // Another tab may just have unlinked this browser.
+    saved.onsuccess = () => { if (sealed && saved.result) store.put(sealed, 'waiting'); else store.delete('waiting'); };
+    return saved;
+  });
+}
+
+export async function loadWaiting(link) {
+  const sealed = await transact('readonly', (store) => store.get('waiting'));
+  return sealed ? open(link.storage, WAITING, sealed) : [];
+}
+
+const deleteDatabase = (name) => new Promise((resolve) => {
+  const request = indexedDB.deleteDatabase(name);
+  request.onsuccess = request.onerror = request.onblocked = resolve;
+});
+
+/** Deletes the link, the messages waiting for the phone and this browser's device key. */
 export async function eraseLink() {
-  await transact('readwrite', (store) => store.delete('current'));
-  for (const name of ['coppice-keyring', 'coppice-keyring-approvals']) indexedDB.deleteDatabase(name);
+  await transact('readwrite', (store) => store.clear());
+  await Promise.all(['coppice-keyring', 'coppice-keyring-approvals'].map(deleteDatabase));
   const root = await navigator.storage.getDirectory();
   await root.removeEntry('coppice', { recursive: true }).catch(() => {});
 }

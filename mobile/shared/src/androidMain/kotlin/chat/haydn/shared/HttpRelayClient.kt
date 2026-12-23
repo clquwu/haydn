@@ -89,12 +89,13 @@ class HttpRelayClient(
             }
         }
 
-    suspend fun postPairingReply(sessionIdHex: String, ciphertext: ByteArray, strictOperatorUrl: String) =
+    /** False when the server no longer knows this pairing. Throws when it is worth trying again. */
+    suspend fun postPairingReply(sessionIdHex: String, ciphertext: ByteArray, strictOperatorUrl: String): Boolean =
         withContext(Dispatchers.IO) {
             requireHex32(sessionIdHex, "sessionIdHex")
             val base = strictOperatorUrl.trim().trimEnd('/')
-            postBytes("$base/v1/pairing/$sessionIdHex/reply", ciphertext, "application/octet-stream")
-            Unit
+            val (code, _) = sendRaw("POST", "$base/v1/pairing/$sessionIdHex/reply", ciphertext, "application/octet-stream")
+            DevicePairingCrypto.replyArrived(code) ?: throw IOException("Pairing reply failed (HTTP $code)")
         }
 
     /** Tells the relay that something was sent on a wake [channel], without saying what. */

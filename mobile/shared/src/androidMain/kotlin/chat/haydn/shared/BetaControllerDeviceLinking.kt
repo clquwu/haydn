@@ -64,7 +64,7 @@ internal fun AndroidHaydnBetaController.syncLinkedDevicesState(b: PersistedBetaB
         meDeviceIdHex = b.appState.meDeviceIdHex,
         labels = b.linkedDeviceLabels,
         idByPublicKey = deviceIdsByPublicKey(b.appState.meAccountIdHex, b.myLatestStatementJson),
-    )
+    ).map { it.copy(notConnectedYet = b.browserLinks[it.deviceIdHex]?.used == false) }
     return if (devices == b.appState.linkedDevices) b
     else b.copy(appState = b.appState.copy(linkedDevices = devices))
 }
@@ -110,15 +110,14 @@ internal suspend fun AndroidHaydnBetaController.startDeviceLinkSessionInternal()
 internal suspend fun AndroidHaydnBetaController.pollDeviceLinkSessionLocked(): CompanionLinkRequest? {
     val session = bundle.appState.activeDeviceLinkSession ?: return null
     val nowMs = PlatformCrypto.nowEpochMillis()
-    if (nowMs >= session.expiresAtMs) {
-        commitBundle(
-            bundle.copy(
-                appState = bundle.appState.copy(
-                    activeDeviceLinkSession = null,
-                    lastSyncLabel = "Device link code expired",
-                ),
-            ),
-        )
+    // The browser asked within the first five minutes, and waits five minutes for the answer.
+    val lastUse = session.expiresAtMs + if (session.sealedReplyHex == null) 0L else 5L * 60_000L
+    if (nowMs >= lastUse) {
+        endDeviceLinkSession("Device link code expired")
+        return null
+    }
+    if (session.sealedReplyHex != null) {
+        deliverPairingReplyLocked()
         return null
     }
     if (session.pendingRequest != null) return session.pendingRequest
@@ -161,75 +160,69 @@ internal suspend fun AndroidHaydnBetaController.approveDeviceLinkRequestInternal
             ?: error("No active device link session.")
         val req = session.pendingRequest ?: pollDeviceLinkSessionLocked()
             ?: error("Waiting for the browser or companion device to scan the code first.")
+        check(session.sealedReplyHex == null) { "Already approved." }
         refreshOwnStatementsStrict()
         val latestStmtJson = requireNotNull(bundle.myLatestStatementJson) { "Missing own AccountStatement" }
         val latestObj = JSONObject(latestStmtJson)
-        val existingDevicesArr = latestObj.getJSONArray("devices")
+        val devices = latestObj.getJSONArray("devices")
         val companionAuthObj = JSONObject(req.authorizedDeviceJson)
-        require(existingDevicesArr.length() < 15) { "Maximum of 15 linked devices reached." }
-
-        val mergedDevices = JSONArray()
-        var alreadyPresent = false
         val compPub = companionAuthObj.optString("public_key", "").lowercase()
-        for (i in 0 until existingDevicesArr.length()) {
-            val d = existingDevicesArr.getJSONObject(i)
-            if (compPub.isNotEmpty() && d.optString("public_key", "").lowercase() == compPub) {
-                alreadyPresent = true
+        val add = DevicePairingCrypto.mustAuthorize(
+            compPub, List(devices.length()) { devices.getJSONObject(it).optString("public_key", "").lowercase() },
+        )
+        val stmtJson = if (!add) latestStmtJson else {
+            val seed = resolveRootSeedForDeviceChange(recoveryWords)
+            try {
+                val seedHex = seed.toHexLower()
+                withAccount { acct ->
+                    decodeOk(
+                        acct.call(
+                            JSONObject()
+                                .put("op", "change_devices")
+                                .put("seed", seedHex)
+                                .put("previous", latestObj)
+                                .put("devices", devices.put(companionAuthObj))
+                                .toString()
+                                .toByteArray(Charsets.UTF_8),
+                        ),
+                    ).getJSONObject("statement").toString()
+                }
+            } finally {
+                seed.fill(0)
             }
-            mergedDevices.put(d)
-        }
-        if (!alreadyPresent) {
-            mergedDevices.put(companionAuthObj)
-        }
-
-        val seed = resolveRootSeedForDeviceChange(recoveryWords)
-        val newStmtJson = try {
-            val seedHex = seed.toHexLower()
-            withAccount { acct ->
-                decodeOk(
-                    acct.call(
-                        JSONObject()
-                            .put("op", "change_devices")
-                            .put("seed", seedHex)
-                            .put("previous", latestObj)
-                            .put("devices", mergedDevices)
-                            .toString()
-                            .toByteArray(Charsets.UTF_8),
-                    ),
-                ).getJSONObject("statement").toString()
-            }
-        } finally {
-            seed.fill(0)
         }
 
         val meAcct = bundle.appState.meAccountIdHex
-        val verified = verifyStatementJsonAndMeta(meAcct, newStmtJson, previousJson = latestStmtJson)
+        val verified = verifyStatementJsonAndMeta(meAcct, stmtJson, previousJson = latestStmtJson.takeIf { add })
         // The ID the person compared on both screens must belong to the key being approved.
         require(verified.idByPublicKey[compPub] == req.deviceIdHex) { "The device ID does not match its key." }
         val relay = relayClient()
         relay.publishAccountStatement(
             accountIdHex = meAcct,
-            statementJson = newStmtJson,
+            statementJson = stmtJson,
             requireAllOperators = (relay.operatorUrls.size >= 2),
         )
-        // Saved before the SDK sees it, so being killed in between is repaired at the next start.
-        commitBundle(bundle.copy(pendingOwnAccountStatements = listOf(newStmtJson)))
-        withAccount { acct ->
-            decodeOk(
-                acct.call(
-                    JSONObject()
-                        .put("op", "observe")
-                        .put("statement", JSONObject(newStmtJson))
-                        .toString()
-                        .toByteArray(Charsets.UTF_8),
-                ),
-            )
+        if (add) {
+            // Saved before the SDK sees it, so being killed in between is repaired at the next start.
+            commitBundle(bundle.copy(pendingOwnAccountStatements = listOf(stmtJson)))
+            withAccount { acct ->
+                decodeOk(
+                    acct.call(
+                        JSONObject()
+                            .put("op", "observe")
+                            .put("statement", JSONObject(stmtJson))
+                            .toString()
+                            .toByteArray(Charsets.UTF_8),
+                    ),
+                )
+            }
         }
 
         val link = BrowserLink(
             channelKeyHex = PlatformCrypto.randomBytes(32).toHexLower(),
             tokenHex = PlatformCrypto.randomBytes(32).toHexLower(),
             relayUrl = session.originOperatorUrl,
+            used = false,
         )
         val replyBytes = DevicePairingCrypto.encryptReply(
             pairingKeyHex = session.pairingKeyHex,
@@ -239,44 +232,52 @@ internal suspend fun AndroidHaydnBetaController.approveDeviceLinkRequestInternal
                 v = 1,
                 status = "authorized",
                 accountIdHex = meAcct,
-                statementJson = newStmtJson,
+                statementJson = stmtJson,
                 channelKeyHex = link.channelKeyHex,
                 channelTokenHex = link.tokenHex,
             ),
         )
-        runCatching {
-            relay.postPairingReply(session.sessionIdHex, replyBytes, session.originOperatorUrl)
-        }
-
-        val nextLabels = bundle.linkedDeviceLabels + (req.deviceIdHex to req.deviceLabel)
-        val updatedBundle = syncLinkedDevicesState(
-            bundle.copy(
-                myLatestStatementJson = newStmtJson,
-                pendingOwnAccountStatements = emptyList(),
-                linkedDeviceLabels = nextLabels,
-                browserLinks = bundle.browserLinks + (req.deviceIdHex to link),
-                appState = bundle.appState.copy(
-                    activeDeviceLinkSession = null,
-                    lastSyncLabel = "${req.deviceLabel} linked (seed kept off browser)",
-                    lastError = null,
+        // The channel and the answer are saved together before the answer goes out, so both ends get the same key
+        // whatever happens in between.
+        commitBundle(
+            syncLinkedDevicesState(
+                bundle.copy(
+                    myLatestStatementJson = stmtJson,
+                    pendingOwnAccountStatements = emptyList(),
+                    linkedDeviceLabels = bundle.linkedDeviceLabels + (req.deviceIdHex to req.deviceLabel),
+                    browserLinks = bundle.browserLinks + (req.deviceIdHex to link),
+                    appState = bundle.appState.copy(
+                        activeDeviceLinkSession = session.copy(pendingRequest = req, sealedReplyHex = replyBytes.toHexLower()),
+                        lastSyncLabel = "${req.deviceLabel} approved",
+                        lastError = null,
+                    ),
                 ),
             ),
         )
-        commitBundle(updatedBundle)
+        // If this fails, the next sync sends the same answer again.
+        runCatching { deliverPairingReplyLocked() }
         updateChatServers(now = true)
-        updatedBundle.appState.linkedDevices.firstOrNull { it.deviceIdHex == req.deviceIdHex }
-            ?: LinkedDeviceInfo(
-                deviceIdHex = req.deviceIdHex,
-                label = req.deviceLabel,
-                isCurrentDevice = false,
-                statementRevision = JSONObject(newStmtJson).optLong("revision", 1L),
-            )
+        bundle.appState.linkedDevices.first { it.deviceIdHex == req.deviceIdHex }
     }
 }
 
+/** Sends the saved answer until the server has it or no longer wants it. */
+private suspend fun AndroidHaydnBetaController.deliverPairingReplyLocked() {
+    val session = bundle.appState.activeDeviceLinkSession ?: return
+    val arrived = relayClient().postPairingReply(
+        session.sessionIdHex, requireNotNull(session.sealedReplyHex).hexToBytes(), session.originOperatorUrl,
+    )
+    endDeviceLinkSession(if (arrived) "Browser linked (seed kept off browser)" else "Browser approved, but it may not have the answer")
+}
+
+private suspend fun AndroidHaydnBetaController.endDeviceLinkSession(label: String) = commitBundle(
+    bundle.copy(appState = bundle.appState.copy(activeDeviceLinkSession = null, lastSyncLabel = label)),
+)
+
 internal suspend fun AndroidHaydnBetaController.cancelDeviceLinkSessionInternal() = serializedTx {
     val session = bundle.appState.activeDeviceLinkSession ?: return@serializedTx
-    if (session.pendingRequest != null) {
+    // An approved browser stays in the list of devices, where it can be removed.
+    if (session.pendingRequest != null && session.sealedReplyHex == null) {
         runCatching {
             val decline = DevicePairingCrypto.encryptReply(
                 pairingKeyHex = session.pairingKeyHex,
@@ -287,14 +288,7 @@ internal suspend fun AndroidHaydnBetaController.cancelDeviceLinkSessionInternal(
             relayClient().postPairingReply(session.sessionIdHex, decline, session.originOperatorUrl)
         }
     }
-    commitBundle(
-        bundle.copy(
-            appState = bundle.appState.copy(
-                activeDeviceLinkSession = null,
-                lastSyncLabel = "Device linking cancelled",
-            ),
-        ),
-    )
+    endDeviceLinkSession("Device linking cancelled")
 }
 
 internal suspend fun AndroidHaydnBetaController.revokeLinkedDeviceInternal(
@@ -352,10 +346,11 @@ internal suspend fun AndroidHaydnBetaController.revokeLinkedDeviceInternal(
         commitBundle(bundle.copy(browserLinks = bundle.browserLinks - targetId))
         browserSessions.remove(targetId)
         val relay = relayClient()
-        // Clears the chats from its screen, if it is open.
-        val epoch = removedSession?.epoch
-        if (removedLink != null && epoch != null) runCatching {
-            val bye = BrowserUpdate(epoch = epoch, n = removedSession.sent + 1, type = "bye", now = PlatformCrypto.nowEpochMillis())
+        // Clears the chats from its screen, if it is open or opens in the next minutes. Later it finds out from the account.
+        if (removedLink != null) runCatching {
+            val bye = BrowserUpdate(
+                epoch = removedSession?.epoch.orEmpty(), n = (removedSession?.sent ?: 0L) + 1, type = "bye", now = PlatformCrypto.nowEpochMillis(),
+            )
             relay.postCompanion("browser", removedLink.tokenHex, BrowserCompanion.sealUpdate(removedLink, bye), removedLink.relayUrl)
         }
         relay.publishAccountStatement(

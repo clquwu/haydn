@@ -44,7 +44,7 @@ internal suspend fun AndroidHaydnBetaController.refreshOwnStatementsStrict() {
     val cachedJson = bundle.myLatestStatementJson
     val cachedInfo = cachedJson?.let { verifyStatementJsonAndMeta(me, it, previousJson = null) }
     val currentRev = cachedInfo?.revision ?: 0L
-    val relay = relayClient()
+    val relay = relayClientForOwnRecord()
     // Audit H-02 / R3-M04 / R7-H06: check /latest against trusted local (revision, digest) even single-op,
     // and require all configured operators when >= 2 are configured to block split-view withholding!
     val newer = relay
@@ -348,8 +348,14 @@ internal suspend fun AndroidHaydnBetaController.checkRelayHealthInternal() {
         }
     }
     val total = relay.operatorUrls.size
-    val connected = healthyCount > 0
+    // Chats on other servers go on, even if none of the user's own servers answers.
+    val onlyChats = healthyCount == 0 && bundle.chatServers(includeArchived = false).any { server ->
+        runCatching { relayClientForChat(server).health(server, expectedDeploymentHex = deploymentHex) }
+            .getOrNull()?.let { it.ok && it.services.edge && it.deployment.equals(deploymentHex, ignoreCase = true) } == true
+    }
+    val connected = healthyCount > 0 || onlyChats
     val label = when {
+        onlyChats -> "Your servers don’t answer (0 of $total). Only chats on other servers go on."
         healthyCount == 0 -> "No servers connected (0 of $total)"
         healthyCount < total -> "$firstOp · Only $healthyCount of $total servers connected"
         else -> "$firstOp · Connected ($healthyCount of $total)"

@@ -15,7 +15,14 @@ Open `http://localhost:8790`. On the phone choose **You → Linked devices & bro
 3. The phone sends a random channel key, sealed with the one-time key in the link.
 4. Both ends then exchange AES-256-GCM messages through `/v1/companion` on the relay, which keeps them in memory for at most five minutes and cannot read them.
 
-Messages stay in the page's memory and are gone when it closes. Locked chats, hidden messages and expired messages are never sent to the browser. Removing the browser on the phone ends the channel.
+Chats stay in the page's memory and are gone when it closes. Only messages the phone has not confirmed yet are saved, sealed with a key that scripts cannot export, until the phone has them or the browser is unlinked. Locked chats, hidden messages and expired messages are never sent to the browser.
+
+Removing the browser on the phone ends the channel. An open page is told at once and deletes everything. A page that misses this finds out from the account's signed list of devices, which it checks at every start and while the phone is silent.
+
+## Tests
+```sh
+node --test web/tests/*.test.mjs
+```
 
 ## Not built yet
 - Working while the phone is off. The browser is an approved device, but it is not a member of each chat yet.

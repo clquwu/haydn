@@ -38,9 +38,11 @@ section header { justify-content: flex-start !important; }
 #messages .sender { font-weight: 600; font-size: 14px; }
 #messages .quote { padding-left: 8px; border-left: 3px solid var(--accent); font-size: 14px; }
 #messages .meta { font-size: 13px; color: var(--quiet); }
+#messages button { font-weight: 600; }
 #messages .mine .meta { color: inherit; opacity: .85; }
 #composer { display: flex; gap: 8px; align-items: flex-end; padding: 8px 16px 16px; }
-#composer textarea { border-radius: 24px; max-height: 160px; min-height: 48px; }
+#composer textarea { border-radius: 24px; max-height: 160px; min-height: 48px; field-sizing: content; }
+#problem { padding: 0 24px; font-size: 14px; }
 dialog { max-width: 400px; border: 0; border-radius: 24px; padding: 24px; background: var(--card); color: inherit; }
 dialog form { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
 dialog p { margin-top: 8px; }
