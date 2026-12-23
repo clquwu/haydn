@@ -15,6 +15,8 @@ import chat.haydn.shared.HaydnAppState
 import chat.haydn.shared.VoiceDraftState
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
+import java.util.concurrent.Executor
+import java.util.concurrent.Executors
 
 /**
  * What was typed and not sent, for each chat and each channel of a Space. Outlives the screen and turning the phone, but
@@ -28,6 +30,14 @@ internal class Drafts : ViewModel() {
 
     /** The message of the open chat that the next one answers. */
     var replyTargetMessageId by mutableStateOf<String?>(null)
+
+    /**
+     * Once anything is sent, also a file or voice note. They can't answer a message, but the text after them isn't meant to
+     * either. Meanwhile the user may have chosen to answer another one.
+     */
+    fun endReply(to: String?) {
+        if (replyTargetMessageId == to) replyTargetMessageId = null
+    }
 
     fun inChat(account: String, chat: String) = texts.getOrPut(Place(account, null, chat)) { TextFieldState() }
 
@@ -67,8 +77,8 @@ internal class Drafts : ViewModel() {
 }
 
 /** The voice note of one chat that isn't sent yet. */
-internal class VoiceNote(context: Context) {
-    val recorder = AndroidVoiceRecorder(context)
+internal class VoiceNote(context: Context, worker: Executor) {
+    val recorder = AndroidVoiceRecorder(context, worker)
     var sending by mutableStateOf(false)
         private set
     val exists get() = recorder.state.value.phase != VoiceDraftState.Phase.IDLE
@@ -91,18 +101,21 @@ internal class VoiceNote(context: Context) {
     }
 }
 
+/** One for all chats, so one recording has stopped before the next begins. */
+private val recording: Executor = Executors.newSingleThreadExecutor { Thread(it, "haydn-voice-notes").apply { isDaemon = true } }
+
 /**
  * Voice notes that aren't sent yet, for each chat. Each stays with its chat until it is sent or deleted, whatever is on
  * the screen meanwhile, also when the app locks. Turning the phone recreates the activity but not this.
  */
-internal class VoiceNotes(app: Application) : AndroidViewModel(app) {
+internal class VoiceNotes @JvmOverloads constructor(app: Application, private val worker: Executor = recording) : AndroidViewModel(app) {
     private val notes = HashMap<Pair<String, String>, VoiceNote>()
 
-    fun inChat(account: String, chat: String) = notes.getOrPut(account to chat) { VoiceNote(getApplication()) }
+    fun inChat(account: String, chat: String) = notes.getOrPut(account to chat) { VoiceNote(getApplication(), worker) }
 
     /** Turns off the microphone and the sound. What was said stays, an old error doesn't. */
     fun pause() = notes.values.forEach {
-        if (!it.exists) it.discard()
+        it.recorder.clearError()
         it.recorder.stopForReview()
         it.recorder.stopReview()
     }

@@ -15,12 +15,17 @@ data class AccountDeletion(
     val erasing: Boolean = false,
     /** The user's own Spaces, names by ID. Each is noted before the first server is asked to delete it. */
     val spaces: Map<String, String> = emptyMap(),
+    /** The Spaces that may go with the account. Null for a deletion that an older version began. */
+    val agreed: Set<String>? = null,
+    /** Spaces that somebody handed to this account since, names by ID. They only go once the user saw them and tried again. */
+    val handedOver: Map<String, String> = emptyMap(),
 )
 
 internal enum class DeletionAnswer { DELETED, NEVER_THERE, STILL_THERE, NOT_CONFIRMED }
 
 /** Another try only asks those that haven't confirmed it, or servers that take turns being down would never all be done. */
-internal fun AccountDeletion?.orNew(servers: List<String>): AccountDeletion = this ?: AccountDeletion(servers)
+internal fun AccountDeletion?.orNew(servers: List<String>, agreed: Set<String>? = null): AccountDeletion =
+    this?.copy(agreed = agreed ?: this.agreed?.plus(handedOver.keys), handedOver = emptyMap()) ?: AccountDeletion(servers, agreed = agreed)
 
 /** Saved before the request is sent, in case its answer gets lost or the app is closed. */
 internal fun AccountDeletion.asking(server: String): AccountDeletion = copy(unsure = (unsure + server).distinct())

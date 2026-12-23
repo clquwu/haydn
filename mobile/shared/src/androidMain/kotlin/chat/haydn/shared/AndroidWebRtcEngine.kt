@@ -46,7 +46,7 @@ class AndroidWebRtcEngine(
     private val onPeerConnected: (callIdHex: String, peerKey: String) -> Unit,
     private val onPeerDisconnected: (callIdHex: String, peerKey: String, reason: String) -> Unit,
     private val onCameraFacing: (callIdHex: String, front: Boolean) -> Unit = { _, _ -> },
-    /** The camera stopped or never started, for example because another app has it. */
+    /** The camera stopped or never started, for example because another app has it, or there is none. */
     private val onCameraFailed: (callIdHex: String) -> Unit = {},
 ) {
     private val lock = Any()
@@ -73,6 +73,7 @@ class AndroidWebRtcEngine(
     private var videoSource: VideoSource? = null
     private var localVideoTrack: VideoTrack? = null
     private var videoCapturer: CameraVideoCapturer? = null
+    private var noCamera = false
     private val camera: CameraSwitch = CameraSwitch(
         start = {
             val callId = activeCallId
@@ -161,7 +162,7 @@ class AndroidWebRtcEngine(
                 val capturer = enumerator.createCapturer(deviceName, object : CameraVideoCapturer.CameraEventsHandler {
                     override fun onCameraError(error: String?) = cameraFailed(callId)
                     override fun onCameraDisconnected() = cameraFailed(callId)
-                    override fun onCameraFreezed(error: String?) = Unit
+                    override fun onCameraFreezed(error: String?) = cameraFailed(callId)
                     override fun onCameraOpening(camera: String?) = Unit
                     override fun onFirstFrameAvailable() = Unit
                     override fun onCameraClosed() = Unit
@@ -182,6 +183,9 @@ class AndroidWebRtcEngine(
                     callbacks.execute { onCameraFacing(callId, front) }
                 }
             }
+            // The call goes on with sound, and the other person's video.
+            noCamera = localVideoTrack == null
+            if (noCamera) cameraFailed(activeCallId)
         }
     }
 
@@ -230,6 +234,11 @@ class AndroidWebRtcEngine(
         remoteDescSet[peerKey] = false
         iceModes[peerKey] = iceMode
         val cfg = buildRtcConfig(iceMode, turnServers)
+        var mine: PeerConnection? = null
+        // One that was closed or replaced meanwhile has nothing to say about the person any more.
+        fun report(action: () -> Unit) = callbacks.execute {
+            if (synchronized(lock) { mine != null && peerConnections[peerKey] === mine }) action()
+        }
         val pc = f.createPeerConnection(
             cfg,
             object : PeerConnection.Observer {
@@ -240,16 +249,16 @@ class AndroidWebRtcEngine(
                     }
                     val mid = candidate.sdpMid.orEmpty()
                     val line = candidate.sdpMLineIndex
-                    callbacks.execute { onLocalIceCandidate(callIdHex, peerKey, mid, line, sdp) }
+                    report { onLocalIceCandidate(callIdHex, peerKey, mid, line, sdp) }
                 }
 
                 override fun onIceConnectionChange(newState: PeerConnection.IceConnectionState) {
                     when (newState) {
                         PeerConnection.IceConnectionState.CONNECTED,
                         PeerConnection.IceConnectionState.COMPLETED,
-                        -> callbacks.execute { onPeerConnected(callIdHex, peerKey) }
+                        -> report { onPeerConnected(callIdHex, peerKey) }
                         PeerConnection.IceConnectionState.FAILED ->
-                            callbacks.execute { onPeerDisconnected(callIdHex, peerKey, "ice_failed") }
+                            report { onPeerDisconnected(callIdHex, peerKey, "ice_failed") }
                         else -> Unit
                     }
                 }
@@ -283,6 +292,7 @@ class AndroidWebRtcEngine(
         if (enableVideo && !activeIsGroup) {
             localVideoTrack?.let { pc.addTrack(it, streamIds) }
         }
+        mine = pc
         peerConnections[peerKey] = pc
         return pc
     }
@@ -295,10 +305,12 @@ class AndroidWebRtcEngine(
         isGroupCall: Boolean,
         iceMode: IceTransportMode,
         turnServers: List<TurnCredentials>,
+        /** Asked in the same step in which the connection is made, so one that is unwanted by then never opens the microphone. */
+        isWanted: () -> Boolean = { true },
     ): String {
         val effectiveVideo = if (isGroupCall) false else video
         val pc = synchronized(lock) {
-            check(callIdHex != endedCallId) { "This call has ended." }
+            check(callIdHex != endedCallId && isWanted()) { "This call has ended." }
             if (activeCallId.isNotEmpty() && activeCallId != callIdHex) {
                 endSessionLocked()
             }
@@ -326,10 +338,11 @@ class AndroidWebRtcEngine(
         isGroupCall: Boolean,
         iceMode: IceTransportMode,
         turnServers: List<TurnCredentials>,
+        isWanted: () -> Boolean = { true },
     ): String {
         val effectiveVideo = if (isGroupCall) false else withVideo
         val pc = synchronized(lock) {
-            check(callIdHex != endedCallId) { "This call has ended." }
+            check(callIdHex != endedCallId && isWanted()) { "This call has ended." }
             if (activeCallId.isNotEmpty() && activeCallId != callIdHex) {
                 endSessionLocked()
             }
@@ -340,7 +353,7 @@ class AndroidWebRtcEngine(
             createPeerConnectionLocked(callIdHex, peerKey, iceMode, turnServers, effectiveVideo).also {
                 for ((peer, candidate) in ringingIce.take(callIdHex)) {
                     if (iceMode == IceTransportMode.RELAY_ONLY && !isRelayCandidate(candidate.sdp.orEmpty())) continue
-                    pendingRemoteIce.getOrPut(peer) { mutableListOf() }.add(candidate)
+                    pendingRemoteIce.addWaitingIce(peer, candidate)
                 }
             }
         }
@@ -387,7 +400,7 @@ class AndroidWebRtcEngine(
             if (pc != null && remoteDescSet[peerKey] == true) {
                 pc.addIceCandidate(candidate)
             } else {
-                pendingRemoteIce.getOrPut(peerKey) { mutableListOf() }.add(candidate)
+                pendingRemoteIce.addWaitingIce(peerKey, candidate)
             }
         }
     }
@@ -420,6 +433,7 @@ class AndroidWebRtcEngine(
             if (activeIsGroup) return
             localVideoTrack?.setEnabled(enabled)
             camera.set(enabled)
+            if (enabled && noCamera) cameraFailed(activeCallId)
         }
     }
 
@@ -491,6 +505,7 @@ class AndroidWebRtcEngine(
         camera.end()
         runCatching { videoCapturer?.dispose() }
         videoCapturer = null
+        noCamera = false
         runCatching { surfaceTextureHelper?.dispose() }
         surfaceTextureHelper = null
         remoteSink?.let { prev -> currentRemoteVideoTrack?.removeSink(prev) }
@@ -628,9 +643,10 @@ internal class CameraSwitch(
         }
     }
 
+    /** One that only froze still has to be stopped. */
     fun failed() {
+        halt()
         isOn = false
-        running = false
     }
 
     /** The next call starts with video on. */

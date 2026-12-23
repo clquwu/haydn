@@ -161,12 +161,19 @@ private suspend fun AndroidHaydnBetaController.keepInStep(space: BetaSpace) {
             }
             return
         }
+        val now = System.currentTimeMillis()
+        if (space.mainBackSinceMs != 0L && spaceHubUpkeep.copies[space.id]?.isDue(space.copyVersion, now) == false) return
         // What was sent meanwhile goes first, so nobody comes back to a gap.
-        if (space.isAdmin(me)) copyBetweenHubs(space, first)
-        serializedTx {
-            val app = bundle.appState
-            commitBundle(bundle.copy(appState = app.copy(spaces = app.spaces.map { if (it.id == space.id) it.onHub(first) else it })))
+        val inStep = space.isAdmin(me) && copyBetweenHubs(space, first) == space.hubs.size - 1
+        if (!inStep && space.waitsForMain(now) && !spaceClient().bringPostsTo(first, space, me, now)) {
+            spaceHubUpkeep.copies[space.id] = SpaceCopy(space.copyVersion, now, complete = true)
+            if (space.mainBackSinceMs == 0L) serializedTx {
+                changeSpaceLocked(space.id) { if (it.activeHubUrl == space.activeHubUrl) it.copy(mainBackSinceMs = now) else it }
+            }
+            return
         }
+        spaceHubUpkeep.copies.remove(space.id)
+        serializedTx { changeSpaceLocked(space.id) { it.onHub(first) } }
         return
     }
     if (!space.isAdmin(me)) return
@@ -175,6 +182,55 @@ private suspend fun AndroidHaydnBetaController.keepInStep(space: BetaSpace) {
     if (spaceHubUpkeep.copies[space.id]?.isDue(version, now) == false) return
     val complete = copyBetweenHubs(space, first) == space.hubs.size - 1
     spaceHubUpkeep.copies[space.id] = SpaceCopy(version, now, complete)
+}
+
+/** Channels without a message for longer than this were settled in earlier outages. */
+private const val OUTAGE_POSTS_MS = 7 * 24 * 60 * 60_000L
+
+/**
+ * Returns whether [main] has the newest posts of the hub that a Space is on. Only an admin's phone can bring those of
+ * others, but everybody can send their own again: a post keeps its ID, so it stays one post.
+ */
+internal suspend fun HttpSpaceClient.bringPostsTo(main: String, space: BetaSpace, me: String, nowMs: Long): Boolean {
+    val here = space.activeHubUrl
+    val channels = space.manifest.channels.filter { space.supportsHostedText(it.channelId) }.associateBy { it.channelId }
+    // A hub that doesn't answer shows nobody anything either.
+    val digests = channels.keys.chunked(200).flatMap { ids -> quietly { fetchDigests(here, me, ids.map { Triple(space.id, it, 0L) }) } ?: return true }
+    var hasAll = true
+    for (id in digests.filter { it.latestAtMs > nowMs - OUTAGE_POSTS_MS }.map { it.channelId }) {
+        val channel = channels[id] ?: continue
+        suspend fun newest(hub: String) = fetchEventsBefore(listOf(hub), me, space.id, id, Long.MAX_VALUE, limit = 200).second.events
+        val posts = quietly { newest(here) } ?: return true
+        val there = try {
+            newest(main)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            // Deleted or closed there meanwhile.
+            if ((e as? SpaceHttpStatusException)?.statusCode in setOf(403, 404)) continue
+            return false
+        }
+        for (post in posts.missingIn(there)) {
+            val sent = post.authorAccountHex == me && try {
+                postMessage(listOf(main), me, space.id, id, post.eventId, post.body, channel.privacyTier, post.replyToEventId)
+                true
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // It won't take this one later either.
+                (e as? SpaceHttpStatusException)?.statusCode.let { it in 400..499 && it !in setOf(401, 408, 429) }
+            }
+            if (!sent) hasAll = false
+        }
+    }
+    return hasAll
+}
+
+/** Those that [there], the newest page of another hub, should have. What is older than that page may still be there. */
+private fun List<SpaceMessageInfo>.missingIn(there: List<SpaceMessageInfo>): List<SpaceMessageInfo> {
+    val known = there.mapTo(HashSet()) { it.eventId }
+    val sinceMs = there.firstOrNull()?.takeIf { it.seq > 1 }?.createdAtMs ?: 0L
+    return filter { !it.deleted && it.eventId !in known && it.createdAtMs >= sinceMs }
 }
 
 /**

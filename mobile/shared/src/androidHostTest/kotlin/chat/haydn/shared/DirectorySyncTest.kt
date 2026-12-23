@@ -369,6 +369,65 @@ class DirectorySyncTest {
         }
     }
 
+    /** B was away during the restore. Its list is newer or older than the one from A. */
+    @Test
+    fun newerNamesOfRestoredChatsWin() {
+        for (newerOnB in listOf(true, false)) {
+            servers.values.forEach { it.slots.clear(); it.up = true }
+            val group = chat(2).copy(isGroup = true, peerAccountIdHex = "", memberNames = listOf("Me", "Bob"))
+            fun write(on: String, at: Long, contact: BetaConversation, members: BetaConversation) = Phone(on).also {
+                it.knows(listOf(contact, members))
+                it.sync()
+                // The time in the list is that of the phone, so it is written again with another one.
+                val first = it.read().payload!!.copy(updatedAtMs = at, pages = 1)
+                val slot = RecoveryBackupCrypto.directoryPageSlotId(key, 0, first.pageSet)
+                // B's has the higher number either way, because each phone goes on counting by itself.
+                val list = first.copy(revision = if (on == A) 1 else 5)
+                servers.getValue(on).slots[slot] = list.revision to RecoveryBackupCrypto.sealDirectory(key, account, slot, list)
+            }
+            val (before, after) = chat(1, "Ada") to chat(1, "Countess")
+            val renamed = group.copy(memberNames = listOf("Me", "Robert"))
+            write(A, at = if (newerOnB) 1_000 else 2_000, if (newerOnB) before else after, if (newerOnB) group else renamed)
+            write(B, at = if (newerOnB) 2_000 else 1_000, if (newerOnB) after else before, if (newerOnB) renamed else group)
+
+            b.up = false
+            val new = Phone(A, B)
+            new.commitBundle(new.bundle.withNothingRestoredYet())
+            new.restore()
+            // This one goes on here, so only its contact can change the name.
+            new.knows(new.bundle.appState.conversations + chat(5, "Eve"))
+            new.sync()
+            b.up = true
+            new.memory.directoryRetryAtMs.clear()
+            repeat(2) { new.sync(force = false) }
+            for (server in listOf(a, b)) {
+                servers.values.forEach { it.up = it === server }
+                val contacts = Phone(A, B).read().payload!!.contacts.associateBy { it.conversationId }
+                assertEquals(listOf("Countess 1", "Eve 5"), listOf(1, 5).map { contacts.getValue(chat(it).id).title }, "$newerOnB")
+                assertEquals(listOf("Me", "Robert"), contacts.getValue(group.id).memberNames, "$newerOnB")
+            }
+        }
+        // A chat that goes on here keeps the name it has.
+        val live = listOf(chat(1, "Now"))
+        assertEquals(live, live.withRestoredContacts(listOf(RecoveryContactEntry(chat(1).id, "bb", "Then")), newNames = true))
+    }
+
+    @Test
+    fun aNewUsernameKeyIsOnlyPublishedOnceAServerHasIt() = runBlocking {
+        val phone = Phone(A, B)
+        phone.commitBundle(phone.bundle.copy(sealedIntroPrivHex = "11".repeat(32), sealedIntroPubHex = "22".repeat(32), usernameKeyNotInBackup = true))
+        suspend fun require() = requireKeyInBackup({ phone.bundle }) { DirectorySync(phone, key, phone.memory).run(force = false) }
+        servers.values.forEach { it.up = false }
+        repeat(2) { assertFailsWith<IOException> { require() } }
+        b.up = true
+        phone.memory.directoryRetryAtMs.clear()
+        require()
+        a.up = false
+        assertEquals("11".repeat(32), phone.read().payload?.usernameKeyPrivHex)
+        b.up = false
+        require()
+    }
+
     /** The phone had these chats before, and its user removed one. */
     @Test
     fun theOwnOlderListDoesNotBringBackARemovedChat() {

@@ -1,5 +1,13 @@
 package chat.haydn.shared
 
+/** Many more than a phone has. Whoever sends them without ever connecting can't fill the memory. */
+internal const val MAX_WAITING_ICE = 64
+
+internal fun <T> MutableMap<String, MutableList<T>>.addWaitingIce(peerKey: String, candidate: T) {
+    val waiting = getOrPut(peerKey) { mutableListOf() }
+    if (waiting.size < MAX_WAITING_ICE) waiting += candidate
+}
+
 /**
  * Holds ICE candidates that arrive while a call is still ringing.
  *
@@ -9,7 +17,7 @@ package chat.haydn.shared
  */
 internal class RingingIceBuffer<T>(
     private val maxCalls: Int = 4,
-    private val maxPerCall: Int = 64,
+    private val maxPerCall: Int = MAX_WAITING_ICE,
 ) {
     private val calls = LinkedHashMap<String, MutableList<Pair<String, T>>>()
 

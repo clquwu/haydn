@@ -65,6 +65,8 @@ internal class BackupMemory {
     val messagesIn = mutableMapOf<String, List<String>>()
     /** How often each chunk couldn't be read. Those come last in a search, so they don't hold up the others. */
     val unreadable = mutableMapOf<String, Int>()
+    /** The last round had new messages, but no room for them, because a part of the backup couldn't be read. */
+    var newMessagesWait = false
 
     /** Doesn't jump when the user sets the clock. */
     fun nowMs() = System.nanoTime() / 1_000_000L
@@ -210,13 +212,7 @@ private suspend fun AndroidHaydnBetaController.syncMessageArchive(now: Boolean, 
         val sync = ArchiveSync(ControllerPhone(this, slotId, givesWay = !now), archiveKey, slotId, backupMemory, now, inTurn)
         sync.deleteOldBackups()
         if (!bundle.appState.messageBackupEnabled) return MessageBackupResult(0)
-        val result = runCatching { sync.run() }
-        val failure = result.exceptionOrNull()
-        if (failure !is CancellationException && failure !is GaveWayException) inTurn {
-            val next = bundle.withBackupTried(ended = failure == null, PlatformCrypto.nowEpochMillis())
-            if (next != null) commitBundle(next)
-        }
-        return result.getOrThrow()
+        return sync.runNoted()
     } finally {
         archiveKey.fill(0)
     }
@@ -277,20 +273,29 @@ internal class ArchiveSync(
     private suspend fun deleteOldBackup(server: String): Boolean {
         val copy = app.bundle.backupCopies[server] ?: return false
         if (!copy.wipe || (server in own && app.bundle.appState.messageBackupEnabled)) return false
-        val all = copy.chunks + copy.unsure
+        var all = copy.chunks + copy.unsure
         val left = all.toMutableSet()
         var tried = false
         var answered = false
         atServer(server) {
             tried = true
-            if (server in own && server in app.bundle.backupUnchecked) {
+            val unchecked = server in own && server in app.bundle.backupUnchecked
+            val list = try { openList(server) } catch (e: DamagedListException) { if (unchecked) throw e else null }
+            if (unchecked) {
                 // Only a contact list said that the backup is off. A newer backup means that it was turned on again. While the
                 // list can't be opened, nobody knows, so everything stays.
-                val writtenAtMs = openList(server)?.updatedAtMs ?: 0L
+                val writtenAtMs = list?.updatedAtMs ?: 0L
                 if (writtenAtMs > app.bundle.backupSettingAtMs) {
                     app.commitBundle(app.bundle.copy(backupSettingAtMs = writtenAtMs, appState = app.bundle.appState.copy(messageBackupEnabled = true)))
                     return@atServer
                 }
+            }
+            // A restore that was cut off, or another phone, leaves some that only the list names.
+            val named = list?.chunks.orEmpty().ids() - all
+            if (named.isNotEmpty()) {
+                all += named
+                left += named
+                app.commitBundle(app.bundle.withBackupCopy(server) { it.copy(unsure = it.unsure + named) })
             }
             app.server(server).deleteList()
             for (id in all.take(CHUNKS_PER_SYNC)) {
@@ -309,6 +314,17 @@ internal class ArchiveSync(
         if (left.size < all.size) app.commitBundle(app.bundle.withBackupCopy(server) { it.copy(chunks = left, unsure = emptySet()) })
         if (tried && !answered && ageMs > DELETE_DAILY_AFTER_MS) memory.serverRetryAtMs[server] = memory.nowMs() + DAY_MS
         return answered
+    }
+
+    /** [run], with a note since when it fails. */
+    suspend fun runNoted(): MessageBackupResult {
+        val result = runCatching { run() }
+        val failure = result.exceptionOrNull()
+        if (failure !is CancellationException && failure !is GaveWayException) inTurn {
+            val next = app.bundle.withBackupTried(ended = failure == null && !memory.newMessagesWait, time())
+            if (next != null) app.commitBundle(next)
+        }
+        return result.getOrThrow()
     }
 
     suspend fun run(): MessageBackupResult {
@@ -720,6 +736,7 @@ internal class ArchiveSync(
     /** Uploads one round of new messages. They count once [publish] put them on a list. True if there are more. */
     private suspend fun addNew(): Boolean {
         changesWait = false
+        memory.newMessagesWait = false
         val found = collectNew()
         val hidden = app.bundle.hiddenInBackup
         val missing = app.bundle.missingBackupChunks
@@ -763,14 +780,17 @@ internal class ArchiveSync(
         val packed = pack(refs, reopened, found.messages + corrected, hidden.keys)
         if (packed == null) {
             unreadHistory = true
-            changesWait = hidden.isNotEmpty() || found.changed.isNotEmpty()
+            memory.newMessagesWait = found.messages.isNotEmpty()
+            changesWait = memory.newMessagesWait || hidden.isNotEmpty() || found.changed.isNotEmpty()
             return false
         }
         val (plan, until) = packed
-        val notOpened = toSearch.filter { it !in opened }.sortedBy { it.maxCreatedAtMs }
+        val notOpened = toSearch.filter { it !in opened }
         // The next search goes on where this one ended, also after a restart.
         val stillHidden = buildMap {
-            for ((id, fromMs) in hidden) notOpened.firstOrNull { mayHave(it, id, fromMs) }?.let { put(id, it.maxCreatedAtMs) }
+            // Those that still wait for room are searched once they are on the list.
+            val later = (notOpened + arrived.drop(added.size)).sortedBy { it.maxCreatedAtMs }
+            for ((id, fromMs) in hidden) later.firstOrNull { mayHave(it, id, fromMs) }?.let { put(id, it.maxCreatedAtMs) }
         }
         val searchedNow = (opened - reopened.map { it.first }.toSet()).map { it.objectIdHex }
         for (id in stillHidden.keys) memory.searchedFor[id] = memory.searchedFor[id].orEmpty() + searchedNow

@@ -282,6 +282,23 @@ class SpaceRetriesTest {
     }
 
     @Test
+    fun anOfferThatTookTooLongIsNotMadeForSomebodyWhoLeft() = runTest {
+        val offers = VoiceOffers(backgroundScope) { false }
+        val servers = CompletableDeferred<Unit>()
+        val made = mutableListOf<String>()
+        fun start(which: String) = offers.start("bob") { isWanted -> servers.await(); if (isWanted()) made += which }
+        start("before")
+        runCurrent()
+        offers.stop("bob")
+        start("after")
+        runCurrent()
+        servers.complete(Unit)
+        runCurrent()
+        assertEquals(listOf("after"), made)
+        offers.clear()
+    }
+
+    @Test
     fun aNewConnectionInARoomGetsCredentialsThatAreStillGood() = runTest {
         var now = 0L
         var asked = 0

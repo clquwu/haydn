@@ -25,6 +25,19 @@ class SpaceHubsTest {
     }
 
     @Test
+    fun aSpaceWaitsForItsMainHubForADayAtMost() {
+        val hour = 3_600_000L
+        val away = space.onHub(second)
+        assertTrue(away.waitsForMain(100 * hour))
+        val seen = away.copy(mainBackSinceMs = 100 * hour)
+        assertTrue(seen.waitsForMain(123 * hour))
+        assertFalse(seen.waitsForMain(124 * hour))
+        assertFalse(seen.waitsForMain(99 * hour), "the clock was set back")
+        // The next outage starts from the beginning.
+        assertTrue(seen.onHub(first).onHub(second).waitsForMain(200 * hour))
+    }
+
+    @Test
     fun aChannelThatAnAdminDeletedLeavesNothingBehind() {
         val general = SpaceChannelInfo("general", "general")
         val vault = SpaceChannelInfo("v", "v", privacyTier = SpaceChannelPrivacyTier.PRIVATE_VAULT)

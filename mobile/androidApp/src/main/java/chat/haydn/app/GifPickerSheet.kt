@@ -28,11 +28,11 @@ import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.SecureFlagPolicy
+import androidx.lifecycle.viewModelScope
 import chat.haydn.shared.GifSearchItem
 import chat.haydn.shared.GifSearchResponse
 import chat.haydn.shared.HaydnBetaController
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -67,13 +67,13 @@ private fun MoreGifs(enabled: Boolean, load: suspend () -> Boolean) {
     }
 }
 
-/** [sendScope] outlives turning the phone, which closes this sheet. */
+/** Sending goes on when the phone is turned, which closes this sheet. */
 @Composable
 internal fun GifPickerSheet(
     controller: HaydnBetaController,
     conversationId: String,
     favoriteGifs: List<GifSearchItem>,
-    sendScope: CoroutineScope,
+    drafts: Drafts,
     onPickLocal: () -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -135,12 +135,12 @@ internal fun GifPickerSheet(
         val again = error != null
         sending = true
         error = null
-        sendScope.launch {
+        drafts.viewModelScope.launch {
             try {
                 val problem = try {
                     val bytes = cache.copy(item.mediaUrl) ?: controller.downloadRelayGif(item.mediaUrl, again).getOrThrow()
                     try {
-                        controller.sendFileAndCheck(conversationId, "${item.id}.gif", "image/gif", bytes)
+                        controller.sendFileAndCheck(drafts, conversationId, "${item.id}.gif", "image/gif", bytes)
                     } finally {
                         bytes.fill(0)
                     }

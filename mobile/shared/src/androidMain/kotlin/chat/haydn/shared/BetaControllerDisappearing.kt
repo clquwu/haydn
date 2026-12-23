@@ -66,6 +66,10 @@ internal fun BetaConversation.withTimer(change: HaydnEvent): BetaConversation {
     else copy(disappearingSeconds = timer.seconds, disappearingSetAtMs = setAtMs, disappearingSetBy = change.eventIdHex)
 }
 
+/** Only one that counts is [shown]. A notice about an older one would say something that isn't so. */
+internal fun BetaConversation.withTimer(change: HaydnEvent, shown: (BetaConversation) -> Unit): BetaConversation =
+    withTimer(change).also { if (it !== this) shown(it) }
+
 internal fun PersistedBetaBundle.withTimer(conversationId: String, change: HaydnEvent) = copy(
     appState = appState.copy(
         conversations = appState.conversations.map { if (it.id == conversationId) it.withTimer(change) else it },

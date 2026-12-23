@@ -203,7 +203,7 @@ class HaydnConnectionService : Service() {
                     startRinging()
                     delay(RING_MS)
                     // Nobody answered. The next check would say so too, but not if this comes first.
-                    HaydnAlerts.post(this@HaydnConnectionService)
+                    alertedWhileLocked = HaydnAlerts.post(this@HaydnConnectionService)
                     lockedCall.value = false
                 } finally {
                     stopRinging()

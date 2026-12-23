@@ -172,7 +172,7 @@ class LeavingServersTest {
         camera.failed()
         assertFalse(camera.isOn)
         camera.set(true)
-        assertEquals(listOf("start", "start"), log, "another app had it the first time")
+        assertEquals(listOf("start", "stop", "start"), log, "it froze or another app had it the first time")
         camera.end()
         assertTrue(camera.isOn, "the next call")
     }

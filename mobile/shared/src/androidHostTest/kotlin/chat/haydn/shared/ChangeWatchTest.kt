@@ -32,6 +32,29 @@ class ChangeWatchTest {
         assertTrue(watch.hasNews("chat", mark(2)))
     }
 
+    /** The first server settled, then the other one was asked for a while. */
+    @Test
+    fun theFirstServersOldMarkSaysNothingAfterALookAtTheOther() {
+        for (finished in listOf(true, false)) {
+            repeat(2) { watch.looked("chat", mark(1), finished = true) }
+            assertFalse(watch.hasNews("chat", mark(1)))
+            watch.looked("chat", mark(7, since = "b"), finished)
+            assertTrue(watch.hasNews("chat", mark(1)), "$finished")
+        }
+    }
+
+    @Test
+    fun aChatWithMoreToReadIsNotLeftWaiting() {
+        val memory = ChangeMemory()
+        memory.looked("chat", finished = false, broughtSomething = true)
+        assertTrue("chat" in memory.hasMore)
+        memory.looked("chat", finished = false, broughtSomething = false)
+        assertFalse("chat" in memory.hasMore, "its server is away, so asking again brings nothing")
+        memory.looked("chat", finished = false, broughtSomething = true)
+        memory.looked("chat", finished = true, broughtSomething = true)
+        assertFalse("chat" in memory.hasMore)
+    }
+
     @Test
     fun afterARestartEverythingIsNew() {
         repeat(2) { watch.looked("chat", mark(1), finished = true) }

@@ -22,6 +22,7 @@ import kotlinx.coroutines.sync.withLock
 import org.json.JSONObject
 import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ConcurrentMap
 import java.util.concurrent.atomic.AtomicLong
 
 /**
@@ -36,13 +37,14 @@ internal class VoiceOffers(
     private val running = ConcurrentHashMap<String, Any>()
     val peers: Set<String> get() = running.keys
 
-    fun start(peer: String, offer: suspend () -> Unit) {
+    /** [offer] can ask whether it is still wanted. It isn't after [stop], also when the same person was started again. */
+    fun start(peer: String, offer: suspend (isWanted: () -> Boolean) -> Unit) {
         val mine = Any()
         if (running.putIfAbsent(peer, mine) != null) return
         scope.launch {
             while (running[peer] === mine) {
                 // One that takes too long fails with a cancellation too, and that must not end this.
-                if (!isConnected(peer)) runCatching { offer() }
+                if (!isConnected(peer)) runCatching { offer { running[peer] === mine } }
                 delay(everyMs)
             }
         }
@@ -139,6 +141,8 @@ internal class SpaceVoiceController(
     private val offers = VoiceOffers(scope) { it in connectedPeers }
     /** Speakers whose offer this phone answered. */
     private val answeredPeers = ConcurrentHashMap.newKeySet<String>()
+    /** Those whose offer it is answering right now, each with a mark for this one offer. */
+    private val answering: ConcurrentMap<String, Any> = ConcurrentHashMap()
     private val peers: Set<String> get() = offers.peers + answeredPeers + connectedPeers
 
     private fun updateVoiceState(transform: (ActiveSpaceVoiceState) -> ActiveSpaceVoiceState) {
@@ -169,7 +173,8 @@ internal class SpaceVoiceController(
         onPeerDisconnected = { callId, peerKey, _ ->
             if (callId != activeCallId) return@AndroidWebRtcEngine
             connectedPeers.remove(peerKey)
-            answeredPeers.remove(peerKey)
+            // Otherwise they noticed it first, and the new connection is on its way.
+            if (peerKey !in answering) answeredPeers.remove(peerKey)
             updateConnectedCount()
         },
     )
@@ -224,6 +229,7 @@ internal class SpaceVoiceController(
 
     private fun dropPeer(callId: String, peerId: String) {
         offers.stop(peerId)
+        answering.remove(peerId)
         answeredPeers.remove(peerId)
         connectedPeers.remove(peerId)
         rtc.removePeer(callId, peerId)
@@ -232,6 +238,7 @@ internal class SpaceVoiceController(
     private fun teardownMeshMedia() {
         rtc.setMuted(true)
         offers.clear()
+        answering.clear()
         answeredPeers.clear()
         connectedPeers.clear()
         rtc.endSession()
@@ -310,7 +317,6 @@ internal class SpaceVoiceController(
 
         sessionJob = scope.launch {
             var backoffMs = 1_000L
-            val answering = ConcurrentHashMap.newKeySet<String>()
             var wasIn = false
             while (sessionGen.get() == gen) {
                 try {
@@ -451,9 +457,10 @@ internal class SpaceVoiceController(
                                 val meshPeers = speakers.take(MAX_MESH_PEERS)
                                 for (p in meshPeers) {
                                     val peerId = p.accountIdHex
-                                    if (me < peerId && peerId !in peers && peers.size < MAX_MESH_PEERS) offers.start(peerId) {
+                                    if (me < peerId && peerId !in peers && peers.size < MAX_MESH_PEERS) offers.start(peerId) { isMine ->
                                         val servers = serversFor(iceMode)
-                                        if (sessionGen.get() != gen) return@start
+                                        // The person can have left or been moved to the audience meanwhile, and so can this one.
+                                        val isWanted = { isMine() && sessionGen.get() == gen }
                                         val offerSdp = rtc.createOutgoingOfferSdp(
                                             callIdHex = callId,
                                             peerKey = peerId,
@@ -461,9 +468,9 @@ internal class SpaceVoiceController(
                                             isGroupCall = true,
                                             iceMode = iceMode,
                                             turnServers = servers,
+                                            isWanted = isWanted,
                                         )
-                                        if (peerId !in latestRoomSpeakers) dropPeer(callId, peerId)
-                                        else if (sessionGen.get() == gen) sendSignal(spaceId, channelId, peerId, "offer", offerSdp)
+                                        if (isWanted()) sendSignal(spaceId, channelId, peerId, "offer", offerSdp)
                                     }
                                 }
                             }
@@ -480,14 +487,15 @@ internal class SpaceVoiceController(
                                     if (sig.fromAccount !in latestRoomSpeakers) return@streamSession
                                     if (!isStrictAudioOnlySdp(sig.payload)) return@streamSession
                                     if (sig.fromAccount !in peers && peers.size >= MAX_MESH_PEERS) return@streamSession
-                                    if (!answering.add(sig.fromAccount)) return@streamSession
+                                    val mine = Any()
+                                    if (answering.putIfAbsent(sig.fromAccount, mine) != null) return@streamSession
+                                    val isWanted = { answering[sig.fromAccount] === mine && sessionGen.get() == gen }
                                     // They only offer again when their connection doesn't stand, so this one replaces it.
                                     answeredPeers.add(sig.fromAccount)
                                     if (connectedPeers.remove(sig.fromAccount)) updateConnectedCount()
                                     launch {
                                         runCatching {
                                             val servers = serversFor(iceMode)
-                                            if (sessionGen.get() != gen) return@launch
                                             val answerSdp = rtc.acceptIncomingOfferSdp(
                                                 callIdHex = callId,
                                                 peerKey = sig.fromAccount,
@@ -496,11 +504,11 @@ internal class SpaceVoiceController(
                                                 isGroupCall = true,
                                                 iceMode = iceMode,
                                                 turnServers = servers,
+                                                isWanted = isWanted,
                                             )
-                                            if (sig.fromAccount !in latestRoomSpeakers) dropPeer(callId, sig.fromAccount)
-                                            else if (sessionGen.get() == gen) sendSignal(spaceId, channelId, sig.fromAccount, "answer", answerSdp)
-                                        }.onFailure { answeredPeers.remove(sig.fromAccount) }
-                                        answering.remove(sig.fromAccount)
+                                            if (isWanted()) sendSignal(spaceId, channelId, sig.fromAccount, "answer", answerSdp)
+                                        }.onFailure { if (answering[sig.fromAccount] === mine) answeredPeers.remove(sig.fromAccount) }
+                                        answering.remove(sig.fromAccount, mine)
                                     }
                                 }
                                 "answer" -> {

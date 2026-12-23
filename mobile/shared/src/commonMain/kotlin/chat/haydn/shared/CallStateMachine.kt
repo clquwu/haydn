@@ -57,7 +57,9 @@ data class ActiveCallState(
     val remoteOfferSdp: String? = null,
     /** When it began to ring. */
     val began: TimeMark? = null,
+    /** When the people were connected, by the clock that nobody can set. */
     val startedAtMs: Long? = null,
+    /** Goes to the other phone in [EventKind.CallEnd], which takes 64 bytes at most. */
     val endReason: String? = null,
 )
 
@@ -249,7 +251,7 @@ class CallStateMachine {
     fun onRemoteAnswerConnecting(callIdHex: String, peerRequestsRelayOnly: Boolean = false, video: Boolean = false): ActiveCallState {
         if (current.callIdHex == callIdHex && current.phase == CallPhase.OUTGOING_RINGING) {
             if (peerRequestsRelayOnly && current.turnServers.isEmpty()) {
-                return endCall("Call preview ended. No server is available to hide your contact’s IP address.")
+                return endCall("no call server")
             }
             val effectiveMode = if (peerRequestsRelayOnly) IceTransportMode.RELAY_ONLY else current.iceMode
             current = current.copy(phase = CallPhase.CONNECTING, iceMode = effectiveMode, remoteVideo = video && !current.isGroupCall)

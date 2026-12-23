@@ -633,6 +633,8 @@ internal suspend fun AndroidHaydnBetaController.completeOnboardingInternal(
 
         // The account and per-origin intents are durable. A failed PUT leaves them queued for sync.
         if (chosenHandle != null) {
+            // Its key goes into the backup first, and that needs a connection.
+            runCatching { checkRelayHealthInternal() }
             runCatching { publishQueuedHandleInternal(chosenHandle) }
         }
 

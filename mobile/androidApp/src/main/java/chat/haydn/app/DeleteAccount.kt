@@ -96,6 +96,9 @@ internal fun AccountDeletionScreen(deletion: AccountDeletion, controller: HaydnB
                     deletion.waitingFor.forEach { Text(it, style = MaterialTheme.typography.titleMedium) }
                     SheetHint("A server may be down, or too old to delete accounts. You can try again later. Until then, Haydn doesn’t send or receive anything.")
                 }
+                if (deletion.handedOver.isNotEmpty()) {
+                    Text("You are now also the owner of ${deletion.handedOver.values.joinToString()}. “Try again” deletes ${if (deletion.handedOver.size == 1) "it" else "them"} for all members too.")
+                }
                 if (deletion.canBeUndone) deletion.spacesNotes(state.spaces.map { it.id }).forEach { Text(it) }
                 action.Feedback()
                 Button({

@@ -9,6 +9,7 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.add
+import kotlinx.serialization.json.addJsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.jsonArray
@@ -420,13 +421,15 @@ class HttpSpaceClient(
     suspend fun deleteSpace(hub: String, accountIdHex: String, spaceId: String) =
         signedDelete(hub, accountIdHex, "/v1/spaces/${requireSafeId(spaceId, "spaceId")}/delete")
 
-    suspend fun deleteAccount(hub: String, accountIdHex: String) =
-        signedDelete(hub, accountIdHex, "/v1/accounts/${requireHexAccount(accountIdHex, "accountIdHex")}/delete")
+    /** The hub answers 409 if the account owns a Space that isn't in [agreed]. Older hubs don't look at it. */
+    suspend fun deleteAccount(hub: String, accountIdHex: String, agreed: Set<String>?) = signedDelete(
+        hub, accountIdHex, "/v1/accounts/${requireHexAccount(accountIdHex, "accountIdHex")}/delete",
+        body = if (agreed == null) ByteArray(0) else json.encodeToString(mapOf("spaces" to agreed.sorted())).encodeToByteArray(),
+    )
 
-    private suspend fun signedDelete(hub: String, accountIdHex: String, route: String) {
+    private suspend fun signedDelete(hub: String, accountIdHex: String, route: String, body: ByteArray = ByteArray(0)) {
         withHubFailover(listOf(hub)) { origin ->
             val token = sessionTokenFor(origin, accountIdHex)
-            val body = ByteArray(0)
             requestJsonBytes("POST", "$origin$route", body, token, proofSigner("POST", originAuthority(origin), route, body))
         }
     }
@@ -529,13 +532,11 @@ class HttpSpaceClient(
         return withHubFailover(hubs) { hub ->
             val tok = sessionTokenFor(hub, accountIdHex)
             val routeTarget = "/v1/spaces/$safeSpaceId/channels/$safeChannelId/events"
-            val jsonObj = JSONObject()
-                .put("body", bodyText)
-                .put("client_event_id", clientEventId)
-            if (!replyToEventId.isNullOrBlank()) {
-                jsonObj.put("reply_to_event_id", requireSafeId(replyToEventId, "replyToEventId"))
-            }
-            val bodyBytes = jsonObj.toString().toByteArray(Charsets.UTF_8)
+            val bodyBytes = buildJsonObject {
+                put("body", bodyText)
+                put("client_event_id", clientEventId)
+                if (!replyToEventId.isNullOrBlank()) put("reply_to_event_id", requireSafeId(replyToEventId, "replyToEventId"))
+            }.toString().toByteArray(Charsets.UTF_8)
             val proof = if (privacyTier == SpaceChannelPrivacyTier.PUBLIC_SIGNED) {
                 proofSigner("POST", originAuthority(hub), routeTarget, bodyBytes)
             } else {
@@ -710,16 +711,16 @@ class HttpSpaceClient(
     ): List<SpaceDigestInfo> = withContext(Dispatchers.IO) {
         val hub = hubUrl.trim().trimEnd('/')
         val tok = sessionTokenFor(hub, accountIdHex)
-        val arr = JSONArray()
-        for ((sid, cid, seen) in cursors) {
-            arr.put(
-                JSONObject()
-                    .put("space_id", sid)
-                    .put("channel_id", cid)
-                    .put("seen_seq", seen),
-            )
+        val asked = buildJsonObject {
+            putJsonArray("cursors") {
+                for ((sid, cid, seen) in cursors) addJsonObject {
+                    put("space_id", sid)
+                    put("channel_id", cid)
+                    put("seen_seq", seen)
+                }
+            }
         }
-        val raw = requestJson("POST", "$hub/v1/digests", JSONObject().put("cursors", arr).toString(), tok)
+        val raw = requestJson("POST", "$hub/v1/digests", asked.toString(), tok)
         json.decodeFromString<List<SpaceDigestInfo>>(raw)
     }
 

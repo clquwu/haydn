@@ -1101,6 +1101,7 @@ internal suspend fun AndroidHaydnBetaController.createDirectDmAsOwner(
                 unreadIds = listOf(introMsg.eventIdHex),
                 isLocalCoppiceBacked = false,
                 messages = listOf(introMsg),
+                firstHelloWasReadable = pendingDecisionMeta.helloWasReadable,
             )
             val decisionScopeHex = decisionScope.toHexLower()
             val nowSecsDecision = PlatformCrypto.nowEpochMillis() / 1000L

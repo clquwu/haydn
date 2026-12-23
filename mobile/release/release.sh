@@ -140,6 +140,8 @@ SERVERS=$(printf '%s\n' "${SERVERS:-}" | tr ',' '\n' | sed -e 's/^[[:space:]]*//
 [ -n "$SERVERS" ] || fail "SERVERS is empty. Name the servers that every phone can ask for updates"
 for server in $(printf '%s' "$SERVERS" | tr ',' ' '); do
   case $server in https://?*) ;; *) [ "$type" != release ] || fail "SERVERS names one that isn't with https://: $server" ;; esac
+  # The app adds its own path.
+  case ${server#*://} in *[/?#]*) fail "SERVERS needs only the address of the server, without what follows it: $server" ;; esac
 done
 mkdir "$work/assets"
 cp "$work/servers.json" "$work/assets/servers.json"
@@ -203,11 +205,11 @@ elif [ -e "$OUT/latest.json" ]; then
 fi
 [ "$(wc -c < "$work/$apk")" -le $((400 * 1024 * 1024)) ] || fail "The app is bigger than the 400 MB that phones accept"
 
-python3 -I - "$code" "$version" "${MIN_VERSION_CODE:-0}" "$apk" "$work/$apk" "$notes" "$SERVERS" "$signer" > "$work/release.json" <<'P'
-import hashlib, json, os, sys, time
-code, version, oldest, name, path, notes, servers, signer = sys.argv[1:]
-with open(path, "rb") as f:
-    digest = hashlib.file_digest(f, "sha256").hexdigest() if hasattr(hashlib, "file_digest") else hashlib.sha256(f.read()).hexdigest()
+hash=$(openssl dgst -sha256 -r "$work/$apk" | cut -d' ' -f1)
+[ "${#hash}" = 64 ] || fail "The app's checksum can't be made"
+python3 -I - "$code" "$version" "${MIN_VERSION_CODE:-0}" "$apk" "$work/$apk" "$notes" "$SERVERS" "$signer" "$hash" > "$work/release.json" <<'P'
+import json, os, sys, time
+code, version, oldest, name, path, notes, servers, signer, digest = sys.argv[1:]
 print(json.dumps({
     "version_code": int(code), "version": version, "min_version_code": int(oldest), "made_at_ms": int(time.time() * 1000),
     "file": name, "size": os.path.getsize(path), "sha256": digest, "notes": notes,
@@ -218,7 +220,6 @@ P
 "$here/with-key.sh" sign "$RELEASE_KEY" < "$work/text" > "$work/signature"
 openssl dgst -sha256 -verify "$work/public" -signature "$work/signature" "$work/text" > /dev/null || fail "The signature is wrong. Nothing was published."
 printf '{"release":"%s","signature":"%s"}\n' "$(openssl base64 -A -in "$work/release.json")" "$(openssl base64 -A -in "$work/signature")" > "$work/latest.json"
-hash=$(openssl dgst -sha256 -r "$work/$apk" | cut -d' ' -f1)
 megabytes=$((($(wc -c < "$work/$apk") + 999999) / 1000000))
 sed -e "s/@APK@/$apk/g" -e "s/@VERSION@/$version/g" -e "s/@SHA256@/$hash/g" -e "s/@SIZE@/$megabytes MB/g" "$here/download.html" > "$work/index.html"
 

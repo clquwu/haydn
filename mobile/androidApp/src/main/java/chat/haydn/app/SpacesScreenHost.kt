@@ -82,6 +82,8 @@ internal fun SpacesScreenHost(
     var voiceJoinError by remember(sid) { mutableStateOf<String?>(null) }
     val joinVoice = rememberVoiceJoin(controller, space) { voiceJoinError = it }
 
+    // A search shows only what matches, so what comes meanwhile stays unread until the channel itself is on the screen again.
+    val reading = visible && feed.query.isBlank()
     // Messages in an open channel arrive live. New channels, names and unread counts are checked for, sooner while
     // the list with them is on screen, and right away when it opens.
     LaunchedEffect(lifecycle, controller, sid, visible) {
@@ -95,15 +97,15 @@ internal fun SpacesScreenHost(
             }
         }
     }
-    LaunchedEffect(lifecycle, controller, sid, cid, visible, hosted) {
-        if (!visible || !hosted || sid == null || cid == null) return@LaunchedEffect
+    LaunchedEffect(lifecycle, controller, sid, cid, reading, hosted) {
+        if (!reading || !hosted || sid == null || cid == null) return@LaunchedEffect
         lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
             controller.streamForegroundSpaceChannel(sid, cid)
         }
     }
     // A private vault is also a chat, so reading it here has to clear its unread mark there.
-    LaunchedEffect(lifecycle, controller, vault?.id, visible, (vault?.unreadCount ?: 0) > 0) {
-        if (!visible || vault == null || vault.unreadCount == 0) return@LaunchedEffect
+    LaunchedEffect(lifecycle, controller, vault?.id, reading, (vault?.unreadCount ?: 0) > 0) {
+        if (!reading || vault == null || vault.unreadCount == 0) return@LaunchedEffect
         lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) { saveOrSay({}) { controller.markRead(vault.id) } }
     }
     HaydnSpacesScreen(

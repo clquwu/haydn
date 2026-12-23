@@ -39,6 +39,12 @@ internal class ChangeMemory {
     /** Whether [last] is something else than in the round before. */
     var changedSince = true
         private set
+    /** Chats where the last look brought something and didn't get to the end. */
+    val hasMore = mutableSetOf<String>()
+
+    fun looked(chat: String, finished: Boolean, broughtSomething: Boolean) {
+        if (!finished && broughtSomething) hasMore += chat else hasMore -= chat
+    }
 }
 
 private class Question(val server: String, val relay: HttpRelayClient, val name: ChangeName?, val chats: List<String>)
@@ -170,7 +176,9 @@ private fun AndroidHaydnBetaController.changesToHold(): List<HeldChanges>? {
         if (chatsWithNews(last, now)?.isEmpty() != true) return null
     } else {
         // Something always stays undone then, and is tried again in the next round. Two rounds without anything new have to do.
-        if (changeMemory.changedSince || hasAccountWork(now) || last.chats.keys.any { bundle.canStillSend(it, ::isConversationFenced) }) return null
+        if (changeMemory.changedSince || hasAccountWork(now) ||
+            last.chats.keys.any { it in changeMemory.hasMore || bundle.canStillSend(it, ::isConversationFenced) }
+        ) return null
     }
     return changeQuestions()?.filter { it.server !in last.silent }?.flatMap { question ->
         val name = question.name ?: return null

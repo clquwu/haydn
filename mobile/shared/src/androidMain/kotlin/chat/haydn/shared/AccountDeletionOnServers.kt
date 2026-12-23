@@ -71,11 +71,13 @@ internal suspend fun AndroidHaydnBetaController.deleteAccountNow(agreed: Set<Str
     state.value.spacesNotAgreedTo(agreed, mine)?.let { throw NotDoneException(it) }
     _deletingAccount.value = true
     try {
-        changeDeletion { it.orNew((hubs + relays).distinct()) }
+        // Nobody can be asked about a Space that this phone doesn't know.
+        changeDeletion { it.orNew((hubs + relays).distinct(), agreed?.plus(mine - state.value.spaces.map { space -> space.id }.toSet())) }
         runCatching { leaveSpaceVoice() }
         runCatching { endActiveCall() }
         // On each hub in turn, so that all of them agree. What doesn't answer here goes with the account below.
-        for (space in state.value.spaces.filter { it.manifest.founderAccountHex == me }) {
+        val mayGo = state.value.accountDeletion?.agreed
+        for (space in state.value.spaces.filter { it.manifest.founderAccountHex == me && (mayGo == null || it.id in mayGo) }) {
             changeDeletion { it?.copy(spaces = it.spaces + (space.id to space.name)) }
             val problem = runCatching { deleteSpaceNow(space.id) }.exceptionOrNull()
             // A server refused. A silent one may still have done it.
@@ -175,11 +177,13 @@ private suspend fun AndroidHaydnBetaController.ownersElsewhere(hubs: List<String
     val me = state.value.meAccountIdHex
     val known = hubs.filter { runCatching { client.accountStatus(it, me) }.getOrNull() == 200 }
     val all = mutableSetOf<String>()
+    // Several hubs name the same Space, but each has to show its settings only once.
+    val manifests = mutableMapOf<Pair<String, String>, Result<SpaceManifestInfo>>()
     val newer = buildMap {
         for (hub in known) {
             val claimed = runCatching { client.listSpaces(listOf(hub), me).second }.getOrDefault(emptyList()).filter { it.founderAccountHex == me }
             for (space in claimed) {
-                val others = (known - hub).mapNotNull { runCatching { client.manifest(it, me, space.spaceId) }.getOrNull() } +
+                val others = (known - hub).mapNotNull { manifests.getOrPut(it to space.spaceId) { runCatching { client.manifest(it, me, space.spaceId) } }.getOrNull() } +
                     state.value.spaces.filter { it.id == space.spaceId }.map { it.manifest }
                 all += space.spaceId
                 newerOwner(space, others)?.let { put(hub to space.spaceId, it) }
@@ -210,9 +214,14 @@ private suspend fun AndroidHaydnBetaController.deleteOnHub(hub: String, owners: 
     for ((place, owner) in owners.filterKeys { it.first == hub }) client.transferOwner(listOf(hub), me, place.second, owner)
     changeDeletion { it?.asking(hub) }
     return try {
-        client.deleteAccount(hub, me)
+        client.deleteAccount(hub, me, state.value.accountDeletion?.agreed)
         DeletionAnswer.DELETED
     } catch (e: SpaceHttpStatusException) {
+        if (e.statusCode == 409) {
+            val own = runCatching { client.listSpaces(listOf(hub), me).second }.getOrDefault(emptyList())
+                .filter { it.founderAccountHex == me }.associate { it.spaceId to it.name }
+            changeDeletion { it?.copy(handedOver = it.handedOver + own.filterKeys { id -> id !in it.agreed.orEmpty() }) }
+        }
         when (e.statusCode) {
             410 -> DeletionAnswer.DELETED
             in 400..499 -> DeletionAnswer.STILL_THERE
@@ -251,6 +260,13 @@ internal class Erasure(private val marker: File) {
 
 internal val AndroidHaydnBetaController.erasure get() = Erasure(File(appContext.noBackupFilesDir, "haydn-erasing"))
 
+/** Deletes what is [old] in a folder. False if some of it is still there, or if nobody can tell. */
+internal fun File.deleteInside(old: (name: String) -> Boolean = { true }): Boolean {
+    if (!exists()) return true
+    val files = listFiles() ?: return false
+    return files.filter { old(it.name) }.count { !it.deleteRecursively() } == 0
+}
+
 /** Keys first, so that whatever is left after an interruption can't be read any more. */
 internal fun AndroidHaydnBetaController.eraseEverythingLocked() = erasure.run {
     closeCachedEndpoint()
@@ -261,14 +277,12 @@ internal fun AndroidHaydnBetaController.eraseEverythingLocked() = erasure.run {
     val keys = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
     keys.aliases().toList().filter { alias -> kept.none { it in alias } }.forEach(keys::deleteEntry)
     val root = appContext.noBackupFilesDir
-    for (folder in listOf("coppice-keystore-v2", "coppice-keystore", "coppice-state")) {
-        File(root, folder).listFiles().orEmpty().filter { it.name !in kept }.forEach { it.deleteRecursively() }
-    }
-    File(root, "haydn-voice-drafts").listFiles().orEmpty().forEach { it.delete() }
-    // An update of the app may be there, which has nothing to do with the account.
-    appContext.cacheDir.listFiles().orEmpty().filter { it.name != "update" }.forEach { it.deleteRecursively() }
-    stateStore.wipeAll()
-    check(!stateStore.hasExistingEncryptedState()) { "The saved state is still there" }
+    val gone = listOf("coppice-keystore-v2", "coppice-keystore", "coppice-state").map { File(root, it).deleteInside { name -> name !in kept } } +
+        File(root, "haydn-voice-drafts").deleteInside() +
+        // An update of the app may be there, which has nothing to do with the account.
+        appContext.cacheDir.deleteInside { it != "update" } +
+        stateStore.wipeAll()
+    if (false in gone || stateStore.hasExistingEncryptedState()) throw IOException("The phone isn’t erased yet")
     appContext.getSystemService(android.app.NotificationManager::class.java)?.cancelAll()
 
     liveFencedConversations.clear()

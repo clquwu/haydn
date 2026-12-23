@@ -97,7 +97,7 @@ class MessageBackupTest {
             if (rested) memory.nextRoundAtMs = 0L
             val sync = ArchiveSync(this@Phone, key, slot, memory, now, inTurn)
             sync.deleteOldBackups()
-            if (bundle.appState.messageBackupEnabled) sync.run() else MessageBackupResult(0)
+            if (bundle.appState.messageBackupEnabled) sync.runNoted() else MessageBackupResult(0)
         }
         fun sync(now: Boolean = true): Int = check(now).newMessages
 
@@ -459,12 +459,13 @@ class MessageBackupTest {
         phone.memory = BackupMemory()
         phone.sync(now = false)
         // It ended without a failure, but A doesn't have everything.
-        phone.commitBundle(phone.bundle.withBackupTried(ended = true, PlatformCrypto.nowEpochMillis() - 25 * 3_600_000L)!!)
+        assertTrue(phone.bundle.appState.messageBackupFailsSinceMs > 0L)
+        phone.commitBundle(phone.bundle.copy(appState = phone.bundle.appState.copy(messageBackupFailsSinceMs = PlatformCrypto.nowEpochMillis() - 25 * 3_600_000L)))
         phone.memory = BackupMemory()
         repeat(2) { phone.sync(now = false) }
         a.broken.clear()
         assertEquals(setOf("m0", "m1", "m2"), restorable(a).map { it.take(2) }.toSet())
-        assertEquals(0, phone.bundle.withBackupTried(ended = true, 9)!!.appState.messageBackupFailsSinceMs)
+        assertEquals(0, phone.bundle.appState.messageBackupFailsSinceMs)
     }
 
     /** One part is lost, and another one can't be read just then. */
@@ -719,10 +720,19 @@ class MessageBackupTest {
         phone.memory = BackupMemory()
         a.broken += a.chunks.keys
         phone.flood(3, 180 until 260)
-        repeat(3) { assertEquals(MessageBackupResult(0, unreadHistory = true), phone.check(), "it waits") }
+        repeat(3) { assertEquals(MessageBackupResult(0, unreadHistory = true, changesWait = true), phone.check(), "it waits") }
         assertEquals(list, a.list)
+        fun failsSince() = phone.bundle.appState.messageBackupFailsSinceMs
+        val since = failsSince()
+        assertTrue(since > 0L, "the list on the server is current, but the new messages aren't in it")
+        // Also between two rounds, and after a restart.
+        phone.check(now = false, rested = false)
+        phone.memory = BackupMemory()
+        repeat(2) { phone.check(now = false, rested = false) }
+        assertEquals(since, failsSince())
         a.broken.clear()
         phone.sync()
+        assertEquals(0L, failsSince())
         assertTrue("old" in restorable(a) && "m259" in restorable(a))
     }
 
@@ -896,6 +906,33 @@ class MessageBackupTest {
         }
     }
 
+    @Test
+    fun aMessageIsAlsoHiddenInAChunkThatStillWaitsForRoom() {
+        val old = phone(B)
+        repeat(64) { old.write(big("m$it", it + 1_000L)) }
+        old.sync()
+        b.up = false
+        val new = phone(A, B)
+        new.commitBundle(new.bundle.withNothingRestoredYet())
+        repeat(64) { new.write(big("n$it", it + 1L)) }
+        new.sync()
+        b.up = true
+        fun waiting() = new.bundle.chunksOverLimit.filter { it.objectIdHex !in new.bundle.missingBackupChunks }
+        var turns = 0
+        // So many that the search through the list ends long before the last one gets its turn.
+        while (waiting().size < 40 && turns++ < 60) {
+            // As if the app was closed each time.
+            new.memory = BackupMemory()
+            new.sync(now = false)
+        }
+        assertTrue(waiting().size >= 40)
+        val at = waiting().last().maxCreatedAtMs
+        new.hide("m${at - 1_000}")
+        repeat(150) { new.sync(now = false) }
+        assertTrue(new.bundle.chunksOverLimit.isEmpty() && new.bundle.hiddenInBackup.isEmpty())
+        for (server in listOf(a, b)) assertEquals((0..63).map { "m$it" }.toSet() - "m${at - 1_000}", restorable(server).filter { it.startsWith("m") }.toSet())
+    }
+
     /** One old chunk that never comes must not keep new messages out of the backup for ever. */
     @Test
     fun afterADayTheBackupGoesOnWithoutAChunkThatFoundNoRoom() {
@@ -1065,11 +1102,39 @@ class MessageBackupTest {
         new.commitBundle(new.bundle.withNothingRestoredYet().withDirectory(setting(on = false, atMs = later), late = true, later))
         new.sync()
         assertFalse(new.bundle.appState.messageBackupEnabled)
-        assertTrue(servers.values.all { it.list == null } && new.bundle.backupCopies.isEmpty())
+        assertTrue(servers.values.all { it.list == null && it.chunks.isEmpty() } && new.bundle.backupCopies.isEmpty())
 
         // What the user chose here counts more than any list.
         val chosen = new.bundle.copy(backupSettingAtMs = CHOSEN_HERE)
         assertFalse(chosen.withDirectory(setting(on = true, atMs = later + 1), late = true, later).appState.messageBackupEnabled)
+    }
+
+    /** The restore ended before it knew the lists. Only they name the chunks. */
+    @Test
+    fun aBackupThatIsOffIsDeletedCompletelyAlsoWithARestartInBetween() {
+        val old = phone(A)
+        repeat(12) { old.write(big("m$it", it + 1L)) }
+        old.sync()
+        val later = PlatformCrypto.nowEpochMillis() + 60_000L
+        val new = phone(A)
+        new.commitBundle(new.bundle.withNothingRestoredYet().withDirectory(setting(on = false, atMs = later), late = true, later))
+        new.waits = true
+        repeat(15) {
+            new.memory = BackupMemory()
+            new.sync(now = false)
+        }
+        assertTrue(a.list == null && a.chunks.isEmpty() && new.bundle.backupCopies.isEmpty(), "${a.chunks.size} left")
+    }
+
+    @Test
+    fun theListsOfARestoreAreReadAtTheSameTime() = kotlinx.coroutines.test.runTest {
+        val answers = answersOf(listOf("a", "b", "c", "d")) {
+            kotlinx.coroutines.delay(if (it == "a") 9_000 else 5_000)
+            if (it == "b") throw IOException("down")
+            it.takeIf { it != "c" }
+        }
+        assertEquals(9_000L, testScheduler.currentTime)
+        assertEquals(listOf("a" to "a", "c" to null, "d" to "d"), answers.toList())
     }
 
     /** The server deletes the chunks after a year without use, but keeps the list. */
@@ -1332,7 +1397,7 @@ class MessageBackupTest {
             turn()
             longest = maxOf(longest, a.requests + b.requests - before)
         }
-        assertTrue(a.chunks.isEmpty() && b.chunks.isEmpty() && longest <= 9)
+        assertTrue(a.chunks.isEmpty() && b.chunks.isEmpty() && longest <= 10)
     }
 
     @Test

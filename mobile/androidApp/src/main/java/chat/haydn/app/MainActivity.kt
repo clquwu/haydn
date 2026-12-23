@@ -314,10 +314,20 @@ internal suspend fun saveOrSay(say: (String) -> Unit, change: suspend () -> Unit
     false
 }
 
+private fun openAppSettings(context: Context) {
+    val settings = Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", context.packageName, null))
+    try {
+        context.startActivity(settings)
+    } catch (_: ActivityNotFoundException) {
+        Toast.makeText(context, "Couldn’t open the settings.", Toast.LENGTH_SHORT).show()
+    }
+}
+
 /** All attachment entry points reconcile uncertain admission before offering another send. */
 internal suspend fun HaydnBetaController.sendFileAndCheck(
-    conversationId: String, name: String, mime: String, bytes: ByteArray,
+    drafts: Drafts, conversationId: String, name: String, mime: String, bytes: ByteArray,
 ): String? {
+    val reply = drafts.replyTargetMessageId
     val target = state.value.activeConversation
     if (target?.id != conversationId || target.isReadOnlyArchive || target.trustStatus == BetaTrustStatus.KEY_CHANGED) {
         return "Sending is paused. Open the chat and check its status."
@@ -325,13 +335,15 @@ internal suspend fun HaydnBetaController.sendFileAndCheck(
     if (mime.equals("image/gif", ignoreCase = true) && !hasGifHeader(bytes)) {
         return "That file isn’t a GIF. Choose another GIF."
     }
-    val error = sendFile(conversationId, name, mime, bytes).exceptionOrNull() ?: return null
+    val error = sendFile(conversationId, name, mime, bytes).exceptionOrNull()
     if (error is UncertainAdmissionException) {
         val result = reconcileUncertainSendEvent(conversationId, error.eventIdHex)
-        if (result.getOrNull() == true) return null
-        return "Couldn’t confirm your file was sent. Check the chat before sending it again."
+        if (result.getOrNull() != true) return "Couldn’t confirm your file was sent. Check the chat before sending it again."
+    } else if (error != null) {
+        return sendError(error, "Couldn’t send your file. Check your connection and try again.")
     }
-    return sendError(error, "Couldn’t send your file. Check your connection and try again.")
+    drafts.endReply(reply)
+    return null
 }
 
 private enum class BetaScreen {
@@ -835,12 +847,31 @@ private fun HaydnBetaApp(
         }
     }
 
+    var microphoneRefused by rememberSaveable { mutableStateOf(false) }
+    if (microphoneRefused) AlertDialog(
+        onDismissRequest = { microphoneRefused = false },
+        title = { Text("Allow the microphone?") },
+        text = { Text("Haydn needs it to record voice notes. In the phone’s settings for Haydn, open Permissions and allow Microphone.") },
+        confirmButton = {
+            TextButton({
+                microphoneRefused = false
+                openAppSettings(context)
+            }, Modifier.heightIn(min = 48.dp)) { Text("Open settings") }
+        },
+        dismissButton = { TextButton({ microphoneRefused = false }, Modifier.heightIn(min = 48.dp)) { Text("Cancel") } },
+    )
     val micPermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission(),
     ) { granted ->
         // Audit H-08: only start recording if user is still on the exact pinned Thread screen!
         if (granted && screen == BetaScreen.Thread && pendingVoiceConvoId != null && pendingVoiceConvoId == state.activeConversation?.id) {
             voiceRecorder.startRecording()
+        }
+        // Android doesn't ask again after the second refusal, and then only the settings help.
+        if (!granted) {
+            if (activity.shouldShowRequestPermissionRationale(Manifest.permission.RECORD_AUDIO)) {
+                Toast.makeText(context, "Allow microphone access to record voice notes.", Toast.LENGTH_LONG).show()
+            } else microphoneRefused = true
         }
         pendingVoiceConvoId = null
     }
@@ -1103,7 +1134,7 @@ private fun HaydnBetaApp(
         // Enter the cleanup block before leaving the app can cancel it.
         activity.drafts.viewModelScope.launch(start = CoroutineStart.UNDISPATCHED) {
             try {
-                controller.sendFileAndCheck(file.conversationId, file.fileName, file.mimeType, file.bytes)
+                controller.sendFileAndCheck(activity.drafts, file.conversationId, file.fileName, file.mimeType, file.bytes)
                     ?.let { Toast.makeText(context.applicationContext, it, Toast.LENGTH_LONG).show() }
             } finally {
                 file.bytes.fill(0)
@@ -1656,7 +1687,7 @@ private fun HaydnBetaApp(
                                     if (chatId == null || draft == null) return@HaydnThreadScreen
                                     val reply = replyTargetMessageId
                                     fun sent() {
-                                        if (replyTargetMessageId == reply) replyTargetMessageId = null
+                                        activity.drafts.endReply(reply)
                                         clearDraft()
                                     }
                                     fun say(text: String) = Toast.makeText(context.applicationContext, text, Toast.LENGTH_LONG).show()
@@ -1787,7 +1818,9 @@ private fun HaydnBetaApp(
                                             if (voiceNote.sending) return@VoiceRecorderBar
                                             val targetId = state.activeConversationId ?: return@VoiceRecorderBar
                                             val recId = voiceDraft.recordingId
+                                            val reply = replyTargetMessageId
                                             fun sent() {
+                                                activity.drafts.endReply(reply)
                                                 if (voiceRecorder.state.value.recordingId == recId) voiceRecorder.discard()
                                             }
                                             fun say(text: String) = Toast.makeText(context.applicationContext, text, Toast.LENGTH_LONG).show()
@@ -1996,7 +2029,7 @@ private fun HaydnBetaApp(
 
         if (showGifPicker && attachmentThreadId != null && pendingAttachmentConvoId == attachmentThreadId) {
             GifPickerSheet(
-                controller, attachmentThreadId, favoriteGifs = state.favoriteGifs, sendScope = activity.drafts.viewModelScope,
+                controller, attachmentThreadId, favoriteGifs = state.favoriteGifs, drafts = activity.drafts,
                 onPickLocal = { launchPicker { filePickerLauncher.launch("image/gif") } },
                 onDismiss = ::dismissAttachmentSheet,
             )

@@ -112,6 +112,7 @@ is "$(seen fi) $(seen pl)" "1 1" "the first release"
 grep -q "haydn.versionCode=1 " "$work/fi/haydn-1.apk" || fail "the app has another number"
 unzip -p "$work/fi/haydn-1.apk" arguments | grep -q "haydn.releaseServers=https://fi.example,https://spare.example " || fail "the app has other spare servers"
 is "$(announced fi servers)" "['https://fi.example', 'https://spare.example']" "the spare servers"
+is "$(announced fi sha256)" "$(openssl dgst -sha256 -r "$work/fi/haydn-1.apk" | cut -d' ' -f1)" "the checksum"
 
 : > "$work/refuse"
 ! release || fail "released with a list that the app refuses"
@@ -180,6 +181,8 @@ build_libraries c0ffee
 unset HAYDN_ALLOW_CHANGES
 with "SERVERS=http://fi.example"
 refused "with a spare server without encryption" "isn't with https"
+with "SERVERS=https://fi.example,https://spare.example/haydn/"
+refused "with a path behind a spare server" "without what follows it: https://spare.example/haydn"
 with "RELEASE_KEY=$work/anna"
 refused "with another release key" "isn't the key of the last release"
 with "LIST_KEYS='$work/anna.pub $work/anna.pub $work/anna.pub'"
@@ -196,7 +199,7 @@ refused "with another list of the same number" "has number 1, and the one of the
 list_number=2 list_of https://de.example anna ben
 cp "$work/out/servers.json" "$work/published-list"
 cp "$work/servers.json" "$work/out/servers.json"
-list_of https://fi.example anna ben
+list_number=1 list_of https://fi.example anna ben
 refused "with an older list" "has number 1, and the one of the last release has 2"
 cp "$work/published-list" "$work/out/servers.json"
 for what in other-signer:KEYSTORE debuggable:"test build"; do

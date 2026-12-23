@@ -10,9 +10,9 @@ package chat.haydn.shared
  *   follows EOI (the video of a motion photo, the second picture of an Ultra HDR photo) is left out.
  * - **PNG:** **allowlists ONLY** safe standard rendering chunks (`IHDR`, `PLTE`, `IDAT`, `IEND`,
  *   `tRNS`, `gAMA`, `cHRM`, `sRGB`, `sBIT`, `bKGD`, `pHYs`, `acTL`, `fcTL`, `fdAT`), stripping
- *   `eXIf`, `tEXt`, `zTXt`, `iTXt`, `tIME`, `iCCP`, and all private ancillary chunks.
+ *   `eXIf` (but for the rotation, written anew), `tEXt`, `zTXt`, `iTXt`, `tIME`, `iCCP`, and all private ancillary chunks.
  * - **WebP (RIFF):** **allowlists ONLY** rendering chunks (`VP8 `, `VP8L`, `VP8X`, `ALPH`, `ANIM`, `ANMF`),
- *   clears the `EXIF` (`0x08`), `XMP` (`0x04`), and `ICCP` (`0x20`) feature bits in `VP8X` payload byte 0,
+ *   keeps only the rotation of the EXIF data, written anew, clears the `EXIF` (`0x08`, without a rotation), `XMP` (`0x04`), and `ICCP` (`0x20`) feature bits in `VP8X` payload byte 0,
  *   and updates the RIFF container length header cleanly.
  * - **GIF (`GIF87a` / `GIF89a`):** preserves header, logical screen descriptor, global/local color tables,
  *   image blocks (`0x2C`), graphic control extensions (`0xF9`), and looping extensions (`NETSCAPE2.0` /
@@ -275,10 +275,26 @@ object ExifStripper {
     ).map { it.toByte() }.toByteArray()
     private const val ROTATION_AT = 29
 
-    /** 1 to 8, or 0 if [bytes] from [start] to [end] is no EXIF with a rotation. */
-    private fun exifRotation(bytes: ByteArray, start: Int, end: Int): Int {
-        if (end - start < 14 || bytes.copyOfRange(start, start + 6).decodeToString() != "Exif\u0000\u0000") return 0
-        val tiff = start + 6
+    /** The same for PNG and WebP, which have it without the first ten bytes. Null if [rotation] turns nothing. */
+    private fun rotationOnly(rotation: Int): ByteArray? =
+        if (rotation !in 2..8) null else ROTATION_SEGMENT.copyOfRange(10, ROTATION_SEGMENT.size).also { it[ROTATION_AT - 10] = rotation.toByte() }
+
+    private fun crc32(bytes: ByteArray): Int {
+        var crc = -1
+        for (byte in bytes) {
+            crc = crc xor (byte.toInt() and 0xff)
+            repeat(8) { crc = (crc ushr 1) xor (if (crc and 1 == 1) 0xEDB88320.toInt() else 0) }
+        }
+        return crc.inv()
+    }
+
+    private fun bigEndian(number: Int) = ByteArray(4) { (number ushr (24 - 8 * it)).toByte() }
+
+    /** 1 to 8, or 0 if [bytes] from [start] to [end] is no EXIF with a rotation. JPEG always has a word before it, others sometimes. */
+    private fun exifRotation(bytes: ByteArray, start: Int, end: Int, word: Boolean = true): Int {
+        val hasWord = end - start >= 6 && bytes.copyOfRange(start, start + 6).decodeToString() == "Exif\u0000\u0000"
+        val tiff = if (hasWord) start + 6 else start
+        if (word && !hasWord || end - tiff < 8) return 0
         val big = when (bytes[tiff].toInt() to bytes[tiff + 1].toInt()) {
             'M'.code to 'M'.code -> true
             'I'.code to 'I'.code -> false
@@ -301,9 +317,10 @@ object ExifStripper {
     }
 
     private fun stripPng(bytes: ByteArray): ByteArray {
-        val out = ByteArray(bytes.size)
+        val out = ByteArray(bytes.size + ROTATION_SEGMENT.size)
         bytes.copyInto(out, 0, 0, 8)
         var outLen = 8
+        var rotationDone = false
         var i = 8
         var chunkIndex = 0
         var sawIend = false
@@ -344,6 +361,14 @@ object ExifStripper {
             if (type in SAFE_PNG_CHUNKS) {
                 bytes.copyInto(out, outLen, i, i + totalChunk)
                 outLen += totalChunk
+            } else if (type == "eXIf" && !rotationDone) {
+                rotationOnly(exifRotation(bytes, i + 8, i + 8 + len, word = false))?.let { rotation ->
+                    val named = "eXIf".encodeToByteArray() + rotation
+                    val chunk = bigEndian(rotation.size) + named + bigEndian(crc32(named))
+                    chunk.copyInto(out, outLen)
+                    outLen += chunk.size
+                    rotationDone = true
+                }
             }
             i += totalChunk
             chunkIndex++
@@ -368,9 +393,11 @@ object ExifStripper {
         if (declaredRiffSize < 4 || declaredRiffSize.toLong() + 8L != bytes.size.toLong()) {
             throw IllegalArgumentException("Malformed WebP RIFF container length. Refusing unstripped image.")
         }
-        val out = ByteArray(bytes.size)
+        val out = ByteArray(bytes.size + ROTATION_SEGMENT.size)
         bytes.copyInto(out, 0, 0, 12)
         var outLen = 12
+        // Where VP8X says what is in the file. Without it there is no EXIF.
+        var features = -1
         var i = 12
         while (i < bytes.size) {
             if (i + 8 > bytes.size) {
@@ -439,10 +466,18 @@ object ExifStripper {
                         }
                         // Clear ICCP (bit 5 = 0x20), EXIF (bit 3 = 0x08), XMP (bit 2 = 0x04)
                         out[chunkStart + 8] = (out[chunkStart + 8].toInt() and 0x2C.inv()).toByte()
+                        features = chunkStart + 8
                     } else if (fourCc == "ANIM" && len != 6) {
                         throw IllegalArgumentException("Malformed WebP ANIM chunk. Refusing unstripped image.")
                     }
                     outLen += totalChunk
+                }
+            } else if (fourCc == "EXIF" && features > 0 && out[features].toInt() and 0x08 == 0) {
+                rotationOnly(exifRotation(bytes, i + 8, i + 8 + len, word = false))?.let { rotation ->
+                    out[features] = (out[features].toInt() or 0x08).toByte()
+                    val chunk = "EXIF".encodeToByteArray() + bigEndian(rotation.size).reversedArray() + rotation
+                    chunk.copyInto(out, outLen)
+                    outLen += chunk.size
                 }
             }
             i += totalChunk

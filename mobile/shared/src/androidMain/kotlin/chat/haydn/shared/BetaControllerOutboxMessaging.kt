@@ -1044,8 +1044,7 @@ internal suspend fun AndroidHaydnBetaController.pollConversationMessages(meta: C
                 }
             }
             is EventKind.DisappearingTimer -> {
-                mutableMsgs.add(timerNotice(decoded.eventIdHex, peerName, k.seconds, minOf(safeTs, nowMs)))
-                timed = timed.withTimer(decoded)
+                timed = timed.withTimer(decoded) { mutableMsgs.add(timerNotice(decoded.eventIdHex, peerName, k.seconds, minOf(safeTs, nowMs))) }
             }
             is EventKind.Unknown -> if (decoded.important) addNotice(updateNeededNotice(decoded.eventIdHex, peerName, safeTs))
             is EventKind.ChatServers -> servers = servers.withServersFrom(k, testBuild, ::mayContact)
@@ -1166,7 +1165,7 @@ internal class LateSaves(private val longestMs: Long = 2_000L) {
     fun saved() { sinceMs = null }
 }
 
-private fun AndroidHaydnBetaController.keepOutcome(next: PersistedBetaBundle, savedLater: Boolean) {
+internal fun AndroidHaydnBetaController.keepOutcome(next: PersistedBetaBundle, savedLater: Boolean) {
     if (next == bundle) return
     if (!savedLater || !lateSaves.mayWait(SystemClock.elapsedRealtime())) return commitBundle(next)
     bundle = next

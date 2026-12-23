@@ -20,6 +20,13 @@ class DisappearingMessagesTest {
             assertFailsWith<IllegalArgumentException> { event.copy(kind = EventKind.DisappearingTimer(bad)).encode() }
         }
         assertEquals(listOf("Off", "1 hour", "1 day", "7 days"), DisappearingMessages.OPTIONS.map(DisappearingMessages::label))
+        // Set by another app.
+        assertEquals(
+            listOf("1 minute 30 seconds", "1 minute 59 seconds", "1 hour 1 second", "2 minutes"),
+            listOf(90, 119, 3_601, 120).map(DisappearingMessages::label),
+        )
+        assertEquals(listOf(0, 90, 3_600, 86_400, 604_800), DisappearingMessages.choices(90))
+        assertEquals(DisappearingMessages.OPTIONS, DisappearingMessages.choices(3_600))
     }
 
     @Test

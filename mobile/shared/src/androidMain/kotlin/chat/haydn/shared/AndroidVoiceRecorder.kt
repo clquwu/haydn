@@ -6,11 +6,13 @@ import android.media.MediaRecorder
 import android.os.Build
 import android.os.SystemClock
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.concurrent.Executor
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
@@ -23,7 +25,7 @@ import java.util.concurrent.atomic.AtomicReference
  * - Releases `MediaRecorder` in every startup error path.
  * - Handles `MEDIA_RECORDER_INFO_MAX_DURATION_REACHED` and `MAX_FILESIZE_REACHED` cleanly into Review.
  * - Discards draft on `stop()` failure instead of entering Review with corrupt media.
- * - Exposes non-destructive [readFinalizedBytes] so caller discards draft ONLY after durable enqueue!
+ * - Exposes non-destructive [readFinalizedBytesAsync] so caller discards draft ONLY after durable enqueue!
  */
 data class VoiceDraftState(
     val recordingId: Long = 0L,
@@ -43,7 +45,8 @@ internal fun recordedMs(before: Int, startedAtMs: Long, nowMs: Long): Int =
 
 private val emptied = AtomicBoolean()
 
-class AndroidVoiceRecorder(context: Context) {
+/** Starting, stopping and playing can take long, so all of it happens on [worker], one after the other in the order it was asked for. */
+class AndroidVoiceRecorder(context: Context, private val worker: Executor) {
     private val appContext = context.applicationContext
     private val draftDir = File(appContext.noBackupFilesDir, "haydn-voice-drafts").apply {
         mkdirs()
@@ -63,9 +66,11 @@ class AndroidVoiceRecorder(context: Context) {
     private val _state = MutableStateFlow(VoiceDraftState())
     val state: StateFlow<VoiceDraftState> = _state.asStateFlow()
 
+    private fun inOrder(action: () -> Unit) = worker.execute { synchronized(stateLock, action) }
+
     fun startRecording() {
-        synchronized(stateLock) {
-            if (_state.value.phase != VoiceDraftState.Phase.IDLE) return
+        inOrder {
+            if (_state.value.phase != VoiceDraftState.Phase.IDLE) return@inOrder
             var outFile: File? = null
             var mr: MediaRecorder? = null
             try {
@@ -84,15 +89,16 @@ class AndroidVoiceRecorder(context: Context) {
                 // Audit H-08 & R3-L03: enforce hard capture size (7 MiB) and duration (30 min) ceilings!
                 mr.setMaxFileSize(7L * 1024 * 1024)
                 mr.setMaxDuration(MAX_VOICE_NOTE_MS)
-                mr.setOnInfoListener { _, what, _ ->
+                mr.setOnInfoListener { full, what, _ ->
                     if (what == MediaRecorder.MEDIA_RECORDER_INFO_MAX_DURATION_REACHED ||
                         what == MediaRecorder.MEDIA_RECORDER_INFO_MAX_FILESIZE_REACHED
                     ) {
-                        stopForReview()
+                        inOrder { if (recorder === full) stopForReviewUnlocked() }
                     }
                 }
-                mr.setOnErrorListener { _, _, _ ->
-                    synchronized(stateLock) {
+                mr.setOnErrorListener { broken, _, _ ->
+                    inOrder {
+                        if (recorder !== broken) return@inOrder
                         // What was recorded until then can often still be saved.
                         stopForReviewUnlocked()
                         if (_state.value.phase == VoiceDraftState.Phase.REVIEW) {
@@ -124,10 +130,10 @@ class AndroidVoiceRecorder(context: Context) {
     }
 
     fun sampleAmplitudeTick() {
-        synchronized(stateLock) {
-            val mr = recorder ?: return
+        inOrder {
+            val mr = recorder ?: return@inOrder
             val cur = _state.value
-            if (cur.phase != VoiceDraftState.Phase.RECORDING) return
+            if (cur.phase != VoiceDraftState.Phase.RECORDING) return@inOrder
             val amp = try {
                 (mr.maxAmplitude / 328).coerceIn(5, 100)
             } catch (_: Throwable) {
@@ -140,9 +146,9 @@ class AndroidVoiceRecorder(context: Context) {
     }
 
     fun pauseRecording() {
-        synchronized(stateLock) {
-            val mr = recorder ?: return
-            if (_state.value.phase != VoiceDraftState.Phase.RECORDING) return
+        inOrder {
+            val mr = recorder ?: return@inOrder
+            if (_state.value.phase != VoiceDraftState.Phase.RECORDING) return@inOrder
             try {
                 mr.pause()
                 accumulatedMs = recordedMs(accumulatedMs, startedAtMs, SystemClock.elapsedRealtime())
@@ -157,9 +163,9 @@ class AndroidVoiceRecorder(context: Context) {
     }
 
     fun resumeRecording() {
-        synchronized(stateLock) {
-            val mr = recorder ?: return
-            if (_state.value.phase != VoiceDraftState.Phase.PAUSED) return
+        inOrder {
+            val mr = recorder ?: return@inOrder
+            if (_state.value.phase != VoiceDraftState.Phase.PAUSED) return@inOrder
             try {
                 mr.resume()
                 startedAtMs = SystemClock.elapsedRealtime()
@@ -170,11 +176,10 @@ class AndroidVoiceRecorder(context: Context) {
         }
     }
 
-    fun stopForReview() {
-        synchronized(stateLock) {
-            stopForReviewUnlocked()
-        }
-    }
+    fun stopForReview() = inOrder { stopForReviewUnlocked() }
+
+    /** Forgets why the last try failed. */
+    fun clearError() = inOrder { if (_state.value.phase == VoiceDraftState.Phase.IDLE) _state.value = VoiceDraftState() }
 
     private fun stopForReviewUnlocked() {
         val mr = recorder ?: return
@@ -208,23 +213,23 @@ class AndroidVoiceRecorder(context: Context) {
     }
 
     /** Stops playing the draft, which stays. It never starts, also when the end was reached a moment ago. */
-    fun stopReview() = synchronized(stateLock) { stopPlayback() }
+    fun stopReview() = inOrder { stopPlayback() }
 
     fun toggleReviewPlayback() {
-        synchronized(stateLock) {
-            val file = activeFile ?: return
-            if (!file.exists()) return
+        inOrder {
+            val file = activeFile ?: return@inOrder
+            if (!file.exists()) return@inOrder
             var createdMp: MediaPlayer? = null
             try {
                 val currentPlayer = player
                 if (currentPlayer != null && _state.value.isPlayingReview) {
                     currentPlayer.pause()
                     _state.value = _state.value.copy(isPlayingReview = false)
-                    return
+                    return@inOrder
                 }
                 val mp = currentPlayer ?: MediaPlayer().also { createdMp = it }.apply {
                     setDataSource(file.absolutePath)
-                    setOnCompletionListener { done -> synchronized(stateLock) { if (player === done) stopPlayback() } }
+                    setOnCompletionListener { done -> inOrder { if (player === done) stopPlayback() } }
                     prepare()
                 }
                 // Audit Codex R11-L04: start() BEFORE assigning `player`, and keep `isPlaying`/`pause()` inside try/catch!
@@ -245,31 +250,12 @@ class AndroidVoiceRecorder(context: Context) {
     }
 
     /**
-     * Audit R4-M15: finalize & read audio bytes WITHOUT deleting the draft yet — caller MUST invoke
-     * [discard] ONLY after `controller.sendVoiceNote(...)` returns success (or user cancels)!
-     */
-    fun readFinalizedBytes(): Triple<ByteArray, Int, List<Int>>? = synchronized(stateLock) {
-        if (_state.value.phase == VoiceDraftState.Phase.RECORDING ||
-            _state.value.phase == VoiceDraftState.Phase.PAUSED
-        ) {
-            stopForReviewUnlocked()
-        }
-        stopPlayback()
-        val file = activeFile ?: return null
-        if (!file.exists() || file.length() <= 0L || file.length() > 7L * 1024 * 1024) return null
-        val bytes = file.readBytes()
-        val duration = _state.value.elapsedMs.coerceAtLeast(500)
-        val wave = _state.value.waveform.ifEmpty { listOf(20, 40, 65, 50, 30, 55, 35, 25) }
-        Triple(bytes, duration, wave)
-    }
-
-    /**
      * Audit R4-M15 / R7-M21 / R8-M16 / Codex R9-L03: serialize finalization vs discard under [stateLock],
      * read bytes defensively on [Dispatchers.IO], recheck [expectedRecordingId] AFTER suspension, and
      * zeroize unconsumed buffers on cancellation or discard!
      */
     suspend fun readFinalizedBytesAsync(expectedRecordingId: Long): Triple<ByteArray, Int, List<Int>>? {
-        val snapshot = synchronized(stateLock) {
+        val snapshot = withContext(worker.asCoroutineDispatcher()) { synchronized(stateLock) {
             if (expectedRecordingId <= 0L || activeRecordingId != expectedRecordingId) return@synchronized null
             if (_state.value.phase == VoiceDraftState.Phase.RECORDING ||
                 _state.value.phase == VoiceDraftState.Phase.PAUSED
@@ -283,7 +269,7 @@ class AndroidVoiceRecorder(context: Context) {
             val duration = _state.value.elapsedMs.coerceAtLeast(500)
             val wave = _state.value.waveform.ifEmpty { listOf(20, 40, 65, 50, 30, 55, 35, 25) }
             Triple(file, duration, wave)
-        } ?: return null
+        } } ?: return null
 
         // Audit Codex R10-L01: hold buffer ownership in an AtomicReference BEFORE crossing dispatcher boundary
         // so cancellation between IO read completion and caller resumption ALWAYS zeroizes unconsumed bytes!
@@ -319,15 +305,7 @@ class AndroidVoiceRecorder(context: Context) {
         }
     }
 
-    /** Legacy helper retained for callers that consume immediately. */
-    fun consumeRecordedBytes(): Triple<ByteArray, Int, List<Int>>? =
-        readFinalizedBytes()?.also { discard() }
-
-    fun discard() {
-        synchronized(stateLock) {
-            discardUnlocked()
-        }
-    }
+    fun discard() = inOrder { discardUnlocked() }
 
     private fun discardUnlocked() {
         stopPlayback()

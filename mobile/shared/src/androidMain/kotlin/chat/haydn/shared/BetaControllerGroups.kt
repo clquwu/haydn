@@ -275,7 +275,10 @@ internal fun PersistedBetaBundle.withHeldGroupsThatFit(): PersistedBetaBundle = 
     }
 }
 
-/** Process an authenticated incoming `EventKind.GroupSync` received over a verified 1:1 Coppice PQ channel. */
+/**
+ * Process an authenticated incoming `EventKind.GroupSync` received over a verified 1:1 Coppice PQ channel. The caller has to
+ * save afterwards: a page can bring many messages, and writing everything after each takes long.
+ */
 internal suspend fun AndroidHaydnBetaController.handleIncomingGroupSync(
     senderAccountIdHex: String,
     senderDisplayName: String,
@@ -343,7 +346,10 @@ internal suspend fun AndroidHaydnBetaController.handleIncomingGroupSync(
             val known by lazy { GroupMessages(group, meAcct, hydratedOlderMessages[gid].orEmpty() + groupConvo.messages) }
             /** Null if this message is here already. */
             fun newId() = known.newId(innerEvent.eventIdHex, senderAccountIdHex)
-            fun show(message: BetaMessage) = addIncomingMessage(gid, message.copy(senderAccount = senderAccountIdHex), alongside)
+            // If the app ends before the caller saves, the disk doesn't know that this was read either, so it is read again.
+            fun keep(next: PersistedBetaBundle) = keepOutcome(alongside(next), savedLater = true)
+            fun show(message: BetaMessage) =
+                keep(bundle.withIncomingMessage(gid, message.copy(senderAccount = senderAccountIdHex), open = foregroundThreadConversationId == gid))
 
             when (val k = innerEvent.kind) {
                 is EventKind.Text -> {
@@ -370,19 +376,14 @@ internal suspend fun AndroidHaydnBetaController.handleIncomingGroupSync(
                 is EventKind.DisappearingTimer -> {
                     val messageId = newId() ?: return
                     val notice = timerNotice(messageId, senderLabel, k.seconds, minOf(safeTs, nowMs)).copy(senderAccount = senderAccountIdHex)
-                    commitBundle(
-                        bundle.copy(
-                            appState = bundle.appState.copy(
-                                conversations = bundle.appState.conversations.map { c ->
-                                    if (c.id == gid) c.withTimer(innerEvent).copy(messages = c.messages + notice) else c
-                                },
-                            ),
-                        ).let(alongside),
-                    )
+                    groupConvo.withTimer(innerEvent) { timed ->
+                        val chat = timed.copy(messages = timed.messages + notice)
+                        keep(bundle.copy(appState = bundle.appState.copy(conversations = bundle.appState.conversations.map { if (it.id == gid) chat else it })))
+                    }
                 }
                 is EventKind.Reaction -> {
                     val target = known.meant(k.targetIdHex, k.targetSender) ?: return
-                    commitBundle(bundle.withReaction(gid, target, senderAccountIdHex, k.emoji, hydratedOlderMessages))
+                    keep(bundle.withReaction(gid, target, senderAccountIdHex, k.emoji, hydratedOlderMessages))
                 }
                 is EventKind.VoiceNote -> {
                     val messageId = newId() ?: return

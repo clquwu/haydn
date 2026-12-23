@@ -35,4 +35,28 @@ class ErasureTest {
         }
         folder.deleteRecursively()
     }
+
+    @Test
+    fun aFileThatStaysKeepsThePhoneUnerased() {
+        val chats = File(folder, "chats").apply { File(this, "stuck").mkdirs() }
+        val stuck = File(chats, "stuck")
+        File(stuck, "messages").writeText("old")
+        File(chats, "keys").writeText("old")
+        File(chats, "update").writeText("new")
+        fun erase() = Erasure(marker).run { if (!chats.deleteInside { it != "update" }) throw IOException("left") }
+        stuck.setWritable(false)
+        assertFailsWith<IOException> { erase() }
+        assertTrue(Erasure(marker).unfinished)
+        assertFalse(File(chats, "keys").exists(), "the rest is gone all the same")
+        stuck.setWritable(true)
+        // Nobody can say that a folder is empty which can't be read.
+        chats.setReadable(false)
+        assertFailsWith<IOException> { erase() }
+        chats.setReadable(true)
+        erase()
+        assertFalse(Erasure(marker).unfinished)
+        assertEquals(listOf("update"), chats.list()!!.toList())
+        assertTrue(File(folder, "never-there").deleteInside())
+        folder.deleteRecursively()
+    }
 }

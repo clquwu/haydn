@@ -309,7 +309,7 @@ internal fun MessageBackupRow(state: HaydnAppState, controller: HaydnBetaControl
                 // A server that is away for a few hours is nothing to worry about.
                 if (state.messageBackupFailsSinceMs > 0L && System.currentTimeMillis() - state.messageBackupFailsSinceMs > 24 * 3_600_000L) {
                     val date = DateFormat.getDateInstance(DateFormat.MEDIUM).format(Date(state.messageBackupFailsSinceMs))
-                    SheetHint("Your messages haven’t been backed up since $date, because no server took them. Haydn keeps trying.")
+                    SheetHint("Your messages haven’t been backed up since $date. Haydn keeps trying.")
                 }
                 if (state.messageBackupKeepsSinceMs > 0L) {
                     val date = DateFormat.getDateInstance(DateFormat.MEDIUM).format(Date(state.messageBackupKeepsSinceMs))

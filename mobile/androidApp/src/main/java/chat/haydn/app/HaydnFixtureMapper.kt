@@ -49,7 +49,8 @@ object HaydnFixtureMapper {
         return Thread(
             messages = mapMessagesWithRuns(visible, hidden.map { it.eventIdHex }.toSet()),
             messageAfterGap = visible.firstAfterGap(chat?.olderUpToMs) { it.createdAtMs }?.eventIdHex,
-            hasPreEnrollmentPlaintextIntro = visible.any { it.isPreEnrollmentPlaintextIntro },
+            // Chats from before the app kept it only have the message.
+            hasPreEnrollmentPlaintextIntro = chat?.firstHelloWasReadable == true || visible.any { it.isPreEnrollmentPlaintextIntro },
         )
     }
 

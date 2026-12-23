@@ -770,6 +770,33 @@ class HaydnSharedTest {
     }
 
     @Test
+    fun picturesOfOtherKindsKeepTheirRotationToo() {
+        fun exif(rotation: Int) = "49492a0008000000020012010300010000000${rotation}0000000f0102000400000047505321000000000000"
+        val turned = "4d4d002a0000000800010112000300000001000600000000" + "0000"
+        val png = "89504e470d0a1a0a"
+        val header = "0000000d49484452" + "00".repeat(17)
+        val end = "0000000049454e44ae426082"
+        fun exifChunk(tiff: String, crc: String = "00000000") = (tiff.length / 2).toString(16).padStart(8, '0') + "65584966" + tiff + crc
+        fun clean(hex: String) = ExifStripper.stripImageMetadata(hex.hexToByteArray()).toHexLower()
+        val cleanPng = png + header + exifChunk(turned, "d6674b69") + end
+        val word = "457869660000"
+        for (tiff in listOf(exif(6), word + exif(6))) assertEquals(cleanPng, clean(png + header + exifChunk(tiff) + end))
+        assertEquals(cleanPng, clean(cleanPng), "cleaning it again changes nothing")
+        for (rotation in listOf(1, 9)) assertEquals(png + header + end, clean(png + header + exifChunk(exif(rotation)) + end))
+
+        fun little(number: Int) = listOf(number, number shr 8, number shr 16, number shr 24).joinToString("") { (it and 255).toString(16).padStart(2, '0') }
+        fun webp(vararg chunks: String) = chunks.joinToString("").let { "52494646" + little(it.length / 2 + 4) + "57454250" + it }
+        fun chunk(name: String, data: String) = name.encodeToByteArray().toHexLower() + little(data.length / 2) + data
+        fun features(flags: String) = chunk("VP8X", flags + "00".repeat(9))
+        val image = chunk("VP8L", "2f010203")
+        for (tiff in listOf(exif(6), word + exif(6))) {
+            assertEquals(webp(features("18"), image, chunk("EXIF", turned)), clean(webp(features("3c"), image, chunk("EXIF", tiff), chunk("XMP ", "3c78"))))
+        }
+        assertEquals(webp(features("10"), image), clean(webp(features("18"), image, chunk("EXIF", exif(1)))))
+        assertEquals(webp(image), clean(webp(image, chunk("EXIF", exif(6)))))
+    }
+
+    @Test
     fun round5SecurityGuardsEnforceStrictImageAllowlistCallConnectingAndEventValidation() {
         // 1. Codex R5-M12: JPEG strict positive marker allowlist strips unknown/non-standard markers (e.g. 0xFF 0xF0)
         val jpegUnknownMarker = byteArrayOf(
@@ -910,6 +937,8 @@ class HaydnSharedTest {
         assertEquals(IceTransportMode.DIRECT_WITH_TURN_FALLBACK, smNoTurn.state.iceMode)
         val failedClosed = smNoTurn.onRemoteAnswerConnecting(cid1, peerRequestsRelayOnly = true)
         assertEquals(CallPhase.ENDED, failedClosed.phase)
+        val end = HaydnEvent(eventIdHex = "aa".repeat(16), createdAtMs = 1000L, kind = EventKind.CallEnd(cid1, failedClosed.endReason!!))
+        assertEquals(end, HaydnEvent.decode(end.encode()), "the other phone is told")
 
         val smWithTurn = CallStateMachine()
         val cid2 = "a2".repeat(16)

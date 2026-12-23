@@ -181,6 +181,55 @@ class SpaceCopiesTest {
     }
 
     @Test
+    fun aMemberStaysOnTheBackupHubUntilTheMainOneHasItsPosts() = runBlocking {
+        val now = 1_000_000_000_000L
+        fun post(id: String, by: String, seq: Long, body: String = id) =
+            SpaceMessageInfo(seq, "s", "general", id, by, by, createdAtMs = now - 1_000 + seq, body = body, privacyTier = SpaceChannelPrivacyTier.MEMBERS_ONLY)
+        class Posts(vararg posts: SpaceMessageInfo) {
+            val posts = java.util.concurrent.CopyOnWriteArrayList(posts.toList())
+            var closed = false
+            val url = localServer().onRequest { socket, head, body ->
+                when {
+                    closed -> socket.reply("403 Forbidden")
+                    "/digests" in head -> socket.reply("200 OK", Json.encodeToString(listOf(SpaceDigestInfo("s", "general", 9, 9, latestAtMs = now))).toByteArray())
+                    head.startsWith("GET") -> socket.reply("200 OK", Json.encodeToString(SpaceEventsPage(this.posts.toList(), latestSeq = 9)).toByteArray())
+                    else -> {
+                        val sent = parsed(body)
+                        val new = post(sent.getValue("client_event_id").jsonPrimitive.content, "bob", 9, sent.getValue("body").jsonPrimitive.content)
+                        this.posts += new
+                        socket.reply("200 OK", Json.encodeToString(new).toByteArray())
+                    }
+                }
+            }.also { servers += it }.url
+        }
+        val before = post("before", "me", 1)
+        val main = Posts(before)
+        val backup = Posts(before, post("bobs", "bob", 2, "Mine"), post("hers", "ann", 3), post("gone", "ann", 4).copy(deleted = true))
+        val client = HttpSpaceClient(tokensByHub = ConcurrentHashMap(listOf(main, backup).associate { "${it.url}|bob" to ("token" to Long.MAX_VALUE) }))
+        val channels = listOf(SpaceChannelInfo("general", "General", privacyTier = SpaceChannelPrivacyTier.MEMBERS_ONLY))
+        val away = BetaSpace(space.copy(channels = channels, activeHubs = listOf(main.url, backup.url)), activeHubUrl = backup.url)
+        suspend fun mayGoBack() = client.bringPostsTo(main.url, away, "bob", now)
+
+        // Nobody has brought Ann's post yet. Bob's own one goes there from his phone, once.
+        assertFalse(mayGoBack())
+        assertFalse(mayGoBack())
+        assertEquals(listOf("before" to "before", "bobs" to "Mine"), main.posts.map { it.eventId to it.body })
+        main.posts += post("hers", "ann", 10)
+        assertTrue(mayGoBack())
+
+        // A post from before the newest page of the main hub is there, just further back.
+        main.posts.clear()
+        main.posts += post("later", "ann", 500)
+        assertTrue(mayGoBack())
+
+        // Nothing to wait for in a channel that this account can't read there any more.
+        main.posts.clear()
+        assertFalse(mayGoBack())
+        main.closed = true
+        assertTrue(mayGoBack())
+    }
+
+    @Test
     fun aHubWithADamagedChannelDoesNotCountAsUpToDate() = runBlocking {
         val hour = SpaceCopy.OVERLAP_MS
         val (main, backup) = Hub("a" to 9 * hour) to Hub("b" to 9 * hour)

@@ -185,6 +185,13 @@ class GroupAndCallTest {
     }
 
     @Test
+    fun aReadableFirstHelloIsStillToldWhenItIsInAnOlderPage() {
+        fun notice(chat: BetaConversation) = HaydnFixtureMapper.toFixture(state.copy(conversations = listOf(chat))).hasPreEnrollmentPlaintextIntro
+        assertFalse(notice(dm))
+        assertTrue(notice(dm.copy(firstHelloWasReadable = true, hasOlderMessages = true)))
+    }
+
+    @Test
     fun aGapInTheThreadIsWhereMessagesAreNotLoadedYet() {
         fun gap(upToMs: Long?) = HaydnFixtureMapper.toFixture(state.copy(conversations = listOf(dm.copy(
             hasOlderMessages = true, olderUpToMs = upToMs,

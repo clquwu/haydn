@@ -140,6 +140,19 @@ class DeviceAndNetworkTest {
     }
 
     @Test
+    fun aReplyEndsWithWhateverIsSentFirst() {
+        val drafts = Drafts()
+        drafts.replyTargetMessageId = "one"
+        drafts.endReply("one")
+        assertNull(drafts.replyTargetMessageId)
+        // Chosen while the file was still on its way.
+        drafts.replyTargetMessageId = "two"
+        drafts.endReply(null)
+        drafts.endReply("one")
+        assertEquals("two", drafts.replyTargetMessageId)
+    }
+
+    @Test
     fun draftsStayWithTheirChatUntilItIsGoneOrTheAppLocks() {
         val drafts = Drafts()
         val chat = BetaConversation("one", "one", "Ada", "ada")
@@ -189,10 +202,19 @@ class DeviceAndNetworkTest {
     @Test
     fun aVoiceNoteStaysWithItsChatUntilItIsSentOrDeleted() = runBlocking {
         val folder = Files.createTempDirectory("voice").toFile()
-        val notes = VoiceNotes(object : Application() {
+        val app = object : Application() {
             override fun getApplicationContext() = this
             override fun getNoBackupFilesDir() = folder
-        })
+        }
+        val waiting = ArrayDeque<Runnable>()
+        val late = VoiceNotes(app) { waiting += it }
+        late.inChat("me", "ada").recorder.startRecording()
+        late.pause()
+        assertFalse("the screen doesn't wait for the microphone", late.inChat("me", "ada").exists)
+        while (waiting.isNotEmpty()) waiting.removeFirst().run()
+        assertNotEquals("left while it started", VoiceDraftState.Phase.RECORDING, late.inChat("me", "ada").recorder.state.value.phase)
+
+        val notes = VoiceNotes(app) { it.run() }
         val ada = notes.inChat("me", "ada")
         val bob = notes.inChat("me", "bob")
         fun VoiceNote.record() = recorder.startRecording().also { File(recorder.state.value.filePath!!).writeText("what was said") }

@@ -16,6 +16,15 @@ class RingingIceBufferTest {
     }
 
     @Test
+    fun somebodyWhoNeverConnectsCannotFillTheMemory() {
+        val waiting = mutableMapOf<String, MutableList<Int>>()
+        repeat(1_000) { waiting.addWaitingIce("alice", it) }
+        waiting.addWaitingIce("bob", 1)
+        assertEquals((0 until MAX_WAITING_ICE).toList(), waiting.getValue("alice"))
+        assertEquals(listOf(1), waiting.getValue("bob"))
+    }
+
+    @Test
     fun dropsTheOldestCallAndExtraCandidates() {
         val buffer = RingingIceBuffer<Int>(maxCalls = 2, maxPerCall = 3)
         repeat(5) { buffer.add("first", "alice", it) }

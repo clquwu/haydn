@@ -51,14 +51,7 @@ internal fun AndroidHaydnBetaController.settleRinging() {
     if (next !== bundle) runCatching { commitBundle(next) }
 }
 
-/** Adds something new from someone else to a chat, and saves it together with what [alongside] changes. */
-internal fun AndroidHaydnBetaController.addIncomingMessage(
-    conversationId: String,
-    message: BetaMessage,
-    alongside: (PersistedBetaBundle) -> PersistedBetaBundle = { it },
-) = commitBundle(alongside(bundle.withIncomingMessage(conversationId, message, open = foregroundThreadConversationId == conversationId)))
-
-/** Unless the chat is [open], the message counts as unread and its notification is queued. */
+/** Adds something new from someone else to a chat. Unless the chat is [open], the message counts as unread and its notification is queued. */
 internal fun PersistedBetaBundle.withIncomingMessage(conversationId: String, message: BetaMessage, open: Boolean) = copy(
     unnotifiedIncomingKeys = if (open) unnotifiedIncomingKeys
     else (unnotifiedIncomingKeys + "msg|$conversationId|${message.eventIdHex}").distinct(),

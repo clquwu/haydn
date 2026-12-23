@@ -135,7 +135,7 @@ class AndroidHaydnBetaController(
             },
             onPeerConnected = { callIdHex, _ ->
                 synchronized(callSm) {
-                    _activeCall.value = callSm.markMediaConnected(callIdHex, PlatformCrypto.nowEpochMillis())
+                    _activeCall.value = callSm.markMediaConnected(callIdHex, android.os.SystemClock.elapsedRealtime())
                 }
             },
             onPeerDisconnected = { callIdHex, peerKey, reason ->
@@ -3084,6 +3084,10 @@ class AndroidHaydnBetaController(
         val telling = controllerScope.launch {
             try {
                 serializedTx { tellCallEnded(cur, reason) }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                // The other phone finds out by itself when the connection is gone.
             } finally {
                 _endingCalls.update { it - 1 }
             }

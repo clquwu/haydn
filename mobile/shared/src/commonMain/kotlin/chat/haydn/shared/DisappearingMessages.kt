@@ -7,11 +7,17 @@ object DisappearingMessages {
 
     fun isValidTimer(seconds: Int): Boolean = seconds == 0 || seconds in 60..2_592_000
 
-    fun label(seconds: Int): String = when {
-        seconds <= 0 -> "Off"
-        seconds % 86_400 == 0 -> (seconds / 86_400).let { if (it == 1) "1 day" else "$it days" }
-        seconds % 3_600 == 0 -> (seconds / 3_600).let { if (it == 1) "1 hour" else "$it hours" }
-        else -> (seconds / 60).let { if (it == 1) "1 minute" else "$it minutes" }
+    /** What to choose from. Another app can have set a time that isn't in [OPTIONS]. */
+    fun choices(current: Int): List<Int> = (OPTIONS + current).distinct().sorted()
+
+    fun label(seconds: Int): String {
+        if (seconds <= 0) return "Off"
+        var left = seconds
+        return listOf(86_400 to "day", 3_600 to "hour", 60 to "minute", 1 to "second").mapNotNull { (size, unit) ->
+            val count = left / size
+            left %= size
+            if (count == 0) null else if (count == 1) "1 $unit" else "$count ${unit}s"
+        }.joinToString(" ")
     }
 
     /** The line everyone in the chat sees when the timer changes. */

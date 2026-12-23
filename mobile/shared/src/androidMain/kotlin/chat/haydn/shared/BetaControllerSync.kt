@@ -75,7 +75,10 @@ internal suspend fun AndroidHaydnBetaController.syncNowInternal(): Result<Unit> 
             sync.goOnAfter = null
             if (bundle.appState.meAccountIdHex == sync.accountIdHex) {
                 sync.unread += groupId
+                fun readTo() = bundle.conversationMeta[groupId]?.messageCursor
+                val before = readTo()
                 val finished = syncChat(groupId, sync, after)
+                changeMemory.looked(groupId, finished, broughtSomething = readTo() != before)
                 if (sync.goOnAfter == null) news?.chats?.get(groupId)?.let { mark -> changeMemory.watch.looked(groupId, mark, finished) }
             }
         } while (sync.goOnAfter != null)

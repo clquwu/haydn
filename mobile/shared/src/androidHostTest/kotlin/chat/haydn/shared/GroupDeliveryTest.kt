@@ -109,7 +109,10 @@ class GroupDeliveryTest {
         assertEquals(3_600, mine.disappearingSeconds)
         assertEquals(mine, theirs)
         assertEquals(60, mine.withTimer(timer(60, 6, "01")).disappearingSeconds)
-        assertEquals(mine, mine.withTimer(timer(60, 4, "ff")))
+        val shown = mutableListOf<BetaConversation>()
+        assertEquals(mine, mine.withTimer(timer(60, 4, "ff"), shown::add))
+        assertEquals(emptyList(), shown, "a notice would say that messages disappear after another time")
+        assertEquals(listOf(mine.withTimer(timer(0, 6, "01"), shown::add)), shown)
     }
 
     @Test

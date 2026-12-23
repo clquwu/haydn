@@ -79,6 +79,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import org.webrtc.EglBase
+import android.os.SystemClock
 
 internal val ActiveCallState.hasVideo: Boolean get() = videoEnabled && !isGroupCall
 
@@ -287,7 +288,7 @@ private fun CallStatus(call: ActiveCallState, style: TextStyle) {
     LaunchedEffect(call.phase, call.startedAtMs) {
         val start = call.startedAtMs ?: return@LaunchedEffect
         while (call.phase == CallPhase.ACTIVE) {
-            elapsed = ((System.currentTimeMillis() - start) / 1000L).coerceAtLeast(0L)
+            elapsed = ((SystemClock.elapsedRealtime() - start) / 1000L).coerceAtLeast(0L)
             delay(1000)
         }
     }

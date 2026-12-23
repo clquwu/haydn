@@ -272,6 +272,7 @@ internal class DirectorySync(private val app: DirectoryPhone, private val dirKey
                     app.bundle.copy(
                         directoryOn = app.bundle.directoryOn.filterKeys { it in own } + (server to newHash),
                         directoryRevisionOn = app.bundle.directoryRevisionOn.filterKeys { it in own } + (server to revision),
+                        usernameKeyNotInBackup = false,
                     ),
                 )
                 uploaded += server

@@ -132,7 +132,7 @@ internal fun ChatInfoSheet(
                 SheetGroup("Disappearing messages") {
                     Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            DisappearingMessages.OPTIONS.forEach { seconds ->
+                            DisappearingMessages.choices(disappearingSeconds).forEach { seconds ->
                                 FilterChip(
                                     selected = seconds == disappearingSeconds,
                                     onClick = { onSetDisappearing(seconds) },

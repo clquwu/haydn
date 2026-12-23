@@ -347,6 +347,8 @@ data class PersistedBetaBundle(
      * [CHOSEN_HERE] once the user chose on this phone.
      */
     val backupSettingAtMs: Long = 0L,
+    /** When the contact list was written that the names of restored chats are from. 0 if none was restored. */
+    val restoredNamesAtMs: Long = 0L,
     /** Layer 3: Encrypted message archive state (on unless the user turned it off). */
     val archiveManifestSlotIdHex: String = "",
     val archiveManifestRevision: Long = 0L,
@@ -383,6 +385,8 @@ data class PersistedBetaBundle(
     /** Hardware-Keystore-encrypted X25519 sealed-intro keypair for E2E encrypted username requests. */
     val sealedIntroPrivHex: String = "",
     val sealedIntroPubHex: String = "",
+    /** The key above was made on this phone, and no server has it in the contact list yet. */
+    val usernameKeyNotInBackup: Boolean = false,
     /** Small encrypted groups (2..8 members) tunneled over pairwise verified Coppice PQ channels. */
     val smallGroups: Map<String, SmallGroupMeta> = emptyMap(),
     /** New groups from contacts who already have [MAX_UNANSWERED_GROUPS] here. They appear once there is room. */
@@ -630,6 +634,15 @@ internal class StateFolder(private val dir: File, private val pages: HistoryPage
     }
 }
 
+private val STATE_FILE = Regex("state\\.g([0-9]+)(\\.[0-9a-f]+)?\\.enc")
+
+/**
+ * True if there is a saved state among [files] whose witness is gone. A first save that was cut off also leaves a file
+ * without one. That one always has the number 2, and there was nothing before it. Erasing everything begins with the key.
+ */
+internal fun hasLostItsWitness(files: List<String>, hasKey: Boolean): Boolean =
+    hasKey && files.any { name -> (STATE_FILE.matchEntire(name)?.groupValues?.get(1)?.toLongOrNull() ?: 0L) > 2L }
+
 class AndroidEncryptedStateStore(context: Context) {
     private val appContext = context.applicationContext
     private val namespace = "haydn.beta.appstate.v1"
@@ -854,6 +867,8 @@ class AndroidEncryptedStateStore(context: Context) {
             check(witness == null) {
                 "State witness (gen ${witness?.generation}) exists without matching encrypted state file. Failing closed."
             }
+            val hasKey = keyStore.read(keySlot)?.also { it.fill(0) } != null
+            check(!hasLostItsWitness(dir.list().orEmpty().toList(), hasKey)) { "The saved state is there, but not its witness" }
             expectedWitnessVersion = null
             lastCommittedGeneration = 0L
             commitUncertain = false
@@ -1368,11 +1383,12 @@ class AndroidEncryptedStateStore(context: Context) {
      *   between wiping locked/corrupted app state and committing the promoted bundle still resumes cleanly!
      * - When `preserveRecoveryWords == true`, keeps `recoveryNamespace` intact so newly generated 24-word recovery
      *   phrases on fresh-account reset survive crash recovery!
+     * Returns false if a file is still there.
      */
     fun wipeAll(
         preserveRestoreTransaction: Boolean = false,
         preserveRecoveryWords: Boolean = false,
-    ) = withFileLock {
+    ): Boolean = withFileLock {
         expectedWitnessVersion = null
         lastCommittedGeneration = 0L
         commitUncertain = false
@@ -1392,13 +1408,8 @@ class AndroidEncryptedStateStore(context: Context) {
         )
         legacyStateFile.delete()
         folder.mayHoldOthers()
-        dir.listFiles()?.forEach { f ->
-            if (f.name.startsWith("state.g") || historyPages.isLeftOver(f.name, used = emptySet())) f.delete()
-        }
-        if (!preserveRestoreTransaction) {
-            restoreTxDir.listFiles()?.forEach { f ->
-                if (f.name.startsWith("restore_tx.")) f.delete()
-            }
-        }
+        val stateGone = dir.deleteInside { it.startsWith("state.g") || historyPages.isLeftOver(it, used = emptySet()) }
+        val restoreGone = preserveRestoreTransaction || restoreTxDir.deleteInside { it.startsWith("restore_tx.") }
+        stateGone && restoreGone && !legacyStateFile.exists()
     }
 }

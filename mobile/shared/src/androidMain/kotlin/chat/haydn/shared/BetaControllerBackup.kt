@@ -188,7 +188,10 @@ internal fun PersistedBetaBundle.withDirectory(directory: RecoveryDirectoryPaylo
     // Servers that were away answer in any order, so the newest list decides, unless the user already did.
     val decides = !late || (directory.updatedAtMs > backupSettingAtMs && (appState.messageBackupEnabled || backupSettingAtMs > 0L))
     val before = if (late && decides && !backupOn && appState.messageBackupEnabled) withBackupFoundOff(appState.relayUrls.map { it.trim().trimEnd('/') }, nowMs) else this
+    // A restored chat can't hear about new names itself.
+    val newNames = late && restoredNamesAtMs in 1 until directory.updatedAtMs
     return before.copy(
+        restoredNamesAtMs = maxOf(restoredNamesAtMs, directory.updatedAtMs),
         backupSettingAtMs = if (decides) directory.updatedAtMs else backupSettingAtMs,
         // Another server's list may have named others that couldn't be reached yet. Their hub knows if they are gone.
         pendingSpaceRestores = (directory.spaces + pendingSpaceRestores).distinctBy { it.spaceId }
@@ -199,19 +202,24 @@ internal fun PersistedBetaBundle.withDirectory(directory: RecoveryDirectoryPaylo
         sealedIntroPrivHex = if (late && sealedIntroPrivHex.isNotEmpty()) sealedIntroPrivHex else directory.usernameKeyPrivHex.ifEmpty { sealedIntroPrivHex },
         sealedIntroPubHex = if (late && sealedIntroPubHex.isNotEmpty()) sealedIntroPubHex else directory.usernameKeyPubHex.ifEmpty { sealedIntroPubHex },
         appState = before.appState.copy(
-            conversations = appState.conversations.withRestoredContacts(directory.contacts),
+            conversations = appState.conversations.withRestoredContacts(directory.contacts, newNames),
             messageBackupEnabled = if (decides) backupOn else appState.messageBackupEnabled,
             lastSyncLabel = if (directory.contacts.isEmpty()) appState.lastSyncLabel else "Restored ${directory.contacts.size} contacts",
         ),
     )
 }
 
-/** Adds chats that aren't here yet. One that came back earlier with its messages only gets its name now. */
-internal fun List<BetaConversation>.withRestoredContacts(contacts: List<RecoveryContactEntry>): List<BetaConversation> {
+/** Adds chats that aren't here yet. One that came back earlier with its messages only gets its name now. [newNames] also replace those that were restored. */
+internal fun List<BetaConversation>.withRestoredContacts(contacts: List<RecoveryContactEntry>, newNames: Boolean = false): List<BetaConversation> {
     val byId = associateBy { it.id }.toMutableMap()
     for (entry in contacts) {
         val known = byId[entry.conversationId]
-        if (known != null && (known.peerAccountIdHex.isNotEmpty() || known.isGroup || !known.isReadOnlyArchive)) continue
+        if (known != null && (known.peerAccountIdHex.isNotEmpty() || known.isGroup || !known.isReadOnlyArchive)) {
+            if (newNames && known.isReadOnlyArchive && !known.isLocalCoppiceBacked) {
+                byId[entry.conversationId] = known.copy(title = entry.title.ifBlank { known.title }, memberNames = entry.memberNames.ifEmpty { known.memberNames })
+            }
+            continue
+        }
         byId[entry.conversationId] = (known ?: BetaConversation(
             id = entry.conversationId,
             title = "",
@@ -235,17 +243,19 @@ internal fun PersistedBetaBundle.withNothingRestoredYet(): PersistedBetaBundle {
     return copy(directoryUnchecked = servers.associateWith { 0L }, backupUnchecked = servers)
 }
 
+/** What the [servers] say, all asked at once, in their order. The ones that fail are left out. */
+internal suspend fun <T> answersOf(servers: List<String>, ask: suspend (String) -> T): Map<String, T> = coroutineScope {
+    servers.map { server -> async { server to runCatching { ask(server) }.onFailure { if (it is CancellationException) throw it } } }.awaitAll()
+}.filter { it.second.isSuccess }.associate { (server, answer) -> server to answer.getOrThrow() }
+
 private suspend fun AndroidHaydnBetaController.restoreMessages(subkeys: RecoveryBackupCrypto.RecoverySubkeys) {
     val account = bundle.appState.meAccountIdHex
     val relay = relayClient()
     val own = bundle.appState.relayUrls.map { it.trim().trimEnd('/') }
     val slotId = subkeys.archiveManifestSlotIdHex
-    val answers = mutableMapOf<String, ArchiveManifestPayload?>()
-    for (server in own) {
-        // A list that doesn't open is no answer, so a later sync looks at that server again.
-        runCatching {
-            RelaySlotServer(this, server).get(slotId)?.let { (rev, ct) -> RecoveryBackupCrypto.openArchiveManifest(subkeys.archiveKey, account, slotId, rev, ct) }
-        }.onFailure { if (it is CancellationException) throw it }.onSuccess { answers[server] = it }
+    // A list that doesn't open is no answer, so a later sync looks at that server again.
+    val answers = answersOf(own) { server ->
+        RelaySlotServer(this, server).get(slotId)?.let { (rev, ct) -> RecoveryBackupCrypto.openArchiveManifest(subkeys.archiveKey, account, slotId, rev, ct) }
     }
     val lists = RestoredLists(own, answers)
     val manifest = lists.newest

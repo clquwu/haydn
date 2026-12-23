@@ -34,22 +34,56 @@ data class HistoryPage(
 
 internal const val KEPT_IN_STATE = 500
 private const val HISTORY_PAGE_SIZE = 250
+/** All chats together. The whole state is in memory several times while it is saved. */
+private const val MOST_IN_STATE = 16_000_000L
+/** However long the newest messages of a chat are, so many stay. */
+private const val LEAST_KEPT_IN_STATE = 50
 
 /** What stays in the saved state, and the older messages that move to pages, oldest first. */
 internal class HistorySplit(val kept: List<BetaMessage>, val pages: List<List<BetaMessage>>)
 
-/** A message in a page only changes by disappearing, so one that is still being sent stays in the state. */
-internal fun splitForHistory(messages: List<BetaMessage>): HistorySplit {
-    if (messages.size < KEPT_IN_STATE + HISTORY_PAGE_SIZE) return HistorySplit(messages, emptyList())
-    // Every save comes by here, so nothing is sorted before there is enough for a page.
-    val settledDisappearing = messages.count { it.expiresAtMs != null && !it.isUnderway }
-    val settledOthers = messages.count { it.expiresAtMs == null && !it.isUnderway }
-    if (maxOf(settledDisappearing, settledOthers) < KEPT_IN_STATE + HISTORY_PAGE_SIZE) return HistorySplit(messages, emptyList())
+/** About as long as in the saved state. */
+private val BetaMessage.length get() = 500L + (text?.length ?: 0) + (replyPreviewText?.length ?: 0)
+
+private fun List<BetaMessage>.settledLength() = sumOf { if (it.isUnderway) 0L else it.length }
+
+/** How long each chat can be, so that all of them fit into [most]. Only the longest have to give something up. */
+private fun roomForEach(chats: List<BetaConversation>, most: Long): Long {
+    val lengths = chats.map { it.messages.settledLength() }
+    var room = most
+    while (lengths.sumOf { minOf(it, room) } > most) room /= 2
+    return room
+}
+
+/** The oldest messages of a chat that is longer than [room]. It gets well below that, so the next save has nothing to do. */
+private fun tooLong(messages: List<BetaMessage>, room: Long): Set<String> {
+    if (messages.size < 2 * LEAST_KEPT_IN_STATE || messages.settledLength() <= room) return emptySet()
+    val settled = messages.filterNot { it.isUnderway }.sortedBy { it.createdAtMs }
+    if (settled.size < 2 * LEAST_KEPT_IN_STATE) return emptySet()
+    var length = 0L
+    val kept = settled.reversed().withIndex().takeWhile { (i, message) -> length += message.length; i < LEAST_KEPT_IN_STATE || length <= room / 2 }.size
+    return settled.dropLast(kept).mapTo(HashSet()) { it.eventIdHex }
+}
+
+/**
+ * By their number, or because they are longer than [room]. A message in a page only changes by disappearing, so one that is
+ * still being sent stays in the state.
+ */
+internal fun splitForHistory(messages: List<BetaMessage>, room: Long = Long.MAX_VALUE): HistorySplit {
+    val tooLong = tooLong(messages, room)
+    if (tooLong.isEmpty()) {
+        if (messages.size < KEPT_IN_STATE + HISTORY_PAGE_SIZE) return HistorySplit(messages, emptyList())
+        // Every save comes by here, so nothing is sorted before there is enough for a page.
+        val settledDisappearing = messages.count { it.expiresAtMs != null && !it.isUnderway }
+        val settledOthers = messages.count { it.expiresAtMs == null && !it.isUnderway }
+        if (maxOf(settledDisappearing, settledOthers) < KEPT_IN_STATE + HISTORY_PAGE_SIZE) return HistorySplit(messages, emptyList())
+    }
     val (disappearing, others) = messages.partition { it.expiresAtMs != null }
     // Pages of their own, because those are written again whenever something in them disappears.
     val pages = listOf(others, disappearing).flatMap { list ->
         val settled = list.filterNot { it.isUnderway }.sortedBy { it.createdAtMs }
-        settled.take((settled.size - KEPT_IN_STATE).coerceAtLeast(0) / HISTORY_PAGE_SIZE * HISTORY_PAGE_SIZE).chunked(HISTORY_PAGE_SIZE)
+        val tooMany = (settled.size - KEPT_IN_STATE).coerceAtLeast(0) / HISTORY_PAGE_SIZE * HISTORY_PAGE_SIZE
+        settled.take(maxOf(tooMany, settled.count { it.eventIdHex in tooLong })).chunked(HISTORY_PAGE_SIZE)
     }
     if (pages.isEmpty()) return HistorySplit(messages, emptyList())
     val gone = pages.flatten().mapTo(HashSet()) { it.eventIdHex }
@@ -64,16 +98,18 @@ internal fun splitForHistory(messages: List<BetaMessage>): HistorySplit {
 
 /** Moves what makes the state too large to pages, which [write] saves. */
 internal fun PersistedBetaBundle.withOlderMessagesInPages(
+    most: Long = MOST_IN_STATE,
     write: (conversationId: String, messages: List<BetaMessage>) -> String,
 ): PersistedBetaBundle {
     val history = localHistory.toMutableMap()
     val reactions = reactionIndex.toMutableMap()
+    val room = roomForEach(appState.conversations, most)
     val chats = appState.conversations.map { chat ->
-        if (chat.id !in history && chat.messages.size in HISTORY_PAGE_SIZE until KEPT_IN_STATE) {
+        val split = splitForHistory(chat.messages, room)
+        if (chat.id !in history && chat.messages.size < KEPT_IN_STATE && (chat.messages.size >= HISTORY_PAGE_SIZE || split.pages.isNotEmpty())) {
             // What came after its first message is all here. With more messages, that can't be told from what an earlier version left.
             chat.messages.mapNotNull { it.coppiceCursor }.minOrNull()?.let { history[chat.id] = LocalHistory(sdkUpTo = it - 1) }
         }
-        val split = splitForHistory(chat.messages)
         if (split.pages.isEmpty()) return@map chat
         val before = history[chat.id] ?: LocalHistory(sdkUpTo = conversationMeta[chat.id]?.messageCursor ?: 0L)
         val now = reactions[chat.id].orEmpty()

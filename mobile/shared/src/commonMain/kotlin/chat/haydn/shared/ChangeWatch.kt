@@ -36,6 +36,8 @@ class ChangeWatch {
      */
     fun looked(name: String, mark: ChangeMark, finished: Boolean) {
         if (finished && lookedAt[name] == mark) settled[name] = mark
+        // Another server can still have the mark from before.
+        else if (!finished || settled[name] != mark) settled.remove(name)
         if (finished) lookedAt[name] = mark else lookedAt.remove(name)
     }
 }

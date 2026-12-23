@@ -264,15 +264,20 @@ internal fun AndroidHaydnBetaController.ensureSealedIntroKeypair(): Pair<String,
     val privHex = priv.toHexLower()
     val pubHex = pub.toHexLower()
     priv.fill(0)
-    commitBundle(bundle.copy(sealedIntroPrivHex = privHex, sealedIntroPubHex = pubHex))
+    commitBundle(bundle.copy(sealedIntroPrivHex = privHex, sealedIntroPubHex = pubHex, usernameKeyNotInBackup = true))
     return privHex to pubHex
 }
 
+/** Without a backup of a new key, whoever loses the phone could never read the requests that arrive from then on. */
+internal suspend fun requireKeyInBackup(bundle: () -> PersistedBetaBundle, sync: suspend () -> Unit) {
+    if (!bundle().usernameKeyNotInBackup) return
+    sync()
+    if (bundle().usernameKeyNotInBackup) throw IOException("No server has a backup of the username's key yet")
+}
+
 internal suspend fun AndroidHaydnBetaController.registerHandle(relay: HttpRelayClient, handle: String, displayName: String): List<String> {
-    val isNewKey = bundle.sealedIntroPrivHex.isEmpty()
     val (_, pubHex) = ensureSealedIntroKeypair()
-    // Whoever loses the phone right after this can still read the requests that arrive meanwhile.
-    if (isNewKey) runCatching { syncRecoveryDirectoryLocked(force = false) }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }
+    requireKeyInBackup({ bundle }) { syncRecoveryDirectoryLocked(force = false) }
     val nowSecs = PlatformCrypto.nowEpochMillis() / 1000L
     val handleGroupHex = PlatformCrypto.sha256("haydn.handle.pubkey.group.v1|$handle".toByteArray(Charsets.UTF_8)).toHexLower()
     val pkTranscript = "haydn.handle.pubkey.v1|$handle|${bundle.appState.meAccountIdHex}|$pubHex".toByteArray(Charsets.UTF_8)

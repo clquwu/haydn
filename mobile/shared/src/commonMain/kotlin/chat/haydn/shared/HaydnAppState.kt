@@ -238,6 +238,8 @@ data class BetaConversation(
     val groupOnly: Boolean = false,
     /** The other person also uses this server for the chat. Contacting it shows it this phone, so the user decides. */
     val offeredServer: String = "",
+    /** The username service could read the first hello. Kept here because older messages aren't always loaded. */
+    val firstHelloWasReadable: Boolean = false,
 )
 
 @Serializable

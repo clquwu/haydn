@@ -93,4 +93,14 @@ class AccountDeletionTest {
         // A phone from before has neither.
         assertNull(json.decodeFromString(HaydnAppState.serializer(), "{}").accountDeletion)
     }
+
+    @Test
+    fun aSpaceThatWasHandedOverMeanwhileOnlyGoesAfterTheUserSawIt() {
+        val none: AccountDeletion? = null
+        val asked = none.orNew(listOf("a"), setOf("own")).copy(handedOver = mapOf("new" to "New"))
+        val again = asked.orNew(listOf("a"))
+        assertEquals(setOf("own", "new"), again.agreed)
+        assertEquals(emptyMap(), again.handedOver)
+        assertEquals(null, AccountDeletion(listOf("a")).orNew(listOf("a")).agreed, "an older version began it")
+    }
 }

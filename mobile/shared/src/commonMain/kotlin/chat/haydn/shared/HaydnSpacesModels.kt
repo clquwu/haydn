@@ -530,6 +530,8 @@ data class BetaSpace(
     val deletionAsked: Boolean = false,
     /** See [DeletedSpace.ownerProof]. */
     val ownerProof: String = "",
+    /** When the main hub was first seen to answer again without the posts from the meantime. 0 if it wasn't. */
+    val mainBackSinceMs: Long = 0L,
 ) {
     val id: String get() = manifest.spaceId
     /** All hubs in the Space's settings, the one everyone should use first. */
@@ -593,6 +595,9 @@ data class BetaSpace(
         messagesByChannel.mapValues { (_, list) -> list.sumOf { it.room.toLong() } }
     }
 
+    /** An admin's phone brings the posts sooner. If none does, a Space must not stay on two hubs for good. */
+    internal fun waitsForMain(nowMs: Long): Boolean = mainBackSinceMs == 0L || nowMs - mainBackSinceMs in 0..<SpaceCopy.WAIT_FOR_MAIN_MS
+
     /** Each hub numbers messages itself, so after moving to another one the messages have to be loaded again. */
     internal fun onHub(hubUrl: String): BetaSpace =
         if (activeHubUrl.isBlank() || activeHubUrl == hubUrl) copy(activeHubUrl = hubUrl)
@@ -601,6 +606,7 @@ data class BetaSpace(
             messagesByChannel = emptyMap(),
             seenSeqByChannel = emptyMap(),
             seenChangeByChannel = emptyMap(),
+            mainBackSinceMs = 0L,
             readUntilMsByChannel = readUntilMsByChannel + messagesByChannel.mapNotNull { (id, list) ->
                 val seen = seenSeqByChannel[id] ?: 0L
                 list.filter { it.seq <= seen }.maxOfOrNull { it.createdAtMs }?.let { id to it }
@@ -911,6 +917,7 @@ internal data class SpaceCopy(val version: Long, val atMs: Long, val complete: B
         const val CHECK_EVERY_MS = 15_000L
         const val CHANGED_MS = 60_000L
         const val UNCHANGED_MS = 600_000L
+        const val WAIT_FOR_MAIN_MS = 24 * 3_600_000L
         /** Copied again each time, because hubs and phones disagree about the time. */
         const val OVERLAP_MS = 3_600_000L
     }

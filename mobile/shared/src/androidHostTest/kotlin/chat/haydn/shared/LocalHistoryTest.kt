@@ -4,6 +4,7 @@ import java.io.File
 import java.nio.file.Files
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlinx.coroutines.launch
@@ -112,6 +113,52 @@ class LocalHistoryTest {
         assertEquals(all.size, bundle.everything().size)
         assertTrue(bundle.appState.conversations.single().messages.size < 750)
         assertTrue(files.values.flatten().any { it.eventIdHex == "missed" }, "the SDK doesn't know about missed calls")
+    }
+
+    /** Three people sent the longest messages there are, and one chat is an ordinary one. */
+    @Test
+    fun longMessagesDoNotMakeTheStateTooLarge() {
+        val files = mutableMapOf<String, List<BetaMessage>>()
+        fun save(bundle: PersistedBetaBundle) = bundle.withOlderMessagesInPages { chat, messages -> "$chat ${files.size}".also { files[it] = messages } }
+        fun chat(id: String, count: Int, text: String) = BetaConversation(id, id, id, id, messages = (1..count).map { message(it).copy(text = text, coppiceCursor = it + 2L) })
+        val long = "x".repeat(28 * 1024)
+        val chats = List(3) { chat("long $it", 400, long) } + chat("short", 400, "Hi")
+        var bundle = save(PersistedBetaBundle(appState = HaydnAppState(conversations = chats)))
+        fun PersistedBetaBundle.kept(id: String) = appState.conversations.first { it.id == id }.messages
+        assertTrue(Json.encodeToString(bundle).length < 20_000_000)
+        assertEquals(400, bundle.kept("short").size)
+        for (chat in chats) {
+            val inPages = bundle.localHistory[chat.id]?.pages.orEmpty().flatMap { files.getValue(it.file) }
+            assertEquals(chat.messages, inPages + bundle.kept(chat.id))
+        }
+        assertEquals(2L, bundle.localHistory["long 0"]?.sdkUpTo, "nothing older is anywhere else")
+
+        // The next messages don't get a page each.
+        val before = files.size
+        for (n in 401..430) bundle = save(bundle.copy(appState = bundle.appState.copy(conversations = bundle.appState.conversations.map { if (it.id == "long 0") it.copy(messages = it.messages + message(n).copy(text = long)) else it })))
+        assertTrue(files.size - before <= 1, "${files.size - before} pages")
+    }
+
+    /** Fifty of the longest messages stay in each chat. With many such chats, a new message must not write a page every time. */
+    @Test
+    fun aChatKeepsItsNewestMessagesHoweverLongTheyAre() {
+        val all = (1..99).map { message(it).copy(text = "x".repeat(1_000)) }
+        assertTrue(splitForHistory(all, room = 10).pages.isEmpty())
+        val split = splitForHistory(all + message(100), room = 10)
+        assertEquals(listOf(50), split.pages.map { it.size })
+        assertEquals(50, split.kept.size)
+        val waiting = (all + message(100)).map { if (it.eventIdHex == "m2") it.copy(delivery = BetaDeliveryStatus.QUEUED_OFFLINE) else it } + message(101)
+        assertTrue("m2" in splitForHistory(waiting, room = 10).kept.map { it.eventIdHex })
+    }
+
+    @Test
+    fun aStateWithoutItsWitnessIsNotTakenForANewPhone() {
+        assertTrue(hasLostItsWitness(listOf("state.lock", "state.g7.0123456789abcdef.enc"), hasKey = true))
+        assertTrue(hasLostItsWitness(listOf("state.g7.enc"), hasKey = true))
+        // The first save was cut off, or everything is being erased.
+        assertFalse(hasLostItsWitness(listOf("state.lock", "state.g2.0123456789abcdef.enc", "history.a.enc"), hasKey = true))
+        assertFalse(hasLostItsWitness(listOf("state.g7.0123456789abcdef.enc"), hasKey = false))
+        assertFalse(hasLostItsWitness(listOf("state.lock", "state.g3.tmp.00ff"), hasKey = true))
     }
 
     @Test
