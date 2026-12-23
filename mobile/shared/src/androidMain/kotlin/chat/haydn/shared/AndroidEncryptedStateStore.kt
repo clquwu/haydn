@@ -78,6 +78,7 @@ data class HeldInviteRequest(
     val groupOnly: Boolean,
     val notBeforeSecs: Long,
     val expiresAtMs: Long,
+    val creatorName: String = "",
 )
 
 @Serializable
@@ -326,6 +327,10 @@ data class PersistedBetaBundle(
     val browserLinks: Map<String, BrowserLink> = emptyMap(),
     /** SDK message rows to delete, per Coppice chat: row ID to deadline. */
     val expiringRows: Map<String, Map<String, Long>> = emptyMap(),
+    /** A server only blocks on itself, so requests from these are also turned away on the others. */
+    val blockedAccounts: Set<String> = emptySet(),
+    /** By server, chats from before a restore that it still has to close. An empty ID stands for all of them. */
+    val oldChatsToClose: Map<String, List<String>> = emptyMap(),
 )
 
 /** The lower account ID of the two makes the one-time invite. The group's owner passes it on. */
@@ -411,6 +416,8 @@ data class ConversationCryptoMeta(
     /** Only the owner has these: what the two servers recognise each other by, and whether all is done. */
     val mirrorKeyHex: String = "",
     val secondServerReady: Boolean = false,
+    /** Servers that closed this chat, after its owner archived it. */
+    val closedOn: List<String> = emptyList(),
     /** Counts the changes of this chat's servers. */
     val serversRevision: Long = 0L,
     /** Where the chat's owner moved it, while this phone still has to be allowed to contact one of them. */
@@ -511,6 +518,8 @@ class AndroidEncryptedStateStore(context: Context) {
     private val json = Json {
         ignoreUnknownKeys = true
         encodeDefaults = true
+        // Everything is written again on each change, and most fields of a message are empty.
+        explicitNulls = false
     }
 
     // Audit R4-H07 / R8-M07: lazy initialization + rebuild after namespace erasure so stale cached keys are NEVER reused!

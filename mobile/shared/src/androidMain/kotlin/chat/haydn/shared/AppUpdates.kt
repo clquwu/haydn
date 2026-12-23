@@ -177,8 +177,9 @@ class AppUpdates(
         if (Build.VERSION.SDK_INT >= 33) {
             app.registerReceiver(receiver, IntentFilter(action), Context.RECEIVER_NOT_EXPORTED)
         } else {
+            // Only this app has the permission, which comes with androidx.core. Its own PendingIntent counts as this app.
             @Suppress("UnspecifiedRegisterReceiverFlag")
-            app.registerReceiver(receiver, IntentFilter(action))
+            app.registerReceiver(receiver, IntentFilter(action), "${app.packageName}.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION", null)
         }
         // The installer adds the result, so it has to be able to change the intent.
         val mutable = if (Build.VERSION.SDK_INT >= 31) PendingIntent.FLAG_MUTABLE else 0

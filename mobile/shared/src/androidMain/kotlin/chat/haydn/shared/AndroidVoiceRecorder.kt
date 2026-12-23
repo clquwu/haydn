@@ -4,6 +4,7 @@ import android.content.Context
 import android.media.MediaPlayer
 import android.media.MediaRecorder
 import android.os.Build
+import android.os.SystemClock
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -34,6 +35,10 @@ data class VoiceDraftState(
 ) {
     enum class Phase { IDLE, RECORDING, PAUSED, REVIEW }
 }
+
+/** The recorder says a little late that the longest note is full, and a longer one can't be sent. */
+internal fun recordedMs(before: Int, startedAtMs: Long, nowMs: Long): Int =
+    (before + (nowMs - startedAtMs)).coerceIn(0L, MAX_VOICE_NOTE_MS.toLong()).toInt()
 
 class AndroidVoiceRecorder(context: Context) {
     private val appContext = context.applicationContext
@@ -70,7 +75,7 @@ class AndroidVoiceRecorder(context: Context) {
                 mr.setAudioSamplingRate(24_000)
                 // Audit H-08 & R3-L03: enforce hard capture size (7 MiB) and duration (30 min) ceilings!
                 mr.setMaxFileSize(7L * 1024 * 1024)
-                mr.setMaxDuration(1_800_000)
+                mr.setMaxDuration(MAX_VOICE_NOTE_MS)
                 mr.setOnInfoListener { _, what, _ ->
                     if (what == MediaRecorder.MEDIA_RECORDER_INFO_MAX_DURATION_REACHED ||
                         what == MediaRecorder.MEDIA_RECORDER_INFO_MAX_FILESIZE_REACHED
@@ -91,7 +96,7 @@ class AndroidVoiceRecorder(context: Context) {
                 activeFile = outFile
                 val recId = nextRecordingSeq++
                 activeRecordingId = recId
-                startedAtMs = System.currentTimeMillis()
+                startedAtMs = SystemClock.elapsedRealtime()
                 accumulatedMs = 0
                 _state.value = VoiceDraftState(
                     recordingId = recId,
@@ -117,7 +122,7 @@ class AndroidVoiceRecorder(context: Context) {
             } catch (_: Throwable) {
                 15
             }
-            val elapsed = accumulatedMs + (System.currentTimeMillis() - startedAtMs).toInt()
+            val elapsed = recordedMs(accumulatedMs, startedAtMs, SystemClock.elapsedRealtime())
             val nextWave = (cur.waveform + amp).takeLast(32)
             _state.value = cur.copy(elapsedMs = elapsed, waveform = nextWave)
         }
@@ -129,7 +134,7 @@ class AndroidVoiceRecorder(context: Context) {
             if (_state.value.phase != VoiceDraftState.Phase.RECORDING) return
             try {
                 mr.pause()
-                accumulatedMs += (System.currentTimeMillis() - startedAtMs).toInt()
+                accumulatedMs = recordedMs(accumulatedMs, startedAtMs, SystemClock.elapsedRealtime())
                 _state.value = _state.value.copy(
                     phase = VoiceDraftState.Phase.PAUSED,
                     elapsedMs = accumulatedMs,
@@ -146,7 +151,7 @@ class AndroidVoiceRecorder(context: Context) {
             if (_state.value.phase != VoiceDraftState.Phase.PAUSED) return
             try {
                 mr.resume()
-                startedAtMs = System.currentTimeMillis()
+                startedAtMs = SystemClock.elapsedRealtime()
                 _state.value = _state.value.copy(phase = VoiceDraftState.Phase.RECORDING)
             } catch (t: Throwable) {
                 _state.value = _state.value.copy(error = "Couldn’t resume recording. Try again.")
@@ -163,7 +168,7 @@ class AndroidVoiceRecorder(context: Context) {
     private fun stopForReviewUnlocked() {
         val mr = recorder ?: return
         val finalElapsed = if (_state.value.phase == VoiceDraftState.Phase.RECORDING) {
-            accumulatedMs + (System.currentTimeMillis() - startedAtMs).toInt()
+            recordedMs(accumulatedMs, startedAtMs, SystemClock.elapsedRealtime())
         } else {
             accumulatedMs
         }

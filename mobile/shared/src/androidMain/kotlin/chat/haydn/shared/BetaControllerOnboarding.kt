@@ -273,15 +273,24 @@ internal suspend fun AndroidHaydnBetaController.completeOnboardingInternal(
         } else {
             // Audit H-02 & R3-M04: on restore, require ALL configured anchor operators to respond cleanly
             // so a withholding operator + transient outage can NEVER cause an identity fork!
-            val remoteCheck = onboardingRelay.fetchLatestAccountStatementChecked(
+            var remoteCheck = onboardingRelay.fetchLatestAccountStatementChecked(
                 derived.accountIdHex,
                 statementVerifier(),
                 requireAllOperators = (restoreWords != null),
             )
-            when (remoteCheck) {
+            if (restoreWords != null && remoteCheck is StatementFetchResult.NetworkError) {
+                // One server that is down doesn't stop a restore, as long as another one has the account.
+                (onboardingRelay.fetchLatestAccountStatementChecked(
+                    derived.accountIdHex,
+                    statementVerifier(),
+                    requireAllOperators = true,
+                    allowOutage = true,
+                ) as? StatementFetchResult.Found)?.let { remoteCheck = it }
+            }
+            when (val remote = remoteCheck) {
                 is StatementFetchResult.Found -> {
-                    verifyStatementJsonAndMeta(derived.accountIdHex, remoteCheck.statementJson, previousJson = null)
-                    remoteCheck.statementJson
+                    verifyStatementJsonAndMeta(derived.accountIdHex, remote.statementJson, previousJson = null)
+                    remote.statementJson
                 }
                 StatementFetchResult.NotFound -> null
                 is StatementFetchResult.Divergent -> {
@@ -424,6 +433,7 @@ internal suspend fun AndroidHaydnBetaController.completeOnboardingInternal(
                         derived.accountIdHex,
                         statementJson,
                         requireAllOperators = (restoreWords != null && effectiveRelayUrls.size >= 2),
+                        allowOutage = true,
                     )
                     // Only fetch confirmation when publish succeeded (avoids double timeout on unreachable relay!)
                     when (
@@ -431,6 +441,7 @@ internal suspend fun AndroidHaydnBetaController.completeOnboardingInternal(
                             derived.accountIdHex,
                             statementVerifier(),
                             requireAllOperators = requireAllOps,
+                            allowOutage = (restoreWords != null),
                         )
                     ) {
                         is StatementFetchResult.Found ->
@@ -528,11 +539,7 @@ internal suspend fun AndroidHaydnBetaController.completeOnboardingInternal(
             meDeviceIdHex = deviceId,
             wordsSaved = restoreWords != null,
             relayUrls = effectiveRelayUrls,
-            lastSyncLabel = when {
-                revokeOtherDevicesOnRestore -> "Account restored · Other devices removed"
-                restoreWords != null -> "Account restored"
-                else -> "Account ready"
-            },
+            lastSyncLabel = if (restoreWords != null) "Account restored" else "Account ready",
             lastError = null,
         )
         val freshBundle = syncHandleDiscoveryFields(
@@ -546,7 +553,7 @@ internal suspend fun AndroidHaydnBetaController.completeOnboardingInternal(
                 handleDiscoveryReconciled = (restoreWords == null),
                 directorySlotIdHex = backupSubkeys.dirSlotIdHex,
                 archiveManifestSlotIdHex = backupSubkeys.archiveManifestSlotIdHex,
-            ),
+            ).let { if (restoreWords != null && revokeOtherDevicesOnRestore) it.withOtherDevicesRemoved() else it },
         )
         liveFencedConversations.clear()
         cachedOwnerSessions.clear()
@@ -619,6 +626,7 @@ internal suspend fun AndroidHaydnBetaController.completeOnboardingInternal(
             }
         }
         runCatching { checkRelayHealthInternal() }
+        runCatching { checkRemovalEverywhere() }
         // Layer 2 + Layer 3 automatic restore (on 24-word / .haydn-backup restore) or initial directory sync!
         if (restoreWords != null) {
             runCatching { restoreDirectoryAndArchiveFromRelayLocked(backupSubkeys) }

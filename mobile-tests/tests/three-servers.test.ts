@@ -48,8 +48,6 @@ test('two people without a common server can chat', async ({ phones: { alice, bo
 
 test('a file reaches someone on another server', async ({ phones: { alice, bob } }) => {
   test.setTimeout(120_000);
-  // Copies from earlier runs would fill the picker's first screen.
-  adb(bob, 'shell', 'rm -f /sdcard/Download/haydn-notes*');
   const notes = `haydn-notes-${Date.now().toString(36).slice(-4)}.txt`;
   pushFixture(bob, 'notes.txt', `/sdcard/Download/${notes}`);
   await bob.screen.getByLabel('Attach photo or file').tap();
@@ -58,12 +56,13 @@ test('a file reaches someone on another server', async ({ phones: { alice, bob }
   await expect(text(bob, 'Send file?')).toBeVisible();
   await text(bob, 'Send').tap();
   await expect(text(alice, notes).last()).toBeVisible();
-  adb(alice, 'shell', 'rm -f /sdcard/Download/haydn-notes*');
   await openActions(alice, notes);
   await alice.screen.getByLabel('Save file').tap();
   await text(alice, /^save$/i).tap();
   await expect(alice.screen.getByLabel('Attach photo or file')).toBeVisible();
-  await expect.poll(() => adb(alice, 'shell', 'cat /sdcard/Download/haydn-notes*')).toContain('Haydn two-phone test file');
+  await expect.poll(() => adb(alice, 'shell', `cat /sdcard/Download/${notes}`)).toContain('Haydn two-phone test file');
+  // Or copies would soon fill the picker's first screen.
+  for (const phone of [alice, bob]) adb(phone, 'shell', `rm /sdcard/Download/${notes}`);
 });
 
 test('the chat still works after a restart, and the server list can still be changed', async ({ phones: { alice, bob } }) => {

@@ -127,9 +127,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.dropWhile
@@ -390,34 +388,21 @@ private suspend fun loadAttachment(
         }
     }.getOrNull()
     val name = attachmentDisplayName(displayName ?: uri.lastPathSegment?.substringAfterLast('/'), mime)
-    val buffer = ByteArray(MAX_ATTACHMENT_BYTES)
-    try {
-        var size = 0
-        resolver.openInputStream(uri)?.use { stream ->
-            while (size < buffer.size) {
-                currentCoroutineContext().ensureActive()
-                val count = stream.read(buffer, size, minOf(8192, buffer.size - size))
-                if (count < 0) break
-                if (count == 0) throw IOException()
-                size += count
-            }
-            // Probe for EOF so an exact 7 MiB file is accepted without truncating larger files.
-            if (size == buffer.size && stream.read() != -1) {
-                if (keyboardGif || !isInlinePhotoType(mime)) throw AttachmentReadError("That file is larger than 7 MB.")
-                val smaller = runCatching { photoThatFits(resolver, uri, buffer.size) }.getOrNull() ?: throw AttachmentReadError("Couldn’t read that photo.")
-                val preview = decodePhoto(smaller, side = 512) ?: throw AttachmentReadError("Couldn’t read that photo.")
-                return PendingAttachmentConfirm(conversationId, conversationTitle, "${name.substringBeforeLast('.')}.jpg", "image/jpeg", smaller, preview)
-            }
-        } ?: throw IOException()
-        if (size == 0) throw AttachmentReadError("That file is empty. Choose another file.")
-        currentCoroutineContext().ensureActive()
-        val preview = if (!keyboardGif && mime.startsWith("image/")) {
-            decodePhoto(buffer, size, side = 512) ?: throw AttachmentReadError("Couldn’t read that photo.")
-        } else null
-        return PendingAttachmentConfirm(conversationId, conversationTitle, name, mime, buffer.copyOf(size), preview)
-    } finally {
-        buffer.fill(0)
+    val bytes = (resolver.openInputStream(uri) ?: throw IOException()).use { it.readAtMost(MAX_ATTACHMENT_BYTES) }
+    if (bytes == null) {
+        if (keyboardGif || !isInlinePhotoType(mime)) throw AttachmentReadError("That file is larger than 7 MB.")
+        val smaller = runCatching { photoThatFits(resolver, uri, MAX_ATTACHMENT_BYTES) }.getOrNull() ?: throw AttachmentReadError("Couldn’t read that photo.")
+        val preview = decodePhoto(smaller, side = 512) ?: throw AttachmentReadError("Couldn’t read that photo.")
+        return PendingAttachmentConfirm(conversationId, conversationTitle, "${name.substringBeforeLast('.')}.jpg", "image/jpeg", smaller, preview)
     }
+    if (bytes.isEmpty()) throw AttachmentReadError("That file is empty. Choose another file.")
+    val preview = if (!keyboardGif && mime.startsWith("image/")) {
+        decodePhoto(bytes, side = 512) ?: run {
+            bytes.fill(0)
+            throw AttachmentReadError("Couldn’t read that photo.")
+        }
+    } else null
+    return PendingAttachmentConfirm(conversationId, conversationTitle, name, mime, bytes, preview)
 }
 
 private data class PendingFileSave(
@@ -633,7 +618,7 @@ private fun HaydnBetaApp(
                         error.message?.startsWith("No account found") == true -> "No one uses that username. Check the spelling."
                         else -> fallback
                     }
-                    else -> fallback
+                    else -> if (error.message == HandlePolicy.CANNOT_SEAL) HandlePolicy.CANNOT_SEAL else fallback
                 }
             } finally {
                 inviteProgress = null

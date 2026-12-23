@@ -36,5 +36,19 @@ class NewNameTest {
         assertEquals("Robert", after.smallGroups.getValue("with").memberDisplayNames["bob"])
         assertEquals(before.appState.conversations[1], after.appState.conversations[1])
         assertEquals(before.smallGroups["without"], after.smallGroups["without"])
+
+        fun notice(old: String, now: String) = BetaMessage(eventIdHex = "n", fromMe = false, senderName = null, text = "$old is now $now", createdAtMs = 1, timeLabel = "")
+        val told = before.withNameInGroups("bob", "carol", ::notice)
+        assertEquals(listOf("Me", "carol (2)", "Carol"), told.appState.conversations[0].memberNames, "nobody can take another member's name")
+        assertEquals(listOf<String?>("Bob is now carol (2)"), told.appState.conversations[0].messages.map { it.text })
+        assertEquals(emptyList(), told.appState.conversations[1].messages)
+        assertEquals(emptyList(), before.withNameInGroups("bob", "Bob", ::notice).appState.conversations[0].messages)
+    }
+
+    @Test
+    fun namesInAGroupCanBeToldApart() {
+        assertEquals(listOf("Bob", "bob. (2)", "B o b (3)", "Rob"), DisplayNamePolicy.distinct(listOf("Bob", "bob.", "B o b", "Rob")))
+        assertEquals("Bob", DisplayNamePolicy.distinctFrom("Bob", listOf("Carol")))
+        assertEquals("★ (2)", DisplayNamePolicy.distinctFrom("★", listOf("★")))
     }
 }

@@ -4,6 +4,15 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 
 class SyncPollingPolicyTest {
+    @Test
+    fun thePhoneMaySleepWhenThereIsNothingToCheck() {
+        fun awake(call: Boolean = false, front: Boolean = false, online: Boolean = true) = SyncPollingPolicy.keepsPhoneAwake(call, front, online)
+        assertEquals(true, awake())
+        assertEquals(false, awake(front = true))
+        assertEquals(false, awake(online = false))
+        assertEquals(true, awake(call = true, front = true, online = false))
+    }
+
     private fun delayMs(
         inActiveThread: Boolean = false,
         hasActiveCall: Boolean = false,

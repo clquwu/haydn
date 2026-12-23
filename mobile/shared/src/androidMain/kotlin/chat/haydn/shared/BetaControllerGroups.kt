@@ -52,14 +52,14 @@ internal suspend fun AndroidHaydnBetaController.createSmallGroupInternal(
             put(meAcct, meName)
             selectedConvos.forEach { (c, _) -> put(c.peerAccountIdHex, c.title) }
         }
-        val memberNamesOrdered = allAccounts.map { nameMap[it] ?: "Contact" }
+        val memberNamesOrdered = DisplayNamePolicy.distinct(allAccounts.map { nameMap[it] ?: "Contact" })
 
         val groupMeta = SmallGroupMeta(
             groupIdHex = groupIdHex,
             title = cleanTitle,
             ownerAccountIdHex = meAcct,
             memberAccountIds = allAccounts,
-            memberDisplayNames = nameMap,
+            memberDisplayNames = allAccounts.zip(memberNamesOrdered).toMap(),
             createdAtMs = nowMs,
         )
         val groupConvo = BetaConversation(
@@ -242,23 +242,25 @@ internal suspend fun AndroidHaydnBetaController.handleIncomingGroupSync(
             if (ownerAcct != senderAccountIdHex) return
             if (meAcct !in syncEvent.memberAccounts) return
             if (syncEvent.memberAccounts.size !in 2..8) return
-            val title = syncEvent.title?.trim()?.takeIf { it.isNotEmpty() } ?: return
+            val title = syncEvent.title?.filterNot(DisplayNamePolicy::isInvisibleControl)?.trim()?.takeIf { it.isNotEmpty() } ?: return
             // The sender picks the ID, so it must never take the place of a chat that is already here.
             if (gid in bundle.smallGroups || gid in bundle.conversationMeta || bundle.appState.conversations.any { it.id == gid }) return
             // Someone met only through another group can't start groups here.
             if (bundle.appState.conversations.none { !it.isGroup && !it.groupOnly && it.peerAccountIdHex == senderAccountIdHex }) return
-            val nameMap = buildMap {
-                syncEvent.memberAccounts.forEachIndexed { idx, acct ->
-                    val fallback = if (acct == senderAccountIdHex) senderDisplayName else "Member"
-                    put(acct, syncEvent.memberNames.getOrNull(idx)?.ifBlank { fallback } ?: fallback)
-                }
-            }
+            // The owner only names the members this phone doesn't know.
+            val memberNames = DisplayNamePolicy.distinct(
+                syncEvent.memberAccounts.mapIndexed { idx, acct ->
+                    if (acct == meAcct) return@mapIndexed bundle.appState.meName.ifBlank { "Me" }
+                    bundle.appState.conversations.firstOrNull { !it.isGroup && it.peerAccountIdHex == acct && it.title != NEW_CONTACT }?.title
+                        ?: runCatching { DisplayNamePolicy.requireValid(syncEvent.memberNames.getOrNull(idx).orEmpty()) }.getOrDefault("Member")
+                },
+            )
             val meta = SmallGroupMeta(
                 groupIdHex = gid,
                 title = title,
                 ownerAccountIdHex = ownerAcct,
                 memberAccountIds = syncEvent.memberAccounts,
-                memberDisplayNames = nameMap,
+                memberDisplayNames = syncEvent.memberAccounts.zip(memberNames).toMap(),
                 createdAtMs = createdAtMs,
             )
             val convo = BetaConversation(
@@ -267,7 +269,7 @@ internal suspend fun AndroidHaydnBetaController.handleIncomingGroupSync(
                 title = title,
                 peerAccountIdHex = "",
                 isGroup = true,
-                memberNames = syncEvent.memberAccounts.map { nameMap[it] ?: "Member" },
+                memberNames = memberNames,
                 trustStatus = BetaTrustStatus.UNVERIFIED,
                 isLocalCoppiceBacked = true,
             )

@@ -28,6 +28,26 @@ internal fun chooseSecondServer(groupIdHex: String, first: String, own: List<Str
     return (list?.othersFirst(clean(first), others) ?: others).firstOrNull()
 }
 
+/** Where a new invite can go, and with it the chat. The order differs from invite to invite, with servers that are down last. */
+internal fun serversForInvite(token: String, own: List<String>, isDown: (String) -> Boolean): List<String> =
+    own.map(::clean).filter { it.isNotEmpty() }.distinct()
+        .sortedBy { PlatformCrypto.sha256("$token|$it".toByteArray()).toHexLower() }.sortedBy(isDown)
+
+/** Returns the server that took it. With [server], only that one is asked. */
+internal suspend fun AndroidHaydnBetaController.publishInvite(token: String, body: ByteArray, server: String?): String {
+    val proof = proofSigner("POST", "/v1/invites", body)
+    if (server != null) return relayClient().createInvite(body, proof, strictOperatorUrl = server)
+    var error: IOException? = null
+    for (candidate in serversForInvite(token, bundle.appState.relayUrls) { serverOutages.isDown(OhttpRoutingPolicy.normalizeOrigin(it)) }) {
+        try {
+            return relayClient().createInvite(body, proof, strictOperatorUrl = candidate)
+        } catch (e: IOException) {
+            error = e
+        }
+    }
+    throw error ?: IOException("No servers configured")
+}
+
 /** A server that didn't answer for this long is given up. Its chats go on without it. */
 private const val GIVE_UP_AFTER_MS = 3 * 24 * 3_600_000L
 internal const val REMOVED_BY_USER = 0L
@@ -44,7 +64,7 @@ internal fun AndroidHaydnBetaController.noteServersThatAreDown() {
 }
 
 /** Gone for good, or the user took it off the list. */
-private fun AndroidHaydnBetaController.isGivenUp(server: String): Boolean =
+internal fun AndroidHaydnBetaController.isGivenUp(server: String): Boolean =
     bundle.serversDownSinceMs[server]?.let { PlatformCrypto.nowEpochMillis() - it > GIVE_UP_AFTER_MS } == true
 
 /** Where this chat should be. The owner decides, and changes as little as possible. */
@@ -87,6 +107,8 @@ internal suspend fun AndroidHaydnBetaController.settleServers(meta: Conversation
     } catch (e: CancellationException) {
         throw e
     } catch (e: Exception) {
+        // Debug builds only. Never an account ID.
+        if (isDebuggableBuild()) android.util.Log.w("HaydnServers", "a chat stays on its servers for now: ${e.javaClass.simpleName}: ${e.message}")
         val next = wantedServers(bundle.conversationMeta[group] ?: return).second
         val pause = when {
             next.isNotEmpty() && next != wanted.second -> 0L

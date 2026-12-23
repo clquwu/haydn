@@ -163,9 +163,9 @@ class MetadataReductionTest {
             RelayAttestationStatus.UNATTESTED_SOFTWARE,
             RelayAttestationVerifier.evaluate(nitro, emptyList()).first,
         )
-        // Matching pin -> VERIFIED_TEE_ENCLAVE!
+        // A matching pin proves nothing: any server can report it.
         assertEquals(
-            RelayAttestationStatus.VERIFIED_TEE_ENCLAVE,
+            RelayAttestationStatus.UNATTESTED_SOFTWARE,
             RelayAttestationVerifier.evaluate(nitro, listOf(pcr0)).first,
         )
         // Wrong pin -> PIN_MISMATCH!

@@ -9,14 +9,18 @@ import java.time.format.DateTimeFormatter
 
 internal fun ActiveSpaceVoiceState.toVoiceSession() = VoiceSession(
     spaceId, channelId, channelName, muted, localOnly = !transportLive,
-    speakerOn = speakerOn, statusLabel = stageStatus(),
+    speakerOn = speakerOn, statusLabel = stageStatus(), silent = silent,
 )
+
+/** Only speakers are connected to each other. Nothing carries sound to an audience or a large stage yet. */
+private val ActiveSpaceVoiceState.silent get() = sfuMode || (transportLive && myRole == VoiceStageRole.LISTENER)
 
 internal fun ActiveSpaceVoiceState.stageStatus() = buildList {
     val label = when (statusLabel) {
         "Reconnecting audio...", "Removed from stage", "SFU grant invalid", "Paused: IP hiding turned on" -> statusLabel
         else -> when {
-            sfuMode || listenerCount > 0 -> "Large stage · Audio only"
+            sfuMode -> "Large stages have no sound yet"
+            listenerCount > 0 -> "Large stage · Audio only"
             statusLabel.endsWith(" peer connected") || statusLabel.endsWith(" peers connected") ->
                 statusLabel.removeSuffix(" connected")
             else -> statusLabel.ifBlank { "Audio only" }
@@ -24,25 +28,25 @@ internal fun ActiveSpaceVoiceState.stageStatus() = buildList {
     }
     add(label)
     if (speakerCount > 0) add(if (speakerCount == 1) "1 speaker" else "$speakerCount speakers")
-    if (listenerCount > 0) add("$listenerCount listening")
+    if (listenerCount > 0) add("$listenerCount in the audience")
     if (handRaised) add("Hand raised")
     if (mutedByMod) add("Muted by moderator")
-    if (myRole == VoiceStageRole.LISTENER) add("Listening only")
+    if (silent && !sfuMode) add("You can hear the others once a moderator invites you to speak")
 }.joinToString(" · ")
 
-internal fun SpaceVoiceParticipant.stageName(showListening: Boolean = false): String {
+internal fun SpaceVoiceParticipant.stageName(showAudience: Boolean = false): String {
     val note = when {
         handRaised && mutedByMod -> "hand raised, mod muted"
         handRaised -> "hand raised"
         mutedByMod -> "mod muted"
-        showListening && role == VoiceStageRole.LISTENER -> "listening"
+        showAudience && role == VoiceStageRole.LISTENER -> "audience"
         else -> return displayName
     }
     return "$displayName ($note)"
 }
 
 internal fun BetaSpace.vaultConversation(channelId: String, conversations: List<BetaConversation>) =
-    vaultConversationIdByChannel[channelId]?.let { id ->
+    vaultConversationIdByChannel[channelId]?.takeIf { channelId !in offeredVaultByChannel }?.let { id ->
         conversations.firstOrNull { it.id == id && it.isLocalCoppiceBacked }
     }
 
@@ -83,6 +87,8 @@ internal fun BetaSpace.toSpace(
                     joined && voice?.localOnly == true && voice.statusLabel == null -> listOf(Listener("You", voice.muted))
                     else -> emptyList()
                 },
+                offeredGroup = offeredVaultByChannel[ch.channelId]?.let { id -> conversations.firstOrNull { it.id == id } }
+                    ?.let { "The encrypted group “${it.title}” is meant for this vault. In it: ${it.memberNames.joinToString()}." },
                 privacyClaims = vault != null && vault.trustStatus != BetaTrustStatus.KEY_CHANGED,
                 canReadHosted = ch.hostedText && access.canRead(ch),
                 readOnly = when (kind) {
@@ -116,7 +122,7 @@ internal fun SpaceMessageInfo.toMessage(manifest: SpaceManifestInfo, byId: Map<S
         }
     }
     return SpaceMessage(authorName, time, if (deleted) "" else body, tag, authorAccountHex, createdAtMs, eventId,
-        signatureVerified = signatureVerified, replyPreview = preview.takeUnless { deleted },
+        replyPreview = preview.takeUnless { deleted },
         edited = editedAtMs != null, deleted = deleted, pinned = pinned,
         reactions = if (deleted) emptyList() else reactions.mapNotNull { (emoji, accounts) ->
             if (accounts.isEmpty()) null else emoji to accounts.size

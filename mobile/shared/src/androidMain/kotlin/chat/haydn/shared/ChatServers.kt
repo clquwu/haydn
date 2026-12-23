@@ -114,6 +114,25 @@ internal suspend fun AndroidHaydnBetaController.updateChatServers(now: Boolean =
             .isSuccess
     }.all { it }
 
+/** Every server that has a record of this account. */
+internal fun PersistedBetaBundle.serversWithOwnRecord(): List<String> =
+    (appState.relayUrls.map(::clean) + chatServers(includeArchived = false)).distinct()
+
+/** Asks the servers that didn't answer when a device was removed. A sync gives them the new record. */
+internal suspend fun AndroidHaydnBetaController.checkRemovalEverywhere() {
+    val waiting = bundle.appState.removalNotConfirmedBy
+    if (waiting.isEmpty()) return
+    val me = bundle.appState.meAccountIdHex
+    val latest = verifyStatementJsonAndMeta(me, bundle.myLatestStatementJson ?: return, previousJson = null)
+    val used = bundle.serversWithOwnRecord()
+    val left = waiting.filter { server ->
+        val known = if (server !in used) return@filter false
+        else relayClientFor(listOf(server), through = bundle.appState.relayUrls).fetchLatestAccountStatementChecked(me, statementVerifier())
+        (known as? StatementFetchResult.Found)?.let { it.revision < latest.revision } ?: true
+    }
+    if (left != waiting) commitBundle(bundle.copy(appState = bundle.appState.copy(removalNotConfirmedBy = left)))
+}
+
 /**
  * A server that was restored from a backup can miss the user's last changes, or a new account altogether. It then
  * refuses the account until it has the newest record, which this phone still holds.

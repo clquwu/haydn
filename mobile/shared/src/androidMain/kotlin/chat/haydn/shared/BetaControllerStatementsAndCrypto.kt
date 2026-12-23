@@ -8,6 +8,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -322,8 +325,12 @@ internal suspend fun AndroidHaydnBetaController.checkRelayHealthInternal() {
     var healthyCount = 0
     var firstOp = "Server"
     var firstHealthyUrl: String? = null
-    for (url in relay.operatorUrls) {
-        runCatching { relay.health(url, expectedDeploymentHex = deploymentHex) }.onSuccess { h ->
+    // All at once: everything else waits for this.
+    val answers = coroutineScope {
+        relay.operatorUrls.map { url -> async { url to runCatching { relay.health(url, expectedDeploymentHex = deploymentHex) } } }.awaitAll()
+    }
+    for ((url, answer) in answers) {
+        answer.onSuccess { h ->
             // Audit R7-L08 / R8-L05 / Neon R8-L02: require ok == true, edge active, and EXACT build deployment!
             val depOk = h.deployment.equals(deploymentHex, ignoreCase = true)
             if (h.ok && h.services.edge && depOk) {

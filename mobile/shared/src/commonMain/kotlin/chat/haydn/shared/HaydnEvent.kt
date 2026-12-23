@@ -8,6 +8,8 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.modules.SerializersModule
 
+const val MAX_VOICE_NOTE_MS = 30 * 60_000
+
 /**
  * Versioned encrypted application event carried inside Coppice opaque payload bytes.
  * Never carries a trusted author claim — author identity is always resolved from
@@ -61,7 +63,7 @@ data class HaydnEvent(
                 require(len in 1..MAX_TEXT_BODY_BYTES)
             }
             is EventKind.VoiceNote -> {
-                require(kind.durationMs in 1..1_800_000) { "voice note duration out of bounds" }
+                require(kind.durationMs in 1..MAX_VOICE_NOTE_MS) { "voice note duration out of bounds" }
                 require(kind.waveform.size <= 256 && kind.waveform.all { it in 0..255 }) {
                     "voice note waveform out of bounds"
                 }

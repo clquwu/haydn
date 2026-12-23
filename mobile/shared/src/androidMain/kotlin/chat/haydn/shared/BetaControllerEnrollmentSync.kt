@@ -216,7 +216,9 @@ internal suspend fun AndroidHaydnBetaController.completeJoinerBootstrapFromDecis
     val convo = BetaConversation(
         id = groupId,
         coppiceGroupIdHex = groupId,
-        title = ownerName,
+        // Newer apps don't tell the server their name. It follows inside the chat, and until then this is what the user knows.
+        title = ownerName.takeIf { it != NEW_CONTACT }
+            ?: (if (isHandleFlow) "@$pendingKey" else bundle.pendingOutgoingInvites[pendingKey]?.creatorDisplayName).orEmpty().ifBlank { NEW_CONTACT },
         peerAccountIdHex = ownerAccount,
         trustStatus = trust,
         safetyCode = safety,

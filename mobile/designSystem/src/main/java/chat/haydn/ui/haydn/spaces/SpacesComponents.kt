@@ -119,7 +119,7 @@ internal fun VoiceBar(voice: VoiceSession, actions: SpacesActions) {
 private fun VoiceStatus(voice: VoiceSession, modifier: Modifier) {
     val ink = MaterialTheme.colorScheme.onPrimaryContainer
     Column(modifier.semantics { liveRegion = LiveRegionMode.Polite }) {
-        Text(if (voice.localOnly) "Connecting voice" else "Voice connected",
+        Text(if (voice.silent) "No sound for you" else if (voice.localOnly) "Connecting voice" else "Voice connected",
             style = MaterialTheme.typography.titleSmall, color = ink)
         Text(voice.name + (voice.statusLabel?.let { " · $it" } ?: ""),
             style = MaterialTheme.typography.bodySmall, color = ink,

@@ -323,8 +323,7 @@ class AndroidWebRtcEngine(
             }
         }
         setRemoteDescAsync(pc, SessionDescription(SessionDescription.Type.OFFER, remoteOfferSdp))
-        remoteDescSet[peerKey] = true
-        drainPendingIce(peerKey, pc)
+        remoteDescriptionIsSet(peerKey, pc)
         val constraints = MediaConstraints().apply {
             mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveAudio", "true"))
             mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveVideo", if (effectiveVideo) "true" else "false"))
@@ -341,8 +340,7 @@ class AndroidWebRtcEngine(
             peerConnections[peerKey] ?: return
         }
         setRemoteDescAsync(pc, SessionDescription(SessionDescription.Type.ANSWER, answerSdp))
-        remoteDescSet[peerKey] = true
-        drainPendingIce(peerKey, pc)
+        remoteDescriptionIsSet(peerKey, pc)
     }
 
     /** Add a verified remote ICE candidate received over Coppice (filtering non-relay when RELAY_ONLY). */
@@ -372,10 +370,12 @@ class AndroidWebRtcEngine(
         }
     }
 
-    private fun drainPendingIce(peerKey: String, pc: PeerConnection) {
-        val queued = pendingRemoteIce.remove(peerKey) ?: return
-        for (c in queued) {
-            pc.addIceCandidate(c)
+    /** In one step, so a candidate that arrives meanwhile is neither lost nor given to a newer connection. */
+    private fun remoteDescriptionIsSet(peerKey: String, pc: PeerConnection) {
+        synchronized(lock) {
+            if (peerConnections[peerKey] !== pc) return
+            remoteDescSet[peerKey] = true
+            pendingRemoteIce.remove(peerKey)?.forEach { pc.addIceCandidate(it) }
         }
     }
 

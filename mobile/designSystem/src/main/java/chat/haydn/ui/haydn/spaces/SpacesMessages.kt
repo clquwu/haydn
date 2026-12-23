@@ -98,7 +98,13 @@ internal fun ColumnScope.ChannelChat(
     if (messages.isEmpty()) {
         Box(Modifier.weight(1f).fillMaxWidth().padding(16.dp), contentAlignment = Alignment.Center) {
             if (unlinkedVault) {
-                if (actions.canManageChannels) {
+                val offer = channel.offeredGroup
+                if (offer != null) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Text(offer, color = c.onSurfaceVariant)
+                        Button(actions.useOfferedGroup, Modifier.heightIn(min = 48.dp)) { Text("Use this group") }
+                    }
+                } else if (actions.canManageChannels) {
                     Button({ actions.sheet(SpaceSheet.Vault) }, Modifier.heightIn(min = 48.dp)) {
                         Text("Activate encrypted vault")
                     }
@@ -191,23 +197,11 @@ private fun MessageRow(
                             RoundedCornerShape(8.dp)).padding(horizontal = 7.dp, vertical = 2.dp),
                             style = type.labelSmall, color = if (accent) c.onTertiaryContainer else c.onPrimaryContainer)
                     }
-                    if (message.signatureVerified) SignedTime(time)
-                    else Text(time, style = type.labelMedium, color = c.onSurfaceVariant)
+                    Text(time, style = type.labelMedium, color = c.onSurfaceVariant)
                     message.foundIn?.let { Text("#${it.name}", style = type.labelMedium, color = c.primary) }
-                } else if (message.signatureVerified) {
-                    SignedTime(time)
                 }
                 SpaceMessageBody(message, actions)
             }
         }
-    }
-}
-
-@Composable
-private fun SignedTime(time: String) {
-    val tint = MaterialTheme.colorScheme.onSurfaceVariant
-    Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
-        Text(time, style = MaterialTheme.typography.labelMedium, color = tint)
-        Icon(Icons.Rounded.Verified, contentDescription = "Signed by author", modifier = Modifier.size(14.dp), tint = tint)
     }
 }

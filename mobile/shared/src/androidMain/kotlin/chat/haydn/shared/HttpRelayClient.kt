@@ -329,14 +329,28 @@ class HttpRelayClient(
      * Audit R4-H12: bind Coppice delivery RPC strictly to the conversation's recorded origin replica
      * when present so replica-local arrival cursors never drift silently across un-replicated relays!
      */
-    fun exchangeDeliveryBlocking(requestBytes: ByteArray, strictOperatorUrl: String? = null, secondUrl: String? = null, onLostChat: () -> Unit = {}): ByteArray {
+    fun exchangeDeliveryBlocking(
+        requestBytes: ByteArray,
+        strictOperatorUrl: String? = null,
+        secondUrl: String? = null,
+        onLostChat: () -> Unit = {},
+        /** No server of this chat knows it any more. */
+        onRefused: () -> Unit = {},
+    ): ByteArray {
         fun on(server: String?) = executePinnedOrFailoverBlocking(OperatorCapability.EDGE, server) { base ->
             val (code, reply) = sendRaw("POST", "$base/v1/delivery", requestBytes, "application/octet-stream", 12_000, MAX_RPC_BYTES)
             if (code >= 500) throw SubsystemUnavailableException(code)
-            if (code !in 200..299) throw RefusedException("POST ${safeHostLabel(base)} -> HTTP $code")
+            if (code !in 200..299) throw refusedOrFailed("POST ${safeHostLabel(base)}", code)
             reply
         }
-        if (secondUrl == null) return on(strictOperatorUrl)
+        if (secondUrl == null) {
+            return try {
+                on(strictOperatorUrl)
+            } catch (e: RefusedException) {
+                onRefused()
+                throw e
+            }
+        }
         return try {
             on(strictOperatorUrl)
         } catch (first: IOException) {
@@ -344,6 +358,7 @@ class HttpRelayClient(
             try {
                 on(secondUrl).also { if (first is RefusedException) onLostChat() }
             } catch (second: IOException) {
+                if (first is RefusedException && second is RefusedException) onRefused()
                 throw if (second is RefusedException) first else second
             }
         }
@@ -351,6 +366,19 @@ class HttpRelayClient(
 
     /** The server did answer, but didn't want the request. After a restore it may not know the chat any more. */
     private class RefusedException(message: String) : IOException(message)
+
+    private fun refusedOrFailed(what: String, code: Int): IOException =
+        if (code in 400..499 && code != 408 && code != 429) RefusedException("$what -> HTTP $code") else IOException("$what -> HTTP $code")
+
+    /** Asks [server] to forget chats that this account made, see `close_group` in haydn-nodes. */
+    suspend fun closeChats(server: String, target: String, proofForOp: OperatorProofSigner) = withContext(Dispatchers.IO) {
+        val (code, _) = sendRaw("POST", "$server$target", ByteArray(0), null, extraHeaders = proofHeaderFor(server, proofForOp))
+        when (code) {
+            in 200..299 -> Unit
+            404, 405 -> throw UnknownRequestException()
+            else -> throw IOException("POST ${safeHostLabel(server)} -> HTTP $code")
+        }
+    }
 
     /** Tells [server] about the other server of a chat. */
     suspend fun putMirror(server: String, target: String, body: ByteArray, proofForOp: OperatorProofSigner) = withContext(Dispatchers.IO) {
@@ -469,6 +497,7 @@ class HttpRelayClient(
         accountIdHex: String,
         statementJson: String,
         requireAllOperators: Boolean,
+        allowOutage: Boolean,
     ) = withContext(Dispatchers.IO) {
         requireHex64(accountIdHex, "accountIdHex")
         val operators = failoverPool.orderedFor(OperatorCapability.QUIL_ANCHOR, System.currentTimeMillis())
@@ -489,16 +518,18 @@ class HttpRelayClient(
                     code = sendRaw("POST", "$url?work=$work", bytes, "application/json", 12_000).first
                 }
                 if (code == 503) throw SubsystemUnavailableException(code)
-                if (code !in 200..299) throw IOException("POST ${safeHostLabel(url)} -> HTTP $code")
+                if (code !in 200..299) throw refusedOrFailed("POST ${safeHostLabel(url)}", code)
                 failoverPool.recordSuccess(base, OperatorCapability.QUIL_ANCHOR)
                 okCount++
             } catch (t: Throwable) {
                 failoverPool.recordFailure(base, OperatorCapability.QUIL_ANCHOR, System.currentTimeMillis())
                 failCount++
-                lastErr = t
+                if (lastErr !is RefusedException) lastErr = t
             }
         }
-        if (okCount == 0 || (requireAllOperators && failCount > 0)) {
+        // A server that did answer and didn't want it may know a newer record.
+        val outageOnly = allowOutage && lastErr !is RefusedException && enoughAnswers(okCount, allowOutage = true)
+        if (okCount == 0 || (requireAllOperators && failCount > 0 && !outageOnly)) {
             throw (lastErr ?: IOException("Statement publication failed on $failCount/${operators.size} operators"))
         }
     }
@@ -1428,6 +1459,7 @@ class HttpRelayClient(
             val now = System.currentTimeMillis()
             val results = mutableListOf<TurnCredentials>()
             for (base in failoverPool.orderedFor(OperatorCapability.TURN, now)) {
+                if (results.size == SERVERS_PER_CALL) break
                 // The relay issues only a few credentials per account in each lifetime, so reuse one
                 // across calls while at least half of its lifetime is left.
                 val held = cachedTurn[base]?.takeIf { (_, reuseUntil) -> now < reuseUntil }?.first
@@ -1456,7 +1488,7 @@ class HttpRelayClient(
                     failoverPool.recordFailure(base, OperatorCapability.TURN, now)
                 }
             }
-            results
+            withoutNeedlessTcp(results)
         }
 
     // --- Enrollment Mailboxes & Owner RPC Bridge (Strict Origin Pinning — Audit M-05, M-10, R4-H13) ---

@@ -3,7 +3,6 @@ package chat.haydn.app
 import chat.haydn.shared.*
 import chat.haydn.ui.haydn.spaces.ChannelKind
 import chat.haydn.ui.haydn.spaces.Listener
-import chat.haydn.ui.haydn.spaces.SpaceMessage
 import chat.haydn.ui.haydn.spaces.VoiceSession
 import org.junit.Assert.*
 import org.junit.Test
@@ -49,15 +48,5 @@ class SpacesScreenHostTest {
         val mod = event.copy(authorAccountHex = "mod", authorRoleIds = listOf("moderator"))
         assertEquals("Mod", mod.toMessage(space.manifest).role)
         assertNull(mod.copy(authorRoleIds = listOf("member")).toMessage(space.manifest).role)
-    }
-
-    @Test fun onlyTheVerificationFlagEnablesTheAuthorIndicator() {
-        val event = SpaceMessageInfo(1, "sp-1", "general", "msg", "founder", "A",
-            body = "Hello", authorSignatureHex = "abcd")
-        assertFalse(SpaceMessage("A", "09:00", "Hello").signatureVerified)
-        assertFalse(event.toMessage(space.manifest).signatureVerified)
-        val signed = event.copy(signatureVerified = true).toMessage(space.manifest)
-        assertTrue(signed.signatureVerified)
-        assertEquals(event.toMessage(space.manifest).copy(signatureVerified = true), signed)
     }
 }

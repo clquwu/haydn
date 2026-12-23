@@ -91,7 +91,7 @@ Already covered on two phones: setup, invites, text, reply, reaction, offline se
 - [ ] Search in a Space with many channels and hundreds of thousands of messages (S for 5,000 messages in one channel)
 - [x] Two running hubs copying a Space, and phones switching when one goes down and back when it returns
 - [ ] Members or settings changed on both hubs while they were apart (N)
-- [ ] Copied messages keep their "Signed by author" label, and a new owner takes over on every hub (S)
+- [ ] Copied messages stay the same, and a new owner takes over on every hub (S)
 - [ ] Large voice rooms through the LiveKit sidecar (S for tokens only)
 - [ ] Publishing Space records to Quilibrium. Never sent: this needs your approval first (S for the encoding)
 

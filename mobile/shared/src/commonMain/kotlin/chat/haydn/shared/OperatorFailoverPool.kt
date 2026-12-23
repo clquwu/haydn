@@ -1,5 +1,8 @@
 package chat.haydn.shared
 
+import kotlin.concurrent.atomics.AtomicReference
+import kotlin.concurrent.atomics.ExperimentalAtomicApi
+
 /**
  * Independent server capabilities advertised by `GET /v1/health` (`haydn-nodes: docs/QUILIBRIUM-BETA-INFRA.md`).
  * Failure of one subsystem on Server 1 MUST NOT disable healthy subsystems on Server 1.
@@ -19,6 +22,7 @@ enum class OperatorCapability {
  * - A runtime `503` or transport failure on `(op1, SIA)` trips ONLY `op1.SIA`,
  *   leaving `op1.TURN`, `op1.QUIL_ANCHOR`, and `op1.EDGE` immediately usable.
  */
+@OptIn(ExperimentalAtomicApi::class)
 class OperatorFailoverPool(
     rawOperatorUrls: List<String>,
     private val failureCooldownMs: Long = 30_000L,
@@ -29,55 +33,45 @@ class OperatorFailoverPool(
         .distinct()
 
     private data class Slot(
-        var advertisedHealthy: Boolean = true,
-        var failedAtMs: Long? = null,
+        val advertisedHealthy: Boolean = true,
+        val failedAtMs: Long? = null,
     ) {
-        fun isHealthy(nowMs: Long, cooldownMs: Long): Boolean {
-            if (!advertisedHealthy) return false
-            val failed = failedAtMs ?: return true
-            return (nowMs - failed) >= cooldownMs
-        }
+        fun coolingDown(nowMs: Long, cooldownMs: Long) = failedAtMs != null && nowMs - failedAtMs < cooldownMs
+        fun isHealthy(nowMs: Long, cooldownMs: Long) = advertisedHealthy && !coolingDown(nowMs, cooldownMs)
     }
 
-    private val table: MutableMap<Pair<String, OperatorCapability>, Slot> = mutableMapOf()
+    /** Several requests use one pool at the same time, so each change replaces the whole map. */
+    private val table = AtomicReference<Map<Pair<String, OperatorCapability>, Slot>>(emptyMap())
 
-    private fun slot(op: String, cap: OperatorCapability): Slot =
-        table.getOrPut(op to cap) { Slot() }
+    private fun slot(op: String, cap: OperatorCapability): Slot = table.load()[op to cap] ?: Slot()
+
+    private fun update(operatorUrl: String, cap: OperatorCapability, change: (Slot) -> Slot) {
+        val norm = operatorUrl.trim().trimEnd('/')
+        if (norm !in operators) return
+        while (true) {
+            val before = table.load()
+            if (table.compareAndSet(before, before + ((norm to cap) to change(before[norm to cap] ?: Slot())))) return
+        }
+    }
 
     /** Apply a `/v1/health` snapshot for [operatorUrl] without affecting other operators. */
     fun applyHealth(operatorUrl: String, services: RelayServicesHealth, nowMs: Long = 0L) {
-        val norm = operatorUrl.trim().trimEnd('/')
-        if (norm !in operators) return
-        updateAdvertised(norm, OperatorCapability.EDGE, services.edge, nowMs)
-        updateAdvertised(norm, OperatorCapability.QUIL_ANCHOR, services.quilAnchor, nowMs)
-        updateAdvertised(norm, OperatorCapability.SIA, services.sia, nowMs)
-        updateAdvertised(norm, OperatorCapability.TURN, services.turn, nowMs)
-        updateAdvertised(norm, OperatorCapability.WAKE, services.wake, nowMs)
-    }
-
-    private fun updateAdvertised(op: String, cap: OperatorCapability, healthy: Boolean, nowMs: Long) {
-        val s = slot(op, cap)
-        s.advertisedHealthy = healthy
-        if (healthy && s.failedAtMs != null && (nowMs - s.failedAtMs!!) >= failureCooldownMs) {
-            s.failedAtMs = null
+        fun advertise(cap: OperatorCapability, healthy: Boolean) = update(operatorUrl, cap) {
+            it.copy(advertisedHealthy = healthy, failedAtMs = it.failedAtMs?.takeIf { _ -> !healthy || it.coolingDown(nowMs, failureCooldownMs) })
         }
+        advertise(OperatorCapability.EDGE, services.edge)
+        advertise(OperatorCapability.QUIL_ANCHOR, services.quilAnchor)
+        advertise(OperatorCapability.SIA, services.sia)
+        advertise(OperatorCapability.TURN, services.turn)
+        advertise(OperatorCapability.WAKE, services.wake)
     }
 
     /** Record a 503 or transport failure for ONLY `(operatorUrl, capability)`. */
-    fun recordFailure(operatorUrl: String, capability: OperatorCapability, nowMs: Long) {
-        val norm = operatorUrl.trim().trimEnd('/')
-        if (norm !in operators) return
-        slot(norm, capability).failedAtMs = nowMs
-    }
+    fun recordFailure(operatorUrl: String, capability: OperatorCapability, nowMs: Long) =
+        update(operatorUrl, capability) { it.copy(failedAtMs = nowMs) }
 
     /** Mark `(operatorUrl, capability)` healthy again after a successful response. */
-    fun recordSuccess(operatorUrl: String, capability: OperatorCapability) {
-        val norm = operatorUrl.trim().trimEnd('/')
-        if (norm !in operators) return
-        val s = slot(norm, capability)
-        s.advertisedHealthy = true
-        s.failedAtMs = null
-    }
+    fun recordSuccess(operatorUrl: String, capability: OperatorCapability) = update(operatorUrl, capability) { Slot() }
 
     /** Return all operators currently healthy for [capability] (used for multi-TURN & dual voice mirroring). */
     fun healthyFor(capability: OperatorCapability, nowMs: Long): List<String> =
@@ -85,7 +79,7 @@ class OperatorFailoverPool(
 
     /** Operators whose last request for [capability] didn't just fail, whatever they say about themselves. */
     fun withoutRecentFailure(capability: OperatorCapability, nowMs: Long): List<String> =
-        operators.filter { op -> slot(op, capability).failedAtMs?.let { nowMs - it >= failureCooldownMs } ?: true }
+        operators.filterNot { slot(it, capability).coolingDown(nowMs, failureCooldownMs) }
 
     /**
      * Return operators ordered for failover on [capability]:

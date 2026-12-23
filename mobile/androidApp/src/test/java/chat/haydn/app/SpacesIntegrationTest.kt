@@ -45,14 +45,17 @@ class SpacesIntegrationTest {
 
     @Test fun stageStatusIncludesCountsAndPersonalStateWithoutEmptyCounts() {
         val voice = ActiveSpaceVoiceState("team", "audio", "Audio", sfuMode = true)
-        assertEquals("Large stage · Audio only", voice.toVoiceSession().statusLabel)
-        assertEquals("Large stage · Audio only · 1 speaker",
+        assertEquals("Large stages have no sound yet", voice.toVoiceSession().statusLabel)
+        assertEquals("Large stages have no sound yet · 1 speaker",
             voice.copy(speakerCount = 1, muted = true).toVoiceSession().statusLabel)
-        val audience = voice.copy(sfuMode = false, speakerCount = 2, listenerCount = 37,
+        val audience = voice.copy(sfuMode = false, transportLive = true, speakerCount = 2, listenerCount = 37,
             myRole = VoiceStageRole.LISTENER, handRaised = true, mutedByMod = true)
         val status = audience.toVoiceSession().statusLabel.orEmpty()
-        assertEquals("Large stage · Audio only · 2 speakers · 37 listening · Hand raised · " +
-            "Muted by moderator · Listening only", status)
+        assertEquals("Large stage · Audio only · 2 speakers · 37 in the audience · Hand raised · " +
+            "Muted by moderator · You can hear the others once a moderator invites you to speak", status)
+        assertTrue(audience.toVoiceSession().silent)
+        assertTrue(voice.toVoiceSession().silent)
+        assertFalse(audience.copy(myRole = VoiceStageRole.SPEAKER).toVoiceSession().silent)
         assertFalse('\u2014' in status)
     }
 
@@ -61,7 +64,7 @@ class SpacesIntegrationTest {
         for (label in listOf("Reconnecting audio...", "Removed from stage", "SFU grant invalid",
             "Paused: IP hiding turned on")) {
             assertEquals(label, voice.copy(statusLabel = label).toVoiceSession().statusLabel)
-            assertEquals("$label · 37 listening",
+            assertEquals("$label · 37 in the audience",
                 voice.copy(statusLabel = label, sfuMode = false, listenerCount = 37).toVoiceSession().statusLabel)
         }
     }
@@ -89,7 +92,7 @@ class SpacesIntegrationTest {
         fun listeners(roster: List<SpaceVoiceParticipant>) =
             space.copy(voiceParticipantsByChannel = mapOf("audio" to roster)).toSpace(null)
                 .channels.single { it.id == "audio" }.listeners
-        assertEquals(listOf(Listener("Amara"), Listener("Lea (listening)"), Listener("Sam (hand raised)"),
+        assertEquals(listOf(Listener("Amara"), Listener("Lea (audience)"), Listener("Sam (hand raised)"),
             Listener("Jo (mod muted)", true)), listeners(people))
         assertEquals(listOf(Listener("Lea")), listeners(listOf(listener)))
     }
@@ -122,6 +125,9 @@ class SpacesIntegrationTest {
         assertTrue(linked.channel("vault")!!.canChat)
         assertFalse(linked.channel("general")!!.privacyClaims)
         val unlinked = space.copy(vaultConversationIdByChannel = emptyMap())
+        val offered = unlinked.copy(offeredVaultByChannel = mapOf("vault" to group.id)).toSpace(null, listOf(group)).channel("vault")!!
+        assertTrue(offered.offeredGroup!!.contains(group.title))
+        assertFalse(offered.canChat)
         assertFalse(unlinked.toSpace(null, listOf(group)).channel("vault")!!.privacyClaims)
         for (conversations in listOf(emptyList(), listOf(group.copy(id = "different")),
             listOf(group.copy(isLocalCoppiceBacked = false), group.copy(id = "other")))) {

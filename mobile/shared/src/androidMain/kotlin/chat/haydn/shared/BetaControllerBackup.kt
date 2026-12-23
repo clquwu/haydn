@@ -591,6 +591,7 @@ internal suspend fun AndroidHaydnBetaController.restoreDirectoryAndArchiveFromRe
             archivedChunkRefs = recoveredManifest?.chunks ?: bundle.archivedChunkRefs,
             archivedMessageEventIds = recoveredEventIds.distinct(),
             pendingSpaceRestores = recoveredDir?.spaces ?: bundle.pendingSpaceRestores,
+            oldChatsToClose = bundle.withOldChats(contactsList),
             // A key this install made is already published with the username.
             sealedIntroPrivHex = if (late && bundle.sealedIntroPrivHex.isNotEmpty()) bundle.sealedIntroPrivHex
                 else recoveredDir?.usernameKeyPrivHex.orEmpty().ifEmpty { bundle.sealedIntroPrivHex },
@@ -603,6 +604,7 @@ internal suspend fun AndroidHaydnBetaController.restoreDirectoryAndArchiveFromRe
             ),
         ),
     )
+    eraseKeysOfOldChats(contactsList.map { it.conversationId })
 }
 
 private const val MAX_RECOVERY_SPACES = 32

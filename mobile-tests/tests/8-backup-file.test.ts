@@ -13,7 +13,8 @@ async function scrollTo(phone: Phone, label: string | RegExp) {
 
 test('an account can be moved with a backup file, and its messages come back', async ({ phones: { bob } }) => {
   test.setTimeout(180_000);
-  adb(bob, 'shell', 'rm -f /sdcard/Download/*.haydn-backup*');
+  const backups = () => adb(bob, 'shell', 'ls /sdcard/Download').split('\n').map((name) => name.trim()).filter((name) => name.startsWith('haydn-account'));
+  const before = backups();
   await openTab(bob, 'You');
 
   await (await scrollTo(bob, 'Back up messages now')).tap();
@@ -30,10 +31,13 @@ test('an account can be moved with a backup file, and its messages come back', a
   await (await scrollTo(bob, 'Export .haydn-backup')).tap();
   await enterPin(bob, () => text(bob, /^save$/i).isVisible());
   await text(bob, /^save$/i).tap();
+  await expect.poll(() => backups().length).toBe(before.length + 1);
+  const name = backups().find((each) => !before.includes(each))!;
+  const file = `'/sdcard/Download/${name}'`;
   // The name shows up before the contents.
-  await expect.poll(() => Number(adb(bob, 'shell', 'cat /sdcard/Download/haydn-account* | wc -c'))).toBeGreaterThan(200);
+  await expect.poll(() => Number(adb(bob, 'shell', `cat ${file} | wc -c`))).toBeGreaterThan(200);
   // The file holds nothing readable.
-  expect(adb(bob, 'shell', 'cat /sdcard/Download/haydn-account*')).not.toMatch(/Bob|Alice/);
+  expect(adb(bob, 'shell', `cat ${file}`)).not.toMatch(/Bob|Alice/);
 
   adb(bob, 'shell', 'pm', 'clear', APP);
   for (const p of ['POST_NOTIFICATIONS', 'RECORD_AUDIO', 'CAMERA']) adb(bob, 'shell', 'pm', 'grant', APP, `android.permission.${p}`);
@@ -42,7 +46,7 @@ test('an account can be moved with a backup file, and its messages come back', a
   await bob.screen.keyboard.hide();
   await text(bob, 'Restore with 24 words or a backup file').tap();
   await (await scrollTo(bob, 'Import .haydn-backup file')).tap();
-  await text(bob, /^haydn-account/).last().tap();
+  await text(bob, name).last().tap();
   await expect(text(bob, 'Unlock backup')).toBeVisible();
 
   await fill(bob.screen.getByRole('textfield').last(), 'wrong password 123');
@@ -53,6 +57,7 @@ test('an account can be moved with a backup file, and its messages come back', a
   await bob.screen.keyboard.hide();
   await text(bob, 'Unlock backup').tap();
   await enterPin(bob, () => text(bob, 'Backup unlocked.').isVisible());
+  adb(bob, 'shell', `rm ${file}`);
 
   await (await scrollTo(bob, 'Advanced network settings')).tap();
   await scrollTo(bob, 'Server addresses (comma-separated)');

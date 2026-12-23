@@ -23,14 +23,14 @@ enum class SpaceChannelPrivacyTier {
 
     val shortBadge: String
         get() = when (this) {
-            PUBLIC_SIGNED -> "Public · Signed"
+            PUBLIC_SIGNED -> "Public"
             MEMBERS_ONLY -> "Members only"
             PRIVATE_VAULT -> "Private vault · Encrypted"
         }
 
     val honestPrivacyLabel: String
         get() = when (this) {
-            PUBLIC_SIGNED -> "Public. Signed by author. Members and hosting server can read messages."
+            PUBLIC_SIGNED -> "Public. Members and the hosting server can read messages."
             MEMBERS_ONLY -> "Members only. Hosting server enforces access and can read messages."
             PRIVATE_VAULT -> "Private vault. End-to-end encrypted for approved devices."
         }
@@ -138,7 +138,6 @@ data class SpaceMessageInfo(
     val body: String,
     @SerialName("privacy_tier") val privacyTier: SpaceChannelPrivacyTier = SpaceChannelPrivacyTier.PUBLIC_SIGNED,
     @SerialName("author_signature_hex") val authorSignatureHex: String = "",
-    @SerialName("signature_verified") val signatureVerified: Boolean = false,
     @SerialName("reply_to_event_id") val replyToEventId: String? = null,
     @SerialName("edited_at_ms") val editedAtMs: Long? = null,
     val deleted: Boolean = false,
@@ -316,6 +315,8 @@ data class BetaSpace(
     val voiceParticipantsByChannel: Map<String, List<SpaceVoiceParticipant>> = emptyMap(),
     /** Maps PrivateVault channelId -> local real Coppice PQ E2EE conversation ID (`AGENTS.md §2.3`). */
     val vaultConversationIdByChannel: Map<String, String> = emptyMap(),
+    /** Groups that look made for a PrivateVault channel. The user decides whether to use them. */
+    val offeredVaultByChannel: Map<String, String> = emptyMap(),
     /** Latest verified Falcon-signed Quilibrium L1 `SpaceManifestAnchor` control-plane checkpoint. */
     val latestAnchor: SpaceManifestAnchorInfo? = null,
     /** When this phone last brought all of the Space's hubs up to date. */
@@ -743,26 +744,25 @@ object SpaceWsFrameCodec {
 }
 
 /**
- * Auto-binds incoming real Coppice E2EE vault groups to their matching Space `PRIVATE_VAULT` channel.
+ * Finds incoming real Coppice E2EE vault groups for their matching Space `PRIVATE_VAULT` channel. The hub names the
+ * channels and admins, so a match alone proves nothing and the user is asked.
  *
  * Fail-closed rules:
  * - Only active (`!isReadOnlyArchive`), `isLocalCoppiceBacked` group conversations qualify.
  * - Group owner MUST be the Space founder or an explicit Space admin (`manifest.adminAccounts`).
  * - Exact title match `"${space.name} · #${channel.name}"` and a single unambiguous candidate.
- * - Existing valid live bindings are never overwritten.
+ * - Channels with a valid live binding get no offer.
  */
 object SpaceVaultBindingPolicy {
     fun vaultTitle(spaceName: String, channelName: String): String = "$spaceName · #$channelName"
 
-    fun reconcileAutoBoundVaults(
+    fun withOffers(
         spaces: List<BetaSpace>,
         conversations: List<BetaConversation>,
         groupOwnerById: Map<String, String>,
     ): List<BetaSpace> {
-        if (spaces.isEmpty() || conversations.isEmpty() || groupOwnerById.isEmpty()) return spaces
         val activeConvosById = conversations.associateBy { it.id }
         val activeGroups = conversations.filter { it.isGroup && it.isLocalCoppiceBacked && !it.isReadOnlyArchive }
-        if (activeGroups.isEmpty()) return spaces
         return spaces.map { space ->
             val authorizedManagers = buildSet {
                 if (space.manifest.founderAccountHex.isNotBlank()) {
@@ -772,11 +772,10 @@ object SpaceVaultBindingPolicy {
                     if (acct.isNotBlank()) add(acct.trim().lowercase())
                 }
             }
-            if (authorizedManagers.isEmpty()) return@map space
-            var updatedMap = space.vaultConversationIdByChannel
+            val offers = mutableMapOf<String, String>()
             for (ch in space.manifest.channels) {
                 if (ch.privacyTier != SpaceChannelPrivacyTier.PRIVATE_VAULT) continue
-                val existingId = updatedMap[ch.channelId]
+                val existingId = space.vaultConversationIdByChannel[ch.channelId]
                 val existingValid = existingId != null &&
                     activeConvosById[existingId]?.let { it.isLocalCoppiceBacked && !it.isReadOnlyArchive } == true
                 if (existingValid) continue
@@ -786,10 +785,10 @@ object SpaceVaultBindingPolicy {
                         groupOwnerById[convo.id]?.trim()?.lowercase() in authorizedManagers
                 }.singleOrNull()
                 if (match != null) {
-                    updatedMap = updatedMap + (ch.channelId to match.id)
+                    offers[ch.channelId] = match.id
                 }
             }
-            if (updatedMap == space.vaultConversationIdByChannel) space else space.copy(vaultConversationIdByChannel = updatedMap)
+            if (offers == space.offeredVaultByChannel) space else space.copy(offeredVaultByChannel = offers)
         }
     }
 }

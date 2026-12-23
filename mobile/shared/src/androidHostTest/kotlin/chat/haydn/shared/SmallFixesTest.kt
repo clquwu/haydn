@@ -1,0 +1,99 @@
+package chat.haydn.shared
+
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.InetAddress
+import kotlin.concurrent.thread
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.Json
+
+class UsernameRequestTest {
+    private fun request(sealed: String) = PendingHandleRequest(id = 1, handle = "bob", senderAccount = "a", senderDisplayName = "", introText = "", sealedRequestJson = sealed, createdAtMs = 1)
+
+    @Test
+    fun theProofCoversWhatWasSent() {
+        assertEquals("haydn.handle.intro.v4", request("{}").proofScope)
+        assertEquals("haydn.handle.intro.v3", request("").proofScope)
+    }
+}
+
+class InviteServersTest {
+    private val own = listOf("https://a.example/", "https://b.example", "https://c.example", "https://a.example")
+
+    @Test
+    fun invitesAreSpreadOverServersThatAnswer() {
+        val first = (1..60).map { serversForInvite("invite $it", own) { false }.first() }
+        assertEquals(setOf("https://a.example", "https://b.example", "https://c.example"), first.toSet())
+        repeat(20) { round ->
+            val order = serversForInvite("invite $round", own) { it == "https://b.example" }
+            assertEquals(3, order.size)
+            assertEquals("https://b.example", order.last(), "still tried when no other works")
+        }
+    }
+}
+
+class RecordingTimeTest {
+    @Test
+    fun aRecordingIsNeverTooLongToSend() {
+        assertEquals(2_500, recordedMs(1_000, startedAtMs = 10_000, nowMs = 11_500))
+        assertEquals(MAX_VOICE_NOTE_MS, recordedMs(MAX_VOICE_NOTE_MS - 100, startedAtMs = 0, nowMs = 350))
+        assertEquals(0, recordedMs(0, startedAtMs = 10, nowMs = 5))
+    }
+}
+
+class TurnCheckTest {
+    @Test
+    fun onlyUdpAddressesAreAsked() {
+        assertEquals("turn.example" to 3478, turnUdpAddress("turn:turn.example:3478?transport=udp"))
+        assertEquals("turn.example" to 3478, turnUdpAddress("turn:turn.example"))
+        assertEquals("2001:db8::1" to 3479, turnUdpAddress("turn:[2001:db8::1]:3479"))
+        assertEquals("2001:db8::1" to 3478, turnUdpAddress("turn:[2001:db8::1]"))
+        for (other in listOf("turn:turn.example:3478?transport=tcp", "turns:turn.example:5349?transport=tcp", "stun:turn.example", "turn:turn.example:0")) {
+            assertNull(turnUdpAddress(other), other)
+        }
+    }
+
+    @Test
+    fun tcpIsOnlyKeptWhenUdpGetsNoAnswer() = runBlocking {
+        val here = InetAddress.getLoopbackAddress()
+        val server = DatagramSocket(0, here)
+        val silent = DatagramSocket(0, here)
+        thread(isDaemon = true) {
+            val question = DatagramPacket(ByteArray(100), 100)
+            server.receive(question)
+            // An error reply with the same cookie and ID.
+            val reply = "01130000".hexToByteArray() + question.data.copyOfRange(4, 20)
+            server.send(DatagramPacket(reply, reply.size, question.socketAddress))
+        }
+        fun urls(port: Int) = listOf("turn:127.0.0.1:$port?transport=udp", "turn:127.0.0.1:$port?transport=tcp")
+        val given = listOf(server, silent).map { TurnCredentials(urls(it.localPort), "u", "p", 600) }
+        val used = withoutNeedlessTcp(given)
+        assertEquals(given[0].urls.take(1), used[0].urls)
+        assertEquals(given[1], used[1])
+        server.close()
+        silent.close()
+    }
+}
+
+class SavedSizeTest {
+    @Test
+    fun emptyFieldsAreNotWrittenAndComeBackTheSame() {
+        val full = Json { ignoreUnknownKeys = true; encodeDefaults = true }
+        val short = Json { ignoreUnknownKeys = true; encodeDefaults = true; explicitNulls = false }
+        val message = BetaMessage(eventIdHex = "a".repeat(32), fromMe = true, senderName = null, text = "See you at eight", createdAtMs = 1, timeLabel = "09:00")
+        val bundle = PersistedBetaBundle(appState = HaydnAppState(conversations = listOf(
+            BetaConversation(id = "c", coppiceGroupIdHex = "c", title = "Bob", peerAccountIdHex = "b", messages = List(500) { message }),
+        )))
+        val written = short.encodeToString(bundle)
+        assertEquals(bundle, short.decodeFromString(written))
+        assertEquals(bundle, short.decodeFromString(full.encodeToString(bundle)), "saved by an older app")
+        println("500 messages: ${full.encodeToString(bundle).length} characters before, ${written.length} now")
+        assertTrue(written.length * 10 < full.encodeToString(bundle).length * 7)
+        assertFalse("null" in written)
+    }
+}

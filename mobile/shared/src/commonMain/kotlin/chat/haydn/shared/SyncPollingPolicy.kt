@@ -28,6 +28,9 @@ object SyncPollingPolicy {
         else -> 5_000L
     }
 
+    /** Without it the phone sleeps between two checks. The open app keeps the phone awake, and offline there is nothing to check. */
+    fun keepsPhoneAwake(callOngoing: Boolean, appInFront: Boolean, online: Boolean): Boolean = callOngoing || (!appInFront && online)
+
     fun hasActiveEnrollment(state: HaydnAppState): Boolean =
         state.connectingMembers || state.conversations.any { !it.isReadOnlyArchive && !it.isLocalCoppiceBacked }
 

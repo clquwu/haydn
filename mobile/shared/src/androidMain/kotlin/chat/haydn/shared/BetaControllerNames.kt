@@ -45,14 +45,25 @@ internal fun AndroidHaydnBetaController.updateNeededNotice(eventIdHex: String, w
     isNotice = true,
 )
 
-internal fun PersistedBetaBundle.withNameInGroups(account: String, name: String): PersistedBetaBundle {
+/**
+ * [notice] goes into every group the account is in. There, a name that looks like another member's gets a number.
+ */
+internal fun PersistedBetaBundle.withNameInGroups(account: String, newName: String, notice: ((before: String, now: String) -> BetaMessage)? = null): PersistedBetaBundle {
     val groups = smallGroups.mapValues { (_, group) ->
-        if (account in group.memberAccountIds) group.copy(memberDisplayNames = group.memberDisplayNames + (account to name)) else group
+        if (account !in group.memberAccountIds) return@mapValues group
+        val name = if (account == appState.meAccountIdHex) newName
+        else DisplayNamePolicy.distinctFrom(newName, (group.memberDisplayNames - account).values)
+        group.copy(memberDisplayNames = group.memberDisplayNames + (account to name))
     }
     val chats = appState.conversations.map { chat ->
-        val at = groups[chat.id]?.memberAccountIds?.indexOf(account) ?: -1
-        if (at !in chat.memberNames.indices) chat
-        else chat.copy(memberNames = chat.memberNames.toMutableList().also { it[at] = name })
+        val group = groups[chat.id] ?: return@map chat
+        val now = group.memberDisplayNames[account] ?: return@map chat
+        val before = smallGroups.getValue(chat.id).memberDisplayNames[account]
+        val at = group.memberAccountIds.indexOf(account)
+        chat.copy(
+            memberNames = if (at !in chat.memberNames.indices) chat.memberNames else chat.memberNames.toMutableList().also { it[at] = now },
+            messages = if (notice == null || before == null || before == now) chat.messages else chat.messages + notice(before, now),
+        )
     }
     return copy(smallGroups = groups, appState = appState.copy(conversations = chats))
 }

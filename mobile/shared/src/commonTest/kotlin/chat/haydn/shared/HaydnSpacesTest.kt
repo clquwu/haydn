@@ -250,53 +250,54 @@ class HaydnSpacesTest {
         val archivedGroup = founderGroup.copy(id = "grp-archived", coppiceGroupIdHex = "grp-archived", isReadOnlyArchive = true)
         val adminGroup = founderGroup.copy(id = "grp-admin", coppiceGroupIdHex = "grp-admin")
 
-        // 1. Authorized founder group auto-binds cleanly.
-        val boundFounder = SpaceVaultBindingPolicy.reconcileAutoBoundVaults(
+        // 1. Authorized founder group is offered, not used.
+        val boundFounder = SpaceVaultBindingPolicy.withOffers(
             spaces = listOf(space),
             conversations = listOf(founderGroup),
             groupOwnerById = mapOf("grp-founder" to founderHex),
         )
-        assertEquals("grp-founder", boundFounder.single().vaultConversationIdByChannel["core-vault"])
+        assertEquals("grp-founder", boundFounder.single().offeredVaultByChannel["core-vault"])
 
-        // 2. Authorized admin group auto-binds even with uppercase hex.
-        val boundAdmin = SpaceVaultBindingPolicy.reconcileAutoBoundVaults(
+        // 2. Authorized admin group is offered even with uppercase hex.
+        val boundAdmin = SpaceVaultBindingPolicy.withOffers(
             spaces = listOf(space),
             conversations = listOf(adminGroup),
             groupOwnerById = mapOf("grp-admin" to adminHex.uppercase()),
         )
-        assertEquals("grp-admin", boundAdmin.single().vaultConversationIdByChannel["core-vault"])
+        assertEquals("grp-admin", boundAdmin.single().offeredVaultByChannel["core-vault"])
 
         // 3. Regular member / stranger creating same title is REJECTED.
-        val rejectedSpoof = SpaceVaultBindingPolicy.reconcileAutoBoundVaults(
+        val rejectedSpoof = SpaceVaultBindingPolicy.withOffers(
             spaces = listOf(space),
             conversations = listOf(memberSpoof),
             groupOwnerById = mapOf("grp-member" to memberHex),
         )
-        assertTrue(rejectedSpoof.single().vaultConversationIdByChannel.isEmpty())
+        assertTrue(rejectedSpoof.single().offeredVaultByChannel.isEmpty())
 
         // 4. Archived vault group is ignored.
-        val rejectedArchived = SpaceVaultBindingPolicy.reconcileAutoBoundVaults(
+        val rejectedArchived = SpaceVaultBindingPolicy.withOffers(
             spaces = listOf(space),
             conversations = listOf(archivedGroup),
             groupOwnerById = mapOf("grp-archived" to founderHex),
         )
-        assertTrue(rejectedArchived.single().vaultConversationIdByChannel.isEmpty())
+        assertTrue(rejectedArchived.single().offeredVaultByChannel.isEmpty())
 
         // 5. Ambiguous duplicate active authorized groups fail closed.
-        val ambiguous = SpaceVaultBindingPolicy.reconcileAutoBoundVaults(
+        val ambiguous = SpaceVaultBindingPolicy.withOffers(
             spaces = listOf(space),
             conversations = listOf(founderGroup, adminGroup),
             groupOwnerById = mapOf("grp-founder" to founderHex, "grp-admin" to adminHex),
         )
-        assertTrue(ambiguous.single().vaultConversationIdByChannel.isEmpty())
+        assertTrue(ambiguous.single().offeredVaultByChannel.isEmpty())
 
         // 6. Existing valid live binding is never overwritten.
         val alreadyBound = space.copy(vaultConversationIdByChannel = mapOf("core-vault" to "grp-founder"))
-        val kept = SpaceVaultBindingPolicy.reconcileAutoBoundVaults(
+        val kept = SpaceVaultBindingPolicy.withOffers(
             spaces = listOf(alreadyBound),
             conversations = listOf(founderGroup, adminGroup),
             groupOwnerById = mapOf("grp-founder" to founderHex, "grp-admin" to adminHex),
         )
-        assertEquals("grp-founder", kept.single().vaultConversationIdByChannel["core-vault"])
+        assertEquals(listOf(alreadyBound), kept)
+        assertTrue(boundFounder.single().vaultConversationIdByChannel.isEmpty(), "the user is asked first")
     }
 }

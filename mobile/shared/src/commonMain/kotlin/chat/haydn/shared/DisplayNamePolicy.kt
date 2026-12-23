@@ -1,5 +1,8 @@
 package chat.haydn.shared
 
+/** Shown for somebody whose name isn't known yet. Apps also send it to servers in place of the user's name. */
+const val NEW_CONTACT = "New contact"
+
 /** The relay limits display names by UTF-8 bytes, not characters. */
 object DisplayNamePolicy {
     fun fits(value: String): Boolean = value.encodeToByteArray().size <= 64
@@ -14,6 +17,21 @@ object DisplayNamePolicy {
         require(fits(name)) { "Enter a shorter display name" }
         return name
     }
+
+    /** [name], with a number if it would look like one of [taken]. */
+    fun distinctFrom(name: String, taken: Collection<String>): String {
+        val used = taken.map(::look).toSet()
+        return generateSequence(1) { it + 1 }.map { if (it == 1) name else "$name ($it)" }.first { look(it) !in used }
+    }
+
+    private fun look(name: String): String {
+        val lower = name.lowercase()
+        return lower.filter(Char::isLetterOrDigit).ifEmpty { lower.trim() }
+    }
+
+    /** One name for each account, in the same order. */
+    fun distinct(names: List<String>): List<String> =
+        names.fold(emptyList()) { before, name -> before + distinctFrom(name, before) }
 }
 
 internal fun HaydnAppState.withUpdatedDisplayName(newName: String): HaydnAppState {

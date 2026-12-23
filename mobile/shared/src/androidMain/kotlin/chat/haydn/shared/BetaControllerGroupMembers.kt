@@ -166,6 +166,7 @@ private suspend fun AndroidHaydnBetaController.advance(introduction: GroupIntrod
                 expectedOfferSha256 = pins.offerSha256Pin!!,
                 strictOriginUrl = pins.strictOriginUrl,
                 groupOnly = true,
+                creatorName = pins.creatorDisplayName.orEmpty(),
             ),
         )
         return note(introduction.copy(sent = true))

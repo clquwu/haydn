@@ -178,9 +178,13 @@ class HaydnConnectionService : Service() {
                 }
             }
         }
-        // Without this the phone sleeps between two checks and calls don't come through.
-        wakeLock = getSystemService(PowerManager::class.java)
-            .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "haydn:connection").apply { acquire() }
+        val lock = getSystemService(PowerManager::class.java).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "haydn:connection")
+        wakeLock = lock
+        scope.launch {
+            combine(controller.activeCall, lockedCall, appInFront, NetworkWatch.online) { call, ringing, front, online ->
+                SyncPollingPolicy.keepsPhoneAwake(call.phase.ongoing || ringing, front, online)
+            }.collect { if (it && !lock.isHeld) lock.acquire() else if (!it && lock.isHeld) lock.release() }
+        }
         withContext(Dispatchers.Default) { keepChecking(controller) }
     }
 
@@ -191,7 +195,11 @@ class HaydnConnectionService : Service() {
         var upToDateAtMs = SystemClock.elapsedRealtime()
         val seen = mutableMapOf<String, Long>()
         while (true) {
-            appInFront.first { !it }
+            if (appInFront.value) {
+                appInFront.first { !it }
+                // Chats that were made meanwhile. The phone may be locked by now, and this only reads memory.
+                channels = controller.wakeChannels()
+            }
             val lockChange = lockChanges.value
             val returns = NetworkWatch.returns.value
             val reached = try {

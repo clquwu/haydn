@@ -85,6 +85,8 @@ test('a private vault carries encrypted messages', async ({ phones: { alice, bob
   await text(alice, 'Activate encrypted vault').last().tap();
   await expect(text(alice, 'Private vault · Encrypted')).toBeVisible();
   await openChannel(bob, 'core-vault');
+  // Bob decides, because the hub could have made up the channel.
+  await text(bob, 'Use this group').tap();
   await expect(text(bob, 'Private vault · Encrypted')).toBeVisible();
   await send(alice, 'Secret plans');
   await expect(text(bob, 'Secret plans')).toBeVisible();

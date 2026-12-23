@@ -846,6 +846,7 @@ internal suspend fun AndroidHaydnBetaController.pollConversationMessages(meta: C
     val nowMs = PlatformCrypto.nowEpochMillis()
 
     var peerName = convo.title
+    var newName: Pair<String, Long>? = null
     var servers = liveMeta
 
     fun addNotice(notice: BetaMessage) {
@@ -1047,8 +1048,9 @@ internal suspend fun AndroidHaydnBetaController.pollConversationMessages(meta: C
             is EventKind.Unknown -> if (decoded.important) addNotice(updateNeededNotice(decoded.eventIdHex, peerName, safeTs))
             is EventKind.ChatServers -> servers = servers.withServersFrom(k, testBuild, ::mayContact)
             is EventKind.Profile -> if (k.displayName != peerName) {
-                if (!convo.groupOnly) mutableMsgs.add(newNameNotice(decoded.eventIdHex, peerName, k.displayName, safeTs))
+                if (!convo.groupOnly && peerName != NEW_CONTACT) mutableMsgs.add(newNameNotice(decoded.eventIdHex, peerName, k.displayName, safeTs))
                 peerName = k.displayName
+                newName = decoded.eventIdHex to safeTs
             }
             is EventKind.GroupSync -> {
                 runCatching {
@@ -1104,7 +1106,10 @@ internal suspend fun AndroidHaydnBetaController.pollConversationMessages(meta: C
                 twoWayExchangesCompleted = if (triggerNudge) bundle.appState.twoWayExchangesCompleted + 1 else bundle.appState.twoWayExchangesCompleted,
                 showProgressiveRecoveryNudge = if (triggerNudge) true else bundle.appState.showProgressiveRecoveryNudge,
             ),
-        ).let { if (peerName == convo.title) it else it.withNameInGroups(meta.peerAccountIdHex, peerName) },
+        ).let {
+            val (id, at) = newName ?: return@let it
+            it.withNameInGroups(meta.peerAccountIdHex, peerName) { before, now -> newNameNotice(id, before, now, at) }
+        },
     )
     // Audit Codex R12-M08: apply hydrated older reaction updates ONLY AFTER durable commitBundle succeeds!
     if (deferredHydratedReactions.isNotEmpty()) {

@@ -48,6 +48,8 @@ android {
         "../../core/vendor/coppice-client/mobile/android/consumer-rules.pro",
     )
     buildTypes {
+        // For emulators on other computers, once scripts/build_android_coppice.sh has built Coppice for them.
+        if (file("../shared/src/androidMain/jniLibs/x86_64").isDirectory) debug { ndk { abiFilters += "x86_64" } }
         release {
             isMinifyEnabled = true
             isShrinkResources = true

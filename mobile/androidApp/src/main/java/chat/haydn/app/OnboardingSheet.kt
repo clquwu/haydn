@@ -88,7 +88,7 @@ fun HaydnOnboardingScreen(
     val restoreWordsInput = remember { TextFieldState() }
     var importedWords by remember { mutableStateOf(false) }
     var importPending by remember { mutableStateOf(false) }
-    var revokeOtherDevices by remember { mutableStateOf(false) }
+    var revokeOtherDevices by remember { mutableStateOf(true) }
     var showRelayAdvanced by rememberSaveable { mutableStateOf(false) }
 
     LifecycleEventEffect(Lifecycle.Event.ON_STOP) {
@@ -175,7 +175,11 @@ fun HaydnOnboardingScreen(
                             // Audit H-02: explicit lost-device revocation option during restore
                             SettingSwitchRow(
                                 title = "Remove all other devices",
-                                subtitle = "When you restore your account, only this phone will keep access.",
+                                subtitle = if (revokeOtherDevices) {
+                                    "Your old phone and linked browsers lose access. Your contacts start a new chat with this phone."
+                                } else {
+                                    "Your contacts keep writing to your old phone. Those messages won’t arrive here. Only choose this if you still use it."
+                                },
                                 checked = revokeOtherDevices,
                                 onCheckedChange = { revokeOtherDevices = it },
                                 enabled = showRestore && !busy,

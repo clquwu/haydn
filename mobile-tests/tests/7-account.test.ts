@@ -67,8 +67,6 @@ test('a request sent while the phone is lost survives a restore from 24 words', 
   await alice.screen.getByRole('textfield').last().scrollIntoViewIfNeeded();
   await fill(alice.screen.getByRole('textfield').last(), RELAY);
   await alice.screen.keyboard.hide();
-  await text(alice, 'Remove all other devices').scrollIntoViewIfNeeded();
-  await text(alice, 'Remove all other devices').tap();
   await text(alice, 'Restore Haydn account').scrollIntoViewIfNeeded();
   await text(alice, 'Restore Haydn account').tap();
   await enterPin(alice, () => alice.screen.getByLabel('New chat').isVisible());

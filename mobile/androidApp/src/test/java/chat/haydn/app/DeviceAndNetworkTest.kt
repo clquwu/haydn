@@ -4,7 +4,11 @@ import chat.haydn.shared.CompanionLinkRequest
 import chat.haydn.shared.DeviceLinkSession
 import chat.haydn.shared.HaydnAppState
 import chat.haydn.shared.LinkedDeviceInfo
+import chat.haydn.shared.HandlePolicy
 import chat.haydn.shared.RelayAttestationStatus
+import java.io.ByteArrayInputStream
+import java.io.FilterInputStream
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -77,8 +81,24 @@ class DeviceAndNetworkTest {
         assertEquals("Server verification pending", state.relayStatusLabel)
         assertEquals("Standard server (unattested)", status(RelayAttestationStatus.UNATTESTED_SOFTWARE).relayStatusLabel)
         assertEquals("Server verification mismatch", status(RelayAttestationStatus.PIN_MISMATCH).relayStatusLabel)
-        val verified = status(RelayAttestationStatus.VERIFIED_TEE_ENCLAVE)
-        assertEquals("Verified no-log enclave", verified.relayStatusLabel)
-        assertTrue(verified.copy(relayConnected = false).relayStatusLabel.startsWith("Last check"))
+        assertTrue(status(RelayAttestationStatus.PIN_MISMATCH).copy(relayConnected = false).relayStatusLabel.startsWith("Last check"))
+    }
+
+    @Test
+    fun onlyAnAddressThatWorksIsShown() {
+        assertEquals("bob@haydn.example:8443", HandlePolicy.addressOn("bob", "https://haydn.example:8443").toString())
+        assertEquals(null, HandlePolicy.addressOn("bob", "https://[2001:db8::1]"))
+    }
+
+    @Test
+    fun attachmentsAreReadUpToTheLimit() = runBlocking {
+        for (size in listOf(0, 1, 8_192, 8_193, 50_000)) {
+            val bytes = ByteArray(size) { it.toByte() }
+            assertTrue(bytes.contentEquals(ByteArrayInputStream(bytes).readAtMost(50_000)))
+        }
+        assertEquals(null, ByteArrayInputStream(ByteArray(50_001)).readAtMost(50_000))
+        // Many providers don't say how much there is.
+        val unknown = object : FilterInputStream(ByteArrayInputStream(ByteArray(30_000))) { override fun available() = 0 }
+        assertEquals(30_000, unknown.readAtMost(50_000)!!.size)
     }
 }

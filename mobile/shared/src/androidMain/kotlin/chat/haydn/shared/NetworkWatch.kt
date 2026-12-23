@@ -21,6 +21,10 @@ object NetworkWatch {
     private val returnsFlow = MutableStateFlow(0)
     private val closer = Executors.newSingleThreadExecutor { Thread(it, "network-watch").apply { isDaemon = true } }
 
+    private val onlineFlow = MutableStateFlow(true)
+    /** Whether the phone has any connection. True as long as Android didn't say otherwise. */
+    val online: StateFlow<Boolean> = onlineFlow.asStateFlow()
+
     /** Goes up each time the phone is online again, which is a good moment to look for messages. */
     val returns: StateFlow<Int> = returnsFlow.asStateFlow()
 
@@ -31,8 +35,15 @@ object NetworkWatch {
         // Some phones refuse this when too many apps ask. Then everything works as before, only slower.
         runCatching {
             manager.registerDefaultNetworkCallback(object : ConnectivityManager.NetworkCallback() {
-                override fun onAvailable(network: Network) = returnsFlow.update { it + 1 }
-                override fun onLost(network: Network) = closer.execute(::endAll)
+                override fun onAvailable(network: Network) {
+                    onlineFlow.value = true
+                    returnsFlow.update { it + 1 }
+                }
+
+                override fun onLost(network: Network) {
+                    onlineFlow.value = false
+                    closer.execute(::endAll)
+                }
             })
         }
     }

@@ -233,6 +233,7 @@ private suspend fun AndroidHaydnBetaController.beginSync(news: News?): SyncRound
                 expectedOfferSha256 = held.offerSha256,
                 strictOriginUrl = held.strictOriginUrl,
                 groupOnly = held.groupOnly,
+                creatorName = held.creatorName,
             )
         }.onFailure { syncIssues += "sending an invite request" }
         // Once sealed, the request is retried below like any other.
@@ -325,6 +326,7 @@ private suspend fun AndroidHaydnBetaController.syncChat(groupId: String, sync: S
     if (isConversationFenced(groupId)) return true
     val issuesBefore = syncIssues.size
     var finished = false
+    refusedChats.remove(groupId)
 
     if (liveMeta.isOwner) {
         runCatching { serviceOwnerPendingRpcsAndEnrollment(liveMeta) }
@@ -360,6 +362,11 @@ private suspend fun AndroidHaydnBetaController.syncChat(groupId: String, sync: S
                 .onFailure { syncIssues += "checking for new messages" }
         }
     }
+    if (!latestMeta.isOwner && latestMeta.enrollmentComplete && groupId in refusedChats && !hasUnsent(groupId)) {
+        // Only its owner can open it again, and the server then has news. A message that can't be sent is still reported.
+        while (syncIssues.size > issuesBefore) syncIssues.removeAt(syncIssues.lastIndex)
+        return true
+    }
     val settled = bundle.conversationMeta[groupId]?.let {
         it.pendingFinalizedAckJson.isEmpty() && (it.isOwner || it.messageCursor > 0L)
     } ?: true
@@ -388,6 +395,7 @@ private val finishingSteps: List<suspend AndroidHaydnBetaController.(SyncRound) 
     { syncRecoveryDirectoryLocked(force = false) },
     // Layer 3: opt-in encrypted message archive sync (strictly no-op while OFF by default!)
     { if (bundle.appState.messageBackupEnabled) syncMessageArchiveLocked() },
+    { closeOldChats() },
     // Seed-free device linking: poll active 5-minute pairing session if user opened QR/code!
     { if (bundle.appState.activeDeviceLinkSession != null) pollDeviceLinkSessionLocked() },
 )
@@ -492,6 +500,7 @@ private suspend fun AndroidHaydnBetaController.publishAccountChanges(
     }
 
     if (!updateChatServers()) syncIssues += "updating the server of a chat"
+    runCatching { checkRemovalEverywhere() }
 
     // 0c. Reconcile ambiguous pre-PUT public handle publications & retry pending removals (Audit Codex R11-H04 / R12-H04)
     if (bundle.pendingHandlePublications.isNotEmpty()) {
@@ -845,6 +854,11 @@ private suspend fun AndroidHaydnBetaController.checkHandleRequests(
         }
         val freshlyVerified = mutableListOf<PendingHandleRequest>()
         for (hreq in handleFetchRes?.items.orEmpty()) {
+            if (hreq.senderAccount in bundle.blockedAccounts) {
+                // Blocked on another server. If this one doesn't answer, the next sync tells it.
+                runCatching { declineOnServer(relay, hreq, block = true) }
+                continue
+            }
             if (hreq.introProofJson.isBlank() ||
                 !Regex("^[0-9a-f]{64}$").matches(hreq.clientRequestId)
             ) {
@@ -867,7 +881,7 @@ private suspend fun AndroidHaydnBetaController.checkHandleRequests(
                             "haydn.handle.group.v1|${hreq.handle}".toByteArray(Charsets.UTF_8),
                         ).toHexLower()
                         val isSealedV4 = hreq.sealedRequestJson.isNotBlank()
-                        val scopeLabel = if (isSealedV4) "haydn.handle.intro.v4" else "haydn.handle.intro.v3"
+                        val scopeLabel = hreq.proofScope
                         val expectedBody = if (isSealedV4) {
                             val sealedSha = PlatformCrypto.sha256(hreq.sealedRequestJson.toByteArray(Charsets.UTF_8)).toHexLower()
                             "haydn.handle.v4|${hreq.handle}|${hreq.senderAccount}|${app.meAccountIdHex}|${hreq.clientRequestId}|$sealedSha"
@@ -1063,7 +1077,7 @@ private suspend fun AndroidHaydnBetaController.advanceOutgoingHandles(
     // 4b. Retry unsubmitted handle requests idempotently (R8-M03 / Neon R9-L03 / Codex R10-M05 / R10-M06 / R11-M04 / R11-L02), then advance decisions!
     for ((handleKey, pendingHandleRaw) in bundle.pendingOutgoingHandles.toMap()) {
         // Audit Codex R11-L02: migrate legacy handle requests with createdAtMs <= 0 so they age cleanly!
-        val pendingHandle = if (pendingHandleRaw.createdAtMs <= 0L) {
+        var pendingHandle = if (pendingHandleRaw.createdAtMs <= 0L) {
             val stamped = pendingHandleRaw.copy(createdAtMs = nowMs)
             commitBundle(bundle.copy(pendingOutgoingHandles = bundle.pendingOutgoingHandles + (handleKey to stamped)))
             stamped
@@ -1088,22 +1102,16 @@ private suspend fun AndroidHaydnBetaController.advanceOutgoingHandles(
             hasDurableReqId
         ) {
             val target = "/v1/handles/${pendingHandle.handle}/request"
-            val bodyObj = if (pendingHandle.sealedRequestJson.isNotBlank()) {
-                JSONObject()
-                    .put("sender_display_name", "")
-                    .put("intro_text", "")
-                    .put("sealed_request_json", pendingHandle.sealedRequestJson)
-                    .put("intro_proof_json", pendingHandle.introProofJson)
-                    .put("request_id", pendingHandle.requestId)
-            } else {
-                JSONObject()
-                    .put("sender_display_name", pendingHandle.senderDisplayName.ifEmpty { app.meName })
-                    .put("intro_text", pendingHandle.introText)
-                    .put("intro_proof_json", pendingHandle.introProofJson)
-                    .put("request_id", pendingHandle.requestId)
-            }
-            val bodyBytes = bodyObj.toString().toByteArray(Charsets.UTF_8)
             val retryHandle = runCatching {
+                if (pendingHandle.sealedRequestJson.isBlank()) {
+                    // Saved by an older version, in a form the server could read.
+                    val sealed = sealWaitingUsernameRequest(relay, pendingHandle)
+                    pendingHandle = sealed ?: pendingHandle.copy(retryAfterMs = nowMs + 6L * 3_600_000L)
+                    commitBundle(bundle.copy(pendingOutgoingHandles = bundle.pendingOutgoingHandles + (handleKey to pendingHandle)))
+                    if (sealed == null) return@runCatching null
+                }
+                val bodyBytes = SealedUsernameRequest(pendingHandle.sealedRequestJson, pendingHandle.introProofJson)
+                    .body(pendingHandle.requestId).toByteArray(Charsets.UTF_8)
                 relay.submitHandleRequest(
                     pendingHandle.handle,
                     bodyBytes,
@@ -1116,6 +1124,7 @@ private suspend fun AndroidHaydnBetaController.advanceOutgoingHandles(
                 // Audit Codex R12-M05: do NOT `continue`! Still poll decision below using durable requestId!
             } else {
                 when (val outcome = retryHandle.getOrThrow()) {
+                    null -> Unit
                     is HandleSubmitResult.Accepted -> {
                         val finalReqId = outcome.requestId
                             .takeIf { Regex("^[0-9a-f]{64}$").matches(it) } ?: pendingHandle.requestId

@@ -69,6 +69,8 @@ data class HaydnAppState(
     val activeInviteCode: String? = null,
     val activeInviteLink: String? = null,
     val linkedDevices: List<LinkedDeviceInfo> = emptyList(),
+    /** Servers that may still accept a removed device, because they haven't confirmed the account's new record. */
+    val removalNotConfirmedBy: List<String> = emptyList(),
     val activeDeviceLinkSession: DeviceLinkSession? = null,
     val spaceHubUrls: List<String> = listOf("http://127.0.0.1:8788"),
     val spaces: List<BetaSpace> = emptyList(),

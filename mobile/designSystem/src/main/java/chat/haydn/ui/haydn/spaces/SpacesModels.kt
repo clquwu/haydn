@@ -16,7 +16,6 @@ data class SpaceMessage(
     val authorId: String = author,
     val timestamp: Long = 0,
     val id: String = "$author:$time",
-    val signatureVerified: Boolean = false,
     val replyPreview: String? = null,
     val edited: Boolean = false,
     val deleted: Boolean = false,
@@ -38,6 +37,8 @@ data class VoiceSession(
     val localOnly: Boolean = true,
     val speakerOn: Boolean? = null,
     val statusLabel: String? = null,
+    /** Connected, but this person hears nothing. */
+    val silent: Boolean = false,
 )
 
 data class SpaceChannel(
@@ -47,6 +48,8 @@ data class SpaceChannel(
     val listeners: List<Listener> = emptyList(),
     val id: String = name,
     val privacyClaims: Boolean = false,
+    /** Describes the group that an admin made for this vault, until the user agrees to use it. */
+    val offeredGroup: String? = null,
     val readOnly: Boolean = false,
     val canReadHosted: Boolean = kind == ChannelKind.Public || kind == ChannelKind.Members,
 ) {
@@ -86,7 +89,7 @@ internal fun ChannelKind.notice(privacyClaims: Boolean) = when (this) {
     ChannelKind.Vault -> if (privacyClaims) ChannelNotice(
         "Private vault · Encrypted", "Private vault. End-to-end encrypted for approved devices.",
     ) else ChannelNotice("Private vault", "Choose who can take part before sending messages.")
-    ChannelKind.Stage -> ChannelNotice("Audio only", "Join as a listener.")
+    ChannelKind.Stage -> ChannelNotice("Audio only", "Join to talk.")
 }
 
 enum class SpaceSheet { Add, Create, Join, Channel, Invite, Info, Vault, Pinned, Message }
@@ -119,6 +122,7 @@ class SpacesActions(
     val leaveVoice: () -> Unit = {},
     val channel: ChannelActions? = null,
     val canManageChannels: Boolean = false,
+    val useOfferedGroup: () -> Unit = {},
     /** Whether search covers the whole Space. Null when there is only one channel to search. */
     val searchEverywhere: Boolean? = null,
     val setSearchEverywhere: (Boolean) -> Unit = {},

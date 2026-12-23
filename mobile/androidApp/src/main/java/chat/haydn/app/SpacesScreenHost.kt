@@ -111,6 +111,7 @@ internal fun SpacesScreenHost(
         voiceJoinError = voiceJoinError,
         actions = SpacesActions(
             canManageChannels = access.channels,
+            useOfferedGroup = { if (sid != null && cid != null) scope.launch { controller.useOfferedVault(sid, cid) } },
             chats = onChats, you = onYou, selectSpace = { selected = it },
             sheet = { sheet = SpaceSheetRequest(it, channelId = cid) },
             selectChannel = { channelId = it }, chatVisible = { visible = it },

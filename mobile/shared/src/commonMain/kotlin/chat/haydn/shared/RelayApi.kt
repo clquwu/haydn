@@ -1,13 +1,17 @@
 package chat.haydn.shared
 
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonNames
 
+@OptIn(ExperimentalSerializationApi::class)
 @Serializable
 data class RelayServicesHealth(
     // Audit R7-L08: default missing capability flags to false (unavailable) instead of optimistically true!
     val edge: Boolean = false,
-    @SerialName("quil_anchor") val quilAnchor: Boolean = false,
+    /** Accounts and usernames. Servers from before December 2026 call it `quil_anchor`. */
+    @SerialName("accounts") @JsonNames("quil_anchor") val quilAnchor: Boolean = false,
     val sia: Boolean = false,
     val turn: Boolean = false,
     val wake: Boolean = false,
@@ -192,6 +196,8 @@ interface HaydnRelayApi {
         accountIdHex: String,
         statementJson: String,
         requireAllOperators: Boolean = false,
+        /** With [requireAllOperators]: a server that can't be reached doesn't count while at least half of them accept it. */
+        allowOutage: Boolean = false,
     )
 
     suspend fun fetchLatestAccountStatementChecked(

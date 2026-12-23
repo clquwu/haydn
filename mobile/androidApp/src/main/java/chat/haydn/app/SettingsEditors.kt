@@ -144,8 +144,8 @@ internal fun UsernameRow(
     ExpandableRow("Username", Icons.Rounded.AlternateEmail, progress ?: state.usernameStatus(inSettings = true)) {
         if (error != null) InlineFeedback(error, isError = true)
         SheetHint("Anyone who types your exact public username can request a chat. Haydn doesn’t suggest usernames.")
-        val server = state.publishedHandleOrigins.firstOrNull()?.substringAfter("://")
-        if (state.publicHandlePublished && server != null) SheetHint("People on other servers type @${state.meHandle}@$server")
+        val address = state.publishedHandleOrigins.firstNotNullOfOrNull { HandlePolicy.addressOn(state.meHandle, it) }
+        if (state.publicHandlePublished && address != null) SheetHint("People on other servers type @$address")
         SheetTextField(
             state = field,
             label = "Username",
@@ -183,7 +183,6 @@ internal fun UsernameRow(
 internal val HaydnAppState.relayStatusLabel: String
     get() {
         val label = when (relayAttestationStatus) {
-            RelayAttestationStatus.VERIFIED_TEE_ENCLAVE -> "Verified no-log enclave"
             RelayAttestationStatus.UNATTESTED_SOFTWARE -> "Standard server (unattested)"
             RelayAttestationStatus.PIN_MISMATCH -> "Server verification mismatch"
             RelayAttestationStatus.UNKNOWN -> return "Server verification pending"

@@ -1,0 +1,65 @@
+package chat.haydn.shared
+
+import kotlin.test.Test
+import kotlin.test.assertEquals
+
+class ClosingChatsTest {
+    private val a = "https://a.example"
+    private val b = "https://b.example"
+    private val away = "https://away.example"
+    private val old = "1".repeat(64)
+    private val new = "2".repeat(64)
+
+    private fun chat(id: String, owner: Boolean = true, second: String = "", closedOn: List<String> = emptyList()) = ConversationCryptoMeta(
+        groupIdHex = id, isOwner = owner, ownerContactHex = "", ownerPublicKeyHex = "", peerAccountIdHex = "p",
+        originOperatorUrl = "$a/", secondOperatorUrl = second, closedOn = closedOn,
+    )
+    private fun shown(id: String, archived: Boolean) =
+        BetaConversation(id = id, coppiceGroupIdHex = id, title = id, peerAccountIdHex = "p", isReadOnlyArchive = archived)
+    private fun bundle(vararg chats: Pair<ConversationCryptoMeta, Boolean>) = PersistedBetaBundle(
+        conversationMeta = chats.associate { (meta, _) -> meta.groupIdHex to meta },
+        appState = HaydnAppState(relayUrls = listOf("$a/", b), conversations = chats.map { (meta, archived) -> shown(meta.groupIdHex, archived) }),
+    )
+
+    @Test
+    fun onlyArchivedChatsOfThisAccountAreClosed() {
+        assertEquals(mapOf(a to listOf(old), b to listOf(old)), bundle(chat(old, second = b) to true, chat(new) to false).archivedChatsToClose())
+        assertEquals(mapOf(b to listOf(old)), bundle(chat(old, second = b, closedOn = listOf(a)) to true).archivedChatsToClose())
+        assertEquals(emptyMap(), bundle(chat(old, owner = false) to true).archivedChatsToClose())
+    }
+
+    @Test
+    fun aRestoreClosesTheOldChatsButNeverANewOne() {
+        val contacts = listOf(
+            RecoveryContactEntry(old, "p", "Bob", originOperatorUrl = a, isOwner = true),
+            RecoveryContactEntry("3".repeat(64), "p", "Carol", originOperatorUrl = away, isOwner = true),
+            RecoveryContactEntry("4".repeat(64), "p", "Dan", originOperatorUrl = away),
+            RecoveryContactEntry("not a chat", "p", "Eve", originOperatorUrl = a, isOwner = true),
+        )
+        val all = "/v1/delivery/groups/close"
+        fun one(id: String) = "/v1/delivery/groups/$id/close"
+        assertEquals(emptyMap(), bundle().withOldChats(contacts), "the other devices still use them")
+
+        val restored = bundle().withOtherDevicesRemoved().let { it.copy(oldChatsToClose = it.withOldChats(contacts)) }
+        assertEquals(listOf(a, b), restored.appState.removalNotConfirmedBy)
+        assertEquals(listOf(all), restored.closeTargets(a, emptyList()))
+        assertEquals(listOf(all), restored.closeTargets(b, emptyList()))
+        assertEquals(listOf(one("3".repeat(64))), restored.closeTargets(away, emptyList()))
+
+        // The server was down until now, and there is a new chat on it.
+        val later = restored.copy(conversationMeta = mapOf(new to chat(new)))
+        assertEquals(listOf(one(old)), later.closeTargets(a, emptyList()))
+        assertEquals(listOf(all), later.closeTargets(b, emptyList()))
+        val live = bundle(chat(old) to false).withOtherDevicesRemoved().withOldChats(contacts)
+        assertEquals(listOf(""), live[a], "the backup was read again and names a chat of this phone")
+    }
+
+    @Test
+    fun aBundleFromAnOlderAppHasNothingToClose() {
+        val json = kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
+        val before = json.decodeFromString<PersistedBetaBundle>("""{"appState":{"meName":"Alice","relayAttestationStatus":"VERIFIED_TEE_ENCLAVE"}}""")
+        assertEquals(RelayAttestationStatus.UNATTESTED_SOFTWARE, before.appState.relayAttestationStatus)
+        assertEquals(PersistedBetaBundle().oldChatsToClose, before.oldChatsToClose)
+        assertEquals(emptySet(), before.blockedAccounts)
+    }
+}

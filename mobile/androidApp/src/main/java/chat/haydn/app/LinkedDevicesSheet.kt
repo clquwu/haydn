@@ -78,7 +78,8 @@ internal fun LinkedDevicesSheet(state: HaydnAppState, controller: HaydnBetaContr
                         check(removing in controller.state.value.linkedDevices)
                         controller.revokeLinkedDevice(removing.deviceIdHex, words).getOrThrow()
                         removingId = null
-                        "Device removed."
+                        if (controller.state.value.removalNotConfirmedBy.isEmpty()) "Device removed."
+                        else "Device removed on the servers that answered. Haydn tells the others as soon as they answer."
                     }
                 }
             }
@@ -142,6 +143,12 @@ internal fun LinkedDevicesSheet(state: HaydnAppState, controller: HaydnBetaContr
                 }
                 if (state.linkedDevices.any { !it.isCurrentDevice }) {
                     SheetHint("A linked browser works while Haydn is open on this phone.")
+                }
+                if (state.removalNotConfirmedBy.isNotEmpty()) {
+                    SheetHint(
+                        "Not confirmed yet by ${state.removalNotConfirmedBy.joinToString { it.substringAfter("://") }}. " +
+                            "A device you removed may still have access there.",
+                    )
                 }
                 if (full) SheetHint("Remove a device before linking another.")
                 Button(

@@ -318,3 +318,93 @@ internal suspend fun AndroidHaydnBetaController.publishQueuedHandleInternal(clea
     }
 }
 
+/** A hello and a name that only the owner of the username can open, and this account's signature. */
+internal class SealedUsernameRequest(val sealedJson: String, val proofJson: String) {
+    /** Older servers expect the first two fields. */
+    fun body(requestId: String): String = JSONObject()
+        .put("sender_display_name", "")
+        .put("intro_text", "")
+        .put("sealed_request_json", sealedJson)
+        .put("intro_proof_json", proofJson)
+        .put("request_id", requestId)
+        .toString()
+}
+
+internal suspend fun AndroidHaydnBetaController.declineOnServer(relay: HttpRelayClient, request: PendingHandleRequest, block: Boolean) {
+    val body = JSONObject()
+        .put("accept", false)
+        .put("block_sender", block)
+        .put("decision_payload", JSONObject.NULL)
+        .toString()
+        .toByteArray(Charsets.UTF_8)
+    val target = "/v1/handles/requests/${request.id}/decision"
+    relay.decideHandleRequest(request.id, body, proofSigner("POST", target, body), strictOperatorUrl = request.originOperatorUrl.ifEmpty { null })
+}
+
+/** What the signature in a request covers. Older apps sent requests that their server could read. */
+internal val PendingHandleRequest.proofScope: String
+    get() = if (sealedRequestJson.isNotBlank()) "haydn.handle.intro.v4" else "haydn.handle.intro.v3"
+
+/** Nothing is sent when the account behind [handle] has no verified key to seal it with. */
+internal suspend fun AndroidHaydnBetaController.sealUsernameRequest(
+    relay: HttpRelayClient,
+    handle: String,
+    lookup: ExactHandleLookup,
+    requestId: String,
+    introText: String,
+): SealedUsernameRequest {
+    val key = lookup.sealedIntroPubkeyHex.lowercase()
+    check(Regex("^[0-9a-f]{64}$").matches(key) && lookup.sealedIntroProofJson.isNotBlank()) { HandlePolicy.CANNOT_SEAL }
+    val found = relay.fetchLatestAccountStatementChecked(
+        lookup.accountId,
+        statementVerifier(),
+        requireAllOperators = (relay.operatorUrls.size >= 2),
+        allowOutage = true,
+    ) as? StatementFetchResult.Found ?: throw IOException("Could not check the account of @$handle")
+    verifyStatementJsonAndMeta(lookup.accountId, found.statementJson, null)
+    val verified = runCatching {
+        verifyPeerAsyncDeviceDocument(
+            peerAccountIdHex = lookup.accountId,
+            peerLatestStmtJson = found.statementJson,
+            docEnvObj = JSONObject(lookup.sealedIntroProofJson),
+            groupHex = PlatformCrypto.sha256("haydn.handle.pubkey.group.v1|$handle".toByteArray(Charsets.UTF_8)).toHexLower(),
+            scopeLabel = "haydn.handle.pubkey.v1",
+            transcriptBytes = "haydn.handle.pubkey.v1|$handle|${lookup.accountId}|$key".toByteArray(Charsets.UTF_8),
+            maxLifetimeSecs = 366L * 86_400L,
+        )
+    }.isSuccess
+    check(verified) { HandlePolicy.CANNOT_SEAL }
+    val sealed = SealedIntroCrypto.sealUsernameRequest(
+        recipientPubKeyHex = key,
+        aadString = "haydn.handle_req.v1|$handle|${lookup.accountId}|${bundle.appState.meAccountIdHex}|$requestId",
+        displayName = bundle.appState.meName,
+        introText = introText,
+    )
+    return SealedUsernameRequest(sealed, signUsernameRequest(handle, lookup.accountId, requestId, sealed))
+}
+
+internal fun AndroidHaydnBetaController.signUsernameRequest(handle: String, account: String, requestId: String, sealedJson: String): String {
+    val digest = PlatformCrypto.sha256(sealedJson.toByteArray(Charsets.UTF_8)).toHexLower()
+    return signAsyncDeviceDocument(
+        groupHex = PlatformCrypto.sha256("haydn.handle.group.v1|$handle".toByteArray(Charsets.UTF_8)).toHexLower(),
+        scopeLabel = "haydn.handle.intro.v4",
+        transcriptBytes = "haydn.handle.v4|$handle|${bundle.appState.meAccountIdHex}|$account|$requestId|$digest".toByteArray(Charsets.UTF_8),
+        expiresSecs = PlatformCrypto.nowEpochMillis() / 1000L + 30L * 86_400L,
+    ).toString()
+}
+
+/** Null when that isn't possible for now. */
+internal suspend fun AndroidHaydnBetaController.sealWaitingUsernameRequest(
+    relay: HttpRelayClient,
+    waiting: PendingOutgoingHandleRequest,
+): PendingOutgoingHandleRequest? {
+    val server = waiting.originOperatorUrl
+    val lookup = (if (server.isEmpty()) relay.lookupExactHandle(waiting.handle) else relay.lookupExactHandleOnOperator(waiting.handle, server))
+        ?.takeIf { it.accountId == waiting.targetAccount } ?: return null
+    val request = try {
+        sealUsernameRequest(relay, waiting.handle, lookup, waiting.requestId, waiting.introText)
+    } catch (_: IllegalStateException) {
+        return null
+    }
+    return waiting.copy(sealedRequestJson = request.sealedJson, introProofJson = request.proofJson, senderDisplayName = "")
+}

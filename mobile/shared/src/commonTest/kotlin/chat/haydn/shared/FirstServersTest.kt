@@ -32,4 +32,11 @@ class FirstServersTest {
         val existing = HaydnAppState(storageInitState = StorageInitState.READY)
         assertEquals(existing.relayUrls, existing.withServersFrom(list).relayUrls)
     }
+
+    @Test
+    fun olderServersCallTheirAccountsAnchor() {
+        for (name in listOf("accounts", "quil_anchor")) {
+            assertEquals(true, kotlinx.serialization.json.Json.decodeFromString<RelayServicesHealth>("""{"edge":true,"$name":true}""").quilAnchor, name)
+        }
+    }
 }

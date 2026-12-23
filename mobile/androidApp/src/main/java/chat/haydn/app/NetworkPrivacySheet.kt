@@ -60,7 +60,7 @@ internal fun NetworkPrivacySheet(state: HaydnAppState, controller: HaydnBetaCont
                     } else MaterialTheme.colorScheme.onSurface,
                 )
                 if (state.relayAttestationSummary.isNotBlank()) SheetHint(state.relayAttestationSummary)
-                SheetHint("This check compares the server’s reported measurement with the ones you save below.")
+                SheetHint("This check compares the server’s reported measurement with the ones you save below. A server can report anything, so a match is no proof.")
             }
         }
         SheetHint("All fields are optional. Clear a field and save to turn that option off.")

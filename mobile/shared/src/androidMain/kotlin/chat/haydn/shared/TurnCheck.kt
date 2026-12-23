@@ -1,0 +1,64 @@
+package chat.haydn.shared
+
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.InetSocketAddress
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.withContext
+
+/*
+ * WebRTC reserves a place on a forwarding server for every address it is given, over UDP and TCP at once. TCP is only
+ * needed where a network blocks UDP, so a call first asks the server over UDP. It answers even without a password.
+ */
+
+/** One can go down during a call. More would only be reserved for nothing. */
+internal const val SERVERS_PER_CALL = 2
+private const val TRIES = 2
+private const val ANSWER_MS = 400
+
+internal suspend fun withoutNeedlessTcp(servers: List<TurnCredentials>): List<TurnCredentials> = withContext(Dispatchers.IO) {
+    coroutineScope {
+        servers.map { server ->
+            async {
+                val udp = server.urls.filter { turnUdpAddress(it) != null }
+                if (udp.size < server.urls.size && udp.any { answersOverUdp(turnUdpAddress(it)!!) }) server.copy(urls = udp) else server
+            }
+        }.awaitAll()
+    }
+}
+
+/** Host and port of a `turn:` address that uses UDP. */
+internal fun turnUdpAddress(url: String): Pair<String, Int>? {
+    if (!url.startsWith("turn:")) return null
+    val query = url.substringAfter('?', "")
+    if (query.isNotEmpty() && query != "transport=udp") return null
+    val place = url.removePrefix("turn:").substringBefore('?')
+    val port = place.substringAfterLast(':', "").takeIf { ']' !in it }.orEmpty()
+    val host = (if (port.isEmpty()) place else place.dropLast(port.length + 1)).trimEnd(':').removeSurrounding("[", "]")
+    return if (host.isEmpty()) null else host to if (port.isEmpty()) 3478 else port.toIntOrNull()?.takeIf { it in 1..65535 } ?: return null
+}
+
+/** Any answer to a request for a place counts, also that a password is missing. */
+internal fun answersOverUdp(address: Pair<String, Int>): Boolean = runCatching {
+    DatagramSocket().use { socket ->
+        socket.soTimeout = ANSWER_MS
+        socket.connect(InetSocketAddress(address.first, address.second))
+        val id = PlatformCrypto.randomBytes(12)
+        // Allocate, 8 bytes of attributes, the STUN cookie, an ID, and the attribute that asks for UDP (RFC 8656).
+        val question = "000300082112a442".hexToBytes() + id + "0019000411000000".hexToBytes()
+        repeat(TRIES) {
+            socket.send(DatagramPacket(question, question.size))
+            val reply = DatagramPacket(ByteArray(1500), 1500)
+            try {
+                socket.receive(reply)
+            } catch (_: java.net.SocketTimeoutException) {
+                return@repeat
+            }
+            if (reply.length >= 20 && reply.data.copyOfRange(4, 20).contentEquals(question.copyOfRange(4, 20))) return true
+        }
+        false
+    }
+}.getOrDefault(false)

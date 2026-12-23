@@ -201,6 +201,7 @@ internal suspend fun AndroidHaydnBetaController.approveDeviceLinkRequestInternal
             accountIdHex = meAcct,
             statementJson = stmtJson,
             requireAllOperators = (relay.operatorUrls.size >= 2),
+            allowOutage = true,
         )
         if (add) {
             // Saved before the SDK sees it, so being killed in between is repaired at the next start.
@@ -357,6 +358,7 @@ internal suspend fun AndroidHaydnBetaController.revokeLinkedDeviceInternal(
             accountIdHex = meAcct,
             statementJson = newStmtJson,
             requireAllOperators = (relay.operatorUrls.size >= 2),
+            allowOutage = true,
         )
         // Saved before the SDK sees it, so being killed in between is repaired at the next start.
         commitBundle(bundle.copy(pendingOwnAccountStatements = listOf(newStmtJson)))
@@ -378,7 +380,8 @@ internal suspend fun AndroidHaydnBetaController.revokeLinkedDeviceInternal(
                     pendingOwnAccountStatements = emptyList(),
                     linkedDeviceLabels = bundle.linkedDeviceLabels - targetId,
                     appState = bundle.appState.copy(
-                        lastSyncLabel = "Device removed and revoked across servers",
+                        removalNotConfirmedBy = bundle.serversWithOwnRecord(),
+                        lastSyncLabel = "Device removed",
                         lastError = null,
                     ),
                 ),
@@ -386,6 +389,7 @@ internal suspend fun AndroidHaydnBetaController.revokeLinkedDeviceInternal(
         )
         // The next sync repeats this for any server that did not answer.
         updateChatServers(now = true)
+        checkRemovalEverywhere()
         Unit
     }
 }

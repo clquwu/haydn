@@ -49,6 +49,8 @@ internal suspend fun AndroidHaydnBetaController.backfillAccountHistoryToOperator
     expectedDigestHex: String? = null,
     requireAllDestinations: Boolean = (targetUrls.size >= 2),
     through: List<String>? = null,
+    /** With [requireAllDestinations]: enough that half of them have it. The others get it later, see `refreshOwnStatementsStrict`. */
+    allowOutage: Boolean = false,
 ): List<String> {
     val historyByRev = java.util.TreeMap<Long, String>()
     val digestByRev = mutableMapOf<Long, String>()
@@ -89,7 +91,7 @@ internal suspend fun AndroidHaydnBetaController.backfillAccountHistoryToOperator
         expectedRevision ?: 0L,
     )
 
-    var anyDestOk = false
+    var destsOk = 0
     var lastDestErr: Throwable? = null
     for (dest in targetUrls.distinct()) {
         try {
@@ -120,14 +122,14 @@ internal suspend fun AndroidHaydnBetaController.backfillAccountHistoryToOperator
                     singleDest.publishAccountStatement(accountIdHex, stmt, requireAllOperators = true)
                 }
             }
-            anyDestOk = true
+            destsOk++
         } catch (t: Throwable) {
             if (t is IllegalStateException) throw t
             lastDestErr = t
-            if (requireAllDestinations) throw t
+            if (requireAllDestinations && !allowOutage) throw t
         }
     }
-    if (!anyDestOk) {
+    if (destsOk == 0 || (requireAllDestinations && destsOk * 2 < targetUrls.distinct().size)) {
         throw (lastDestErr ?: IOException("No destination operators accepted account history backfill"))
     }
 
@@ -138,6 +140,7 @@ internal suspend fun AndroidHaydnBetaController.backfillAccountHistoryToOperator
                 accountIdHex = accountIdHex,
                 verifier = statementVerifier(),
                 requireAllOperators = requireAllDestinations,
+                allowOutage = allowOutage,
             )
         ) {
             is StatementFetchResult.Found -> {
@@ -156,6 +159,7 @@ internal suspend fun AndroidHaydnBetaController.backfillAccountHistoryToOperator
                             fromRevision = expectedRevision,
                             verifier = statementVerifier(),
                             requireAllOperators = requireAllDestinations,
+                            allowOutage = allowOutage,
                             expectedMinRevision = expectedRevision,
                             expectedDigestAtMinRev = expectedDigestHex,
                         ).getOrThrow()
@@ -455,6 +459,7 @@ internal suspend fun AndroidHaydnBetaController.resumePendingRestoreTransaction(
                 expectedRevision = tx.expectedRevision,
                 expectedDigestHex = tx.expectedDigestHex,
                 requireAllDestinations = requireAll,
+                allowOutage = !tx.isFreshCreate,
             )
         } catch (fork: IllegalStateException) {
             throw fork
@@ -638,11 +643,7 @@ internal suspend fun AndroidHaydnBetaController.resumePendingRestoreTransaction(
                     meDeviceIdHex = tx.deviceIdHex,
                     wordsSaved = !tx.isFreshCreate,
                     relayUrls = tx.relayUrls,
-                    lastSyncLabel = when {
-                        tx.isFreshCreate -> "Account ready"
-                        tx.revokeOtherDevices -> "Account restored · Other devices removed"
-                        else -> "Account restored"
-                    },
+                    lastSyncLabel = if (tx.isFreshCreate) "Account ready" else "Account restored",
                 ),
                 myLatestStatementJson = tx.statementJson,
                 // Audit Neon R9-H01 / Codex R9-H03: check independent `publicationConfirmed` flag (NEVER `phase < CONFIRMED`)!
@@ -650,7 +651,7 @@ internal suspend fun AndroidHaydnBetaController.resumePendingRestoreTransaction(
                 pendingHandlePublications = onboardingPublications(chosenHandle, cleanName, tx.relayUrls),
                 // Audit Codex R12-H04: restored accounts start with handleDiscoveryReconciled=false so we never falsely report invitation-only!
                 handleDiscoveryReconciled = tx.isFreshCreate,
-            ),
+            ).let { if (tx.isFreshCreate || !tx.revokeOtherDevices) it else it.withOtherDevicesRemoved() },
         )
     }
     liveFencedConversations.clear()

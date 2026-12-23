@@ -2,11 +2,14 @@ package chat.haydn.shared
 
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonNames
 
+@OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
 @Serializable
 enum class RelayAttestationStatus {
     UNKNOWN,
-    VERIFIED_TEE_ENCLAVE,
+    /** Older versions called a matching report verified. */
+    @JsonNames("VERIFIED_TEE_ENCLAVE")
     UNATTESTED_SOFTWARE,
     PIN_MISMATCH,
 }
@@ -26,8 +29,8 @@ data class RelayAttestationReport(
 )
 
 /**
- * Evaluates a relay's `/v1/attestation` document honestly without ever claiming hardware
- * enclave verification unless a real TEE mode + quote + pinned measurement match!
+ * Compares a relay's `/v1/attestation` document with the user's pinned measurements. Nothing here checks the quote's
+ * signature, so any server can report any measurement: a match is never called verified.
  */
 object RelayAttestationVerifier {
     private val VALID_TEE_MODES = setOf("aws_nitro_enclave", "amd_sev_snp", "intel_tdx")
@@ -64,11 +67,11 @@ object RelayAttestationVerifier {
         }
         if (cleanPins.isEmpty()) {
             return RelayAttestationStatus.UNATTESTED_SOFTWARE to
-                "$modeLabel quote published (PCR0 ${pcr0.take(12)}…). Add a pinned measurement in Settings to verify."
+                "$modeLabel quote published (PCR0 ${pcr0.take(12)}…). Haydn can’t check that it is true."
         }
         return if (pcr0 in cleanPins) {
-            RelayAttestationStatus.VERIFIED_TEE_ENCLAVE to
-                "Verified no-log enclave ($modeLabel · PCR0 ${pcr0.take(12)}…)"
+            RelayAttestationStatus.UNATTESTED_SOFTWARE to
+                "The server reports the measurement you saved ($modeLabel · ${pcr0.take(12)}…). Haydn can’t check that it is true."
         } else {
             RelayAttestationStatus.PIN_MISMATCH to
                 "$modeLabel measurement (${pcr0.take(12)}…) does not match your pinned enclave measurements."

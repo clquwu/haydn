@@ -422,6 +422,7 @@ internal data class PendingOwnerDecisionMeta(
     val isHandleFlow: Boolean,
     val inviteToken: String,
     val handleReqId: Long,
+    val helloWasReadable: Boolean = false,
 )
 
 /** Audit R5-H06: atomically write & fsync `owner.ns` mapping file using tmp + fsync + Os.rename + dir fsync! */
@@ -1031,13 +1032,13 @@ internal suspend fun AndroidHaydnBetaController.createDirectDmAsOwner(
             val anchorExpires = (PlatformCrypto.nowEpochMillis() / 1000L) + 7L * 24 * 3600
             val decisionScope = if (decisionBindContext != null) {
                 PlatformCrypto.sha256(
-                    "haydn.decision.v2|${decisionBindContext.token}|${decisionBindContext.offerSha256}|${decisionBindContext.introReceiptHex}|$groupIdHex|${app.meAccountIdHex}|$peerAccount|$ownerContactHex|$myOffer|${app.meName}$capSuffix"
+                    "haydn.decision.v2|${decisionBindContext.token}|${decisionBindContext.offerSha256}|${decisionBindContext.introReceiptHex}|$groupIdHex|${app.meAccountIdHex}|$peerAccount|$ownerContactHex|$myOffer|$NEW_CONTACT$capSuffix"
                         .toByteArray(Charsets.UTF_8),
                 )
             } else {
                 val rid = handleRequestId.orEmpty()
                 PlatformCrypto.sha256(
-                    "haydn.decision.handle.v3|$rid|$groupIdHex|${app.meAccountIdHex}|$peerAccount|$ownerContactHex|$myOffer|${app.meName}$capSuffix"
+                    "haydn.decision.handle.v3|$rid|$groupIdHex|${app.meAccountIdHex}|$peerAccount|$ownerContactHex|$myOffer|$NEW_CONTACT$capSuffix"
                         .toByteArray(Charsets.UTF_8),
                 )
             }
@@ -1048,7 +1049,8 @@ internal suspend fun AndroidHaydnBetaController.createDirectDmAsOwner(
                 .put("owner_public_key", ownerPubKeyHex)
                 .put("owner_contact", ownerContactHex)
                 .put("owner_account", app.meAccountIdHex)
-                .put("owner_name", app.meName)
+                // The server can read this. The name goes out as the first message of the chat, see chatsWithOldName below.
+                .put("owner_name", NEW_CONTACT)
                 .put("owner_member", myMemberId)
                 .put("owner_offer", myOffer)
                 .put("owner_binding", JSONObject(myBindingJson))
@@ -1082,7 +1084,7 @@ internal suspend fun AndroidHaydnBetaController.createDirectDmAsOwner(
                 fromMe = false,
                 senderName = peerDisplayName,
                 text = introText,
-                isPreEnrollmentPlaintextIntro = pendingDecisionMeta.isHandleFlow,
+                isPreEnrollmentPlaintextIntro = pendingDecisionMeta.helloWasReadable,
                 createdAtMs = now,
                 timeLabel = formatTime(now),
             )
@@ -1148,6 +1150,7 @@ internal suspend fun AndroidHaydnBetaController.createDirectDmAsOwner(
                 bundle.copy(
                     peerStatementsJson = bundle.peerStatementsJson + (peerAccount to peerStmtJson),
                     conversationMeta = bundle.conversationMeta + (groupIdHex to meta),
+                    chatsWithOldName = bundle.chatsWithOldName + groupIdHex,
                     pendingOwnerDecisions = bundle.pendingOwnerDecisions + (pendingDec.key to pendingDec),
                     pendingGroupRegistrations = bundle.pendingGroupRegistrations - pendingDecisionMeta.key,
                     appState = bundle.appState.copy(

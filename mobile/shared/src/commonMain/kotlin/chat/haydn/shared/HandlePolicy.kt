@@ -8,6 +8,8 @@ package chat.haydn.shared
 object HandlePolicy {
     const val FORMAT_ERROR = "Use 3–32 characters from a–z, 0–9, dots and underscores. Don’t put dots together or at either end."
 
+    const val CANNOT_SEAL = "This person’s app can’t receive private requests yet. Ask them to update Haydn, or send them an invite link."
+
     fun isValidOptional(raw: String): Boolean = raw.isBlank() || normalizeExact(raw) != null
 
     /** A restore must never publish a username left in the new-account form. */
@@ -32,6 +34,9 @@ object HandlePolicy {
         if (host.length > 253 || !HOST.matches(host)) return null
         return normalizeExact(text.substringBefore('@'))?.let { HandleAddress(it, host) }
     }
+
+    /** What people on other servers type. Null when [parseAddress] wouldn't take it, for example with an IPv6 address. */
+    fun addressOn(handle: String, origin: String): HandleAddress? = parseAddress("$handle@${origin.substringAfter("://")}")
 
     private val HOST = Regex("""[a-z0-9-]+(\.[a-z0-9-]+)+(:\d{1,5})?""")
 }

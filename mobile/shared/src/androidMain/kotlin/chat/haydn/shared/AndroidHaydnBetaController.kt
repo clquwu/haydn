@@ -215,6 +215,10 @@ class AndroidHaydnBetaController(
     internal val refusedSecondServers = java.util.concurrent.ConcurrentHashMap<String, Set<String>>()
     /** Chats that their first server doesn't know any more, but the second does. The owner registers them again. */
     internal val chatsLostByServer: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
+    /** Chats that no server knows any more. Usually their owner archived them. */
+    internal val refusedChats: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
+    /** By server, when to ask it again to close old chats. */
+    internal val closeRetryAtMs = java.util.concurrent.ConcurrentHashMap<String, Long>()
     /** Read while the phone is locked: where to ask about a wake channel when the first server is down. */
     @Volatile internal var secondWakeServers: Map<String, String> = emptyMap()
     internal var cachedRelaySocks5: String = ""
@@ -578,8 +582,8 @@ class AndroidHaydnBetaController(
 
     internal fun reconcileVaultBindings(target: PersistedBetaBundle): PersistedBetaBundle {
         val app = target.appState
-        if (app.spaces.isEmpty() || target.smallGroups.isEmpty()) return target
-        val updatedSpaces = SpaceVaultBindingPolicy.reconcileAutoBoundVaults(
+        if (app.spaces.isEmpty()) return target
+        val updatedSpaces = SpaceVaultBindingPolicy.withOffers(
             spaces = app.spaces,
             conversations = app.conversations,
             groupOwnerById = target.smallGroups.mapValues { it.value.ownerAccountIdHex },
@@ -948,7 +952,7 @@ class AndroidHaydnBetaController(
             // Chats, invites and groups keep using their server without it. Only usernames need it.
             val newSet = cleaned.map { it.trim().trimEnd('/').lowercase() }.toSet()
             // A server that is gone can't give a username back, and must not keep anybody from leaving it.
-            val gone = bundle.appState.relayUrls.map { it.trim().trimEnd('/') }.filter { it !in cleaned && it in bundle.serversDownSinceMs }.toSet()
+            val gone = bundle.appState.relayUrls.map { it.trim().trimEnd('/') }.filter { it !in cleaned && isGivenUp(it) }.toSet()
             fun leaves(origin: String) = origin.isNotEmpty() && origin !in newSet && origin !in gone.map { it.lowercase() }
             val dependentOrigins = buildList {
                 bundle.pendingOutgoingHandles.values.forEach { h ->
@@ -1208,7 +1212,7 @@ class AndroidHaydnBetaController(
             .put("expires_at_ms", expires)
         val bodyBytes = bodyObj.toString().toByteArray(Charsets.UTF_8)
         val originOp = try {
-            relayClient().createInvite(bodyBytes, proofSigner("POST", "/v1/invites", bodyBytes), strictOperatorUrl = server)
+            publishInvite(token, bodyBytes, server)
         } catch (t: Throwable) {
             // Roll back pre-persisted unpublished mapping cleanly if relay creation failed
             runCatching {
@@ -1270,6 +1274,7 @@ class AndroidHaydnBetaController(
                     expectedCreatorAccount = parsed.accountPin!!,
                     expectedOfferSha256 = parsed.offerSha256Pin!!,
                     strictOriginUrl = parsed.strictOriginUrl,
+                    creatorName = parsed.creatorDisplayName.orEmpty(),
                 )
             }.onFailure {
                 if (isDebuggableBuild()) android.util.Log.w("HaydnInvite", "request not sent: ${it.javaClass.simpleName}: ${it.message}")
@@ -1283,6 +1288,7 @@ class AndroidHaydnBetaController(
         expectedOfferSha256: String,
         strictOriginUrl: String? = null,
         groupOnly: Boolean = false,
+        creatorName: String = "",
     ): Boolean {
         val app = bundle.appState
         val trimmed = introText.trim().truncateUtf8Bytes(HaydnConstants.MAX_INTRO_TEXT_BYTES)
@@ -1327,7 +1333,7 @@ class AndroidHaydnBetaController(
         val issuedSecs = offerObj.optLong("issued", 0L)
         if (issuedSecs > nowSecs) {
             require(issuedSecs - nowSecs <= MAX_CLOCK_DIFFERENCE_SECS) { "Check the date and time on this phone, then try again." }
-            val held = HeldInviteRequest(token, trimmed, expectedCreatorAccount, expectedOfferSha256, strictOriginUrl, groupOnly, issuedSecs, preview.expiresAtMs)
+            val held = HeldInviteRequest(token, trimmed, expectedCreatorAccount, expectedOfferSha256, strictOriginUrl, groupOnly, issuedSecs, preview.expiresAtMs, creatorName)
             commitBundle(
                 bundle.copy(
                     heldInviteRequests = bundle.heldInviteRequests + (token to held),
@@ -1365,7 +1371,7 @@ class AndroidHaydnBetaController(
         // BEFORE network reservation so an interrupted HTTP response NEVER loses the receipt AND expired invites stop polling!
         val fallbackExpiry = PlatformCrypto.nowEpochMillis() + 24L * 3600_000L
         val resolvedExpiry = preview.expiresAtMs.takeIf { it > 0L } ?: fallbackExpiry
-        val resolvedCreatorName = preview.creatorDisplayName.ifBlank { "your contact" }
+        val resolvedCreatorName = runCatching { DisplayNamePolicy.requireValid(creatorName.ifBlank { preview.creatorDisplayName }) }.getOrDefault(NEW_CONTACT)
         val prePinned = PendingOutgoingInvite(
             token = token,
             creatorAccount = expectedCreatorAccount,
@@ -1401,7 +1407,7 @@ class AndroidHaydnBetaController(
                         token to prePinned.copy(originOperatorUrl = originOp, submitted = true)
                     ),
                     appState = if (groupOnly) bundle.appState else bundle.appState.copy(
-                        lastSyncLabel = "Waiting for ${preview.creatorDisplayName} to accept",
+                        lastSyncLabel = "Waiting for $resolvedCreatorName to accept",
                         lastError = null,
                     ),
                 ),
@@ -1776,99 +1782,22 @@ class AndroidHaydnBetaController(
                 val requestId = existingReq?.requestId?.takeIf { Regex("^[0-9a-f]{64}$").matches(it) }
                     ?: PlatformCrypto.randomBytes(32).toHexLower()
                 val nowMs = PlatformCrypto.nowEpochMillis()
-                val nowSecs = nowMs / 1000L
-                val handleGroupHex = PlatformCrypto.sha256("haydn.handle.group.v1|$clean".toByteArray(Charsets.UTF_8)).toHexLower()
-
-                // Metadata reduction (1B): verify recipient's Falcon-signed X25519 sealed-intro pubkey and E2E encrypt
-                // {display_name, intro_text} so the username relay sees ZERO plaintext!
-                var sealedRequestJson = existingReq?.sealedRequestJson.orEmpty()
-                if (sealedRequestJson.isBlank() &&
-                    Regex("^[0-9a-f]{64}$").matches(lookup.sealedIntroPubkeyHex.lowercase()) &&
-                    lookup.sealedIntroProofJson.isNotBlank()
-                ) {
-                    val targetStmt = when (
-                        val r = relay.fetchLatestAccountStatementChecked(
-                            lookup.accountId,
-                            statementVerifier(),
-                            requireAllOperators = (relay.operatorUrls.size >= 2),
-                            allowOutage = true,
-                        )
-                    ) {
-                        is StatementFetchResult.Found -> {
-                            verifyStatementJsonAndMeta(lookup.accountId, r.statementJson, null)
-                            r.statementJson
-                        }
-                        else -> null
-                    }
-                    if (targetStmt != null) {
-                        val pkGroupHex = PlatformCrypto.sha256("haydn.handle.pubkey.group.v1|$clean".toByteArray(Charsets.UTF_8)).toHexLower()
-                        val pkTranscript = "haydn.handle.pubkey.v1|$clean|${lookup.accountId}|${lookup.sealedIntroPubkeyHex.lowercase()}".toByteArray(Charsets.UTF_8)
-                        val pkVerified = runCatching {
-                            verifyPeerAsyncDeviceDocument(
-                                peerAccountIdHex = lookup.accountId,
-                                peerLatestStmtJson = targetStmt,
-                                docEnvObj = JSONObject(lookup.sealedIntroProofJson),
-                                groupHex = pkGroupHex,
-                                scopeLabel = "haydn.handle.pubkey.v1",
-                                transcriptBytes = pkTranscript,
-                                maxLifetimeSecs = 366L * 86_400L,
-                            )
-                        }.isSuccess
-                        if (pkVerified) {
-                            val aad = "haydn.handle_req.v1|$clean|${lookup.accountId}|${bundle.appState.meAccountIdHex}|$requestId"
-                            sealedRequestJson = SealedIntroCrypto.sealUsernameRequest(
-                                recipientPubKeyHex = lookup.sealedIntroPubkeyHex.lowercase(),
-                                aadString = aad,
-                                displayName = bundle.appState.meName,
-                                introText = trimmed,
-                            )
-                        }
-                    }
-                }
-                val (introProof, bodyJson) = if (sealedRequestJson.isNotBlank()) {
-                    val sealedSha = PlatformCrypto.sha256(sealedRequestJson.toByteArray(Charsets.UTF_8)).toHexLower()
-                    val transcriptV4 = "haydn.handle.v4|$clean|${bundle.appState.meAccountIdHex}|${lookup.accountId}|$requestId|$sealedSha"
-                        .toByteArray(Charsets.UTF_8)
-                    val proofV4 = signAsyncDeviceDocument(
-                        groupHex = handleGroupHex,
-                        scopeLabel = "haydn.handle.intro.v4",
-                        transcriptBytes = transcriptV4,
-                        expiresSecs = nowSecs + 30L * 86_400L,
-                    )
-                    proofV4 to JSONObject()
-                        .put("sender_display_name", "")
-                        .put("intro_text", "")
-                        .put("sealed_request_json", sealedRequestJson)
-                        .put("intro_proof_json", proofV4.toString())
-                        .put("request_id", requestId)
-                } else {
-                    val transcript = "haydn.handle.v3|$clean|${bundle.appState.meAccountIdHex}|${lookup.accountId}|$requestId|$trimmed"
-                        .toByteArray(Charsets.UTF_8)
-                    val proofV3 = signAsyncDeviceDocument(
-                        groupHex = handleGroupHex,
-                        scopeLabel = "haydn.handle.intro.v3",
-                        transcriptBytes = transcript,
-                        expiresSecs = nowSecs + 30L * 86_400L,
-                    )
-                    proofV3 to JSONObject()
-                        .put("sender_display_name", bundle.appState.meName)
-                        .put("intro_text", trimmed)
-                        .put("intro_proof_json", proofV3.toString())
-                        .put("request_id", requestId)
-                }
+                val request = existingReq?.takeIf { it.sealedRequestJson.isNotBlank() }
+                    ?.let { SealedUsernameRequest(it.sealedRequestJson, signUsernameRequest(clean, lookup.accountId, requestId, it.sealedRequestJson)) }
+                    ?: sealUsernameRequest(relay, clean, lookup, requestId, trimmed)
+                val bodyJson = request.body(requestId)
                 val target = "/v1/handles/$clean/request"
-                val bodyBytes = bodyJson.toString().toByteArray(Charsets.UTF_8)
+                val bodyBytes = bodyJson.toByteArray(Charsets.UTF_8)
                 val pendingPre = PendingOutgoingHandleRequest(
                     handle = clean,
                     targetAccount = lookup.accountId,
-                    targetDisplayName = lookup.displayName.ifBlank { "@$clean" },
+                    targetDisplayName = "@$pendingKey",
                     requestId = requestId,
                     originOperatorUrl = lookup.originOperatorUrl,
                     createdAtMs = existingReq?.createdAtMs ?: nowMs,
                     introText = trimmed,
-                    sealedRequestJson = sealedRequestJson,
-                    introProofJson = introProof.toString(),
-                    senderDisplayName = if (sealedRequestJson.isNotBlank()) "" else bundle.appState.meName,
+                    sealedRequestJson = request.sealedJson,
+                    introProofJson = request.proofJson,
                     submitted = existingReq?.submitted == true,
                 )
                 commitBundle(bundle.copy(pendingOutgoingHandles = bundle.pendingOutgoingHandles + (pendingKey to pendingPre)))
@@ -1986,36 +1915,27 @@ class AndroidHaydnBetaController(
             }.getOrNull()
 
             if (!accept) {
-                val bodyBytes = JSONObject()
-                    .put("accept", false)
-                    .put("block_sender", blockSender)
-                    .put("decision_payload", JSONObject.NULL)
-                    .toString()
-                    .toByteArray(Charsets.UTF_8)
-                relayClient().decideHandleRequest(
-                    request.id,
-                    bodyBytes,
-                    proofSigner("POST", target, bodyBytes),
-                    strictOperatorUrl = strictOp,
-                )
+                declineOnServer(relayClient(), request, blockSender)
                 val nextReplayMap = bundle.usedScopedReplayNonces
                     .filterValues { it >= nowSecs }
                     .let { pruned ->
                         if (parsedProofNonceAndExpiry != null) {
-                            val scopedKey = "${request.senderAccount}|haydn.handle.intro.v3|${parsedProofNonceAndExpiry.first}"
+                            val scopedKey = "${request.senderAccount}|${request.proofScope}|${parsedProofNonceAndExpiry.first}"
                             pruned + (scopedKey to parsedProofNonceAndExpiry.second)
                         } else pruned
                     }
                 commitBundle(
                     bundle.copy(
                         usedScopedReplayNonces = nextReplayMap,
+                        blockedAccounts = if (blockSender) bundle.blockedAccounts + request.senderAccount else bundle.blockedAccounts,
                         pendingGroupRegistrations = bundle.pendingGroupRegistrations - decisionKey,
                         unnotifiedIncomingKeys = bundle.unnotifiedIncomingKeys.filterNot {
                             it == "hreq|${request.originOperatorUrl}|${request.id}"
                         },
                         appState = bundle.appState.copy(
                             pendingHandleRequests = bundle.appState.pendingHandleRequests.filterNot {
-                                it.id == request.id && it.originOperatorUrl == request.originOperatorUrl
+                                (it.id == request.id && it.originOperatorUrl == request.originOperatorUrl) ||
+                                    (blockSender && it.senderAccount == request.senderAccount)
                             },
                             lastSyncLabel = if (blockSender) "Request declined and sender blocked" else "Request declined",
                         ),
@@ -2045,7 +1965,7 @@ class AndroidHaydnBetaController(
             }
             val handleGroupHex = PlatformCrypto.sha256("haydn.handle.group.v1|${request.handle}".toByteArray(Charsets.UTF_8)).toHexLower()
             val isSealedV4 = request.sealedRequestJson.isNotBlank()
-            val scopeLabel = if (isSealedV4) "haydn.handle.intro.v4" else "haydn.handle.intro.v3"
+            val scopeLabel = request.proofScope
             val expectedTranscript = if (isSealedV4) {
                 val sealedSha = PlatformCrypto.sha256(request.sealedRequestJson.toByteArray(Charsets.UTF_8)).toHexLower()
                 "haydn.handle.v4|${request.handle}|${request.senderAccount}|${bundle.appState.meAccountIdHex}|${request.clientRequestId}|$sealedSha"
@@ -2080,6 +2000,8 @@ class AndroidHaydnBetaController(
                     isHandleFlow = true,
                     inviteToken = "",
                     handleReqId = request.id,
+                    // An older app sent it in a form its server could read.
+                    helloWasReadable = !isSealedV4,
                 ),
                 publishDecision = { decisionPayload ->
                     val bodyBytes = JSONObject()
@@ -2771,10 +2693,6 @@ class AndroidHaydnBetaController(
                     error(res.reason)
                 is MediaDownloadResult.Unavailable ->
                     error(HaydnErrorCopy.FILE_UNAVAILABLE)
-            }
-            val actualSha = PlatformCrypto.sha256(ciphertext).toHexLower()
-            require(actualSha == expectedShaLower) {
-                "Encrypted media digest mismatch. Refusing corrupted/tampered blob."
             }
             val key = keyHex.hexToBytes()
             val aad = "haydn.media.v1|$groupIdHex|$objectIdHex".toByteArray(Charsets.UTF_8)
@@ -3707,7 +3625,6 @@ class AndroidHaydnBetaController(
                 createdAtMs = ts,
                 body = body.trim(),
                 privacyTier = SpaceChannelPrivacyTier.PRIVATE_VAULT,
-                signatureVerified = true,
                 replyToEventId = replyToEventId,
             )
         } else {
@@ -3920,6 +3837,17 @@ class AndroidHaydnBetaController(
         activateSpacePrivateVaultFlow(spaceId, channelId, memberConversationIds)
     }
 
+    override suspend fun useOfferedVault(spaceId: String, channelId: String): Result<Unit> = serializedTx {
+        runCatching {
+            val spaces = bundle.appState.spaces.map { space ->
+                val group = space.offeredVaultByChannel[channelId]
+                if (space.id != spaceId || group == null) space
+                else space.copy(vaultConversationIdByChannel = space.vaultConversationIdByChannel + (channelId to group))
+            }
+            commitBundle(bundle.copy(appState = bundle.appState.copy(spaces = spaces)))
+        }
+    }
+
     override suspend fun replicateSpaceToBackupHubs(spaceId: String): Result<Int> = runCatching {
         val space = state.value.spaces.first { it.id == spaceId }
         if (space.hubs.size < 2) 0 else copyBetweenHubs(space, space.activeHubUrl.ifBlank { space.hubs.first() })
@@ -3948,7 +3876,11 @@ class AndroidHaydnBetaController(
         }
         val strictOp = meta.originOperatorUrl.ifEmpty { null }
         if (kind == 0) {
-            relay.exchangeDeliveryBlocking(req, strictOp, meta.secondOperatorUrl.ifEmpty { null }) { chatsLostByServer += meta.groupIdHex }
+            relay.exchangeDeliveryBlocking(
+                req, strictOp, meta.secondOperatorUrl.ifEmpty { null },
+                onLostChat = { chatsLostByServer += meta.groupIdHex },
+                onRefused = { refusedChats += meta.groupIdHex },
+            )
         } else {
             // Audit M-05: NEVER reenter CoppiceAccount inside a CoppiceEndpoint transport callback!
             val (tok, base) = ownerSession

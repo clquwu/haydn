@@ -303,6 +303,9 @@ interface HaydnBetaController {
         channelId: String,
         memberConversationIds: List<String> = emptyList(),
     ): Result<String> = Result.failure(UnsupportedOperationException("Not supported on this platform"))
+    /** Links the group in [BetaSpace.offeredVaultByChannel] to its channel, once the user agreed. */
+    suspend fun useOfferedVault(spaceId: String, channelId: String): Result<Unit> =
+        Result.failure(UnsupportedOperationException("Not supported on this platform"))
     // Phase 5: Zero-SPOF Standby Hub Replication
     suspend fun replicateSpaceToBackupHubs(spaceId: String): Result<Int> =
         Result.success(0)
