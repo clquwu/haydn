@@ -5,6 +5,10 @@ import chat.haydn.shared.BetaDeliveryStatus
 import chat.haydn.shared.BetaMessage
 import chat.haydn.shared.BetaTrustStatus
 import chat.haydn.shared.HaydnAppState
+import chat.haydn.shared.imageLabel
+import chat.haydn.shared.isGif
+import chat.haydn.shared.sentToSomeLabel
+import chat.haydn.shared.summary
 import chat.haydn.ui.model.ChatMessage
 import chat.haydn.ui.model.ConversationItem
 import chat.haydn.ui.model.DeliveryState
@@ -14,20 +18,7 @@ import chat.haydn.ui.model.HaydnFixture
 import chat.haydn.ui.model.LinkedDevice
 import chat.haydn.ui.model.TrustState
 
-internal fun BetaMessage.isGif() =
-    fileMimeType.equals("image/gif", ignoreCase = true) || fileName?.endsWith(".gif", ignoreCase = true) == true
-
-private fun BetaMessage.imageLabel(): String? = when {
-    isGif() -> "GIF"
-    fileMimeType?.startsWith("image/", ignoreCase = true) == true -> "Photo"
-    else -> null
-}
-
-internal fun BetaMessage.replyTargetText(): String =
-    text?.takeIf { it.isNotBlank() } ?: imageLabel() ?: when {
-        voiceDurationMs != null -> "Voice note"
-        else -> fileName?.takeIf { it.isNotBlank() } ?: "Message"
-    }
+internal fun BetaMessage.replyTargetText(): String = summary() ?: "Message"
 
 /**
  * Pure mapper from live KMP [HaydnAppState] to the locked Material 3 Expressive [HaydnFixture].
@@ -130,7 +121,7 @@ object HaydnFixtureMapper {
             previewSender = if (isReadOnlyArchive || last?.isNotice == true) null else if (last?.fromMe == true) "You" else if (isGroup) last?.senderName else null,
             timeLabel = last?.timeLabel ?: "",
             unreadCount = unreadCount,
-            tailState = last?.takeUnless { isReadOnlyArchive || it.isNotice }?.delivery?.toDeliveryState(),
+            tailState = last?.takeUnless { isReadOnlyArchive || it.isNotice }?.toDeliveryState(),
             hasKeyChangeWarning = trustStatus == BetaTrustStatus.KEY_CHANGED,
         )
     }
@@ -143,10 +134,12 @@ object HaydnFixtureMapper {
         )
     }
 
-    private fun BetaDeliveryStatus.toDeliveryState(): DeliveryState = when (this) {
+    private fun BetaMessage.toDeliveryState(): DeliveryState? = when (delivery) {
+        null -> null
         BetaDeliveryStatus.QUEUED_OFFLINE -> DeliveryState.WaitingForConnection
         BetaDeliveryStatus.SENDING -> DeliveryState.Sending
         BetaDeliveryStatus.SENT_TO_RELAY -> DeliveryState.Sent
+        BetaDeliveryStatus.SENT_TO_SOME -> DeliveryState.SentToSome(sentToSomeLabel())
         BetaDeliveryStatus.DELIVERED_TO_DEVICE -> DeliveryState.Delivered
         BetaDeliveryStatus.QUARANTINED_REVOKED -> DeliveryState.Failed
         BetaDeliveryStatus.FAILED -> DeliveryState.Failed
@@ -192,7 +185,7 @@ object HaydnFixtureMapper {
                 },
                 file = file,
                 timeLabel = msg.timeLabel,
-                delivery = msg.delivery?.toDeliveryState(),
+                delivery = msg.toDeliveryState(),
                 isFirstInRun = isFirst,
                 isLastInRun = isLast,
                 reactions = msg.reactions.values.groupingBy { it }.eachCount().toList(),

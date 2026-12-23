@@ -109,8 +109,7 @@ internal suspend fun AndroidHaydnBetaController.completeOnboardingInternal(
                 }
                 val promotedBundle = stateStore.load()
                 val reconciled = reopenExistingAccountStatus(promotedBundle)
-                hydratedOlderMessages.clear()
-                hydratedEarliestCursor.clear()
+                forgetLoadedHistory()
                 bundle = reconciled.copy(
                     appState = reconciled.appState.copy(
                         storageInitState = StorageInitState.READY,
@@ -561,8 +560,7 @@ internal suspend fun AndroidHaydnBetaController.completeOnboardingInternal(
         clearCachedKeyStores()
         verifiedStatementCache.clear()
         lastFullHousekeepingAtMs = 0L
-        hydratedOlderMessages.clear()
-        hydratedEarliestCursor.clear()
+        forgetLoadedHistory()
         cachedRelayClient = null
         commitBundle(freshBundle)
         // Audit R4-H07 / R5-H07 / R8-H03: verify immediate cold readback & native account reopen,

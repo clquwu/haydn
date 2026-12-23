@@ -38,9 +38,11 @@ internal fun BetaMessage.isExpired(nowMs: Long): Boolean = expiresAtMs?.let { it
 internal fun BetaConversation.withoutExpired(nowMs: Long): BetaConversation? {
     val expired = messages.filter { it.isExpired(nowMs) }.map { it.eventIdHex }.toSet()
     if (expired.isEmpty()) return null
+    val left = messages.filterNot { it.eventIdHex in expired }
+    val unread = unreadIds.filterNot { it in expired }
     return copy(
-        messages = messages.filterNot { it.eventIdHex in expired }.map {
-            if (it.replyToEventIdHex in expired) it.copy(replyPreviewText = null) else it
-        },
+        messages = left.map { if (it.replyToEventIdHex in expired) it.copy(replyPreviewText = null) else it },
+        unreadIds = unread,
+        unreadCount = (unreadCount - (unreadIds.size - unread.size)).coerceIn(0, left.count { !it.fromMe }),
     )
 }

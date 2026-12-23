@@ -655,8 +655,7 @@ internal suspend fun AndroidHaydnBetaController.resumePendingRestoreTransaction(
         )
     }
     liveFencedConversations.clear()
-    hydratedOlderMessages.clear()
-    hydratedEarliestCursor.clear()
+    forgetLoadedHistory()
     if (existingMatchedPrePromoted != null) {
         bundle = existingMatchedPrePromoted
     }

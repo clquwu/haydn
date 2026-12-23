@@ -109,7 +109,7 @@ private suspend fun AndroidHaydnBetaController.beginSync(news: News?): SyncRound
         hasUnfinishedRequests(nowTickMs) ||
         bundle.pendingOutgoingInvites.values.any { !it.groupOnly } ||
         bundle.heldInviteRequests.values.any { !it.groupOnly } ||
-        bundle.pendingOutgoingHandles.isNotEmpty()
+        bundle.pendingOutgoingHandles.any { (key, request) -> !request.submitted || isTimeToAsk(key, request.createdAtMs, nowTickMs) }
     val canUseActiveThreadFastPath =
         news == null &&
         fgId != null &&
@@ -243,7 +243,7 @@ private suspend fun AndroidHaydnBetaController.beginSync(news: News?): SyncRound
     }
 
     advanceOutgoingInvites(relay, app, nowMs, syncIssues)
-    advanceOutgoingHandles(relay, app, nowMs, syncIssues)
+    advanceOutgoingHandles(relay, app, nowMs, syncIssues, news?.account.orEmpty().any { (name, mark) -> changeMemory.watch.hasNews(name, mark) })
 
     // Audit Codex R10-M10: record exact newly observed incoming invite/handle request keys at ingestion!
     val prevInvTokens = bundle.appState.pendingRequests.map { it.token }.toSet()
@@ -393,8 +393,8 @@ private val finishingSteps: List<suspend AndroidHaydnBetaController.(SyncRound) 
     },
     // Layer 2: event-driven recovery directory sync (ONLY uploads when contacts/profile/relays changed!)
     { syncRecoveryDirectoryLocked(force = false) },
-    // Layer 3: opt-in encrypted message archive sync (strictly no-op while OFF by default!)
-    { if (bundle.appState.messageBackupEnabled) syncMessageArchiveLocked() },
+    // Layer 3: the message backup, or what is left to delete of one that was turned off.
+    { syncMessageArchiveLocked() },
     { closeOldChats() },
     // Seed-free device linking: poll active 5-minute pairing session if user opened QR/code!
     { if (bundle.appState.activeDeviceLinkSession != null) pollDeviceLinkSessionLocked() },
@@ -1068,11 +1068,16 @@ private suspend fun AndroidHaydnBetaController.advanceOutgoingInvites(
     }
 }
 
+private fun AndroidHaydnBetaController.isTimeToAsk(handleKey: String, requestedAtMs: Long, nowMs: Long): Boolean =
+    nowMs - (handleAskedAtMs[handleKey] ?: 0L) >= SyncPollingPolicy.answerPauseMs(nowMs - requestedAtMs)
+
 private suspend fun AndroidHaydnBetaController.advanceOutgoingHandles(
     relay: HttpRelayClient,
     app: HaydnAppState,
     nowMs: Long,
     syncIssues: MutableList<String>,
+    /** The server said that something about the account changed, which may be the answer. */
+    hasNews: Boolean,
 ) {
     // 4b. Retry unsubmitted handle requests idempotently (R8-M03 / Neon R9-L03 / Codex R10-M05 / R10-M06 / R11-M04 / R11-L02), then advance decisions!
     for ((handleKey, pendingHandleRaw) in bundle.pendingOutgoingHandles.toMap()) {
@@ -1166,6 +1171,8 @@ private suspend fun AndroidHaydnBetaController.advanceOutgoingHandles(
             continue
         }
         val livePendingHandle = bundle.pendingOutgoingHandles[handleKey] ?: continue
+        if (pendingHandle.submitted && !hasNews && !isTimeToAsk(handleKey, pendingHandle.createdAtMs, nowMs)) continue
+        handleAskedAtMs[handleKey] = nowMs
         val reqId = livePendingHandle.requestId.takeIf { Regex("^[0-9a-f]{64}$").matches(it) }
         val decisionFetch = runCatching {
             val target = if (reqId != null) {

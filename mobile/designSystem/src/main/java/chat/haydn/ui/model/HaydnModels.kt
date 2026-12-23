@@ -29,6 +29,9 @@ sealed interface DeliveryState {
     data object WaitingForConnection : DeliveryState
     data object Sending : DeliveryState
     data object Sent : DeliveryState
+
+    /** Not everyone in the group has it. [text] says who doesn't. */
+    data class SentToSome(val text: String) : DeliveryState
     data object Delivered : DeliveryState
     data class Read(val time: String) : DeliveryState
 
@@ -43,6 +46,7 @@ fun DeliveryState.label(): String = when (this) {
     DeliveryState.WaitingForConnection -> "Waiting for connection"
     DeliveryState.Sending -> "Sending…"
     DeliveryState.Sent -> "Sent"
+    is DeliveryState.SentToSome -> text
     DeliveryState.Delivered -> "Delivered"
     is DeliveryState.Read -> "Read $time"
     is DeliveryState.Held -> "Held for $recipientFirstName"

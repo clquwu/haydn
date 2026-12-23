@@ -26,6 +26,7 @@ object HaydnErrorCopy {
         }
     }
 
+    const val ALREADY_ASKED = "You already asked this person for a chat. They will see your first message."
     const val SLOW_MODE = "Slow mode is on. Wait a moment before you send again."
     const val NO_POSTING = "You can’t post in this channel."
 

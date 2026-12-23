@@ -1634,20 +1634,19 @@ class HttpRelayClient(
         ciphertext: ByteArray,
         proofForOp: OperatorProofSigner,
         mirrorAllHealthy: Boolean,
-        chatServerUrls: List<String>,
-    ): List<String> = withContext(Dispatchers.IO) {
+        recipients: Map<String, Set<String>>,
+    ): StoredFile = withContext(Dispatchers.IO) {
         requireHex64(objectIdHex, "objectIdHex")
         val now = System.currentTimeMillis()
-        // The other person may not use any of our own servers, but both use the chat's.
-        val chatServers = chatServerUrls.map { it.trim().trimEnd('/') }.filter(::isKnownServer).take(HaydnConstants.MAX_MEDIA_COPIES)
-        val candidates = (chatServers + failoverPool.orderedFor(OperatorCapability.SIA, now)).distinct()
-        require(candidates.isNotEmpty()) { "No Sia media operators configured" }
-
-        val accepted = mutableListOf<String>()
+        // The others may not use any of our own servers, but each of them uses the server of the chat with them.
+        val placement = MediaPlacement(
+            recipients = recipients.mapValues { (_, servers) -> servers.map { it.trim().trimEnd('/') }.filter(::isKnownServer).toSet() },
+            own = failoverPool.orderedFor(OperatorCapability.SIA, now),
+            minCopies = if (mirrorAllHealthy) 2 else 1,
+        )
         var lastError: Throwable? = null
-        val targetMirrors = maxOf(if (mirrorAllHealthy) 2 else 1, chatServers.size)
-
-        for (base in candidates) {
+        while (true) {
+            val base = placement.next() ?: break
             try {
                 val (code, _) = sendRaw(
                     method = "PUT",
@@ -1659,19 +1658,13 @@ class HttpRelayClient(
                 if (code == 503) throw SubsystemUnavailableException(code)
                 if (code !in 200..299) throw IOException("Blob PUT failed (HTTP $code)")
                 failoverPool.recordSuccess(base, OperatorCapability.SIA)
-                accepted += base
-                if (accepted.size >= targetMirrors) break
+                placement.accepted += base
             } catch (t: Throwable) {
                 failoverPool.recordFailure(base, OperatorCapability.SIA, now)
                 lastError = t
             }
         }
-        if (accepted.isEmpty()) throw (lastError ?: IOException("All Sia media operators failed"))
-        // Someone on another server could never fetch a file that is only on ours.
-        if (chatServers.any { it !in failoverPool.operators } && accepted.none { it in chatServers }) {
-            throw lastError ?: IOException("The chat's server did not take the file")
-        }
-        accepted
+        placement.result() ?: throw lastError ?: IOException("No Sia media operators configured")
     }
 
     override suspend fun getEncryptedBlob(
@@ -1809,6 +1802,7 @@ class HttpRelayClient(
     override suspend fun getBackupSlotCandidates(
         slotIdHex: String,
         proofForOp: OperatorProofSigner,
+        onUnreachable: (String) -> Unit,
     ): List<Pair<Long, ByteArray>> = withContext(Dispatchers.IO) {
         requireHex64(slotIdHex, "slotIdHex")
         val operators = failoverPool.orderedFor(OperatorCapability.SIA, System.currentTimeMillis())
@@ -1830,10 +1824,14 @@ class HttpRelayClient(
                         }
                     }
                     404 -> failoverPool.recordSuccess(base, OperatorCapability.SIA)
-                    else -> failoverPool.recordFailure(base, OperatorCapability.SIA, now)
+                    else -> {
+                        failoverPool.recordFailure(base, OperatorCapability.SIA, now)
+                        onUnreachable(base)
+                    }
                 }
             } catch (_: Throwable) {
                 failoverPool.recordFailure(base, OperatorCapability.SIA, now)
+                onUnreachable(base)
             }
         }
         candidates.sortedByDescending { it.first }
@@ -1908,6 +1906,7 @@ class HttpRelayClient(
     override suspend fun getBackupChunk(
         objectIdHex: String,
         proofForOp: OperatorProofSigner,
+        onUnreachable: (String) -> Unit,
     ): ByteArray? = withContext(Dispatchers.IO) {
         requireHex64(objectIdHex, "objectIdHex")
         val operators = failoverPool.orderedFor(OperatorCapability.SIA, System.currentTimeMillis())
@@ -1926,10 +1925,14 @@ class HttpRelayClient(
                         return@withContext body
                     }
                     404 -> failoverPool.recordSuccess(base, OperatorCapability.SIA)
-                    else -> failoverPool.recordFailure(base, OperatorCapability.SIA, now)
+                    else -> {
+                        failoverPool.recordFailure(base, OperatorCapability.SIA, now)
+                        onUnreachable(base)
+                    }
                 }
             } catch (_: Throwable) {
                 failoverPool.recordFailure(base, OperatorCapability.SIA, now)
+                onUnreachable(base)
             }
         }
         null

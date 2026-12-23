@@ -1097,6 +1097,7 @@ internal suspend fun AndroidHaydnBetaController.createDirectDmAsOwner(
                 trustStatus = trust,
                 safetyCode = safety,
                 unreadCount = 1,
+                unreadIds = listOf(introMsg.eventIdHex),
                 isLocalCoppiceBacked = false,
                 messages = listOf(introMsg),
             )

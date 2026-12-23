@@ -9,10 +9,11 @@ package chat.haydn.shared
  * owner sees the invite, but it is only accepted from the account it was made for.
  */
 
-private const val MAX_WAITING_PER_MEMBER = 200
-private const val MAX_EARLY_EVENTS = 100
-private const val MAX_EARLY_PER_SENDER = 20
-private const val EARLY_EVENT_LIFE_MS = 24L * 60 * 60 * 1000
+private const val MAX_EARLY_EVENTS = 300
+private const val MAX_EARLY_PER_SENDER = 100
+private const val MAX_EARLY_CHARS_PER_SENDER = 300_000
+private const val MAX_MISSED_GROUPS = 20
+private const val EARLY_EVENT_LIFE_MS = 7L * 24 * 60 * 60 * 1000
 
 /** Coppice has 16 invite slots, and an unanswered invite keeps its slot for a week. The rest is for the user's own invites. */
 private const val MAX_SLOTS_IN_USE = 10
@@ -31,12 +32,6 @@ internal fun AndroidHaydnBetaController.isStillConnecting(account: String): Bool
     }
 }
 
-internal fun AndroidHaydnBetaController.keepForLater(accounts: List<String>, event: WaitingGroupEvent) {
-    if (accounts.isEmpty()) return
-    val added = accounts.associateWith { (bundle.waitingGroupEvents[it].orEmpty() + event).takeLast(MAX_WAITING_PER_MEMBER) }
-    commitBundle(bundle.copy(waitingGroupEvents = bundle.waitingGroupEvents + added))
-}
-
 internal fun AndroidHaydnBetaController.keepEarlyGroupEvent(
     sender: String,
     senderName: String,
@@ -47,18 +42,55 @@ internal fun AndroidHaydnBetaController.keepEarlyGroupEvent(
     val inner = runCatching { HaydnEvent.decode(payload.hexToBytes()) }.getOrNull() ?: return
     val now = PlatformCrypto.nowEpochMillis()
     val early = EarlyGroupEvent(event.groupId, sender, senderName, payload, createdAtMs, DisappearingMessages.localDeadline(inner, now), now)
-    val (same, others) = bundle.earlyGroupEvents.partition { it.senderAccountIdHex == sender }
-    commitBundle(bundle.copy(earlyGroupEvents = (others + (same + early).takeLast(MAX_EARLY_PER_SENDER)).takeLast(MAX_EARLY_EVENTS)))
+    val kept = limitEarly(bundle.earlyGroupEvents, early)
+    commitBundle(bundle.withEarlyEvents(kept, dropped = bundle.earlyGroupEvents + early - kept.toSet()))
 }
 
-/** Disappearing messages are deleted on time here too, and early messages for a group that never appears after a day. */
+/** One sender can't take the room of the others, and the oldest go first. */
+internal fun limitEarly(events: List<EarlyGroupEvent>, new: EarlyGroupEvent): List<EarlyGroupEvent> {
+    var chars = 0
+    val (same, others) = (events + new).partition { it.senderAccountIdHex == new.senderAccountIdHex }
+    val fromSender = same.takeLast(MAX_EARLY_PER_SENDER).takeLastWhile {
+        chars += it.payloadHex.length
+        chars <= MAX_EARLY_CHARS_PER_SENDER
+    }
+    return (others + fromSender).sortedBy { it.receivedAtMs }.takeLast(MAX_EARLY_EVENTS)
+}
+
+private fun PersistedBetaBundle.withEarlyEvents(kept: List<EarlyGroupEvent>, dropped: List<EarlyGroupEvent>) = copy(
+    earlyGroupEvents = kept,
+    missedEarlyGroups = (missedEarlyGroups + dropped.map { it.groupIdHex }).distinct().takeLast(MAX_MISSED_GROUPS),
+)
+
+internal fun AndroidHaydnBetaController.noteMissedMessages(groupIdHex: String, atMs: Long) {
+    val notice = BetaMessage(
+        eventIdHex = PlatformCrypto.randomBytes(16).toHexLower(),
+        fromMe = false,
+        senderName = null,
+        text = "Some messages sent before this group reached your phone are missing.",
+        createdAtMs = atMs,
+        timeLabel = formatTime(atMs),
+        isNotice = true,
+    )
+    commitBundle(
+        bundle.copy(
+            missedEarlyGroups = bundle.missedEarlyGroups - groupIdHex,
+            appState = bundle.appState.copy(
+                conversations = bundle.appState.conversations.map { if (it.id == groupIdHex) it.copy(messages = it.messages + notice) else it },
+            ),
+        ),
+    )
+}
+
+/** Disappearing messages are deleted on time here too, and early messages for a group that never appears after a week. */
 internal fun AndroidHaydnBetaController.purgeQueuedGroupEvents(nowMs: Long) {
     val waiting = bundle.waitingGroupEvents
         .mapValues { (_, events) -> events.filter { (it.expiresAtMs ?: Long.MAX_VALUE) > nowMs } }
         .filterValues { it.isNotEmpty() }
-    val early = bundle.earlyGroupEvents.filter { (it.expiresAtMs ?: Long.MAX_VALUE) > nowMs && nowMs - it.receivedAtMs < EARLY_EVENT_LIFE_MS }
+    val (tooOld, early) = bundle.earlyGroupEvents.filter { (it.expiresAtMs ?: Long.MAX_VALUE) > nowMs }
+        .partition { nowMs - it.receivedAtMs >= EARLY_EVENT_LIFE_MS }
     if (waiting == bundle.waitingGroupEvents && early == bundle.earlyGroupEvents) return
-    commitBundle(bundle.copy(waitingGroupEvents = waiting, earlyGroupEvents = early))
+    commitBundle(bundle.copy(waitingGroupEvents = waiting).withEarlyEvents(early, dropped = tooOld))
 }
 
 internal suspend fun AndroidHaydnBetaController.replayEarlyGroupEvents(groupIdHex: String) {
@@ -109,7 +141,10 @@ internal suspend fun AndroidHaydnBetaController.connectGroupMembers() {
             }
         }
     }
-    serializedTx { sendWaitingEvents() }
+    serializedTx {
+        sendWaitingEvents(bundle.waitingGroupEvents.keys)
+        settleGroupMessages()
+    }
 }
 
 private fun AndroidHaydnBetaController.note(introduction: GroupIntroduction) = commitBundle(
@@ -201,32 +236,49 @@ private suspend fun AndroidHaydnBetaController.advance(introduction: GroupIntrod
     }
 }
 
-private suspend fun AndroidHaydnBetaController.sendWaitingEvents() {
-    for (account in bundle.waitingGroupEvents.keys) runCatching { sendWaitingEvents(account) }
+internal suspend fun AndroidHaydnBetaController.sendWaitingEvents(accounts: Collection<String>) {
+    for (account in accounts) runCatching { sendWaitingEvents(account) }.onFailure {
+        if (it is kotlinx.coroutines.CancellationException) throw it
+    }
 }
 
 private suspend fun AndroidHaydnBetaController.sendWaitingEvents(account: String) {
     val chat = findActiveDmMetaForAccount(account) ?: return
-    run {
-        for (event in bundle.waitingGroupEvents[account].orEmpty()) {
-            var sent = false
-            if ((event.expiresAtMs ?: Long.MAX_VALUE) > PlatformCrypto.nowEpochMillis()) {
-                val wrapped = HaydnEvent(
-                    eventIdHex = PlatformCrypto.randomBytes(16).toHexLower(),
-                    createdAtMs = PlatformCrypto.nowEpochMillis(),
-                    expiresAtMs = event.expiresAtMs,
-                    kind = EventKind.GroupSync(groupId = event.groupIdHex, action = "message", payloadJson = event.payloadHex),
-                )
-                sent = enqueueAndTransmitControlEvent(ensureConversationAuthorizedForSend(chat.groupIdHex), wrapped) == BetaDeliveryStatus.SENT_TO_RELAY
-            }
-            val left = bundle.waitingGroupEvents[account].orEmpty() - event
-            commitBundle(
-                bundle.copy(
-                    waitingGroupEvents = if (left.isEmpty()) bundle.waitingGroupEvents - account else bundle.waitingGroupEvents + (account to left),
-                ),
-            )
+    while (true) {
+        val event = bundle.waitingGroupEvents[account]?.firstOrNull() ?: return
+        val kind = event.toGroupSync(bundle.smallGroups[event.groupIdHex])
+        if (kind == null || (event.expiresAtMs ?: Long.MAX_VALUE) <= PlatformCrypto.nowEpochMillis()) {
+            commitBundle(bundle.withoutWaiting(account, event))
+            continue
+        }
+        val wrapped = HaydnEvent(
+            eventIdHex = PlatformCrypto.randomBytes(16).toHexLower(),
+            createdAtMs = PlatformCrypto.nowEpochMillis(),
+            // The envelope carries the deadline so each pairwise copy is deleted on time.
+            expiresAtMs = event.expiresAtMs,
+            kind = kind,
+        )
+        val delivery = enqueueAndTransmitControlEvent(ensureConversationAuthorizedForSend(chat.groupIdHex), wrapped) {
+            it.withoutWaiting(account, event)
+        }
+        when (delivery) {
+            BetaDeliveryStatus.SENT_TO_RELAY -> markGroupMessageSent(event.groupIdHex, event.eventIdHex, account)
+            BetaDeliveryStatus.QUARANTINED_REVOKED -> return
             // Otherwise it is in the outbox, which marks it as sent once it gets through.
-            if (sent) markGroupMessageSent(event.groupIdHex, event.eventIdHex)
+            else -> Unit
         }
     }
+}
+
+private fun WaitingGroupEvent.toGroupSync(group: SmallGroupMeta?): EventKind.GroupSync? = when {
+    action != GROUP_CREATE -> EventKind.GroupSync(groupId = groupIdHex, action = action, payloadJson = payloadHex)
+    group == null -> null
+    else -> EventKind.GroupSync(
+        groupId = groupIdHex,
+        action = GROUP_CREATE,
+        title = group.title,
+        ownerAccount = group.ownerAccountIdHex,
+        memberAccounts = group.memberAccountIds,
+        memberNames = group.memberAccountIds.map { group.memberDisplayNames[it] ?: "Contact" },
+    )
 }

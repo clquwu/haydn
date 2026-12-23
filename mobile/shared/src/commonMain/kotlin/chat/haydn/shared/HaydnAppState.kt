@@ -57,6 +57,12 @@ data class HaydnAppState(
     val stayConnected: Boolean = true,
     val showChatPrivacyBanner: Boolean = true,
     val messageBackupEnabled: Boolean = true,
+    /** Set once the message backup is full: it only has messages that are newer than this. */
+    val messageBackupKeepsSinceMs: Long = 0L,
+    /** A restore still waits for some of the messages. */
+    val restoringMessages: Boolean = false,
+    /** Chats that didn't fit into the contact backup. */
+    val chatsNotInBackup: Int = 0,
     val readReceiptsEnabled: Boolean = false,
     val appLockEnabled: Boolean = false,
     val passkeyEnabled: Boolean = false,
@@ -212,6 +218,8 @@ data class BetaConversation(
     val verifiedDateLabel: String = "",
     val safetyCode: String = "",
     val unreadCount: Int = 0,
+    /** The messages behind [unreadCount]. Older versions of the app only kept the number. */
+    val unreadIds: List<String> = emptyList(),
     val isLocked: Boolean = false,
     val isReadOnlyArchive: Boolean = false,
     val archiveDividerNote: String? = null,
@@ -267,6 +275,10 @@ data class BetaMessage(
     val createdAtMs: Long,
     val timeLabel: String,
     val delivery: BetaDeliveryStatus? = null,
+    /** Accounts of the group members who don't have a copy of this message yet. */
+    val notSentTo: List<String> = emptyList(),
+    /** Their names, only filled in for the screen. */
+    val notSentToNames: List<String> = emptyList(),
     val hiddenLocally: Boolean = false,
     /** When this phone deletes the message. Null keeps it. */
     val expiresAtMs: Long? = null,
@@ -279,6 +291,8 @@ enum class BetaDeliveryStatus {
     QUEUED_OFFLINE,
     SENDING,
     SENT_TO_RELAY,
+    /** Not everyone in the group got it. */
+    SENT_TO_SOME,
     DELIVERED_TO_DEVICE,
     QUARANTINED_REVOKED,
     FAILED,

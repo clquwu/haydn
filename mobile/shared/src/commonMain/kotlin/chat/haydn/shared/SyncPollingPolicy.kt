@@ -31,6 +31,17 @@ object SyncPollingPolicy {
     /** Without it the phone sleeps between two checks. The open app keeps the phone awake, and offline there is nothing to check. */
     fun keepsPhoneAwake(callOngoing: Boolean, appInFront: Boolean, online: Boolean): Boolean = callOngoing || (!appInFront && online)
 
+    /**
+     * How long to wait before asking again whether someone accepted a request by username. The server never says that
+     * it was turned down, so the older a request is, the less often this asks.
+     */
+    fun answerPauseMs(requestAgeMs: Long): Long = when {
+        requestAgeMs < 3_600_000L -> 0L
+        requestAgeMs < 24 * 3_600_000L -> 5 * 60_000L
+        requestAgeMs < 7 * 24 * 3_600_000L -> 30 * 60_000L
+        else -> 3_600_000L
+    }
+
     fun hasActiveEnrollment(state: HaydnAppState): Boolean =
         state.connectingMembers || state.conversations.any { !it.isReadOnlyArchive && !it.isLocalCoppiceBacked }
 

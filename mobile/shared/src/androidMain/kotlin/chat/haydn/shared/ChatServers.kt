@@ -69,16 +69,27 @@ private fun AndroidHaydnBetaController.relayClientOn(servers: Collection<String>
     return relayClientFor(if (mine.isEmpty()) others else own + others, through = own)
 }
 
-/** Where a file for [conversationId] must go so that everyone in it can fetch it. */
-internal fun PersistedBetaBundle.mediaServers(conversationId: String): List<String> {
+/**
+ * The servers each account in [conversationId] can fetch a file from. Two members of a group who are still being connected
+ * will meet on the server of the chat with the group's owner.
+ */
+internal fun PersistedBetaBundle.mediaRecipients(conversationId: String): Map<String, Set<String>> {
+    fun servers(chat: ConversationCryptoMeta) =
+        listOf(chat.originOperatorUrl, chat.secondOperatorUrl).map(::clean).filter { it.isNotEmpty() }.toSet()
     val group = smallGroups[conversationId]
-    val archived = appState.conversations.filter { it.isReadOnlyArchive }.map { it.id }.toSet()
-    val chats = if (group == null) listOfNotNull(conversationMeta[conversationId]) else {
-        conversationMeta.filterKeys { it !in archived }.values
-            .filter { it.peerAccountIdHex in group.memberAccountIds && it.peerAccountIdHex != appState.meAccountIdHex }
+        ?: return conversationMeta[conversationId]?.let { mapOf(it.peerAccountIdHex to servers(it)) }.orEmpty()
+    val people = (group.memberAccountIds - appState.meAccountIdHex).associateWith { account ->
+        appState.conversations.filter { !it.isGroup && it.peerAccountIdHex == account }
     }
-    return (chats.map { it.originOperatorUrl } + chats.map { it.secondOperatorUrl }).map(::clean).filter { it.isNotEmpty() }.distinct()
+    val owner = people[group.ownerAccountIdHex].orEmpty().firstNotNullOfOrNull { conversationMeta[it.id] }?.let(::servers)
+    return people.mapValues { (_, chats) ->
+        if (chats.isEmpty()) owner
+        // An archived or paused chat gets no messages, so there is no file to fetch either.
+        else chats.filter { !it.isReadOnlyArchive }.mapNotNull { conversationMeta[it.id] }.firstOrNull { !it.egressFenced }?.let(::servers)
+    }.mapNotNull { (account, servers) -> servers?.let { account to it } }.toMap()
 }
+
+internal fun PersistedBetaBundle.mediaServers(conversationId: String): List<String> = mediaRecipients(conversationId).values.flatten().distinct()
 
 /** Puts the user's own account record on [server], which refuses requests from accounts it doesn't know. */
 internal suspend fun AndroidHaydnBetaController.shareAccountWithChatServer(server: String) {

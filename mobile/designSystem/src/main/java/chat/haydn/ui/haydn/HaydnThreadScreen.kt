@@ -41,6 +41,7 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.Reply
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.ArrowDownward
 import androidx.compose.material.icons.rounded.Call
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.DoneAll
@@ -60,6 +61,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -211,17 +213,25 @@ fun HaydnThreadScreen(
             // Scrolling is measured from the latest message, so 0 is the bottom. The keyboard, reactions and
             // older history can then change the height without moving the messages above the composer.
             val list = remember(draftKey, initialMessageId) { LazyListState() }
+            val scope = rememberCoroutineScope()
             var highlight by remember(draftKey, initialMessageId) { mutableStateOf(initialMessageId) }
             // A list stops the app when two rows share an ID.
             val messages = remember(fixture.threadMessages) { fixture.threadMessages.distinctBy { it.id } }
             val tail = messages.lastOrNull()?.id
             var previous by remember(draftKey) { mutableStateOf(messages.size to tail) }
+            var newBelow by remember(draftKey) { mutableStateOf(false) }
             LaunchedEffect(draftKey, messages.size, tail) {
                 val (oldSize, oldTail) = previous
                 previous = messages.size to tail
                 if (oldTail != tail && tail != null && (messages.size > oldSize || messages.any { it.id == oldTail })) {
-                    list.animateScrollToItem(0)
+                    // Someone reading further up stays where they are.
+                    if (messages.last().fromMe || oldTail == null || list.layoutInfo.visibleItemsInfo.any { it.key == oldTail }) {
+                        list.animateScrollToItem(0)
+                    } else newBelow = true
                 }
+            }
+            LaunchedEffect(list) {
+                snapshotFlow { list.firstVisibleItemIndex }.collect { if (it == 0) newBelow = false }
             }
             val targetIndex = messages.lastIndex - messages.indexOfFirst { it.id == highlight }
             val targetFound = targetIndex in messages.indices
@@ -358,7 +368,8 @@ fun HaydnThreadScreen(
                                 }
 
                                 val delivery = message.delivery
-                                if (message == lastOutgoing && delivery != null) {
+                                val incomplete = delivery == DeliveryState.Failed || delivery is DeliveryState.SentToSome
+                                if (delivery != null && (message == lastOutgoing || incomplete)) {
                                     DeliveryReceipt(delivery, message.timeLabel, trust is TrustState.KeyChanged)
                                 }
                             }
@@ -399,6 +410,8 @@ fun HaydnThreadScreen(
                 }
             }
 
+            if (newBelow) NewMessagesButton { scope.launch { list.animateScrollToItem(0) } }
+
             if (paused) {
                 if (openInfo != null && trust is TrustState.KeyChanged) {
                     TextButton(onClick = openInfo, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
@@ -419,6 +432,21 @@ fun HaydnThreadScreen(
                 onRecordVoiceNote = onRecordVoiceNote,
                 onReceiveGifUri = onReceiveGifUri,
             )
+        }
+    }
+}
+
+/** Floats over the end of the list and takes no room itself, so the messages don't move. */
+@Composable
+private fun NewMessagesButton(onClick: () -> Unit) {
+    Box(
+        Modifier.fillMaxWidth().height(0.dp).wrapContentHeight(Alignment.Bottom, unbounded = true),
+        contentAlignment = Alignment.Center,
+    ) {
+        FilledTonalButton(onClick, Modifier.padding(bottom = 8.dp).heightIn(min = 48.dp)) {
+            Icon(Icons.Rounded.ArrowDownward, contentDescription = null, modifier = Modifier.size(18.dp))
+            Spacer(Modifier.width(8.dp))
+            Text("New messages")
         }
     }
 }
@@ -449,6 +477,7 @@ private fun DeliveryReceipt(delivery: DeliveryState, time: String, keyChanged: B
     val statusText = when (delivery) {
         is DeliveryState.Read -> delivery.time
         is DeliveryState.Held -> "Held · $time"
+        is DeliveryState.SentToSome -> "${delivery.label()} · $time"
         else -> time
     }
     val a11yLabel = when (delivery) {

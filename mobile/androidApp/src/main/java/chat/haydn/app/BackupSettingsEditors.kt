@@ -31,6 +31,8 @@ import androidx.compose.ui.unit.dp
 import chat.haydn.shared.HaydnAppState
 import chat.haydn.shared.HaydnBetaController
 import chat.haydn.shared.HaydnKeyBackup
+import java.text.DateFormat
+import java.util.Date
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -97,7 +99,7 @@ internal fun KeyBackupRow(state: HaydnAppState, controller: HaydnBetaController)
     ) {
         KeyBackupEditor(state, controller, document, export)
         SheetDivider()
-        ContactSync(state.relayConnected, privacyClaims, controller)
+        ContactSync(state.relayConnected, privacyClaims, state.chatsNotInBackup, controller)
     }
 }
 
@@ -192,7 +194,7 @@ private fun KeyBackupForm(
 }
 
 @Composable
-private fun ContactSync(connected: Boolean, privacyClaims: Boolean, controller: HaydnBetaController) {
+private fun ContactSync(connected: Boolean, privacyClaims: Boolean, chatsLeftOut: Int, controller: HaydnBetaController) {
     val sync = rememberEditorAction()
     SheetHint(
         if (privacyClaims) "Your encrypted contact list syncs automatically with a key made from your 24 words."
@@ -209,6 +211,12 @@ private fun ContactSync(connected: Boolean, privacyClaims: Boolean, controller: 
         modifier = SheetControl,
     ) { Text("Sync contact list now") }
     if (!connected) SheetHint("Connect to your server to sync contacts.")
+    if (chatsLeftOut > 0) {
+        SheetHint(
+            if (chatsLeftOut == 1) "Your contact list is full. 1 chat isn’t in it and would be missing after a restore."
+            else "Your contact list is full. $chatsLeftOut chats aren’t in it and would be missing after a restore.",
+        )
+    }
     sync.Feedback()
 }
 
@@ -268,6 +276,11 @@ internal fun MessageBackupRow(state: HaydnAppState, controller: HaydnBetaControl
                     modifier = SheetControl,
                 ) { Text("Back up messages now") }
                 if (!state.relayConnected) SheetHint("Connect to your server to back up messages.")
+                if (state.restoringMessages) SheetHint("Some messages are still missing from your restore. Haydn keeps trying to get them.")
+                if (state.messageBackupKeepsSinceMs > 0L) {
+                    val date = DateFormat.getDateInstance(DateFormat.MEDIUM).format(Date(state.messageBackupKeepsSinceMs))
+                    SheetHint("Your message backup is full. It keeps your newest messages, from $date on. Older ones stay on this phone but aren’t backed up.")
+                }
             }
             action.Feedback()
         }
@@ -280,7 +293,7 @@ internal fun MessageBackupRow(state: HaydnAppState, controller: HaydnBetaControl
             text = {
                 val warning = if (privacyClaims) "Turning off deletes your encrypted message archive from the server."
                     else "Turning off deletes your message archive from the server."
-                Text("$warning If deletion fails, a copy may remain. Messages on this phone stay here.")
+                Text("$warning If a server can’t be reached now, Haydn deletes the copy there later. Messages on this phone stay here.")
             },
             confirmButton = {
                 TextButton(onClick = {

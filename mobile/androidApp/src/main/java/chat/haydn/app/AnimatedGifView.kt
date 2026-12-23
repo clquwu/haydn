@@ -22,6 +22,7 @@ import androidx.lifecycle.compose.LifecycleStartEffect
 import chat.haydn.shared.BetaConversation
 import chat.haydn.shared.BetaMessage
 import chat.haydn.shared.HaydnBetaController
+import chat.haydn.shared.isGif
 import kotlinx.coroutines.*
 import java.nio.ByteBuffer
 

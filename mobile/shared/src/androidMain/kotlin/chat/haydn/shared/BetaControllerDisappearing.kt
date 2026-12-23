@@ -63,6 +63,8 @@ internal fun BetaConversation.withIncomingTimer(seconds: Int, setAtMs: Long, not
  */
 internal suspend fun AndroidHaydnBetaController.purgeExpiredMessagesLocked(nowMs: Long) {
     purgeQueuedGroupEvents(nowMs)
+    val drafts = bundle.outboxDrafts.withoutExpiredText(nowMs)
+    if (drafts != bundle.outboxDrafts) commitBundle(bundle.copy(outboxDrafts = drafts))
     val expiredByChat = bundle.appState.conversations.mapNotNull { chat ->
         val ids = (chat.messages + hydratedOlderMessages[chat.id].orEmpty())
             .filter { it.isExpired(nowMs) }.map { it.eventIdHex }.toSet()
@@ -122,6 +124,17 @@ internal suspend fun AndroidHaydnBetaController.purgeExpiredMessagesLocked(nowMs
         }
         // The outbox keeps sent bytes so a retry matches exactly. Drop them once they are safely uploaded.
         runCatching { retireResolvedPrefixIfNeeded(groupId, forceIfAny = true) }
+    }
+}
+
+/**
+ * Sent and stopped messages are only kept here until the ones before them are through, which needs no text. One that is
+ * still being sent keeps it, because the SDK must get the same bytes again.
+ */
+internal fun Map<String, List<PersistedOutboxDraft>>.withoutExpiredText(nowMs: Long) = mapValues { (_, drafts) ->
+    drafts.map {
+        val expired = it.expiresAtMs != null && it.expiresAtMs <= nowMs
+        if (expired && it.status != "queued" && it.status != "prepared") it.copy(eventBytesB64 = "") else it
     }
 }
 

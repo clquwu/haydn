@@ -1,5 +1,6 @@
 package chat.haydn.shared
 
+import java.io.IOException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
@@ -132,6 +133,8 @@ private fun AndroidHaydnBetaController.buildCurrentDirectorySnapshot(): Pair<Rec
             isOwner = meta?.isOwner == true,
             archived = chat.isReadOnlyArchive,
             createdAtMs = chat.messages.firstOrNull()?.createdAtMs ?: 0L,
+            isGroup = chat.isGroup,
+            memberNames = if (chat.isGroup) chat.memberNames else emptyList(),
         )
     }.sortedBy { it.conversationId }
     val nextRev = (bundle.directoryRevision + 1L).coerceAtLeast(1L)
@@ -174,22 +177,24 @@ internal suspend fun AndroidHaydnBetaController.syncRecoveryDirectoryLocked(forc
         if (!force && contentHash == bundle.directoryLastSyncedHashHex && bundle.directoryRevision >= 1L) {
             return false
         }
-        val ciphertext = RecoveryBackupCrypto.sealDirectory(
-            dirKey = dirKey,
-            accountIdHex = app.meAccountIdHex,
-            slotIdHex = slotId,
-            payload = payload,
-        )
-        val target = "/v1/backup/slots/$slotId"
+        val pages = RecoveryBackupCrypto.splitDirectory(payload)
         try {
-            relayClient().putBackupSlot(
-                slotIdHex = slotId,
-                revision = payload.revision,
-                ciphertext = ciphertext,
-                proofForOp = proofSigner("PUT", target, ciphertext),
-            )
+            var holders: Set<String>? = null
+            // The first page says how many there are, so it goes last.
+            for ((page, content) in pages.withIndex().reversed()) {
+                val pageSlotId = if (page == 0) slotId else RecoveryBackupCrypto.directoryPageSlotId(dirKey, page)
+                val ciphertext = RecoveryBackupCrypto.sealDirectory(dirKey, app.meAccountIdHex, pageSlotId, content)
+                val stored = relayClient().putBackupSlot(
+                    slotIdHex = pageSlotId,
+                    revision = payload.revision,
+                    ciphertext = ciphertext,
+                    proofForOp = proofSigner("PUT", "/v1/backup/slots/$pageSlotId", ciphertext),
+                ).toSet()
+                holders = holders?.intersect(stored) ?: stored
+                if (holders.isEmpty()) throw IOException("No server has the whole contact list")
+            }
         } catch (conflict: IllegalStateException) {
-            catchUpWithStoredDirectory(dirKey, archiveKey, slotId)
+            catchUpWithStoredDirectory(dirKey, slotId, pages.size)
             throw conflict
         }
         commitBundle(
@@ -197,6 +202,7 @@ internal suspend fun AndroidHaydnBetaController.syncRecoveryDirectoryLocked(forc
                 directorySlotIdHex = slotId,
                 directoryRevision = payload.revision,
                 directoryLastSyncedHashHex = contentHash,
+                appState = bundle.appState.copy(chatsNotInBackup = payload.contacts.size - pages.sumOf { it.contacts.size }),
             ),
         )
         return true
@@ -210,409 +216,174 @@ internal suspend fun AndroidHaydnBetaController.syncRecoveryDirectoryLocked(forc
  * The server holds a newer copy than this phone knows of: an upload whose answer was lost, or a restore that never
  * got through. The next sync then uploads on top of it.
  */
-private suspend fun AndroidHaydnBetaController.catchUpWithStoredDirectory(dirKey: ByteArray, archiveKey: ByteArray, slotId: String) {
-    if (bundle.directoryRevision == 0L) return restoreLate(dirKey, archiveKey, slotId)
-    val stored = relayClient().getBackupSlotCandidates(slotId, proofSigner("GET", "/v1/backup/slots/$slotId"))
-        .firstNotNullOfOrNull { (rev, ct) ->
-            runCatching { RecoveryBackupCrypto.openDirectory(dirKey, bundle.appState.meAccountIdHex, slotId, rev, ct).revision }.getOrNull()
-        } ?: return
+private suspend fun AndroidHaydnBetaController.catchUpWithStoredDirectory(dirKey: ByteArray, slotId: String, pages: Int) {
+    if (bundle.directoryRevision == 0L) {
+        val directory = readDirectory(dirKey, slotId)
+        restoreDirectory(directory, late = true)
+        if (bundle.directoryRevision > 0L || directory?.incomplete == true) return
+    }
+    val stored = (0 until pages).flatMap { page ->
+        val pageSlotId = if (page == 0) slotId else RecoveryBackupCrypto.directoryPageSlotId(dirKey, page)
+        relayClient().getBackupSlotCandidates(pageSlotId, proofSigner("GET", "/v1/backup/slots/$pageSlotId"))
+            .filter { (rev, ct) ->
+                runCatching { RecoveryBackupCrypto.openDirectory(dirKey, bundle.appState.meAccountIdHex, pageSlotId, rev, ct) }.isSuccess
+            }
+            .map { it.first }
+    }.maxOrNull() ?: return
     if (stored > bundle.directoryRevision) commitBundle(bundle.copy(directoryRevision = stored))
 }
 
-private suspend fun AndroidHaydnBetaController.catchUpWithStoredMessages(dirKey: ByteArray, archiveKey: ByteArray, slotId: String) {
-    if (bundle.archiveManifestRevision == 0L) {
-        val dirSlotId = RecoveryBackupCrypto.hmacSha256(dirKey, "haydn.recovery.dir.slot.v1".encodeToByteArray()).toHexLower()
-        return restoreLate(dirKey, archiveKey, dirSlotId)
-    }
-    val stored = relayClient().getBackupSlotCandidates(slotId, proofSigner("GET", "/v1/backup/slots/$slotId"))
-        .firstNotNullOfOrNull { (rev, ct) ->
-            runCatching { RecoveryBackupCrypto.openArchiveManifest(archiveKey, bundle.appState.meAccountIdHex, slotId, rev, ct) }.getOrNull()
-        } ?: return
-    // Messages it already has are uploaded once more. A restore keeps one of each.
-    if (stored.revision > bundle.archiveManifestRevision) {
-        commitBundle(bundle.copy(archiveManifestRevision = stored.revision, archivedChunkRefs = stored.chunks))
-    }
-}
+/** [incomplete] means that a page couldn't be reached. */
+private class StoredDirectory(val payload: RecoveryDirectoryPayload, val incomplete: Boolean)
 
-private suspend fun AndroidHaydnBetaController.restoreLate(dirKey: ByteArray, archiveKey: ByteArray, dirSlotId: String) {
-    val manifestSlotId = RecoveryBackupCrypto.hmacSha256(archiveKey, "haydn.archive.manifest.slot.v1".encodeToByteArray()).toHexLower()
-    restoreDirectoryAndArchiveFromRelayLocked(RecoveryBackupCrypto.RecoverySubkeys(dirKey, dirSlotId, archiveKey, manifestSlotId), late = true)
-}
-
-// =============================================================================
-// Layer 3: Opt-In Encrypted Message Archive (64 KiB fixed chunks, OFF by default)
-// =============================================================================
-
-internal suspend fun AndroidHaydnBetaController.setMessageBackupEnabledLocked(enabled: Boolean) {
-    val app = bundle.appState
-    require(app.isOnboarded && app.storageInitState == StorageInitState.READY) {
-        "Finish setting up your account first."
-    }
-    if (!enabled) {
-        val subkeys = stateStore.readBackupSubkeys(app.meAccountIdHex)
-        val relay = relayClient()
-        try {
-            val manifestSlotId = bundle.archiveManifestSlotIdHex.ifEmpty {
-                subkeys?.second?.let { ak ->
-                    RecoveryBackupCrypto.hmacSha256(ak, "haydn.archive.manifest.slot.v1".encodeToByteArray())
-                        .toHexLower()
-                }.orEmpty()
+/** The newest directory on any server, with the contacts of all its pages. */
+private suspend fun AndroidHaydnBetaController.readDirectory(dirKey: ByteArray, slotId: String): StoredDirectory? {
+    val account = bundle.appState.meAccountIdHex
+    val relay = relayClient()
+    suspend fun read(pageSlotId: String, onUnreachable: (String) -> Unit = {}): RecoveryDirectoryPayload? =
+        runCatching { relay.getBackupSlotCandidates(pageSlotId, proofSigner("GET", "/v1/backup/slots/$pageSlotId"), onUnreachable) }
+            .getOrDefault(emptyList())
+            .firstNotNullOfOrNull { (rev, ct) ->
+                runCatching { RecoveryBackupCrypto.openDirectory(dirKey, account, pageSlotId, rev, ct) }.getOrNull()
             }
-            if (manifestSlotId.length == 64) {
-                runCatching {
-                    relay.deleteBackupSlot(
-                        slotIdHex = manifestSlotId,
-                        proofForOp = proofSigner("DELETE", "/v1/backup/slots/$manifestSlotId"),
-                    )
-                }
-            }
-            for (chunk in bundle.archivedChunkRefs) {
-                runCatching {
-                    relay.deleteBackupChunk(
-                        objectIdHex = chunk.objectIdHex,
-                        proofForOp = proofSigner("DELETE", "/v1/backup/chunks/${chunk.objectIdHex}"),
-                    )
-                }
-            }
-        } finally {
-            subkeys?.first?.fill(0)
-            subkeys?.second?.fill(0)
-        }
-        commitBundle(
-            bundle.copy(
-                archivedChunkRefs = emptyList(),
-                archivedMessageEventIds = emptyList(),
-                appState = bundle.appState.copy(messageBackupEnabled = false),
-            ),
-        )
-        runCatching { syncRecoveryDirectoryLocked(force = false) }
-        return
+
+    val first = read(slotId) ?: return null
+    var incomplete = false
+    val further = (1 until first.pages.coerceIn(1, RecoveryBackupCrypto.MAX_DIRECTORY_PAGES)).flatMap { page ->
+        var unreachable = false
+        val content = read(RecoveryBackupCrypto.directoryPageSlotId(dirKey, page)) { unreachable = true }
+        if (content == null && unreachable) incomplete = true
+        content?.contacts.orEmpty()
     }
-
-    commitBundle(
-        bundle.copy(
-            appState = bundle.appState.copy(messageBackupEnabled = true),
-        ),
-    )
-    runCatching { syncRecoveryDirectoryLocked(force = false) }
-    runCatching { syncMessageArchiveLocked() }
-}
-
-internal suspend fun AndroidHaydnBetaController.syncMessageArchiveLocked(): Int {
-    val app = bundle.appState
-    if (!app.isOnboarded || !app.messageBackupEnabled || !app.relayConnected) return 0
-    val subkeys = stateStore.readBackupSubkeys(app.meAccountIdHex) ?: return 0
-    val (dirKey, archiveKey) = subkeys
-    try {
-        val manifestSlotId = bundle.archiveManifestSlotIdHex.ifEmpty {
-            RecoveryBackupCrypto.hmacSha256(archiveKey, "haydn.archive.manifest.slot.v1".encodeToByteArray())
-                .toHexLower()
-        }
-        val alreadyArchived = bundle.archivedMessageEventIds.toSet()
-        val unarchived = mutableListOf<ArchivedTextMessage>()
-        for (chat in app.conversations.filterNot { it.groupOnly }) {
-            val allMsgs = (hydratedOlderMessages[chat.id].orEmpty() + chat.messages)
-                .distinctBy { it.eventIdHex }
-                .sortedBy { it.createdAtMs }
-            val disappearing = allMsgs.filter { it.expiresAtMs != null }.map { it.eventIdHex }.toSet()
-            for (msg in allMsgs) {
-                // Disappearing messages never leave this phone in a backup, not even as a quote.
-                if (msg.hiddenLocally || msg.isNotice || msg.expiresAtMs != null) continue
-                val body = msg.text?.takeIf { it.isNotBlank() } ?: continue
-                if (msg.eventIdHex in alreadyArchived) continue
-                unarchived += ArchivedTextMessage(
-                    conversationId = chat.id,
-                    eventIdHex = msg.eventIdHex,
-                    fromMe = msg.fromMe,
-                    senderName = msg.senderName,
-                    text = body,
-                    replyToEventIdHex = msg.replyToEventIdHex,
-                    replyPreviewText = msg.replyPreviewText.takeUnless { msg.replyToEventIdHex in disappearing },
-                    createdAtMs = msg.createdAtMs,
-                )
-            }
-        }
-        if (unarchived.isEmpty()) return 0
-
-        val relay = relayClient()
-        // The list of chunks has a fixed size, so fill up the last chunk instead of adding one per sync.
-        val refs = bundle.archivedChunkRefs
-        val toFill = if (refs.size >= COMPACT_ARCHIVE_AT) (refs.filter { it.messageCount < SMALL_ARCHIVE_CHUNK } + refs.last()).distinct()
-            else refs.takeLast(1)
-        val reopened = toFill.mapNotNull { ref ->
-            lastArchiveChunk?.takeIf { it.first == ref.objectIdHex }?.let { ref to it.second } ?: runCatching {
-                val ct = requireNotNull(relay.getBackupChunk(ref.objectIdHex, proofSigner("GET", "/v1/backup/chunks/${ref.objectIdHex}")))
-                ref to RecoveryBackupCrypto.openArchiveChunk(archiveKey, app.meAccountIdHex, ref.objectIdHex, ref.sha256Hex, ct).messages
-            }.getOrNull()
-        }
-        val batches = RecoveryBackupCrypto.batchMessagesForChunks((reopened.flatMap { it.second } + unarchived).distinctBy { it.eventIdHex })
-        // Before any upload, or every sync would leave behind chunks that nothing refers to.
-        check(refs.size - reopened.size + batches.size <= MAX_ARCHIVE_CHUNKS) { "Message backup is full" }
-        val newChunkRefs = mutableListOf<ArchiveChunkRef>()
-        for (batch in batches) {
-            val objId = PlatformCrypto.randomBytes(32).toHexLower()
-            val (ct, shaHex) = RecoveryBackupCrypto.sealArchiveChunk(
-                archiveKey = archiveKey,
-                accountIdHex = app.meAccountIdHex,
-                chunkObjectIdHex = objId,
-                chunk = ArchiveChunkPayload(version = 1, messages = batch),
-            )
-            relay.putBackupChunk(
-                objectIdHex = objId,
-                ciphertext = ct,
-                proofForOp = proofSigner("PUT", "/v1/backup/chunks/$objId", ct),
-            )
-            newChunkRefs += ArchiveChunkRef(
-                objectIdHex = objId,
-                sha256Hex = shaHex,
-                messageCount = batch.size,
-                minCreatedAtMs = batch.minOf { it.createdAtMs },
-                maxCreatedAtMs = batch.maxOf { it.createdAtMs },
-            )
-        }
-
-        val combinedChunks = (refs - reopened.map { it.first }.toSet() + newChunkRefs).distinctBy { it.objectIdHex }
-        val nextRev = (bundle.archiveManifestRevision + 1L).coerceAtLeast(1L)
-        val manifest = ArchiveManifestPayload(
-            version = 1,
-            revision = nextRev,
-            updatedAtMs = PlatformCrypto.nowEpochMillis(),
-            chunks = combinedChunks,
-        )
-        val manifestCt = RecoveryBackupCrypto.sealArchiveManifest(
-            archiveKey = archiveKey,
-            accountIdHex = app.meAccountIdHex,
-            slotIdHex = manifestSlotId,
-            manifest = manifest,
-        )
-        try {
-            relay.putBackupSlot(
-                slotIdHex = manifestSlotId,
-                revision = nextRev,
-                ciphertext = manifestCt,
-                proofForOp = proofSigner("PUT", "/v1/backup/slots/$manifestSlotId", manifestCt),
-            )
-        } catch (conflict: IllegalStateException) {
-            catchUpWithStoredMessages(dirKey, archiveKey, manifestSlotId)
-            throw conflict
-        }
-        val updatedIds = (bundle.archivedMessageEventIds + unarchived.map { it.eventIdHex }).distinct()
-        commitBundle(
-            bundle.copy(
-                archiveManifestSlotIdHex = manifestSlotId,
-                archiveManifestRevision = nextRev,
-                archivedChunkRefs = combinedChunks,
-                archivedMessageEventIds = updatedIds,
-            ),
-        )
-        lastArchiveChunk = newChunkRefs.last().objectIdHex to batches.last()
-        // Only now, so being killed never loses a chunk that the stored list still names.
-        for ((ref, _) in reopened) runCatching {
-            relay.deleteBackupChunk(ref.objectIdHex, proofSigner("DELETE", "/v1/backup/chunks/${ref.objectIdHex}"))
-        }
-        return unarchived.size
-    } finally {
-        dirKey.fill(0)
-        archiveKey.fill(0)
-    }
+    return StoredDirectory(first.copy(contacts = (first.contacts + further).distinctBy { it.conversationId }), incomplete)
 }
 
 // =============================================================================
 // Automatic Layer 2 + Layer 3 Restore during 24-Word / `.haydn-backup` Recovery
 // =============================================================================
 
-internal suspend fun AndroidHaydnBetaController.restoreDirectoryAndArchiveFromRelayLocked(
-    subkeys: RecoveryBackupCrypto.RecoverySubkeys,
-    late: Boolean = false,
-) {
+internal suspend fun AndroidHaydnBetaController.restoreDirectoryAndArchiveFromRelayLocked(subkeys: RecoveryBackupCrypto.RecoverySubkeys) {
     val app = bundle.appState
     if (!app.isOnboarded || app.meAccountIdHex.isEmpty()) return
-    val relay = relayClient()
+    restoreDirectory(readDirectory(subkeys.dirKey, subkeys.dirSlotIdHex), late = false)
+    restoreMessages(subkeys)
+}
 
-    // 1. Fetch & authenticate highest valid Layer 2 recovery directory revision
-    val dirTarget = "/v1/backup/slots/${subkeys.dirSlotIdHex}"
-    val dirCandidates = runCatching {
-        relay.getBackupSlotCandidates(
-            slotIdHex = subkeys.dirSlotIdHex,
-            proofForOp = proofSigner("GET", dirTarget),
-        )
-    }.getOrDefault(emptyList())
-
-    var recoveredDir: RecoveryDirectoryPayload? = null
-    for ((rev, ct) in dirCandidates) {
-        val opened = runCatching {
-            RecoveryBackupCrypto.openDirectory(
-                dirKey = subkeys.dirKey,
-                accountIdHex = app.meAccountIdHex,
-                slotIdHex = subkeys.dirSlotIdHex,
-                revision = rev,
-                ciphertext = ct,
-            )
-        }.getOrNull()
-        if (opened != null) {
-            recoveredDir = opened
-            break
-        }
-    }
-
-    // 2. Fetch & authenticate highest valid Layer 3 opt-in message archive (if present)
-    val manifestTarget = "/v1/backup/slots/${subkeys.archiveManifestSlotIdHex}"
-    val manifestCandidates = runCatching {
-        relay.getBackupSlotCandidates(
-            slotIdHex = subkeys.archiveManifestSlotIdHex,
-            proofForOp = proofSigner("GET", manifestTarget),
-        )
-    }.getOrDefault(emptyList())
-
-    var recoveredManifest: ArchiveManifestPayload? = null
-    for ((rev, ct) in manifestCandidates) {
-        val opened = runCatching {
-            RecoveryBackupCrypto.openArchiveManifest(
-                archiveKey = subkeys.archiveKey,
-                accountIdHex = app.meAccountIdHex,
-                slotIdHex = subkeys.archiveManifestSlotIdHex,
-                revision = rev,
-                ciphertext = ct,
-            )
-        }.getOrNull()
-        if (opened != null) {
-            recoveredManifest = opened
-            break
-        }
-    }
-
-    val messagesByConvo = mutableMapOf<String, MutableList<BetaMessage>>()
-    val recoveredEventIds = mutableListOf<String>()
-    if (recoveredManifest != null) {
-        for (chunkRef in recoveredManifest.chunks) {
-            val ct = runCatching {
-                relay.getBackupChunk(
-                    objectIdHex = chunkRef.objectIdHex,
-                    proofForOp = proofSigner("GET", "/v1/backup/chunks/${chunkRef.objectIdHex}"),
-                )
-            }.getOrNull() ?: continue
-            val chunk = runCatching {
-                RecoveryBackupCrypto.openArchiveChunk(
-                    archiveKey = subkeys.archiveKey,
-                    accountIdHex = app.meAccountIdHex,
-                    chunkObjectIdHex = chunkRef.objectIdHex,
-                    expectedSha256Hex = chunkRef.sha256Hex,
-                    ciphertext = ct,
-                )
-            }.getOrNull() ?: continue
-            for (m in chunk.messages) {
-                recoveredEventIds += m.eventIdHex
-                messagesByConvo.getOrPut(m.conversationId) { mutableListOf() }.add(
-                    BetaMessage(
-                        eventIdHex = m.eventIdHex,
-                        fromMe = m.fromMe,
-                        senderName = m.senderName,
-                        text = m.text,
-                        replyToEventIdHex = m.replyToEventIdHex,
-                        replyPreviewText = m.replyPreviewText,
-                        createdAtMs = m.createdAtMs,
-                        timeLabel = formatTime(m.createdAtMs),
-                        delivery = if (m.fromMe) BetaDeliveryStatus.SENT_TO_RELAY else null,
-                    ),
-                )
-            }
-        }
-    }
-
-    if (recoveredDir == null && recoveredManifest == null) return
-
-    // Honor AGENTS.md §2.5 (no silent group recreation on lost device):
-    // Restored conversations appear cleanly as read-only history with contact identity preserved,
-    // ready for the user to start a fresh private chat whenever they choose.
-    val existingById = bundle.appState.conversations.associateBy { it.id }.toMutableMap()
-    val contactsList = recoveredDir?.contacts.orEmpty()
-    for (entry in contactsList) {
-        if (entry.conversationId in existingById) continue
-        val restoredMsgs = messagesByConvo[entry.conversationId]
-            .orEmpty()
-            .distinctBy { it.eventIdHex }
-            .sortedBy { it.createdAtMs }
-        existingById[entry.conversationId] = BetaConversation(
-            id = entry.conversationId,
-            title = entry.title.ifBlank { "Restored contact" },
-            coppiceGroupIdHex = entry.conversationId,
-            peerAccountIdHex = entry.peerAccountIdHex,
-            messages = restoredMsgs,
-            isLocalCoppiceBacked = false,
-            isReadOnlyArchive = true,
-        )
-    }
-    // If any archived messages belonged to a conversation not listed in directory, still restore them!
-    for ((cid, list) in messagesByConvo) {
-        val known = existingById[cid]
-        if (known != null) {
-            // The chats came back earlier and their messages only now.
-            if (known.isReadOnlyArchive && !known.isLocalCoppiceBacked) {
-                existingById[cid] = known.copy(messages = (known.messages + list).distinctBy { it.eventIdHex }.sortedBy { it.createdAtMs })
-            }
-            continue
-        }
-        val sorted = list.distinctBy { it.eventIdHex }.sortedBy { it.createdAtMs }
-        val peerName = sorted.firstOrNull { !it.fromMe && !it.senderName.isNullOrBlank() }?.senderName
-            ?: "Restored chat"
-        existingById[cid] = BetaConversation(
-            id = cid,
-            title = peerName,
-            coppiceGroupIdHex = cid,
-            peerAccountIdHex = "",
-            messages = sorted,
-            isLocalCoppiceBacked = false,
-            isReadOnlyArchive = true,
-        )
-    }
-
-    val mergedConvos = existingById.values.toList()
-    val archiveEnabled = when {
-        // By now it may have been turned off here, and it may have been off before.
-        late -> bundle.appState.messageBackupEnabled && recoveredDir?.messageBackupEnabled != false
-        recoveredManifest != null -> true
-        recoveredDir != null -> recoveredDir.messageBackupEnabled
-        else -> bundle.appState.messageBackupEnabled
-    }
-    val restoredCount = contactsList.size
-    val msgCount = recoveredEventIds.distinct().size
-    val restoreNote = when {
-        restoredCount > 0 && msgCount > 0 -> "Restored $restoredCount chats · $msgCount messages"
-        restoredCount > 0 -> "Restored $restoredCount contacts"
-        msgCount > 0 -> "Restored $msgCount messages"
-        else -> bundle.appState.lastSyncLabel
+/**
+ * Honor AGENTS.md §2.5 (no silent group recreation on lost device): restored conversations appear as read-only history
+ * with contact identity preserved, ready for the user to start a fresh private chat whenever they choose.
+ */
+private fun AndroidHaydnBetaController.restoreDirectory(stored: StoredDirectory?, late: Boolean) {
+    val directory = stored?.payload ?: return
+    val turnedOff = !directory.messageBackupEnabled
+    if (late && turnedOff && bundle.appState.messageBackupEnabled) {
+        // It was off before this restore, which only learns it now.
+        commitBundle(bundle.withoutMessageBackup(bundle.appState.relayUrls.map { it.trim().trimEnd('/') }, PlatformCrypto.nowEpochMillis()))
     }
     commitBundle(
         bundle.copy(
-            directorySlotIdHex = subkeys.dirSlotIdHex,
-            directoryRevision = recoveredDir?.revision ?: bundle.directoryRevision,
-            archiveManifestSlotIdHex = subkeys.archiveManifestSlotIdHex,
-            archiveManifestRevision = recoveredManifest?.revision ?: bundle.archiveManifestRevision,
-            archivedChunkRefs = recoveredManifest?.chunks ?: bundle.archivedChunkRefs,
-            archivedMessageEventIds = recoveredEventIds.distinct(),
-            pendingSpaceRestores = recoveredDir?.spaces ?: bundle.pendingSpaceRestores,
-            oldChatsToClose = bundle.withOldChats(contactsList),
+            // Still 0 while a page is out of reach, so the next upload finds the stored one first and reads it again.
+            directoryRevision = if (stored.incomplete) 0L else directory.revision,
+            directoryBackupOffAtMs = if (turnedOff) directory.updatedAtMs else 0L,
+            pendingSpaceRestores = directory.spaces,
+            oldChatsToClose = bundle.withOldChats(directory.contacts),
             // A key this install made is already published with the username.
             sealedIntroPrivHex = if (late && bundle.sealedIntroPrivHex.isNotEmpty()) bundle.sealedIntroPrivHex
-                else recoveredDir?.usernameKeyPrivHex.orEmpty().ifEmpty { bundle.sealedIntroPrivHex },
+                else directory.usernameKeyPrivHex.ifEmpty { bundle.sealedIntroPrivHex },
             sealedIntroPubHex = if (late && bundle.sealedIntroPubHex.isNotEmpty()) bundle.sealedIntroPubHex
-                else recoveredDir?.usernameKeyPubHex.orEmpty().ifEmpty { bundle.sealedIntroPubHex },
+                else directory.usernameKeyPubHex.ifEmpty { bundle.sealedIntroPubHex },
             appState = bundle.appState.copy(
-                conversations = mergedConvos,
-                messageBackupEnabled = archiveEnabled,
-                lastSyncLabel = restoreNote,
+                conversations = bundle.appState.conversations.withRestoredContacts(directory.contacts),
+                messageBackupEnabled = if (late) bundle.appState.messageBackupEnabled else directory.messageBackupEnabled,
+                lastSyncLabel = if (directory.contacts.isEmpty()) bundle.appState.lastSyncLabel
+                    else "Restored ${directory.contacts.size} contacts",
             ),
         ),
     )
-    eraseKeysOfOldChats(contactsList.map { it.conversationId })
+    eraseKeysOfOldChats(directory.contacts.map { it.conversationId })
+}
+
+/** Adds chats that aren't here yet. One that came back earlier with its messages only gets its name now. */
+internal fun List<BetaConversation>.withRestoredContacts(contacts: List<RecoveryContactEntry>): List<BetaConversation> {
+    val byId = associateBy { it.id }.toMutableMap()
+    for (entry in contacts) {
+        val known = byId[entry.conversationId]
+        if (known != null && (known.peerAccountIdHex.isNotEmpty() || known.isGroup || !known.isReadOnlyArchive)) continue
+        byId[entry.conversationId] = (known ?: BetaConversation(
+            id = entry.conversationId,
+            title = "",
+            coppiceGroupIdHex = entry.conversationId,
+            peerAccountIdHex = "",
+            isLocalCoppiceBacked = false,
+            isReadOnlyArchive = true,
+        )).copy(
+            title = entry.title.ifBlank { if (entry.isGroup) "Restored group" else "Restored contact" },
+            peerAccountIdHex = entry.peerAccountIdHex,
+            isGroup = entry.isGroup,
+            memberNames = entry.memberNames,
+        )
+    }
+    return byId.values.toList()
+}
+
+private suspend fun AndroidHaydnBetaController.restoreMessages(subkeys: RecoveryBackupCrypto.RecoverySubkeys) {
+    val account = bundle.appState.meAccountIdHex
+    val relay = relayClient()
+    val own = bundle.appState.relayUrls.map { it.trim().trimEnd('/') }
+    val slotId = subkeys.archiveManifestSlotIdHex
+    val unreachable = mutableSetOf<String>()
+    val manifest = runCatching {
+        relay.getBackupSlotCandidates(slotId, proofSigner("GET", "/v1/backup/slots/$slotId"), onUnreachable = { unreachable += it.trim().trimEnd('/') })
+    }.onFailure { unreachable += own }.getOrDefault(emptyList()).firstNotNullOfOrNull { (rev, ct) ->
+        runCatching { RecoveryBackupCrypto.openArchiveManifest(subkeys.archiveKey, account, slotId, rev, ct) }.getOrNull()
+    }
+    // The user turned the backup off, but a server kept it. It is neither used nor turned on again.
+    if (!bundle.appState.messageBackupEnabled && (manifest == null || manifest.updatedAtMs <= bundle.directoryBackupOffAtMs)) {
+        commitBundle(
+            bundle.copy(archiveManifestSlotIdHex = slotId, archivedChunkRefs = manifest?.chunks.orEmpty())
+                .withoutMessageBackup(own, PlatformCrypto.nowEpochMillis()),
+        )
+        return
+    }
+
+    val messages = mutableListOf<ArchivedTextMessage>()
+    val missing = mutableMapOf<String, Long>()
+    for (ref in manifest?.chunks.orEmpty()) {
+        val id = ref.objectIdHex
+        val opened = runCatching {
+            val ct = requireNotNull(relay.getBackupChunk(id, proofSigner("GET", "/v1/backup/chunks/$id")))
+            RecoveryBackupCrypto.openArchiveChunk(subkeys.archiveKey, account, id, ref.sha256Hex, ct).messages
+        }.getOrNull()
+        if (opened == null) missing[id] = PlatformCrypto.nowEpochMillis() else messages += opened
+    }
+    val ids = messages.map { it.eventIdHex }.distinct()
+    val restored = bundle.appState.conversations.count { it.isReadOnlyArchive }
+    commitBundle(
+        bundle.copy(
+            archiveManifestSlotIdHex = slotId,
+            archiveManifestRevision = manifest?.revision ?: 0L,
+            archivedChunkRefs = manifest?.chunks.orEmpty(),
+            archivedMessageEventIds = ids,
+            missingBackupChunks = missing,
+            backupUnchecked = unreachable.toList(),
+            appState = bundle.appState.copy(
+                conversations = messages.groupBy { it.conversationId }.entries.fold(bundle.appState.conversations) { chats, (chat, list) ->
+                    chats.withArchived(list.map { it.toMessage(formatTime(it.createdAtMs)) }, chat)
+                },
+                messageBackupEnabled = manifest != null || bundle.appState.messageBackupEnabled,
+                restoringMessages = missing.isNotEmpty(),
+                lastSyncLabel = when {
+                    ids.isEmpty() -> bundle.appState.lastSyncLabel
+                    restored > 0 -> "Restored $restored chats · ${ids.size} messages"
+                    else -> "Restored ${ids.size} messages"
+                },
+            ),
+        ),
+    )
 }
 
 private const val MAX_RECOVERY_SPACES = 32
 
-/** The list of chunks holds about 67. */
-private const val MAX_ARCHIVE_CHUNKS = 64
-private const val COMPACT_ARCHIVE_AT = 48
-private const val SMALL_ARCHIVE_CHUNK = 16
 
 /**
  * Reopens restored Spaces. A hub that cannot be reached stays queued for a later sync. A Space the hub

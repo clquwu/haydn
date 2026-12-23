@@ -352,9 +352,9 @@ interface HaydnRelayApi {
         ciphertext: ByteArray,
         proofForOp: OperatorProofSigner,
         mirrorAllHealthy: Boolean = false,
-        /** Servers everyone in the chat uses. They come first, so the others can fetch the file. */
-        chatServerUrls: List<String> = emptyList(),
-    ): List<String>
+        /** The servers each account in the chat uses for it. Fails only when none of them could fetch the file. */
+        recipients: Map<String, Set<String>> = emptyMap(),
+    ): StoredFile
 
     suspend fun getEncryptedBlob(
         objectIdHex: String,
@@ -379,6 +379,8 @@ interface HaydnRelayApi {
     suspend fun getBackupSlotCandidates(
         slotIdHex: String,
         proofForOp: OperatorProofSigner,
+        /** Called with each server that didn't say whether it has one. */
+        onUnreachable: (String) -> Unit = {},
     ): List<Pair<Long, ByteArray>>
 
     suspend fun deleteBackupSlot(
@@ -395,6 +397,7 @@ interface HaydnRelayApi {
     suspend fun getBackupChunk(
         objectIdHex: String,
         proofForOp: OperatorProofSigner,
+        onUnreachable: (String) -> Unit = {},
     ): ByteArray?
 
     suspend fun deleteBackupChunk(

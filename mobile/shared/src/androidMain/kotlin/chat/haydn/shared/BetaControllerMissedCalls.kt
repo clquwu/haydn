@@ -23,7 +23,12 @@ internal fun AndroidHaydnBetaController.addIncomingMessage(conversationId: Strin
             appState = bundle.appState.copy(
                 conversations = bundle.appState.conversations.map { c ->
                     if (c.id != conversationId) c
-                    else c.copy(messages = c.messages + message, unreadCount = c.unreadCount + if (open) 0 else 1)
+                    else if (open) c.copy(messages = c.messages + message)
+                    else c.copy(
+                        messages = c.messages + message,
+                        unreadCount = c.unreadCount + 1,
+                        unreadIds = c.unreadIds + message.eventIdHex,
+                    )
                 },
             ),
         ),

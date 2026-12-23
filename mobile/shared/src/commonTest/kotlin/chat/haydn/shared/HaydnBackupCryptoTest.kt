@@ -172,6 +172,36 @@ class HaydnBackupCryptoTest {
     }
 
     @Test
+    fun aLongContactListGoesOnInFurtherPages() {
+        val keys = RecoveryBackupCrypto.deriveSubkeys(ByteArray(64) { it.toByte() })
+        val acct = "aa".repeat(32)
+        val many = RecoveryDirectoryPayload(
+            revision = 3, updatedAtMs = 1L, displayName = "Ada", spaces = listOf(RecoverySpaceEntry("sp-1", "http://127.0.0.1:8788")),
+            contacts = List(250) { RecoveryContactEntry(it.toString().padStart(64, '0'), "cc".repeat(32), "Contact $it", "http://127.0.0.1:8787", createdAtMs = it.toLong()) },
+        )
+        val pages = RecoveryBackupCrypto.splitDirectory(many)
+        assertTrue(pages.size in 2..RecoveryBackupCrypto.MAX_DIRECTORY_PAGES)
+        assertEquals(pages.size, pages.first().pages)
+        val opened = pages.mapIndexed { page, content ->
+            val slot = RecoveryBackupCrypto.directoryPageSlotId(keys.dirKey, page)
+            val sealed = RecoveryBackupCrypto.sealDirectory(keys.dirKey, acct, slot, content)
+            assertEquals(RecoveryBackupCrypto.DIRECTORY_BUCKET_BYTES + 28, sealed.size)
+            RecoveryBackupCrypto.openDirectory(keys.dirKey, acct, slot, 3, sealed)
+        }
+        assertEquals(many.contacts.toSet(), opened.flatMap { it.contacts }.toSet())
+        assertEquals("Ada", opened.first().displayName)
+        assertEquals(keys.dirSlotIdHex, RecoveryBackupCrypto.directoryPageSlotId(keys.dirKey, 0))
+        assertEquals(listOf(many.copy(contacts = many.contacts.take(3))), RecoveryBackupCrypto.splitDirectory(many.copy(contacts = many.contacts.take(3))))
+
+        val tooMany = many.copy(contacts = List(2_000) { many.contacts[0].copy(conversationId = "$it", createdAtMs = it.toLong()) })
+        val kept = RecoveryBackupCrypto.splitDirectory(tooMany)
+        assertEquals(RecoveryBackupCrypto.MAX_DIRECTORY_PAGES, kept.size)
+        assertTrue(kept.flatMap { it.contacts }.any { it.conversationId == "1999" })
+        assertTrue(kept.flatMap { it.contacts }.none { it.conversationId == "0" })
+        keys.zeroize()
+    }
+
+    @Test
     fun directoryKeepsNewestChatsAndSpacesWhenItIsFull() {
         val keys = RecoveryBackupCrypto.deriveSubkeys(ByteArray(64) { it.toByte() })
         val acct = "aa".repeat(32)

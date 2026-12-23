@@ -640,8 +640,12 @@ private fun HaydnBetaApp(
     fun sendUsernameRequest(username: String, intro: String, allowServer: String? = null) {
         runInviteAction("Sending request…", "Couldn’t send your request. Check the username and try again.") {
             try {
-                if (controller.sendHandleContactRequest(username, intro, allowServer).getOrThrow()) dismissInvites()
-                else inviteError = controller.state.value.lastError?.takeIf { it.contains("temporarily full") }
+                if (controller.sendHandleContactRequest(username, intro, allowServer).getOrThrow()) {
+                    dismissInvites()
+                    if (controller.state.value.lastSyncLabel == HaydnErrorCopy.ALREADY_ASKED) {
+                        Toast.makeText(context, HaydnErrorCopy.ALREADY_ASKED, Toast.LENGTH_LONG).show()
+                    }
+                } else inviteError = controller.state.value.lastError?.takeIf { it.contains("temporarily full") }
                     ?: "This username is no longer available. Check with your friend."
             } catch (other: OtherServerException) {
                 otherServer = other.server to { sendUsernameRequest(username, intro, other.server) }

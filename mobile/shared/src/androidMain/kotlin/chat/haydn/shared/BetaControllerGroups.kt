@@ -76,8 +76,10 @@ internal suspend fun AndroidHaydnBetaController.createSmallGroupInternal(
             },
             isLocalCoppiceBacked = true,
         )
+        // The invites are saved together with the group. One that can't go out now goes out with a later sync.
+        val invite = WaitingGroupEvent(groupIdHex, PlatformCrypto.randomBytes(16).toHexLower(), payloadHex = "", action = GROUP_CREATE)
         commitBundle(
-            bundle.copy(
+            bundle.withWaiting(allAccounts - meAcct, invite).copy(
                 smallGroups = bundle.smallGroups + (groupIdHex to groupMeta),
                 appState = bundle.appState.copy(
                     conversations = listOf(groupConvo) + bundle.appState.conversations,
@@ -90,21 +92,7 @@ internal suspend fun AndroidHaydnBetaController.createSmallGroupInternal(
         )
 
         // Fan out authenticated GroupSync("create") over each member's verified Coppice PQ 1:1 channel!
-        for ((_, dmMeta) in selectedConvos) {
-            val ev = HaydnEvent(
-                eventIdHex = PlatformCrypto.randomBytes(16).toHexLower(),
-                createdAtMs = nowMs,
-                kind = EventKind.GroupSync(
-                    groupId = groupIdHex,
-                    action = "create",
-                    title = cleanTitle,
-                    ownerAccount = meAcct,
-                    memberAccounts = allAccounts,
-                    memberNames = memberNamesOrdered,
-                ),
-            )
-            enqueueAndTransmitControlEvent(dmMeta, ev)
-        }
+        sendWaitingEvents(allAccounts - meAcct)
         groupIdHex
     }
 }
@@ -115,6 +103,10 @@ internal suspend fun AndroidHaydnBetaController.sendGroupInnerEvent(
     innerEvent: HaydnEvent,
     action: String = "message",
     targetMemberAccountIds: List<String>? = null,
+    /** Members who couldn't open this message. It isn't sent to them, and the sender sees who they are. */
+    outOfReach: Set<String> = emptySet(),
+    /** Saved in the same step as the message, so there is never one without the other. */
+    alongside: (PersistedBetaBundle) -> PersistedBetaBundle = { it },
     localPreviewMessage: ((BetaDeliveryStatus) -> BetaMessage?)? = null,
 ): Result<Unit> = runCatching {
     val group = bundle.smallGroups[groupIdHex] ?: error("Group not found.")
@@ -135,79 +127,57 @@ internal suspend fun AndroidHaydnBetaController.sendGroupInnerEvent(
     val recipients = (targetMemberAccountIds ?: group.memberAccountIds)
         .filter { it != meAcct }
         .distinct()
-    val peerMetas = recipients.mapNotNull { acct -> findActiveDmMetaForAccount(acct) }
-    // A message waits for members who are still being connected. A call cannot.
-    val waitingFor = if (action == "message") recipients.filter(::isStillConnecting) else emptyList()
-    require(peerMetas.isNotEmpty() || waitingFor.isNotEmpty()) { "No active encrypted member chats are reachable for this group." }
-
-    val previewMsg = localPreviewMessage?.invoke(BetaDeliveryStatus.SENDING)
-    if (previewMsg != null) {
-        commitBundle(
-            bundle.copy(
-                appState = bundle.appState.copy(
-                    conversations = bundle.appState.conversations.map { c ->
-                        if (c.id == groupIdHex) c.copy(messages = c.messages + previewMsg) else c
-                    },
-                ),
-            ),
-        )
+    if (action == "message") {
+        sendGroupMessage(groupIdHex, innerEvent, innerJson, recipients, outOfReach, alongside, localPreviewMessage?.invoke(BetaDeliveryStatus.SENDING))
+        return@runCatching
     }
-
-    keepForLater(waitingFor, WaitingGroupEvent(groupIdHex, innerEvent.eventIdHex, innerJson, innerEvent.expiresAtMs))
-    var sentAny = false
-    var waiting = waitingFor.isNotEmpty()
-    for (dmMeta in peerMetas) {
+    // A call can't wait for members who are still being connected.
+    val peerMetas = recipients.mapNotNull { acct -> findActiveDmMetaForAccount(acct) }
+    require(peerMetas.isNotEmpty()) { "No active encrypted member chats are reachable for this group." }
+    val reached = peerMetas.count { dmMeta ->
         val wrapped = HaydnEvent(
             eventIdHex = PlatformCrypto.randomBytes(16).toHexLower(),
             createdAtMs = PlatformCrypto.nowEpochMillis(),
-            // The envelope carries the deadline so each pairwise copy is deleted on time.
             expiresAtMs = innerEvent.expiresAtMs,
-            kind = EventKind.GroupSync(
-                groupId = groupIdHex,
-                action = action,
-                payloadJson = innerJson,
-            ),
+            kind = EventKind.GroupSync(groupId = groupIdHex, action = action, payloadJson = innerJson),
         )
         runCatching {
             ensureConversationAuthorizedForSend(dmMeta.groupIdHex)
-            when (enqueueAndTransmitControlEvent(dmMeta, wrapped)) {
-                BetaDeliveryStatus.SENT_TO_RELAY -> sentAny = true
-                // Already in the outbox, which marks the message as sent once it gets through.
-                BetaDeliveryStatus.QUEUED_OFFLINE -> waiting = true
-                else -> Unit
-            }
-        }.onFailure {
+            enqueueAndTransmitControlEvent(dmMeta, wrapped) != BetaDeliveryStatus.QUARANTINED_REVOKED
+        }.getOrElse {
             if (it is kotlinx.coroutines.CancellationException) throw it
-            // Goes out with the next sync that gets through. Phones ignore a message they already have.
-            if (action == "message" && !isConversationFenced(dmMeta.groupIdHex)) {
-                keepForLater(listOf(dmMeta.peerAccountIdHex), WaitingGroupEvent(groupIdHex, innerEvent.eventIdHex, innerJson, innerEvent.expiresAtMs))
-                waiting = true
-            }
+            false
         }
     }
-    if (previewMsg != null) {
-        val finalStatus = when {
-            sentAny -> BetaDeliveryStatus.SENT_TO_RELAY
-            waiting -> BetaDeliveryStatus.QUEUED_OFFLINE
-            else -> BetaDeliveryStatus.FAILED
-        }
-        commitBundle(
-            bundle.copy(
-                appState = bundle.appState.copy(
-                    conversations = bundle.appState.conversations.map { c ->
-                        if (c.id == groupIdHex) {
-                            c.copy(
-                                messages = c.messages.map { m ->
-                                    if (m.eventIdHex == previewMsg.eventIdHex) m.copy(delivery = finalStatus) else m
-                                },
-                            )
-                        } else c
+    require(reached > 0) { "Could not deliver group update to any member right now." }
+}
+
+private suspend fun AndroidHaydnBetaController.sendGroupMessage(
+    groupIdHex: String,
+    event: HaydnEvent,
+    payloadHex: String,
+    recipients: List<String>,
+    outOfReach: Set<String>,
+    alongside: (PersistedBetaBundle) -> PersistedBetaBundle,
+    preview: BetaMessage?,
+) {
+    val canGetIt = recipients.filter { it !in outOfReach && (findActiveDmMetaForAccount(it) != null || isStillConnecting(it)) }
+    require(canGetIt.isNotEmpty()) { "No active encrypted member chats are reachable for this group." }
+    val waiting = bundle.withWaiting(canGetIt, WaitingGroupEvent(groupIdHex, event.eventIdHex, payloadHex, event.expiresAtMs))
+    commitBundle(
+        alongside(
+            if (preview == null) waiting
+            else waiting.copy(
+                appState = waiting.appState.copy(
+                    conversations = waiting.appState.conversations.map { c ->
+                        if (c.id == groupIdHex) c.copy(messages = c.messages + preview.copy(notSentTo = recipients)) else c
                     },
                 ),
             ),
-        )
-    }
-    require(sentAny || waiting) { "Could not deliver group update to any member right now." }
+        ),
+    )
+    sendWaitingEvents(canGetIt)
+    settleGroupMessages()
 }
 
 internal fun AndroidHaydnBetaController.markSmallGroupOwnerLostReadOnly(groupIdHex: String) {
@@ -281,6 +251,7 @@ internal suspend fun AndroidHaydnBetaController.handleIncomingGroupSync(
                     ),
                 ),
             )
+            if (gid in bundle.missedEarlyGroups) noteMissedMessages(gid, createdAtMs)
             replayEarlyGroupEvents(gid)
         }
         "introduce" -> receiveIntroduction(senderAccountIdHex, syncEvent)
@@ -296,7 +267,7 @@ internal suspend fun AndroidHaydnBetaController.handleIncomingGroupSync(
             val groupConvo = bundle.appState.conversations.firstOrNull { it.id == gid } ?: return
             val senderLabel = group.memberDisplayNames[senderAccountIdHex] ?: senderDisplayName
             val nowMs = PlatformCrypto.nowEpochMillis()
-            val safeTs = innerEvent.createdAtMs.takeIf { it in 1L..(nowMs + 300_000L) } ?: nowMs
+            val safeTs = messageTime(innerEvent.createdAtMs, nowMs)
             val expiresAt = DisappearingMessages.localDeadline(innerEvent, nowMs)
             if (expiresAt != null && expiresAt <= nowMs) return
 
@@ -304,7 +275,7 @@ internal suspend fun AndroidHaydnBetaController.handleIncomingGroupSync(
                 is EventKind.Text -> {
                     if (groupConvo.messages.any { it.eventIdHex == innerEvent.eventIdHex }) return
                     val replyPrev = k.replyToHex?.let { tid ->
-                        groupConvo.messages.firstOrNull { it.eventIdHex == tid }?.text?.take(80)
+                        groupConvo.messages.firstOrNull { it.eventIdHex == tid }?.summary()?.take(80)
                     }
                     val msg = BetaMessage(
                         eventIdHex = innerEvent.eventIdHex,
@@ -336,13 +307,9 @@ internal suspend fun AndroidHaydnBetaController.handleIncomingGroupSync(
                     )
                 }
                 is EventKind.Reaction -> {
-                    val chatMap = bundle.reactionIndex[gid].orEmpty().toMutableMap()
-                    val msgMap = chatMap[k.targetIdHex].orEmpty().toMutableMap()
-                    // Anyone can react to a message that does not exist.
-                    if (chatMap.size > 1_000) chatMap.keys.retainAll(groupConvo.messages.map { it.eventIdHex }.toSet() + k.targetIdHex)
-                    if (k.emoji == null) msgMap.remove(senderAccountIdHex) else msgMap[senderAccountIdHex] = k.emoji
-                    if (msgMap.isEmpty()) chatMap.remove(k.targetIdHex) else chatMap[k.targetIdHex] = msgMap
-                    commitBundle(bundle.copy(reactionIndex = bundle.reactionIndex + (gid to chatMap)))
+                    val reactions = bundle.reactionIndex[gid].orEmpty()
+                        .withReaction(k.targetIdHex, senderAccountIdHex, k.emoji, knownMessageIds(gid))
+                    commitBundle(bundle.copy(reactionIndex = bundle.reactionIndex + (gid to reactions)))
                 }
                 is EventKind.VoiceNote -> {
                     if (groupConvo.messages.any { it.eventIdHex == innerEvent.eventIdHex }) return

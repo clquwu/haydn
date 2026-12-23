@@ -227,6 +227,8 @@ data class PersistedOutboxDraft(
     val status: String, // "queued" | "prepared" | "uploaded" | "quarantined" | "abandoned"
     val coppiceMessageIdHex: String? = null,
     val quarantineReason: String? = null,
+    /** From then on the event isn't kept here any longer than it has to be. */
+    val expiresAtMs: Long? = null,
 )
 
 @Serializable
@@ -301,11 +303,20 @@ data class PersistedBetaBundle(
     val directorySlotIdHex: String = "",
     val directoryRevision: Long = 0L,
     val directoryLastSyncedHashHex: String = "",
+    /** When the restored directory was written, if it said that the message backup is off. */
+    val directoryBackupOffAtMs: Long = 0L,
     /** Layer 3: Opt-in encrypted message archive state (OFF by default). */
     val archiveManifestSlotIdHex: String = "",
     val archiveManifestRevision: Long = 0L,
     val archivedChunkRefs: List<ArchiveChunkRef> = emptyList(),
     val archivedMessageEventIds: List<String> = emptyList(),
+    /** Which server has what of the message backup, by address. */
+    val backupCopies: Map<String, BackupCopy> = emptyMap(),
+    val pendingBackup: PendingBackup? = null,
+    /** Chunks a restore couldn't get yet, and since when. */
+    val missingBackupChunks: Map<String, Long> = emptyMap(),
+    /** Servers that couldn't be asked for a message backup during the restore. */
+    val backupUnchecked: List<String> = emptyList(),
     /** Hardware-Keystore-encrypted X25519 sealed-intro keypair for E2E encrypted username requests. */
     val sealedIntroPrivHex: String = "",
     val sealedIntroPubHex: String = "",
@@ -319,6 +330,8 @@ data class PersistedBetaBundle(
     val waitingGroupEvents: Map<String, List<WaitingGroupEvent>> = emptyMap(),
     /** Group messages that arrived before the owner's message that creates the group. */
     val earlyGroupEvents: List<EarlyGroupEvent> = emptyList(),
+    /** Groups that don't exist here yet, and where some of the early messages were dropped. */
+    val missedEarlyGroups: List<String> = emptyList(),
     /** User-friendly labels for authorized linked companion devices / browsers (keyed by deviceIdHex). */
     val linkedDeviceLabels: Map<String, String> = emptyMap(),
     /** Spaces from the recovery directory that this phone has not rejoined yet. */
@@ -331,6 +344,8 @@ data class PersistedBetaBundle(
     val blockedAccounts: Set<String> = emptySet(),
     /** By server, chats from before a restore that it still has to close. An empty ID stands for all of them. */
     val oldChatsToClose: Map<String, List<String>> = emptyMap(),
+    /** Older messages of chats the SDK has no history of, by chat. */
+    val localHistory: Map<String, LocalHistory> = emptyMap(),
 )
 
 /** The lower account ID of the two makes the one-time invite. The group's owner passes it on. */
@@ -355,6 +370,8 @@ data class WaitingGroupEvent(
     val eventIdHex: String,
     val payloadHex: String,
     val expiresAtMs: Long? = null,
+    /** "create" invites the member to the group. It has no payload, the group itself says it all. */
+    val action: String = "message",
 )
 
 @Serializable
@@ -513,6 +530,7 @@ class AndroidEncryptedStateStore(context: Context) {
     // (never during Activity/Controller constructor on UI thread, so Keystore lock errors stay inside initialize()!).
     private val restoreTxDir: File by lazy { CoppiceStorage.directory(appContext, restoreTxNamespace) }
     private val dir: File by lazy { CoppiceStorage.directory(appContext, namespace) }
+    private val historyPages by lazy { HistoryPageFiles(dir, namespace) }
     private val legacyStateFile: File by lazy { File(dir, "state.enc") }
     private val lockFile: File by lazy { File(dir, "state.lock") }
     private val json = Json {
@@ -760,6 +778,7 @@ class AndroidEncryptedStateStore(context: Context) {
             commitUncertain = false
             // Clean up any abandoned uncommitted generation files from interrupted saves
             pruneOldGenerationFiles(keepName = keepFileName)
+            historyPages.deleteAllExcept(decoded.historyFiles)
             decoded
         } finally {
             key.fill(0)
@@ -804,14 +823,26 @@ class AndroidEncryptedStateStore(context: Context) {
         }
         // Audit R8-M25: bound in-bundle message projection per chat (500 recent + any active pending/quarantined items)
         // so bundle serialization/encryption stays O(bounded) while canonical history remains in native Coppice SQLite!
+        // Chats without such history move their older messages to pages of their own.
+        val history = bundle.localHistory.toMutableMap()
         val compactedConvos = bundle.appState.conversations.map { chat ->
             if (chat.messages.size <= 500) chat
-            else {
-                val keepActive = chat.messages.filter {
-                    it.fromMe && (it.delivery == BetaDeliveryStatus.QUEUED_OFFLINE ||
-                        it.delivery == BetaDeliveryStatus.SENDING ||
-                        it.delivery == BetaDeliveryStatus.QUARANTINED_REVOKED)
+            else if (chat.id !in bundle.conversationMeta) {
+                val split = splitForHistory(chat.messages)
+                if (split.pages.isNotEmpty()) {
+                    val pageKey = getOrCreateKey()
+                    try {
+                        val before = history[chat.id] ?: LocalHistory()
+                        val pages = split.pages.map { HistoryPage(historyPages.write(pageKey, chat.id, it), it.last().createdAtMs) }
+                        history[chat.id] = before.copy(pages = (before.pages + pages).sortedBy { it.newestAtMs })
+                    } finally {
+                        pageKey.fill(0)
+                    }
+                    fsyncDir()
                 }
+                chat.copy(messages = split.kept)
+            } else {
+                val keepActive = chat.messages.filter { it.isUnderway }
                 val activeIds = keepActive.map { it.eventIdHex }.toSet()
                 val tail = chat.messages.filterNot { it.eventIdHex in activeIds }.takeLast(500)
                 val merged = (tail + keepActive).sortedBy { it.createdAtMs }
@@ -821,6 +852,7 @@ class AndroidEncryptedStateStore(context: Context) {
         val nextBundle = bundle.copy(
             generation = nextGen,
             appState = bundle.appState.copy(conversations = compactedConvos),
+            localHistory = history,
         )
         val key = getOrCreateKey()
         var plain: ByteArray? = null
@@ -848,6 +880,7 @@ class AndroidEncryptedStateStore(context: Context) {
             writeWitnessBound(nextBundle.generation, sealedSha)
             // Safe to prune superseded generation files & legacy state.enc now that witness points to nextGen
             pruneOldGenerationFiles(keepName = candidateTarget.name)
+            historyPages.deleteAllExcept(nextBundle.historyFiles)
             legacyStateFile.delete()
             nextBundle
         } catch (t: Throwable) {
@@ -866,6 +899,15 @@ class AndroidEncryptedStateStore(context: Context) {
         } finally {
             key.fill(0)
             plain?.fill(0)
+        }
+    }
+
+    fun readHistoryPage(conversationId: String, file: String): List<BetaMessage>? = withFileLock {
+        val key = getOrCreateKey()
+        try {
+            historyPages.read(key, conversationId, file)
+        } finally {
+            key.fill(0)
         }
     }
 
@@ -1253,6 +1295,7 @@ class AndroidEncryptedStateStore(context: Context) {
         dir.listFiles()?.forEach { f ->
             if (f.name.startsWith("state.g")) f.delete()
         }
+        historyPages.deleteAllExcept(emptySet())
         if (!preserveRestoreTransaction) {
             restoreTxDir.listFiles()?.forEach { f ->
                 if (f.name.startsWith("restore_tx.")) f.delete()

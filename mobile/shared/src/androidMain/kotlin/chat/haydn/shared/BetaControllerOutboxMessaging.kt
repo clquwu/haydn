@@ -210,13 +210,14 @@ internal suspend fun AndroidHaydnBetaController.sendEventInternal(
         eventIdHex = event.eventIdHex,
         eventBytesB64 = encodedB64,
         status = "queued",
+        expiresAtMs = event.expiresAtMs,
     )
     val updatedMeta = meta.copy(
         nextOutboxSequence = seq + 1,
         unretiredSinceLastRetire = meta.unretiredSinceLastRetire + 1,
     )
     val replyPreview = (event.kind as? EventKind.Text)?.replyToHex?.let { targetId ->
-        convo.messages.firstOrNull { it.eventIdHex == targetId }?.text?.take(60)
+        convo.messages.firstOrNull { it.eventIdHex == targetId }?.summary()?.take(80)
     }
     val initialDelivery = if (updatedMeta.enrollmentComplete && bundle.appState.relayConnected) {
         BetaDeliveryStatus.SENDING
@@ -382,7 +383,12 @@ internal suspend fun AndroidHaydnBetaController.transmitAdmittedDraftLocked(
     }
 }
 
-internal suspend fun AndroidHaydnBetaController.enqueueAndTransmitControlEvent(meta: ConversationCryptoMeta, event: HaydnEvent): BetaDeliveryStatus {
+internal suspend fun AndroidHaydnBetaController.enqueueAndTransmitControlEvent(
+    meta: ConversationCryptoMeta,
+    event: HaydnEvent,
+    /** Saved in the same step that puts the event into the outbox. */
+    alongside: (PersistedBetaBundle) -> PersistedBetaBundle = { it },
+): BetaDeliveryStatus {
     val encodedBytes = event.encode()
     val encodedB64 = Base64.encodeToString(encodedBytes, Base64.NO_WRAP)
     // Audit R3-H02 / R8-H02 / Neon R9-M02 / Codex R9-M01: centralized admission + cross-chat 4 MiB pressure trigger!
@@ -394,15 +400,18 @@ internal suspend fun AndroidHaydnBetaController.enqueueAndTransmitControlEvent(m
         eventIdHex = event.eventIdHex,
         eventBytesB64 = encodedB64,
         status = "queued",
+        expiresAtMs = event.expiresAtMs,
     )
     val nextMeta = freshMeta.copy(
         nextOutboxSequence = seq + 1,
         unretiredSinceLastRetire = freshMeta.unretiredSinceLastRetire + 1,
     )
     commitBundle(
-        bundle.copy(
-            conversationMeta = bundle.conversationMeta + (freshMeta.groupIdHex to nextMeta),
-            outboxDrafts = bundle.outboxDrafts + (freshMeta.groupIdHex to (existingDrafts + draft)),
+        alongside(
+            bundle.copy(
+                conversationMeta = bundle.conversationMeta + (freshMeta.groupIdHex to nextMeta),
+                outboxDrafts = bundle.outboxDrafts + (freshMeta.groupIdHex to (existingDrafts + draft)),
+            ),
         ),
     )
     if (nextMeta.enrollmentComplete && !isConversationFenced(freshMeta.groupIdHex)) {
@@ -471,7 +480,7 @@ internal suspend fun AndroidHaydnBetaController.reconcileOutboxDrafts(meta: Conv
                 updateDraftAndMessageOutcome(meta.groupIdHex, draft.sequence, existingMsg, delivery, msgId, reason)
             } else {
                 updateDraftStatusOnly(meta.groupIdHex, draft.sequence, delivery, msgId, reason)
-                if (delivery == BetaDeliveryStatus.SENT_TO_RELAY) markGroupMessageSent(draft)
+                if (delivery == BetaDeliveryStatus.SENT_TO_RELAY) markGroupMessageSent(draft, meta.peerAccountIdHex)
             }
             if (isRevoked) {
                 return false
@@ -490,26 +499,11 @@ internal suspend fun AndroidHaydnBetaController.reconcileOutboxDrafts(meta: Conv
     return !hasUnresolved && !isConversationFenced(meta.groupIdHex)
 }
 
-/** A group message waits in the private chats with its members. One copy that got through makes it sent. */
-private fun AndroidHaydnBetaController.markGroupMessageSent(draft: PersistedOutboxDraft) {
+private fun AndroidHaydnBetaController.markGroupMessageSent(draft: PersistedOutboxDraft, account: String) {
     val sync = runCatching { HaydnEvent.decode(Base64.decode(draft.eventBytesB64, Base64.NO_WRAP)).kind }.getOrNull() as? EventKind.GroupSync
     if (sync?.action != "message") return
     val id = runCatching { sync.payloadJson?.let { HaydnEvent.decode(it.hexToBytes()).eventIdHex } }.getOrNull() ?: return
-    markGroupMessageSent(sync.groupId, id)
-}
-
-internal fun AndroidHaydnBetaController.markGroupMessageSent(groupIdHex: String, eventIdHex: String) {
-    val waiting = setOf(BetaDeliveryStatus.QUEUED_OFFLINE, BetaDeliveryStatus.SENDING)
-    val chat = bundle.appState.conversations.firstOrNull { it.id == groupIdHex } ?: return
-    if (chat.messages.none { it.eventIdHex == eventIdHex && it.delivery in waiting }) return
-    val messages = chat.messages.map { if (it.eventIdHex == eventIdHex) it.copy(delivery = BetaDeliveryStatus.SENT_TO_RELAY) else it }
-    commitBundle(
-        bundle.copy(
-            appState = bundle.appState.copy(
-                conversations = bundle.appState.conversations.map { if (it.id == groupIdHex) it.copy(messages = messages) else it },
-            ),
-        ),
-    )
+    markGroupMessageSent(sync.groupId, id, account)
 }
 
 /**
@@ -837,7 +831,7 @@ internal suspend fun AndroidHaydnBetaController.pollConversationMessages(meta: C
     var newUnread = convo.unreadCount
     var receivedUserMessage = false
     val newUnnotifiedMsgKeys = mutableListOf<String>()
-    val nextChatReactionIdx = bundle.reactionIndex[convo.id].orEmpty().toMutableMap()
+    var nextChatReactionIdx = bundle.reactionIndex[convo.id].orEmpty()
     val deferredHydratedReactions = mutableMapOf<String, Map<String, String>>()
     var reactionsMutated = false
     var decryptedPeerMessage = false
@@ -883,14 +877,14 @@ internal suspend fun AndroidHaydnBetaController.pollConversationMessages(meta: C
         // Nobody accepted a chat with this person, so only their group messages count.
         if (convo.groupOnly && decoded.kind !is EventKind.GroupSync && decoded.kind !is EventKind.Profile && decoded.kind !is EventKind.ChatServers) continue
 
-        val safeTs = decoded.createdAtMs.coerceIn(nowMs - 30L * 86_400_000L, nowMs + 600_000L)
+        val safeTs = messageTime(decoded.createdAtMs, nowMs)
         val msgCursor = m.optLong("cursor", 0L).takeIf { it > 0L }
         val isHidden = decoded.eventIdHex in liveMeta.hiddenEventIds
 
         when (val k = decoded.kind) {
             is EventKind.Text -> {
                 val replyPreview = k.replyToHex?.let { tid ->
-                    mutableMsgs.firstOrNull { it.eventIdHex == tid }?.text?.take(60)
+                    mutableMsgs.firstOrNull { it.eventIdHex == tid }?.summary()?.take(80)
                 }
                 mutableMsgs.add(
                     BetaMessage(
@@ -917,15 +911,16 @@ internal suspend fun AndroidHaydnBetaController.pollConversationMessages(meta: C
             is EventKind.Reaction -> {
                 // Audit Codex R11-M08: persist incoming reactions in durable reactionIndex AND update BOTH
                 // recent projection AND hydrated older pages so reactions on older messages are NEVER lost!
-                val existingTargetMap = nextChatReactionIdx[k.targetIdHex]
-                    ?: mutableMsgs.firstOrNull { it.eventIdHex == k.targetIdHex }?.reactions
-                    ?: hydratedOlderMessages[convo.id]?.firstOrNull { it.eventIdHex == k.targetIdHex }?.reactions
-                    ?: emptyMap()
-                val nextReactions = existingTargetMap.toMutableMap()
-                if (k.emoji == null) nextReactions.remove(meta.peerAccountIdHex)
-                else nextReactions[meta.peerAccountIdHex] = k.emoji
-                if (nextReactions.isEmpty()) nextChatReactionIdx.remove(k.targetIdHex)
-                else nextChatReactionIdx[k.targetIdHex] = nextReactions
+                nextChatReactionIdx = nextChatReactionIdx.withReaction(
+                    target = k.targetIdHex,
+                    actor = meta.peerAccountIdHex,
+                    emoji = k.emoji,
+                    known = knownMessageIds(convo.id),
+                    before = mutableMsgs.firstOrNull { it.eventIdHex == k.targetIdHex }?.reactions
+                        ?: hydratedOlderMessages[convo.id]?.firstOrNull { it.eventIdHex == k.targetIdHex }?.reactions
+                        ?: emptyMap(),
+                )
+                val nextReactions = nextChatReactionIdx[k.targetIdHex].orEmpty()
                 reactionsMutated = true
                 val idx = mutableMsgs.indexOfFirst { it.eventIdHex == k.targetIdHex }
                 if (idx >= 0) {
@@ -1072,6 +1067,7 @@ internal suspend fun AndroidHaydnBetaController.pollConversationMessages(meta: C
             title = peerName,
             messages = mutableMsgs,
             unreadCount = newUnread,
+            unreadIds = it.unreadIds + newUnnotifiedMsgKeys.map { key -> key.substringAfterLast('|') },
             disappearingSeconds = timerChange?.first ?: it.disappearingSeconds,
             disappearingSetAtMs = timerChange?.second ?: it.disappearingSetAtMs,
             offeredServer = servers.offeredServers.firstOrNull { server -> !mayContact(server) }.orEmpty(),

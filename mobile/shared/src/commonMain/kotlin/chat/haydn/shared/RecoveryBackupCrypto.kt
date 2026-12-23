@@ -1,5 +1,7 @@
 package chat.haydn.shared
 
+import kotlinx.serialization.EncodeDefault
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -183,7 +185,9 @@ object RecoveryBackupCrypto {
     ): ByteArray {
         require(dirKey.size == 32) { "Directory key must be 32 bytes" }
         require(payload.revision >= 1L) { "Directory revision must be >= 1" }
-        val raw = encodeFittingDirectory(payload)
+        val whole = json.encodeToString(payload).encodeToByteArray()
+        val raw = if (whole.size <= DIRECTORY_BUCKET_BYTES - 4) whole
+            else json.encodeToString(splitDirectory(payload, maxPages = 1).first()).encodeToByteArray()
         val padded = padToFixedBucket(raw, DIRECTORY_BUCKET_BYTES)
         try {
             return PlatformCrypto.aes256GcmEncrypt(
@@ -197,21 +201,36 @@ object RecoveryBackupCrypto {
         }
     }
 
+    const val MAX_DIRECTORY_PAGES: Int = 6
+
+    /** Where page [page] of a long directory is. The first one is in the slot that every version of the app knows. */
+    fun directoryPageSlotId(dirKey: ByteArray, page: Int): String =
+        hmacSha256(dirKey, ("haydn.recovery.dir.slot.v1" + if (page == 0) "" else ".page$page").encodeToByteArray()).toHexLower()
+
     /**
-     * The directory has a fixed size, so a long chat list may not fit. Leave out archived chats first,
-     * then the oldest chats, rather than letting the backup stop updating.
+     * A directory has a fixed size, so a long chat list goes on in further pages. The newest chats come first and
+     * archived ones last. What doesn't fit on the last page is left out, so the backup never stops updating.
      */
-    private fun encodeFittingDirectory(payload: RecoveryDirectoryPayload): ByteArray {
+    fun splitDirectory(payload: RecoveryDirectoryPayload, maxPages: Int = MAX_DIRECTORY_PAGES): List<RecoveryDirectoryPayload> {
         val capacity = DIRECTORY_BUCKET_BYTES - 4
-        val droppable = payload.contacts.sortedWith(compareBy({ !it.archived }, { it.createdAtMs }))
-        var dropped = 0
-        while (true) {
-            val keep = if (dropped == 0) payload.contacts else payload.contacts - droppable.take(dropped).toSet()
-            val raw = json.encodeToString(payload.copy(contacts = keep)).encodeToByteArray()
-            if (raw.size <= capacity || keep.isEmpty()) return raw
-            raw.fill(0)
-            dropped++
+        val order = payload.contacts.indices.sortedWith(
+            compareBy({ payload.contacts[it].archived }, { -payload.contacts[it].createdAtMs }, { -it }),
+        )
+        val sizes = payload.contacts.map { json.encodeToString(it).encodeToByteArray().size + 1 }
+        val empty = payload.copy(contacts = emptyList())
+        val pages = mutableListOf<RecoveryDirectoryPayload>()
+        var next = 0
+        while (pages.isEmpty() || (next < order.size && pages.size < maxPages)) {
+            val head = if (pages.isEmpty()) empty.copy(pages = maxPages)
+                else RecoveryDirectoryPayload(revision = payload.revision, updatedAtMs = payload.updatedAtMs)
+            var room = capacity - json.encodeToString(head).encodeToByteArray().size
+            val first = next
+            while (next < order.size && sizes[order[next]] <= room) room -= sizes[order[next++]]
+            pages += head.copy(contacts = order.subList(first, next).sorted().map { payload.contacts[it] })
+            // One entry too big for a page of its own is skipped.
+            if (next == first && pages.size > 1) next++
         }
+        return listOf(pages.first().copy(pages = pages.size)) + pages.drop(1)
     }
 
     fun openDirectory(
@@ -385,6 +404,7 @@ object RecoveryBackupCrypto {
     }
 }
 
+@OptIn(ExperimentalSerializationApi::class)
 @Serializable
 data class RecoveryContactEntry(
     val conversationId: String,
@@ -394,6 +414,8 @@ data class RecoveryContactEntry(
     val isOwner: Boolean = false,
     val archived: Boolean = false,
     val createdAtMs: Long = 0L,
+    @EncodeDefault(EncodeDefault.Mode.NEVER) val isGroup: Boolean = false,
+    @EncodeDefault(EncodeDefault.Mode.NEVER) val memberNames: List<String> = emptyList(),
 )
 
 /** Where to find a joined Space after a restore. The hub still holds the membership, role and invite code. */
@@ -416,8 +438,11 @@ data class RecoveryDirectoryPayload(
     /** Opens requests sent to this account's public username, including those sent while the phone was lost. */
     val usernameKeyPrivHex: String = "",
     val usernameKeyPubHex: String = "",
+    /** The contacts go on in this many pages, see [RecoveryBackupCrypto.directoryPageSlotId]. */
+    val pages: Int = 1,
 )
 
+@OptIn(ExperimentalSerializationApi::class)
 @Serializable
 data class ArchivedTextMessage(
     val conversationId: String,
@@ -428,6 +453,9 @@ data class ArchivedTextMessage(
     val replyToEventIdHex: String? = null,
     val replyPreviewText: String? = null,
     val createdAtMs: Long,
+    @EncodeDefault(EncodeDefault.Mode.NEVER) val notSent: Boolean = false,
+    /** Not everyone in the group had it. */
+    @EncodeDefault(EncodeDefault.Mode.NEVER) val sentToSome: Boolean = false,
 )
 
 @Serializable

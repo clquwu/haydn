@@ -180,13 +180,7 @@ object BrowserCompanion {
     }
 
     private fun toBrowser(m: BetaMessage, reactions: Map<String, String>): BrowserMessage {
-        val attachment = when {
-            m.voiceDurationMs != null -> "Voice note"
-            m.fileMimeType == "image/gif" -> "GIF"
-            m.fileMimeType?.startsWith("image/") == true -> "Photo"
-            m.fileName != null -> m.fileName
-            else -> null
-        }
+        val attachment = if (m.voiceDurationMs != null) "Voice note" else m.imageLabel() ?: m.fileName
         return BrowserMessage(
             id = m.eventIdHex,
             mine = m.fromMe,
@@ -195,6 +189,7 @@ object BrowserCompanion {
             at = m.createdAtMs,
             status = if (!m.fromMe || m.isNotice) null else when (m.delivery) {
                 BetaDeliveryStatus.SENT_TO_RELAY, BetaDeliveryStatus.DELIVERED_TO_DEVICE, null -> "Sent"
+                BetaDeliveryStatus.SENT_TO_SOME -> m.sentToSomeLabel()
                 BetaDeliveryStatus.SENDING, BetaDeliveryStatus.QUEUED_OFFLINE -> "Sending"
                 else -> "Not sent"
             },
