@@ -97,7 +97,7 @@ class HaydnSharedTest {
         val codeAB = SafetyCode.compute(a, b)
         val codeBA = SafetyCode.compute(b, a)
         assertEquals(codeAB, codeBA)
-        assertEquals(5, codeAB.split(' ').size)
+        assertEquals(12, codeAB.split(' ').size)
         assertTrue(codeAB.split(' ').all { it.length == 5 && it.all(Char::isDigit) })
     }
 
@@ -152,6 +152,24 @@ class HaydnSharedTest {
             left = left.filter { it.id in notYet }
         }
         assertEquals(all, found, "each of them once")
+    }
+
+    @Test
+    fun oneLongChatWithManyMatchesComesInPartsToo() {
+        // Pairs with the same time, and not in order.
+        val messages = List(1_001) { BetaMessage("$it", fromMe = true, senderName = null, text = "Yes", createdAtMs = 1L + it / 2, timeLabel = "") }
+        var chat = BetaConversation("c", "c", "Chat", "", messages = messages.reversed())
+        val found = mutableListOf<String>()
+        var from = emptyMap<String, Long>()
+        do {
+            val (hits, left) = listOf(chat).searchVisible("yes", enough = 101, from)
+            assertTrue(hits.size <= 102 && left.values.all { it < 0 })
+            found += hits.map { it.messageId }
+            from = left
+            // One that was found already disappears in between.
+            chat = chat.copy(messages = chat.messages.filter { it.eventIdHex != "0" })
+        } while (left.isNotEmpty())
+        assertEquals(messages.map { it.eventIdHex }.toSet() to 1_001, found.toSet() to found.size)
     }
 
     @Test

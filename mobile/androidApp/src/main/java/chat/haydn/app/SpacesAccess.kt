@@ -1,8 +1,12 @@
 package chat.haydn.app
 
 import androidx.compose.runtime.*
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import chat.haydn.shared.*
 import chat.haydn.ui.haydn.spaces.SpaceSheet
+import kotlinx.coroutines.delay
 
 // Permission bits mirror haydn-space-node/src/model.rs. The hub checks each operation again.
 private const val DEFAULT_MEMBER_PERMS = 3L // Read and send
@@ -53,6 +57,27 @@ internal class SpaceRoster(me: String, known: SpaceAccess? = null) {
     var firstPage by mutableStateOf<Result<SpaceMembersPage>?>(null)
     var access by mutableStateOf(known ?: if (me.isBlank()) SpaceAccess() else defaultMemberAccess)
     var loaded = false
+
+    /** Without an answer the permissions stay as they were, and it asks again until there is one. */
+    suspend fun load(manifest: SpaceManifestInfo, me: String, retryMs: Long = 5_000, loadPage: suspend (Int) -> Result<SpaceMembersPage>) {
+        var pauseMs = retryMs
+        while (!loaded) {
+            var failed = false
+            val found = manifest.accessFor(me) { cursor ->
+                val result = loadPage(cursor)
+                if (cursor == 0) firstPage = result
+                if (result.isFailure) failed = true
+                result.getOrNull()
+            }
+            if (failed) {
+                delay(pauseMs)
+                pauseMs = minOf(pauseMs * 2, 60_000)
+            } else {
+                access = found
+                loaded = true
+            }
+        }
+    }
 }
 
 // The header needs permissions even when all text channels allow posting.
@@ -64,22 +89,16 @@ internal fun rememberSpaceRoster(
     val known = remember(controller, space?.id, me) { arrayOfNulls<SpaceAccess>(1) }
     val roster = remember(controller, space?.id, me, space?.manifest?.manifestRevision,
         space?.manifest?.membershipRootHex) { SpaceRoster(me, known[0]) }
-    LaunchedEffect(roster, request) {
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    LaunchedEffect(lifecycle, roster, request) {
         if (space == null) return@LaunchedEffect
         val showMembers = request?.page == SpaceSheet.Info
-        if (!roster.loaded) {
-            var failed = false
-            roster.access = space.manifest.accessFor(me) { cursor ->
-                val result = controller.spaceMembers(space.id, cursor)
-                if (cursor == 0) roster.firstPage = result
-                if (result.isFailure) failed = true
-                result.getOrNull()
+        lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            roster.load(space.manifest, me) { controller.spaceMembers(space.id, it) }
+            known[0] = roster.access
+            if (showMembers && roster.firstPage?.isSuccess != true) {
+                roster.firstPage = controller.spaceMembers(space.id, 0)
             }
-            roster.loaded = !failed
-            if (!failed) known[0] = roster.access
-        }
-        if (showMembers && roster.firstPage?.isSuccess != true) {
-            roster.firstPage = controller.spaceMembers(space.id, 0)
         }
     }
     return roster

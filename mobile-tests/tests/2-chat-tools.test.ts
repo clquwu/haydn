@@ -1,9 +1,9 @@
 import { randomBytes } from 'node:crypto';
-import { mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { APP, expect, test, type Phone } from './support/phones';
-import { adb, fill, openActions, openChat, openTab, pushFile, send, setOffline, text } from './support/haydn';
+import { adb, fill, openActions, openChat, openTab, pushFile, pushFixture, send, setOffline, text } from './support/haydn';
 
 // Needs the chat between Alice and Bob from 1-chat.test.ts.
 const tag = Date.now().toString(36).slice(-4);
@@ -57,8 +57,27 @@ test('searching opens an old message in a long chat', async ({ phones: { alice, 
   await expect(text(bob, `Line 30 ${tag}`)).not.toBeVisible();
 });
 
+test('both phones show the same security code', async ({ phones: { alice, bob } }) => {
+  const codes: string[] = [];
+  for (const phone of [alice, bob]) {
+    await phone.screen.keyboard.hide();
+    await phone.screen.getByLabel('Chat info').tap();
+    const code = text(phone, /^\d{5}( |\n|\d{5})+$/);
+    await code.scrollIntoViewIfNeeded();
+    codes.push((await code.getText()).trim());
+    // Still marked from an earlier run on the same phones.
+    if (await text(phone, 'The codes are the same').isVisible()) await text(phone, 'The codes are the same').tap();
+    await expect(text(phone, /^You checked this code/)).toBeVisible();
+    await phone.screen.getByLabel('Close chat info').tap();
+  }
+  expect(codes[0].match(/\d{5}/g)).toHaveLength(12);
+  expect(codes[1]).toBe(codes[0]);
+});
+
 test('messages and a photo get through a very slow network', async ({ phones: { alice, bob } }) => {
-  test.setTimeout(150_000);
+  test.setTimeout(300_000);
+  pushFixture(alice, 'photo.png', '/sdcard/Pictures/haydn-slow.png');
+  const photos = bob.screen.getByLabel('Photo', { exact: true });
   setNetwork(alice, 'gsm', 'gprs');
   await send(alice, `Slow ${tag}`);
   // The search left Bob far up in the chat.
@@ -66,6 +85,12 @@ test('messages and a photo get through a very slow network', async ({ phones: { 
   await expect(text(bob, `Slow ${tag}`)).toBeVisible({ timeout: 60_000 });
   await send(bob, `Slow back ${tag}`);
   await expect(text(alice, `Slow back ${tag}`)).toBeVisible({ timeout: 60_000 });
+  const before = await photos.count();
+  await alice.screen.getByLabel('Attach photo or file').tap();
+  await text(alice, 'Photo').tap();
+  await text(alice, /^Photo taken on/).first().tap();
+  await text(alice, 'Send').tap();
+  await expect(photos).toHaveCount(before + 1, { timeout: 120_000 });
   setNetwork(alice, 'full', 'none');
 });
 
@@ -85,24 +110,30 @@ test('messages survive the network dropping again and again', async ({ phones: {
 test('a file just under the 7 MB limit arrives, and a larger one is refused', async ({ phones: { alice, bob } }) => {
   test.setTimeout(180_000);
   const folder = mkdtempSync(join(tmpdir(), 'haydn-'));
-  for (const [name, bytes] of [[`big-${tag}.bin`, 6_900_000], [`toobig-${tag}.bin`, 7_600_000]] as const) {
-    writeFileSync(join(folder, name), randomBytes(bytes));
-    pushFile(alice, join(folder, name), `/sdcard/Download/${name}`);
-    await alice.screen.keyboard.hide();
-    await alice.screen.getByLabel('Attach photo or file').tap();
-    await text(alice, 'File').tap();
-    await text(alice, name).first().tap();
-    if (name.startsWith('toobig')) {
-      // The reason appears in a short Android message, which the tests can't read.
-      await expect(alice.screen.getByLabel('Attach photo or file')).toBeVisible();
-      await new Promise((done) => setTimeout(done, 5_000));
-      await expect(text(alice, 'Send file?')).not.toBeVisible();
-      await expect(text(alice, name)).not.toBeVisible();
-    } else {
-      await expect(text(alice, 'Send file?')).toBeVisible();
-      await text(alice, 'Send').tap();
-      await expect(text(bob, name).last()).toBeVisible({ timeout: 90_000 });
+  const names = [`big-${tag}.bin`, `toobig-${tag}.bin`];
+  try {
+    for (const [name, bytes] of [[names[0], 6_900_000], [names[1], 7_600_000]] as const) {
+      writeFileSync(join(folder, name), randomBytes(bytes));
+      pushFile(alice, join(folder, name), `/sdcard/Download/${name}`);
+      await alice.screen.keyboard.hide();
+      await alice.screen.getByLabel('Attach photo or file').tap();
+      await text(alice, 'File').tap();
+      await text(alice, name).first().tap();
+      if (name.startsWith('toobig')) {
+        // The reason appears in a short Android message, which the tests can't read.
+        await expect(alice.screen.getByLabel('Attach photo or file')).toBeVisible();
+        await new Promise((done) => setTimeout(done, 5_000));
+        await expect(text(alice, 'Send file?')).not.toBeVisible();
+        await expect(text(alice, name)).not.toBeVisible();
+      } else {
+        await expect(text(alice, 'Send file?')).toBeVisible();
+        await text(alice, 'Send').tap();
+        await expect(text(bob, name).last()).toBeVisible({ timeout: 90_000 });
+      }
     }
+  } finally {
+    rmSync(folder, { recursive: true });
+    adb(alice, 'shell', 'rm', '-f', ...names.map((name) => `/sdcard/Download/${name}`));
   }
 });
 

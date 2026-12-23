@@ -65,8 +65,14 @@ class HaydnComprehensiveUnitTest {
         val c2 = SafetyCode.compute(bob.uppercase(), alice.uppercase())
         assertEquals(c1, c2)
         val groups = c1.split(" ")
-        assertEquals(5, groups.size)
+        assertEquals(12, groups.size)
         assertTrue(groups.all { it.length == 5 && it.all(Char::isDigit) })
+        // Half of it only depends on Alice, or somebody in between could search for two accounts that fit each other.
+        val hers = SafetyCode.half(alice)
+        for (other in listOf(bob, "c".repeat(64), "d".repeat(64))) assertTrue(hers in SafetyCode.compute(alice, other))
+        val chat = BetaConversation("c", "c", "Bob", bob, isLocalCoppiceBacked = true)
+        assertEquals(c1, chat.securityCode(alice))
+        assertEquals(null, chat.copy(isGroup = true).securityCode(alice))
 
         val bobBitFlip = "b".repeat(63) + "c"
         assertNotEquals(c1, SafetyCode.compute(alice, bobBitFlip))

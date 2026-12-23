@@ -1028,6 +1028,8 @@ object SpaceWsFrameCodec {
     const val OPCODE_PING: Int = 0x9
     const val OPCODE_PONG: Int = 0xA
     const val MAX_FRAME_BYTES: Int = 256 * 1024
+    /** The list of a thousand people in voice rooms comes in one message. */
+    const val MAX_RECEIVED_BYTES: Int = 1024 * 1024
 
     fun encodeMaskedClientFrame(opcode: Int, payload: ByteArray, maskKey: ByteArray): ByteArray {
         require(maskKey.size == 4) { "WebSocket mask key must be 4 bytes" }

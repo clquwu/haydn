@@ -108,7 +108,7 @@ foreach ($abi in $Abis) {
 
     $abiOutDir = Join-Path $OutJniLibs $abi
     # First onto the same disk: a move that fails halfway must not cost the old ones.
-    $readyDir = Join-Path (Split-Path $OutJniLibs) ".jniLibs-new"
+    $readyDir = Join-Path (Split-Path $OutJniLibs) ".jniLibs-new-$abi-$PID"
     if (Test-Path $readyDir) { Remove-Item -Recurse -Force $readyDir }
     Copy-Item -Recurse $newDir $readyDir
     if (Test-Path $abiOutDir) { Remove-Item -Recurse -Force $abiOutDir }

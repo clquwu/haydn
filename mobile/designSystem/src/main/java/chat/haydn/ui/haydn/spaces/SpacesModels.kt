@@ -2,6 +2,7 @@ package chat.haydn.ui.haydn.spaces
 
 import androidx.compose.foundation.text.input.TextFieldState
 import chat.haydn.ui.haydn.MessageBarActions
+import chat.haydn.ui.model.DeliveryState
 
 enum class ChannelKind { Public, Members, Vault, Stage, Newer }
 
@@ -30,6 +31,8 @@ data class SpaceMessage(
     val problem: String? = null,
     /** Others sign what they write in this channel. The text or the name may not be the author's. */
     val unsigned: Boolean = false,
+    /** For an own message in a vault. It goes out by itself, like in the vault's group. */
+    val delivery: DeliveryState? = null,
 )
 
 data class SpaceChannelRef(val id: String, val name: String)

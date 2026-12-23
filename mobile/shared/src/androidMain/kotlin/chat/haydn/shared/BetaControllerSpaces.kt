@@ -11,6 +11,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import java.io.IOException
 
 internal fun AndroidHaydnBetaController.spaceClient(): HttpSpaceClient =
     HttpSpaceClient(
@@ -48,6 +49,7 @@ internal suspend fun AndroidHaydnBetaController.createSpaceNow(
         description = description.trim(),
         founderDisplayName = app.nameInSpaces,
         known = app.spaces.map { it.id }.toSet(),
+        unsure = spaceHubUpkeep.unsureCreations,
     )
     val defaultChannel = manifest.channels.firstOrNull { it.hostedText }?.channelId ?: "general"
     val space = BetaSpace(
@@ -270,19 +272,34 @@ private fun AndroidHaydnBetaController.showChannelLocked(loaded: LoadedChannel, 
     )
 }
 
+/** The channel's text goes to the group of a vault, or waits here for the hub. */
+internal suspend fun AndroidHaydnBetaController.sendInVault(groupId: String, body: String, replyToEventId: String?): Result<Unit> =
+    sendText(groupId, body, replyToEventIdHex = replyToEventId).orSaved { reconcileUncertainSendEvent(groupId, it) }
+
+/** Only the disk knows whether some messages were saved. One that was is sent, and the user must not send it again. */
+internal suspend fun Result<Unit>.orSaved(isSaved: suspend (eventId: String) -> Result<Boolean>): Result<Unit> {
+    val unsure = exceptionOrNull() as? UncertainAdmissionException ?: return this
+    return isSaved(unsure.eventIdHex).fold({ if (it) Result.success(Unit) else this }) { Result.failure(NotDoneException(HaydnErrorCopy.SAVE_UNKNOWN)) }
+}
+
 /** Saves a post before it is sent. From then on it is one post, whatever happens to the app, the connection or the hub. */
 internal fun AndroidHaydnBetaController.addPostLocked(spaceId: String, channelId: String, body: String, replyToEventId: String?) {
     val target = bundle.appState.spaces.firstOrNull { it.id == spaceId } ?: error("Space not found.")
     require(target.supportsHostedText(channelId)) { "Hosted text messaging is not enabled on this channel." }
     require(body.trim().encodeToByteArray().size in 1..MAX_POST_BYTES) { "text body must be 1 to $MAX_POST_BYTES bytes" }
-    changeSpaceLocked(spaceId) { it.withPost(channelId, body.trim(), replyToEventId, System.currentTimeMillis()) }
+    val eventId = PlatformCrypto.randomBytes(16).toHexLower()
+    saveOrReload(
+        save = { changeSpaceLocked(spaceId) { it.withPost(channelId, body.trim(), replyToEventId, System.currentTimeMillis(), eventId) } },
+        reload = { runCatching { reloadState() }.onFailure { throw NotDoneException(HaydnErrorCopy.SAVE_UNKNOWN) } },
+        isSaved = { bundle.appState.spaces.any { space -> space.waitingPosts.any { it.eventId == eventId } } },
+    )
 }
 
 /** What a hub takes. */
 private const val MAX_POST_BYTES = 8192
 
-internal fun BetaSpace.withPost(channelId: String, body: String, replyToEventId: String?, nowMs: Long): BetaSpace =
-    copy(waitingPosts = waitingPosts + WaitingPost(channelId, body, replyToEventId, PlatformCrypto.randomBytes(16).toHexLower(), nowMs))
+internal fun BetaSpace.withPost(channelId: String, body: String, replyToEventId: String?, nowMs: Long, eventId: String): BetaSpace =
+    copy(waitingPosts = waitingPosts + WaitingPost(channelId, body, replyToEventId, eventId, nowMs))
 
 internal fun AndroidHaydnBetaController.changeSpaceLocked(spaceId: String, change: (BetaSpace) -> BetaSpace) {
     val app = bundle.appState
@@ -679,15 +696,22 @@ internal suspend fun AndroidHaydnBetaController.loadOlderSpaceMessagesNow(
     beforeSeq: Long,
     limit: Int,
 ): Int {
-    val (asked, hubs, me) = serializedTx { candidateHubsFor(spaceId) }
-    val (usedHub, page) = spaceClient().fetchEventsBefore(hubs, me, spaceId, channelId, beforeSeq, limit)
     fun BetaSpace?.held() = this?.messagesByChannel?.get(channelId).orEmpty()
     fun here() = bundle.appState.spaces.firstOrNull { it.id == spaceId }
-    return asked.takeInOlder(
-        usedHub, page.events,
+    var before = beforeSeq
+    lateinit var asked: BetaSpace
+    lateinit var usedHub: String
+    return loadOlder(
+        ask = {
+            val (space, hubs, me) = serializedTx { candidateHubsFor(spaceId) }
+            val (hub, page) = spaceClient().fetchEventsBefore(hubs, me, spaceId, channelId, before, limit)
+            asked = space
+            usedHub = hub
+            page.events.takeIf { space.activeHubUrl.isBlank() || hub == space.activeHubUrl }
+        },
         reload = {
             loadSpaceChannel(spaceId, channelId)
-            serializedTx { here().held().size }
+            before = serializedTx { here().held().firstOrNull()?.seq ?: 0L }
         },
         add = { older ->
             serializedTx {
@@ -704,13 +728,19 @@ internal suspend fun AndroidHaydnBetaController.loadOlderSpaceMessagesNow(
     )
 }
 
-/** Another hub numbers messages itself, so its answer says nothing about the messages here, also not when it is empty. */
-internal suspend fun BetaSpace.takeInOlder(
-    hub: String, older: List<SpaceMessageInfo>, reload: suspend () -> Int, add: suspend (List<SpaceMessageInfo>) -> Int,
-): Int = when {
-    activeHubUrl.isNotBlank() && hub != activeHubUrl -> reload()
-    older.isEmpty() -> 0
-    else -> add(older)
+/**
+ * [ask] is null if another hub answered. That one numbers messages itself, so its answer says nothing about the messages
+ * here, also not when it is empty. They are loaded from there, and it is asked for the ones before those.
+ */
+internal suspend fun loadOlder(
+    ask: suspend () -> List<SpaceMessageInfo>?, reload: suspend () -> Unit, add: suspend (List<SpaceMessageInfo>) -> Int,
+): Int {
+    repeat(2) {
+        val older = ask()
+        if (older != null) return if (older.isEmpty()) 0 else add(older)
+        reload()
+    }
+    throw IOException("Another hub answers each time")
 }
 
 internal suspend fun AndroidHaydnBetaController.editSpaceMessageNow(spaceId: String, channelId: String, eventId: String, newBody: String): SpaceMessageInfo =
@@ -730,13 +760,18 @@ internal suspend fun AndroidHaydnBetaController.fetchSpacePinnedMessagesNow(spac
     return spaceClient().fetchPinnedMessages(hubs, me, spaceId, channelId).second
 }
 
-internal suspend fun AndroidHaydnBetaController.toggleSpaceMessageReactionNow(spaceId: String, channelId: String, eventId: String, emoji: String): SpaceMessageInfo =
+internal suspend fun AndroidHaydnBetaController.toggleSpaceMessageReactionNow(
+    spaceId: String, channelId: String, eventId: String, emoji: String, found: SpaceMessageInfo?,
+): SpaceMessageInfo =
     changeMessage(spaceId, channelId) { (space, hubs, me) ->
-        // What is on the screen decides, so that asking twice doesn't undo it.
-        val shown = space.messagesByChannel[channelId]?.firstOrNull { it.eventId == eventId }
-        val on = shown?.let { me !in it.reactions[emoji].orEmpty() }
-        reactMessage(hubs, me, spaceId, channelId, eventId, emoji, on)
+        reactMessage(hubs, me, spaceId, channelId, eventId, emoji, on = space.wantsReaction(channelId, eventId, emoji, me, found))
     }
+
+/** What is on the screen decides, so that asking twice doesn't undo it. [found] is what a search shows of an older message. */
+internal fun BetaSpace.wantsReaction(channelId: String, eventId: String, emoji: String, me: String, found: SpaceMessageInfo?): Boolean? {
+    val shown = messagesByChannel[channelId]?.firstOrNull { it.eventId == eventId } ?: found
+    return shown?.let { me !in it.reactions[emoji].orEmpty() }
+}
 
 internal suspend fun AndroidHaydnBetaController.updateSpaceChannelNow(
     spaceId: String,
@@ -822,18 +857,15 @@ internal suspend fun AndroidHaydnBetaController.activateSpacePrivateVaultFlow(
     require(memberConversationIds.isNotEmpty()) {
         "Select at least one verified contact to open this encrypted private vault."
     }
-    val groupId = createSmallGroup(vaultTitle, memberConversationIds).getOrThrow()
-    serializedTx {
-        val latestApp = bundle.appState
-        val updatedSpaces = latestApp.spaces.map { sp ->
-            if (sp.id == spaceId) {
-                sp.copy(vaultConversationIdByChannel = sp.vaultConversationIdByChannel + (channelId to groupId))
-            } else sp
-        }
-        commitBundle(bundle.copy(appState = latestApp.copy(spaces = updatedSpaces)))
-    }
-    return groupId
+    // Saved in one step. Otherwise the next try would make a second group, and invite everybody again.
+    return createSmallGroupInternal(vaultTitle, memberConversationIds) { withVault(spaceId, channelId, it) }.getOrThrow()
 }
+
+internal fun PersistedBetaBundle.withVault(spaceId: String, channelId: String, groupId: String): PersistedBetaBundle =
+    copy(appState = appState.copy(spaces = appState.spaces.map { space ->
+        if (space.id != spaceId) space
+        else space.copy(vaultConversationIdByChannel = space.vaultConversationIdByChannel + (channelId to groupId))
+    }))
 
 /** The hub also sends the room to everybody in it, so a room that changed meanwhile is newer or followed by this answer. */
 private suspend fun AndroidHaydnBetaController.changeVoice(

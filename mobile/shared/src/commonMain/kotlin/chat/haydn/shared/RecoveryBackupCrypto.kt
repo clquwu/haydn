@@ -419,6 +419,12 @@ object RecoveryBackupCrypto {
     }
 }
 
+/** As many of these addresses, from the first on, as fit into [bytes] of JSON. */
+internal fun List<String>.fitting(bytes: Int): List<String> {
+    var left = bytes
+    return takeWhile { left -= it.encodeToByteArray().size + 3; left >= 0 }
+}
+
 @OptIn(ExperimentalSerializationApi::class)
 @Serializable
 data class RecoveryContactEntry(

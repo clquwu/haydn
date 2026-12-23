@@ -1,5 +1,6 @@
 package chat.haydn.shared
 
+import org.coppice.client.CoppiceEndpoint
 import org.json.JSONObject
 
 internal fun AndroidHaydnBetaController.disappearingDeadline(conversationId: String, createdAtMs: Long): Long? =
@@ -78,6 +79,7 @@ internal fun PersistedBetaBundle.withTimer(conversationId: String, change: Haydn
  */
 internal suspend fun AndroidHaydnBetaController.purgeExpiredMessagesLocked(nowMs: Long) {
     purgeQueuedGroupEvents(nowMs)
+    stopDisappearedSends(nowMs)
     val drafts = bundle.outboxDrafts.withoutExpiredText(nowMs)
     if (drafts != bundle.outboxDrafts) commitBundle(bundle.copy(outboxDrafts = drafts))
     val (history, expiredInPages) = expireHistoryPages(bundle.localHistory, nowMs, stateStore::readHistoryPage, stateStore::writeHistoryPage) { old, new ->
@@ -122,9 +124,7 @@ internal suspend fun AndroidHaydnBetaController.purgeExpiredMessagesLocked(nowMs
     for ((groupId, rows) in dueRows) {
         val meta = bundle.conversationMeta[groupId]
         val done = meta == null || runCatching {
-            val epNs = endpointNs(meta.groupIdHex, meta.endpointAttempt)
-            val offline = makeEndpointTransport(meta, relayClient(), allowEgress = false, ownerSession = null)
-            withEndpoint(meta, existingEndpointConfig(meta, epNs), keyStoreFor(epNs), offline) { ep ->
+            withEndpointOffline(meta) { ep ->
                 for (id in rows) {
                     decodeOk(ep.call(JSONObject().put("op", "purge_message").put("id", id).toString().toByteArray()))
                 }
@@ -143,6 +143,36 @@ internal suspend fun AndroidHaydnBetaController.purgeExpiredMessagesLocked(nowMs
     }
 }
 
+private fun <T> AndroidHaydnBetaController.withEndpointOffline(meta: ConversationCryptoMeta, block: (CoppiceEndpoint) -> T): T {
+    val epNs = endpointNs(meta.groupIdHex, meta.endpointAttempt)
+    val offline = makeEndpointTransport(meta, relayClient(), allowEgress = false, ownerSession = null)
+    return withEndpoint(meta, existingEndpointConfig(meta, epNs), keyStoreFor(epNs), offline, block)
+}
+
+/** Takes what disappeared before it was sent out of the outbox. Nobody could read it any more, and it takes up room. */
+private fun AndroidHaydnBetaController.stopDisappearedSends(nowMs: Long) {
+    for ((groupId, drafts) in bundle.outboxDrafts) {
+        val gone = drafts.filter { it.disappearedWaiting(nowMs) }
+        val meta = bundle.conversationMeta[groupId]
+        if (gone.isEmpty() || meta == null || isConversationFenced(groupId)) continue
+        runCatching {
+            // The SDK first, because it sends what it has encrypted by itself. It has nothing before the chat is set up.
+            val stopped = if (!meta.enrollmentComplete) gone else withEndpointOffline(meta) { ep -> gone.filter { takeBack(ep, it.sequence) } }
+            if (stopped.isNotEmpty()) commitBundle(bundle.withoutSends(groupId, stopped))
+        }
+    }
+}
+
+internal val PersistedOutboxDraft.isWaiting: Boolean get() = status == "queued" || status == "prepared"
+
+internal fun PersistedOutboxDraft.disappearedWaiting(nowMs: Long): Boolean = isWaiting && expiresAtMs != null && expiresAtMs <= nowMs
+
+/** Their numbers are never used again, and the SDK forgets them together with the ones after them. */
+internal fun PersistedBetaBundle.withoutSends(conversationId: String, stopped: List<PersistedOutboxDraft>): PersistedBetaBundle {
+    val numbers = stopped.mapTo(HashSet()) { it.sequence }
+    return copy(outboxDrafts = outboxDrafts + (conversationId to outboxDrafts[conversationId].orEmpty().filter { it.sequence !in numbers }))
+}
+
 /**
  * Sent and stopped messages are only kept here until the ones before them are through, which needs no text. One that is
  * still being sent keeps it, because the SDK must get the same bytes again.
@@ -150,6 +180,6 @@ internal suspend fun AndroidHaydnBetaController.purgeExpiredMessagesLocked(nowMs
 internal fun Map<String, List<PersistedOutboxDraft>>.withoutExpiredText(nowMs: Long) = mapValues { (_, drafts) ->
     drafts.map {
         val expired = it.expiresAtMs != null && it.expiresAtMs <= nowMs
-        if (expired && it.status != "queued" && it.status != "prepared") it.copy(eventBytesB64 = "") else it
+        if (expired && !it.isWaiting) it.copy(eventBytesB64 = "") else it
     }
 }

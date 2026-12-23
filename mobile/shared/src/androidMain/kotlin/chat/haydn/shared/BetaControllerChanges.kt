@@ -18,6 +18,8 @@ import kotlinx.coroutines.launch
 /** How long the servers are believed before everything is looked at again. */
 internal const val FULL_LOOK_MS = 30_000L
 private const val ASK_AGAIN_MS = 10 * 60_000L
+/** A server refuses more than 512. */
+private const val NAMES_PER_QUESTION = 500
 
 /** The newest marks: [chats] by group ID, and one for the own account from each server. [silent] servers didn't answer. */
 internal data class News(val chats: Map<String, ChangeMark>, val account: Map<String, ChangeMark>, val silent: Set<String> = emptySet())
@@ -94,7 +96,7 @@ private suspend fun AndroidHaydnBetaController.ask(question: Question): News {
     var name = question.name ?: askForName(question)
     repeat(2) {
         val names = listOf(name.name) + question.chats
-        val replies = names.chunked(500).map { part ->
+        val replies = names.chunked(NAMES_PER_QUESTION).map { part ->
             question.relay.askWhatChanged(part, question.server).also { check(it.marks.size == part.size) { "Not an answer to the question" } }
         }
         if (replies.all { it.since == name.since }) {
@@ -170,16 +172,22 @@ private fun AndroidHaydnBetaController.changesToHold(): List<HeldChanges>? {
         // Something always stays undone then, and is tried again in the next round. Two rounds without anything new have to do.
         if (changeMemory.changedSince || hasAccountWork(now) || last.chats.keys.any { bundle.canStillSend(it, ::isConversationFenced) }) return null
     }
-    return changeQuestions()?.filter { it.server !in last.silent }?.takeIf { it.size <= MOST_HELD }?.map { question ->
+    return changeQuestions()?.filter { it.server !in last.silent }?.flatMap { question ->
         val name = question.name ?: return null
         // With the chats that it answered for instead of another server.
         val chats = last.chats.filterValues { it.server == question.server }
-        val marks = listOf(last.account[name.name]) + chats.values
+        val marks = mapOf(name.name to last.account[name.name]) + chats
         // Otherwise it was restarted, or there is a new chat.
-        if (marks.any { it?.since != name.since } || !chats.keys.containsAll(question.chats)) return null
-        HeldChanges(question.server, question.relay, listOf(name.name) + chats.keys, name.since, marks.map { it!!.number })
-    }
+        if (marks.values.any { it?.since != name.since } || !chats.keys.containsAll(question.chats)) return null
+        marks.mapValues { it.value!!.number }.inQuestions().map { (names, numbers) ->
+            HeldChanges(question.server, question.relay, names, name.since, numbers)
+        }
+    }?.takeIf { it.size <= MOST_HELD }
 }
+
+/** Names and their marks, in as many questions as a server needs to take them. */
+internal fun Map<String, Long>.inQuestions(): List<Pair<List<String>, List<Long>>> =
+    entries.chunked(NAMES_PER_QUESTION).map { part -> part.map { it.key } to part.map { it.value } }
 
 /** Something waits to be sent that another round could send. */
 internal fun PersistedBetaBundle.canStillSend(chat: String, isFenced: (String) -> Boolean): Boolean =

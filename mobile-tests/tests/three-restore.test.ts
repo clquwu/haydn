@@ -13,8 +13,8 @@ startOver();
 const program = join(process.env.HAYDN_BIN ?? join(__dirname, '../../../haydn-nodes/target/release'), 'haydn-relay');
 const PORT = 8797;
 const ADDRESS = `http://10.0.2.2:${PORT}`;
-const home = mkdtempSync(join(tmpdir(), 'haydn-restore-'));
-const data = join(home, 'data');
+let home = '';
+let data = '';
 let running: number | undefined;
 let backupKey = '';
 
@@ -62,12 +62,14 @@ async function startChat(host: Phone, guest: Phone, name: string) {
 }
 
 test.beforeAll(async () => {
+  home = mkdtempSync(join(tmpdir(), 'haydn-restore-'));
+  data = join(home, 'data');
   backupKey = execFileSync(program, ['backup-key', join(home, 'secret')], { encoding: 'utf8' }).trim().split('=')[1];
   await start();
 });
 test.afterAll(async () => {
   await stop();
-  rmSync(home, { recursive: true });
+  if (home) rmSync(home, { recursive: true });
 });
 
 test('a chat goes on after the server was restored from a backup', async ({ phones: { alice, bob }, carol }) => {

@@ -2,6 +2,7 @@
 
 package chat.haydn.app
 
+import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
@@ -21,14 +22,18 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.SecureFlagPolicy
 import chat.haydn.shared.GifSearchItem
+import chat.haydn.shared.GifSearchResponse
 import chat.haydn.shared.HaydnBetaController
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
@@ -45,11 +50,30 @@ internal fun GifTab.requestTerm(query: String, favorites: List<GifSearchItem>): 
 internal fun GifSearchItem.isFavorite(favorites: List<GifSearchItem>) =
     favorites.any { it.id == id || it.mediaUrl == mediaUrl }
 
+/** Adds the [next] page. A service can repeat GIFs, and then there is nothing more to ask for. */
+internal fun GifSearchResponse.with(next: GifSearchResponse): GifSearchResponse {
+    val all = (items + next.items).distinctBy { it.id to it.mediaUrl }
+    return next.copy(items = all, nextPos = next.nextPos?.takeIf { it.isNotEmpty() && all.size > items.size })
+}
+
+/** The end of the list. Loads what follows as soon as it is on the screen. */
+@Composable
+private fun MoreGifs(enabled: Boolean, load: suspend () -> Boolean) {
+    var attempt by remember { mutableIntStateOf(0) }
+    var failed by remember(attempt) { mutableStateOf(false) }
+    LaunchedEffect(attempt) { failed = !load() }
+    Box(Modifier.fillMaxWidth().heightIn(min = 48.dp), contentAlignment = Alignment.Center) {
+        if (failed) TextButton({ attempt++ }, SheetControl, enabled = enabled) { Text("Retry") } else GifLoading()
+    }
+}
+
+/** [sendScope] outlives turning the phone, which closes this sheet. */
 @Composable
 internal fun GifPickerSheet(
     controller: HaydnBetaController,
     conversationId: String,
     favoriteGifs: List<GifSearchItem>,
+    sendScope: CoroutineScope,
     onPickLocal: () -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -59,7 +83,7 @@ internal fun GifPickerSheet(
     var tab by remember { mutableStateOf(GifTab.Favorites) }
     val term = tab.requestTerm(query, favoriteGifs)
     val grid = rememberLazyGridState()
-    var results by remember(cache) { mutableStateOf(emptyList<GifSearchItem>()) }
+    var results by remember(cache) { mutableStateOf(GifSearchResponse()) }
     var attempt by remember(term) { mutableIntStateOf(0) }
     var loading by remember(term, attempt, cache) { mutableStateOf(term != null) }
     var failed by remember(term, attempt, cache) { mutableStateOf(false) }
@@ -69,10 +93,10 @@ internal fun GifPickerSheet(
     fun changeQuery(value: String) {
         val next = value.take(128)
         if (next.isBlank() && query.isNotBlank()) {
-            results = emptyList()
+            results = GifSearchResponse()
             grid.requestScrollToItem(0)
         } else if (term == null && next.isNotBlank()) {
-            results = favoriteGifs
+            results = GifSearchResponse(favoriteGifs)
         }
         query = next
         error = null
@@ -87,7 +111,7 @@ internal fun GifPickerSheet(
         if (term.isNotEmpty() && attempt == 0) delay(250)
         val response = controller.searchGifsPage(term)
         ensureActive()
-        results = response.getOrNull()?.items.orEmpty()
+        results = GifSearchResponse().with(response.getOrNull() ?: GifSearchResponse())
         grid.requestScrollToItem(0)
         failed = response.isFailure
         loading = false
@@ -102,24 +126,34 @@ internal fun GifPickerSheet(
         }
     }
 
+    val appContext = LocalContext.current.applicationContext
+    var open by remember { mutableStateOf(true) }
+    DisposableEffect(Unit) { onDispose { open = false } }
+
     fun send(item: GifSearchItem) {
         if (sending || cache == null) return
+        val again = error != null
         sending = true
         error = null
-        scope.launch {
+        sendScope.launch {
             try {
-                val bytes = cache.copy(item.mediaUrl) ?: controller.downloadRelayGif(item.mediaUrl).getOrThrow()
-                try {
-                    ensureActive()
-                    error = controller.sendFileAndCheck(conversationId, "${item.id}.gif", "image/gif", bytes)
-                    if (error == null) onDismiss()
-                } finally {
-                    bytes.fill(0)
+                val problem = try {
+                    val bytes = cache.copy(item.mediaUrl) ?: controller.downloadRelayGif(item.mediaUrl, again).getOrThrow()
+                    try {
+                        controller.sendFileAndCheck(conversationId, "${item.id}.gif", "image/gif", bytes)
+                    } finally {
+                        bytes.fill(0)
+                    }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    "Couldn’t load GIF"
                 }
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (_: Exception) {
-                error = "Couldn’t load GIF"
+                when {
+                    open && problem == null -> onDismiss()
+                    open -> error = problem
+                    problem != null -> Toast.makeText(appContext, problem, Toast.LENGTH_LONG).show()
+                }
             } finally {
                 sending = false
             }
@@ -127,7 +161,7 @@ internal fun GifPickerSheet(
     }
 
     val colors = MaterialTheme.colorScheme
-    val matches = if (term == null) favoriteGifs else results
+    val matches = if (term == null) favoriteGifs else results.items
     ModalBottomSheet(
         onDismissRequest = { if (!sending) onDismiss() },
         sheetState = rememberBottomSheetState(
@@ -237,8 +271,9 @@ internal fun GifPickerSheet(
                     Box(Modifier.fillMaxWidth().aspectRatio(1f).clip(RoundedCornerShape(18.dp))) {
                         GifTile(
                             cache, item.previewUrl, item.title.ifBlank { "GIF" }, Modifier.matchParentSize(),
-                            onPick = if (sending) null else { { send(item) } },
-                        ) { controller.downloadRelayGif(item.previewUrl).getOrThrow() }
+                            // While a search runs, these are still the results of the one before.
+                            onPick = if (sending || loading) null else { { send(item) } },
+                        ) { again -> controller.downloadRelayGif(item.previewUrl, again).getOrThrow() }
 
                         val favorite = item.isFavorite(favoriteGifs)
                         IconButton(
@@ -252,6 +287,16 @@ internal fun GifPickerSheet(
                                 modifier = Modifier.background(colors.surface.copy(alpha = 0.88f), CircleShape).padding(6.dp),
                                 tint = colors.onSurface,
                             )
+                        }
+                    }
+                }
+                val next = results.nextPos
+                if (cache != null && term != null && !loading && next != null) {
+                    item(key = "next:$next", span = { GridItemSpan(maxLineSpan) }) {
+                        MoreGifs(enabled = !sending) {
+                            val page = controller.searchGifsPage(term, pos = next)
+                            currentCoroutineContext().ensureActive()
+                            page.onSuccess { results = results.with(it) }.isSuccess
                         }
                     }
                 }

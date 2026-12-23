@@ -2,6 +2,8 @@ package chat.haydn.shared
 
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlin.time.TimeMark
+import kotlin.time.TimeSource
 
 /**
  * Ephemeral TURN REST credentials issued by a Haydn operator (`GET /v1/turn/credentials`).
@@ -50,6 +52,8 @@ data class ActiveCallState(
     val turnServerLabel: String = "",
     val turnServers: List<TurnCredentials> = emptyList(),
     val remoteOfferSdp: String? = null,
+    /** When it began to ring. */
+    val began: TimeMark? = null,
     val startedAtMs: Long? = null,
     val endReason: String? = null,
 )
@@ -150,6 +154,7 @@ class CallStateMachine {
             iceMode = iceMode,
             turnServerLabel = label,
             turnServers = validTurn,
+            began = TimeSource.Monotonic.markNow(),
         )
         return Result.success(current)
     }
@@ -188,6 +193,7 @@ class CallStateMachine {
             speakerOn = effectiveVideo,
             iceMode = mode,
             remoteOfferSdp = sdp,
+            began = TimeSource.Monotonic.markNow(),
         )
         return current
     }

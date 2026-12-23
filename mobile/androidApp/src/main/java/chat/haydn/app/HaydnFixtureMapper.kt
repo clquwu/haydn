@@ -143,7 +143,7 @@ object HaydnFixtureMapper {
         )
     }
 
-    private fun BetaMessage.toDeliveryState(): DeliveryState? = when (delivery) {
+    internal fun BetaMessage.toDeliveryState(): DeliveryState? = when (delivery) {
         null -> null
         BetaDeliveryStatus.QUEUED_OFFLINE -> DeliveryState.WaitingForConnection
         BetaDeliveryStatus.SENDING -> DeliveryState.Sending

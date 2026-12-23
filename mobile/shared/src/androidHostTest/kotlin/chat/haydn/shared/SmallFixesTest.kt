@@ -13,6 +13,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
@@ -110,9 +111,12 @@ class TurnCheckTest {
         }
         fun urls(port: Int) = listOf("turn:127.0.0.1:$port?transport=udp", "turn:127.0.0.1:$port?transport=tcp")
         val given = listOf(server, silent).map { TurnCredentials(urls(it.localPort), "u", "p", 600) }
-        val used = withoutNeedlessTcp(given)
+        val used = withoutNeedlessTcp(given, network = 1)
         assertEquals(given[0].urls.take(1), used[0].urls)
         assertEquals(given[1], used[1])
+        // It answered only once, so another question would find nothing.
+        assertEquals(used, withoutNeedlessTcp(given.toList(), network = 1), "the next call doesn't ask again")
+        assertEquals(given, withoutNeedlessTcp(given, network = 2), "another network")
         server.close()
         silent.close()
     }
@@ -149,18 +153,61 @@ class SavedSizeTest {
     }
 }
 
-class HangUpWatchTest {
-    private fun answer(server: String, callEnd: Long) = WakeAnswer(server, listOf("me"), WakeReport(0, mapOf("me" to WakeTimes(callEnd = callEnd))))
+class GifPagesTest {
+    @Test
+    fun theNextPageIsAskedForByItsPosition() {
+        java.net.ServerSocket(0, 5, InetAddress.getLoopbackAddress()).use { server ->
+            val asked = Collections.synchronizedList(mutableListOf<String>())
+            thread(isDaemon = true) {
+                runCatching {
+                    while (true) server.accept().use { socket ->
+                        val reader = socket.getInputStream().bufferedReader()
+                        asked += reader.readLine().split(' ')[1]
+                        while (reader.readLine().isNotEmpty()) Unit
+                        val body = """{"items":[],"next_pos":"a&b"}"""
+                        socket.getOutputStream().write("HTTP/1.1 200 OK\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n$body".toByteArray())
+                    }
+                }
+            }
+            val relay = HttpRelayClient(listOf("http://127.0.0.1:${server.localPort}"), autoTwoHopOhttp = false)
+            runBlocking {
+                val next = relay.searchGifs("cat").nextPos
+                relay.searchGifs("cat", pos = next)
+                relay.searchGifs("", pos = next)
+            }
+            assertEquals(
+                listOf("/v1/gifs/search?q=cat&limit=20", "/v1/gifs/search?q=cat&limit=20&pos=a%26b", "/v1/gifs/trending?limit=20&pos=a%26b"), asked,
+            )
+        }
+    }
+}
+
+class HungUpTest {
+    private fun answer(now: Long, callEnd: Long) = WakeAnswer("s", listOf("me"), WakeReport(now, mapOf("me" to WakeTimes(callEnd = callEnd))))
 
     @Test
     fun onlyAHangUpDuringThisCallCounts() {
-        val watch = HangUpWatch()
-        assertFalse(watch.hungUp("one", "me", listOf(answer("a", 100))), "an earlier call")
-        assertFalse(watch.hungUp("one", "me", listOf(answer("a", 100), answer("b", 900))), "b has its own clock")
-        assertFalse(watch.hungUp("one", "me", emptyList()))
-        assertTrue(watch.hungUp("one", "me", listOf(answer("a", 101))))
-        assertFalse(watch.hungUp("two", "me", listOf(answer("a", 101))))
-        assertTrue(watch.hungUp("two", "me", listOf(answer("a", 102))))
+        assertTrue(hungUp(listOf(answer(now = 100_000, callEnd = 95_000)), "me", callAgeMs = 10_000), "also before the first question")
+        assertFalse(hungUp(listOf(answer(now = 100_000, callEnd = 89_000)), "me", callAgeMs = 10_000), "an earlier call")
+        assertFalse(hungUp(listOf(answer(now = 100_000, callEnd = 90_500)), "me", callAgeMs = 10_000), "an earlier call that was announced late")
+        assertTrue(hungUp(listOf(answer(now = 100_000, callEnd = 0), answer(now = 5_000, callEnd = 4_000)), "me", callAgeMs = 10_000), "each has its own clock")
+        assertFalse(hungUp(listOf(answer(now = 100_000, callEnd = 95_000)), "someone else", callAgeMs = 10_000))
+        assertFalse(hungUp(emptyList(), "me", callAgeMs = 10_000))
+        // The other person called just before this phone heard of it, and hung up at once.
+        fun short(callEnd: Long) = listOf(WakeAnswer("s", listOf("me"), WakeReport(100_000, mapOf("me" to WakeTimes(call = 88_000, callEnd = callEnd)))))
+        assertTrue(hungUp(short(callEnd = 91_000), "me", callAgeMs = 10_000, ringing = true))
+        assertFalse(hungUp(short(callEnd = 87_000), "me", callAgeMs = 10_000, ringing = true), "the call before")
+        assertFalse(hungUp(short(callEnd = 89_000), "me", callAgeMs = 10_000), "calling back at once is a new call")
+    }
+
+    @Test
+    fun aCallKnowsWhenItBegan() {
+        val sm = CallStateMachine()
+        assertNull(sm.state.began)
+        val turn = listOf(TurnCredentials(listOf("turn:t.example"), "u", "p", 600))
+        assertNotNull(sm.startOutgoingMultiTurn("a", "c", "Bob", false, true, turn).getOrThrow().began)
+        sm.resetToIdle()
+        assertNotNull(sm.onIncomingOffer("b", "c", "Bob", false, true, true, "v=0")?.began)
     }
 }
 
@@ -231,5 +278,24 @@ class LocalFormatTest {
             TimeZone.setDefault(zone)
             Locale.setDefault(locale)
         }
+    }
+}
+
+class SpacesToDeleteTest {
+    private fun space(id: String, owner: String) = BetaSpace(SpaceManifestInfo(spaceId = id, name = "Space $id", founderAccountHex = owner))
+
+    @Test
+    fun aSpaceThatSomebodyJustHandedOverIsNotDeletedUnasked() {
+        val state = HaydnAppState(meAccountIdHex = "me", spaces = listOf(space("a", "me"), space("b", "me"), space("c", "eve")))
+        assertNull(state.spacesNotAgreedTo(setOf("a", "b"), setOf("a", "b")))
+        assertTrue(state.spacesNotAgreedTo(setOf("a"), emptySet())!!.contains("Space b"))
+        // This phone hasn't heard of it, but a hub says so.
+        assertTrue(state.spacesNotAgreedTo(setOf("a", "b"), setOf("c"))!!.contains("Space c"))
+        // One that isn't on this phone can't be decided about here, and must not keep the account from being deleted.
+        assertNull(state.spacesNotAgreedTo(setOf("a", "b"), setOf("d")))
+        // Trying again needs no new answer about what was on the list before.
+        assertNull(state.spacesNotAgreedTo(null, setOf("a", "b")))
+        assertTrue(state.spacesNotAgreedTo(null, setOf("c")) != null)
+        assertNull(state.copy(accountDeletion = AccountDeletion(begun = true)).spacesNotAgreedTo(null, setOf("c")))
     }
 }

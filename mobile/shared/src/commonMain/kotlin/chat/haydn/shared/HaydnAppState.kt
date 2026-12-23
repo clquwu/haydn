@@ -316,29 +316,42 @@ data class LocalSearchHit(
     val expiresAtMs: Long? = null,
 )
 
+/** Where the search of a chat begins: before all of its loaded messages. */
+internal const val LOADED_PART = -1L
+
 /**
- * The matches among the loaded messages, one chat after the other until there are [enough]. Also returns the chats that
- * are left for the next time.
+ * The matches among the loaded messages, one chat after the other until there are [enough]. Also returns where to go on the
+ * next time in the chats that are left, which is what [from] takes. That is always below zero.
  */
 internal fun List<BetaConversation>.searchVisible(
     query: String,
     enough: Int,
+    from: Map<String, Long> = emptyMap(),
     timeOf: (BetaMessage) -> String = { it.timeLabel },
-): Pair<List<LocalSearchHit>, List<String>> {
+): Pair<List<LocalSearchHit>, Map<String, Long>> {
     val needle = query.trim().lowercase()
-    if (needle.isEmpty()) return emptyList<LocalSearchHit>() to emptyList()
+    if (needle.isEmpty()) return emptyList<LocalSearchHit>() to emptyMap()
     val hits = mutableListOf<LocalSearchHit>()
-    val left = mutableListOf<String>()
+    val left = mutableMapOf<String, Long>()
     for (chat in this) {
         if (chat.isLocked) continue
+        val start = from[chat.id] ?: LOADED_PART
         if (hits.size >= enough) {
-            left += chat.id
+            left[chat.id] = start
             continue
         }
-        for (msg in chat.messages) {
-            if (msg.hiddenLocally) continue
+        // By time, because places in the list change when messages come and go.
+        val after = LOADED_PART - 1 - start
+        var readTo = after
+        for (msg in chat.messages.sortedBy { it.createdAtMs }) {
+            if (msg.hiddenLocally || msg.createdAtMs <= after) continue
             val text = msg.text ?: msg.voiceCaption ?: msg.fileName ?: continue
             if (text.lowercase().contains(needle)) {
+                if (hits.size >= enough && msg.createdAtMs > readTo) {
+                    left[chat.id] = LOADED_PART - 1 - readTo
+                    break
+                }
+                readTo = msg.createdAtMs
                 hits += LocalSearchHit(
                     conversationId = chat.id,
                     conversationTitle = chat.title,
@@ -358,6 +371,8 @@ data class LocalSearchResult(
     val hits: List<LocalSearchHit>,
     val truncated: Boolean = false,
     val nextResumeCursors: Map<String, Long> = emptyMap(),
+    /** Some older messages are damaged, so there may be more matches. */
+    val incomplete: Boolean = false,
 )
 
 /** Audit Codex R11-M06: distinguishes uncertain durable outbox commit from ordinary pre-commit rejection. */

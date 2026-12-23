@@ -2,6 +2,7 @@ package chat.haydn.shared
 
 import android.content.Context
 import android.os.Build
+import android.os.SystemClock
 import android.util.Base64
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
@@ -104,6 +105,8 @@ internal suspend fun AndroidHaydnBetaController.retireResolvedPrefixIfNeeded(
         (forceIfAny || retirableCount >= ANDROID_OUTBOX_RETIRE_THRESHOLD || retirableBytes >= 512 * 1024)
     if (!shouldRetire || retirableThrough == null) return
 
+    // Once the SDK forgot them, only the saved state can say that they were sent.
+    saveOutcomes()
     retireContiguousPrefixOnEndpoint(mNow, retirableThrough)
     val remaining = updatedDrafts.filter { it.sequence > retirableThrough }
     val latestMeta = bundle.conversationMeta[conversationId] ?: mNow
@@ -338,6 +341,7 @@ internal suspend fun AndroidHaydnBetaController.transmitAdmittedDraftLocked(
                 delivery = finalDelivery,
                 msgIdHex = msgIdHex,
                 fenceReason = fenceReason,
+                savedLater = true,
             )
         } else {
             updateDraftStatusOnly(
@@ -346,6 +350,7 @@ internal suspend fun AndroidHaydnBetaController.transmitAdmittedDraftLocked(
                 delivery = finalDelivery,
                 msgIdHex = msgIdHex,
                 fenceReason = fenceReason,
+                savedLater = true,
             )
         }
         if (finalDelivery == BetaDeliveryStatus.QUARANTINED_REVOKED) {
@@ -355,6 +360,7 @@ internal suspend fun AndroidHaydnBetaController.transmitAdmittedDraftLocked(
             anySent = true
         }
     }
+    saveOutcomes()
     // Audit R8-H02 / Codex R9-M01: retire resolved prefix promptly during ordinary sending;
     // surface any cleanup error in `appState.lastError` WITHOUT rolling back/duplicating the committed send!
     if (anySent) {
@@ -470,9 +476,9 @@ internal suspend fun AndroidHaydnBetaController.reconcileOutboxDrafts(meta: Conv
                 ?.firstOrNull { it.eventIdHex == draft.eventIdHex }
             val reason = if (isRevoked) "Authorization rejected during retry" else null
             if (existingMsg != null) {
-                updateDraftAndMessageOutcome(meta.groupIdHex, draft.sequence, existingMsg, delivery, msgId, reason)
+                updateDraftAndMessageOutcome(meta.groupIdHex, draft.sequence, existingMsg, delivery, msgId, reason, savedLater = true)
             } else {
-                updateDraftStatusOnly(meta.groupIdHex, draft.sequence, delivery, msgId, reason)
+                updateDraftStatusOnly(meta.groupIdHex, draft.sequence, delivery, msgId, reason, savedLater = true)
             }
             if (isRevoked) {
                 return false
@@ -480,6 +486,7 @@ internal suspend fun AndroidHaydnBetaController.reconcileOutboxDrafts(meta: Conv
         }
     }
 
+    saveOutcomes()
     // Audit R8-H02: retire contiguous resolved prefix during normal reconciliation (propagating errors!)
     retireResolvedPrefixIfNeeded(meta.groupIdHex, forceIfAny = false)
     // Fetching also sends what still waits, so it must not run over anything that is quarantined.
@@ -760,7 +767,7 @@ internal suspend fun AndroidHaydnBetaController.transmitImmutableDraft(
 }
 
 /** Works offline. False if a server has the message already. */
-private fun AndroidHaydnBetaController.takeBack(ep: CoppiceEndpoint, sequence: Long): Boolean {
+internal fun AndroidHaydnBetaController.takeBack(ep: CoppiceEndpoint, sequence: Long): Boolean {
     fun call(op: String) = decodeOk(ep.call(JSONObject().put("op", op).put("sequence", sequence).toString().toByteArray(Charsets.UTF_8)))
     if (call("send_operation").isNull("operation")) return true
     return try {
@@ -1052,6 +1059,7 @@ internal suspend fun AndroidHaydnBetaController.pollConversationMessages(meta: C
                 newNameAtMs = safeTs
             }
             is EventKind.GroupSync -> {
+                if (liveMeta.hasSavedForGroup(msgCursor)) continue
                 try {
                     skipUnlessUnsaved {
                         handleIncomingGroupSync(
@@ -1059,6 +1067,7 @@ internal suspend fun AndroidHaydnBetaController.pollConversationMessages(meta: C
                             senderDisplayName = peerName,
                             syncEvent = k,
                             createdAtMs = safeTs,
+                            alongside = { it.withGroupReadTo(meta.groupIdHex, msgCursor) },
                         )
                     }
                 } catch (e: Throwable) {
@@ -1069,7 +1078,7 @@ internal suspend fun AndroidHaydnBetaController.pollConversationMessages(meta: C
         }
         if (stoppedBy != null) break
     }
-    val updatedMeta = liveMeta.copy(messageCursor = if (stoppedBy == null) nextCursor else readTo)
+    val updatedMeta = liveMeta.copy(messageCursor = if (stoppedBy == null) nextCursor else readTo, groupReadTo = 0L)
 
     val updatedConvos = bundle.appState.conversations.map {
         if (it.id != convo.id) it
@@ -1140,6 +1149,30 @@ internal fun AndroidHaydnBetaController.persistDraftAndMessage(
 }
 
 /**
+ * Writing everything after each message of a long queue takes longer than sending them. One that was sent can wait a
+ * little: the SDK knows it too, and after a crash says so instead of sending it again.
+ */
+internal class LateSaves(private val longestMs: Long = 2_000L) {
+    private var sinceMs: Long? = null
+    val isDue: Boolean get() = sinceMs != null
+
+    fun mayWait(nowMs: Long): Boolean = nowMs - (sinceMs ?: nowMs.also { sinceMs = it }) < longestMs
+    fun saved() { sinceMs = null }
+}
+
+private fun AndroidHaydnBetaController.keepOutcome(next: PersistedBetaBundle, savedLater: Boolean) {
+    if (next == bundle) return
+    if (!savedLater || !lateSaves.mayWait(SystemClock.elapsedRealtime())) return commitBundle(next)
+    bundle = next
+    publishUiState(next)
+}
+
+/** Saves what [keepOutcome] left for later. */
+private fun AndroidHaydnBetaController.saveOutcomes() {
+    if (lateSaves.isDue) commitBundle(bundle)
+}
+
+/**
  * What came of sending one message, in one step with stopping the chat if [fenceReason] says so. Most tries without a
  * connection change nothing, and then nothing is written.
  */
@@ -1150,11 +1183,13 @@ internal fun AndroidHaydnBetaController.updateDraftAndMessageOutcome(
     delivery: BetaDeliveryStatus,
     msgIdHex: String?,
     fenceReason: String? = null,
+    /** If it was sent. Then [saveOutcomes] has to follow. */
+    savedLater: Boolean = false,
 ) {
     if (fenceReason != null || delivery == BetaDeliveryStatus.QUARANTINED_REVOKED) liveFencedConversations.add(conversationId)
     val next = bundle.withDraftOutcome(conversationId, sequence, delivery, msgIdHex, fenceReason)
         .withMessageOutcome(conversationId, baseMessage, delivery, msgIdHex, PlatformCrypto.nowEpochMillis())
-    if (next != bundle) commitBundle(next)
+    keepOutcome(next, savedLater && delivery == BetaDeliveryStatus.SENT_TO_RELAY)
 }
 
 /** The same for what has no message of its own in this chat. */
@@ -1164,6 +1199,7 @@ internal fun AndroidHaydnBetaController.updateDraftStatusOnly(
     delivery: BetaDeliveryStatus,
     msgIdHex: String?,
     fenceReason: String? = null,
+    savedLater: Boolean = false,
 ) {
     if (fenceReason != null || delivery == BetaDeliveryStatus.QUARANTINED_REVOKED) liveFencedConversations.add(conversationId)
     val next = bundle.withDraftOutcome(conversationId, sequence, delivery, msgIdHex, fenceReason)
@@ -1171,7 +1207,7 @@ internal fun AndroidHaydnBetaController.updateDraftStatusOnly(
     val account = next.conversationMeta[conversationId]?.peerAccountIdHex
     // Here, so that every way of sending also counts for the group message this may be a copy of.
     val counted = if (sent == null || account == null) next else next.withCopySent(Base64.decode(sent.eventBytesB64, Base64.NO_WRAP), account)
-    if (counted != bundle) commitBundle(counted)
+    keepOutcome(counted, savedLater && delivery == BetaDeliveryStatus.SENT_TO_RELAY)
 }
 
 /** The outbox after a try to send [sequence]. When the chat has to stop, so does everything else that waits in it. */

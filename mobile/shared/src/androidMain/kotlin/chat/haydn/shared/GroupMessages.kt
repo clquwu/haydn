@@ -48,3 +48,15 @@ internal fun AndroidHaydnBetaController.groupMessages(conversationId: String): G
     val chat = bundle.appState.conversations.firstOrNull { it.id == conversationId }
     return GroupMessages(group, bundle.appState.meAccountIdHex, hydratedOlderMessages[conversationId].orEmpty() + chat?.messages.orEmpty())
 }
+
+/**
+ * Notes that the group message at [cursor] of this chat with a member is saved. The app can close before the rest that was
+ * read with it is, and then the SDK hands it out again. By then it can be among the older messages, where nobody looks for it.
+ */
+internal fun PersistedBetaBundle.withGroupReadTo(conversationId: String, cursor: Long?): PersistedBetaBundle {
+    val meta = conversationMeta[conversationId]
+    return if (meta == null || cursor == null) this
+    else copy(conversationMeta = conversationMeta + (conversationId to meta.copy(groupReadTo = cursor)))
+}
+
+internal fun ConversationCryptoMeta.hasSavedForGroup(cursor: Long?): Boolean = cursor != null && cursor <= groupReadTo

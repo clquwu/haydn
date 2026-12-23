@@ -76,6 +76,9 @@ class HaydnBackupCryptoTest {
         val withServers = HaydnKeyBackup.exportWithPassword(words, pass.copyOf(), servers = listOf("https://a.example"))
         assertFalse(withServers.contains("a.example"))
         assertEquals(listOf("https://a.example"), HaydnKeyBackup.importWithPassword(withServers, pass.copyOf()).servers)
+        val many = List(2_000) { "https://$it.example" }
+        val kept = HaydnKeyBackup.importWithPassword(HaydnKeyBackup.exportWithPassword(words, pass.copyOf(), servers = many), pass.copyOf()).servers
+        assertTrue(kept.size > 100 && kept == many.take(kept.size), "a file that is saved can always be opened")
         println("[BACKUP BENCH] argon2id_32mib_export=${exportDur.inWholeMilliseconds}ms | import=${importDur.inWholeMilliseconds}ms")
 
         // Wrong password MUST fail closed

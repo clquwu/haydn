@@ -21,8 +21,10 @@ internal fun DeleteAccountSheet(state: HaydnAppState, controller: HaydnBetaContr
     val activity = LocalActivity.current as MainActivity
     val action = rememberEditorAction()
     val owned = state.spaces.filter { it.manifest.founderAccountHex == state.meAccountIdHex }
-    var agreed by remember(owned.map { it.id }) { mutableStateOf(owned.isEmpty()) }
-    var asking by remember { mutableStateOf(false) }
+    val ownedIds = owned.map { it.id }.toSet()
+    // Both start again when a Space comes or goes while this is open.
+    var agreed by remember(ownedIds) { mutableStateOf(owned.isEmpty()) }
+    var asking by remember(ownedIds) { mutableStateOf(false) }
     // Somebody may just have handed over a Space.
     LaunchedEffect(Unit) { controller.refreshSpacesAndDigests() }
     EditorSheet("Delete account", action.busy, onDismiss) {
@@ -56,7 +58,7 @@ internal fun DeleteAccountSheet(state: HaydnAppState, controller: HaydnBetaContr
                 action.run("Deleting…", "Could not delete your account. Check your connection and try again.") {
                     authenticateForLoginOrLinking(activity, state, AuthAction.RECOVERY_WORDS, "Delete account", "Confirm your identity to delete your account.")
                         .getOrThrow()
-                    controller.deleteAccount().getOrThrow()
+                    controller.deleteAccount(ownedIds).getOrThrow()
                     null
                 }
             }, Modifier.heightIn(min = 48.dp)) { Text("Delete for good") }
@@ -98,7 +100,7 @@ internal fun AccountDeletionScreen(deletion: AccountDeletion, controller: HaydnB
                 action.Feedback()
                 Button({
                     action.run("Trying again…", "That didn’t work. Unlock your phone, check your connection and try again.") {
-                        (if (deletion.onlyPhoneIsLeft) controller.eraseThisPhone() else controller.deleteAccount()).getOrThrow()
+                        (if (deletion.onlyPhoneIsLeft) controller.eraseThisPhone() else controller.deleteAccount(null)).getOrThrow()
                         null
                     }
                 }, SheetControl, enabled = !action.busy) { Text("Try again") }

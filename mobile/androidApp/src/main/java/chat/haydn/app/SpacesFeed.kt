@@ -124,7 +124,9 @@ internal fun rememberSpacesFeed(
             controller.sendReaction(vault.id, message.id, emoji.takeUnless { current == emoji }).getOrThrow()
         } else {
             check(hosted)
-            controller.toggleSpaceMessageReaction(sid, cid, message.id, emoji).getOrThrow()
+            val found = page?.events?.firstOrNull { it.eventId == message.id }
+            val now = controller.toggleSpaceMessageReaction(sid, cid, message.id, emoji, found).getOrThrow()
+            page = page?.run { copy(events = events.map { if (it.eventId == now.eventId) now else it }) }
         }
     }
     val startReply: (SpaceMessage) -> Unit = { message ->
@@ -157,7 +159,7 @@ internal fun rememberSpacesFeed(
                             if (reply == target) reply = null
                             confirm()
                         }
-                        .onFailure { feedback = HaydnErrorCopy.send(it, "Couldn’t send your message. Try again.") }
+                        .onFailure { feedback = (it as? NotDoneException)?.userMessage ?: HaydnErrorCopy.send(it, "Couldn’t send your message. Try again.") }
                 }
             }
         },

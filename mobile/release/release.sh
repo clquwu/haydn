@@ -100,6 +100,19 @@ if bad:
 print(", ".join(s["address"] for s in servers))
 P
 ) && [ -n "$listed" ] || fail "$SERVER_LIST names no server, or one that the app can't reach"
+# Phones ignore a list that is older than theirs, but new users would get their first servers from it.
+if [ -s "$OUT/servers.json" ]; then
+  older=$(python3 -I - "$OUT/servers.json" "$work/list" <<'P'
+import base64, json, sys
+last = base64.b64decode(json.load(open(sys.argv[1]))["list"])
+new = open(sys.argv[2], "rb").read().split(b"\n", 1)[1]
+before, now = json.loads(last)["version"], json.loads(new)["version"]
+if now < before or now == before and new != last:
+    print(f"has number {now}, and the one of the last release has {before}")
+P
+) || fail "$OUT/servers.json can't be read"
+  [ -z "$older" ] || fail "$SERVER_LIST $older. Make and sign a list with a higher number with list.sh"
+fi
 list_keys='' keys=0 signed=0
 for key in $LIST_KEYS; do
   public_key=$(sed '/^-/d' "$key" | tr -d '\n')
@@ -136,7 +149,7 @@ mv "$OUT/last-version-code.part" "$OUT/last-version-code"
 rm -f "$mobile/androidApp/build/outputs/apk/$type/"*.apk
 (cd "$mobile" && sh gradlew -q ":androidApp:assemble$(printf '%s' "$type" | cut -c1 | tr a-z A-Z)$(printf '%s' "$type" | cut -c2-)" \
   "-Phaydn.releaseKey=$public" "-Phaydn.releaseServers=${SERVERS:-}" \
-  "-Phaydn.listKeys=$list_keys" "-Phaydn.serverList=$work/assets" "-Phaydn.versionCode=$code" "-Phaydn.version=$version")
+  -Phaydn.updater=true -Phaydn.linkedBrowser=false "-Phaydn.listKeys=$list_keys" "-Phaydn.serverList=$work/assets" "-Phaydn.versionCode=$code" "-Phaydn.version=$version")
 set -- "$mobile/androidApp/build/outputs/apk/$type/"*.apk
 [ $# = 1 ] && [ -e "$1" ] || fail "Gradle made no app, or more than one: $*"
 built=$1
@@ -147,6 +160,7 @@ case $inside in
 "package: name='chat.haydn.app' versionCode='$code' versionName='$version'"*) ;;
 *) fail "Gradle made another app than version $version ($code): $inside" ;;
 esac
+grep -q "android.permission.REQUEST_INSTALL_PACKAGES" "$work/badging" || fail "Gradle made an app that can't update itself"
 # They aren't in the repository, and Gradle builds an app without them that can't open any account.
 for library in libcoppice_mobile.so libcoppice_mobile_jni.so; do
   python3 -I -c 'import sys, zipfile; sys.exit(sys.argv[2] not in zipfile.ZipFile(sys.argv[1]).namelist())' "$built" "lib/arm64-v8a/$library" ||

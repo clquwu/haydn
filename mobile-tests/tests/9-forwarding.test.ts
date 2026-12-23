@@ -64,7 +64,7 @@ test('nothing goes around a forwarding server that is down', async ({ phones: { 
   for (const phone of [alice, bob]) allow(phone, TARGET);
   await stop(FORWARDER);
   // Counted at the server too: Bob couldn't see a message that went around the forwarding server.
-  const received = () => ask(TARGET, 'SELECT ifnull(max(seq), 0) FROM mailboxes');
+  const received = () => ask(TARGET, 'SELECT count(*) FROM replica_objects', 'coppice_replica.sqlite');
   const before = received();
   await send(alice, 'Waits for the server');
   await new Promise((done) => setTimeout(done, 15_000));

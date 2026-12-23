@@ -16,12 +16,19 @@ fun attachmentDisplayName(displayName: String?, mimeType: String): String {
         "image/avif" -> "avif"
         else -> null
     }
-    if (extension == null) return name.take(80).ifBlank { "attachment.bin" }
+    if (extension == null) return name.shortFileName().ifBlank { "attachment.bin" }
     val base = when {
         name.isBlank() || name.equals("attachment.bin", true) || name.equals("file.bin", true) -> "photo"
         name.endsWith(".bin", true) -> name.dropLast(4)
-        '.' in name -> return name.take(80)
+        '.' in name -> return name.shortFileName()
         else -> name
     }
     return base.take(79 - extension.length) + "." + extension
+}
+
+/** At most 80 characters. The ending stays, or the file wouldn't open any more. */
+internal fun String.shortFileName(): String {
+    if (length <= 80) return this
+    val ending = substringAfterLast('.', "").takeIf { it.length in 1..10 }?.let { ".$it" }.orEmpty()
+    return take(80 - ending.length).dropLastWhile { it.isHighSurrogate() } + ending
 }

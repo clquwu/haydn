@@ -78,11 +78,14 @@ data class MessageSearchHit(
 data class MessageSearchPage(
     val hits: List<MessageSearchHit> = emptyList(),
     val nextResumeCursors: Map<String, Long> = emptyMap(),
+    /** Some older messages couldn't be read. */
+    val incomplete: Boolean = false,
 ) {
     internal fun withoutExpired(nowMs: Long) = copy(hits = hits.filter { it.expiresAtMs == null || it.expiresAtMs > nowMs })
 
     internal fun append(page: MessageSearchPage) = page.copy(
         hits = (hits + page.hits).distinctBy { it.conversationId to it.messageId },
+        incomplete = incomplete || page.incomplete,
     )
 }
 
@@ -103,6 +106,21 @@ internal class MessageSearchState {
             failed = true
         }
         loading = false
+    }
+
+    /** The line below the results. [nothingElse] if the screen shows no other match either. */
+    fun status(nothingElse: Boolean): String? {
+        val more = result.nextResumeCursors.isNotEmpty()
+        return when {
+            loading -> "Searching messages…"
+            failed -> "Couldn’t search messages on this phone."
+            result.incomplete && !more ->
+                if (result.hits.isEmpty()) "Nothing found, but some older messages couldn’t be read." else "Some older messages couldn’t be read."
+            result.hits.isNotEmpty() -> null
+            more -> "No matching messages yet."
+            nothingElse -> "No matching chats or messages on this phone."
+            else -> "No matching messages on this phone."
+        }
     }
 }
 
@@ -347,14 +365,7 @@ internal fun SearchResults(
                 }
                 item(key = "paging") {
                     val more = history.result.nextResumeCursors.isNotEmpty()
-                    val status = when {
-                        history.loading -> "Searching messages…"
-                        history.failed -> "Couldn’t search messages on this phone."
-                        history.result.hits.isNotEmpty() -> null
-                        more -> "No matching messages yet."
-                        matches.isEmpty() && shortcut == null -> "No matching chats or messages on this phone."
-                        else -> "No matching messages on this phone."
-                    }
+                    val status = history.status(nothingElse = matches.isEmpty() && shortcut == null)
                     if (status != null) {
                         Text(
                             status, Modifier.padding(horizontal = 16.dp, vertical = 8.dp)

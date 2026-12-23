@@ -220,7 +220,7 @@ class HttpRelayClient(
      * Routes through configured relay origin (and SOCKS5 / 2-hop OHTTP when enabled) so third-party
      * GIF providers never see the user's IP address or account ID.
      */
-    suspend fun searchGifs(query: String, limit: Int = 20): GifSearchResponse =
+    suspend fun searchGifs(query: String, limit: Int = 20, pos: String? = null): GifSearchResponse =
         withContext(Dispatchers.IO) {
             val safeLimit = limit.coerceIn(1, 50)
             val trimmed = query.trim().take(128)
@@ -230,11 +230,12 @@ class HttpRelayClient(
                 val enc = java.net.URLEncoder.encode(trimmed, "UTF-8")
                 "/v1/gifs/search?q=$enc&limit=$safeLimit"
             }
+            val from = pos?.let { "&pos=" + java.net.URLEncoder.encode(it, "UTF-8") }.orEmpty()
             var lastError: Throwable? = null
             for (op in failoverPool.orderedFor(OperatorCapability.EDGE, System.currentTimeMillis())) {
                 val base = op.trim().trimEnd('/')
                 try {
-                    val (code, body) = getRaw("$base$path", MAX_JSON_BYTES)
+                    val (code, body) = getRaw("$base$path$from", MAX_JSON_BYTES)
                     if (code in 200..299) {
                         return@withContext json.decodeFromString<GifSearchResponse>(body.toString(Charsets.UTF_8))
                     }
@@ -390,6 +391,7 @@ class HttpRelayClient(
         requestBytes: ByteArray,
         strictOperatorUrl: String? = null,
         secondUrl: String? = null,
+        /** One of its two servers doesn't know this chat any more. */
         onLostChat: () -> Unit = {},
         /** No server of this chat knows it any more. */
         onRefused: () -> Unit = {},
@@ -415,7 +417,7 @@ class HttpRelayClient(
             try {
                 on(secondUrl).also { if (first is RefusedException) onLostChat() }
             } catch (second: IOException) {
-                if (first is RefusedException && second is RefusedException) onRefused()
+                if (second is RefusedException) if (first is RefusedException) onRefused() else onLostChat()
                 throw if (second is RefusedException) first else second
             }
         }
@@ -782,9 +784,12 @@ class HttpRelayClient(
             if (mustCheckHeads) {
                 var headOkCount = 0
                 var headFailErr: Throwable? = null
-                for (base in operators) {
+                val answers = operators.map { base ->
+                    async { runCatching { getRaw("$base/v1/accounts/$accountIdHex/statements/latest", MAX_JSON_BYTES) } }
+                }.awaitAll()
+                for ((base, answer) in operators.zip(answers)) {
                     try {
-                        val (code, body) = getRaw("$base/v1/accounts/$accountIdHex/statements/latest", MAX_JSON_BYTES)
+                        val (code, body) = answer.getOrThrow()
                         if (code == 409) waitingForRecord += "$base|$accountIdHex" else waitingForRecord -= "$base|$accountIdHex"
                         when (code) {
                             200 -> {
@@ -2178,11 +2183,13 @@ class HttpRelayClient(
         maxResp: Int = MAX_JSON_BYTES,
         extraHeaders: Map<String, String> = emptyMap(),
         held: HeldQuestion? = null,
+        /** Through a forwarding server, [url] doesn't say so. */
+        isFile: Boolean = isFile(url),
     ): Pair<Int, ByteArray> {
         val server = OhttpRoutingPolicy.normalizeOrigin(url)
         requireNoOutage(server)
         // Sending something large says little about whether the server is up, and neither does an answer that may take long.
-        val quick = held == null && !isFile(url) && (body?.size ?: 0) < 64 * 1024
+        val quick = held == null && !isFile && (body?.size ?: 0) < 64 * 1024
         val conn = openDirectConnection(url).apply {
             requestMethod = method
             connectTimeout = outages.timeoutMs(server, connectTimeoutFor(url))
@@ -2267,6 +2274,7 @@ class HttpRelayClient(
                         maxResp = maxResp + SealedRequest.OVERHEAD_BYTES,
                         extraHeaders = mapOf(FORWARD_TO to target) + listOfNotNull(held?.let { WAIT_HEADER to "${HoldTimes.MOST_SECONDS}" }),
                         held = held,
+                        isFile = isFile(targetUrl),
                     )
                     answered = true
                     if (code == 200) {

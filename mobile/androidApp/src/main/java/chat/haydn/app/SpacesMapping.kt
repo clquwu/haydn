@@ -213,9 +213,6 @@ internal suspend fun loadOlderUntilShown(
 internal fun BetaConversation.vaultMessages(query: String): List<SpaceMessage> {
     if (!isLocalCoppiceBacked || isLocked) return emptyList()
     return messages.asSequence().filterNot { it.hiddenLocally || it.isPreEnrollmentPlaintextIntro }
-        .filter {
-            query.isBlank() || matchesSearch(query, it.text.orEmpty(), if (it.fromMe) "You" else it.senderName ?: "Member")
-        }
         .distinctBy { it.eventIdHex }.map { msg ->
             val author = if (msg.fromMe) "You" else msg.senderName ?: "Member"
             SpaceMessage(
@@ -224,6 +221,7 @@ internal fun BetaConversation.vaultMessages(query: String): List<SpaceMessage> {
                 authorId = if (msg.fromMe) "self" else "member:$author", timestamp = msg.createdAtMs,
                 id = msg.eventIdHex, replyPreview = msg.replyPreviewText,
                 reactions = msg.reactions.values.groupingBy { it }.eachCount().toList(),
+                delivery = with(HaydnFixtureMapper) { msg.toDeliveryState() },
             )
-        }.toList()
+        }.filter { query.isBlank() || matchesSearch(query, it.body, it.author) }.toList()
 }

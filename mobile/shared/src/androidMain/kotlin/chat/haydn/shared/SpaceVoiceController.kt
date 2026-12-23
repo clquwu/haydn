@@ -41,7 +41,8 @@ internal class VoiceOffers(
         if (running.putIfAbsent(peer, mine) != null) return
         scope.launch {
             while (running[peer] === mine) {
-                if (!isConnected(peer)) runCatching { offer() }.onFailure { if (it is CancellationException) throw it }
+                // One that takes too long fails with a cancellation too, and that must not end this.
+                if (!isConnected(peer)) runCatching { offer() }
                 delay(everyMs)
             }
         }
@@ -52,6 +53,28 @@ internal class VoiceOffers(
     }
 
     fun clear() = running.clear()
+}
+
+/**
+ * What a new connection in a room needs. The room can stay open for longer than the credentials are good, so they are asked
+ * for again when they get old. [fetch] gives some that are good for at least half of their time.
+ */
+internal class RoomTurnServers(private val nowMs: () -> Long = System::currentTimeMillis, private val fetch: suspend () -> List<TurnCredentials>) {
+    private val lock = Mutex()
+    private var held = emptyList<TurnCredentials>()
+    private var askAgainAtMs = 0L
+
+    suspend fun current(): List<TurnCredentials> = lock.withLock {
+        if (nowMs() >= askAgainAtMs) {
+            val new = runCatching { fetch() }.getOrDefault(emptyList())
+            currentCoroutineContext().ensureActive()
+            if (new.isNotEmpty()) {
+                held = new
+                askAgainAtMs = nowMs() + new.minOf { it.ttlSeconds } * 1000 / 4
+            }
+        }
+        held
+    }
 }
 
 /** The hub doesn't let this account into a voice channel. Trying again right away doesn't help. */
@@ -231,13 +254,13 @@ internal class SpaceVoiceController(
         val me = meAccountProvider()
         require(me.isNotBlank()) { "Finish account setup before joining voice." }
 
-        val turnServers = runCatching { turnCredsProvider() }.getOrDefault(emptyList())
-        // The person may have left the screen meanwhile.
-        currentCoroutineContext().ensureActive()
+        val turnServers = RoomTurnServers(fetch = turnCredsProvider)
+        // Ends here if the person left the screen meanwhile.
+        val hasTurn = turnServers.current().isNotEmpty()
         // Audit H-K2: revalidate `hideIpProvider()` AFTER suspending TURN fetch so mid-join privacy toggle fails closed!
         val hideIp = hideIpProvider()
         val iceMode = if (hideIp) {
-            require(turnServers.isNotEmpty()) {
+            require(hasTurn) {
                 "Relay-only voice requires a TURN server while IP hiding is on."
             }
             IceTransportMode.RELAY_ONLY
@@ -420,6 +443,7 @@ internal class SpaceVoiceController(
                                 for (p in meshPeers) {
                                     val peerId = p.accountIdHex
                                     if (me < peerId && peerId !in peers && peers.size < MAX_MESH_PEERS) offers.start(peerId) {
+                                        val servers = turnServers.current()
                                         if (sessionGen.get() != gen) return@start
                                         val offerSdp = rtc.createOutgoingOfferSdp(
                                             callIdHex = callId,
@@ -427,7 +451,7 @@ internal class SpaceVoiceController(
                                             video = false,
                                             isGroupCall = true,
                                             iceMode = iceMode,
-                                            turnServers = turnServers,
+                                            turnServers = servers,
                                         )
                                         if (peerId !in latestRoomSpeakers) dropPeer(callId, peerId)
                                         else if (sessionGen.get() == gen) sendSignal(spaceId, channelId, peerId, "offer", offerSdp)
@@ -453,6 +477,7 @@ internal class SpaceVoiceController(
                                     if (connectedPeers.remove(sig.fromAccount)) updateConnectedCount()
                                     launch {
                                         runCatching {
+                                            val servers = turnServers.current()
                                             if (sessionGen.get() != gen) return@launch
                                             val answerSdp = rtc.acceptIncomingOfferSdp(
                                                 callIdHex = callId,
@@ -461,7 +486,7 @@ internal class SpaceVoiceController(
                                                 withVideo = false,
                                                 isGroupCall = true,
                                                 iceMode = iceMode,
-                                                turnServers = turnServers,
+                                                turnServers = servers,
                                             )
                                             if (sig.fromAccount !in latestRoomSpeakers) dropPeer(callId, sig.fromAccount)
                                             else if (sessionGen.get() == gen) sendSignal(spaceId, channelId, sig.fromAccount, "answer", answerSdp)

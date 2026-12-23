@@ -304,9 +304,6 @@ internal fun AndroidHaydnBetaController.acceptAndVerifyEnrollments(ep: CoppiceEn
 }
 
 internal suspend fun AndroidHaydnBetaController.serviceOwnerPendingRpcsAndEnrollment(meta: ConversationCryptoMeta) {
-    if (cachedEndpointKey?.groupIdHex == meta.groupIdHex) {
-        closeCachedEndpoint()
-    }
     val relay = relayClient()
     val ownerNsFile = File(CoppiceStorage.directory(appContext, "haydn.owner.${meta.groupIdHex}"), "owner.ns")
     if (!ownerNsFile.exists()) return
@@ -366,6 +363,8 @@ internal suspend fun AndroidHaydnBetaController.serviceOwnerPendingRpcsAndEnroll
         needsInventoryRetransmit ||
         needsFinalizedRetransmit
     if (!hasPendingWork) return
+    // What follows opens the owner's store, and only one at a time may use it.
+    if (cachedEndpointKey?.groupIdHex == meta.groupIdHex) closeCachedEndpoint()
 
     var updatedMeta = meta
     val allowedSet = setOfNotNull(

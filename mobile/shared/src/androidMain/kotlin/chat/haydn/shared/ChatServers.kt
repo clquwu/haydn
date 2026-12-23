@@ -12,7 +12,10 @@ private const val CHAT_SERVER_RETRY_MS = 60_000L
 private fun clean(url: String) = url.trim().trimEnd('/')
 
 /** Servers of chats, requests and group invites that aren't in the user's own list. */
-internal fun PersistedBetaBundle.chatServers(includeArchived: Boolean = true): Set<String> {
+internal fun PersistedBetaBundle.chatServers(includeArchived: Boolean = true): Set<String> =
+    if (includeArchived) allChatServers else findChatServers(includeArchived = false)
+
+internal fun PersistedBetaBundle.findChatServers(includeArchived: Boolean): Set<String> {
     val own = appState.relayUrls.map(::clean).toSet()
     val archived = if (includeArchived) emptySet() else appState.conversations.filter { it.isReadOnlyArchive }.map { it.id }.toSet()
     val used = conversationMeta.filterKeys { it !in archived }.values.flatMap { listOf(it.originOperatorUrl, it.secondOperatorUrl) + it.mirrorsToStop } +

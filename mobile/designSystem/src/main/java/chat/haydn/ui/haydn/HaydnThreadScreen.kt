@@ -245,7 +245,7 @@ fun HaydnThreadScreen(
                 delay(2_000)
                 highlight = null
             }
-            val today = LocalDate.now()
+            val today = rememberToday()
             val lastOutgoing = messages.lastOrNull { it.fromMe && !it.isNotice }
             LazyColumn(
                 Modifier.fillMaxWidth().weight(1f),

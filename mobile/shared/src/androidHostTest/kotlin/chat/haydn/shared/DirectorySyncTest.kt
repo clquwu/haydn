@@ -48,12 +48,9 @@ class DirectorySyncTest {
         val memory = BackupMemory()
         override fun commitBundle(next: PersistedBetaBundle) { bundle = next }
         override fun slots(address: String) = servers.getValue(address)
-        override fun adopt(stored: StoredDirectory) = commitBundle(
-            bundle.copy(
-                appState = bundle.appState.copy(conversations = bundle.appState.conversations.withRestoredContacts(stored.payload?.contacts.orEmpty())),
-            ),
-        )
-        fun restore() = read().let { adopt(it); commitBundle(bundle.withDirectoryChecked(it)) }
+        override fun adopt(stored: StoredDirectory) = adopt(stored, late = true)
+        private fun adopt(stored: StoredDirectory, late: Boolean) { stored.payload?.let { commitBundle(bundle.withDirectory(it, late, it.updatedAtMs)) } }
+        fun restore() = read().let { adopt(it, late = false); commitBundle(bundle.withDirectoryChecked(it)) }
         fun sync(force: Boolean = true) = runBlocking { DirectorySync(this@Phone, key, memory).run(force) }
         fun read() = runBlocking { DirectorySync(this@Phone, key, memory).read() }
         fun knows(chats: List<BetaConversation>) = commitBundle(bundle.copy(appState = bundle.appState.copy(conversations = chats)))
@@ -209,6 +206,59 @@ class DirectorySyncTest {
         new.memory.directoryRetryAtMs.clear()
         new.sync()
         assertEquals(setOf("Ada 1", "Ada 2", "Ada 3"), names(new))
+    }
+
+    /** The backup was turned on again while A was away. Then the app was closed before anything was restored. */
+    @Test
+    fun theNewestListSaysWhetherTheBackupIsOn() {
+        val old = Phone(A, B)
+        fun turn(on: Boolean) = old.commitBundle(old.bundle.copy(appState = old.bundle.appState.copy(messageBackupEnabled = on)))
+        turn(on = false)
+        old.sync()
+        a.up = false
+        turn(on = true)
+        Thread.sleep(2)
+        old.sync()
+        for (firstUp in listOf(listOf(a, b), listOf(a), listOf(b))) {
+            servers.values.forEach { it.up = it in firstUp }
+            val new = Phone(A, B)
+            new.commitBundle(new.bundle.withNothingRestoredYet())
+            new.sync()
+            servers.values.forEach { it.up = true }
+            new.memory.directoryRetryAtMs.clear()
+            new.sync()
+            assertTrue(new.bundle.appState.messageBackupEnabled)
+        }
+    }
+
+    @Test
+    fun longAddressesLeaveRoomForTheContacts() {
+        fun long(n: Int) = "https://" + "$n".padStart(60, 'a') + ".${"b".repeat(60)}.${"c".repeat(60)}.example"
+        val phone = Phone(A, *Array(80) { long(it) })
+        phone.commitBundle(
+            phone.bundle.copy(
+                knownSpaceHubs = List(40) { long(100 + it) },
+                pendingSpaceRestores = List(80) { RecoverySpaceEntry("sp-$it", long(200 + it)) },
+            ),
+        )
+        phone.knows(listOf(chat(1)))
+        phone.sync()
+        val stored = checkNotNull(phone.read().payload)
+        assertEquals(listOf("Ada 1"), stored.contacts.map { it.title })
+        assertTrue(A in stored.relayUrls && long(139) in stored.knownSpaceHubs, "the first servers and the newest hubs")
+    }
+
+    @Test
+    fun whatIsNotInTheListDoesNotCostAnything() {
+        val phone = Phone(A)
+        phone.knows((1..50).map { chat(it) })
+        phone.sync(force = false)
+        val made = phone.memory.directoryHash
+        phone.commitBundle(phone.bundle.copy(appState = phone.bundle.appState.copy(lastSyncLabel = "Synced")))
+        assertFalse(phone.sync(force = false))
+        assertTrue(made != null && made === phone.memory.directoryHash)
+        phone.knows(listOf(chat(1)))
+        assertTrue(phone.sync(force = false))
     }
 
     private fun names(phone: Phone) = phone.read().payload?.contacts.orEmpty().map { it.title }.toSet()

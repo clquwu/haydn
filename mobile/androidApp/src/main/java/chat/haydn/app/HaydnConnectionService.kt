@@ -41,7 +41,6 @@ import chat.haydn.shared.WakeChannels
 import chat.haydn.shared.WakeWatch
 import chat.haydn.shared.awaitNews
 import chat.haydn.shared.awaitWake
-import chat.haydn.shared.checkIfOtherHungUp
 import chat.haydn.shared.checkWake
 import chat.haydn.shared.wakeChannels
 import chat.haydn.shared.wakeChannelsOf
@@ -49,6 +48,8 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelChildren
 import kotlinx.coroutines.coroutineScope
@@ -176,7 +177,8 @@ class HaydnConnectionService : Service() {
         }
         scope.launch { appInFront.collect { if (it) lockedCall.value = false } }
         scope.launch {
-            lockedCall.collectLatest { ringing ->
+            // During a call, somebody else's waits until this one is over.
+            combine(lockedCall, controller.activeCall) { locked, call -> locked && !call.phase.ongoing }.distinctUntilChanged().collectLatest { ringing ->
                 if (!ringing) return@collectLatest
                 try {
                     startRinging()
@@ -259,7 +261,6 @@ class HaydnConnectionService : Service() {
             }
             val reached = try {
                 if (locked) {
-                    controller.checkIfOtherHungUp()
                     checkWhileLocked(controller, channels, upToDateAtMs)
                 } else {
                     lockedCall.value = false
@@ -308,7 +309,7 @@ class HaydnConnectionService : Service() {
                 }
                 last = answers.singleOrNull()?.takeIf { it.server == relay }
                 offline = if (answers.isEmpty()) offline + 1 else 0
-                if (answers.isNotEmpty()) alertAbout(answers, upToDateAtMs, askedAtMs)
+                if (answers.isNotEmpty()) alertAbout(controller, answers, upToDateAtMs, askedAtMs)
                 if (last?.report?.waits != true || hurried.isTooOften(askedAtMs)) {
                     // Not all phones at once, for example after the server was restarted.
                     delay(SyncPollingPolicy.backgroundDelayMs(hasActiveCall = false, offline) + Random.nextLong(1_000L))
@@ -334,23 +335,29 @@ class HaydnConnectionService : Service() {
         controller: AndroidHaydnBetaController, channels: WakeChannels, upToDateAtMs: Long,
     ): Boolean {
         val askedAtMs = SystemClock.elapsedRealtime()
-        val answers = channels.flatMap { (relay, names) ->
-            try {
-                controller.checkWake(relay, names)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: Exception) {
-                emptyList()
-            }
+        // At once, so that a server that is down doesn't hold up hearing that a call is over.
+        val answers = coroutineScope {
+            channels.map { (relay, names) ->
+                async {
+                    try {
+                        controller.checkWake(relay, names)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        emptyList()
+                    }
+                }
+            }.awaitAll().flatten()
         }
         if (answers.isEmpty()) return channels.isEmpty()
-        alertAbout(answers, upToDateAtMs, askedAtMs)
+        alertAbout(controller, answers, upToDateAtMs, askedAtMs)
         return true
     }
 
     @Synchronized
-    private fun alertAbout(answers: List<WakeAnswer>, upToDateAtMs: Long, askedAtMs: Long) {
-        val signal = watch.take(answers, upToDateAtMs, askedAtMs, SystemClock.elapsedRealtime())
+    private fun alertAbout(controller: AndroidHaydnBetaController, answers: List<WakeAnswer>, upToDateAtMs: Long, askedAtMs: Long) {
+        val onCall = controller.wakeChannelsOf(controller.activeCall.value)
+        val signal = watch.take(answers, upToDateAtMs, askedAtMs, SystemClock.elapsedRealtime(), onCall)
         // Also for a call that rang and wasn't answered.
         if (signal.message || (lockedCall.value && !signal.ringing)) HaydnAlerts.post(this)
         lockedCall.value = signal.ringing
@@ -365,7 +372,7 @@ class HaydnConnectionService : Service() {
         val hide = (locked || screenOff) && HaydnAppControllerHolder.get(this).state.value.genericLockscreenAlerts
         val name = if (hide) "Haydn" else call.peerName.ifBlank { "Haydn" }
         val notification = when {
-            lockedCall && !appInFront -> ringing(ActiveCallState(), "Haydn", locked = true)
+            lockedCall && !call.phase.ongoing && !appInFront -> ringing(ActiveCallState(), "Haydn", locked = true)
             // The app shows its own call screen.
             !ongoing || appInFront -> quiet(if (ongoing) "Call in progress" else if (inVoiceChannel) "In a voice channel" else "Connected")
             call.phase == CallPhase.INCOMING_RINGING -> ringing(call, name, locked)

@@ -5,6 +5,8 @@ import { adb, openChannel, openTab, send, text } from './support/haydn';
 const tag = Date.now().toString(36).slice(-4);
 
 async function tap(phone: Phone, label: string | RegExp, last = false) {
+  // The button in the question that asks again. Until that is open, this would tap the first one once more.
+  if (last) await expect(text(phone, 'Cancel')).toBeVisible();
   const found = last ? text(phone, label).last() : text(phone, label).first();
   await found.scrollIntoViewIfNeeded();
   await found.tap();

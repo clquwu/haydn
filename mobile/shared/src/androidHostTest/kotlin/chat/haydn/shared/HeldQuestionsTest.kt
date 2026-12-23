@@ -86,6 +86,14 @@ class HeldQuestionsTest {
     }
 
     @Test
+    fun noQuestionNamesMoreChatsThanAServerTakes() {
+        val marks = mapOf("me" to 7L) + (1..1_100).associate { "chat $it" to it.toLong() }
+        val questions = marks.inQuestions()
+        assertEquals(listOf(500, 500, 101), questions.map { it.first.size })
+        assertEquals(marks.toList(), questions.flatMap { (names, numbers) -> names.zip(numbers) })
+    }
+
+    @Test
     fun onlyTheSameAnswersTwiceMeanThatNothingIsNew() {
         fun news(mark: Long, silent: Set<String> = setOf("https://b.example")) =
             News(mapOf("chat" to ChangeMark("https://a.example", "s", mark)), emptyMap(), silent)

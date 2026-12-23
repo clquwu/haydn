@@ -66,8 +66,6 @@ internal const val ANDROID_OUTBOX_RETIRE_THRESHOLD = 32
 internal const val MAX_CLOCK_DIFFERENCE_SECS = 300L
 /** Later than any message, see [AndroidHaydnBetaController.searchLocalHistoryPaged]. */
 private const val SDK_PART = 1L shl 62
-/** Before any message: a search hasn't even looked at the loaded messages of the chat. */
-private const val LOADED_PART = -1L
 private const val ENOUGH_HITS = 200
 private const val TRENDING_GIFS_LIFE_MS = 10L * 60 * 1000
 internal const val INVITE_LIFE_MS = 24L * 60 * 60 * 1000
@@ -195,7 +193,8 @@ class AndroidHaydnBetaController(
     internal var bundle: PersistedBetaBundle = PersistedBetaBundle()
     /** Only touched inside [serializedTx]. The next sync saves them. */
     internal val unsavedMissedCalls = mutableListOf<Pair<String, BetaMessage>>()
-    internal val hangUps = HangUpWatch()
+    /** One question at a time. */
+    internal val askingIfHungUp = Mutex()
     internal val browserSessions = mutableMapOf<String, BrowserSession>()
     internal val browserPolls = BrowserPolls(controllerScope)
     internal val browserChats = BrowserChats()
@@ -253,7 +252,7 @@ class AndroidHaydnBetaController(
     internal val secondServerRetryAtMs = java.util.concurrent.ConcurrentHashMap<String, Long>()
     /** By chat, servers that didn't want to be its second one in this round. */
     internal val refusedSecondServers = java.util.concurrent.ConcurrentHashMap<String, Set<String>>()
-    /** Chats that their first server doesn't know any more, but the second does. The owner registers them again. */
+    /** Chats that one of their two servers doesn't know any more. The owner registers them again. */
     internal val chatsLostByServer: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
     /** Chats that no server knows any more. Usually their owner archived them. */
     internal val refusedChats: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
@@ -403,7 +402,9 @@ class AndroidHaydnBetaController(
     private val shownChats = ShownChats()
 
     private fun unloadedPages(conversationId: String, b: PersistedBetaBundle = bundle): List<HistoryPage> =
-        b.localHistory[conversationId]?.pages.orEmpty().filter { it.file !in loadedHistoryPages }
+        b.localHistory[conversationId]?.pages.orEmpty()
+            // Every change of the state asks this for every chat, and only one or two have loaded any.
+            .let { pages -> if (conversationId in hydratedOlderMessages) pages.filter { it.file !in loadedHistoryPages } else pages }
 
     internal fun forgetLoadedHistory() {
         hydratedOlderMessages.clear()
@@ -691,6 +692,8 @@ class AndroidHaydnBetaController(
         } else target
     }
 
+    internal val lateSaves = LateSaves()
+
     /** How often the state couldn't be saved, see [skipUnlessUnsaved]. */
     private var failedSaves = 0
 
@@ -700,6 +703,7 @@ class AndroidHaydnBetaController(
     /** Only the disk knows whether a save that was cut off went through. */
     internal fun reloadState() {
         bundle = syncHandleDiscoveryFields(reopenExistingAccountStatus(stateStore.load()))
+        lateSaves.saved()
         publishUiState(bundle)
     }
 
@@ -746,6 +750,7 @@ class AndroidHaydnBetaController(
             }
         }
         bundle = persisted
+        lateSaves.saved()
         publishUiState(persisted)
     }
 
@@ -1309,6 +1314,8 @@ class AndroidHaydnBetaController(
         val mustDropDirectVoice = serializedTx {
             val cur = bundle.appState
             val nextHideIp = hideIpFromContacts ?: cur.hideIpFromContacts
+            // Turned off, the servers hear it with the next sync, also after a try that failed just now.
+            if (keepChatsOnTwoServers != null) secondServerRetryAtMs.clear()
             commitBundle(
                 bundle.copy(
                     appState = cur.copy(
@@ -2531,7 +2538,7 @@ class AndroidHaydnBetaController(
                     else -> append(ch)
                 }
             }
-        }.replace("..", "_").trim().take(80).truncateUtf8Bytes(255)
+        }.replace("..", "_").trim().shortFileName().truncateUtf8Bytes(255)
         return if (cleaned.isEmpty() || cleaned == "." || cleaned == "..") "file.bin" else cleaned
     }
 
@@ -2831,14 +2838,16 @@ class AndroidHaydnBetaController(
     /** Trending GIFs come from far away and change slowly, so opening the picker again shows the last ones at once. */
     @Volatile private var trendingGifs: Pair<Long, GifSearchResponse>? = null
 
-    override suspend fun searchGifsPage(query: String, limit: Int): Result<GifSearchResponse> = runCatching {
+    override suspend fun searchGifsPage(query: String, limit: Int, pos: String?): Result<GifSearchResponse> = runCatching {
+        if (pos != null) return@runCatching relayClient().searchGifs(query, limit, pos)
         val now = PlatformCrypto.nowEpochMillis()
         val kept = trendingGifs?.takeIf { query.isBlank() && now - it.first in 0..TRENDING_GIFS_LIFE_MS }?.second
         kept ?: relayClient().searchGifs(query, limit).also { if (query.isBlank() && it.items.isNotEmpty()) trendingGifs = now to it }
     }
 
-    override suspend fun downloadRelayGif(pathOrUrl: String): Result<ByteArray> =
+    override suspend fun downloadRelayGif(pathOrUrl: String, again: Boolean): Result<ByteArray> =
         runCatching {
+            if (again) withContext(Dispatchers.IO) { stateStore.mediaCache.forget("gif:$pathOrUrl") }
             withContext(Dispatchers.IO) { stateStore.mediaCache.get("gif:$pathOrUrl") }
                 ?: relayClient().downloadRelayGif(pathOrUrl).also { gif ->
                     withContext(Dispatchers.IO) { stateStore.mediaCache.put("gif:$pathOrUrl", gif) }
@@ -3097,11 +3106,11 @@ class AndroidHaydnBetaController(
                 // Audit R3-H02 / M-01: gate CallEnd on statement freshness & egress fence (never transmit stale ciphertext!)
                 val told = runCatching {
                     val authedMeta = ensureConversationAuthorizedForSend(cur.conversationId)
-                    if (authedMeta.enrollmentComplete && !authedMeta.egressFenced) enqueueAndTransmitControlEvent(authedMeta, endEvent)
+                    if (authedMeta.enrollmentComplete && !authedMeta.egressFenced) enqueueAndTransmitControlEvent(authedMeta, endEvent) else null
                 }
-                // A locked phone can't send messages. This way the other one still hears that the call is over.
+                // A locked phone can't send messages, and the server for them may be down. This way the other one still hears that the call is over.
                 val meta = bundle.conversationMeta[cur.conversationId]
-                if (told.isFailure && meta != null && !isConversationFenced(cur.conversationId)) wakePeer(meta, endEvent.encode())
+                if (told.getOrNull() != BetaDeliveryStatus.SENT_TO_RELAY && meta != null && !isConversationFenced(cur.conversationId)) wakePeer(meta, endEvent.encode())
             }
         }
     }
@@ -3209,7 +3218,7 @@ class AndroidHaydnBetaController(
             val backupId = backupId(conversationId, eventIdHex)
             val inBackup = bundle.mayBeInBackup(conversationId, eventIdHex)
             val hiddenAt = (hydratedOlderMessages[conversationId].orEmpty() + updated.firstOrNull { it.id == conversationId }?.messages.orEmpty())
-                .firstOrNull { it.eventIdHex == eventIdHex }?.createdAtMs?.takeIf { inBackup }
+                .firstOrNull { it.eventIdHex == eventIdHex }?.takeIf { inBackup }?.let { hiddenFrom(it.createdAtMs) }
             commitBundle(
                 bundle.copy(
                     conversationMeta = nextMetaMap,
@@ -3318,11 +3327,12 @@ class AndroidHaydnBetaController(
         val shown = state.value
         val nowMs = PlatformCrypto.nowEpochMillis()
         // First the loaded messages of every chat, then the older ones.
-        val isNew = { chat: BetaConversation -> resumeCursors.isEmpty() || resumeCursors[chat.id] == LOADED_PART }
-        val (visible, notYet) = shown.conversations.filter(isNew).searchVisible(query, ENOUGH_HITS) { formatTime(it.createdAtMs) }
+        val isNew = { chat: BetaConversation -> resumeCursors.isEmpty() || (resumeCursors[chat.id] ?: 0L) < 0L }
+        val (visible, notYet) = shown.conversations.filter(isNew).searchVisible(query, ENOUGH_HITS, resumeCursors) { formatTime(it.createdAtMs) }
         val hits = visible.filterTo(mutableListOf()) { hit -> hit.expiresAtMs?.let { it > nowMs } ?: true }
         val seenKeys = hits.mapTo(HashSet()) { it.conversationId to it.messageId }
-        val nextResume = notYet.associateWithTo(mutableMapOf()) { LOADED_PART }
+        val nextResume = notYet.toMutableMap()
+        var incomplete = false
         for (chat in shown.conversations) {
             if (chat.isLocked || chat.id in nextResume || (resumeCursors.isNotEmpty() && chat.id !in resumeCursors)) continue
             fun addHits(messages: List<BetaMessage>) {
@@ -3342,14 +3352,14 @@ class AndroidHaydnBetaController(
                 }
             }
             val goOnAt = readInSteps(
-                start = resumeCursors[chat.id]?.takeIf { it != LOADED_PART } ?: 0L,
+                start = (resumeCursors[chat.id] ?: 0L).coerceAtLeast(0L),
                 maxSteps = pageCap,
                 enough = { hits.size >= ENOUGH_HITS },
                 step = { at, read ->
                     serializedTx {
                         if (bundle.appState.meAccountIdHex != shown.meAccountIdHex) null
                         else searchStep(chat, at, isNew = isNew(chat), read = read)
-                    }
+                    }.also { if (it?.incomplete == true) incomplete = true }
                 },
                 found = ::addHits,
             )
@@ -3359,6 +3369,7 @@ class AndroidHaydnBetaController(
             hits = hits,
             truncated = nextResume.isNotEmpty(),
             nextResumeCursors = nextResume,
+            incomplete = incomplete,
         )
     }
 
@@ -3374,8 +3385,10 @@ class AndroidHaydnBetaController(
         val pages = if (at < SDK_PART) local?.pages.orEmpty().nextAfter(at) else emptyList()
         if (pages.isNotEmpty()) {
             if (!read) return SearchStep(null, at)
-            val messages = pages.flatMap { historyPage(chat.id, it.file) ?: return SearchStep(null, at) }
-            return SearchStep(messages.filterNot { it.eventIdHex in hidden }, pages.first().newestAtMs)
+            val messages = pages.flatMap { page ->
+                readOrSkip(page.file, unreadHistoryPages) { stateStore.readHistoryPage(chat.id, it) } ?: return SearchStep(null, at)
+            }
+            return SearchStep(messages.filterNot { it.eventIdHex in hidden }, pages.first().newestAtMs, incomplete = pages.any { it.file in unreadHistoryPages })
         }
         val meta = bundle.conversationMeta[chat.id] ?: return null
         val upTo = local?.sdkUpTo ?: meta.messageCursor
@@ -3395,7 +3408,7 @@ class AndroidHaydnBetaController(
         conversationId: String,
         eventIdHex: String,
     ): Result<Boolean> = runCatching {
-        val read = mutableListOf<BetaMessage>()
+        val read = mutableListOf<List<BetaMessage>>()
         val files = mutableSetOf<String>()
         var sdkFrom: Long? = null
         var found = false
@@ -3421,14 +3434,12 @@ class AndroidHaydnBetaController(
                     sdkFrom = end - count
                     fetchCanonicalMessagesRange(meta, chat, afterCursor = end - count, limit = count.toInt()).first
                 }
-                read += part
+                read += listOf(part)
                 if (part.none { it.eventIdHex == eventIdHex }) return@serializedTx SearchStep(null, at + 1)
                 forgetOtherHistory(conversationId)
                 loadedHistoryPages += files
-                // What was read last comes first, because its page may have been written again in the meantime.
-                hydratedOlderMessages[conversationId] = (hydratedOlderMessages[conversationId].orEmpty() + read.asReversed())
-                    .distinctBy { it.eventIdHex }
-                    .sortedBy { it.createdAtMs }
+                // A page that was written again in the meantime was read twice, and the later one counts.
+                hydratedOlderMessages[conversationId] = hydratedOlderMessages[conversationId].orEmpty().withOlder(read)
                 sdkFrom?.let { hydratedEarliestCursor[conversationId] = minOf(it, hydratedEarliestCursor[conversationId] ?: it) }
                 publishUiState()
                 found = true
@@ -3566,7 +3577,7 @@ class AndroidHaydnBetaController(
         val chat = bundle.appState.conversations.firstOrNull { it.id == conversationId } ?: return@serializedTx
         val meta = bundle.conversationMeta[conversationId]
         // Audit R7-H09: restrict direct contact verification STRICTLY to enrolled 1:1 conversations with
-        // valid 64-hex peer account ID & matching displayed safety code (never groups or placeholders!).
+        // valid 64-hex peer account ID (never groups or placeholders!). The chat info shows the code of these two accounts.
         if (chat.isGroup ||
             !chat.isLocalCoppiceBacked ||
             meta == null ||
@@ -3576,9 +3587,6 @@ class AndroidHaydnBetaController(
             return@serializedTx
         }
         val expectedSafety = SafetyCode.compute(bundle.appState.meAccountIdHex, chat.peerAccountIdHex)
-        if (chat.safetyCode.isBlank() || chat.safetyCode != expectedSafety) {
-            return@serializedTx
-        }
         val now = PlatformCrypto.nowEpochMillis()
         val today = formatDate(now)
         val fenced = isConversationFenced(conversationId)
@@ -3771,7 +3779,7 @@ class AndroidHaydnBetaController(
             } else null
         }
         if (vaultConvId != null) {
-            sendText(vaultConvId, body.trim(), replyToEventIdHex = replyToEventId).getOrThrow()
+            sendInVault(vaultConvId, body.trim(), replyToEventId).getOrThrow()
         } else {
             serializedTx { addPostLocked(spaceId, channelId, body, replyToEventId) }
             sendWaitingPosts(spaceId)
@@ -3829,8 +3837,9 @@ class AndroidHaydnBetaController(
         channelId: String,
         eventId: String,
         emoji: String,
+        found: SpaceMessageInfo?,
     ): Result<SpaceMessageInfo> =
-        runCatching { toggleSpaceMessageReactionNow(spaceId, channelId, eventId, emoji) }.onFailure { if (it is CancellationException) throw it }
+        runCatching { toggleSpaceMessageReactionNow(spaceId, channelId, eventId, emoji, found) }.onFailure { if (it is CancellationException) throw it }
 
     override suspend fun createSpaceChannel(
         spaceId: String,
@@ -3919,7 +3928,7 @@ class AndroidHaydnBetaController(
     internal val _deletingAccount = MutableStateFlow(false)
     override val deletingAccount: StateFlow<Boolean> = _deletingAccount.asStateFlow()
 
-    override suspend fun deleteAccount(): Result<Unit> = notInterrupted { deleteAccountNow() }
+    override suspend fun deleteAccount(agreedSpaces: Set<String>?): Result<Unit> = notInterrupted { deleteAccountNow(agreedSpaces) }
 
     override suspend fun eraseThisPhone(): Result<Unit> = notInterrupted { eraseThisPhoneNow() }
 

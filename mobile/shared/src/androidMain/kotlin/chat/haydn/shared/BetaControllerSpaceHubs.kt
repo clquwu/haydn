@@ -11,7 +11,6 @@ import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import org.json.JSONObject
 
 /** What this session knows about keeping Spaces on several hubs in step. */
 internal class SpaceHubUpkeep {
@@ -25,6 +24,8 @@ internal class SpaceHubUpkeep {
     /** One sender per Space, so that posts keep their order. */
     val sending = ConcurrentHashMap<String, Mutex>()
     val nextSendAtMs = AtomicLong()
+    /** See [makeOnce]. */
+    val unsureCreations = ConcurrentHashMap<String, Set<String>>()
     private val changing = ConcurrentHashMap<String, Mutex>()
     private val shown = AtomicReference<Pair<String, String>?>()
     /** Which hubs didn't answer a moment ago. */
@@ -167,12 +168,26 @@ private suspend fun AndroidHaydnBetaController.keepInStep(space: BetaSpace) {
  * Only hubs in the Space's own settings take part, so its members and messages never reach another one.
  */
 internal suspend fun AndroidHaydnBetaController.copyBetweenHubs(space: BetaSpace, main: String): Int {
-    val me = state.value.meAccountIdHex
-    val client = spaceClient()
     val startedAtMs = System.currentTimeMillis()
+    val same = spaceClient().copyBetween(space, main, state.value.meAccountIdHex) {
+        // If this stops halfway, nobody could tell later that the hub lacks the older messages.
+        if (space.hubsCopiedAtMs != 0L) serializedTx { changeSpace(space.id) { it.copy(hubsCopiedAtMs = 0L) } }
+    }
+    if (same == space.hubs.count { it != main }) serializedTx {
+        val me = state.value.meAccountIdHex
+        changeSpace(space.id) { it.copy(hubsCopiedAtMs = startedAtMs, hubsCopiedByOwner = it.manifest.founderAccountHex == me) }
+    }
+    return same
+}
+
+/** [beforeFilling] is called before a hub gets the Space from the start. */
+internal suspend fun HttpSpaceClient.copyBetween(space: BetaSpace, main: String, me: String, beforeFilling: suspend () -> Unit): Int {
+    val client = this
+    val byOwner = me == space.manifest.founderAccountHex
     val since = space.notCopiedSinceMs(me)
     val others = space.hubs.filterNot { it == main }
     val empty = mutableSetOf<String>()
+    val damaged = mutableSetOf<String>()
     // Read from the main hub itself: this phone may have taken its copy from another one meanwhile.
     val trusted = runCatching { client.listSpaces(listOf(main), me).second.firstOrNull { it.spaceId == space.id } }
         .onFailure { if (it is CancellationException) throw it }.getOrNull() ?: space.manifest
@@ -180,7 +195,7 @@ internal suspend fun AndroidHaydnBetaController.copyBetweenHubs(space: BetaSpace
         try {
             // First collect what the others took while the main hub was away. Another hub may bring messages,
             // but not a new owner or admins.
-            client.copy(hub, main, me, space.id, since) { trusted.sameOwnerAndAdmins(it) }
+            if (!client.copy(hub, main, me, space.id, since) { trusted.sameOwnerAndAdmins(it) }.hasAll(byOwner)) damaged += hub
             true
         } catch (e: CancellationException) {
             throw e
@@ -193,47 +208,54 @@ internal suspend fun AndroidHaydnBetaController.copyBetweenHubs(space: BetaSpace
             false
         }
     }
-    // If this stops halfway, nobody could tell later that the hub lacks the older messages.
-    if (empty.isNotEmpty() && space.hubsCopiedAtMs != 0L) serializedTx { changeSpace(space.id) { it.copy(hubsCopiedAtMs = 0L) } }
-    val same = answered.count { hub ->
-        quietly { client.copy(main, hub, me, space.id, if (hub in empty) 0L else since) { true } } == true
+    if (empty.isNotEmpty()) beforeFilling()
+    // Once a damaged channel is repaired, its older messages have to be copied too.
+    return answered.count { hub ->
+        val copied = quietly { client.copy(main, hub, me, space.id, if (hub in empty) 0L else since) { true } }
+        copied != null && copied.sameSettings && copied.hasAll(byOwner) && hub !in damaged
     }
-    if (same == others.size) serializedTx {
-        changeSpace(space.id) { it.copy(hubsCopiedAtMs = startedAtMs, hubsCopiedByOwner = it.manifest.founderAccountHex == me) }
-    }
-    return same
 }
 
-/**
- * Copies in parts. The first one also has the members and settings, if they are [trusted].
- * True if both hubs then have the same members and settings. While they don't, messages may be missing as well, because
- * a hub leaves out those of channels it doesn't know.
- */
+private class CopiedSpace(
+    /** Both hubs have the same members and settings now. */
+    val sameSettings: Boolean,
+    /** The first hub has no damaged channel, whose messages it can't give. */
+    private val wasReadable: Boolean,
+    /** The second hub took every message. It can't if its own channel is damaged. */
+    val tookAll: Boolean,
+) {
+    /** Hubs always leave out unsigned messages from others than the owner, so that says nothing. */
+    fun hasAll(byOwner: Boolean) = wasReadable && (tookAll || !byOwner)
+}
+
+/** Copies in parts. The first one also has the members and settings, if they are [trusted]. */
 private suspend fun HttpSpaceClient.copy(
     from: String, to: String, me: String, spaceId: String, sinceMs: Long, trusted: (SpaceManifestInfo) -> Boolean,
-): Boolean {
+): CopiedSpace {
     var page = ""
     var same = false
-    var whole = true
+    var readable = true
+    var tookAll = true
     do {
         val part = exportReplicationSnapshot(from, me, spaceId, sinceMs, page)
-        val read = JSONObject(part)
-        if (page.isEmpty()) {
-            val theirs = manifestIn(read)
-            same = theirs == if (trusted(theirs)) applyCopy(to, me, spaceId, part) else applyReplicationSnapshot(to, me, spaceId, part, messagesOnly = true)
-        } else applyReplicationSnapshot(to, me, spaceId, part, messagesOnly = true)
-        // The hub has a damaged channel. Once it's repaired, its older messages have to come too.
-        if (read.has("unreadable")) whole = false
-        page = read.optString("next_page")
+        val theirs = part.head.manifest.takeIf { page.isEmpty() }
+        val (ours, leftOut) = if (theirs != null && trusted(theirs)) applyCopy(to, me, spaceId, part.raw)
+            else applyReplicationSnapshot(to, me, spaceId, part.raw, messagesOnly = true)
+        if (theirs != null) same = theirs == ours
+        if (part.head.unreadable.isNotEmpty()) readable = false
+        // Nobody misses the messages of a channel that was deleted on the second hub.
+        val channels = ours.channels.map { it.channelId }.toSet()
+        if (leftOut > part.head.messages.filterKeys { it !in channels }.values.sumOf { it.size }) tookAll = false
+        page = part.head.nextPage
     } while (page.isNotEmpty())
-    return same && whole
+    return CopiedSpace(same, readable, tookAll)
 }
 
 private fun SpaceManifestInfo.sameOwnerAndAdmins(other: SpaceManifestInfo): Boolean =
     other.founderAccountHex == founderAccountHex && other.adminAccounts.toSet() == adminAccounts.toSet()
 
 /** A hub merges members and settings with its own, but not all of them from everybody. It can still take the messages. */
-private suspend fun HttpSpaceClient.applyCopy(hub: String, me: String, spaceId: String, copy: String): SpaceManifestInfo =
+private suspend fun HttpSpaceClient.applyCopy(hub: String, me: String, spaceId: String, copy: String): Pair<SpaceManifestInfo, Int> =
     try {
         applyReplicationSnapshot(hub, me, spaceId, copy)
     } catch (e: SpaceHttpStatusException) {
@@ -262,12 +284,15 @@ internal suspend fun AndroidHaydnBetaController.changeSpaceHubsNow(spaceId: Stri
         } ?: throw NotDoneException("None of this Space’s servers answered. Nothing was changed.")
         // What the other hubs took while this one was away.
         val sinceMs = space.notCopiedSinceMs(me)
-        val removed = (before - hubs.toSet()).associateWith { sinceMs }
         quietly { copyBetweenHubs(space, source) }
+        var complete = true
         for (hub in hubs - before.toSet()) {
-            quietly { client.copy(source, hub, me, spaceId, 0L) { true } }
+            val copied = quietly { client.copy(source, hub, me, spaceId, 0L) { true } }
                 ?: throw NotDoneException("$hub didn’t take the Space. Nothing was changed.")
+            if (!copied.hasAll(byOwner = true)) complete = false
         }
+        // If the first one had a damaged channel, the others bring all they have.
+        val removed = (before - hubs.toSet()).associateWith { if (complete) sinceMs else 0L }
         if (removed.isNotEmpty()) serializedTx { changeSpace(spaceId) { it.copy(leavingHubs = it.leavingHubs + removed) } }
         val manifest = try {
             client.changeHubs(source, me, spaceId, hubs, leaving = source.takeIf { it !in hubs })
@@ -280,7 +305,10 @@ internal suspend fun AndroidHaydnBetaController.changeSpaceHubsNow(spaceId: Stri
         }
         serializedTx {
             changeSpace(spaceId) {
-                it.copy(manifest = manifest, agreedHubs = hubs, leavingHubs = it.leavingHubs - hubs.toSet()).onHub(hubs.first())
+                it.copy(
+                    manifest = manifest, agreedHubs = hubs, leavingHubs = it.leavingHubs - hubs.toSet(),
+                    hubsCopiedAtMs = if (complete) it.hubsCopiedAtMs else 0L,
+                ).onHub(hubs.first())
             }
         }
         for (hub in hubs - source) quietly { client.copy(source, hub, me, spaceId, sinceMs) { true } }
@@ -309,10 +337,7 @@ private suspend fun AndroidHaydnBetaController.finishLeaving(spaceId: String) {
     val client = spaceClient()
     val done = space.leavingHubs.filterKeys { it !in hubs }.filter { (hub, sinceMs) ->
         try {
-            client.changeHubs(hub, me, spaceId, hubs, leaving = hub)
-            client.copy(hub, main, me, spaceId, sinceMs) { true }
-            client.changeHubs(hub, me, spaceId, hubs, leaving = hub, erase = true)
-            true
+            client.clearOut(hub, main, me, spaceId, hubs, sinceMs)
         } catch (e: CancellationException) {
             throw e
         } catch (e: SpaceHttpStatusException) {
@@ -322,6 +347,23 @@ private suspend fun AndroidHaydnBetaController.finishLeaving(spaceId: String) {
         }
     }
     if (done.isNotEmpty()) serializedTx { changeSpace(spaceId) { it.copy(leavingHubs = it.leavingHubs - done.keys) } }
+}
+
+/** Has [hub] give [main] what only it has, and then delete its copy. False while [main] can't take or show everything. */
+internal suspend fun HttpSpaceClient.clearOut(hub: String, main: String, me: String, spaceId: String, hubs: List<String>, sinceMs: Long): Boolean {
+    changeHubs(hub, me, spaceId, hubs, leaving = hub)
+    val since = try {
+        // Asks for no messages. A damaged channel can't take any, and this hub may have the only copy of the older ones too.
+        if (exportReplicationSnapshot(main, me, spaceId, Long.MAX_VALUE, "").head.unreadable.isNotEmpty()) return false
+        sinceMs
+    } catch (e: SpaceHttpStatusException) {
+        // It lost messages, for example because it was restored from a backup, or doesn't know its new owner yet.
+        if (e.statusCode != 404 && e.statusCode != 403) throw e
+        0L
+    }
+    if (!copy(hub, main, me, spaceId, since) { true }.tookAll) return false
+    changeHubs(hub, me, spaceId, hubs, leaving = hub, erase = true)
+    return true
 }
 
 internal fun AndroidHaydnBetaController.useOfferedSpaceHubsLocked(spaceId: String, hubs: List<String>) = changeSpace(spaceId) { space ->

@@ -125,7 +125,8 @@ internal fun GifTile(
     modifier: Modifier,
     onPick: (() -> Unit)? = null,
     photo: Boolean = false,
-    load: suspend () -> ByteArray,
+    /** True after a failure, when a kept copy may be broken. */
+    load: suspend (again: Boolean) -> ByteArray,
 ) = key(cache, id) {
     var attempt by remember { mutableIntStateOf(0) }
     var source by remember { mutableStateOf<GifSource?>(null) }
@@ -136,7 +137,7 @@ internal fun GifTile(
         try {
             require(id.isNotBlank())
             val cached = cache.copy(id)
-            val data = cached ?: load()
+            val data = cached ?: load(attempt > 0)
             pending = GifSource(data)
             ensureActive()
             require(photo || hasGifHeader(data))
@@ -180,7 +181,7 @@ internal fun GifTile(
 }
 
 @Composable
-private fun GifLoading(photo: Boolean = false) {
+internal fun GifLoading(photo: Boolean = false) {
     val label = if (photo) "Loading photo" else "Loading GIF"
     CircularProgressIndicator(Modifier.size(24.dp).semantics { contentDescription = label }, strokeWidth = 2.dp)
 }

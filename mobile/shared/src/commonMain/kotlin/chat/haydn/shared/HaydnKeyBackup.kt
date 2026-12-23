@@ -21,6 +21,8 @@ object HaydnKeyBackup {
     const val KDF_PASSKEY_PRF: String = "passkey-prf-v1"
     const val MIN_PASSPHRASE_LENGTH: Int = 10
     const val MAX_BACKUP_FILE_BYTES: Int = 32 * 1024
+    /** In the file, everything takes twice as much and more. The first servers are enough to find the account. */
+    private const val MAX_SERVERS_BYTES = 6_000
 
     private val json = Json {
         ignoreUnknownKeys = true
@@ -100,7 +102,7 @@ object HaydnKeyBackup {
             ciphertextHex = "",
         )
         val plainBytes = json.encodeToString(
-            DecryptedKeyBackup(words = words, displayName = displayName.trim(), createdAtMs = createdAtMs, servers = servers),
+            DecryptedKeyBackup(words = words, displayName = displayName.trim(), createdAtMs = createdAtMs, servers = servers.fitting(MAX_SERVERS_BYTES)),
         ).encodeToByteArray()
         val ct = try {
             PlatformCrypto.aes256GcmEncrypt(
@@ -150,7 +152,7 @@ object HaydnKeyBackup {
             ciphertextHex = "",
         )
         val plainBytes = json.encodeToString(
-            DecryptedKeyBackup(words = words, displayName = displayName.trim(), createdAtMs = createdAtMs, servers = servers),
+            DecryptedKeyBackup(words = words, displayName = displayName.trim(), createdAtMs = createdAtMs, servers = servers.fitting(MAX_SERVERS_BYTES)),
         ).encodeToByteArray()
         val ct = try {
             PlatformCrypto.aes256GcmEncrypt(

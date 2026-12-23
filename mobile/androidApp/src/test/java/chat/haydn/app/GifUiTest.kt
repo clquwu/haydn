@@ -3,6 +3,7 @@ package chat.haydn.app
 import chat.haydn.shared.BetaConversation
 import chat.haydn.shared.BetaMessage
 import chat.haydn.shared.GifSearchItem
+import chat.haydn.shared.GifSearchResponse
 import chat.haydn.shared.HaydnAppState
 import org.junit.Assert.*
 import org.junit.Test
@@ -22,6 +23,16 @@ class GifUiTest {
             assertEquals("party", tab.requestTerm("party", emptyList()))
             assertEquals("party", tab.requestTerm("party", listOf(wave)))
         }
+    }
+
+    @Test fun pagesFollowUntilThereIsNothingNew() {
+        val party = wave.copy(id = "party", mediaUrl = "/party.gif")
+        val first = GifSearchResponse().with(GifSearchResponse(listOf(wave, wave), nextPos = "2"))
+        assertEquals(listOf(wave) to "2", first.items to first.nextPos)
+        val second = first.with(GifSearchResponse(listOf(wave, party), nextPos = "3"))
+        assertEquals(listOf(wave, party) to "3", second.items to second.nextPos)
+        assertNull(second.with(GifSearchResponse(listOf(party), nextPos = "4")).nextPos)
+        assertNull(first.with(GifSearchResponse(listOf(party), nextPos = "")).nextPos)
     }
 
     @Test fun favoriteMatchesControllerByEitherIdOrMediaUrl() {

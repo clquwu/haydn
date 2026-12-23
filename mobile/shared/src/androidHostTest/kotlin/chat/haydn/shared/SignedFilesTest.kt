@@ -138,6 +138,13 @@ class SignedFilesTest {
             assertNull(cache.get("p6"), "damaged")
             cache.put("p6", picture)
             assertContentEquals(picture, cache.get("p6"))
+            cache.put("p6", "another".toByteArray())
+            assertContentEquals(picture, cache.get("p6"))
+            cache.forget("p6")
+            cache.put("p6", "another".toByteArray())
+            assertContentEquals("another".toByteArray(), cache().get("p6"), "a broken one is replaced for good")
+            cache.forget("p6")
+            cache.put("p6", picture)
             cache.put("large", ByteArray(3_000))
             assertNull(cache.get("large"), "one file never takes a large part")
             // Android may delete some at any time. Then there is room again, and nothing else has to go.

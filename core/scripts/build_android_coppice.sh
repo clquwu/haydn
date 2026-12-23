@@ -73,7 +73,7 @@ for abi in "$@"; do
         done
     } >"$new/built-from"
     # First onto the same disk: a move that fails halfway must not cost the old ones.
-    ready="$(dirname "$out_jni_libs")/.jniLibs-new"
+    ready="$(dirname "$out_jni_libs")/.jniLibs-new-$abi-$$"
     rm -rf "$ready"
     mv "$new" "$ready"
     rm -rf "$out"

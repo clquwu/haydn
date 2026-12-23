@@ -83,9 +83,12 @@ class WakeWatch(private val ringMs: Long) {
         ringing.clear()
     }
 
-    /** All times are the phone's. Everything up to [upToDateAtMs] was read before it was locked. */
+    /**
+     * All times are the phone's. Everything up to [upToDateAtMs] was read before it was locked. [onCall] are the channels
+     * of the call it is on, which doesn't ring again.
+     */
     @Synchronized
-    fun take(answers: List<WakeAnswer>, upToDateAtMs: Long, askedAtMs: Long, nowMs: Long): WakeSignal {
+    fun take(answers: List<WakeAnswer>, upToDateAtMs: Long, askedAtMs: Long, nowMs: Long, onCall: Set<String> = emptySet()): WakeSignal {
         var message = false
         for (answer in answers) for (channel in answer.channels) {
             val now = answer.report.now
@@ -96,15 +99,17 @@ class WakeWatch(private val ringMs: Long) {
             val times = answer.report.channels[channel] ?: WakeTimes()
             if (times.message > before.messages) message = true
             before.messages = now
-            if (times.call > before.calls && times.call > times.callEnd && now - times.call < ringMs) {
+            if (channel !in onCall && times.call > before.calls && times.call > times.callEnd && now - times.call < ringMs) {
                 // It counts as new until it stops ringing.
                 ringing[channel] = nowMs + ringMs - (now - times.call)
                 before.ringing = times.call
                 declined -= channel
             } else {
+                // A server that missed the call, or only knows the end of an earlier one, says nothing about it.
+                val ended = times.callEnd > before.calls
+                if (ended) declined -= channel
+                if (ended || channel in onCall) ringing -= channel
                 before.calls = now
-                if (times.callEnd > 0 && times.callEnd >= times.call) declined -= channel
-                ringing -= channel
             }
         }
         for (answer in answers) for (channel in answer.channels) asked[channel] = askedAtMs

@@ -1,9 +1,18 @@
 package chat.haydn.shared
 
+import java.net.InetAddress
+import java.net.ServerSocket
+import kotlin.concurrent.thread
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertNull
+import kotlin.test.assertSame
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.test.currentTime
+import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.Json
 
 class TwoServersTest {
     private val own = listOf("https://a.example", "https://b.example/", "https://c.example")
@@ -33,6 +42,7 @@ class TwoServersTest {
     }
 }
 
+@OptIn(ExperimentalCoroutinesApi::class)
 class LeavingServersTest {
     private val chat = ConversationCryptoMeta(
         groupIdHex = "g", isOwner = true, ownerContactHex = "", ownerPublicKeyHex = "", peerAccountIdHex = "p",
@@ -54,6 +64,76 @@ class LeavingServersTest {
         assertEquals(emptyList(), again.mirrorsToStop)
         assertEquals(true, again.secondServerReady)
         assertEquals(listOf("https://b.example"), chat.movedTo("https://a.example", "https://c.example", "11").mirrorsToStop)
+    }
+
+    @Test
+    fun aServerWhoseAnswerGotLostStillHearsThatItIsOff() {
+        val one = chat.movedTo("https://a.example").copy(mirrorsToStop = emptyList())
+        val trying = one.movingTo("https://a.example", "https://b.example")
+        assertEquals(listOf("https://a.example", ""), listOf(trying.originOperatorUrl, trying.secondOperatorUrl), "not before both took it")
+        assertEquals(listOf("https://a.example", "https://b.example"), trying.mirrorsToStop)
+        val restarted = Json.decodeFromString<PersistedBetaBundle>(Json.encodeToString(PersistedBetaBundle(conversationMeta = mapOf("g" to trying))))
+        assertEquals(trying, restarted.conversationMeta["g"])
+        assertEquals(emptyList(), trying.movedTo("https://a.example", "https://b.example", "11").mirrorsToStop)
+        assertEquals(listOf("https://b.example"), trying.movedTo("https://a.example", "https://c.example", "11").mirrorsToStop)
+        // Two that belong together already must not only be told to stop.
+        assertEquals(false, chat.movingTo("https://a.example", "https://b.example").secondServerReady)
+    }
+
+    /** Answers every request with [code]. */
+    private fun serving(code: Int): ServerSocket {
+        val server = ServerSocket(0, 5, InetAddress.getByName("127.0.0.1"))
+        thread(isDaemon = true) {
+            runCatching {
+                while (true) server.accept().use { socket ->
+                    val input = socket.getInputStream()
+                    val head = StringBuilder()
+                    while (!head.endsWith("\r\n\r\n")) head.append(input.read().toChar())
+                    input.readNBytes(Regex("(?i)content-length: (\\d+)").find(head)?.groupValues?.get(1)?.toInt() ?: 0)
+                    socket.getOutputStream().run {
+                        write("HTTP/1.1 $code X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
+                        flush()
+                    }
+                }
+            }
+        }
+        return server
+    }
+
+    @Test
+    fun aRestoredServerThatForgotTheChatIsNoticedWhicheverItIs() {
+        fun asked(first: Int, second: Int): String = serving(first).use { a ->
+            serving(second).use { b ->
+                val (aUrl, bUrl) = listOf(a, b).map { "http://127.0.0.1:${it.localPort}" }
+                var heard = ""
+                runCatching {
+                    HttpRelayClient(listOf(aUrl, bUrl), autoTwoHopOhttp = false)
+                        .exchangeDeliveryBlocking(byteArrayOf(1), aUrl, bUrl, onLostChat = { heard += "lost" }, onRefused = { heard += "refused" })
+                }
+                heard
+            }
+        }
+        assertEquals("lost", asked(400, 200))
+        assertEquals("lost", asked(500, 400))
+        assertEquals("refused", asked(400, 400))
+        assertEquals("", asked(500, 500))
+        assertEquals("", asked(200, 400), "the second one isn't asked")
+    }
+
+    @Test
+    fun theServersOfAllChatsAreOnlyLookedForAfterAChange() {
+        val bundle = PersistedBetaBundle(conversationMeta = mapOf("g" to chat))
+        assertSame(bundle.chatServers(), bundle.chatServers())
+        val moved = bundle.copy(conversationMeta = mapOf("g" to chat.copy(secondOperatorUrl = "https://c.example")))
+        assertEquals(setOf("https://a.example", "https://c.example"), moved.chatServers())
+    }
+
+    @Test
+    fun serversThatDoNotAnswerDoNotAddUp() = runTest {
+        val servers = (1..20).toList()
+        assertEquals(false, servers.anyAtOnce { delay(12_000); false })
+        assertEquals(12_000, currentTime)
+        assertEquals(true, servers.anyAtOnce { it == 20 })
     }
 
     @Test

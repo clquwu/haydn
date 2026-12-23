@@ -22,6 +22,9 @@ import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import chat.haydn.ui.haydn.ReplyQuote
+import chat.haydn.ui.haydn.receiptIcon
+import chat.haydn.ui.model.DeliveryState
+import chat.haydn.ui.model.label
 import kotlinx.coroutines.delay
 
 @Composable
@@ -34,6 +37,10 @@ internal fun SpaceMessageBody(message: SpaceMessage, actions: ChannelActions?) {
     }
     message.replyPreview?.let { ReplyQuote(it, compact = true) }
     Text(message.body, style = type.bodyLarge)
+    message.delivery?.takeIf { it.receiptIcon == null }?.let { delivery ->
+        val late by produceState(delivery != DeliveryState.Sending, message.id, delivery) { delay(1_000); value = true }
+        if (late) Text(delivery.label(), style = type.labelMedium, color = if (delivery == DeliveryState.Failed) c.error else c.onSurfaceVariant)
+    }
     if (message.waiting) {
         val problem = message.problem
         // Most are there before anybody could read this.

@@ -37,6 +37,7 @@ arguments=$(unzip -p "$3" arguments)
 of() { echo "$arguments" | sed "s/.*-Phaydn\.$1=\([^ ]*\).*/\1/"; }
 echo "package: name='chat.haydn.app' versionCode='$(cat "$WORK/other-code" 2>/dev/null || of versionCode)' versionName='$(of version)' platformBuildVersionName='16'"
 echo "sdkVersion:'28'"
+case $arguments in *"-Phaydn.updater=true"*) echo "uses-permission: name='android.permission.REQUEST_INSTALL_PACKAGES'" ;; esac
 [ ! -e "$WORK/debuggable" ] || echo application-debuggable
 S
 cat > "$work/bin/git" <<'S'
@@ -78,7 +79,7 @@ for key in key anna ben cleo; do
   openssl pkey -in "$work/$key" -pubout -out "$work/$key.pub"
 done
 list_of() { # address, who signs it
-  printf '{"version":1,"made_at_ms":1,"servers":[{"address":"%s"}]}' "$1" > "$work/list"
+  printf '{"version":%s,"made_at_ms":1,"servers":[{"address":"%s"}]}' "${list_number:-1}" "$1" > "$work/list"
   signatures=''
   shift
   for key; do
@@ -176,7 +177,14 @@ list_of https://fi.example anna
 refused "with one signature" "Only 1 of 3"
 list_of http://fi.example anna ben
 refused "with a server without encryption" "Not with https"
+list_of https://de.example anna ben
+refused "with another list of the same number" "has number 1, and the one of the last release has 1"
+list_number=2 list_of https://de.example anna ben
+cp "$work/out/servers.json" "$work/published-list"
+cp "$work/servers.json" "$work/out/servers.json"
 list_of https://fi.example anna ben
+refused "with an older list" "has number 1, and the one of the last release has 2"
+cp "$work/published-list" "$work/out/servers.json"
 for what in other-signer:KEYSTORE debuggable:"test build"; do
   echo theirs > "$work/${what%%:*}"
   ! release || fail "released with $what"

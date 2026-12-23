@@ -265,20 +265,6 @@ internal suspend fun AndroidHaydnBetaController.registerHandle(relay: HttpRelayC
     return relay.registerExactHandle(handle, body, proofSigner("PUT", "/v1/handles/$handle", body))
 }
 
-/**
- * For accounts whose recovery directory predates [RecoveryDirectoryPayload.usernameKeyPrivHex]: the
- * restored phone cannot open requests sent to its username, so publish a new key. If that fails,
- * forget it so the next sync retries.
- */
-internal suspend fun AndroidHaydnBetaController.republishRestoredHandle(relay: HttpRelayClient, handle: String) {
-    try {
-        registerHandle(relay, handle, bundle.appState.meName)
-    } catch (error: Throwable) {
-        commitBundle(bundle.copy(sealedIntroPrivHex = "", sealedIntroPubHex = ""))
-        if (error is kotlinx.coroutines.CancellationException) throw error
-    }
-}
-
 /** Nobody can send a request to a username whose key was signed by a phone that isn't this one any more, or long ago. */
 internal fun AndroidHaydnBetaController.needsNewProof(published: ExactHandleLookup): Boolean =
     published.sealedIntroPubkeyHex.lowercase() != bundle.sealedIntroPubHex || usernameProofEnds(

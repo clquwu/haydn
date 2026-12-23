@@ -47,6 +47,17 @@ class ChatUiStateTest {
     }
 
     @Test
+    fun aSearchThatCouldNotReadEverythingSaysSo() = runBlocking {
+        val search = MessageSearchState()
+        suspend fun load(page: MessageSearchPage) = search.load("dinner") { _, _ -> page }.let { search.status(nothingElse = true) }
+        assertEquals("No matching messages yet.", load(MessageSearchPage(nextResumeCursors = mapOf("a" to 32L), incomplete = true)))
+        assertEquals("Nothing found, but some older messages couldn’t be read.", load(MessageSearchPage()))
+        assertEquals("Some older messages couldn’t be read.", load(MessageSearchPage(listOf(MessageSearchHit("a", "Amara", "1", "Dinner?", "09:41")))))
+        search.result = MessageSearchPage()
+        assertEquals("No matching chats or messages on this phone.", load(MessageSearchPage()))
+    }
+
+    @Test
     fun searchResultsDisappearWithTheirMessage() {
         val stays = MessageSearchHit("a", "Amara", "1", "Dinner?", "09:41")
         val page = MessageSearchPage(listOf(stays, stays.copy(messageId = "2", expiresAtMs = 10)), mapOf("a" to 32L))

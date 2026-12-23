@@ -111,6 +111,7 @@ import chat.haydn.shared.UncertainAdmissionException
 import chat.haydn.shared.VoiceDraftState
 import chat.haydn.shared.attachmentDisplayName
 import chat.haydn.shared.UsernameTakenException
+import chat.haydn.shared.securityCode
 import chat.haydn.ui.haydn.HaydnContactDevicesScreen
 import chat.haydn.ui.haydn.HaydnInboxScreen
 import chat.haydn.ui.haydn.HaydnRecoveryScreen
@@ -1011,7 +1012,12 @@ private fun HaydnBetaApp(
     }
 
     fun onAttachmentPicked(uri: Uri?, threadId: String?, scope: CoroutineScope) {
-        val targetId = pendingAttachmentConvoId ?: return
+        val targetId = pendingAttachmentConvoId
+        if (targetId == null) {
+            // Turning the phone while the system's picker is open starts this screen again.
+            if (uri != null) Toast.makeText(context, "That didn’t work. Choose the file again.", Toast.LENGTH_LONG).show()
+            return
+        }
         if (uri != null && session.requiresUnlock(controller.state.value)) {
             // The lock screen takes over in a moment, and nothing of an open chat outlives it.
             dismissAttachmentSheet()
@@ -1067,29 +1073,46 @@ private fun HaydnBetaApp(
         }
     }
 
+    /** Goes on when the phone is turned. Takes over the bytes of [file]. */
+    fun sendInBackground(file: PendingAttachmentConfirm) {
+        attachmentSendBusy = true
+        // Enter the cleanup block before leaving the app can cancel it.
+        activity.drafts.viewModelScope.launch(start = CoroutineStart.UNDISPATCHED) {
+            try {
+                controller.sendFileAndCheck(file.conversationId, file.fileName, file.mimeType, file.bytes)
+                    ?.let { Toast.makeText(context.applicationContext, it, Toast.LENGTH_LONG).show() }
+            } finally {
+                file.bytes.fill(0)
+                clearAttachment()
+                attachmentSendBusy = false
+            }
+        }
+    }
+
     suspend fun receiveKeyboardGif(targetId: String, uri: Uri) {
         if (attachmentSendBusy || pendingAttachmentConfirm != null || pendingAttachmentConvoId != null ||
             screen != BetaScreen.Thread || state.activeConversation?.id != targetId
         ) return
         attachmentSendBusy = true
         var loaded: PendingAttachmentConfirm? = null
+        var sending = false
         try {
             withContext(Dispatchers.IO) {
                 loaded = loadAttachment(context, uri, targetId, "", keyboardGif = true)
             }
             if (screen != BetaScreen.Thread || state.activeConversation?.id != targetId) return
-            val gif = requireNotNull(loaded)
-            controller.sendFileAndCheck(targetId, gif.fileName, "image/gif", gif.bytes)?.let {
-                Toast.makeText(context, it, Toast.LENGTH_LONG).show()
-            }
+            sending = true
+            sendInBackground(requireNotNull(loaded))
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Exception) {
             val message = (error as? AttachmentReadError)?.userMessage ?: "Couldn’t read that GIF."
             Toast.makeText(context, message, Toast.LENGTH_LONG).show()
         } finally {
-            loaded?.bytes?.fill(0)
-            attachmentSendBusy = false
+            if (!sending) {
+                loaded?.bytes?.fill(0)
+                attachmentSendBusy = false
+            }
         }
     }
 
@@ -1097,18 +1120,7 @@ private fun HaydnBetaApp(
         if (attachmentSendBusy || pendingAttachmentConfirm !== pending ||
             screen != BetaScreen.Thread || state.activeConversation?.id != pending.conversationId
         ) return
-        attachmentSendBusy = true
-        // Goes on when the phone is turned. Enter the cleanup block before leaving the app can cancel it.
-        activity.drafts.viewModelScope.launch(start = CoroutineStart.UNDISPATCHED) {
-            try {
-                controller.sendFileAndCheck(
-                    pending.conversationId, pending.fileName, pending.mimeType, pending.bytes,
-                )?.let { Toast.makeText(context.applicationContext, it, Toast.LENGTH_LONG).show() }
-            } finally {
-                clearAttachment()
-                attachmentSendBusy = false
-            }
-        }
+        sendInBackground(pending)
     }
 
     // Schedule periodic WorkManager background catch-up once onboarded, request POST_NOTIFICATIONS on Android 13+,
@@ -1503,6 +1515,7 @@ private fun HaydnBetaApp(
                                         )
                                     },
                                     nextResumeCursors = if (page.truncated) page.nextResumeCursors else emptyMap(),
+                                    incomplete = page.incomplete,
                                 )
                             },
                             onOpenMessageHit = ::openChat,
@@ -1554,6 +1567,10 @@ private fun HaydnBetaApp(
                                     onNewChat = {
                                         showChatInfo = false
                                         inviteSheet = InviteTab.Invite
+                                    },
+                                    securityCode = activeThreadConvo.securityCode(state.meAccountIdHex),
+                                    onCodeChecked = {
+                                        scope.launch { saveOrSay(context) { controller.markContactVerified(activeThreadConvo.id) } }
                                     },
                                     disappearingSeconds = activeThreadConvo.disappearingSeconds,
                                     onSetDisappearing = if (readOnly) null else { seconds ->
@@ -1957,7 +1974,7 @@ private fun HaydnBetaApp(
 
         if (showGifPicker && attachmentThreadId != null && pendingAttachmentConvoId == attachmentThreadId) {
             GifPickerSheet(
-                controller, attachmentThreadId, favoriteGifs = state.favoriteGifs,
+                controller, attachmentThreadId, favoriteGifs = state.favoriteGifs, sendScope = activity.drafts.viewModelScope,
                 onPickLocal = { launchPicker { filePickerLauncher.launch("image/gif") } },
                 onDismiss = ::dismissAttachmentSheet,
             )

@@ -2,6 +2,8 @@ package chat.haydn.shared
 
 import java.net.InetAddress
 import java.net.ServerSocket
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
@@ -11,7 +13,7 @@ import kotlinx.coroutines.runBlocking
 
 class DamagedCopyTest {
     /** Answers everything with [body]. */
-    private fun serve(body: ByteArray): ServerSocket {
+    private fun serve(body: ByteArray, code: () -> Int = { 200 }): ServerSocket {
         val server = ServerSocket(0, 5, InetAddress.getByName("127.0.0.1"))
         thread(isDaemon = true) {
             runCatching {
@@ -20,7 +22,7 @@ class DamagedCopyTest {
                     val head = StringBuilder()
                     while (!head.endsWith("\r\n\r\n")) head.append(input.read().toChar())
                     socket.getOutputStream().run {
-                        write("HTTP/1.1 200 OK\r\nContent-Length: ${body.size}\r\nConnection: close\r\n\r\n".toByteArray() + body)
+                        write("HTTP/1.1 ${code()} OK\r\nContent-Length: ${body.size}\r\nConnection: close\r\n\r\n".toByteArray() + body)
                         flush()
                     }
                 }
@@ -46,6 +48,21 @@ class DamagedCopyTest {
                 assertEquals(listOf(goodUrl), found)
                 assertEquals(listOf(badUrl), failed)
                 assertNull(fetch(badUrl))
+            }
+        }
+    }
+
+    @Test
+    fun allServersAreAskedForARecordAtTheSameTime() {
+        val both = CountDownLatch(2)
+        // Each of them only answers once the other was asked too.
+        val together = { both.countDown(); if (both.await(5, TimeUnit.SECONDS)) 200 else 500 }
+        val record = """{"revision":1}""".toByteArray()
+        serve(record, together).use { one ->
+            serve(record, together).use { two ->
+                val relay = HttpRelayClient(listOf(one, two).map { "http://127.0.0.1:${it.localPort}" }, autoTwoHopOhttp = false)
+                runBlocking { relay.fetchAccountStatementsFromChecked("ab".repeat(32), 2, { _, _ -> "digest" }, true, 1, "digest", false) }
+                assertEquals(0, both.count)
             }
         }
     }

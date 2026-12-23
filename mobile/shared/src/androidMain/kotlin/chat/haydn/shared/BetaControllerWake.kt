@@ -2,9 +2,7 @@ package chat.haydn.shared
 
 import java.io.IOException
 import java.security.MessageDigest
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Mutex
 
 /** Where to look for wake-ups, by relay. Read while the phone is unlocked and kept in memory only. */
 typealias WakeChannels = Map<String, List<String>>
@@ -47,17 +45,24 @@ suspend fun AndroidHaydnBetaController.wakeChannels(): WakeChannels = serialized
         .groupBy({ it.originOperatorUrl }, { wakeChannel(it.groupIdHex, me) })
 }
 
-/** Asks one relay what happened on [channels]. Needs no key, so it also works while the phone is locked. */
+/**
+ * Asks one relay what happened on [channels], and ends a call that the other phone ended according to the answer. Needs no
+ * key, so it also works while the phone is locked.
+ */
 suspend fun AndroidHaydnBetaController.checkWake(relayUrl: String, channels: List<String>): List<WakeAnswer> {
     val relay = relayClient()
     suspend fun ask(server: String, those: List<String>) = those.chunked(WakeWatch.MOST_CHANNELS).map { WakeAnswer(server, it, relay.checkWake(it, server)) }
-    return try {
+    val call = activeCall.value
+    val callAgeMs = call.began?.elapsedNow()?.inWholeMilliseconds
+    val answers = try {
         ask(relayUrl, channels)
     } catch (e: IOException) {
         val seconds = channels.mapNotNull { channel -> secondWakeServers[channel]?.let { it to channel } }.groupBy({ it.first }, { it.second })
         if (seconds.isEmpty()) throw e
         seconds.flatMap { (second, those) -> ask(second, those) }
     }
+    if (callAgeMs != null) endIfOtherHungUp(call, callAgeMs, answers)
+    return answers
 }
 
 /**
@@ -71,19 +76,31 @@ suspend fun AndroidHaydnBetaController.awaitWake(relayUrl: String, channels: Lis
     checkWake(relayUrl, channels)
 }
 
-/** Compares with what each server said when the call was new, because servers have their own clocks. */
-internal class HangUpWatch {
-    /** One question at a time. */
-    val asking = Mutex()
-    private var call = ""
-    private val endsBefore = HashMap<String, Long>()
+/** The end of an earlier call can reach a server just after the next one began. */
+private const val EARLIER_END_MS = 2_000L
+/** This phone hears of a call a little later than the server. */
+private const val HEARD_LATER_MS = 5_000L
 
-    fun hungUp(callIdHex: String, channel: String, answers: List<WakeAnswer>): Boolean {
-        if (callIdHex != call) endsBefore.clear()
-        call = callIdHex
-        return answers.any {
-            val lastEnd = it.report.channels[channel]?.callEnd ?: 0L
-            lastEnd > endsBefore.getOrPut(it.server) { lastEnd }
+/**
+ * Whether the other phone ended the call that began [callAgeMs] before the question. Counted on each server's own clock.
+ * While this one is [ringing], the server also knows when the other phone called, so even a very short call counts.
+ */
+internal fun hungUp(answers: List<WakeAnswer>, channel: String, callAgeMs: Long, ringing: Boolean = false): Boolean = answers.any {
+    val news = it.report.channels[channel] ?: return@any false
+    val began = it.report.now - callAgeMs
+    news.callEnd > began + EARLIER_END_MS || (ringing && news.call > began - HEARD_LATER_MS && news.callEnd > news.call)
+}
+
+private fun ActiveCallState.canBeHungUp() = !isGroupCall && phase != CallPhase.IDLE && phase != CallPhase.ENDED
+
+private fun AndroidHaydnBetaController.endIfOtherHungUp(call: ActiveCallState, callAgeMs: Long, answers: List<WakeAnswer>) {
+    if (!call.canBeHungUp() || !hungUp(answers, wakeChannel(call.conversationId, bundle.appState.meAccountIdHex), callAgeMs, ringing = call.phase == CallPhase.INCOMING_RINGING)) return
+    controllerScope.launch {
+        runCatching {
+            serializedTx {
+                val ended = endCallFromPeer(EventKind.CallEnd(call.callIdHex, "hangup"))
+                if (ended?.phase == CallPhase.INCOMING_RINGING) noteMissedCall(ended)
+            }
         }
     }
 }
@@ -92,22 +109,14 @@ internal class HangUpWatch {
  * Ends a call when the other phone hung up. A locked phone can neither send nor read that as a message, but the wake
  * channel needs no key. Not for groups, where the call goes on when one person leaves.
  */
-fun AndroidHaydnBetaController.checkIfOtherHungUp() {
+internal fun AndroidHaydnBetaController.checkIfOtherHungUp() {
     val call = activeCall.value
-    if (call.isGroupCall || call.phase == CallPhase.IDLE || call.phase == CallPhase.ENDED || !hangUps.asking.tryLock()) return
+    if (!call.canBeHungUp() || !askingIfHungUp.tryLock()) return
     controllerScope.launch {
-        try {
-            val meta = bundle.conversationMeta[call.conversationId] ?: return@launch
-            val channel = wakeChannel(meta.groupIdHex, bundle.appState.meAccountIdHex)
-            if (!hangUps.hungUp(call.callIdHex, channel, checkWake(meta.originOperatorUrl, listOf(channel)))) return@launch
-            serializedTx {
-                val ended = endCallFromPeer(EventKind.CallEnd(call.callIdHex, "hangup"))
-                if (ended?.phase == CallPhase.INCOMING_RINGING) noteMissedCall(ended)
-            }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Exception) {
-            // Asked again in a moment.
+        // Without an answer it is asked again in a moment.
+        runCatching {
+            val meta = bundle.conversationMeta[call.conversationId] ?: return@runCatching
+            checkWake(meta.originOperatorUrl, listOf(wakeChannel(meta.groupIdHex, bundle.appState.meAccountIdHex)))
         }
-    }.invokeOnCompletion { hangUps.asking.unlock() }
+    }.invokeOnCompletion { askingIfHungUp.unlock() }
 }

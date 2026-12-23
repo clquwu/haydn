@@ -283,9 +283,12 @@ internal class ShownChats {
     }
 }
 
-/** For a search. Null when it can't be read now. After a second try it counts as damaged, so that the rest stays within reach. */
-internal fun AndroidHaydnBetaController.historyPage(conversationId: String, file: String): List<BetaMessage>? =
-    stateStore.readHistoryPage(conversationId, file) ?: if (unreadHistoryPages.add(file)) null else emptyList()
+/**
+ * For a search. Null when [file] can't be read now. After a second try it counts as damaged, so that the rest stays within
+ * reach. It stays in [unread] until it can be read.
+ */
+internal fun readOrSkip(file: String, unread: MutableSet<String>, read: (file: String) -> List<BetaMessage>?): List<BetaMessage>? =
+    read(file)?.also { unread -= file } ?: if (unread.add(file)) null else emptyList()
 
 /** The pages a search reads next: the first one after [at], and any others that end at the same time. */
 internal fun List<HistoryPage>.nextAfter(at: Long): List<HistoryPage> {
@@ -293,8 +296,8 @@ internal fun List<HistoryPage>.nextAfter(at: Long): List<HistoryPage> {
     return filter { it.newestAtMs == next }
 }
 
-/** Some older messages, and where the next ones begin. [messages] is null when they weren't read. */
-internal class SearchStep(val messages: List<BetaMessage>?, val next: Long)
+/** Some older messages, and where the next ones begin. [messages] is null when they weren't read, and [incomplete] if some are damaged. */
+internal class SearchStep(val messages: List<BetaMessage>?, val next: Long, val incomplete: Boolean = false)
 
 /**
  * Reads the older messages of a chat one [step] at a time. Each step takes the lock on its own, so nothing has to wait for a
@@ -326,13 +329,15 @@ internal class LoadedPage(val file: String, val messages: List<BetaMessage>)
 internal fun List<HistoryPage>.loadNext(loaded: Set<String>, read: (file: String) -> List<BetaMessage>?): LoadedPage? =
     asReversed().asSequence().filter { it.file !in loaded }.firstNotNullOfOrNull { page -> read(page.file)?.let { LoadedPage(page.file, it) } }
 
+/** These messages and those of older [pages], the newest page first. Messages with the same time stay in the order of their page. */
+internal fun List<BetaMessage>.withOlder(pages: List<List<BetaMessage>>): List<BetaMessage> =
+    (pages.asReversed().flatten() + this).distinctBy { it.eventIdHex }.sortedBy { it.createdAtMs }
+
 /** Loads the next older page into the open thread. True if there was one. */
 internal fun AndroidHaydnBetaController.loadHistoryPage(conversationId: String): Boolean {
     val next = bundle.localHistory[conversationId]?.pages.orEmpty()
         .loadNext(loadedHistoryPages) { stateStore.readHistoryPage(conversationId, it) } ?: return false
     loadedHistoryPages += next.file
-    hydratedOlderMessages[conversationId] = (next.messages + hydratedOlderMessages[conversationId].orEmpty())
-        .distinctBy { it.eventIdHex }
-        .sortedBy { it.createdAtMs }
+    hydratedOlderMessages[conversationId] = hydratedOlderMessages[conversationId].orEmpty().withOlder(listOf(next.messages))
     return true
 }

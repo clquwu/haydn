@@ -131,7 +131,9 @@ internal class MirrorRefusedException(code: Int) : IOException("This server does
 private suspend fun AndroidHaydnBetaController.keepOnTwo(meta: ConversationCryptoMeta, wanted: ChatPair) {
     val group = meta.groupIdHex
     val same = wanted.first == clean(meta.originOperatorUrl) && wanted.second == meta.secondOperatorUrl
-    // Saved first, so a second try uses the same key. A new pair gets a new one.
+    // Should the answer of a server get lost, this phone still knows that it has to be told to stop.
+    saveServers(group) { it.movingTo(wanted.first, wanted.second) }
+    // A pair that stays together keeps its key.
     val key = meta.mirrorKeyHex.takeIf { same && it.isNotEmpty() } ?: PlatformCrypto.randomBytes(32).toHexLower()
     val members = listOf(meta.peerAccountIdHex)
     try {
@@ -144,11 +146,17 @@ private suspend fun AndroidHaydnBetaController.keepOnTwo(meta: ConversationCrypt
         refusedSecondServers.compute(group) { _, before -> before.orEmpty() + wanted.second }
         throw e
     }
-    // After a restore the first server may have forgotten the chat.
+    // After a restore a server may have forgotten the chat.
     if (group in chatsLostByServer) registerOnServer(meta, wanted.first)
     setMirror(wanted.first, group, peer = wanted.second, key = key, members = members)
     tellAboutServers(group) { it.movedTo(wanted.first, wanted.second, key) }
 }
+
+/** Before the servers hear about it. [movedTo] says that all is done. Until then it isn't, or all of them have to stop again. */
+internal fun ConversationCryptoMeta.movingTo(first: String, second: String) = copy(
+    secondServerReady = false,
+    mirrorsToStop = (mirrorsToStop + first + second).distinct(),
+)
 
 /** The servers this chat leaves, and the one that no longer has a second beside it, still have to be told. */
 internal fun ConversationCryptoMeta.movedTo(first: String, second: String = "", key: String = "") = copy(
@@ -185,7 +193,8 @@ private suspend fun AndroidHaydnBetaController.stopMirrors(group: String) {
 
 private fun AndroidHaydnBetaController.saveServers(group: String, change: (ConversationCryptoMeta) -> ConversationCryptoMeta) {
     val meta = bundle.conversationMeta[group] ?: return
-    commitBundle(bundle.copy(conversationMeta = bundle.conversationMeta + (group to change(meta))))
+    val next = change(meta)
+    if (next != meta) commitBundle(bundle.copy(conversationMeta = bundle.conversationMeta + (group to next)))
 }
 
 /** Saves the [move] in one step with the message about it, which goes out next, by way of the new servers. */

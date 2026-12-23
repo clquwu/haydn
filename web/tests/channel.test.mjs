@@ -114,6 +114,24 @@ test('the phone’s clock counts, and a goodbye counts at any time', async () =>
   assert.ok(Math.abs(channel.now() - Date.now() - 300_000) < 1_000);
 });
 
+test('an update that waited does not turn the phone’s clock back', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 });
+  globalThis.fetch = async () => new Response(null, { status: 201 });
+  const channel = new PhoneChannel(await newLink(), {});
+  const ahead = () => channel.now() - Date.now();
+  await channel.hello();
+  channel.hearTime(1_300_000);
+  assert.equal(ahead(), 300_000);
+  t.mock.timers.tick(60_000);
+  channel.hearTime(1_310_000); // Written 50 seconds ago.
+  assert.equal(ahead(), 300_000);
+  // Here the phone's clock really was set back by five minutes.
+  await channel.hello();
+  t.mock.timers.tick(2_000);
+  channel.hearTime(1_061_000);
+  assert.equal(ahead(), 1_000);
+});
+
 test('a phone that never answers is reported soon, even if the server works', async (t) => {
   t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 });
   const reports = [];

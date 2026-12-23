@@ -560,7 +560,7 @@ class MessageBackupTest {
     private fun Phone.hide(id: String) {
         val at = bundle.appState.conversations.flatMap { it.messages }.first { it.eventIdHex == id }.createdAtMs
         change(id) { it.copy(hiddenLocally = true) }
-        commitBundle(bundle.copy(hiddenInBackup = mapOf(backupId("c", id) to at)))
+        commitBundle(bundle.copy(hiddenInBackup = mapOf(backupId("c", id) to hiddenFrom(at))))
     }
 
     @Test
@@ -643,6 +643,100 @@ class MessageBackupTest {
         assertEquals(setOf("two", "three"), restorable(b))
     }
 
+    /** The other server has the restored list, or a newer one with the same message in another chunk. */
+    @Test
+    fun whatIsHiddenAfterARestoreDoesNotComeBackFromAServerThatWasAway() {
+        for (newerOnB in listOf(false, true)) {
+            servers.values.forEach { it.up = true; it.list = null; it.chunks.clear() }
+            val old = phone(A, B)
+            old.write(message("hidden", at = 1), message("reply", at = 2).copy(replyToEventIdHex = "hidden", replyPreviewText = "hidden"))
+            old.sync()
+            if (newerOnB) {
+                a.up = false
+                old.write(message("only on B", at = 3))
+                old.sync()
+                a.up = true
+            }
+            b.up = false
+            val new = restored(A, B)
+            new.hide("hidden")
+            new.sync()
+            assertTrue(new.bundle.hiddenInBackup.isEmpty())
+            assertEquals(setOf("reply"), restorable(a))
+
+            b.up = true
+            new.memory = BackupMemory()
+            repeat(2) { new.sync() }
+            val all = setOf("reply") + if (newerOnB) setOf("only on B") else emptySet()
+            for (server in listOf(a, b)) {
+                assertEquals(all, restorable(server), "$newerOnB")
+                assertTrue(restorableMessages(server).all { it.replyPreviewText == null })
+            }
+            assertEquals(all, restored(A, B).bundle.appState.conversations.single().messages.map { it.eventIdHex }.toSet())
+            assertTrue(new.bundle.hiddenWhileUnchecked.isEmpty(), "every server was looked at")
+        }
+    }
+
+    /** The phone that hid it is lost before the other server is back. */
+    @Test
+    fun whatWasHiddenBetweenTwoRestoresDoesNotComeBack() {
+        val old = phone(A, B)
+        old.write(message("hidden", at = 1), message("two", at = 2))
+        old.sync()
+        b.up = false
+        val second = restored(A, B)
+        second.hide("hidden")
+        second.sync()
+        b.up = true
+        val third = restored(A, B)
+        repeat(2) { third.sync() }
+        assertEquals(setOf("two"), restorable(a))
+        assertEquals(setOf("two"), restorable(b))
+    }
+
+    private fun setting(on: Boolean, atMs: Long) = RecoveryDirectoryPayload(revision = 1, updatedAtMs = atMs, messageBackupEnabled = on)
+
+    /** The app was closed before anything was restored, and A only knows that the backup was off once. */
+    @Test
+    fun anOlderSettingDoesNotDeleteTheBackup() {
+        val now = PlatformCrypto.nowEpochMillis()
+        val off = setting(on = false, atMs = now - 60_000L)
+        val on = setting(on = true, atMs = now - 30_000L)
+        // The last one is for a server whose contact list can't be read yet.
+        for (found in listOf(listOf(off, on), listOf(on, off), listOf(off))) {
+            servers.values.forEach { it.list = null; it.chunks.clear() }
+            val old = phone(B)
+            old.write(message("one"))
+            old.sync()
+
+            val new = phone(A, B)
+            new.commitBundle(new.bundle.withNothingRestoredYet())
+            found.forEach { new.commitBundle(new.bundle.withDirectory(it, late = true, now)) }
+            repeat(2) { new.sync() }
+            assertTrue(new.bundle.appState.messageBackupEnabled)
+            assertEquals(listOf("one"), new.bundle.appState.conversations.single().messages.map { it.eventIdHex })
+            assertEquals(setOf("one"), restorable(a))
+            assertEquals(setOf("one"), restorable(b))
+        }
+    }
+
+    @Test
+    fun aBackupThatIsReallyOffIsDeletedAfterARestore() {
+        val old = phone(A, B)
+        old.write(message("one"))
+        old.sync()
+        val later = PlatformCrypto.nowEpochMillis() + 60_000L
+        val new = phone(A, B)
+        new.commitBundle(new.bundle.withNothingRestoredYet().withDirectory(setting(on = false, atMs = later), late = true, later))
+        new.sync()
+        assertFalse(new.bundle.appState.messageBackupEnabled)
+        assertTrue(servers.values.all { it.list == null } && new.bundle.backupCopies.isEmpty())
+
+        // What the user chose here counts more than any list.
+        val chosen = new.bundle.copy(backupSettingAtMs = CHOSEN_HERE)
+        assertFalse(chosen.withDirectory(setting(on = true, atMs = later + 1), late = true, later).appState.messageBackupEnabled)
+    }
+
     /** The server deletes the chunks after a year without use, but keeps the list. */
     @Test
     fun aPhoneThatWasAwayForAYearBacksUpAgain() {
@@ -716,6 +810,26 @@ class MessageBackupTest {
             assertTrue(kept.none { it.eventIdHex == "secret" } && phone.bundle.hiddenInBackup.isEmpty())
             assertTrue(a.uploads - before <= 3, "the other chunks stay as they are: ${a.uploads - before}")
         }
+    }
+
+    /** Its sender's clock is ahead, so the message seems newer than the answer to it. */
+    @Test
+    fun aHiddenMessageIsNotQuotedInAnEarlierChunkEither() {
+        val phone = phone(A)
+        val at = 1_000_000_000L
+        phone.write(message("reply", at = at - 5 * 60_000L).copy(replyToEventIdHex = "secret", replyPreviewText = "secret"), big("m1", at - 4 * 60_000L))
+        phone.sync()
+        phone.write(big("m2", at - 1), message("secret", at = at))
+        phone.sync()
+        phone.write(big("m3", at + 1))
+        phone.sync()
+        val replyIn = { restorableMessages(a).single { it.eventIdHex == "reply" }.replyPreviewText }
+        assertEquals("secret", replyIn())
+        phone.hide("secret")
+        phone.memory = BackupMemory()
+        phone.sync()
+        assertNull(replyIn())
+        assertTrue("secret" !in restorable(a))
     }
 
     @Test
@@ -804,6 +918,56 @@ class MessageBackupTest {
     }
 
     /** Messages and calls wait for the lock, and what they change in between counts. */
+    @Test
+    fun missingMessagesAreFetchedAFewAtATime() {
+        val old = phone(A)
+        repeat(20) { old.write(big("m$it", it + 1L)) }
+        old.sync()
+        val refs = old.bundle.archivedChunkRefs
+        assertTrue(refs.size > 16)
+        // The first ones can't be read, and must not keep the others from being asked for.
+        a.broken += refs.take(8).map { it.objectIdHex }
+        val new = phone(A)
+        new.commitBundle(
+            new.bundle.copy(
+                archivedChunkRefs = refs, archiveManifestRevision = old.bundle.archiveManifestRevision,
+                missingBackupChunks = refs.associate { it.objectIdHex to PlatformCrypto.nowEpochMillis() },
+            ),
+        )
+        new.waits = true
+        new.check(now = false)
+        assertTrue(new.memory.restoreAsked.size == 1, "somebody waits, so one is enough")
+        new.waits = false
+        new.check(now = false)
+        assertEquals(9, new.memory.restoreAsked.size)
+        repeat(3) { new.check(now = false) }
+        assertEquals(refs.take(8).map { it.objectIdHex }.toSet(), new.bundle.missingBackupChunks.keys)
+        a.broken.clear()
+        new.sync()
+        assertTrue(new.bundle.missingBackupChunks.isEmpty())
+    }
+
+    /** The search for a hidden message packs chunks again, and what is missing here would then be under another name. */
+    @Test
+    fun missingMessagesArriveBeforeTheirChunkIsPackedAgain() {
+        val old = phone(A)
+        repeat(20) { n -> old.write(big("m$n", n + 1L).copy(replyToEventIdHex = "hidden", replyPreviewText = "hidden")) }
+        old.sync()
+        val refs = old.bundle.archivedChunkRefs
+        val new = phone(A)
+        new.commitBundle(
+            new.bundle.copy(
+                archivedChunkRefs = refs, archiveManifestRevision = old.bundle.archiveManifestRevision,
+                missingBackupChunks = refs.associate { it.objectIdHex to PlatformCrypto.nowEpochMillis() },
+                hiddenInBackup = mapOf(backupId("c", "hidden") to 0L),
+            ),
+        )
+        repeat(12) { new.sync(now = false) }
+        assertEquals(20, new.bundle.appState.conversations.single().messages.size)
+        assertEquals(20, restorable(a).size)
+        assertTrue(new.bundle.hiddenInBackup.isEmpty() && restorableMessages(a).all { it.replyPreviewText == null })
+    }
+
     @Test
     fun aLongBackupTakesManyTurns() {
         val phone = phone(A)

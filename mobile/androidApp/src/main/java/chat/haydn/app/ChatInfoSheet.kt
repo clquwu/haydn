@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Call
@@ -32,6 +33,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import chat.haydn.shared.DisappearingMessages
 import chat.haydn.ui.haydn.DeviceChangedCard
@@ -49,6 +51,9 @@ internal fun ChatInfoSheet(
     onArchive: (() -> Unit)?,
     disappearingSeconds: Int,
     onSetDisappearing: ((Int) -> Unit)?,
+    /** Null in groups and before the other person has joined. */
+    securityCode: String?,
+    onCodeChecked: () -> Unit,
 ) {
     val name = fixture.activeConversationTitle
     ModalBottomSheet(
@@ -99,6 +104,24 @@ internal fun ChatInfoSheet(
                     names.forEachIndexed { index, member ->
                         if (index > 0) SheetDivider()
                         Text(member, Modifier.padding(horizontal = 16.dp, vertical = 12.dp))
+                    }
+                }
+            }
+            if (securityCode != null) {
+                SheetGroup("Security code") {
+                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        SelectionContainer {
+                            Text(
+                                securityCode.split(' ').chunked(4).joinToString("\n") { it.joinToString("  ") },
+                                style = MaterialTheme.typography.titleMedium, fontFamily = FontFamily.Monospace,
+                            )
+                        }
+                        SheetHint("$name sees the same code in this chat’s info. Compare the two when you meet, or in another way you trust, but not in this chat. If they differ, somebody may be reading along.")
+                        when (val trust = fixture.activeConversationTrust) {
+                            is TrustState.Verified -> SheetHint(if (trust.dateLabel.isEmpty()) "You checked this code." else "You checked this code on ${trust.dateLabel}.")
+                            TrustState.Unverified -> OutlinedButton(onClick = onCodeChecked, modifier = SheetControl) { Text("The codes are the same") }
+                            is TrustState.KeyChanged -> Unit
+                        }
                     }
                 }
             }

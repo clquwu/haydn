@@ -50,6 +50,11 @@ class MediaCache(private val folder: File, private val maxBytes: Long = MAX_BYTE
         }
     }
 
+    @Synchronized
+    fun forget(id: String) {
+        quietly { remove(file(id, it)) }
+    }
+
     /** For a wiped account. The next one gets another key. */
     @Synchronized
     fun clear() {

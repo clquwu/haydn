@@ -178,33 +178,32 @@ internal suspend fun AndroidHaydnBetaController.restoreDirectoryAndArchiveFromRe
  */
 private fun AndroidHaydnBetaController.restoreDirectory(stored: StoredDirectory, late: Boolean) {
     val directory = stored.payload ?: return
-    val turnedOff = !directory.messageBackupEnabled
-    if (late && turnedOff && bundle.appState.messageBackupEnabled) {
-        // It was off before this restore, which only learns it now.
-        commitBundle(bundle.withoutMessageBackup(bundle.appState.relayUrls.map { it.trim().trimEnd('/') }, PlatformCrypto.nowEpochMillis()))
-    }
-    commitBundle(
-        bundle.copy(
-            directoryBackupOffAtMs = if (turnedOff) directory.updatedAtMs else 0L,
-            // Another server's list may have named others that couldn't be reached yet. Their hub knows if they are gone.
-            pendingSpaceRestores = (directory.spaces + bundle.pendingSpaceRestores).distinctBy { it.spaceId }
-                .filter { entry -> bundle.appState.spaces.none { it.id == entry.spaceId } },
-            knownSpaceHubs = (directory.knownSpaceHubs + bundle.knownSpaceHubs).distinct(),
-            oldChatsToClose = bundle.withOldChats(directory.contacts),
-            // A key this install made is already published with the username.
-            sealedIntroPrivHex = if (late && bundle.sealedIntroPrivHex.isNotEmpty()) bundle.sealedIntroPrivHex
-                else directory.usernameKeyPrivHex.ifEmpty { bundle.sealedIntroPrivHex },
-            sealedIntroPubHex = if (late && bundle.sealedIntroPubHex.isNotEmpty()) bundle.sealedIntroPubHex
-                else directory.usernameKeyPubHex.ifEmpty { bundle.sealedIntroPubHex },
-            appState = bundle.appState.copy(
-                conversations = bundle.appState.conversations.withRestoredContacts(directory.contacts),
-                messageBackupEnabled = if (late) bundle.appState.messageBackupEnabled else directory.messageBackupEnabled,
-                lastSyncLabel = if (directory.contacts.isEmpty()) bundle.appState.lastSyncLabel
-                    else "Restored ${directory.contacts.size} contacts",
-            ),
+    commitBundle(bundle.withDirectory(directory, late, PlatformCrypto.nowEpochMillis()))
+    eraseKeysOfOldChats(directory.contacts.map { it.conversationId })
+}
+
+/** [late] for a list that was only found after the restore, when this phone is already in use. */
+internal fun PersistedBetaBundle.withDirectory(directory: RecoveryDirectoryPayload, late: Boolean, nowMs: Long): PersistedBetaBundle {
+    val backupOn = directory.messageBackupEnabled
+    // Servers that were away answer in any order, so the newest list decides, unless the user already did.
+    val decides = !late || (directory.updatedAtMs > backupSettingAtMs && (appState.messageBackupEnabled || backupSettingAtMs > 0L))
+    val before = if (late && decides && !backupOn && appState.messageBackupEnabled) withBackupFoundOff(appState.relayUrls.map { it.trim().trimEnd('/') }, nowMs) else this
+    return before.copy(
+        backupSettingAtMs = if (decides) directory.updatedAtMs else backupSettingAtMs,
+        // Another server's list may have named others that couldn't be reached yet. Their hub knows if they are gone.
+        pendingSpaceRestores = (directory.spaces + pendingSpaceRestores).distinctBy { it.spaceId }
+            .filter { entry -> appState.spaces.none { it.id == entry.spaceId } },
+        knownSpaceHubs = (directory.knownSpaceHubs + knownSpaceHubs).distinct(),
+        oldChatsToClose = withOldChats(directory.contacts),
+        // A key this install made is already published with the username.
+        sealedIntroPrivHex = if (late && sealedIntroPrivHex.isNotEmpty()) sealedIntroPrivHex else directory.usernameKeyPrivHex.ifEmpty { sealedIntroPrivHex },
+        sealedIntroPubHex = if (late && sealedIntroPubHex.isNotEmpty()) sealedIntroPubHex else directory.usernameKeyPubHex.ifEmpty { sealedIntroPubHex },
+        appState = before.appState.copy(
+            conversations = appState.conversations.withRestoredContacts(directory.contacts),
+            messageBackupEnabled = if (decides) backupOn else appState.messageBackupEnabled,
+            lastSyncLabel = if (directory.contacts.isEmpty()) appState.lastSyncLabel else "Restored ${directory.contacts.size} contacts",
         ),
     )
-    eraseKeysOfOldChats(directory.contacts.map { it.conversationId })
 }
 
 /** Adds chats that aren't here yet. One that came back earlier with its messages only gets its name now. */
@@ -251,10 +250,12 @@ private suspend fun AndroidHaydnBetaController.restoreMessages(subkeys: Recovery
     val lists = RestoredLists(own, answers)
     val manifest = lists.newest
     // The user turned the backup off, but a server kept it. It is neither used nor turned on again.
-    if (!bundle.appState.messageBackupEnabled && (manifest == null || manifest.updatedAtMs <= bundle.directoryBackupOffAtMs)) {
+    if (!bundle.appState.messageBackupEnabled && (manifest == null || manifest.updatedAtMs <= bundle.backupSettingAtMs)) {
         commitBundle(
-            bundle.copy(archiveManifestSlotIdHex = slotId, archivedChunkRefs = manifest?.chunks.orEmpty())
-                .withoutMessageBackup(own, PlatformCrypto.nowEpochMillis()),
+            bundle.copy(
+                archiveManifestSlotIdHex = slotId, archivedChunkRefs = manifest?.chunks.orEmpty(),
+                restoredBackupRevision = lists.completeUpTo, backupUnchecked = lists.unchecked,
+            ).withBackupFoundOff(own, PlatformCrypto.nowEpochMillis()),
         )
         return
     }
@@ -305,6 +306,7 @@ private suspend fun AndroidHaydnBetaController.restoreMessages(subkeys: Recovery
             restoredBackupRevision = lists.completeUpTo,
             missingBackupChunks = missing,
             backupUnchecked = lists.unchecked,
+            backupSettingAtMs = maxOf(bundle.backupSettingAtMs, manifest?.updatedAtMs ?: 0L),
             appState = bundle.appState.copy(
                 conversations = messages.groupBy { it.conversationId }.entries.fold(bundle.appState.conversations) { chats, (chat, list) ->
                     chats.withArchived(list.map { it.toMessage(formatTime(it.createdAtMs)) }, chat)

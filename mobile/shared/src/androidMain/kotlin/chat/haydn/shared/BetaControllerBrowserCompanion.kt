@@ -143,14 +143,16 @@ private suspend fun AndroidHaydnBetaController.answerBrowserLocked(
         session.sent++
     }
     for ((seq, bytes) in requests) {
-        session.cursor = seq
-        // Skip anything that does not open with this browser's key.
-        val request = runCatching { BrowserCompanion.openRequest(link, bytes) }.getOrNull() ?: continue
-        if (request.type == "bye") {
+        val request = runCatching { BrowserCompanion.openRequest(link, bytes) }.getOrNull()
+        // The browser says this only once, so the server keeps it until it is saved here.
+        if (request?.type == "bye") {
             commitBundle(bundle.copy(browserLinks = bundle.browserLinks - deviceId))
             browserSessions.remove(deviceId)
             return emptyList()
         }
+        session.cursor = seq
+        // Skip anything that does not open with this browser's key.
+        if (request == null) continue
         session.lastHeardMs = nowMs
         if (!link.used && bundle.browserLinks[deviceId]?.used == false) {
             commitBundle(syncLinkedDevicesState(bundle.copy(browserLinks = bundle.browserLinks + (deviceId to link.copy(used = true)))))

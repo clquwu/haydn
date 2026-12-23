@@ -95,12 +95,15 @@ function messageItem(chat, message) {
       return button;
     };
     const { id } = message;
-    item.append(
-      action('Try again', () => { outbox.retry(id); keeper.keep(); drawMessages(); sender.run(); }),
-      action('Delete', () => keeper.remove(id).then(() => drawMessages(), () => {
-        $('problem').textContent = 'This browser couldn’t delete the message. Try again.';
-      })),
-    );
+    const again = action('Try again', () => { outbox.retry(id); keeper.keep(); drawMessages(); sender.run(); });
+    const remove = action('Delete', async () => {
+      // Sending it in the meantime would leave the phone with a message that is gone here.
+      again.disabled = remove.disabled = true;
+      await keeper.remove(id).catch(() => { $('problem').textContent = 'This browser couldn’t delete the message. Try again.'; });
+      again.disabled = remove.disabled = false;
+      drawMessages();
+    });
+    item.append(again, remove);
   }
   return item;
 }
@@ -238,7 +241,19 @@ $('linkForm').addEventListener('submit', async (event) => {
   const button = $('linkButton');
   button.disabled = true;
   $('linkStatus').textContent = 'Getting ready…';
+  // Each try makes a device key. Another tab must not delete one that is about to be used.
+  await navigator.locks.request('haydn-linking', { ifAvailable: true }, async (lock) => {
+    if (lock) await linkPhone();
+    else $('linkStatus').textContent = 'Another tab is linking this browser. Go on there, or close it.';
+  });
+  button.disabled = false;
+});
+
+async function linkPhone() {
   try {
+    if (await loadLink()) return location.reload();
+    // The keys of earlier tries that came to nothing.
+    await eraseLink().catch(() => {});
     const link = await pair($('linkInput').value, $('deviceLabel').value, (id) => {
       $('linkStatus').textContent = `Now approve this browser on your phone. Its ID is ${id}.`;
     });
@@ -253,10 +268,8 @@ $('linkForm').addEventListener('submit', async (event) => {
     start(link);
   } catch (error) {
     $('linkStatus').textContent = error instanceof LinkError ? error.message : 'Something went wrong. Check your connection, then try again.';
-  } finally {
-    button.disabled = false;
   }
-});
+}
 
 $('composer').addEventListener('submit', async (event) => {
   event.preventDefault();

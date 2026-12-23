@@ -3,10 +3,16 @@ package chat.haydn.shared
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.add
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonArray
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
@@ -40,17 +46,40 @@ internal class SpaceHttpStatusException(
 internal fun SpaceManifestInfo.isNewSpace(me: String, name: String, known: Set<String>): Boolean =
     founderAccountHex == me && this.name == name && manifestRevision == 1L && spaceId !in known
 
-/** A hub may have made a Space although its answer got lost. Asking another hub, or asking again, would make a second one. */
-internal fun <T : Any> makeOnce(find: () -> T?, make: () -> T): T = find() ?: try {
-    make()
-} catch (e: Exception) {
-    if (e is SpaceHttpStatusException && e.statusCode in 400..499) throw e
-    val made = try {
-        find()
-    } catch (_: Exception) {
-        throw NotDoneException("The server didn’t say whether it made the Space. Check your connection and try again.")
+/**
+ * A hub may have made a Space although its answer got lost. Asking another hub, or asking again, would make a second one.
+ * The one it made is new in the [list]: another Space can have the same name. If the hub doesn't even say what it has,
+ * [unsure] keeps what it had before under [attempt], for when the user tries again.
+ */
+internal fun makeOnce(
+    unsure: MutableMap<String, Set<String>>, attempt: String,
+    list: () -> List<SpaceManifestInfo>, isNew: (SpaceManifestInfo) -> Boolean, make: () -> SpaceManifestInfo,
+): SpaceManifestInfo {
+    fun unclear() = NotDoneException("The server didn’t say whether it made the Space. Check your connection and try again.")
+    val before = unsure[attempt]
+    val now = try {
+        list()
+    } catch (e: IOException) {
+        // Without an answer about the last try, another hub must not make a second one.
+        if (before == null || e is SpaceHttpStatusException && e.statusCode in 400..499) throw e
+        throw unclear()
     }
-    made ?: throw e
+    val had = before ?: now.map { it.spaceId }.toSet()
+    fun made(spaces: List<SpaceManifestInfo>) = spaces.firstOrNull { it.spaceId !in had && isNew(it) }
+    val space = (if (before == null) null else made(now)) ?: try {
+        make()
+    } catch (e: Exception) {
+        if (e is SpaceHttpStatusException && e.statusCode in 400..499) throw e
+        val after = try {
+            list()
+        } catch (_: Exception) {
+            unsure[attempt] = had
+            throw unclear()
+        }
+        made(after) ?: throw e
+    }
+    unsure -= attempt
+    return space
 }
 
 /** A search cut short would find something else than what was asked for. */
@@ -60,6 +89,18 @@ internal fun spaceSearchTerm(query: String): String = query.trim().also {
 
 /** What a hub takes. */
 private const val MAX_SEARCH_BYTES = 400
+
+/** One part of a Space from one hub for another. What the phone doesn't look at goes on as it came. */
+internal class SpaceExport(val raw: String, val head: Head) {
+    @Serializable
+    data class Head(
+        val manifest: SpaceManifestInfo,
+        @SerialName("channel_events") val messages: Map<String, JsonArray> = emptyMap(),
+        /** Damaged channels, whose messages are missing here. */
+        val unreadable: List<String> = emptyList(),
+        @SerialName("next_page") val nextPage: String = "",
+    )
+}
 
 class HttpSpaceClient(
     private val socks5ProxyAddress: String = "",
@@ -94,6 +135,9 @@ class HttpSpaceClient(
         val manifest: SpaceManifestInfo,
         val proof: SpaceMerkleProof,
     )
+
+    @Serializable
+    private data class LeftOut(@SerialName("left_out") val leftOut: Int = 0)
 
     private fun resolveProxy(): Proxy? {
         val trimmed = socks5ProxyAddress.trim()
@@ -265,6 +309,8 @@ class HttpSpaceClient(
                         if (retryErr.statusCode in 400..499) throw retryErr
                         lastErr = retryErr
                         continue
+                    } catch (retryErr: NotDoneException) {
+                        throw retryErr
                     } catch (retryErr: Throwable) {
                         lastErr = retryErr
                         continue
@@ -290,6 +336,8 @@ class HttpSpaceClient(
         founderDisplayName: String,
         /** The Spaces that are on this phone. */
         known: Set<String>,
+        /** See [makeOnce]. */
+        unsure: MutableMap<String, Set<String>>,
     ): Pair<String, SpaceManifestInfo> = withHubFailover(hubs) { hub ->
         // The one that has it comes first, because the others get their copy from there.
         val body = JSONObject()
@@ -299,10 +347,9 @@ class HttpSpaceClient(
             .put("active_hubs", JSONArray(listOf(hub) + (hubs - hub)))
             .toString()
         makeOnce(
-            find = {
-                val raw = requestJson("GET", "$hub/v1/spaces", null, sessionTokenFor(hub, accountIdHex))
-                json.decodeFromString<List<SpaceManifestInfo>>(raw).firstOrNull { it.isNewSpace(accountIdHex, name, known) }
-            },
+            unsure, attempt = "$hub $name",
+            list = { spacesOn(hub, accountIdHex) },
+            isNew = { it.isNewSpace(accountIdHex, name, known) },
             make = { json.decodeFromString<SpaceManifestInfo>(requestJson("POST", "$hub/v1/spaces", body, sessionTokenFor(hub, accountIdHex))) },
         )
     }
@@ -343,11 +390,12 @@ class HttpSpaceClient(
     suspend fun listSpaces(
         hubs: List<String>,
         accountIdHex: String,
-    ): Pair<String, List<SpaceManifestInfo>> = withHubFailover(hubs) { hub ->
-        val tok = sessionTokenFor(hub, accountIdHex)
-        val raw = requestJson("GET", "$hub/v1/spaces", null, tok)
+    ): Pair<String, List<SpaceManifestInfo>> = withHubFailover(hubs) { hub -> spacesOn(hub, accountIdHex) }
+
+    private fun spacesOn(hub: String, accountIdHex: String): List<SpaceManifestInfo> {
+        val raw = requestJson("GET", "$hub/v1/spaces", null, sessionTokenFor(hub, accountIdHex))
         // One that this app can't read must not hide the others. Nothing takes it for removed: the hub still has it.
-        json.parseToJsonElement(raw).jsonArray.mapNotNull { runCatching { json.decodeFromJsonElement<SpaceManifestInfo>(it) }.getOrNull() }
+        return json.parseToJsonElement(raw).jsonArray.mapNotNull { runCatching { json.decodeFromJsonElement<SpaceManifestInfo>(it) }.getOrNull() }
     }
 
     /** True only if this hub still has the Space, which anyone may ask. */
@@ -390,8 +438,11 @@ class HttpSpaceClient(
     suspend fun changeHubs(
         hub: String, accountIdHex: String, spaceId: String, hubs: List<String>, leaving: String? = null, erase: Boolean = false,
     ): SpaceManifestInfo = withHubFailover(listOf(hub)) { origin ->
-        val body = JSONObject().put("active_hubs", JSONArray(hubs)).put("erase", erase)
-        if (leaving != null) body.put("leaving", leaving)
+        val body = buildJsonObject {
+            putJsonArray("active_hubs") { hubs.forEach { add(it) } }
+            put("erase", erase)
+            if (leaving != null) put("leaving", leaving)
+        }
         val route = "/v1/spaces/${requireSafeId(spaceId, "spaceId")}/hubs"
         val bytes = body.toString().toByteArray(Charsets.UTF_8)
         val token = sessionTokenFor(origin, accountIdHex)
@@ -818,35 +869,33 @@ class HttpSpaceClient(
         }
     }
 
-    suspend fun exportReplicationSnapshot(
+    internal suspend fun exportReplicationSnapshot(
         hubUrl: String,
         accountIdHex: String,
         spaceId: String,
         sinceMs: Long,
         page: String,
-    ): String = withContext(Dispatchers.IO) {
+    ): SpaceExport = withContext(Dispatchers.IO) {
         val safeSpaceId = requireSafeId(spaceId, "spaceId")
         val hub = hubUrl.trim().trimEnd('/')
         val tok = sessionTokenFor(hub, accountIdHex)
-        requestJson("GET", "$hub/v1/spaces/$safeSpaceId/replicate?since_ms=$sinceMs&page=${URLEncoder.encode(page, "UTF-8")}", null, tok, maxBytes = 32 * 1024 * 1024)
+        val raw = requestJson("GET", "$hub/v1/spaces/$safeSpaceId/replicate?since_ms=$sinceMs&page=${URLEncoder.encode(page, "UTF-8")}", null, tok, maxBytes = 32 * 1024 * 1024)
+        SpaceExport(raw, json.decodeFromString<SpaceExport.Head>(raw))
     }
 
-    /** The members and settings in a copy. */
-    internal fun manifestIn(copy: JSONObject): SpaceManifestInfo = json.decodeFromString(copy.getJSONObject("manifest").toString())
-
-    /** Returns the settings that the hub has afterwards. */
-    suspend fun applyReplicationSnapshot(
+    /** Returns the settings that the hub has afterwards, and how much of the copy it didn't take. */
+    internal suspend fun applyReplicationSnapshot(
         hubUrl: String,
         accountIdHex: String,
         spaceId: String,
         snapshotJson: String,
         messagesOnly: Boolean = false,
-    ): SpaceManifestInfo = withContext(Dispatchers.IO) {
+    ): Pair<SpaceManifestInfo, Int> = withContext(Dispatchers.IO) {
         val safeSpaceId = requireSafeId(spaceId, "spaceId")
         val hub = hubUrl.trim().trimEnd('/')
         val tok = sessionTokenFor(hub, accountIdHex)
         val raw = requestJson("POST", "$hub/v1/spaces/$safeSpaceId/replicate?messages_only=$messagesOnly", snapshotJson, tok)
-        json.decodeFromString<SpaceManifestInfo>(raw)
+        json.decodeFromString<SpaceManifestInfo>(raw) to json.decodeFromString<LeftOut>(raw).leftOut
     }
 
     suspend fun fetchStageSfuGrant(

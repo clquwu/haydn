@@ -42,12 +42,11 @@ internal fun PersistedBetaBundle.withoutWaiting(account: String, event: WaitingG
 internal fun PersistedBetaBundle.archivedGroups(): Set<String> = appState.conversations
     .filter { it.isReadOnlyArchive && smallGroups[it.id]?.ownerLostReadOnly == false }.mapTo(HashSet()) { it.id }
 
-/** Copies in the outbox of [conversationId] for groups that were archived since. */
-internal fun PersistedBetaBundle.copiesToStop(conversationId: String): List<PersistedOutboxDraft> {
+/** What waits in the outbox of [conversationId] but disappeared since, or is a copy for a group that was archived since. */
+internal fun PersistedBetaBundle.copiesToStop(conversationId: String, nowMs: Long = PlatformCrypto.nowEpochMillis()): List<PersistedOutboxDraft> {
     val archived = archivedGroups()
-    if (archived.isEmpty()) return emptyList()
     return outboxDrafts[conversationId].orEmpty().filter { draft ->
-        (draft.status == "queued" || draft.status == "prepared") &&
+        draft.disappearedWaiting(nowMs) || archived.isNotEmpty() && draft.isWaiting &&
             runCatching { HaydnEvent.decode(Base64.getDecoder().decode(draft.eventBytesB64)).kind as? EventKind.GroupSync }.getOrNull()
                 ?.let { it.groupId in archived && (it.action == "message" || it.action == GROUP_CREATE) } == true
     }

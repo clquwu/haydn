@@ -183,7 +183,7 @@ internal class SpaceWebSocketClient(
                             }
                             SpaceWsFrameCodec.OPCODE_CONTINUATION -> {
                                 val buf = fragBuf ?: throw IOException("Unexpected WebSocket continuation frame")
-                                if (buf.size() + frame.payload.size > SpaceWsFrameCodec.MAX_FRAME_BYTES) {
+                                if (buf.size() + frame.payload.size > SpaceWsFrameCodec.MAX_RECEIVED_BYTES) {
                                     throw IOException("Fragmented WebSocket message exceeds bounded limit")
                                 }
                                 buf.write(frame.payload)
@@ -435,7 +435,7 @@ internal class SpaceWebSocketClient(
                 len = (len shl 8) or (ext[i].toLong() and 0xFFL)
             }
         }
-        if (len < 0L || len > SpaceWsFrameCodec.MAX_FRAME_BYTES.toLong()) {
+        if (len < 0L || len > SpaceWsFrameCodec.MAX_RECEIVED_BYTES.toLong()) {
             throw IOException("WebSocket frame exceeds bounded limit")
         }
         val maskKey = if (masked) readExact(input, 4) else null

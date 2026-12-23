@@ -5,6 +5,7 @@
 ## In short
 
 - Nobody but the people in a private chat can read it: not us, and not the servers. That goes for messages, photos, files, voice notes and calls.
+- **When you find somebody by username, the servers say whose account it is.** A dishonest server could name its own account and sit between you. To be sure, compare the security code in the chat's info with the one on the other phone when you meet. An invite link that reaches you unchanged doesn't have this weakness.
 - There is no phone number, email address, advertising or tracking in Haydn. The app sends us no statistics and no crash reports.
 - Servers do learn **who chats with whom, and when**. We don't hide that today.
 - **Your IP address and your account can still be linked** as long as the same people run all the servers. Today we run all of Haydn's own servers.
@@ -19,7 +20,7 @@
 | Private messages | No | At least 14 days, then deleted once they aren't needed any more. Each chat is on two servers, unless that is turned off. In each chat, the person who accepted the request decides this for both |
 | Photos, files and voice notes | No, only their size | 7 days, or what the server's operator has set |
 | Invites and requests to chat | Which account sent them and when, not the name or text | Up to 30 days. One that is accepted late can stay for about 60 days, or longer if the answer is sent again |
-| Message backup. It's on unless you turn it off | No | Until you turn it off, or a year after your account was last used. A server that can't be reached when you turn it off deletes it later |
+| Message backup. It's on unless you turn it off | No | Until you turn it off, or a year after your account was last used. When it's full, the oldest messages go first, and the backup settings say so. A server that can't be reached when you turn it off deletes it later |
 | Your contact list for restoring your account | No | As long as the account exists |
 | The number of a deleted account or Space, or of a chat that was closed, and nothing else about it | Yes | For good, so that an old phone or a backup can't bring it back |
 
@@ -59,7 +60,7 @@ Posts and edits in public channels carry a signature of their author. So whoever
 
 What people edit or delete in a Space leaves the server's disk within a few minutes, and its backups after about 9 days.
 
-The owner can delete a Space, or move it to other servers. A server that a Space has left deletes its messages as soon as the owner's phone has collected the last ones from it. If it can't be reached, that has to wait. It can keep the settings and the list of members for up to 90 days, so that members who were away still find the new server. After that, everything about the Space goes there. When a Space changes hands, the servers keep the public keys that prove it. They also keep the account numbers, without the names, of people who left or were removed, so that a copy from another server can't bring them back.
+The owner can delete a Space, or move it to other servers. A server that a Space has left deletes its messages as soon as the owner's phone has collected the last ones from it. If it can't be reached, or the Space's main server can't store them, that has to wait. It can keep the settings and the list of members for up to 90 days, so that members who were away still find the new server. After that, everything about the Space goes there. When a Space changes hands, the servers keep the public keys that prove it. They also keep the account numbers, without the names, of people who left or were removed, so that a copy from another server can't bring them back.
 
 ## Deleting your account
 

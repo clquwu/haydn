@@ -116,4 +116,23 @@ class WakeUpsTest {
         assertEquals(ringing, take(2_000, answer("t", "b", 1_001)), "its own server doesn't answer for a moment")
         assertEquals(nothing, take(46_000, answer("t", "b", 45_001)))
     }
+
+    @Test
+    fun aSecondServerThatMissedTheCallDoesNotEndIt() {
+        assertEquals(ringing, take(1_000, answer("s", "a", 101_000, WakeTimes(call = 100_500))))
+        assertEquals(ringing, take(2_000, answer("t", "a", 7_000)), "it never heard of the call")
+        assertEquals(ringing, take(3_000, answer("t", "a", 8_000, WakeTimes(callEnd = 2_000))), "the end of an earlier call")
+        assertEquals(nothing, take(4_000, answer("t", "a", 9_000, WakeTimes(callEnd = 8_500))))
+        assertEquals(ringing, take(5_000, answer("t", "a", 10_000, WakeTimes(call = 9_500, callEnd = 8_500))), "another call")
+        assertEquals(nothing, take(50_000, answer("s", "a", 150_000)), "nobody answered")
+    }
+
+    @Test
+    fun theCallThisPhoneIsOnDoesNotRingAgain() {
+        val calls = arrayOf(answer("s", "alice", 101_000, WakeTimes(call = 100_500)), answer("s", "bob", 101_000, WakeTimes(call = 100_600)))
+        fun during(atMs: Long, vararg answers: WakeAnswer) = watch.take(answers.toList(), 0, atMs, atMs, onCall = setOf("alice"))
+        assertEquals(nothing, during(1_000, calls[0]))
+        assertEquals(ringing, during(1_100, *calls), "someone else")
+        assertEquals(nothing, take(2_000, answer("s", "alice", 102_000, WakeTimes(call = 100_500)), answer("s", "bob", 102_000, WakeTimes(call = 100_600, callEnd = 101_500))))
+    }
 }

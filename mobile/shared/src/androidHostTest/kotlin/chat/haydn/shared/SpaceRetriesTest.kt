@@ -26,6 +26,7 @@ import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.currentTime
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -37,7 +38,7 @@ class SpaceRetriesTest {
         val hub = linkedMapOf<String, SpaceMessageInfo>()
         var problem: IOException? = null
         var hasIt = true
-        fun tap() { space = space.withPost("general", "OK", null, nowMs = 1) }
+        fun tap() { space = space.withPost("general", "OK", null, nowMs = 1, eventId = PlatformCrypto.randomBytes(16).toHexLower()) }
         fun restart() {
             val json = Json { ignoreUnknownKeys = true }
             val saved = json.encodeToString(PersistedBetaBundle(appState = HaydnAppState(spaces = listOf(space))))
@@ -101,18 +102,26 @@ class SpaceRetriesTest {
 
     @Test
     fun aSpaceIsMadeOnlyOnceWhenTheAnswerGetsLost() {
-        val made = mutableListOf<String>()
-        fun find() = made.firstOrNull()
-        fun lost(): String { made += "space"; throw IOException("no answer") }
-        assertEquals("space", makeOnce(::find, ::lost))
-        // Asked again, for example after a restart.
-        assertEquals("space", makeOnce(::find, ::lost))
-        assertEquals(1, made.size)
+        fun club(id: String) = SpaceManifestInfo(id, "Club", founderAccountHex = "me")
+        // Made on another phone, with the same name.
+        val hub = mutableListOf(club("old"))
+        val unsure = mutableMapOf<String, Set<String>>()
+        var silent = false
+        fun create(make: () -> SpaceManifestInfo) = makeOnce(
+            unsure, "hub Club", list = { if (silent) throw IOException("gone") else hub.toList() },
+            isNew = { it.isNewSpace("me", "Club", emptySet()) }, make = make,
+        ).spaceId
+        fun made(id: String) = club(id).also { hub += it }
+        assertEquals("one", create { made("one") })
+        assertEquals("two", create { made("two"); throw IOException("no answer") })
         // Nothing was made, so another hub may be asked.
-        assertFailsWith<IOException> { makeOnce<String>({ null }, { throw IOException("refused") }) }
-        // Nobody knows, so none may be.
-        var asked = 0
-        assertFailsWith<NotDoneException> { makeOnce<String>({ if (asked++ > 0) throw IOException("gone") else null }, { throw IOException("no answer") }) }
+        assertFailsWith<IOException> { create { throw IOException("refused") } }
+        // Nobody knows, so none may be. The next try finds the one from before, and the one after that makes another.
+        assertFailsWith<NotDoneException> { create { made("three"); silent = true; throw IOException("no answer") } }
+        assertFailsWith<NotDoneException> { create { error("asked again without knowing") } }
+        silent = false
+        assertEquals("three", create { error("a second one") })
+        assertEquals("four", create { made("four") })
 
         val space = SpaceManifestInfo("s", "Club", founderAccountHex = "me")
         assertTrue(space.isNewSpace("me", "Club", emptySet()))
@@ -163,8 +172,14 @@ class SpaceRetriesTest {
         val connected = mutableSetOf<String>()
         var made = 0
         val offers = VoiceOffers(backgroundScope, everyMs = 1_000) { it in connected }
-        // The first one fails, the second one gets lost.
-        repeat(2) { offers.start("bob") { made++; if (made == 1) error("no network") } }
+        // The first one fails, the second one takes too long and the third one gets lost.
+        repeat(2) {
+            offers.start("bob") {
+                made++
+                if (made == 1) error("no network")
+                if (made == 2) withTimeout(100) { awaitCancellation() }
+            }
+        }
         runCurrent()
         assertEquals(1, made)
         advanceTimeBy(2_500)
@@ -179,6 +194,48 @@ class SpaceRetriesTest {
         assertEquals(emptySet(), offers.peers)
         advanceTimeBy(5_000)
         assertEquals(4, made)
+    }
+
+    @Test
+    fun aNewConnectionInARoomGetsCredentialsThatAreStillGood() = runTest {
+        var now = 0L
+        var asked = 0
+        var reachable = true
+        val servers = RoomTurnServers({ now }) {
+            if (!reachable) throw IOException("no network")
+            listOf(TurnCredentials(listOf("turn:a.example"), "user${++asked}", "secret", ttlSeconds = 600))
+        }
+        suspend fun user() = servers.current().single().username
+        assertEquals("user1", user())
+        now = 100_000
+        assertEquals("user1", user())
+        now = 600_000
+        reachable = false
+        assertEquals("user1", user(), "better than none")
+        reachable = true
+        assertEquals("user2", user())
+    }
+
+    @Test
+    fun aMessageThatWasSavedAfterAllIsNotSentAgain() = runTest {
+        val unsure = Result.failure<Unit>(UncertainAdmissionException("e", "?"))
+        assertTrue(unsure.orSaved { Result.success(it == "e") }.isSuccess)
+        assertEquals(unsure, unsure.orSaved { Result.success(false) })
+        val unknown = unsure.orSaved { Result.failure(IOException("locked")) }
+        assertEquals(HaydnErrorCopy.SAVE_UNKNOWN, (unknown.exceptionOrNull() as NotDoneException).userMessage)
+        val refused = Result.failure<Unit>(IOException("too long"))
+        assertEquals(refused, refused.orSaved { error("nothing to check") })
+    }
+
+    @Test
+    fun aReactionToAnOldSearchResultSaysWhatItWants() {
+        val found = SpaceMessageInfo(1, "s", "general", "old", "a", "Ana", body = "Hi", reactions = mapOf("👍" to listOf("a")))
+        val space = BetaSpace(SpaceManifestInfo("s", "Club"))
+        assertEquals(true, space.wantsReaction("general", "old", "👍", "me", found))
+        val mine = found.copy(reactions = mapOf("👍" to listOf("a", "me")))
+        assertEquals(false, space.wantsReaction("general", "old", "👍", "me", mine))
+        // What is loaded is newer.
+        assertEquals(false, space.copy(messagesByChannel = mapOf("general" to listOf(mine))).wantsReaction("general", "old", "👍", "me", found))
     }
 
     @Test
@@ -214,13 +271,20 @@ class SpaceRetriesTest {
 
     @Test
     fun anotherHubsAnswerIsNeverTheEndOfTheHistory() = runTest {
-        val space = BetaSpace(SpaceManifestInfo("s", "Club"), activeHubUrl = "https://a.example")
         val old = listOf(SpaceMessageInfo(1, "s", "general", "e", "a", "Ana", body = "Hi"))
-        suspend fun answer(hub: String, older: List<SpaceMessageInfo>) = space.takeInOlder(hub, older, reload = { 40 }, add = { it.size })
-        assertEquals(40, answer("https://b.example", emptyList()), "nothing before a number that only the first hub knows")
-        assertEquals(40, answer("https://b.example", old))
-        assertEquals(1, answer("https://a.example", old))
-        assertEquals(0, answer("https://a.example", emptyList()))
+        var loads = 0
+        /** Null is an answer from another hub than the messages here are from. */
+        suspend fun answers(vararg pages: List<SpaceMessageInfo>?): Int {
+            val left = ArrayDeque(pages.toList())
+            loads = 0
+            return loadOlder(ask = { left.removeFirst() }, reload = { loads++ }, add = { it.size })
+        }
+        assertEquals(listOf(1, 0), listOf(answers(old), loads))
+        assertEquals(listOf(0, 0), listOf(answers(emptyList()), loads))
+        // Only what was added counts, not everything that was loaded again.
+        assertEquals(listOf(1, 1), listOf(answers(null, old), loads))
+        assertEquals(listOf(0, 1), listOf(answers(null, emptyList()), loads))
+        assertFailsWith<IOException> { answers(null, null) }
     }
 
     @Test

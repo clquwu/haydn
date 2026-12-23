@@ -212,6 +212,40 @@ class GroupDeliveryTest {
     }
 
     @Test
+    fun whatDisappearedBeforeItWasSentLeavesTheOutbox() {
+        fun draft(n: Long, status: String, expires: Long?) = PersistedOutboxDraft(n, "e$n", "text", status, expiresAtMs = expires)
+        val timer = draft(1, "queued", null)
+        val sent = draft(2, "uploaded", 5)
+        val later = draft(3, "prepared", 50)
+        val full = PersistedBetaBundle(
+            outboxDrafts = mapOf(dm to listOf(timer, sent, later) + (4L..256L).map { draft(it, if (it % 2 == 0L) "queued" else "prepared", 10) }),
+        )
+        assertEquals(emptyList(), full.copiesToStop(dm, nowMs = 9))
+        val gone = full.copiesToStop(dm, nowMs = 10)
+        assertEquals((4L..256L).toList(), gone.map { it.sequence })
+        // The SDK has sent the last one already.
+        assertEquals(listOf(timer, sent, later, gone.last()), full.withoutSends(dm, gone.dropLast(1)).outboxDrafts[dm])
+    }
+
+    @Test
+    fun aLongQueueIsNotSavedAfterEveryMessage() {
+        val saves = LateSaves()
+        var now = 0L
+        var saved = 0
+        repeat(256) {
+            now += 50
+            if (!saves.mayWait(now)) {
+                saves.saved()
+                saved++
+            }
+        }
+        assertEquals(6, saved)
+        assertTrue(saves.isDue, "the rest is saved at the end")
+        saves.saved()
+        assertTrue(!saves.isDue && saves.mayWait(now + 60_000))
+    }
+
+    @Test
     fun onlySavingDecidesWhetherAMessageCountsAsSent() = runBlocking {
         var delivered = 0
         saveThenDeliver("m", {}) { delivered++; error("The server doesn't answer") }

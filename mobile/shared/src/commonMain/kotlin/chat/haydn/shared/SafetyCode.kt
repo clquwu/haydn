@@ -1,26 +1,30 @@
 package chat.haydn.shared
 
 /**
- * Symmetric pairwise safety-code derivation over both pinned account root IDs.
- * Produces 5 space-separated 5-digit groups (25 digits, ~83 bits display fingerprint)
- * identical on both peers' phones for in-person QR, visual comparison, or spoken TTS.
+ * The code that two people compare to know that nobody sits between them. Both phones show the same one.
+ *
+ * Each account has a half of its own: 30 digits from its number alone. Somebody in between would have to find an account
+ * whose half is the same as the real one. With one hash over both accounts, any pair that matches would do, and that is
+ * found with far fewer tries.
  */
 object SafetyCode {
-    private const val DOMAIN = "chat.haydn.safety-code.v1"
+    private const val DOMAIN = "chat.haydn.safety-code.v2"
+    private const val GROUPS = 6
+    private const val BYTES_PER_GROUP = 5
 
-    fun compute(accountAHex: String, accountBHex: String): String {
-        val sorted = listOf(accountAHex.lowercase(), accountBHex.lowercase()).sorted()
-        val transcript = "$DOMAIN|${HaydnConstants.IDENTITY_NAMESPACE}|${sorted[0]}|${sorted[1]}"
-        val hash = PlatformCrypto.sha256(transcript.encodeToByteArray())
-        val groups = (0 until 5).map { idx ->
-            val offset = idx * 4
-            val v = ((hash[offset].toInt() and 0xff) shl 24) or
-                ((hash[offset + 1].toInt() and 0xff) shl 16) or
-                ((hash[offset + 2].toInt() and 0xff) shl 8) or
-                (hash[offset + 3].toInt() and 0xff)
-            val num = (v.toLong() and 0xffffffffL) % 100_000L
-            num.toString().padStart(5, '0')
+    fun compute(accountAHex: String, accountBHex: String): String =
+        listOf(half(accountAHex), half(accountBHex)).sorted().joinToString(" ")
+
+    internal fun half(accountHex: String): String {
+        val hash = PlatformCrypto.sha256("$DOMAIN|${HaydnConstants.IDENTITY_NAMESPACE}|${accountHex.lowercase()}".encodeToByteArray())
+        return (0 until GROUPS).joinToString(" ") { group ->
+            val number = (0 until BYTES_PER_GROUP).fold(0L) { sum, i -> (sum shl 8) or (hash[group * BYTES_PER_GROUP + i].toLong() and 0xff) }
+            (number % 100_000L).toString().padStart(5, '0')
         }
-        return groups.joinToString(" ")
     }
 }
+
+/** Null where there is nobody to compare it with. */
+fun BetaConversation.securityCode(meAccountIdHex: String): String? =
+    if (isGroup || isReadOnlyArchive || !isLocalCoppiceBacked || peerAccountIdHex.length != 64) null
+    else SafetyCode.compute(meAccountIdHex, peerAccountIdHex)

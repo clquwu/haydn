@@ -4,7 +4,11 @@ import chat.haydn.shared.*
 import chat.haydn.ui.haydn.spaces.ChannelActions
 import chat.haydn.ui.haydn.spaces.Listener
 import chat.haydn.ui.haydn.spaces.Space
+import chat.haydn.ui.model.DeliveryState
+import chat.haydn.ui.model.label
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.yield
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -259,6 +263,41 @@ class SpacesIntegrationTest {
         assertEquals(listOf(event), space.hostedEvents("general", listOf(
             event.copy(privacyTier = SpaceChannelPrivacyTier.PRIVATE_VAULT), event.copy(spaceId = "other"),
             event.copy(channelId = "vault"), event, event)))
+    }
+
+    @Test fun aVaultSaysWhenAMessageDidNotReachEverybody() {
+        val message = BetaMessage("m", fromMe = true, senderName = null, text = "Hi", createdAtMs = 10, timeLabel = "")
+        fun shown(change: BetaMessage.() -> BetaMessage) = group.copy(messages = listOf(message.change())).vaultMessages("").single().delivery
+        assertEquals(DeliveryState.Failed, shown { copy(delivery = BetaDeliveryStatus.FAILED) })
+        assertEquals(DeliveryState.WaitingForConnection, shown { copy(delivery = BetaDeliveryStatus.QUEUED_OFFLINE) })
+        val some = shown { copy(delivery = BetaDeliveryStatus.SENT_TO_SOME, notSentTo = listOf("b"), notSentToNames = listOf("Bob")) }
+        assertTrue(some!!.label().contains("Bob"))
+        assertNull(shown { copy(fromMe = false) })
+    }
+
+    @Test fun aVaultsSearchFindsWhatItsRowsShow() {
+        fun message(id: String) = BetaMessage(id, fromMe = false, senderName = "Bob", createdAtMs = 10, timeLabel = "")
+        val chat = group.copy(messages = listOf(message("file").copy(fileName = "Budget.pdf"),
+            message("voice").copy(voiceDurationMs = 900, voiceCaption = "About the picnic")))
+        assertEquals(listOf("file"), chat.vaultMessages("budget").map { it.id })
+        assertEquals(listOf("voice"), chat.vaultMessages("picnic").map { it.id })
+        assertEquals(2, chat.vaultMessages("bob").size)
+    }
+
+    @Test fun permissionsLoadOnceTheHubAnswersAgain() = runBlocking {
+        val roster = SpaceRoster("mod")
+        var asked = 0
+        roster.load(manifest, "mod", retryMs = 1) {
+            if (++asked < 3) Result.failure(java.io.IOException())
+            else Result.success(SpaceMembersPage(listOf(SpaceMemberInfo("mod", "Mo", listOf("moderator")))))
+        }
+        assertTrue(roster.access.channels)
+        // After a change to the Space, those from before stay until then.
+        val next = SpaceRoster("mod", roster.access)
+        val waiting = launch { next.load(manifest, "mod") { Result.failure(java.io.IOException()) } }
+        yield()
+        assertTrue(next.firstPage!!.isFailure && next.access.channels)
+        waiting.cancel()
     }
 
     @Test fun mapsRichMessagesAndRedactsDeletedContentInRowsAndQuotes() {

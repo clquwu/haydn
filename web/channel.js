@@ -204,11 +204,19 @@ const pauseAfter = (failures) => Math.min(30_000, 1_000 * 2 ** (failures - 1)) *
 /** The sealed, unordered-safe channel to the phone. `onUpdate` receives updates in order. */
 export class PhoneChannel {
   constructor(link, { onUpdate, onPhone, onRemoved, hidden = () => false }) {
-    Object.assign(this, { link, onUpdate, onPhone, onRemoved, hidden, stopped: false, heard: 0, asked: 0, checked: 0, skew: 0, busy: Date.now() });
+    Object.assign(this, { link, onUpdate, onPhone, onRemoved, hidden, stopped: false, heard: 0, asked: 0, checked: 0, skew: null, busy: Date.now() });
   }
 
   /** The phone's time, as far as it is known. */
-  now() { return Date.now() + this.skew; }
+  now() { return Date.now() + (this.skew ?? 0); }
+
+  /**
+   * The phone wrote its time `sent` into an update that may have waited long, so its clock is at least that far ahead of
+   * this one. Nor can it be further ahead than if it had answered at once, which shows when somebody sets a clock back.
+   */
+  hearTime(sent) {
+    this.skew = Math.min(Math.max(this.skew ?? -Infinity, sent - Date.now()), sent - this.greeted);
+  }
 
   headers() {
     return { 'x-haydn-companion-token': this.link.token, 'content-type': 'application/octet-stream' };
@@ -225,7 +233,7 @@ export class PhoneChannel {
   async hello() {
     this.epoch = randomHex(16);
     this.next = 1;
-    this.asked = Date.now();
+    this.asked = this.greeted = Date.now();
     await this.post('hello');
   }
 
@@ -276,7 +284,7 @@ export class PhoneChannel {
           // The phone says goodbye once, when it removes this browser, so it counts at any time.
           if (update?.type === 'bye') return this.onRemoved();
           if (!update || update.epoch !== this.epoch) continue;
-          if (update.now) this.skew = update.now - Date.now();
+          if (update.now) this.hearTime(update.now);
           if (update.n !== this.next) { await this.hello(); break; }
           this.next++;
           this.heard = Date.now();

@@ -570,8 +570,9 @@ private suspend fun AndroidHaydnBetaController.publishAccountChanges(
                 refreshedReconciled.add(op)
                 val found = probe.getOrNull()
                 if (found != null && found.accountId == app.meAccountIdHex) {
-                    if (bundle.sealedIntroPrivHex.isEmpty()) republishRestoredHandle(relay, found.handle)
-                    else if (needsNewProof(found)) {
+                    // Also after a restore from a contact list without the key. A new one is kept even if this fails:
+                    // the server may have it, and requests for it may already be there.
+                    if (needsNewProof(found)) {
                         runCatching { registerHandle(relay, found.handle, app.meName) }.onFailure {
                             if (it is kotlinx.coroutines.CancellationException) throw it
                             syncIssues += CHECKING_USERNAME

@@ -324,8 +324,11 @@ data class PersistedBetaBundle(
     val directoryUnchecked: Map<String, Long> = emptyMap(),
     /** Since when a page of the stored contact list is missing on every server. */
     val directoryLostSinceMs: Long = 0L,
-    /** When the restored directory was written, if it said that the message backup is off. */
-    val directoryBackupOffAtMs: Long = 0L,
+    /**
+     * When the contact list or backup was written that says whether the message backup is on. 0 if a restore found none,
+     * [CHOSEN_HERE] once the user chose on this phone.
+     */
+    val backupSettingAtMs: Long = 0L,
     /** Layer 3: Encrypted message archive state (on unless the user turned it off). */
     val archiveManifestSlotIdHex: String = "",
     val archiveManifestRevision: Long = 0L,
@@ -353,6 +356,8 @@ data class PersistedBetaBundle(
     val missingBackupChunks: Map<String, Long> = emptyMap(),
     /** Servers that couldn't be asked for a message backup during the restore. */
     val backupUnchecked: List<String> = emptyList(),
+    /** Messages that were taken out of the backup since. Those servers can still have them, under chunks this phone doesn't know. */
+    val hiddenWhileUnchecked: Set<String> = emptySet(),
     /** Hardware-Keystore-encrypted X25519 sealed-intro keypair for E2E encrypted username requests. */
     val sealedIntroPrivHex: String = "",
     val sealedIntroPubHex: String = "",
@@ -380,9 +385,14 @@ data class PersistedBetaBundle(
     val blockedAccounts: Set<String> = emptySet(),
     /** By server, chats from before a restore that it still has to close. An empty ID stands for all of them. */
     val oldChatsToClose: Map<String, List<String>> = emptyMap(),
+    /** The restore removed the other devices. The chats in a contact list that is only found later are closed too. */
+    val othersRemovedByRestore: Boolean = false,
     /** Older messages of chats the SDK has no history of, by chat. */
     val localHistory: Map<String, LocalHistory> = emptyMap(),
-)
+) {
+    /** Every request needs them, and finding them takes a look at every chat. */
+    internal val allChatServers: Set<String> by lazy { findChatServers(includeArchived = true) }
+}
 
 /** The lower account ID of the two makes the one-time invite. The group's owner passes it on. */
 @Serializable
@@ -459,6 +469,8 @@ data class ConversationCryptoMeta(
     val retiredThroughSequence: Long = 0L,
     val unretiredSinceLastRetire: Int = 0,
     val messageCursor: Long = 0L,
+    /** Group messages up to here were saved before [messageCursor] could follow. 0 once it did. */
+    val groupReadTo: Long = 0L,
     val mailboxCursor: Long = 0L,
     val enrollmentComplete: Boolean = false,
     /**

@@ -40,7 +40,15 @@ internal suspend fun <T : Any> firstAnswers(servers: List<String>, needed: Int, 
     return answers
 }
 
-internal suspend fun withoutNeedlessTcp(servers: List<TurnCredentials>): List<TurnCredentials> = withContext(Dispatchers.IO) {
+private class Checked(val servers: List<TurnCredentials>, val network: Int, val result: List<TurnCredentials>)
+
+/** The same servers are used for many calls. Another network can block something else. */
+@Volatile private var lastChecked: Checked? = null
+
+internal suspend fun withoutNeedlessTcp(
+    servers: List<TurnCredentials>, network: Int = NetworkWatch.returns.value,
+): List<TurnCredentials> = withContext(Dispatchers.IO) {
+    lastChecked?.takeIf { it.servers == servers && it.network == network }?.let { return@withContext it.result }
     coroutineScope {
         servers.map { server ->
             async {
@@ -48,7 +56,7 @@ internal suspend fun withoutNeedlessTcp(servers: List<TurnCredentials>): List<Tu
                 if (udp.size < server.urls.size && udp.any { answersOverUdp(turnUdpAddress(it)!!) }) server.copy(urls = udp) else server
             }
         }.awaitAll()
-    }
+    }.also { lastChecked = Checked(servers, network, it) }
 }
 
 /** Host and port of a `turn:` address that uses UDP. */

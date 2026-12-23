@@ -23,6 +23,7 @@ import chat.haydn.ui.haydn.HaydnFloatingComposer
 import chat.haydn.ui.haydn.MessageBar
 import chat.haydn.ui.haydn.SwipeReplyRow
 import chat.haydn.ui.haydn.dayLabel
+import chat.haydn.ui.haydn.rememberToday
 import chat.haydn.ui.haydn.dayOf
 import chat.haydn.ui.haydn.messageActions
 import java.time.LocalDate
@@ -129,10 +130,10 @@ internal fun ColumnScope.ChannelChat(
             followed = newest
             if (list.firstVisibleItemIndex <= oldBottom + 1) list.scrollToItem(0)
         }
+        val today = rememberToday()
         LazyColumn(Modifier.weight(1f).fillMaxWidth(), state = list, reverseLayout = true,
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.Top) {
-            val today = LocalDate.now()
             itemsIndexed(messages.asReversed(), key = { _, m -> m.id }) { index, message ->
                 val previous = messages.getOrNull(messages.lastIndex - index - 1)
                 val day = message.timestamp.takeIf { it > 0 }?.let(::dayOf)

@@ -71,6 +71,32 @@ class GroupMessagesTest {
     }
 
     @Test
+    fun aGroupMessageReadTwiceIsOnlySavedOnce() {
+        fun message(n: Int) = BetaMessage("m$n", fromMe = false, senderName = "Vera", senderAccount = "vera", text = "Text $n", createdAtMs = n.toLong(), timeLabel = "")
+        val pages = mutableMapOf<String, List<BetaMessage>>()
+        // It is old, so it moves to the older messages right away. The app closes before the chat it came through is saved.
+        fun PersistedBetaBundle.receive(): PersistedBetaBundle {
+            val cursor = 7L
+            if (conversationMeta.getValue("vera").hasSavedForGroup(cursor)) return this
+            val id = GroupMessages(group, "me", appState.conversations.single().messages).newId("m1", "vera", "Vera") ?: return this
+            val saved = withIncomingMessage("g", message(1).copy(eventIdHex = id), open = false).withGroupReadTo("vera", cursor)
+                .withOlderMessagesInPages { _, messages -> "page ${pages.size}".also { pages[it] = messages } }
+            return Json.decodeFromString(Json.encodeToString(saved))
+        }
+        val before = PersistedBetaBundle(
+            conversationMeta = mapOf("vera" to ConversationCryptoMeta("vera", isOwner = true, ownerContactHex = "", ownerPublicKeyHex = "", peerAccountIdHex = "vera", messageCursor = 5)),
+            appState = HaydnAppState(conversations = listOf(BetaConversation("g", "g", "Trip", "", isGroup = true, messages = (2..750).map(::message)))),
+        )
+        val once = before.receive()
+        assertEquals(500, once.appState.conversations.single().messages.size, "it is in a page now")
+        val twice = once.receive()
+        assertEquals((1..750).map { "m$it" }, (pages.values.flatten() + twice.appState.conversations.single().messages).map { it.eventIdHex })
+        assertEquals(1, twice.appState.conversations.single().unreadCount)
+        val meta = once.conversationMeta.getValue("vera")
+        assertEquals(listOf(true, false, false), listOf(6L, 8L, null).map { meta.hasSavedForGroup(it) })
+    }
+
+    @Test
     fun repliesOfOlderAppsStayReadable() {
         val target = "ab".repeat(16)
         fun event(kind: EventKind) = HaydnEvent(eventIdHex = "cd".repeat(16), createdAtMs = 1, kind = kind)

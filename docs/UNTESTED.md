@@ -23,6 +23,7 @@ Already covered on two phones: setup, invites, text, reply, reaction, offline se
 - [ ] Remove a username (S)
 - [x] GIFs: search, favorites and sending
 - [ ] GIFs: from the phone and from the keyboard (S for media)
+- [ ] Turning the phone while a GIF is being sent: it is sent once. Scrolling past the first GIFs with a real provider key (N)
 - [ ] A file whose server copy expired, and a photo over 7 MB (N)
 - [x] iPhone photos (HEIC)
 - [x] Files close to 7 MB
@@ -40,6 +41,7 @@ Already covered on two phones: setup, invites, text, reply, reaction, offline se
 - [x] Group call with three people, and one of them leaving
 - [ ] Group call with four to eight people (N)
 - [ ] Declining on the lock screen while somebody else calls right after, and turning the phone while an invite link or an answered call waits (U)
+- [ ] A third person calling during a call on a locked phone: no second ringtone, the button still hangs up the first call, and the third rings once it is over (U)
 - [ ] Video call where one side turns the camera off and on, then both (U)
 - [ ] Hanging up while the server doesn't answer, then calling again at once (U)
 - [ ] A voice note that is being listened to before sending stops when the app goes to the background
@@ -66,6 +68,8 @@ Already covered on two phones: setup, invites, text, reply, reaction, offline se
 - [x] Notifications and background sync while the app is closed
 - [ ] Battery use of "Stay connected" on a real phone (N)
 - [ ] Upgrading from an older version with existing chats (N)
+- [ ] The security code in a chat's info is the same on both phones, and **The codes are the same** marks the person as checked (U)
+- [ ] A Space handed over while **Delete account** is open: the phone asks again and deletes nothing before that (U)
 
 ## App: network settings
 - [x] Nothing goes around a proxy that is down
@@ -91,6 +95,9 @@ Already covered on two phones: setup, invites, text, reply, reaction, offline se
 - [x] Stage channels: moved on and off the stage by a moderator
 - [x] Unread counts
 - [ ] A private vault with three or more people (N)
+- [ ] The app closed while a private vault is being made: there is one group, and the channel uses it (N)
+- [ ] A voice channel that somebody joins after more than ten minutes, through the relay only (U)
+- [ ] Removing a hub while the Space's main hub has a damaged channel, with real servers (U)
 - [ ] A restored Space whose server is gone: "Try again" and "Remove from this phone" under **Add** (U)
 - [ ] A long chat with a gap in its older messages: the second "Load older messages" button fills it (U)
 - [ ] A copied post without its author's signature says "Not signed by the author" (U, S)

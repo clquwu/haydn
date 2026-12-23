@@ -97,6 +97,7 @@ test('a channel can be created, slowed down, renamed and deleted', async ({ phon
   await tap(alice, 'Save channel');
   await expect(text(bob, `new-${channel}`).first()).toBeVisible();
   await tap(alice, 'Delete channel');
+  await expect(text(alice, 'Cancel')).toBeVisible();
   await tap(alice, 'Delete channel', true);
   await expect(text(alice, 'Channel deleted.')).toBeVisible();
   await closeSheet(alice);
@@ -138,6 +139,7 @@ test('a new invite code, removing, banning and leaving work', async ({ phones: {
   // The old code stops working, the new one lets Bob back in.
   const oldCode = await inviteCode(alice);
   await tap(alice, 'Rotate invite link');
+  await expect(text(alice, 'Cancel')).toBeVisible();
   await tap(alice, 'Rotate invite link', true);
   await expect(text(alice, 'Invite link rotated.')).toBeVisible();
   await closeSheet(alice);
@@ -164,6 +166,7 @@ test('a new invite code, removing, banning and leaving work', async ({ phones: {
 
   await openChannel(bob, 'general');
   await openInfo(bob, 'Leave Space');
+  await expect(text(bob, 'Cancel')).toBeVisible();
   await tap(bob, 'Leave Space', true);
   await expect(text(bob, 'Welcome everyone')).not.toBeVisible();
   await join(bob, id, code);

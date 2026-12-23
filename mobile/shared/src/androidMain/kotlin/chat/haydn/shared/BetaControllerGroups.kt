@@ -33,6 +33,8 @@ internal fun PersistedBetaBundle.isOwnerLost(owner: String, isFenced: (String) -
 internal suspend fun AndroidHaydnBetaController.createSmallGroupInternal(
     title: String,
     memberConversationIds: List<String>,
+    /** Saved in the same step as the group. Gets its ID. */
+    alongside: PersistedBetaBundle.(String) -> PersistedBetaBundle = { this },
 ): Result<String> = serializedTx {
     runCatching {
         val cleanTitle = requireNotNull(DisplayNamePolicy.clean(title)) { "Enter a group name." }
@@ -93,7 +95,7 @@ internal suspend fun AndroidHaydnBetaController.createSmallGroupInternal(
                     lastSyncLabel = "Group \"$cleanTitle\" created (${allAccounts.size} people)",
                     lastError = null,
                 ),
-            ),
+            ).alongside(groupIdHex),
         )
 
         // Fan out authenticated GroupSync("create") over each member's verified Coppice PQ 1:1 channel!
@@ -239,6 +241,8 @@ internal suspend fun AndroidHaydnBetaController.handleIncomingGroupSync(
     senderDisplayName: String,
     syncEvent: EventKind.GroupSync,
     createdAtMs: Long,
+    /** Changes that have to be saved together with a new message. */
+    alongside: (PersistedBetaBundle) -> PersistedBetaBundle = { it },
 ) {
     val gid = syncEvent.groupId
     val meAcct = bundle.appState.meAccountIdHex
@@ -315,7 +319,7 @@ internal suspend fun AndroidHaydnBetaController.handleIncomingGroupSync(
             val known = groupMessages(gid) ?: return
             // Null if this message is here already.
             val messageId = known.newId(innerEvent.eventIdHex, senderAccountIdHex, senderLabel)
-            fun show(message: BetaMessage) = addIncomingMessage(gid, message.copy(senderAccount = senderAccountIdHex))
+            fun show(message: BetaMessage) = addIncomingMessage(gid, message.copy(senderAccount = senderAccountIdHex), alongside)
 
             when (val k = innerEvent.kind) {
                 is EventKind.Text -> {
@@ -349,7 +353,7 @@ internal suspend fun AndroidHaydnBetaController.handleIncomingGroupSync(
                                     if (c.id == gid) c.withTimer(innerEvent).copy(messages = c.messages + notice) else c
                                 },
                             ),
-                        ),
+                        ).let(alongside),
                     )
                 }
                 is EventKind.Reaction -> {

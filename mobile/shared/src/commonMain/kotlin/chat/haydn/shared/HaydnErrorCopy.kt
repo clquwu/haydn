@@ -41,6 +41,8 @@ object HaydnErrorCopy {
 
     internal const val NOT_POSTED = "Not sent. The server didn’t take this message."
 
+    internal const val SAVE_UNKNOWN = "Couldn’t check if your message was saved. Restart Haydn and check the channel before sending again."
+
     internal const val EMPTY_RECORDING = "This voice note is empty. Record it again."
     internal const val LONG_RECORDING = "This voice note is too large. Try a shorter recording."
     internal const val EMPTY_FILE = "This file is empty. Choose another file."

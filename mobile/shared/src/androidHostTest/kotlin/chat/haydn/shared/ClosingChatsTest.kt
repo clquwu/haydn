@@ -55,6 +55,21 @@ class ClosingChatsTest {
     }
 
     @Test
+    fun aContactListThatIsFoundLateClosesItsChatsToo() {
+        val contacts = listOf(RecoveryContactEntry(old, "p", "Carol", originOperatorUrl = away, isOwner = true))
+        // The user's own servers have closed everything by then.
+        val waiting = bundle().withNothingRestoredYet().withOtherDevicesRemoved().copy(oldChatsToClose = emptyMap())
+        assertEquals(mapOf(away to listOf(old)), waiting.withOldChats(contacts))
+        assertEquals(emptyMap(), waiting.copy(othersRemovedByRestore = false).withOldChats(contacts), "the other devices still use them")
+        assertEquals(emptyMap(), waiting.copy(directoryUnchecked = emptyMap()).withOldChats(contacts), "the restore is over")
+    }
+
+    @Test
+    fun anAccountIsAlsoDeletedWhereAnOldChatIsStillToBeClosed() {
+        assertEquals(listOf(away, a, b), bundle().copy(oldChatsToClose = mapOf(away to listOf(old), a to listOf(""))).relaysOfAccount())
+    }
+
+    @Test
     fun aBundleFromAnOlderAppHasNothingToClose() {
         val json = kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
         val before = json.decodeFromString<PersistedBetaBundle>("""{"appState":{"meName":"Alice","relayAttestationStatus":"VERIFIED_TEE_ENCLAVE"}}""")

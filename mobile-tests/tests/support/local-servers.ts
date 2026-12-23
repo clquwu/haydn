@@ -59,8 +59,8 @@ export function localServers(name: string) {
       if (adb(phone, 'reverse', '--list').includes(`tcp:${port} `)) adb(phone, 'reverse', '--remove', `tcp:${port}`);
     },
     /** Reads or, while the server is stopped, changes a server's database. */
-    ask: (port: number, question: string) =>
-      execFileSync('sqlite3', [join(data(), `${port}`, 'haydn_relay_meta.sqlite'), question], { encoding: 'utf8' }).trim(),
+    ask: (port: number, question: string, database = 'haydn_relay_meta.sqlite') =>
+      execFileSync('sqlite3', [join(data(), `${port}`, database), question], { encoding: 'utf8' }).trim(),
     async stopAll() {
       clearInterval(keepRoutes);
       for (const [phone, ports] of routes) for (const port of ports) try { adb(phone, 'reverse', '--remove', `tcp:${port}`); } catch { /* Gone already. */ }

@@ -260,6 +260,27 @@ class LocalHistoryTest {
     }
 
     @Test
+    fun aSearchKnowsWhetherAPageIsStillDamaged() {
+        val unread = mutableSetOf<String>()
+        var page: List<BetaMessage>? = null
+        fun read() = readOrSkip("p", unread) { page }
+        assertNull(read(), "it is tried once more")
+        assertEquals(emptyList(), read())
+        assertEquals(setOf("p"), unread)
+        page = listOf(message(1))
+        assertEquals(page, read())
+        assertTrue(unread.isEmpty())
+    }
+
+    @Test
+    fun messagesWithTheSameTimeKeepTheirOrderHoweverTheyAreLoaded() {
+        val (first, second, third) = (1..9).map { message(it).copy(createdAtMs = 5) }.chunked(3)
+        val scrolled = third.withOlder(listOf(second)).withOlder(listOf(first))
+        assertEquals(first + second + third, scrolled)
+        assertEquals(scrolled, third.withOlder(listOf(second, first)), "a search result loads several at once")
+    }
+
+    @Test
     fun aChatThatGrewHereNeedsNothingFromTheSdk() {
         fun save(bundle: PersistedBetaBundle) = bundle.withOlderMessagesInPages { _, _ -> "page" }
         fun chat(upTo: Int) = HaydnAppState(conversations = listOf(BetaConversation("dm", "dm", "Ada", "ada", messages = (1..upTo).map { message(it).copy(coppiceCursor = it + 2L) })))

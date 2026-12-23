@@ -377,7 +377,7 @@ private fun AddSomeoneCard(
     val notice = when (target) {
         is ChatInput.Invite -> if (privacyClaims) "Your hello is sealed before sending."
             else "Check who sent you this link before you send your hello."
-        is ChatInput.Username -> "Your hello and your name are sealed before sending. Only the person with this username can read them."
+        is ChatInput.Username -> "Your hello and your name are sealed for the account that your server names for this username. Compare your security codes in the chat to be sure it’s the right person."
         null -> "Paste an invite link from a friend, or type their exact username."
     }
     val action = when (target) {

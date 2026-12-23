@@ -131,12 +131,12 @@ interface HaydnBetaController {
     suspend fun searchGifs(query: String, limit: Int = 20): Result<List<GifSearchItem>> =
         Result.success(emptyList())
 
-    /** Search or fetch trending GIFs including relay provider metadata (e.g. `"local"` offline test mode). */
-    suspend fun searchGifsPage(query: String, limit: Int = 20): Result<GifSearchResponse> =
+    /** The same with relay provider metadata (e.g. `"local"` offline test mode). [pos] is where an earlier answer says that more follow. */
+    suspend fun searchGifsPage(query: String, limit: Int = 20, pos: String? = null): Result<GifSearchResponse> =
         searchGifs(query, limit).map { GifSearchResponse(items = it) }
 
-    /** Fetch a relay-proxied GIF binary strictly from `/v1/gifs/...` on the configured relay origin. */
-    suspend fun downloadRelayGif(pathOrUrl: String): Result<ByteArray> =
+    /** Fetch a relay-proxied GIF binary strictly from `/v1/gifs/...` on the configured relay origin. [again]: the copy on this phone is broken. */
+    suspend fun downloadRelayGif(pathOrUrl: String, again: Boolean = false): Result<ByteArray> =
         Result.failure(UnsupportedOperationException("GIF proxy unavailable"))
 
     /** Add or remove a GIF from local favorites. Returns true when now favorited. */
@@ -225,9 +225,10 @@ interface HaydnBetaController {
 
     /**
      * Deletes the account on every server, with the Spaces it owns, and then everything on this phone. If a server
-     * doesn't confirm it, the phone keeps everything and [HaydnAppState.accountDeletion] names it.
+     * doesn't confirm it, the phone keeps everything and [HaydnAppState.accountDeletion] names it. It deletes nothing if
+     * the account owns a Space that isn't in [agreedSpaces]. That is null when trying again.
      */
-    suspend fun deleteAccount(): Result<Unit> =
+    suspend fun deleteAccount(agreedSpaces: Set<String>?): Result<Unit> =
         Result.failure(UnsupportedOperationException("Not supported on this platform"))
     /** True while [deleteAccount] asks the servers. */
     val deletingAccount: StateFlow<Boolean> get() = MutableStateFlow(false)
@@ -266,7 +267,10 @@ interface HaydnBetaController {
         Result.failure(UnsupportedOperationException("Not supported on this platform"))
     suspend fun fetchSpacePinnedMessages(spaceId: String, channelId: String): Result<List<SpaceMessageInfo>> =
         Result.success(emptyList())
-    suspend fun toggleSpaceMessageReaction(spaceId: String, channelId: String, eventId: String, emoji: String): Result<SpaceMessageInfo> =
+    /** [found] is the message as a search shows it, which may not be loaded. */
+    suspend fun toggleSpaceMessageReaction(
+        spaceId: String, channelId: String, eventId: String, emoji: String, found: SpaceMessageInfo? = null,
+    ): Result<SpaceMessageInfo> =
         Result.failure(UnsupportedOperationException("Not supported on this platform"))
     suspend fun createSpaceChannel(
         spaceId: String,

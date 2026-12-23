@@ -85,6 +85,11 @@ test('a message is only deleted once the store has done it, and nothing is compa
   await assert.rejects(keeper.remove('m'), /storage/);
   assert.equal(outbox.of('a').length, 1);
   store.save = save;
+  // Somebody chose to send it again before the store was asked.
+  outbox.retry('m');
+  await keeper.remove('m');
+  assert.equal(outbox.of('a').length, 1);
+  outbox.answered('m', false);
   await keeper.remove('m');
   assert.deepEqual([store.kept, outbox.of('a')], [[], []]);
 

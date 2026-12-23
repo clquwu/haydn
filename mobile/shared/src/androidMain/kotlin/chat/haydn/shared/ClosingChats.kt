@@ -32,12 +32,15 @@ internal fun PersistedBetaBundle.archivedChatsToClose(): Map<String, List<String
 /** After a restore that removed the other devices. */
 internal fun PersistedBetaBundle.withOtherDevicesRemoved() = copy(
     oldChatsToClose = appState.relayUrls.associate { clean(it) to listOf(ALL_CHATS) },
+    othersRemovedByRestore = true,
     appState = appState.copy(removalNotConfirmedBy = serversWithOwnRecord()),
 )
 
 /** Adds the chats that the backup names. Other people's servers are only asked about those. */
 internal fun PersistedBetaBundle.withOldChats(contacts: List<RecoveryContactEntry>): Map<String, List<String>> {
-    if (oldChatsToClose.isEmpty()) return oldChatsToClose
+    // The user's own servers can be done before the contact list of another one arrives.
+    val moreCanCome = othersRemovedByRestore && directoryUnchecked.isNotEmpty()
+    if (oldChatsToClose.isEmpty() && !moreCanCome) return oldChatsToClose
     // Read again later, the backup also names chats that were made since.
     val named = contacts.filter { it.isOwner && it.conversationId !in conversationMeta && it.originOperatorUrl.isNotBlank() && GROUP_ID.matches(it.conversationId) }
         .groupBy({ clean(it.originOperatorUrl) }, { it.conversationId })

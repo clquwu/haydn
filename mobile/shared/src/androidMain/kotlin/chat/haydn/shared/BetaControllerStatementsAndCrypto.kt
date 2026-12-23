@@ -321,6 +321,10 @@ internal fun AndroidHaydnBetaController.engageEgressFenceAndKeyChanged(conversat
     )
 }
 
+/** Checks all at the same time, so that several that don't answer take no longer than one. */
+internal suspend fun <T> Collection<T>.anyAtOnce(check: suspend (T) -> Boolean): Boolean =
+    coroutineScope { map { async { check(it) } }.awaitAll().any { it } }
+
 internal suspend fun AndroidHaydnBetaController.checkRelayHealthInternal() {
     val relay = relayClient()
     var healthyCount = 0
@@ -357,7 +361,7 @@ internal suspend fun AndroidHaydnBetaController.checkRelayHealthInternal() {
     }
     val total = relay.operatorUrls.size
     // Chats on other servers go on, even if none of the user's own servers answers.
-    val onlyChats = healthyCount == 0 && bundle.chatServers(includeArchived = false).any { server ->
+    val onlyChats = healthyCount == 0 && bundle.chatServers(includeArchived = false).anyAtOnce { server ->
         runCatching { relayClientForChat(server).health(server, expectedDeploymentHex = deploymentHex) }
             .getOrNull()?.let { it.ok && it.services.edge && it.deployment.equals(deploymentHex, ignoreCase = true) } == true
     }

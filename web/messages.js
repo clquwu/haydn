@@ -171,6 +171,8 @@ export class Keeper {
   /** Deletes a message here only once it's gone from the store too, or a reload would bring it back. */
   remove(id) {
     return this.#next(async () => {
+      // Somebody may just have chosen to send it again.
+      if (this.#outbox.get(id)?.state !== 'failed') return;
       await this.#save(this.#outbox.toSave().filter((message) => message.id !== id));
       this.#outbox.delete(id);
     });

@@ -20,6 +20,8 @@ class KnownServers(context: Context, private val controller: AndroidHaydnBetaCon
     val list: StateFlow<ServerList?> = _list.asStateFlow()
 
     init {
+        // An app that is released later could have an older list in it.
+        if (verified(builtIn)?.let { it.version == _list.value?.version } == true) saved.edit().putString(LIST, builtIn).apply()
         controller.spareServers = spareServers
         controller.useServerList(_list.value)
     }

@@ -42,8 +42,8 @@ internal suspend fun AndroidHaydnBetaController.noteDeletedContact(accountIdHex:
 }
 
 /** Every relay that has something of this account, as far as this phone knows. The account's own ones come last: they still help the others. */
-private fun PersistedBetaBundle.relaysOfAccount(): List<String> =
-    (chatServers() + serversDownSinceMs.filterValues { it == REMOVED_BY_USER }.keys + appState.relayUrls).map { it.trim().trimEnd('/') }
+internal fun PersistedBetaBundle.relaysOfAccount(): List<String> =
+    (chatServers() + oldChatsToClose.keys + serversDownSinceMs.filterValues { it == REMOVED_BY_USER }.keys + appState.relayUrls).map { it.trim().trimEnd('/') }
         .filter { it.isNotEmpty() }.asReversed().distinct().asReversed()
 
 /** Leaving a Space forgets where it was, but its hub keeps the name and the posts. */
@@ -59,16 +59,18 @@ private fun PersistedBetaBundle.hubsOfAccount(): List<String> = SpaceHubFailover
     emptyList(),
 )
 
-internal suspend fun AndroidHaydnBetaController.deleteAccountNow() = syncMutex.withLock {
+/** [agreed] are the Spaces that the user was asked about, or null when trying again. */
+internal suspend fun AndroidHaydnBetaController.deleteAccountNow(agreed: Set<String>? = null) = syncMutex.withLock {
     val me = state.value.meAccountIdHex
     check(state.value.isOnboarded && me.isNotBlank()) { "No account to delete" }
     val (hubs, relays) = serializedTx { bundle.hubsOfAccount() to bundle.relaysOfAccount() }
+    val (owners, mine) = ownersElsewhere(hubs)
+    state.value.spacesNotAgreedTo(agreed, mine)?.let { throw NotDoneException(it) }
     _deletingAccount.value = true
     try {
         changeDeletion { it.orNew((hubs + relays).distinct()) }
         runCatching { leaveSpaceVoice() }
         runCatching { endActiveCall() }
-        val owners = ownersElsewhere(hubs)
         // On each hub in turn, so that all of them agree. What doesn't answer here goes with the account below.
         for (space in state.value.spaces.filter { it.manifest.founderAccountHex == me }) {
             changeDeletion { it?.copy(spaces = it.spaces + (space.id to space.name)) }
@@ -163,22 +165,39 @@ private suspend fun AndroidHaydnBetaController.deleteOnRelay(server: String): De
 
 /**
  * A hub that was away when a Space changed hands would delete it together with its former owner. By hub and Space, who
- * the owner is by now.
+ * the owner is by now. With the Spaces that no hub knows another owner of.
  */
-private suspend fun AndroidHaydnBetaController.ownersElsewhere(hubs: List<String>): Map<Pair<String, String>, String> {
+private suspend fun AndroidHaydnBetaController.ownersElsewhere(hubs: List<String>): Pair<Map<Pair<String, String>, String>, Set<String>> {
     val client = spaceClient()
     val me = state.value.meAccountIdHex
     val known = hubs.filter { runCatching { client.accountStatus(it, me) }.getOrNull() == 200 }
-    return buildMap {
+    val all = mutableSetOf<String>()
+    val newer = buildMap {
         for (hub in known) {
             val claimed = runCatching { client.listSpaces(listOf(hub), me).second }.getOrDefault(emptyList()).filter { it.founderAccountHex == me }
             for (space in claimed) {
                 val others = (known - hub).mapNotNull { runCatching { client.manifest(it, me, space.spaceId) }.getOrNull() } +
                     state.value.spaces.filter { it.id == space.spaceId }.map { it.manifest }
+                all += space.spaceId
                 newerOwner(space, others)?.let { put(hub to space.spaceId, it) }
             }
         }
     }
+    return newer to all - newer.keys.map { it.second }.toSet()
+}
+
+/**
+ * Somebody may have handed a Space to this account after the user was asked which ones may go. [mine] are those that the
+ * hubs say are this account's. Null if nothing is in the way.
+ */
+internal fun HaydnAppState.spacesNotAgreedTo(agreed: Set<String>?, mine: Set<String>): String? {
+    // Some of it is deleted already, so there is no way back.
+    if (agreed == null && accountDeletion?.begun == true) return null
+    val owned = spaces.filter { it.manifest.founderAccountHex == meAccountIdHex }.map { it.id }.toSet()
+    val asked = agreed ?: (owned + accountDeletion?.spaces?.keys.orEmpty())
+    val others = spaces.filter { it.id !in asked && (it.id in owned || it.id in mine) }
+    if (others.isEmpty()) return null
+    return "Nothing was deleted. You are now also the owner of ${others.joinToString { it.name }}. Open “Delete account” again to decide about it."
 }
 
 private suspend fun AndroidHaydnBetaController.deleteOnHub(hub: String, owners: Map<Pair<String, String>, String>): DeletionAnswer {

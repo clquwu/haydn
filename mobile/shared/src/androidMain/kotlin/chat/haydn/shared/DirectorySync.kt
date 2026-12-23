@@ -20,6 +20,8 @@ private const val DAY_MS = 24 * HOUR_MS
 private const val MAX_RECOVERY_HUBS = 32
 /** Half of the first page, which has the Spaces. That is enough for about 70. */
 private const val MAX_SPACES_BYTES = 8_000
+/** For the servers and for the hubs, which are on the first page too. */
+private const val MAX_ADDRESSES_BYTES = 3_000
 
 private val fingerprintJson = Json { encodeDefaults = true }
 
@@ -55,6 +57,12 @@ internal fun PersistedBetaBundle.withDirectoryChecked(stored: StoredDirectory): 
 internal fun PersistedBetaBundle.spacesToRestore(): List<RecoverySpaceEntry> =
     (appState.spaces.map { RecoverySpaceEntry(it.id, it.activeHubUrl) } + pendingSpaceRestores).distinctBy { it.spaceId }.sortedBy { it.spaceId }
 
+/** Everything that [directorySnapshot] looks at. */
+private fun PersistedBetaBundle.directorySources(): List<Any> = listOf(
+    appState.conversations, conversationMeta, appState.meName, appState.relayUrls, appState.messageBackupEnabled, appState.spaces,
+    pendingSpaceRestores, sealedIntroPrivHex, sealedIntroPubHex, knownSpaceHubs,
+)
+
 /** The contact list as it is now, and a fingerprint that only changes with what is worth an upload. */
 internal fun PersistedBetaBundle.directorySnapshot(): Pair<RecoveryDirectoryPayload, String> {
     val app = appState
@@ -78,7 +86,7 @@ internal fun PersistedBetaBundle.directorySnapshot(): Pair<RecoveryDirectoryPayl
         revision = 0L,
         updatedAtMs = now,
         displayName = app.meName,
-        relayUrls = app.relayUrls,
+        relayUrls = app.relayUrls.fitting(MAX_ADDRESSES_BYTES),
         contacts = contacts,
         messageBackupEnabled = app.messageBackupEnabled,
         spaces = spacesToRestore().let { spaces ->
@@ -90,7 +98,7 @@ internal fun PersistedBetaBundle.directorySnapshot(): Pair<RecoveryDirectoryPayl
         },
         usernameKeyPrivHex = sealedIntroPrivHex,
         usernameKeyPubHex = sealedIntroPubHex,
-        knownSpaceHubs = knownSpaceHubs.takeLast(MAX_RECOVERY_HUBS),
+        knownSpaceHubs = knownSpaceHubs.takeLast(MAX_RECOVERY_HUBS).asReversed().fitting(MAX_ADDRESSES_BYTES).asReversed(),
     )
     // The time of a chat is that of the oldest message still in the state, so it moves with every new message.
     val stable = payload.copy(updatedAtMs = 0L, contacts = contacts.map { it.copy(createdAtMs = 0L) })
@@ -149,8 +157,9 @@ internal class DirectorySync(private val app: DirectoryPhone, private val dirKey
     /** Most syncs change nothing, and with many contacts it takes a while. */
     private fun hashNow(): String {
         val bundle = app.bundle
-        memory.directoryHash?.let { (of, hash) -> if (of === bundle) return hash }
-        return bundle.directorySnapshot().second.also { memory.directoryHash = bundle to it }
+        val sources = bundle.directorySources()
+        memory.directoryHash?.let { (of, hash) -> if (of == sources) return hash }
+        return bundle.directorySnapshot().second.also { memory.directoryHash = sources to it }
     }
 
     /** True if something was uploaded. Fails if no server has the list as it is now, or with [force] if none took it. */
