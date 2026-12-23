@@ -121,6 +121,8 @@ export class Keeper {
   #store;
   /** What is in the store. Until that is known nothing is saved, because that would replace it. */
   #saved;
+  /** The outbox as of the last save, so that its messages aren't compared every few seconds. */
+  #version;
   #last = Promise.resolve();
 
   constructor(outbox, store) {
@@ -158,7 +160,20 @@ export class Keeper {
 
   /** Saves what has changed, and puts back what an earlier page left behind. What fails is done by the next call. */
   keep() {
-    return this.#next(() => this.#save(this.#outbox.toSave())).catch(() => {});
+    return this.#next(async () => {
+      const { version } = this.#outbox;
+      if (version === this.#version) return;
+      await this.#save(this.#outbox.toSave());
+      this.#version = version;
+    }).catch(() => {});
+  }
+
+  /** Deletes a message here only once it's gone from the store too, or a reload would bring it back. */
+  remove(id) {
+    return this.#next(async () => {
+      await this.#save(this.#outbox.toSave().filter((message) => message.id !== id));
+      this.#outbox.delete(id);
+    });
   }
 }
 

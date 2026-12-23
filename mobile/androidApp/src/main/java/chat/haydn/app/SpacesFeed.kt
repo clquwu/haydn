@@ -26,11 +26,10 @@ internal class SpacesFeed(
 @Composable
 internal fun rememberSpacesFeed(
     space: BetaSpace?, channel: SpaceChannel?, vault: BetaConversation?, controller: HaydnBetaController,
-    me: String, myName: String, visible: Boolean, openMessage: (SpaceMessage) -> Unit,
+    drafts: Drafts, me: String, myName: String, visible: Boolean, openMessage: (SpaceMessage) -> Unit,
 ): SpacesFeed = key(space?.id, channel?.id, channel?.kind, vault?.id, channel?.readOnly, channel?.canBrowse) {
     val scope = rememberCoroutineScope()
     var query by remember { mutableStateOf("") }
-    var sending by remember { mutableStateOf(false) }
     var reply by remember { mutableStateOf<SpaceMessage?>(null) }
     var replyNumber by remember { mutableIntStateOf(0) }
     var feedback by remember { mutableStateOf<String?>(null) }
@@ -40,6 +39,8 @@ internal fun rememberSpacesFeed(
     var changes by remember { mutableIntStateOf(0) }
     val sid = space?.id.orEmpty()
     val cid = channel?.id.orEmpty()
+    val draft = drafts.inSpace(me, sid, cid)
+    val sending = drafts.isSending(draft)
     val hosted = channel?.canReadHosted == true && space?.supportsHostedText(cid) == true
     val browsing = visible && channel?.canBrowse == true && (hosted || vault != null)
     val active = browsing && channel?.canChat == true
@@ -67,8 +68,8 @@ internal fun rememberSpacesFeed(
             !hosted -> emptyList()
             else -> {
                 val rows = if (query.isBlank()) events else space.searchHits(page?.events.orEmpty())
-                val byId = if (query.isBlank()) events.associateBy { it.eventId }
-                    else (rows + events).associateBy { it.eventId }
+                val here = events.associateBy { it.eventId }
+                val byId = if (query.isBlank()) here else here + rows.associate { it.eventId to newerOf(it, here[it.eventId]) }
                 rows.map { row ->
                     (byId[row.eventId] ?: row).toMessage(space.manifest, byId).copy(
                         foundIn = if (row.channelId == cid) null
@@ -78,12 +79,14 @@ internal fun rememberSpacesFeed(
             }
         }
     }
+    val searchingVault = vault != null && query.isNotBlank()
     val status = when {
         channel?.canReadHosted == true && space != null && cid in space.vaultConversationIdByChannel ->
             "This channel replaced a private vault, so it stays closed here. An admin can make it again with another name."
         vault?.isLocked == true -> "Unlock this chat to view its messages."
         vault?.isReadOnlyArchive == true -> "This chat is read-only."
         loading -> "Loading older messages…"
+        searchingVault && hasOlder(vault, null, null) -> feedback ?: "Only the messages loaded so far were searched."
         query.isBlank() || !hosted -> feedback
         query.trim().length < 2 -> "Enter at least two characters."
         searchError != null -> searchError
@@ -93,17 +96,18 @@ internal fun rememberSpacesFeed(
     }
     val before = events.minOfOrNull { it.seq }
     val oldest = if (hosted && before != null) HubPosition(space?.activeHubUrl.orEmpty(), before) else null
-    val canPage = !loading && query.isBlank() && hasOlder(vault, oldest, firstOfAll)
+    val canPage = !loading && (query.isBlank() || searchingVault) && hasOlder(vault, oldest, firstOfAll)
     val loadOlder: () -> Unit = {
         if (browsing && !loading) {
             loading = true
             scope.launch {
-                val result = if (vault != null) controller.loadOlderMessages(vault.id)
+                val asked = query
+                fun now() = controller.state.value.conversations.firstOrNull { chat -> chat.id == vault?.id }
+                val result = if (vault != null) loadOlderUntilShown(asked, ::now, { query == asked }) { controller.loadOlderMessages(vault.id) }
                     else controller.loadOlderSpaceMessages(sid, cid, requireNotNull(before), 50)
                 result.onSuccess {
                     if (it == 0) firstOfAll = oldest
-                    val now = controller.state.value.conversations.firstOrNull { chat -> chat.id == vault?.id }
-                    feedback = olderMessagesNote(it, more = hasOlder(now, null, null))
+                    feedback = if (asked.isBlank()) olderMessagesNote(it, more = hasOlder(now(), null, null)) else null
                 }.onFailure {
                     // It wouldn't work the next time either.
                     if (it is NotDoneException) firstOfAll = oldest
@@ -145,17 +149,15 @@ internal fun rememberSpacesFeed(
         everywhere.takeIf { hosted && searchable > 1 }, { everywhere = it }, status, sending,
         send = { body, confirm ->
             if (active && !sending) {
-                sending = true
                 feedback = null
                 val target = reply
-                scope.launch {
+                drafts.send(draft) {
                     controller.sendSpaceMessage(sid, cid, body, target?.id)
                         .onSuccess {
                             if (reply == target) reply = null
                             confirm()
                         }
                         .onFailure { feedback = HaydnErrorCopy.send(it, "Couldn’t send your message. Try again.") }
-                    sending = false
                 }
             }
         },

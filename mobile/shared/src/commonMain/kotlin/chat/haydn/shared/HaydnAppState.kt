@@ -118,31 +118,7 @@ data class HaydnAppState(
         else -> if (inSettings) "No public username" else "Invite only · No public username"
     }
 
-    fun searchVisibleMessages(query: String, timeOf: (BetaMessage) -> String = { it.timeLabel }): List<LocalSearchHit> {
-        val needle = query.trim().lowercase()
-        if (needle.isEmpty()) return emptyList()
-        val hits = mutableListOf<LocalSearchHit>()
-        for (chat in conversations) {
-            if (chat.isLocked) continue
-            for (msg in chat.messages) {
-                if (msg.hiddenLocally) continue
-                val text = msg.text ?: msg.voiceCaption ?: msg.fileName ?: continue
-                if (text.lowercase().contains(needle)) {
-                    hits.add(
-                        LocalSearchHit(
-                            conversationId = chat.id,
-                            conversationTitle = chat.title,
-                            messageId = msg.eventIdHex,
-                            snippet = text.take(120),
-                            timeLabel = timeOf(msg),
-                            expiresAtMs = msg.expiresAtMs,
-                        ),
-                    )
-                }
-            }
-        }
-        return hits
-    }
+    fun searchVisibleMessages(query: String): List<LocalSearchHit> = conversations.searchVisible(query, enough = Int.MAX_VALUE).first
 
     /** Plain-language "Who can see what?" rows reflecting actual active settings. */
     fun privacyTransparencyRows(): List<PrivacyObserverRow> = listOf(
@@ -335,6 +311,43 @@ data class LocalSearchHit(
     val timeLabel: String,
     val expiresAtMs: Long? = null,
 )
+
+/**
+ * The matches among the loaded messages, one chat after the other until there are [enough]. Also returns the chats that
+ * are left for the next time.
+ */
+internal fun List<BetaConversation>.searchVisible(
+    query: String,
+    enough: Int,
+    timeOf: (BetaMessage) -> String = { it.timeLabel },
+): Pair<List<LocalSearchHit>, List<String>> {
+    val needle = query.trim().lowercase()
+    if (needle.isEmpty()) return emptyList<LocalSearchHit>() to emptyList()
+    val hits = mutableListOf<LocalSearchHit>()
+    val left = mutableListOf<String>()
+    for (chat in this) {
+        if (chat.isLocked) continue
+        if (hits.size >= enough) {
+            left += chat.id
+            continue
+        }
+        for (msg in chat.messages) {
+            if (msg.hiddenLocally) continue
+            val text = msg.text ?: msg.voiceCaption ?: msg.fileName ?: continue
+            if (text.lowercase().contains(needle)) {
+                hits += LocalSearchHit(
+                    conversationId = chat.id,
+                    conversationTitle = chat.title,
+                    messageId = msg.eventIdHex,
+                    snippet = text.take(120),
+                    timeLabel = timeOf(msg),
+                    expiresAtMs = msg.expiresAtMs,
+                )
+            }
+        }
+    }
+    return hits to left
+}
 
 /** Audit Codex R11-M10: explicit resumable search result distinguishing exhaustive vs partial scan. */
 data class LocalSearchResult(

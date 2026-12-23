@@ -139,6 +139,22 @@ class HaydnSharedTest {
     }
 
     @Test
+    fun aSearchWithManyMatchesComesInParts() {
+        var left = List(100) { chat ->
+            BetaConversation("c$chat", "c$chat", "Chat", "", messages = List(50) { BetaMessage("$chat-$it", fromMe = true, senderName = null, text = "Yes", createdAtMs = 1, timeLabel = "") })
+        }
+        val all = left.flatMap { chat -> chat.messages.map { it.eventIdHex } }
+        val found = mutableListOf<String>()
+        while (left.isNotEmpty()) {
+            val (hits, notYet) = left.searchVisible("yes", enough = 200)
+            assertTrue(hits.size in 1..249)
+            found += hits.map { it.messageId }
+            left = left.filter { it.id in notYet }
+        }
+        assertEquals(all, found, "each of them once")
+    }
+
+    @Test
     fun aDelayedAnswerOrHangUpLeavesTheNextCallAlone() {
         val sm = CallStateMachine()
         fun ring(id: String) = sm.onIncomingOffer(id, "chat", "Amara", video = false, peerRequestsRelayOnly = false, localHideIp = false, sdp = "v=0")

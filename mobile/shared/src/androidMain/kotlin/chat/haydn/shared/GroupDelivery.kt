@@ -1,6 +1,7 @@
 package chat.haydn.shared
 
 import java.util.Base64
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.yield
 
 /**
@@ -92,14 +93,21 @@ internal fun saveOrReload(save: () -> Unit, reload: () -> Unit, isSaved: () -> B
 
 /**
  * [sendNext] sends one copy to a member and is false after the last. Each member gets one per round, so nobody waits for all
- * that another one missed. In between, others get their turn.
+ * that another one missed. In between, others get their turn. Where it fails, only that member has to wait for the next sync.
  */
 internal suspend fun sendInTurns(accounts: List<String>, sendNext: suspend (String) -> Boolean) {
     var left = accounts
     while (left.isNotEmpty()) left = left.filter {
         yield()
-        sendNext(it)
+        runCatching { sendNext(it) }.getOrElse { e -> if (e is CancellationException) throw e else false }
     }
+}
+
+/** A group that lost its owner [connect]s nobody any more, but what was sent before still goes out. */
+internal suspend fun List<BetaConversation>.tendGroups(connect: suspend () -> Unit, deliver: suspend () -> Unit) {
+    if (none { it.isGroup }) return
+    if (any { it.isGroup && !it.isReadOnlyArchive }) connect()
+    deliver()
 }
 
 /** [account] has its copy of a group message now. */
@@ -144,9 +152,13 @@ internal fun PersistedBetaBundle.withSettledGroupMessages(): PersistedBetaBundle
             }
         }
     }
-    return (smallGroups.keys - archivedGroups()).fold(this) { next, groupId ->
+    fun isOpen(message: BetaMessage) = message.isUndelivered && message.notSentTo.isNotEmpty()
+    // Every sync comes by here, and mostly there is nothing to settle.
+    val open = appState.conversations.filter { it.id in smallGroups && it.messages.any(::isOpen) }.map { it.id }
+    if (open.isEmpty()) return this
+    return (open - archivedGroups()).fold(this) { next, groupId ->
         next.mapGroupMessages(groupId) { message ->
-            if (!message.isUndelivered || message.notSentTo.isEmpty()) return@mapGroupMessages message
+            if (!isOpen(message)) return@mapGroupMessages message
             val others = smallGroups.getValue(groupId).memberAccountIds.size - 1
             val waiting = message.notSentTo.any { account ->
                 waitingGroupEvents[account].orEmpty().any { it.eventIdHex == message.eventIdHex } ||

@@ -155,7 +155,7 @@ object BrowserCompanion {
         val newest = chat.messages.asReversed().asSequence()
             .filter { !it.hiddenLocally }
             .take(MAX_MESSAGES_PER_CHAT)
-            .map { toBrowser(it, reactions?.get(it.eventIdHex) ?: it.reactions, it.replyExpiresAtMs ?: expiry[it.replyToEventIdHex]) }
+            .map { toBrowser(it, it.reactions.changedBy(reactions?.get(it.eventIdHex)), it.replyExpiresAtMs ?: expiry[it.replyToEventIdHex]) }
             .takeWhile { room -= json.encodeToString(it).encodeToByteArray().size + 1; room > 0 }
             .toList()
         return BrowserChat(

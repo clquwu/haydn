@@ -20,11 +20,13 @@ import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
 import android.os.SystemClock
+import androidx.annotation.RequiresApi
 import androidx.core.app.NotificationCompat
 import androidx.core.app.Person
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import chat.haydn.shared.ActiveCallState
+import chat.haydn.shared.ActiveSpaceVoiceState
 import chat.haydn.shared.AndroidHaydnBetaController
 import chat.haydn.shared.CALL_NOT_ANSWERED
 import chat.haydn.shared.CallPhase
@@ -32,6 +34,8 @@ import chat.haydn.shared.PlatformCrypto
 import chat.haydn.shared.StorageInitState
 import chat.haydn.shared.SyncPollingPolicy
 import chat.haydn.shared.NetworkWatch
+import chat.haydn.shared.VOICE_NOT_LET_IN
+import chat.haydn.shared.VOICE_ROOM_FULL
 import chat.haydn.shared.WakeAnswer
 import chat.haydn.shared.WakeChannels
 import chat.haydn.shared.WakeWatch
@@ -66,9 +70,23 @@ import kotlin.random.Random
 
 internal val CallPhase.ongoing get() = this != CallPhase.IDLE && this != CallPhase.ENDED
 
+/** Whether somebody is in a voice channel of a Space, and not turned away, removed or paused. */
+internal val ActiveSpaceVoiceState?.isIn get() = this != null &&
+    statusLabel !in listOf(VOICE_ROOM_FULL, VOICE_NOT_LET_IN, "Removed from stage", "Paused: IP hiding turned on")
+
+/** What Android has to let the service use while the app isn't in front. */
+@RequiresApi(30)
+internal fun mediaTypes(call: ActiveCallState, inVoiceChannel: Boolean, allowed: (String) -> Boolean): Int {
+    val talking = call.phase.ongoing && call.phase != CallPhase.INCOMING_RINGING
+    val microphone = (talking || inVoiceChannel) && allowed(Manifest.permission.RECORD_AUDIO)
+    val camera = talking && call.videoEnabled && allowed(Manifest.permission.CAMERA)
+    return (if (microphone) ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE else 0) or
+        (if (camera) ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA else 0)
+}
+
 /**
- * Checks for messages and calls while the app is not in front, rings, and keeps the microphone on during a call.
- * Runs while "Stay connected" is on or a call is going, and stops itself otherwise.
+ * Checks for messages and calls while the app is not in front, rings, and keeps the microphone on during a call and in
+ * a voice channel. Runs while "Stay connected" is on or one of those is going, and stops itself otherwise.
  */
 class HaydnConnectionService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -99,7 +117,7 @@ class HaydnConnectionService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         // Android expects this within seconds, before the account is even loaded.
         val controller = HaydnAppControllerHolder.get(this)
-        if (!show(controller.activeCall.value, appInFront.value, lockedCall.value)) {
+        if (!show(controller.activeCall.value, controller.activeSpaceVoice.value.isIn, appInFront.value, lockedCall.value)) {
             stopSelf()
             return START_NOT_STICKY
         }
@@ -141,18 +159,20 @@ class HaydnConnectionService : Service() {
             if (controller.state.value.storageInitState == StorageInitState.READY) break
             withTimeoutOrNull(60_000L) { lockChanges.first { it != change } }
         }
+        val inVoiceChannel = controller.activeSpaceVoice.map { it.isIn }.distinctUntilChanged()
         scope.launch {
-            combine(controller.state.map { it.isOnboarded && it.stayConnected }, controller.activeCall, controller.endingCalls) { on, call, ending ->
-                on || call.phase.ongoing || ending > 0
-            }.distinctUntilChanged().first { !it }
+            combine(
+                controller.state.map { it.isOnboarded && it.stayConnected }, controller.activeCall, controller.endingCalls, inVoiceChannel,
+            ) { on, call, ending, inVoice -> on || call.phase.ongoing || ending > 0 || inVoice }.distinctUntilChanged().first { !it }
             stopSelf()
         }
         scope.launch {
             // Locking the phone hides the name in a notification that is already there.
-            combine(controller.activeCall, appInFront, lockedCall, lockChanges, deviceLocked) { call, front, locked, change, device ->
-                Triple(call, front, locked) to (change to device)
+            val phoneLock = combine(lockChanges, deviceLocked) { change, device -> change to device }
+            combine(controller.activeCall, inVoiceChannel, appInFront, lockedCall, phoneLock) { call, inVoice, front, locked, lock ->
+                Triple(call, front, locked) to (inVoice to lock)
             }
-                .distinctUntilChanged().collect { (now, _) -> show(now.first, now.second, now.third) }
+                .distinctUntilChanged().collect { (now, more) -> show(now.first, more.first, now.second, now.third) }
         }
         scope.launch { appInFront.collect { if (it) lockedCall.value = false } }
         scope.launch {
@@ -200,8 +220,8 @@ class HaydnConnectionService : Service() {
         val lock = getSystemService(PowerManager::class.java).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "haydn:connection")
         wakeLock = lock
         scope.launch {
-            val inCall = combine(controller.activeCall, lockedCall, controller.endingCalls) { call, ringing, ending ->
-                call.phase.ongoing || ringing || ending > 0
+            val inCall = combine(controller.activeCall, lockedCall, controller.endingCalls, inVoiceChannel) { call, ringing, ending, inVoice ->
+                call.phase.ongoing || ringing || ending > 0 || inVoice
             }
             combine(inCall, appInFront, NetworkWatch.online, nothingToCheck, SyncPollingPolicy::keepsPhoneAwake).collect { if (it && !lock.isHeld) lock.acquire() else if (!it && lock.isHeld) lock.release() }
         }
@@ -337,7 +357,7 @@ class HaydnConnectionService : Service() {
     }
 
     /** Shows the notification that fits [call]. Returns false if Android refuses to keep the service running. */
-    private fun show(call: ActiveCallState, appInFront: Boolean, lockedCall: Boolean): Boolean {
+    private fun show(call: ActiveCallState, inVoiceChannel: Boolean, appInFront: Boolean, lockedCall: Boolean): Boolean {
         HaydnAlerts.createChannels(this)
         val ongoing = call.phase.ongoing || lockedCall
         val locked = keyguard.isKeyguardLocked
@@ -347,16 +367,13 @@ class HaydnConnectionService : Service() {
         val notification = when {
             lockedCall && !appInFront -> ringing(ActiveCallState(), "Haydn", locked = true)
             // The app shows its own call screen.
-            !ongoing || appInFront -> quiet(if (ongoing) "Call in progress" else "Connected")
+            !ongoing || appInFront -> quiet(if (ongoing) "Call in progress" else if (inVoiceChannel) "In a voice channel" else "Connected")
             call.phase == CallPhase.INCOMING_RINGING -> ringing(call, name, locked)
             else -> inCall(call, name, keyguard.isDeviceLocked)
         }
         val id = if (ongoing && !appInFront) CALL_NOTIFICATION else CONNECTED_NOTIFICATION
         val base = if (Build.VERSION.SDK_INT >= 34) ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE else 0
-        val media = if (Build.VERSION.SDK_INT >= 30 && call.phase.ongoing && call.phase != CallPhase.INCOMING_RINGING) {
-            (if (allowed(Manifest.permission.RECORD_AUDIO)) ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE else 0) or
-                (if (call.videoEnabled && allowed(Manifest.permission.CAMERA)) ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA else 0)
-        } else 0
+        val media = if (Build.VERSION.SDK_INT >= 30) mediaTypes(call, inVoiceChannel, ::allowed) else 0
         // Android only allows adding the microphone while the app is in front. The call goes on either way.
         return runCatching { ServiceCompat.startForeground(this, id, notification, base or media) }
             .recoverCatching { ServiceCompat.startForeground(this, id, notification, base) }

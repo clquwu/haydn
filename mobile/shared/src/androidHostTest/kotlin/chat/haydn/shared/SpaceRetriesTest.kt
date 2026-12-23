@@ -262,4 +262,12 @@ class SpaceRetriesTest {
             }
         }
     }
+
+    @Test
+    fun aLongSearchIsSentWholeOrNotAtAll() {
+        val long = "word ".repeat(24) + "last 👍"
+        assertEquals(long, spaceSearchTerm(" $long "))
+        assertEquals(400, spaceSearchTerm("é".repeat(200)).encodeToByteArray().size)
+        assertFailsWith<NotDoneException> { spaceSearchTerm("é".repeat(200) + "a") }
+    }
 }

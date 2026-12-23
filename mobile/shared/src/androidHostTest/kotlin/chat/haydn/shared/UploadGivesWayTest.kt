@@ -18,9 +18,11 @@ class UploadGivesWayTest {
             // Takes the connection and never answers.
             thread(isDaemon = true) {
                 try {
-                    server.accept()
-                    someoneWaits.set(true)
-                    Thread.sleep(30_000)
+                    // Kept, because one that nobody holds may be closed at any time.
+                    server.accept().use {
+                        someoneWaits.set(true)
+                        Thread.sleep(30_000)
+                    }
                 } catch (_: IOException) {
                 }
             }

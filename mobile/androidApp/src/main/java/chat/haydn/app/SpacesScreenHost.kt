@@ -74,7 +74,7 @@ internal fun SpacesScreenHost(
     val vault = if (channel?.kind == ChannelKind.Vault) {
         space?.vaultConversation(channel.id, appState.conversations)
     } else null
-    val feed = rememberSpacesFeed(space, channel, vault, controller, appState.meAccountIdHex, appState.nameInSpaces, visible) { barMessageId = it.id }
+    val feed = rememberSpacesFeed(space, channel, vault, controller, drafts, appState.meAccountIdHex, appState.nameInSpaces, visible) { barMessageId = it.id }
     val messageBar = spaceMessageBar(space, cid, appState.meAccountIdHex, controller, feed, access, barMessageId,
         dismiss = { barMessageId = null }) { id ->
         sheet = SpaceSheetRequest(SpaceSheet.Message, channelId = cid, messageId = id)
@@ -111,7 +111,9 @@ internal fun SpacesScreenHost(
         voiceJoinError = voiceJoinError, waitingSpaces = appState.waitingSpaces.size,
         actions = SpacesActions(
             canManageChannels = access.channels,
-            useOfferedGroup = { if (sid != null && cid != null) scope.launch { controller.useOfferedVault(sid, cid) } },
+            useOfferedGroup = {
+                if (sid != null && cid != null) scope.launch { saveOrSay(context) { controller.useOfferedVault(sid, cid).getOrThrow() } }
+            },
             chats = onChats, you = onYou, selectSpace = { selected = it },
             sheet = { sheet = SpaceSheetRequest(it, channelId = cid) },
             selectChannel = { channelId = it }, chatVisible = { visible = it },

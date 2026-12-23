@@ -1,8 +1,18 @@
 package chat.haydn.app
 
+import android.app.Application
 import androidx.compose.foundation.text.input.TextFieldState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import chat.haydn.shared.AndroidVoiceRecorder
 import chat.haydn.shared.HaydnAppState
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.launch
 
 /**
  * What was typed and not sent, for each chat and each channel of a Space. Outlives the screen and turning the phone, but
@@ -12,6 +22,10 @@ internal class Drafts : ViewModel() {
     private data class Place(val account: String, val space: String?, val chat: String)
 
     private val texts = HashMap<Place, TextFieldState>()
+    private val sending = mutableStateListOf<TextFieldState>()
+
+    /** The message of the open chat that the next one answers. */
+    var replyTargetMessageId by mutableStateOf<String?>(null)
 
     fun inChat(account: String, chat: String) = texts.getOrPut(Place(account, null, chat)) { TextFieldState() }
 
@@ -25,5 +39,54 @@ internal class Drafts : ViewModel() {
         texts.keys.retainAll((chats + channels).toSet())
     }
 
-    fun clear() = texts.clear()
+    fun clear() {
+        texts.clear()
+        replyTargetMessageId = null
+    }
+
+    fun isSending(draft: TextFieldState) = draft in sending
+
+    /**
+     * Goes on when the phone is turned or another channel opens. Otherwise a message could be saved and still be in the
+     * composer, where the next tap sends it again.
+     */
+    fun send(draft: TextFieldState, scope: CoroutineScope = viewModelScope, work: suspend () -> Unit) {
+        if (isSending(draft)) return
+        sending += draft
+        scope.launch {
+            try {
+                work()
+            } finally {
+                sending -= draft
+            }
+        }
+    }
+}
+
+/** The voice note that isn't sent yet. Turning the phone recreates the activity but not this. */
+internal class VoiceNoteDraft(app: Application) : AndroidViewModel(app) {
+    val recorder = AndroidVoiceRecorder(app)
+    /** The chat it is for. */
+    var conversationId by mutableStateOf<String?>(null)
+    var sending by mutableStateOf(false)
+        private set
+
+    fun send(work: suspend () -> Unit) {
+        if (sending) return
+        sending = true
+        viewModelScope.launch {
+            try {
+                work()
+            } finally {
+                sending = false
+            }
+        }
+    }
+
+    fun discard() {
+        conversationId = null
+        recorder.discard()
+    }
+
+    override fun onCleared() = recorder.discard()
 }

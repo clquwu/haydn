@@ -74,6 +74,32 @@ test('a message written before the old ones are read does not replace them', asy
   assert.deepEqual(store.kept.map((m) => m.id).sort(), ['m', 'n']);
 });
 
+test('a message is only deleted once the store has done it, and nothing is compared without a change', async () => {
+  const store = new Store();
+  store.kept = [{ id: 'm', chat: 'a', text: 'hi', at: 5, state: 'failed' }];
+  const outbox = new Outbox();
+  const keeper = new Keeper(outbox, store);
+  await keeper.keep();
+  const { save } = store;
+  store.save = async () => { throw new Error('storage'); };
+  await assert.rejects(keeper.remove('m'), /storage/);
+  assert.equal(outbox.of('a').length, 1);
+  store.save = save;
+  await keeper.remove('m');
+  assert.deepEqual([store.kept, outbox.of('a')], [[], []]);
+
+  await keeper.keep();
+  outbox.toSave = () => { throw new Error('looked again'); };
+  await keeper.keep();
+  delete outbox.toSave;
+  outbox.add('n', 'a', 'quick', 6);
+  store.save = async () => { throw new Error('storage'); };
+  await keeper.keep();
+  store.save = save;
+  await keeper.keep();
+  assert.deepEqual(store.kept.map((m) => m.id), ['n']);
+});
+
 test('a message is only taken once it is saved, and saved ones survive a store that fails', async () => {
   const store = new Store();
   store.kept = [{ id: 'm', chat: 'a', text: 'hi', at: 5, state: 'waiting' }];

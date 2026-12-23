@@ -35,9 +35,9 @@ function textsOn(phone: Phone) {
 export const test = base.extend<{ failureShots: void }, { phones: { alice: Phone; bob: Phone } }>({
   phones: [async ({}, use) => {
     // Alice's connection starts the mobilecli server, so it has to close last.
-    const alice = await launch(process.env.HAYDN_PHONE_A ?? 'haydn_a');
+    const alice = await launch('haydn_a');
     try {
-      const bob = await launch(process.env.HAYDN_PHONE_B ?? 'haydn_b');
+      const bob = await launch('haydn_b');
       try {
         await use({ alice, bob });
       } finally {

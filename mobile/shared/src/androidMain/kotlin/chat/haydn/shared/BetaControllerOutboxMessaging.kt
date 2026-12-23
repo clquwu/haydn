@@ -219,9 +219,7 @@ internal suspend fun AndroidHaydnBetaController.sendEventInternal(
         nextOutboxSequence = seq + 1,
         unretiredSinceLastRetire = meta.unretiredSinceLastRetire + 1,
     )
-    val quoted = (event.kind as? EventKind.Text)?.replyToHex?.let { targetId ->
-        convo.messages.firstOrNull { it.eventIdHex == targetId }
-    }
+    val quoted = bundle.quotedMessage(conversationId, (event.kind as? EventKind.Text)?.replyToHex, hydratedOlderMessages)
     val initialDelivery = if (updatedMeta.enrollmentComplete && bundle.appState.relayConnected) {
         BetaDeliveryStatus.SENDING
     } else {
@@ -851,9 +849,7 @@ internal suspend fun AndroidHaydnBetaController.pollConversationMessages(meta: C
     var newUnread = convo.unreadCount
     var receivedUserMessage = false
     val newUnnotifiedMsgKeys = mutableListOf<String>()
-    var nextChatReactionIdx = bundle.reactionIndex[convo.id].orEmpty()
-    val deferredHydratedReactions = mutableMapOf<String, Map<String, String>>()
-    var reactionsMutated = false
+    var reactions = bundle.reactionIndex[convo.id].orEmpty()
     var decryptedPeerMessage = false
     val newExpiringRows = mutableMapOf<String, Long>()
     var timed = convo
@@ -907,7 +903,7 @@ internal suspend fun AndroidHaydnBetaController.pollConversationMessages(meta: C
 
         when (val k = decoded.kind) {
             is EventKind.Text -> {
-                val quoted = mutableMsgs.quoted(k.replyToHex)
+                val quoted = mutableMsgs.quoted(k.replyToHex) ?: bundle.quotedMessage(convo.id, k.replyToHex, hydratedOlderMessages, nowMs)
                 mutableMsgs.add(
                     BetaMessage(
                         eventIdHex = decoded.eventIdHex,
@@ -932,25 +928,13 @@ internal suspend fun AndroidHaydnBetaController.pollConversationMessages(meta: C
                 }
             }
             is EventKind.Reaction -> {
-                // Audit Codex R11-M08: persist incoming reactions in durable reactionIndex AND update BOTH
-                // recent projection AND hydrated older pages so reactions on older messages are NEVER lost!
-                nextChatReactionIdx = nextChatReactionIdx.withReaction(
+                reactions = reactions.withReaction(
                     target = k.targetIdHex,
                     actor = meta.peerAccountIdHex,
                     emoji = k.emoji,
-                    known = knownMessageIds(convo.id),
-                    before = mutableMsgs.firstOrNull { it.eventIdHex == k.targetIdHex }?.reactions
-                        ?: hydratedOlderMessages[convo.id]?.firstOrNull { it.eventIdHex == k.targetIdHex }?.reactions
-                        ?: emptyMap(),
+                    before = (mutableMsgs.firstOrNull { it.eventIdHex == k.targetIdHex }
+                        ?: hydratedOlderMessages[convo.id]?.firstOrNull { it.eventIdHex == k.targetIdHex })?.reactions,
                 )
-                val nextReactions = nextChatReactionIdx[k.targetIdHex].orEmpty()
-                reactionsMutated = true
-                val idx = mutableMsgs.indexOfFirst { it.eventIdHex == k.targetIdHex }
-                if (idx >= 0) {
-                    mutableMsgs[idx] = mutableMsgs[idx].copy(reactions = nextReactions)
-                }
-                // Audit Codex R12-M08: defer hydratedOlderMessages mutation until AFTER commitBundle succeeds!
-                deferredHydratedReactions[k.targetIdHex] = nextReactions
             }
             is EventKind.VoiceNote -> {
                 mutableMsgs.add(
@@ -1104,13 +1088,6 @@ internal suspend fun AndroidHaydnBetaController.pollConversationMessages(meta: C
         it.fromMe && (it.delivery == BetaDeliveryStatus.SENT_TO_RELAY || it.delivery == BetaDeliveryStatus.DELIVERED_TO_DEVICE)
     }
     val triggerNudge = receivedUserMessage && hasConfirmedOutgoing && !bundle.appState.wordsSaved
-    val updatedReactionIndex = if (!reactionsMutated) {
-        bundle.reactionIndex
-    } else if (nextChatReactionIdx.isEmpty()) {
-        bundle.reactionIndex - convo.id
-    } else {
-        bundle.reactionIndex + (convo.id to nextChatReactionIdx)
-    }
     // Audit Neon R12-L02: if owner decrypted any authentic peer message, joiner is confirmed active!
     val finalUpdatedMeta = if (updatedMeta.isOwner && decryptedPeerMessage && !updatedMeta.joinerFinalizedAcked) {
         updatedMeta.copy(joinerFinalizedAcked = true, pendingFinalizedNotifyJson = "")
@@ -1120,7 +1097,7 @@ internal suspend fun AndroidHaydnBetaController.pollConversationMessages(meta: C
     commitBundle(
         bundle.copy(
             conversationMeta = bundle.conversationMeta + (meta.groupIdHex to finalUpdatedMeta.withServersOf(servers)),
-            reactionIndex = updatedReactionIndex,
+            reactionIndex = if (reactions.isEmpty()) bundle.reactionIndex else bundle.reactionIndex + (convo.id to reactions),
             expiringRows = if (newExpiringRows.isEmpty()) bundle.expiringRows
             else bundle.expiringRows + (convo.id to bundle.expiringRows[convo.id].orEmpty() + newExpiringRows),
             unnotifiedIncomingKeys = (bundle.unnotifiedIncomingKeys + newUnnotifiedMsgKeys).distinct(),
@@ -1134,15 +1111,6 @@ internal suspend fun AndroidHaydnBetaController.pollConversationMessages(meta: C
             it.withNameInGroups(meta.peerAccountIdHex, peerName) { before, now -> newNameNotice(before, now, at, formatTime(at)) }
         },
     )
-    // Audit Codex R12-M08: apply hydrated older reaction updates ONLY AFTER durable commitBundle succeeds!
-    if (deferredHydratedReactions.isNotEmpty()) {
-        hydratedOlderMessages[convo.id]?.let { older ->
-            hydratedOlderMessages[convo.id] = older.map { om ->
-                deferredHydratedReactions[om.eventIdHex]?.let { om.copy(reactions = it) } ?: om
-            }
-            publishUiState(bundle)
-        }
-    }
     stoppedBy?.let { throw it }
     return allRead && msgs.length() < 32
 }
@@ -1294,26 +1262,3 @@ internal fun PersistedBetaBundle.withChatRead(conversationId: String) = copy(
         conversations = appState.conversations.map { if (it.id == conversationId) it.copy(unreadCount = 0, unreadIds = emptyList()) else it },
     ),
 )
-
-internal fun AndroidHaydnBetaController.applyReactionLocally(
-    conversationId: String,
-    targetEventIdHex: String,
-    actorAccountId: String,
-    emoji: String?,
-) {
-    val updatedConvos = bundle.appState.conversations.map { chat ->
-        if (chat.id != conversationId) chat
-        else chat.copy(
-            messages = chat.messages.map { m ->
-                if (m.eventIdHex != targetEventIdHex) m
-                else {
-                    val next = m.reactions.toMutableMap()
-                    if (emoji == null) next.remove(actorAccountId) else next[actorAccountId] = emoji
-                    m.copy(reactions = next)
-                }
-            },
-        )
-    }
-    commitBundle(bundle.copy(appState = bundle.appState.copy(conversations = updatedConvos)))
-}
-

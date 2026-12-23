@@ -53,6 +53,14 @@ internal fun <T : Any> makeOnce(find: () -> T?, make: () -> T): T = find() ?: tr
     made ?: throw e
 }
 
+/** A search cut short would find something else than what was asked for. */
+internal fun spaceSearchTerm(query: String): String = query.trim().also {
+    if (it.encodeToByteArray().size > MAX_SEARCH_BYTES) throw NotDoneException("That search is too long. Use fewer words.")
+}
+
+/** What a hub takes. */
+private const val MAX_SEARCH_BYTES = 400
+
 class HttpSpaceClient(
     private val socks5ProxyAddress: String = "",
     private val statementJsonProvider: () -> String? = { null },
@@ -628,7 +636,7 @@ class HttpSpaceClient(
     ): Pair<String, SpaceSearchPage> {
         val safeSpaceId = requireSafeId(spaceId, "spaceId")
         val inChannel = channelId?.let { "&channel_id=${requireSafeId(it, "channelId")}" }.orEmpty()
-        val encoded = java.net.URLEncoder.encode(query.trim().take(100), "UTF-8")
+        val encoded = java.net.URLEncoder.encode(spaceSearchTerm(query), "UTF-8")
         return withHubFailover(hubs) { hub ->
             val tok = sessionTokenFor(hub, accountIdHex)
             val raw = requestJson("GET", "$hub/v1/spaces/$safeSpaceId/search?q=$encoded&limit=50$inChannel", null, tok)

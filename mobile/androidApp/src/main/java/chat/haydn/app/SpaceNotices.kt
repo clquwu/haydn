@@ -53,7 +53,7 @@ internal fun SpaceNotices(state: HaydnAppState, open: BetaSpace?, controller: Ha
             }
         },
         confirmButton = {
-            TextButton({ scope.launch { controller.useOfferedSpaceHubs(open.id, offered) } }, Modifier.heightIn(min = 48.dp)) { Text("Use it") }
+            TextButton({ scope.launch { saveOrSay(context) { controller.useOfferedSpaceHubs(open.id, offered).getOrThrow() } } }, Modifier.heightIn(min = 48.dp)) { Text("Use it") }
         },
         dismissButton = { TextButton({ laterFor = laterFor + question }, Modifier.heightIn(min = 48.dp)) { Text("Not now") } },
     )

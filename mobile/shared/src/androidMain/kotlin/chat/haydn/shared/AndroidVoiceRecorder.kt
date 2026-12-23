@@ -320,15 +320,6 @@ class AndroidVoiceRecorder(context: Context) {
         }
     }
 
-    /** Discard ONLY if the active draft still matches [expectedRecordingId] (Audit R7-M21 / R8-M16). */
-    fun discardIfMatches(expectedRecordingId: Long) {
-        synchronized(stateLock) {
-            if (expectedRecordingId > 0L && activeRecordingId == expectedRecordingId) {
-                discardUnlocked()
-            }
-        }
-    }
-
     /** Legacy helper retained for callers that consume immediately. */
     fun consumeRecordedBytes(): Triple<ByteArray, Int, List<Int>>? =
         readFinalizedBytes()?.also { discard() }

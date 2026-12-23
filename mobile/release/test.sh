@@ -16,6 +16,7 @@ cat > "$work/mobile/gradlew" <<'S'
 case "$*" in
 *:shared:testAndroidHostTest*) [ ! -e "$WORK/refuse" ] || exit 1; echo ok > "$HAYDN_CHECK_LIST.accepted" ;;
 *) [ ! -e "$WORK/no-build" ] || exit 1
+  [ ! -e "$WORK/change-list" ] || echo other > "$WORK/servers.json"
   mkdir -p androidApp/build/outputs/apk/release
   python3 -I - "$*" "$(cat "$WORK/no-library" 2>/dev/null)" "$(cat "$WORK/other-signer" 2>/dev/null || echo ours)" <<'P'
 import sys, zipfile
@@ -214,4 +215,22 @@ for old in 2 none; do
   ! release || fail "used a number again"
   grep -q "haydn-7.apk is there" "$work/said" || fail "nothing said about the number"
 done
+# After a restore the apps may be missing, but the last announcement still knows its number.
+echo 2 > "$work/out/last-version-code"
+mkdir "$work/kept"; mv "$work/out/"haydn-[3-9].apk "$work/kept/"
+! release || fail "used a number again that only latest.json knows"
+grep -q "phones would ignore release 3" "$work/said" || fail "nothing said about the last announcement"
+mv "$work/kept/"* "$work/out/"
+
+mkdir "$work/mobile/androidApp/build/.release-running"
+echo 7 > "$work/out/last-version-code"
+! release || fail "two releases in one build folder"
+[ -d "$work/mobile/androidApp/build/.release-running" ] || fail "the other release lost its place in the build folder"
+rmdir "$work/mobile/androidApp/build/.release-running"
+
+# The list that was checked is the one in the app and on the servers.
+cp "$work/servers.json" "$work/checked-list"
+: > "$work/change-list"
+release || fail "a release while the list changes"
+cmp -s "$work/checked-list" "$work/fi/servers.json" || fail "published a list that nobody checked"
 echo "All release tests passed"

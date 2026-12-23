@@ -1,43 +1,34 @@
 package chat.haydn.shared
 
-/** Anyone can react to messages that don't exist, so a chat keeps the reactions to this many messages. */
-internal const val MAX_REACTED_MESSAGES = 2_000
+/** Anyone can react to messages that don't exist, so a chat keeps this many reacted messages apart from its older pages. */
+internal const val MAX_REACTIONS_APART = 1_000
+
+/** In an entry of the list: the reactions it doesn't name are as they were saved with the message. */
+private const val REST_AS_SAVED = "rest"
 
 /**
- * Sets or clears [actor]'s one reaction to [target], by message and then by person. When there are too many, those to
- * messages this phone doesn't know go first, starting with the ones only [actor] reacted to. A message without reactions
- * stays in the list, because its copy among the older messages on the disk may still have the last one. For the same
- * reason it doesn't go before the others.
+ * Sets or clears [actor]'s one reaction to [target], by message and then by person. [before] are the message's own
+ * reactions, or null if it isn't loaded. Then the list only has what changed, see [changedBy].
  */
 internal fun Map<String, Map<String, String>>.withReaction(
     target: String,
     actor: String,
     emoji: String?,
-    known: Set<String>,
-    before: Map<String, String> = emptyMap(),
+    before: Map<String, String>?,
 ): Map<String, Map<String, String>> {
-    val next = toMutableMap()
-    val people = (next.remove(target) ?: before).toMutableMap()
-    if (emoji == null) people.remove(actor) else people[actor] = emoji
-    next[target] = people
-    val extra = next.size - MAX_REACTED_MESSAGES
-    if (extra > 0) {
-        next.keys.filter { it != target }.sortedBy {
-            when {
-                it in known -> 2
-                next.getValue(it).keys.singleOrNull() == actor -> 0
-                else -> 1
-            }
-        }.take(extra).forEach(next::remove)
+    val people = (this[target] ?: before ?: mapOf(REST_AS_SAVED to "")).toMutableMap()
+    when {
+        !emoji.isNullOrEmpty() -> people[actor] = emoji
+        REST_AS_SAVED in people -> people[actor] = ""
+        else -> people.remove(actor)
     }
-    return next
+    // At the end, because the oldest go first when there are too many.
+    return this - target + (target to people)
 }
 
-/**
- * After the messages in [paged] moved to the disk with the reactions they had. Those go first when there are too many, and
- * later changes stay, because only this list has them.
- */
-internal fun Map<String, Map<String, String>>.withPaged(paged: Set<String>): Map<String, Map<String, String>> {
-    val (saved, others) = entries.partition { it.key in paged }
-    return (saved.filter { it.value.isNotEmpty() } + others).associate { it.key to it.value }
+/** A message's own reactions after the [changes] that the list has for it. */
+internal fun Map<String, String>.changedBy(changes: Map<String, String>?): Map<String, String> = when {
+    changes == null -> this
+    REST_AS_SAVED in changes -> (this + changes - REST_AS_SAVED).filterValues { it.isNotEmpty() }
+    else -> changes
 }

@@ -233,6 +233,10 @@ internal fun backupResultText(result: MessageBackupResult): String {
         1 -> "Backed up 1 new message"
         else -> "Backed up ${result.newMessages} new messages"
     }
+    if (result.changesWait) {
+        return if (result.newMessages == 0) "Part of your backup couldn’t be updated. Haydn tries again later."
+        else "$done, but part of your backup couldn’t be updated. Haydn tries again later."
+    }
     return when (result.serversNotReached) {
         0 -> if (result.unreadHistory) "$done, but some older messages couldn’t be read. Try again later." else done
         1 -> "$done, but 1 server couldn’t be reached. Haydn tries again later."

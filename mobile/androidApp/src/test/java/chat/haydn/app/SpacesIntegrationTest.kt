@@ -320,4 +320,44 @@ class SpacesIntegrationTest {
         assertFalse(matchesSearch("alice pizza", "Pizza tonight?", "Bob"))
         assertFalse(matchesSearch("izza", "Pizza tonight?", "Bob"))
     }
+
+    @Test
+    fun searchingForAnEmojiFindsOnlyMessagesWithIt() {
+        assertTrue(matchesSearch("👍", "Fine 👍", "Bob"))
+        assertFalse(matchesSearch("👍", "Pizza tonight?", "Bob"))
+        assertFalse(matchesSearch("!!!", "Pizza tonight!", "Bob"))
+    }
+
+    @Test
+    fun searchingAVaultGoesOnInOlderMessagesUntilOneMatches() = runBlocking {
+        fun message(id: String, text: String) = BetaMessage(id, fromMe = false, senderName = "Bob", text = text, createdAtMs = 1, timeLabel = "")
+        val older = ArrayDeque(listOf(message("c", "Soup"), message("b", "Pizza"), message("a", "Pizza again")))
+        var vault = group.copy(messages = listOf(message("d", "Pizza today")), hasOlderMessages = true)
+        var loads = 0
+        suspend fun search(query: String) = loadOlderUntilShown(query, { vault }) {
+            loads++
+            vault = vault.copy(messages = listOfNotNull(older.removeFirstOrNull()) + vault.messages, hasOlderMessages = older.isNotEmpty())
+            Result.success(1)
+        }
+        search("pizza")
+        assertEquals("the first page has no match", 2, loads)
+        assertEquals(listOf("b", "d"), vault.vaultMessages("pizza").map { it.id })
+        search("salad")
+        assertFalse("then nothing is left", vault.hasOlderMessages)
+        val failed = loadOlderUntilShown("pizza", { vault.copy(hasOlderMessages = true) }) { Result.failure(java.io.IOException()) }
+        assertTrue(failed.isFailure)
+    }
+
+    @Test
+    fun aFoundMessageShowsItsLatestTextWhereverThatIs() {
+        val edited = event.copy(body = "Edited", editedAtMs = 5)
+        assertEquals(edited, newerOf(found = edited, here = event))
+        assertEquals(edited, newerOf(found = event, here = edited))
+        assertEquals(event, newerOf(found = event, here = null))
+        val deleted = edited.copy(deleted = true, editedAtMs = null)
+        assertEquals(deleted, newerOf(found = edited, here = deleted))
+        assertEquals(deleted, newerOf(found = deleted, here = edited))
+        val pinned = edited.copy(pinned = true)
+        assertEquals("what arrived live since the search", pinned, newerOf(found = edited, here = pinned))
+    }
 }

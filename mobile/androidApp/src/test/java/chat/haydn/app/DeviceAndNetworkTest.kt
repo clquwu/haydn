@@ -1,5 +1,6 @@
 package chat.haydn.app
 
+import androidx.compose.foundation.text.input.clearText
 import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import chat.haydn.shared.AppUpdateState
 import chat.haydn.shared.BetaConversation
@@ -11,7 +12,9 @@ import chat.haydn.shared.HandlePolicy
 import chat.haydn.shared.RelayAttestationStatus
 import java.io.ByteArrayInputStream
 import java.io.FilterInputStream
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.yield
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -147,6 +150,32 @@ class DeviceAndNetworkTest {
         drafts.inChat("me", "two").setTextAndPlaceCursorAtEnd("secret")
         drafts.clear()
         assertEquals("", drafts.inChat("me", "two").text.toString())
+    }
+
+    @Test
+    fun aMessageOnItsWayStaysOneMessageWhateverTheScreenDoes() = runBlocking {
+        val drafts = Drafts()
+        val saved = CompletableDeferred<Unit>()
+        var sent = 0
+        // Each time as a new screen would do it, with the draft that is there then.
+        fun tapSend(chat: String) {
+            val draft = drafts.inChat("me", chat)
+            drafts.send(draft, scope = this) {
+                sent++
+                saved.await()
+                draft.clearText()
+            }
+        }
+        drafts.inChat("me", "one").setTextAndPlaceCursorAtEnd("Hello")
+        tapSend("one")
+        yield()
+        tapSend("one")
+        assertTrue(drafts.isSending(drafts.inChat("me", "one")))
+        assertFalse("another chat doesn't wait for it", drafts.isSending(drafts.inChat("me", "two")))
+        saved.complete(Unit)
+        while (drafts.isSending(drafts.inChat("me", "one"))) yield()
+        assertEquals(1, sent)
+        assertEquals("", drafts.inChat("me", "one").text.toString())
     }
 
     @Test

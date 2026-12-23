@@ -40,6 +40,11 @@ fi
 # Two releases at once would get the same number, and phones would ignore one of them.
 mkdir "$OUT/.running" || fail "Another release is being made. If that isn't so, one was cut off: delete the folder $OUT/.running and try again"
 trap 'rm -rf "$work" "$OUT/.running"' EXIT
+# And two into different folders would take each other's app, because there is one build folder.
+building=$mobile/androidApp/build/.release-running
+mkdir -p "${building%/*}"
+mkdir "$building" || fail "Another release is being built here. If that isn't so, one was cut off: delete the folder $building and try again"
+trap 'rm -rf "$work" "$OUT/.running" "$building"' EXIT
 last=0
 [ ! -e "$OUT/last-version-code" ] || last=$(cat "$OUT/last-version-code")
 case $last in '' | *[!0-9]*) fail "$OUT/last-version-code is damaged. Write the highest number into it that a file haydn-NUMBER.apk in $OUT has" ;; esac
@@ -68,13 +73,18 @@ from pathlib import Path
 file, work = json.load(open(sys.argv[1])), Path(sys.argv[2])
 (work / "last").write_bytes(b"haydn-app-release-v1\n" + base64.b64decode(file["release"]))
 (work / "last-signature").write_bytes(base64.b64decode(file["signature"]))
+(work / "last-number").write_text(str(json.loads(base64.b64decode(file["release"]))["version_code"]))
 P
   openssl dgst -sha256 -verify "$work/public" -signature "$work/last-signature" "$work/last" > /dev/null 2>&1 ||
     fail "RELEASE_KEY isn't the key of the last release in $OUT. $other_key"
+  # The app itself may be missing after a restore.
+  [ "$(cat "$work/last-number")" -lt "$code" ] || fail "$OUT/latest.json is release $(cat "$work/last-number"), so phones would ignore release $code. Write $(cat "$work/last-number") into $OUT/last-version-code"
 fi
 
+# Everything below uses this copy, whatever happens to the file meanwhile.
+cp "$SERVER_LIST" "$work/servers.json"
 # A new user gets their first servers from this list, so the app is useless without a list that it accepts.
-listed=$(python3 -I - "$SERVER_LIST" "$work" "$type" <<'P'
+listed=$(python3 -I - "$work/servers.json" "$work" "$type" <<'P'
 import base64, json, sys
 from pathlib import Path
 file, work = json.load(open(sys.argv[1])), Path(sys.argv[2])
@@ -107,9 +117,9 @@ echo "Servers in this release: $listed"
 # Phones that lose all their servers find updates and new servers only here, and it can't be changed on them later.
 [ -n "${SERVERS:-}" ] || fail "SERVERS is empty. Name the servers that every phone can ask for updates"
 mkdir "$work/assets"
-cp "$SERVER_LIST" "$work/assets/servers.json"
+cp "$work/servers.json" "$work/assets/servers.json"
 # The app's own code has the last word.
-cp "$SERVER_LIST" "$work/list-to-check"
+cp "$work/servers.json" "$work/list-to-check"
 (cd "$mobile" && HAYDN_CHECK_LIST=$work/list-to-check HAYDN_CHECK_LIST_KEYS=$list_keys sh gradlew -q :shared:testAndroidHostTest --rerun \
   --tests chat.haydn.shared.SignedFilesTest.theListForARelease) && [ -s "$work/list-to-check.accepted" ] ||
   fail "The app doesn't accept $SERVER_LIST. Look for the reason above, then at the servers.txt that it was made from:
@@ -177,7 +187,6 @@ hash=$(openssl dgst -sha256 -r "$work/$apk" | cut -d' ' -f1)
 megabytes=$((($(wc -c < "$work/$apk") + 999999) / 1000000))
 sed -e "s/@APK@/$apk/g" -e "s/@VERSION@/$version/g" -e "s/@SHA256@/$hash/g" -e "s/@SIZE@/$megabytes MB/g" "$here/download.html" > "$work/index.html"
 
-cp "$SERVER_LIST" "$work/servers.json"
 for file in "$apk" index.html servers.json latest.json; do
   # On lines of their own: in `a && b`, sh goes on when a fails.
   cp "$work/$file" "$OUT/$file.part"

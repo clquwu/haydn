@@ -94,7 +94,7 @@ internal fun ColumnScope.ChannelChat(
         Text(status, Modifier.padding(horizontal = 16.dp, vertical = 4.dp).semantics { liveRegion = LiveRegionMode.Polite },
             style = type.bodyMedium, color = c.onSurfaceVariant)
     }
-    val loadOlder = actions.channel?.loadOlder.takeUnless { searching }
+    val loadOlder = actions.channel?.loadOlder.takeUnless { searching && query.isBlank() }
     if (messages.isEmpty()) {
         Box(Modifier.weight(1f).fillMaxWidth().padding(16.dp), contentAlignment = Alignment.Center) {
             if (unlinkedVault) {

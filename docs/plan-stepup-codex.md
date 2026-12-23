@@ -23,7 +23,7 @@ Keep the separate chat identity, no user payments, Android first, linked browser
 
 1. **The friend gives up.** A recovery exam before a reply, public request addresses and automatic trust from scanning any QR mix three different tasks. A spammer can mint new peer IDs. A forwarded link proves possession only.
 2. **The chat appears broken.** A browser can be linked but admitted to zero chats. The owner's phone may be asleep. Recreating a group invisibly could reintroduce a removed member. Users need a usable old chat and a clear boundary before sending to a new audience.
-3. **“Sent” hides a delivery gap.** Four historical node round trips prove reachability. [Spike 2](../../docs/private-chat-spikes.md#5-results) left multi-day survival open. One node plus a company copy concentrates availability and metadata. One device acknowledging a group message can strand the rest.
+3. **“Sent” hides a delivery gap.** Four historical node round trips prove reachability. [Spike 2](private-chat-spikes.md#5-results) left multi-day survival open. One node plus a company copy concentrates availability and metadata. One device acknowledging a group message can strand the rest.
 4. **The company can reconstruct activity.** Immediate parking, active-chat polling, a list of wake tokens and a single Sia renter give observers correlated timestamps. The web host can target a single user with altered code. “No company server carrying messages” contradicts sending every message to parking.
 5. **The product lacks everyday contracts.** Search appears in UI sketches, but the core has no search or retention rules. Voice, reactions, edits, timers and assistive navigation need defined behavior across retries, linked devices and deletion.
 
@@ -136,14 +136,14 @@ Use the [integration guide](https://github.com/QuilibriumNetwork/coppice-client/
 
 ### 4.2 Decide whether Dispatch can carry Coppice before promising scale
 
-The [engine delivery contract](https://github.com/QuilibriumNetwork/coppice-client/blob/master/engine/docs/integration.md) includes immutable lookups, capabilities, dependencies, proofs and durable arrival ordering. RPCs can reach 8 MiB. The [Quilibrium wire spec](../../docs/private-chat-quil-client-spec.md) describes a time-ordered inbox with a **65,536-byte encoded** limit. Nodes authenticate the connection, but any peer can read a known filter. Splitting a large blob cannot supply the missing delivery guarantees.
+The [engine delivery contract](https://github.com/QuilibriumNetwork/coppice-client/blob/master/engine/docs/integration.md) includes immutable lookups, capabilities, dependencies, proofs and durable arrival ordering. RPCs can reach 8 MiB. The Quilibrium wire spec (`private-chat-quil-client-spec.md`, kept with the servers) describes a time-ordered inbox with a **65,536-byte encoded** limit. Nodes authenticate the connection, but any peer can read a known filter. Splitting a large blob cannot supply the missing delivery guarantees.
 
 **Run one local comparison first.** Drive the same two phones through a reference Coppice delivery service, then a Quilibrium adapter. Keep credential-free delivery separate from sealed owner RPC. Test late arrivals, missing setup records, a malicious old head, reordered replicas, exhausted inventory, one dead node, seven-day pruning and an eight-day return after multiple membership changes. Require the same authenticated transcript or an explicit recoverable gap. If the adapter cannot meet the contract, run replicated Coppice delivery with independent Quilibrium operators and use Dispatch for small encrypted wake or discovery hints. Keep paid parking and opt-in backup on Quilibrium. This fallback changes the mailbox decision and needs approval.
 
 - **If Dispatch qualifies**, start with two distinct operators and addresses per chat, not one node plus our server. Use random nonzero 32-byte addresses with first byte ≤ `0x3f`. Rotate on membership change with bounded overlap. Bind routing updates to the authenticated chat. Pin node peer IDs. Reject oversize encoded messages before sending. Measure bundle sizes after padding.
 - **Read by three-byte filter only**, match addresses locally and bound work before decryption. Keep an overlapping time window per node and deduplicate by encoded hash and authenticated logical ID. A late older timestamp can be missed forever by a simple high-water mark. Rescan bounded windows and reconcile against the authenticated stream.
 - **Never skip a stuck millisecond.** Reads cap at 1,024 messages, 3 MiB or 16,384 scanned rows with no continuation flag. A full page at one timestamp may be impossible to exhaust. Try another replica or the authenticated repair service and surface a gap. Test this exact case. Keep Dispatch timestamps distinct from SDK cursors.
-- **Reprice before launch.** The [research measurements](../../docs/private-chat-spikes.md#5-results) imply 1,217 × 50 × 2 × 7 = **851,900 bytes per daily sender** before overhead. At 100 × 256 MiB that is about **31,500 senders** at perfect balance. Padding each to 2 KiB lowers that to **18,700** before setup, retries, controls or headroom. Neither number is a forecast. Recheck 120 puts/2 MiB per peer and 4,096 puts/32 MiB per node per hour, including shared exit quotas. Benchmark 2, 6, 50, 128 and 150 devices. The documented local managed owner caps active bindings at 128. For 50 people, cap devices explicitly or defer larger groups.
+- **Reprice before launch.** The [research measurements](private-chat-spikes.md#5-results) imply 1,217 × 50 × 2 × 7 = **851,900 bytes per daily sender** before overhead. At 100 × 256 MiB that is about **31,500 senders** at perfect balance. Padding each to 2 KiB lowers that to **18,700** before setup, retries, controls or headroom. Neither number is a forecast. Recheck 120 puts/2 MiB per peer and 4,096 puts/32 MiB per node per hour, including shared exit quotas. Benchmark 2, 6, 50, 128 and 150 devices. The documented local managed owner caps active bindings at 128. For 50 people, cap devices explicitly or defer larger groups.
 
 ### 4.3 Reduce the information available to each observer
 
@@ -157,7 +157,7 @@ The [engine delivery contract](https://github.com/QuilibriumNetwork/coppice-clie
 
 **Parking must have a custodian.** An offline sender cannot start a day-6 job. Require a durable scheduling acknowledgment from a replica at send time, with the necessary encrypted dependencies and prearranged retrieval route. If unavailable, show **“Delivery after [date] isn’t protected yet”** and retry. Propose a 30-day total limit for ordinary parked text. Skip timed content, enforce the deadline on read and test paid-data deletion separately. A parked message cannot revive an expired file or missing decryption key.
 
-**Measure cover before enabling it.** Compare direct polling against fixed foreground windows with randomized order and jitter, then add one persistent plausible decoy filter on a second operator per real batch. Use approved test traffic only. Randomly select among bounded outer padding buckets, preserving the SDK bytes and wire caps. Fresh empty decoys are easy to subtract. Compare observer success at matching senders to readers, p95 delay, bytes/day, battery and node queue depth against baseline. Disable ineffective cover. A light client cannot assume native onion access. [Spec §6](../../docs/private-chat-quil-client-spec.md#6-onion-relays-brief) requires advertised routing capability and limits payloads to 60,000 bytes. Test replies as well as requests. In protected routing mode, failure queues work and never silently falls back to direct.
+**Measure cover before enabling it.** Compare direct polling against fixed foreground windows with randomized order and jitter, then add one persistent plausible decoy filter on a second operator per real batch. Use approved test traffic only. Randomly select among bounded outer padding buckets, preserving the SDK bytes and wire caps. Fresh empty decoys are easy to subtract. Compare observer success at matching senders to readers, p95 delay, bytes/day, battery and node queue depth against baseline. Disable ineffective cover. A light client cannot assume native onion access. Spec §6 (`private-chat-quil-client-spec.md`, kept with the servers) requires advertised routing capability and limits payloads to 60,000 bytes. Test replies as well as requests. In protected routing mode, failure queues work and never silently falls back to direct.
 
 **Abuse and logging rules.** For the token pilot, compare small fixed batches earned by an existing invitation with a limited anonymous starter allowance. Measure the cost of mass enrollment and rejection rates on older phones. Do not require hardware attestation or expensive puzzles to receive a private invitation. Keep quotas independent across services. Disable request-body, token, IP and path logs at proxies as well as origins. Retain only coarse aggregate error counts. Verify this with synthetic identifiers across logs, crash reports and backups.
 
@@ -200,7 +200,7 @@ Collect timings from consented usability sessions and synthetic local fixtures. 
 
 Line ranges refer to the current files, before editing. Preserve dated decisions and historical measurements. Add dated superseding decisions wherever approval changes scope.
 
-| [private-chat-plan.md](../../docs/private-chat-plan.md) | Replacement or insertion |
+| [private-chat-plan.md](archive/private-chat-plan.md) | Replacement or insertion |
 |---|---|
 | §§1–3, L14–31, 39–52 | Split Android pilot from public scope. Keep 24 words as a recovery format. Replace public group fingerprints with private roster proofs. Replace “sees only sealed blobs” with the observer table in §4.3. |
 | §§4–5, L56–64 | Replace custom root derivation, per-recipient delivery and immediate parking with SDK identity, per-conversation routing, independent replicas and scheduled day-6 custody. Separate acknowledgment from delivery. |
@@ -209,7 +209,7 @@ Line ranges refer to the current files, before editing. Preserve dated decisions
 | §§10–12, L153–179 | Replace 0.5 KB and 70k assumptions with §4.2 scenarios. Reprice replicas, padding, cover, owner hosting and repair. Remove Session/Briar equivalence. |
 | §§13–15, L181–207 | Remove Tauri and MLS phase references. Close separate chat identity and Haydn working name. Ask about cursor continuation, retention, authenticated reads and originator eligibility. |
 
-| [private-chat-design.md](../../docs/private-chat-design.md) | Replacement or insertion |
+| [private-chat-design.md](archive/private-chat-design.md) | Replacement or insertion |
 |---|---|
 | Status and §2, L5, 13–24 | Preserve the three identity levels. Replace custom certificates and public request mailbox with SDK root statements, local pins, private offers and the recovery table. |
 | §§3–3.1, L28–32, 44–45 | Separate invitation, consent and verification. Make public names optional and exact-match. Add offer exhaustion, request budgets and accessible alternatives. |
@@ -218,7 +218,7 @@ Line ranges refer to the current files, before editing. Preserve dated decisions
 | §§7–8, L78–114 | Add commands for reserve invite, resume enrollment, check audience, grant range, lock, search and expire. Persist immutable drafts, operation receipts, per-device admissions, grants, expiry tombstones and separate SDK/node cursors. |
 | §§9–12, L118–140, 146–166 | Add observer, retention and failure columns for each service. Correct web-host, key-change and removal guarantees. Date Quorum observations and retire obsolete account algorithm choices. |
 
-| [private-chat-clients-plan.md](../../docs/private-chat-clients-plan.md) | Replacement or insertion |
+| [private-chat-clients-plan.md](archive/private-chat-clients-plan.md) | Replacement or insertion |
 |---|---|
 | §§1–3, L13–23, 35–56 | Record SDK availability, phone-required pairing and independent use afterward. Replace MLS diagram and duplicate crypto bindings with Haydn core plus official platform adapters. |
 | §4, L63–70 | Add §3 acceptance criteria. Qualify Android API 28+ real Keystore, lock changes, reinstall and joint file rollback. On iOS test protected sidecars, extension deferral and single-writer access. |
@@ -226,7 +226,7 @@ Line ranges refer to the current files, before editing. Preserve dated decisions
 | §§6–7.1, L116–142 | Replace research-only spike and dummy crypto milestone with SDK conformance, local recovery and real-device accessibility tests. Keep dummy payloads for isolated transport fixtures. |
 | §§8–10, L171–187 | Replace negligible bridge cost and pending WASM questions with measured traffic, web rollback, seed-free authorization and owner-availability risks. |
 
-**Companion updates.** In [START-HERE](../../docs/START-HERE.md), replace the waiting status and stale launch questions. In [spikes](../../docs/private-chat-spikes.md) §§2–5, move package D before UI work, append SDK reruns and preserve tests 8/8b as research baselines. A missing November probe today cannot identify when it expired. Use a controlled retention test. In the [wire spec](../../docs/private-chat-quil-client-spec.md) §§3.5, 3.8, 4.4, 6 and 8, distinguish derived paging advice from guaranteed completeness, record the equal-timestamp failure and revalidate against deployed versions. Keep public-network tests subject to explicit approval.
+**Companion updates.** In [START-HERE](START-HERE.md), replace the waiting status and stale launch questions. In [spikes](private-chat-spikes.md) §§2–5, move package D before UI work, append SDK reruns and preserve tests 8/8b as research baselines. A missing November probe today cannot identify when it expired. Use a controlled retention test. In the wire spec (`private-chat-quil-client-spec.md`, kept with the servers) §§3.5, 3.8, 4.4, 6 and 8, distinguish derived paging advice from guaranteed completeness, record the equal-timestamp failure and revalidate against deployed versions. Keep public-network tests subject to explicit approval.
 
 ### Why someone switches
 

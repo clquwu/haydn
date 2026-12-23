@@ -72,7 +72,11 @@ for abi in "$@"; do
             openssl dgst -sha256 -r "$new/$library" | cut -d' ' -f1
         done
     } >"$new/built-from"
+    # First onto the same disk: a move that fails halfway must not cost the old ones.
+    ready="$(dirname "$out_jni_libs")/.jniLibs-new"
+    rm -rf "$ready"
+    mv "$new" "$ready"
     rm -rf "$out"
-    mv "$new" "$out"
+    mv "$ready" "$out"
     ls -l "$out"
 done

@@ -163,11 +163,21 @@ internal fun BetaSpace.searchHits(events: List<SpaceMessageInfo>): List<SpaceMes
         .distinctBy { it.eventId }.sortedWith(compareBy({ it.createdAtMs }, { it.seq }))
 }
 
+/** Whichever knows more: the hub's answer to a search can hold an edit that hasn't arrived here yet, and the other way round. */
+internal fun newerOf(found: SpaceMessageInfo, here: SpaceMessageInfo?): SpaceMessageInfo = when {
+    here == null || (found.deleted && !here.deleted) -> found
+    here.deleted -> here
+    else -> if ((found.editedAtMs ?: 0L) > (here.editedAtMs ?: 0L)) found else here
+}
+
 /** The same rule as the hub's search: every word starts a word of the text or of the author's name. */
 internal fun matchesSearch(query: String, vararg texts: String): Boolean {
     fun words(text: String) = text.lowercase().split(notAWord).filter { it.isNotEmpty() }
+    val wanted = words(query)
+    // Only emoji or punctuation, which are no words.
+    if (wanted.isEmpty()) return texts.any { query.trim() in it }
     val found = texts.flatMap(::words)
-    return words(query).all { word -> found.any { it.startsWith(word) } }
+    return wanted.all { word -> found.any { it.startsWith(word) } }
 }
 
 private val notAWord = Regex("[^\\p{L}\\p{N}]+")
@@ -184,6 +194,20 @@ internal fun olderMessagesNote(added: Int, more: Boolean): String? = when {
     added > 0 -> null
     more -> "Nothing to show from that time. There may be more before it."
     else -> "No older messages."
+}
+
+/** Loads older messages of a vault until there are some to show, which in a search are those that match. */
+internal suspend fun loadOlderUntilShown(
+    query: String, vault: () -> BetaConversation?, goOn: () -> Boolean = { true }, load: suspend () -> Result<Int>,
+): Result<Int> {
+    while (true) {
+        val known = vault()?.messages.orEmpty().mapTo(HashSet()) { it.eventIdHex }
+        val result = load()
+        val now = vault()
+        if (now == null || !now.hasOlderMessages || result.getOrDefault(0) == 0 || !goOn()) return result
+        val added = now.copy(messages = now.messages.filterNot { it.eventIdHex in known })
+        if (added.vaultMessages(query).isNotEmpty()) return result
+    }
 }
 
 internal fun BetaConversation.vaultMessages(query: String): List<SpaceMessage> {

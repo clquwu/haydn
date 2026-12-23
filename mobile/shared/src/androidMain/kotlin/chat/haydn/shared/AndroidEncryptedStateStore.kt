@@ -336,13 +336,13 @@ data class PersistedBetaBundle(
     val historyInBackup: Map<String, Long> = emptyMap(),
     /** Group messages in the backup that not everyone had then. They are replaced once everyone has them. */
     val partlySentInBackup: Set<String> = emptySet(),
-    /** Messages the user hid that are still in the backup, with their times. The next backup leaves them out. */
+    /** Messages the user hid that may still be in the backup, or quoted there, and from when on. The next backup leaves them out. */
     val hiddenInBackup: Map<String, Long> = emptyMap(),
     /** By chat, up to when messages had to leave the full backup. [EVERY_CHAT] counts for all of them. */
     val backupKeepsSince: Map<String, Long> = emptyMap(),
     /** How much text of which chat is in a chunk, by chunk. Not known for chunks from an older version. */
     val backupChunkText: Map<String, Map<String, Int>> = emptyMap(),
-    /** The list that a restore found, if nothing was missing in it. An older one on another server may still have what was hidden since. */
+    /** Up to which list the restored one had everything. An older one on another server may still have what was hidden since. */
     val restoredBackupRevision: Long = 0L,
     /** Every hub that was ever used, because an account that is deleted has to be deleted there too. */
     val knownSpaceHubs: List<String> = emptyList(),
@@ -435,6 +435,8 @@ data class SmallGroupMeta(
     val memberDisplayNames: Map<String, String> = emptyMap(),
     val createdAtMs: Long = 0L,
     val ownerLostReadOnly: Boolean = false,
+    /** Whether the user ever wrote in it. Null for a group from an earlier version, until [withAnswersFromHistory] looks. */
+    val answered: Boolean? = null,
 )
 
 @Serializable
@@ -557,6 +559,35 @@ sealed class BundleLoadResult {
     data class Unreadable(val cause: Throwable) : BundleLoadResult()
 }
 
+/** Deletes the files that the saved state no longer needs. Only call it once the witness names that state. */
+internal class StateFolder(private val dir: File, private val pages: HistoryPageFiles) {
+    /** The state and its pages, if nothing else is in the folder. */
+    private var only: Pair<String, Set<String>>? = null
+
+    /** Before anything is written that a later state may not list, and after a save that failed. */
+    fun mayHoldOthers() {
+        only = null
+    }
+
+    fun keepOnly(state: String, usedPages: Set<String>) {
+        val before = only
+        only = null
+        if (before != null && before.second == usedPages) {
+            if (before.first != state) File(dir, before.first).delete()
+        } else {
+            dir.list()?.forEach { name ->
+                val oldState = name.startsWith("state.g") && name.endsWith(".enc") && name != state
+                if (oldState || CUT_OFF_SAVE.matches(name) || pages.isLeftOver(name, usedPages)) File(dir, name).delete()
+            }
+        }
+        only = state to usedPages
+    }
+
+    private companion object {
+        val CUT_OFF_SAVE = Regex("state\\.g[0-9]+\\.tmp\\.[0-9a-f]+")
+    }
+}
+
 class AndroidEncryptedStateStore(context: Context) {
     private val appContext = context.applicationContext
     private val namespace = "haydn.beta.appstate.v1"
@@ -576,6 +607,7 @@ class AndroidEncryptedStateStore(context: Context) {
     private val restoreTxDir: File by lazy { CoppiceStorage.directory(appContext, restoreTxNamespace) }
     private val dir: File by lazy { CoppiceStorage.directory(appContext, namespace) }
     private val historyPages by lazy { HistoryPageFiles(dir, namespace) }
+    private val folder by lazy { StateFolder(dir, historyPages) }
     private val legacyStateFile: File by lazy { File(dir, "state.enc") }
     private val lockFile: File by lazy { File(dir, "state.lock") }
     private val json = Json {
@@ -765,6 +797,7 @@ class AndroidEncryptedStateStore(context: Context) {
     }
 
     fun load(): PersistedBetaBundle = withFileLock {
+        folder.mayHoldOthers()
         val witness = readWitnessStrict()
         val targetFile: File? = when {
             witness != null && uniqueGenerationFile(witness.generation, witness.digestHex).exists() ->
@@ -822,7 +855,7 @@ class AndroidEncryptedStateStore(context: Context) {
             }
             commitUncertain = false
             // Clean up any abandoned uncommitted generation files from interrupted saves
-            pruneOldFiles(keepName = keepFileName, keepPages = decoded.historyFiles)
+            folder.keepOnly(keepFileName, decoded.historyFiles)
             decoded.withCleanNames()
         } finally {
             key.fill(0)
@@ -868,6 +901,7 @@ class AndroidEncryptedStateStore(context: Context) {
         var pageKey: ByteArray? = null
         val nextBundle = try {
             bundle.copy(generation = nextGen).withOlderMessagesInPages { chat, messages ->
+                folder.mayHoldOthers()
                 historyPages.write(pageKey ?: getOrCreateKey().also { pageKey = it }, chat, messages)
             }
         } finally {
@@ -899,10 +933,11 @@ class AndroidEncryptedStateStore(context: Context) {
             // Advance witness CAS ONLY AFTER unique immutable generation file is durable on disk!
             writeWitnessBound(nextBundle.generation, sealedSha)
             // Safe to prune superseded generation files & legacy state.enc now that witness points to nextGen
-            pruneOldFiles(keepName = candidateTarget.name, keepPages = nextBundle.historyFiles)
+            folder.keepOnly(candidateTarget.name, nextBundle.historyFiles)
             legacyStateFile.delete()
             nextBundle
         } catch (t: Throwable) {
+            folder.mayHoldOthers()
             tmp.delete()
             // Audit R5-H01: ONLY delete candidateTarget if witness commit is definitively NOT uncertain AND did not advance!
             if (renamed && !commitUncertain && lastCommittedGeneration != nextGen) {
@@ -934,17 +969,10 @@ class AndroidEncryptedStateStore(context: Context) {
     fun writeHistoryPage(conversationId: String, messages: List<BetaMessage>): String = withFileLock {
         val key = getOrCreateKey()
         try {
+            folder.mayHoldOthers()
             historyPages.write(key, conversationId, messages).also { fsyncDir() }
         } finally {
             key.fill(0)
-        }
-    }
-
-    /** Runs with every save, so it goes through the folder only once. */
-    private fun pruneOldFiles(keepName: String, keepPages: Set<String>) {
-        dir.list()?.forEach { name ->
-            val oldState = name.startsWith("state.g") && name.endsWith(".enc") && name != keepName
-            if (oldState || historyPages.isLeftOver(name, keepPages)) File(dir, name).delete()
         }
     }
 
@@ -1321,6 +1349,7 @@ class AndroidEncryptedStateStore(context: Context) {
             includeRecovery = !preserveRecoveryWords,
         )
         legacyStateFile.delete()
+        folder.mayHoldOthers()
         dir.listFiles()?.forEach { f ->
             if (f.name.startsWith("state.g") || historyPages.isLeftOver(f.name, used = emptySet())) f.delete()
         }

@@ -128,8 +128,10 @@ private fun AndroidHaydnBetaController.chatsWithNews(news: News, now: Long): Lis
     if (news.account.any { (name, mark) -> changeMemory.watch.hasNews(name, mark) }) return null
     return watchedChats().map { it.groupIdHex }.filter { chat ->
         val mark = news.chats[chat]
-        mark == null || changeMemory.watch.hasNews(chat, mark) || hasUnsent(chat) || chat in bundle.chatsWithOldName ||
-            bundle.conversationMeta[chat]?.let { serversNeedWork(it) } == true
+        mark == null || changeMemory.watch.hasNews(chat, mark) || bundle.canStillSend(chat, ::isConversationFenced) ||
+            // A sync does nothing in a stopped chat.
+            !isConversationFenced(chat) &&
+            (chat in bundle.chatsWithOldName || bundle.conversationMeta[chat]?.let { serversNeedWork(it) } == true)
     }
 }
 
@@ -166,7 +168,7 @@ private fun AndroidHaydnBetaController.changesToHold(): List<HeldChanges>? {
         if (chatsWithNews(last, now)?.isEmpty() != true) return null
     } else {
         // Something always stays undone then, and is tried again in the next round. Two rounds without anything new have to do.
-        if (changeMemory.changedSince || hasAccountWork(now) || last.chats.keys.any(::hasUnsent)) return null
+        if (changeMemory.changedSince || hasAccountWork(now) || last.chats.keys.any { bundle.canStillSend(it, ::isConversationFenced) }) return null
     }
     return changeQuestions()?.filter { it.server !in last.silent }?.takeIf { it.size <= MOST_HELD }?.map { question ->
         val name = question.name ?: return null
@@ -179,6 +181,11 @@ private fun AndroidHaydnBetaController.changesToHold(): List<HeldChanges>? {
     }
 }
 
+/** Something waits to be sent that another round could send. */
+internal fun PersistedBetaBundle.canStillSend(chat: String, isFenced: (String) -> Boolean): Boolean =
+    !isFenced(chat) && outboxDrafts[chat].orEmpty().any { it.status == "queued" || it.status == "prepared" }
+
+/** Something isn't sent, also when it was stopped for good. */
 internal fun AndroidHaydnBetaController.hasUnsent(chat: String): Boolean =
     bundle.outboxDrafts[chat].orEmpty().any { it.status != "uploaded" && it.status != "abandoned" }
 

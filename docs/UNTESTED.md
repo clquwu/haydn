@@ -43,6 +43,8 @@ Already covered on two phones: setup, invites, text, reply, reaction, offline se
 - [ ] Video call where one side turns the camera off and on, then both (U)
 - [ ] Hanging up while the server doesn't answer, then calling again at once (U)
 - [ ] A voice note that is being listened to before sending stops when the app goes to the background
+- [ ] Turning the phone while recording, reviewing or sending a voice note: it stays, and is sent once (N)
+- [ ] Speaking in a voice channel of a Space while the app is closed and the phone locked, with “Stay connected” on and off (U)
 - [ ] Real microphones and cameras, Bluetooth and wired headsets (N)
 
 ## App: groups of 3 to 8

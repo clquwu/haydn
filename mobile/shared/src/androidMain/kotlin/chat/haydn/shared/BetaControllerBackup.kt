@@ -241,12 +241,15 @@ private suspend fun AndroidHaydnBetaController.restoreMessages(subkeys: Recovery
     val relay = relayClient()
     val own = bundle.appState.relayUrls.map { it.trim().trimEnd('/') }
     val slotId = subkeys.archiveManifestSlotIdHex
-    val unreachable = mutableSetOf<String>()
-    val manifest = runCatching {
-        relay.getBackupSlotCandidates(slotId, proofSigner("GET", "/v1/backup/slots/$slotId"), onUnreachable = { unreachable += it.trim().trimEnd('/') })
-    }.onFailure { unreachable += own }.getOrDefault(emptyList()).firstNotNullOfOrNull { (rev, ct) ->
-        runCatching { RecoveryBackupCrypto.openArchiveManifest(subkeys.archiveKey, account, slotId, rev, ct) }.getOrNull()
+    val answers = mutableMapOf<String, ArchiveManifestPayload?>()
+    for (server in own) {
+        val answer = runCatching { RelaySlotServer(this, server).get(slotId) }.onFailure { if (it is CancellationException) throw it }
+        if (answer.isSuccess) answers[server] = answer.getOrNull()?.let { (rev, ct) ->
+            runCatching { RecoveryBackupCrypto.openArchiveManifest(subkeys.archiveKey, account, slotId, rev, ct) }.getOrNull()
+        }
     }
+    val lists = RestoredLists(own, answers)
+    val manifest = lists.newest
     // The user turned the backup off, but a server kept it. It is neither used nor turned on again.
     if (!bundle.appState.messageBackupEnabled && (manifest == null || manifest.updatedAtMs <= bundle.directoryBackupOffAtMs)) {
         commitBundle(
@@ -296,9 +299,9 @@ private suspend fun AndroidHaydnBetaController.restoreMessages(subkeys: Recovery
             archivedMessageEventIds = ids,
             backupChunkText = chunkText,
             backupCopies = bundle.backupCopies + copies,
-            restoredBackupRevision = manifest?.takeIf { it.complete }?.revision ?: 0L,
+            restoredBackupRevision = lists.completeUpTo,
             missingBackupChunks = missing,
-            backupUnchecked = unreachable.toList(),
+            backupUnchecked = lists.unchecked,
             appState = bundle.appState.copy(
                 conversations = messages.groupBy { it.conversationId }.entries.fold(bundle.appState.conversations) { chats, (chat, list) ->
                     chats.withArchived(list.map { it.toMessage(formatTime(it.createdAtMs)) }, chat)

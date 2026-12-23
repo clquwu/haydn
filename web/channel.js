@@ -339,7 +339,7 @@ const storageKey = () => crypto.subtle.generateKey({ name: 'AES-GCM', length: 25
 
 export async function saveWaiting(link, messages) {
   const sealed = messages.length ? await seal(link.storage, WAITING, messages) : null;
-  await transact('readwrite', (store) => {
+  const saved = await transact('readwrite', (store) => {
     const saved = store.get('current');
     saved.onsuccess = () => {
       // Another tab may just have unlinked this browser, or linked it again. That link could never open these.
@@ -348,6 +348,7 @@ export async function saveWaiting(link, messages) {
     };
     return saved;
   });
+  if (saved?.token !== link.token) throw new Error('unlinked');
 }
 
 /** The saved messages are there but don't open. */

@@ -1,6 +1,5 @@
 package chat.haydn.shared
 
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
 /**
@@ -151,11 +150,17 @@ internal fun AndroidHaydnBetaController.receiveIntroduction(sender: String, even
 }
 
 /** Runs after each sync. Does nothing once every member of every group has a chat with this phone. */
-internal suspend fun AndroidHaydnBetaController.connectGroupMembers() {
-    if (state.value.conversations.none { it.isGroup && !it.isReadOnlyArchive }) return
+internal suspend fun AndroidHaydnBetaController.connectGroupMembers() = state.value.conversations.tendGroups(::introduceMembers) {
+    val (me, waiting) = serializedTx { bundle.appState.meAccountIdHex to bundle.waitingGroupEvents.keys.toList() }
+    deliverWaitingEvents(me, waiting)
+}
+
+private suspend fun AndroidHaydnBetaController.introduceMembers() {
+    serializedTx { runCatching { finishNewGroups() } }
+    sendInTurns(serializedTx { bundle.groupInvitesToPass.map { it.to }.distinct() }) { member ->
+        serializedTx { passNextInviteOn(member) }
+    }
     val accounts = serializedTx {
-        runCatching { finishNewGroups() }
-        runCatching { passInvitesOn() }
         noteMissingMembers()
         val now = PlatformCrypto.nowEpochMillis()
         bundle.groupIntroductions.values.filter { it.nextTryAtMs <= now }.map { it.accountIdHex }
@@ -169,20 +174,20 @@ internal suspend fun AndroidHaydnBetaController.connectGroupMembers() {
             }
         }
     }
-    val (me, waiting) = serializedTx { bundle.appState.meAccountIdHex to bundle.waitingGroupEvents.keys.toList() }
-    deliverWaitingEvents(me, waiting)
 }
 
 private fun AndroidHaydnBetaController.note(introduction: GroupIntroduction) = commitBundle(
     bundle.copy(groupIntroductions = bundle.groupIntroductions + (introduction.accountIdHex to introduction)),
 )
 
-private suspend fun AndroidHaydnBetaController.passInvitesOn() {
-    for (invite in bundle.groupInvitesToPass) {
-        val chat = findActiveDmMetaForAccount(invite.to) ?: continue
-        sendIntroduction(chat, invite.groupIdHex, invite.from, invite.to, invite.link)
-        commitBundle(bundle.copy(groupInvitesToPass = bundle.groupInvitesToPass - invite))
+/** False when nothing more can go to [member] now. */
+private suspend fun AndroidHaydnBetaController.passNextInviteOn(member: String): Boolean {
+    val invite = bundle.groupInvitesToPass.firstOrNull { it.to == member } ?: return false
+    val chat = findActiveDmMetaForAccount(member) ?: return false
+    sendIntroduction(chat, invite.groupIdHex, invite.from, invite.to, invite.link) {
+        it.copy(groupInvitesToPass = it.groupInvitesToPass - invite)
     }
+    return true
 }
 
 private suspend fun AndroidHaydnBetaController.sendIntroduction(
@@ -191,6 +196,7 @@ private suspend fun AndroidHaydnBetaController.sendIntroduction(
     from: String,
     to: String,
     link: String,
+    alongside: (PersistedBetaBundle) -> PersistedBetaBundle = { it },
 ) = enqueueAndTransmitControlEvent(
     ensureConversationAuthorizedForSend(chat.groupIdHex),
     HaydnEvent(
@@ -198,6 +204,7 @@ private suspend fun AndroidHaydnBetaController.sendIntroduction(
         createdAtMs = PlatformCrypto.nowEpochMillis(),
         kind = EventKind.GroupSync(groupId = groupIdHex, action = "introduce", memberAccounts = listOf(from, to), payloadJson = link),
     ),
+    alongside = alongside,
 )
 
 private fun AndroidHaydnBetaController.noteMissingMembers() {
@@ -271,10 +278,7 @@ internal fun AndroidHaydnBetaController.deliverInBackground(accounts: List<Strin
 
 private suspend fun AndroidHaydnBetaController.deliverWaitingEvents(me: String, accounts: List<String>) {
     sendInTurns(accounts) { account ->
-        serializedTx {
-            runCatching { bundle.appState.meAccountIdHex == me && sendNextWaitingEvent(account) }
-                .getOrElse { if (it is CancellationException) throw it else false }
-        }
+        serializedTx { bundle.appState.meAccountIdHex == me && sendNextWaitingEvent(account) }
     }
     serializedTx { settleGroupMessages() }
 }

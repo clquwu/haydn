@@ -238,7 +238,7 @@ test('a page with an old link leaves the messages of the new one alone', async (
   await saveLink({ ...await newLink(), token: 'new' });
   const after = await open();
   await after.keeper.add('n', 'a', 'new', 6);
-  await before.keeper.add('o', 'a', 'late', 7);
+  await assert.rejects(before.keeper.add('o', 'a', 'late', 7), /unlinked/);
   before.outbox.update([], []);
   await before.keeper.keep();
 

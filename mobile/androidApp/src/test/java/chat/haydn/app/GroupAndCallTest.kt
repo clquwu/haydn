@@ -1,13 +1,16 @@
 package chat.haydn.app
 
 import android.Manifest
+import android.content.pm.ServiceInfo
 import chat.haydn.shared.ActiveCallState
+import chat.haydn.shared.ActiveSpaceVoiceState
 import chat.haydn.shared.BetaConversation
 import chat.haydn.shared.BetaMessage
 import chat.haydn.shared.BetaTrustStatus
 import chat.haydn.shared.CallPhase
 import chat.haydn.shared.HaydnAppState
 import chat.haydn.shared.ParsedSpaceInvite
+import chat.haydn.shared.VOICE_ROOM_FULL
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -201,5 +204,22 @@ class GroupAndCallTest {
         assertFalse(onlyTheirs.copy(isGroupCall = true).showsVideo)
         assertEquals("Encrypted video call", active.copy(videoEnabled = true).callLabel(true))
         assertEquals("Encrypted group audio call", active.copy(isGroupCall = true, videoEnabled = true).callLabel(true))
+    }
+
+    @Test
+    fun aVoiceChannelKeepsTheMicrophoneLikeACall() {
+        val microphone = ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+        val video = ActiveCallState(phase = CallPhase.ACTIVE, videoEnabled = true)
+        assertEquals(microphone, mediaTypes(idle, inVoiceChannel = true) { true })
+        assertEquals("also while a call rings", microphone, mediaTypes(video.copy(phase = CallPhase.INCOMING_RINGING), inVoiceChannel = true) { true })
+        assertEquals(0, mediaTypes(idle, inVoiceChannel = true) { false })
+        assertEquals(0, mediaTypes(idle, inVoiceChannel = false) { true })
+        assertEquals(microphone or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA, mediaTypes(video, inVoiceChannel = false) { true })
+
+        val voice = ActiveSpaceVoiceState("space", "audio", "Audio", statusLabel = "Reconnecting audio...")
+        assertTrue(voice.isIn)
+        assertFalse(voice.copy(statusLabel = VOICE_ROOM_FULL).isIn)
+        assertFalse(voice.copy(statusLabel = "Removed from stage").isIn)
+        assertFalse((null as ActiveSpaceVoiceState?).isIn)
     }
 }

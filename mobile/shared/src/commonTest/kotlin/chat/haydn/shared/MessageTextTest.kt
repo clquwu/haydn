@@ -48,15 +48,16 @@ class MessageTextTest {
     }
 
     @Test
-    fun reactionsAreLimitedWithoutLosingTheOnesPeopleSee() {
-        var reactions: Map<String, Map<String, String>> = mapOf("mine" to mapOf("ada" to "👍"), "older" to mapOf("ada" to "👍"))
-        val known = setOf("mine")
-        repeat(MAX_REACTED_MESSAGES + 500) { reactions = reactions.withReaction("fake$it", "mallory", "👍", known) }
-        assertEquals(MAX_REACTED_MESSAGES, reactions.size)
-        assertTrue("mine" in reactions && "older" in reactions, "mallory's own go first")
-        assertEquals(mapOf("ada" to "👍", "mallory" to "❤️"), reactions.withReaction("mine", "mallory", "❤️", known)["mine"])
-        assertEquals(emptyMap(), reactions.withReaction("mine", "ada", null, known)["mine"])
-        assertEquals(mapOf("bob" to "👍"), emptyMap<String, Map<String, String>>().withReaction("x", "ada", null, known, before = mapOf("ada" to "👍", "bob" to "👍"))["x"])
+    fun aReactionOnlyChangesWhatItsPersonSaid() {
+        val saved = mapOf("ada" to "👍", "bob" to "👍")
+        fun after(vararg changes: Pair<String, String?>, before: Map<String, String>?) =
+            saved.changedBy(changes.fold(emptyMap<String, Map<String, String>>()) { all, (who, emoji) -> all.withReaction("x", who, emoji, before) }["x"])
+        for (before in listOf(saved, null)) {
+            assertEquals(saved + ("cem" to "🎉"), after("cem" to "🎉", before = before))
+            assertEquals(mapOf("bob" to "❤️"), after("ada" to null, "bob" to "❤️", before = before))
+            assertEquals(mapOf("ada" to "🎉"), after("ada" to null, "bob" to null, "ada" to "🎉", before = before))
+        }
+        assertEquals(saved, saved.changedBy(null))
     }
 
     @Test

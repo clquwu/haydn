@@ -34,7 +34,7 @@ export function localServers(name: string) {
     const pid = running.get(port);
     if (!pid) return;
     running.delete(port);
-    process.kill(pid);
+    try { process.kill(pid); } catch { /* It has ended by itself. */ }
     await expect.poll(() => listening(port), { timeout: 10_000 }).toBe(false);
   };
   return {

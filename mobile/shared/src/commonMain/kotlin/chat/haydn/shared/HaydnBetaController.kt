@@ -9,6 +9,8 @@ data class MessageBackupResult(
     val serversNotReached: Int = 0,
     /** Some older messages on this phone couldn't be read. */
     val unreadHistory: Boolean = false,
+    /** Something that is in the backup has to change, but that part of it couldn't be read. */
+    val changesWait: Boolean = false,
 )
 
 /**

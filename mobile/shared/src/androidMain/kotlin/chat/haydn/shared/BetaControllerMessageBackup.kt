@@ -2,8 +2,11 @@ package chat.haydn.shared
 
 import java.io.IOException
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 
-/** Chunks to copy or check in one background sync, so messages and calls never wait long. */
+/** Chunks to copy, search or delete in one go, so messages and calls never wait long. */
 private const val CHUNKS_PER_SYNC = 8
 /** New text in one round. Each round ends with a list on a server, so one that is cut off costs little. */
 private const val ROUND_BYTES = 4 * RecoveryBackupCrypto.ARCHIVE_CHUNK_BUCKET_BYTES
@@ -30,6 +33,8 @@ private fun clean(url: String) = url.trim().trimEnd('/')
 
 /** Only kept while the app runs: when to ask a server again, and what the last chunk holds, so adding to it needs no download. */
 internal class BackupMemory {
+    /** Held while the user waits for a whole backup, which takes many turns. Taken before [AndroidHaydnBetaController.txMutex]. */
+    val wholeBackup = Mutex()
     val serverRetryAtMs = mutableMapOf<String, Long>()
     val listReadAtMs = mutableMapOf<String, Long>()
     /** The same as [serverRetryAtMs] for the contact list. */
@@ -71,18 +76,29 @@ internal interface BackupPhone {
     /** Up to [limit] messages from the SDK's history after [after], and up to where they go. */
     fun sdkHistory(conversationId: String, after: Long, limit: Int): Pair<List<BetaMessage>, Long>
     fun timeLabel(ms: Long): String
+    /** Somebody waits for this turn to end. */
+    fun someoneWaits(): Boolean = false
 }
 
 private class ControllerPhone(private val app: AndroidHaydnBetaController, private val slotId: String, private val givesWay: Boolean) : BackupPhone {
     private val servers = mutableMapOf<String, BackupServer>()
+    private var route = emptyList<Any?>()
     override val bundle get() = app.bundle
     override fun commitBundle(next: PersistedBetaBundle) = app.commitBundle(next)
-    override fun server(address: String) = servers.getOrPut(address) { RelayBackupServer(app, address, slotId, givesWay) }
+    override fun server(address: String): BackupServer {
+        // Between two turns, the user can change how servers are reached.
+        val current = app.bundle.appState.run { listOf(relayUrls, socks5ProxyAddress, ohttpGatewayUrl) }
+        if (current != route) servers.clear()
+        route = current
+        return servers.getOrPut(address) { RelayBackupServer(app, address, slotId, givesWay) }
+    }
     override fun historyPage(conversationId: String, file: String) = app.stateStore.readHistoryPage(conversationId, file)
     override fun sdkHistory(conversationId: String, after: Long, limit: Int) = app.fetchCanonicalMessagesRange(
         app.bundle.conversationMeta.getValue(conversationId), app.bundle.appState.conversations.first { it.id == conversationId }, after, limit,
     )
     override fun timeLabel(ms: Long) = app.formatTime(ms)
+    /** In the background, slow uploads are cut off instead. */
+    override fun someoneWaits() = !givesWay && app.waitingTurns.get() > 0
 }
 
 private class RelayBackupServer(
@@ -136,11 +152,10 @@ internal suspend fun AndroidHaydnBetaController.setMessageBackupEnabledLocked(en
         "Finish setting up your account first."
     }
     if (!enabled) {
-        // Saved first. What can't be deleted now is deleted with a later sync.
+        // The servers are asked to delete it after this, or with a later sync.
         commitBundle(bundle.withoutMessageBackup(app.relayUrls.map(::clean), PlatformCrypto.nowEpochMillis()))
         backupMemory.lastChunk = null
         runCatching { syncRecoveryDirectoryLocked(force = false) }
-        runCatching { syncMessageArchiveLocked(now = true) }
         return
     }
     commitBundle(bundle.copy(appState = bundle.appState.copy(messageBackupEnabled = true)))
@@ -150,8 +165,16 @@ internal suspend fun AndroidHaydnBetaController.setMessageBackupEnabledLocked(en
     runCatching { syncMessageArchiveLocked() }
 }
 
-/** [now] means the user is waiting for it, so everything is checked and done at once. */
-internal suspend fun AndroidHaydnBetaController.syncMessageArchiveLocked(now: Boolean = false): MessageBackupResult {
+/** A part of the message backup, in the background. */
+internal suspend fun AndroidHaydnBetaController.syncMessageArchiveLocked(): MessageBackupResult =
+    if (backupMemory.wholeBackup.isLocked) MessageBackupResult(0) else syncMessageArchive(now = false) { it() }
+
+/** The user is waiting for it, so everything is checked and done. Messages and calls go in between, so don't call it while holding the lock. */
+internal suspend fun AndroidHaydnBetaController.syncMessageArchiveNow(): MessageBackupResult = withContext(singleWriter) {
+    backupMemory.wholeBackup.withLock { syncMessageArchive(now = true) { step -> serializedTx { step() } } }
+}
+
+private suspend fun AndroidHaydnBetaController.syncMessageArchive(now: Boolean, inTurn: suspend (suspend () -> Unit) -> Unit): MessageBackupResult {
     val app = bundle.appState
     if (!app.isOnboarded || !app.relayConnected) return MessageBackupResult(0)
     if (!app.messageBackupEnabled && bundle.backupCopies.isEmpty()) return MessageBackupResult(0)
@@ -159,9 +182,9 @@ internal suspend fun AndroidHaydnBetaController.syncMessageArchiveLocked(now: Bo
     dirKey.fill(0)
     try {
         val slotId = bundle.archiveManifestSlotIdHex.ifEmpty { archiveListSlotId(archiveKey) }
-        val sync = ArchiveSync(ControllerPhone(this, slotId, givesWay = !now), archiveKey, slotId, backupMemory, now)
+        val sync = ArchiveSync(ControllerPhone(this, slotId, givesWay = !now), archiveKey, slotId, backupMemory, now, inTurn)
         sync.deleteOldBackups()
-        return if (app.messageBackupEnabled) sync.run() else MessageBackupResult(0)
+        return if (bundle.appState.messageBackupEnabled) sync.run() else MessageBackupResult(0)
     } finally {
         archiveKey.fill(0)
     }
@@ -170,17 +193,23 @@ internal suspend fun AndroidHaydnBetaController.syncMessageArchiveLocked(now: Bo
 private fun archiveListSlotId(archiveKey: ByteArray) =
     RecoveryBackupCrypto.hmacSha256(archiveKey, "haydn.archive.manifest.slot.v1".encodeToByteArray()).toHexLower()
 
-/** One round of the message backup: catch up with the servers, fetch what a restore missed, then add new messages. */
+/**
+ * One round of the message backup: catch up with the servers, fetch what a restore missed, then add new messages.
+ * [now] does all of it. Each step is one turn with the lock, so the next one can't rely on what the last one saw.
+ */
 internal class ArchiveSync(
     private val app: BackupPhone,
     private val archiveKey: ByteArray,
     private val slotId: String,
     private val memory: BackupMemory,
     private val now: Boolean,
+    private val inTurn: suspend (suspend () -> Unit) -> Unit = { it() },
 ) {
     private val account = app.bundle.appState.meAccountIdHex
-    private val own = app.bundle.appState.relayUrls.map(::clean).distinct()
-    private var chunksLeft = if (now) Int.MAX_VALUE else CHUNKS_PER_SYNC
+    private val own get() = app.bundle.appState.relayUrls.map(::clean).distinct()
+    /** False while it only deletes old backups. */
+    private var adds = false
+    private var chunksLeft = CHUNKS_PER_SYNC
     private val failures = mutableMapOf<String, Int>()
     /** Chunks that were just made. */
     private val fresh = mutableMapOf<String, ByteArray>()
@@ -191,38 +220,57 @@ internal class ArchiveSync(
 
     private fun time() = PlatformCrypto.nowEpochMillis()
 
+    private suspend fun step(work: suspend () -> Unit) = inTurn {
+        val state = app.bundle.appState
+        if (state.meAccountIdHex != account || (adds && !state.messageBackupEnabled)) throw IOException("The message backup was turned off")
+        work()
+    }
+
     /** Deletes a backup that was turned off, or that other servers have by now. */
     suspend fun deleteOldBackups() {
-        for ((server, copy) in app.bundle.backupCopies) {
-            if (!copy.wipe || (server in own && app.bundle.appState.messageBackupEnabled)) continue
-            val left = (copy.chunks + copy.unsure).toMutableSet()
-            var done = false
-            var tried = false
-            atServer(server) {
-                tried = true
-                app.server(server).deleteList()
-                for (id in left.toList()) {
-                    app.server(server).deleteChunk(id)
-                    left -= id
-                }
-                done = true
-            }
-            val ageMs = time() - copy.sinceMs
-            if (done || (server !in own && ageMs > CHUNKS_EXPIRE_MS)) {
-                app.commitBundle(app.bundle.copy(backupCopies = app.bundle.backupCopies - server))
-                continue
-            }
-            if (left.size < copy.chunks.size) app.commitBundle(app.bundle.withBackupCopy(server) { it.copy(chunks = left) })
-            if (tried && ageMs > DELETE_DAILY_AFTER_MS) memory.serverRetryAtMs[server] = memory.nowMs() + DAY_MS
+        for (server in app.bundle.backupCopies.keys) {
+            do {
+                var more = false
+                step { more = deleteOldBackup(server) }
+            } while (more)
         }
     }
 
-    suspend fun run(): MessageBackupResult {
-        for (server in own) if (app.bundle.backupCopies[server]?.wipe == true) {
-            // Turned on again before everything was deleted.
-            app.commitBundle(app.bundle.withBackupCopy(server) { BackupCopy(unsure = it.chunks) })
+    /** True if it goes on right away. */
+    private suspend fun deleteOldBackup(server: String): Boolean {
+        val copy = app.bundle.backupCopies[server] ?: return false
+        if (!copy.wipe || (server in own && app.bundle.appState.messageBackupEnabled)) return false
+        val all = copy.chunks + copy.unsure
+        val left = all.toMutableSet()
+        var tried = false
+        var answered = false
+        atServer(server) {
+            tried = true
+            app.server(server).deleteList()
+            for (id in all.take(CHUNKS_PER_SYNC)) {
+                app.server(server).deleteChunk(id)
+                left -= id
+                if (app.someoneWaits()) break
+            }
+            answered = true
         }
-        for (server in own) {
+        val ageMs = time() - copy.sinceMs
+        if (if (answered) left.isEmpty() else server !in own && ageMs > CHUNKS_EXPIRE_MS) {
+            app.commitBundle(app.bundle.copy(backupCopies = app.bundle.backupCopies - server))
+            return false
+        }
+        if (left.size < all.size) app.commitBundle(app.bundle.withBackupCopy(server) { it.copy(chunks = left, unsure = emptySet()) })
+        if (tried && !answered && ageMs > DELETE_DAILY_AFTER_MS) memory.serverRetryAtMs[server] = memory.nowMs() + DAY_MS
+        return answered
+    }
+
+    suspend fun run(): MessageBackupResult {
+        adds = true
+        for (server in own) step {
+            if (app.bundle.backupCopies[server]?.wipe == true) {
+                // Turned on again before everything was deleted.
+                app.commitBundle(app.bundle.withBackupCopy(server) { BackupCopy(unsure = it.chunks + it.unsure) })
+            }
             val readAtMs = memory.listReadAtMs[server]
             if (now || readAtMs == null || memory.nowMs() - readAtMs > LOOK_AGAIN_MS || app.bundle.backupCopies[server]?.revision == null) {
                 atServer(server) { readList(server) }
@@ -235,29 +283,34 @@ internal class ArchiveSync(
         if (now || (memory.nowMs() >= memory.nextRoundAtMs && app.bundle.backupSources() != memory.nothingNewIn)) {
             val startMs = memory.nowMs()
             do {
-                val before = app.bundle.archiveManifestRevision
-                val sources = app.bundle.backupSources()
-                val hasMore = app.bundle.pendingBackup == null && addNew { added += it }
-                if (app.bundle.archiveManifestRevision != before || app.bundle.pendingBackup != null) {
+                var hasMore = false
+                var stuck = false
+                step {
+                    val sources = app.bundle.backupSources()
+                    hasMore = app.bundle.pendingBackup == null && addNew()
+                    if (app.bundle.pendingBackup != null) return@step
+                    // The next round would look at the same messages again.
+                    stuck = hasMore && app.bundle.backupSources() == sources
+                    if (stuck) unreadHistory = true
+                    if (unreadHistory || changesWait) memory.nextRoundAtMs = memory.nowMs() + ROUND_PAUSE_MS
+                    else if (!hasMore) memory.nothingNewIn = app.bundle.backupSources()
+                }
+                if (app.bundle.pendingBackup != null) {
+                    added += publish()
+                    // Kept only as long as a server still needs them.
+                    fresh.keys.retainAll(own.flatMapTo(HashSet()) { app.bundle.chunksMissingOn(it).ids() })
                     val tookMs = memory.nowMs() - startMs
                     memory.nextRoundAtMs = memory.nowMs() +
                         if (hasMore) 2 * tookMs else (20 * tookMs).coerceIn(ROUND_PAUSE_MS, LONGEST_ROUND_PAUSE_MS)
-                } else if (unreadHistory || changesWait) {
-                    memory.nextRoundAtMs = memory.nowMs() + ROUND_PAUSE_MS
-                } else if (!hasMore) {
-                    memory.nothingNewIn = app.bundle.backupSources()
                 }
-                // The next round would look at the same messages again.
-                val stuck = hasMore && app.bundle.backupSources() == sources
-                if (stuck) unreadHistory = true
             } while (now && hasMore && !stuck)
         }
         if (app.bundle.pendingBackup != null) throw IOException("No server has the whole message backup yet")
         deleteUnused()
-        leaveOldServers()
+        step { leaveOldServers() }
         val notReached = own.count { it in memory.serverRetryAtMs }
         if (now && notReached == own.size) throw IOException("No backup server answered")
-        return MessageBackupResult(added, notReached, unreadHistory)
+        return MessageBackupResult(added, notReached, unreadHistory, changesWait)
     }
 
     /** Everything that decides whether there is something new to back up. */
@@ -290,7 +343,8 @@ internal class ArchiveSync(
         val stored = app.server(server).list()?.let { (revision, sealed) ->
             runCatching { RecoveryBackupCrypto.openArchiveManifest(archiveKey, account, slotId, revision, sealed) }.getOrNull()
         }
-        val next = app.bundle.withStoredList(server, stored?.revision ?: 0L, stored?.chunks.orEmpty(), time())
+        val next = app.bundle.withStoredList(server, stored?.revision ?: 0L, stored?.chunks.orEmpty(), time(), complete = stored?.complete == true)
+            .withServerSeen(server, time())
         // Usually nothing is new, and every save writes the whole state.
         if (next != app.bundle) app.commitBundle(next)
         memory.listReadAtMs[server] = memory.nowMs()
@@ -335,11 +389,12 @@ internal class ArchiveSync(
     private suspend fun fetchMissing() {
         val missing = app.bundle.missingBackupChunks
         if (missing.isEmpty() || (!now && memory.nowMs() < memory.restoreRetryAtMs)) return
-        for (id in missing.keys) {
+        for (id in missing.keys) step {
+            if (id !in app.bundle.missingBackupChunks) return@step
             val ref = app.bundle.backupList.firstOrNull { it.objectIdHex == id }
             val found = ref?.let { find(it) }
             val messages = found?.bytes?.let { bytes -> runCatching { open(ref, bytes) }.getOrNull() }
-            if (messages == null && ref != null) continue
+            if (messages == null && ref != null) return@step
             app.commitBundle(app.bundle.withLateMessages(id, messages.orEmpty()) { app.timeLabel(it) })
         }
         val left = app.bundle.missingBackupChunks.isNotEmpty()
@@ -349,17 +404,25 @@ internal class ArchiveSync(
 
     /** Brings every server up to date, and returns how many messages are safe because of it. */
     private suspend fun publish(): Int {
-        if (app.bundle.backupList.isEmpty() && app.bundle.pendingBackup == null) return 0
+        // A list that became empty counts too: another server may still have what the user hid.
+        if (app.bundle.backupList.isEmpty() && app.bundle.pendingBackup == null && app.bundle.archiveManifestRevision == 0L) return 0
         var added = 0
         // Twice, because a server can answer with a newer list that has to be merged first.
         repeat(2) {
             for (server in own) {
                 if (app.bundle.isBackupCurrentOn(server)) continue
-                atServer(server) {
-                    if (app.bundle.backupCopies[server]?.revision == null) readList(server)
-                    if (!copyChunksTo(server) || app.bundle.isBackupCurrentOn(server)) return@atServer
-                    added += putList(server)
-                }
+                do {
+                    val before = app.bundle.chunksMissingOn(server).size
+                    step {
+                        if (app.bundle.isBackupCurrentOn(server)) return@step
+                        atServer(server) {
+                            if (app.bundle.backupCopies[server]?.revision == null) readList(server)
+                            if (!copyChunksTo(server) || app.bundle.isBackupCurrentOn(server)) return@atServer
+                            added += putList(server)
+                        }
+                    }
+                    val left = app.bundle.chunksMissingOn(server).size
+                } while (now && left != 0 && left != before)
             }
             if (app.bundle.pendingBackup == null) return added
         }
@@ -370,30 +433,36 @@ internal class ArchiveSync(
     private suspend fun copyChunksTo(server: String): Boolean {
         val lost = mutableSetOf<String>()
         val copied = mutableSetOf<String>()
-        val wanted = app.bundle.chunksMissingOn(server).take(chunksLeft)
+        val wanted = app.bundle.chunksMissingOn(server).take(if (now) CHUNKS_PER_SYNC else chunksLeft)
         // Noted once before and once after, not for each chunk, because every save writes the whole state.
         val noted = app.bundle.backupCopies[server]?.unsure.orEmpty()
         if (!noted.containsAll(wanted.ids())) app.commitBundle(app.bundle.withBackupCopy(server) { it.copy(unsure = it.unsure + wanted.ids()) })
-        chunksLeft -= wanted.size
+        if (!now) chunksLeft -= wanted.size
         try {
             for (ref in wanted) {
                 val id = ref.objectIdHex
-                val bytes = fresh[id] ?: find(ref, first = server).let { found ->
+                val bytes = fresh[id] ?: find(ref, first = server.takeIf { id in noted }).let { found ->
                     if (found.gone) lost += id
                     found.bytes
                 } ?: if (id in lost) continue else throw IOException("A part of the backup can’t be reached")
                 if (id in app.bundle.backupCopies[server]?.chunks.orEmpty()) continue
                 app.server(server).putChunk(id, bytes)
                 copied += id
+                if (app.someoneWaits()) break
             }
         } finally {
             if (copied.isNotEmpty()) app.commitBundle(app.bundle.withBackupCopy(server) { it.copy(chunks = it.chunks + copied, unsure = it.unsure - copied) })
         }
         if (lost.isNotEmpty()) {
-            // The messages that are still on this phone go into the backup again.
-            val left = app.bundle.backupList.filterNot { it.objectIdHex in lost }
-            val ids = left.flatMap { ref -> find(ref).bytes?.let { runCatching { open(ref, it) }.getOrNull() }.orEmpty() }
-            app.commitBundle(app.bundle.withoutLostChunks(lost, ids.map { it.backupId }))
+            // The messages that are still on this phone go into the backup again. That takes a look at every chunk, so all that are gone are noted at once.
+            val ids = mutableListOf<String>()
+            for (ref in app.bundle.backupList) {
+                if (ref.objectIdHex in lost) continue
+                val found = find(ref)
+                if (found.gone && ref.objectIdHex !in app.bundle.missingBackupChunks) lost += ref.objectIdHex
+                found.bytes?.let { runCatching { open(ref, it) }.getOrNull() }?.mapTo(ids) { it.backupId }
+            }
+            app.commitBundle(app.bundle.withoutLostChunks(lost, ids))
         }
         return app.bundle.chunksMissingOn(server).isEmpty()
     }
@@ -401,8 +470,13 @@ internal class ArchiveSync(
     private suspend fun putList(server: String): Int {
         val pending = app.bundle.pendingBackup
         val revision = pending?.revision ?: app.bundle.archiveManifestRevision
+        val complete = app.bundle.backupUnchecked.isEmpty()
         val sealed = RecoveryBackupCrypto.sealArchiveManifest(
-            archiveKey, account, slotId, ArchiveManifestPayload(revision = revision, updatedAtMs = time(), chunks = app.bundle.backupList, complete = app.bundle.backupUnchecked.isEmpty()),
+            archiveKey, account, slotId,
+            ArchiveManifestPayload(
+                revision = revision, updatedAtMs = time(), chunks = app.bundle.backupList, complete = complete,
+                completeUpTo = if (complete) 0L else app.bundle.restoredBackupRevision,
+            ),
         )
         if (!app.server(server).putList(revision, sealed)) {
             // It has a newer list, or this one already and the answer got lost.
@@ -451,8 +525,8 @@ internal class ArchiveSync(
         }
     }
 
-    /** Adds one round of new messages. True if there are more. */
-    private suspend fun addNew(onAdded: (Int) -> Unit): Boolean {
+    /** Uploads one round of new messages. They count once [publish] put them on a list. True if there are more. */
+    private suspend fun addNew(): Boolean {
         changesWait = false
         val found = collectNew()
         val hidden = app.bundle.hiddenInBackup
@@ -466,22 +540,32 @@ internal class ArchiveSync(
         val refs = app.bundle.archivedChunkRefs
         val toFill = if (refs.size >= COMPACT_ARCHIVE_AT) (refs.filter { it.messageCount < SMALL_ARCHIVE_CHUNK } + refs.last()).distinct()
             else refs.takeLast(1)
-        val toChange = hidden.values + found.changed.map { it.createdAtMs }
-        val withChanges = refs.filter { ref -> toChange.any { it in ref.minCreatedAtMs..ref.maxCreatedAtMs } }
-        val reopened = (toFill + withChanges).distinct().mapNotNull { ref ->
+        val withChanges = refs.filter { ref -> found.changed.any { it.createdAtMs in ref.minCreatedAtMs..ref.maxCreatedAtMs } }
+        // Every chunk from the time of a hidden message on can have a reply that quotes it.
+        val hiddenFromMs = hidden.values.minOrNull() ?: Long.MAX_VALUE
+        val toSearch = refs.filter { it.maxCreatedAtMs >= hiddenFromMs }.sortedBy { it.maxCreatedAtMs }
+        val searched = toSearch.take(CHUNKS_PER_SYNC)
+        val read = (toFill + withChanges + searched).distinct().mapNotNull { ref ->
             memory.lastChunk?.takeIf { it.first == ref.objectIdHex }?.let { ref to it.second }
                 ?: find(ref).bytes?.let { bytes -> runCatching { ref to open(ref, bytes) }.getOrNull() }
         }
-        val opened = reopened.map { it.first }.toSet()
+        val opened = read.map { it.first }.toSet()
+        val reopened = read.filter { (ref, messages) -> ref in toFill || ref in withChanges || messages.hasAny(hidden.keys) }
         fun outOfReach(at: Long) = withChanges.any { it !in opened && at in it.minCreatedAtMs..it.maxCreatedAtMs }
         val corrected = found.changed.filterNot { outOfReach(it.createdAtMs) }
         val packed = pack(refs, reopened, found.messages + corrected, hidden.keys)
         if (packed == null) {
             unreadHistory = true
+            changesWait = hidden.isNotEmpty() || found.changed.isNotEmpty()
             return false
         }
         val (plan, until) = packed
-        val stillHidden = hidden.filterValues(::outOfReach)
+        val notOpened = toSearch.filter { it !in opened }
+        // The next search goes on where this one ended.
+        val stillHidden = buildMap {
+            for ((id, fromMs) in hidden) notOpened.firstOrNull { it.maxCreatedAtMs >= fromMs }?.let { put(id, it.maxCreatedAtMs) }
+        }
+        val hasMore = found.hasMore || notOpened.any { it !in searched }
         changesWait = stillHidden.isNotEmpty() || corrected.size < found.changed.size
         val settled = corrected.ids() + corrected.map { it.eventIdHex }
         val partlySent = found.partlySent - settled - found.messages.ids() + found.messages.filter { it.sentToSome }.ids()
@@ -491,7 +575,7 @@ internal class ArchiveSync(
                     // Messages that are too long for a chunk don't come up again.
                     .copy(hiddenInBackup = stillHidden, partlySentInBackup = partlySent, archivedMessageEventIds = found.ids + found.messages.ids()),
             )
-            return found.hasMore
+            return hasMore
         }
         val new = plan.batches.map { batch ->
             val id = PlatformCrypto.randomBytes(32).toHexLower()
@@ -534,10 +618,7 @@ internal class ArchiveSync(
             ),
         )
         new.lastOrNull()?.let { memory.lastChunk = it.objectIdHex to plan.batches.last() }
-        onAdded(publish())
-        // Kept only as long as a server still needs them.
-        fresh.keys.retainAll(own.flatMapTo(HashSet()) { app.bundle.chunksMissingOn(it).ids() })
-        return found.hasMore
+        return hasMore
     }
 
     private fun List<ArchivedTextMessage>.ids() = map { it.backupId }.toSet()
@@ -609,7 +690,7 @@ internal class ArchiveSync(
                 unreadHistory = true
             } else {
                 add(chat, messages)
-                pages += page.file
+                pages += page.name
             }
         }
         var reads = SDK_PAGES_PER_ROUND
@@ -662,21 +743,30 @@ internal class ArchiveSync(
 
     private suspend fun deleteUnused() {
         for (server in own) {
-            if (!app.bundle.isBackupCurrentOn(server)) continue
-            val copy = app.bundle.backupCopies.getValue(server)
-            val unused = (copy.chunks + copy.unsure - app.bundle.archivedChunkRefs.ids()).take(if (now) Int.MAX_VALUE else CHUNKS_PER_SYNC)
-            if (unused.isEmpty()) continue
-            val deleted = mutableSetOf<String>()
-            atServer(server) {
-                for (id in unused) {
-                    app.server(server).deleteChunk(id)
-                    deleted += id
-                }
-            }
-            if (deleted.isNotEmpty()) {
-                app.commitBundle(app.bundle.withBackupCopy(server) { it.copy(chunks = it.chunks - deleted, unsure = it.unsure - deleted) })
+            do {
+                var more = false
+                step { more = deleteUnusedOn(server) }
+            } while (now && more)
+        }
+    }
+
+    /** True if it can go on. */
+    private suspend fun deleteUnusedOn(server: String): Boolean {
+        if (!app.bundle.isBackupCurrentOn(server)) return false
+        val copy = app.bundle.backupCopies.getValue(server)
+        val unused = copy.chunks + copy.unsure - app.bundle.archivedChunkRefs.ids()
+        if (unused.isEmpty()) return false
+        val deleted = mutableSetOf<String>()
+        atServer(server) {
+            for (id in unused.take(CHUNKS_PER_SYNC)) {
+                app.server(server).deleteChunk(id)
+                deleted += id
+                if (app.someoneWaits()) break
             }
         }
+        if (deleted.isEmpty()) return false
+        app.commitBundle(app.bundle.withBackupCopy(server) { it.copy(chunks = it.chunks - deleted, unsure = it.unsure - deleted) })
+        return deleted.size < unused.size
     }
 
     /** Once everything is on the user's own servers, the ones they left can go. */

@@ -492,6 +492,7 @@ data class ArchiveChunkRef(
     val maxCreatedAtMs: Long,
 )
 
+@OptIn(ExperimentalSerializationApi::class)
 @Serializable
 data class ArchiveManifestPayload(
     val version: Int = 1,
@@ -500,4 +501,6 @@ data class ArchiveManifestPayload(
     val chunks: List<ArchiveChunkRef> = emptyList(),
     /** False while a server may still have messages that this list misses, and in lists from older versions. */
     val complete: Boolean = false,
+    /** Up to which list everything is in this one, if it isn't [complete]. */
+    @EncodeDefault(EncodeDefault.Mode.NEVER) val completeUpTo: Long = 0L,
 )

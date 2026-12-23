@@ -19,7 +19,7 @@ async function openInfo(phone: Phone, section: string) {
 async function closeSheet(phone: Phone) {
   await phone.screen.keyboard.hide();
   // A sheet stays open while something is being saved, and ignores the back button.
-  await expect(phone.screen.getByLabel(/^Close (?!sheet)/).first()).toBeEnabled();
+  await expect(phone.screen.getByLabel('Close Space info')).toBeEnabled();
   adb(phone, 'shell', 'input keyevent KEYCODE_BACK');
   await expect(phone.screen.getByLabel('Drag handle')).not.toBeVisible();
 }
@@ -37,10 +37,10 @@ test('unread posts are counted until the channel is opened', async ({ phones: { 
   await openChannel(bob, 'general');
   await expect(text(bob, `New 2 ${tag}`)).toBeVisible();
   await bob.screen.getByLabel('Show channels or swipe right').tap();
-  await expect(bob.screen.getByLabel(/unread$/)).not.toBeVisible();
+  await expect(bob.screen.getByLabel('unread', { exact: false })).not.toBeVisible();
   // Long enough for the list to ask the hub again.
   await new Promise((done) => setTimeout(done, 8_000));
-  await expect(bob.screen.getByLabel(/unread$/)).not.toBeVisible();
+  await expect(bob.screen.getByLabel('unread', { exact: false })).not.toBeVisible();
 });
 
 test('older posts load in a long channel', async ({ phones: { alice, bob } }) => {

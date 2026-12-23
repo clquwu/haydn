@@ -172,16 +172,17 @@ private suspend fun AndroidHaydnBetaController.sendGroupMessage(
     val waiting = bundle.withWaiting(canGetIt, WaitingGroupEvent(groupIdHex, event.eventIdHex, payloadHex, event.expiresAtMs))
     val next = alongside(
         if (preview == null) waiting
-        else waiting.copy(
-            appState = waiting.appState.copy(
-                conversations = waiting.appState.conversations.map { c ->
-                    if (c.id == groupIdHex) c.copy(messages = c.messages + preview.copy(notSentTo = recipients)) else c
-                },
-            ),
-        ),
+        else waiting.withOwnGroupMessage(groupIdHex, preview.copy(notSentTo = recipients)),
     )
     saveThenDeliver(event.eventIdHex, { commitBundle(next) }) { deliverInBackground(canGetIt) }
 }
+
+internal fun PersistedBetaBundle.withOwnGroupMessage(groupIdHex: String, message: BetaMessage) = copy(
+    smallGroups = smallGroups[groupIdHex]?.let { smallGroups + (groupIdHex to it.copy(answered = true)) } ?: smallGroups,
+    appState = appState.copy(
+        conversations = appState.conversations.map { if (it.id == groupIdHex) it.copy(messages = it.messages + message) else it },
+    ),
+)
 
 internal fun AndroidHaydnBetaController.markSmallGroupOwnerLostReadOnly(groupIdHex: String) {
     val g = bundle.smallGroups[groupIdHex] ?: return
@@ -200,9 +201,28 @@ internal fun AndroidHaydnBetaController.markSmallGroupOwnerLostReadOnly(groupIdH
 }
 
 /** One contact can't fill the chat list and the contact backup with groups that the user never writes in. */
-internal fun PersistedBetaBundle.hasEnoughGroupsFrom(owner: String): Boolean = appState.conversations.count { chat ->
-    smallGroups[chat.id]?.ownerAccountIdHex == owner && chat.messages.none { it.fromMe }
-} >= MAX_UNANSWERED_GROUPS
+internal fun PersistedBetaBundle.hasEnoughGroupsFrom(owner: String): Boolean = unansweredGroupsFrom(owner).size >= MAX_UNANSWERED_GROUPS
+
+private fun PersistedBetaBundle.unansweredGroupsFrom(owner: String): List<SmallGroupMeta> = appState.conversations.mapNotNull { chat ->
+    smallGroups[chat.id]?.takeIf { group -> group.ownerAccountIdHex == owner && group.answered != true && chat.messages.none { it.fromMe } }
+}
+
+/** Looks once through the older messages of the groups from [owner] where an earlier version didn't note whether the user wrote. */
+internal fun PersistedBetaBundle.withAnswersFromHistory(
+    owner: String,
+    read: (conversationId: String, file: String) -> List<BetaMessage>?,
+): PersistedBetaBundle {
+    val looked = unansweredGroupsFrom(owner).filter { it.answered == null }.associate { group ->
+        var unread = false
+        val answered = localHistory[group.groupIdHex]?.pages.orEmpty().any { page ->
+            val messages = read(group.groupIdHex, page.file)
+            if (messages == null) unread = true
+            messages.orEmpty().any { it.fromMe }
+        }
+        group.groupIdHex to group.copy(answered = if (!answered && unread) null else answered)
+    }
+    return copy(smallGroups = smallGroups + looked)
+}
 
 private const val MAX_UNANSWERED_GROUPS = 20
 
@@ -227,7 +247,11 @@ internal suspend fun AndroidHaydnBetaController.handleIncomingGroupSync(
             if (gid in bundle.smallGroups || gid in bundle.conversationMeta || bundle.appState.conversations.any { it.id == gid }) return
             // Someone met only through another group can't start groups here.
             if (bundle.appState.conversations.none { !it.isGroup && !it.groupOnly && it.peerAccountIdHex == senderAccountIdHex }) return
-            if (bundle.hasEnoughGroupsFrom(senderAccountIdHex)) return
+            if (bundle.hasEnoughGroupsFrom(senderAccountIdHex)) {
+                val looked = bundle.withAnswersFromHistory(senderAccountIdHex, stateStore::readHistoryPage)
+                if (looked != bundle) commitBundle(looked)
+                if (bundle.hasEnoughGroupsFrom(senderAccountIdHex)) return
+            }
             // The owner only names the members this phone doesn't know.
             val memberNames = DisplayNamePolicy.distinct(
                 syncEvent.memberAccounts.mapIndexed { idx, acct ->
@@ -243,6 +267,7 @@ internal suspend fun AndroidHaydnBetaController.handleIncomingGroupSync(
                 memberAccountIds = syncEvent.memberAccounts,
                 memberDisplayNames = syncEvent.memberAccounts.zip(memberNames).toMap(),
                 createdAtMs = createdAtMs,
+                answered = false,
             )
             val convo = BetaConversation(
                 id = gid,
@@ -289,7 +314,7 @@ internal suspend fun AndroidHaydnBetaController.handleIncomingGroupSync(
                 is EventKind.Text -> {
                     if (messageId == null) return
                     val replyTo = k.replyToHex?.let { known.meant(it, k.replyToSender) }
-                    val quoted = groupConvo.messages.quoted(replyTo)
+                    val quoted = bundle.quotedMessage(gid, replyTo, hydratedOlderMessages, nowMs)
                     val msg = BetaMessage(
                         eventIdHex = messageId,
                         fromMe = false,
@@ -322,9 +347,7 @@ internal suspend fun AndroidHaydnBetaController.handleIncomingGroupSync(
                 }
                 is EventKind.Reaction -> {
                     val target = known.meant(k.targetIdHex, k.targetSender) ?: return
-                    val reactions = bundle.reactionIndex[gid].orEmpty()
-                        .withReaction(target, senderAccountIdHex, k.emoji, knownMessageIds(gid))
-                    commitBundle(bundle.copy(reactionIndex = bundle.reactionIndex + (gid to reactions)))
+                    commitBundle(bundle.withReaction(gid, target, senderAccountIdHex, k.emoji, hydratedOlderMessages))
                 }
                 is EventKind.VoiceNote -> {
                     if (messageId == null) return

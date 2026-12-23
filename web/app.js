@@ -97,7 +97,9 @@ function messageItem(chat, message) {
     const { id } = message;
     item.append(
       action('Try again', () => { outbox.retry(id); keeper.keep(); drawMessages(); sender.run(); }),
-      action('Delete', () => { outbox.delete(id); keeper.keep(); drawMessages(); }),
+      action('Delete', () => keeper.remove(id).then(() => drawMessages(), () => {
+        $('problem').textContent = 'This browser couldn’t delete the message. Try again.';
+      })),
     );
   }
   return item;

@@ -356,6 +356,71 @@ class GroupDeliveryTest {
     }
 
     @Test
+    fun aMemberWhoCannotBeReachedHoldsUpNobodyElse() = runBlocking {
+        val sent = mutableListOf<String>()
+        sendInTurns(listOf("ada", "bob", "cleo")) { member ->
+            if (member == "ada") error("The outbox is full")
+            sent += member
+            sent.count { it == member } < 2
+        }
+        assertEquals(listOf("bob", "cleo", "bob", "cleo"), sent)
+        assertFailsWith<CancellationException> { sendInTurns(listOf("ada", "bob")) { throw CancellationException("closed") } }
+        Unit
+    }
+
+    @Test
+    fun whatWasSentBeforeTheOwnerWasLostStillGoesOut() = runBlocking {
+        val group = BetaConversation("g", "g", "Group", "", isGroup = true)
+        suspend fun steps(vararg chats: BetaConversation) = mutableListOf<String>().also { done ->
+            chats.toList().tendGroups({ done += "connect" }) { done += "deliver" }
+        }
+        assertEquals(listOf("connect", "deliver"), steps(group))
+        assertEquals(listOf("deliver"), steps(group.copy(isReadOnlyArchive = true)))
+        assertEquals(emptyList(), steps(BetaConversation(dm, dm, "Ada", "ada")))
+    }
+
+    @Test
+    fun aGroupTheUserWroteInStaysAnswered() {
+        val ids = (1..20).map { "g$it" }
+        fun message(id: String, fromMe: Boolean, at: Long) =
+            BetaMessage(id, fromMe = fromMe, senderName = null, text = "Hi", createdAtMs = at, timeLabel = "")
+        val pages = mutableMapOf<String, List<BetaMessage>>()
+        val invited = PersistedBetaBundle(
+            smallGroups = ids.associateWith { SmallGroupMeta(it, it, "ada", listOf("ada", "me"), answered = false) },
+            appState = HaydnAppState(conversations = ids.map { BetaConversation(it, it, it, "", isGroup = true) }),
+        )
+        fun PersistedBetaBundle.afterManyMore() = copy(
+            appState = appState.copy(conversations = appState.conversations.map { chat ->
+                chat.copy(messages = chat.messages + (1..750).map { message("m$it", fromMe = false, at = 1L + it) })
+            }),
+        ).withOlderMessagesInPages { chat, messages -> "$chat ${pages.size}".also { pages[it] = messages } }
+
+        val answered = ids.fold(invited) { state, id -> state.withOwnGroupMessage(id, message("mine", fromMe = true, at = 1)) }.afterManyMore()
+        assertTrue(answered.appState.conversations.all { chat -> chat.messages.none { it.fromMe } })
+        assertEquals(false, answered.hasEnoughGroupsFrom("ada"))
+
+        // An earlier version only had the messages.
+        fun PersistedBetaBundle.old() = copy(smallGroups = smallGroups.mapValues { it.value.copy(answered = null) })
+        assertEquals(false, answered.old().withAnswersFromHistory("ada") { _, file -> pages[file] }.hasEnoughGroupsFrom("ada"))
+        val locked = answered.old().withAnswersFromHistory("ada") { _, _ -> null }
+        assertEquals(answered.old(), locked, "it looks again when the pages can be read")
+        var reads = 0
+        var unanswered = invited.afterManyMore().old()
+        repeat(2) { unanswered = unanswered.withAnswersFromHistory("ada") { _, file -> reads++; pages[file] } }
+        assertTrue(unanswered.hasEnoughGroupsFrom("ada"))
+        assertEquals(20, reads, "each page is read once")
+    }
+
+    @Test
+    fun onlyWhatCanStillGoOutKeepsTheAppAsking() {
+        fun canSend(status: String, fenced: Boolean) = PersistedBetaBundle(
+            outboxDrafts = mapOf(dm to listOf(PersistedOutboxDraft(1, "l", "", "uploaded"), PersistedOutboxDraft(2, "m", "", status))),
+        ).canStillSend(dm) { fenced }
+        assertEquals(listOf(true, true, false, false), listOf("queued", "prepared", "quarantined", "uploaded").map { canSend(it, fenced = false) })
+        assertEquals(listOf(false, false), listOf("queued", "quarantined").map { canSend(it, fenced = true) })
+    }
+
+    @Test
     fun tryingAgainWithoutAConnectionChangesNothing() {
         val waiting = (1..100L).map { PersistedOutboxDraft(it, "m$it", "", "queued") }
         val chat = BetaConversation(dm, dm, "Ada", "ada", messages = waiting.map {

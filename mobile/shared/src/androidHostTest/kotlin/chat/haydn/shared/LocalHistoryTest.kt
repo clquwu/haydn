@@ -120,15 +120,16 @@ class LocalHistoryTest {
     }
 
     @Test
-    fun onlyTheOpenChatKeepsItsOlderMessagesInMemory() {
-        val history = mapOf("a" to LocalHistory(listOf(HistoryPage("a1", 1), HistoryPage("a2", 2))), "b" to LocalHistory(listOf(HistoryPage("b1", 1))))
-        val messages = mutableMapOf("a" to listOf(message(1)), "b" to listOf(message(2)))
-        val cursors = mutableMapOf("a" to 5L, "b" to 6L)
-        val loaded = mutableSetOf("a2", "b1")
-        forgetOtherChats("a", history["a"], messages, cursors, loaded)
-        assertEquals(setOf("a") to setOf("a"), messages.keys.toSet() to cursors.keys.toSet())
-        assertEquals(setOf("a2"), loaded, "b's page is loaded again when somebody scrolls up there")
-        forgetOtherChats("c", null, messages, cursors, loaded)
+    fun onlyTheOpenChatsKeepTheirOlderMessagesInMemory() {
+        val chats = listOf("open", "vault 1", "vault 2")
+        val history = chats.associateWith { LocalHistory(listOf(HistoryPage("$it 1", 1), HistoryPage("$it 2", 2))) }
+        val messages = chats.associateWithTo(mutableMapOf()) { listOf(message(1)) }
+        val cursors = chats.associateWithTo(mutableMapOf()) { 5L }
+        val loaded = mutableSetOf("open 2", "vault 1 2", "vault 2 2")
+        forgetOtherChats(setOf("open", "vault 2"), history, messages, cursors, loaded)
+        assertEquals(setOf("open", "vault 2") to setOf("open", "vault 2"), messages.keys.toSet() to cursors.keys.toSet())
+        assertEquals(setOf("open 2", "vault 2 2"), loaded, "the other vault's page is loaded again when somebody scrolls up there")
+        forgetOtherChats(setOf("new"), history, messages, cursors, loaded)
         assertTrue(messages.isEmpty() && cursors.isEmpty() && loaded.isEmpty())
     }
 
@@ -136,33 +137,99 @@ class LocalHistoryTest {
     fun aRemovedReactionStaysRemovedForAnOlderMessage() {
         // Its page on the disk still says that ada reacted.
         val paged = message(1).copy(reactions = mapOf("ada" to "👍"))
-        for (loaded in listOf(true, false)) {
-            val before = mapOf(paged.eventIdHex to paged.reactions)
-            val index = before.withReaction(paged.eventIdHex, "ada", null, known = if (loaded) setOf(paged.eventIdHex) else emptySet())
-            val bundle = Json.decodeFromString<PersistedBetaBundle>(Json.encodeToString(PersistedBetaBundle(reactionIndex = mapOf("dm" to index))))
-            assertEquals(emptyMap(), bundle.reactionIndex["dm"]?.get(paged.eventIdHex), "and not missing, which would show the old one")
+        for (older in listOf(mapOf("dm" to listOf(paged)), emptyMap())) {
+            val bundle = PersistedBetaBundle().withReaction("dm", paged.eventIdHex, "ada", null, older)
+            val restarted = Json.decodeFromString<PersistedBetaBundle>(Json.encodeToString(bundle))
+            assertEquals(emptyMap(), paged.reactions.changedBy(restarted.reactionIndex["dm"]?.get(paged.eventIdHex)))
         }
     }
 
     @Test
-    fun aRemovedReactionStaysRemovedHoweverManyComeAfterIt() {
+    fun reactionsToOlderMessagesStayAsTheyAreHoweverManyComeAfterThem() {
         val files = mutableMapOf<String, List<BetaMessage>>()
-        fun save(bundle: PersistedBetaBundle) = bundle.withOlderMessagesInPages { _, messages -> "${files.size}".also { files[it] = messages } }
-        fun PersistedBetaBundle.react(id: String, person: String, emoji: String?) =
-            copy(reactionIndex = mapOf("g" to reactionIndex["g"].orEmpty().withReaction(id, person, emoji, known = emptySet())))
-        fun chat(messages: List<BetaMessage>) = HaydnAppState(conversations = listOf(BetaConversation("g", "g", "Group", "", messages = messages)))
-        var bundle = PersistedBetaBundle(appState = chat((1..800).map(::message))).react("m1", "ada", "👍").react("m2", "ada", "👍").react("m2", "bob", "👍")
-        bundle = save(bundle)
-        assertEquals(listOf(mapOf("ada" to "👍"), mapOf("ada" to "👍", "bob" to "👍")), files.getValue("0").take(2).map { it.reactions }, "the page has them too")
-        bundle = bundle.react("m1", "ada", null).react("m2", "ada", null)
-        for (n in 801..5_000) {
-            bundle = bundle.react("m$n", if (n % 3 == 0) "ada" else "bob", "👍")
-            val now = bundle.appState.conversations.single().messages + message(n)
-            bundle = if (now.size < 750) bundle.copy(appState = chat(now)) else save(bundle.copy(appState = chat(now)))
+        fun write(messages: List<BetaMessage>) = "${files.size}".also { files[it] = messages }
+        fun save(bundle: PersistedBetaBundle) = bundle.withReactionsInPages({ _, file -> files[file] }, { _, messages -> write(messages) })
+            .withOlderMessagesInPages { _, messages -> write(messages) }
+        fun PersistedBetaBundle.shown() =
+            (localHistory["g"]?.pages.orEmpty().flatMap { files.getValue(it.file) } + appState.conversations.single().messages)
+                .associate { it.eventIdHex to it.reactions.changedBy(reactionIndex["g"]?.get(it.eventIdHex)) }
+        fun PersistedBetaBundle.react(id: String, person: String, emoji: String?) = withReaction("g", id, person, emoji, older = emptyMap())
+        val chat = BetaConversation("g", "g", "Group", "", messages = (1..4_000).map(::message))
+        var bundle = save(PersistedBetaBundle(appState = HaydnAppState(conversations = listOf(chat))).react("m1", "ada", "👍").react("m2", "ada", "👍").react("m2", "bob", "👍"))
+        assertEquals(emptyMap(), bundle.reactionIndex["g"], "the page has them now")
+        bundle = bundle.react("m1", "bob", "❤️").react("m2", "ada", null)
+        for (n in 3..3_300) bundle = save(bundle.react("m$n", "cem", "🎉"))
+        assertEquals(mapOf("ada" to "👍", "bob" to "❤️"), bundle.shown()["m1"])
+        bundle = bundle.react("m1", "ada", null).react("m2", "ada", "😂")
+        for (n in 1..3_000) bundle = save(bundle.react("made up $n", "mallory", "👍"))
+        val shown = Json.decodeFromString<PersistedBetaBundle>(Json.encodeToString(bundle)).shown()
+        assertEquals(listOf(mapOf("bob" to "❤️"), mapOf("bob" to "👍", "ada" to "😂")), listOf(shown["m1"], shown["m2"]))
+        assertTrue((3..3_300).all { shown["m$it"] == mapOf("cem" to "🎉") })
+        assertTrue(bundle.reactionIndex.getValue("g").size <= MAX_REACTIONS_APART)
+    }
+
+    @Test
+    fun aReplyQuotesALoadedOlderMessage() {
+        val chat = BetaConversation("dm", "dm", "Ada", "ada", messages = listOf(message(9)))
+        val bundle = PersistedBetaBundle(appState = HaydnAppState(conversations = listOf(chat)), localHistory = mapOf("dm" to LocalHistory(hiddenEventIds = listOf("m2"))))
+        val older = mapOf("dm" to listOf(message(1), message(2), message(3).copy(expiresAtMs = 50)))
+        assertEquals(listOf("Text 9", "Text 1", null, "Text 3"), listOf("m9", "m1", "m2", "m3").map { bundle.quotedMessage("dm", it, older, nowMs = 49)?.text })
+        assertNull(bundle.quotedMessage("dm", "m3", older, nowMs = 50))
+    }
+
+    @Test
+    fun openingTheSameChatAgainChangesNothing() {
+        val chats = listOf("a", "b").map { BetaConversation(it, it, it, it, isLocalCoppiceBacked = it == "a") }
+        val open = PersistedBetaBundle(appState = HaydnAppState(conversations = chats)).withOpenChat("a")
+        assertTrue(open.appState.activeConversationId == "a" && open.appState.realCoppiceEncryptionActive)
+        assertEquals(open, open.withOpenChat("a"), "so nothing is saved")
+        assertTrue(!open.withOpenChat("b").appState.realCoppiceEncryptionActive)
+    }
+
+    @Test
+    fun aChatIsOnlyPutTogetherAgainWhenItChangesOrSomethingInItDisappears() {
+        val shown = ShownChats()
+        val quiet = BetaConversation("quiet", "quiet", "Ada", "ada", messages = listOf(message(1).copy(expiresAtMs = 100), message(2), message(3).copy(replyPreviewText = "Text 1", replyExpiresAtMs = 200)))
+        var busy = BetaConversation("busy", "busy", "Bob", "bob")
+        val built = mutableListOf<String>()
+        fun at(nowMs: Long, name: String = "Ada") = shown.of(listOf(quiet, busy), nowMs, { listOf(it, name) }) { it.also { chat -> built += chat.id } }
+        at(1)
+        built.clear()
+        repeat(5) { n -> busy = busy.copy(messages = busy.messages + message(n)); assertEquals(3, at(99).first().messages.size) }
+        assertEquals(List(5) { "busy" }, built)
+        assertEquals(listOf("m2", "m3"), at(100).first().messages.map { it.eventIdHex }, "right when it disappears")
+        assertEquals("Text 1", at(199).first().messages.last().replyPreviewText)
+        assertNull(at(200).first().messages.last().replyPreviewText)
+        built.clear()
+        at(201, name = "Ada B.")
+        assertEquals(listOf("quiet", "busy"), built)
+    }
+
+    @Test
+    fun onlyWhatTheStateNeedsStaysInItsFolder() {
+        val dir = Files.createTempDirectory("state").toFile()
+        try {
+            fun add(vararg names: String) = names.forEach { File(dir, it).writeText("x") }
+            fun left() = dir.list()!!.toSet()
+            val folder = StateFolder(dir, HistoryPageFiles(dir, "state"))
+            add("state.lock", "other.tmp", "state.g1.aa.enc", "state.g2.bb.enc", "state.g2.tmp.0123456789abcdef", "state.g3.tmp.00ff", "history.a.enc", "history.b.enc")
+            folder.keepOnly("state.g2.bb.enc", setOf("history.a.enc"))
+            assertEquals(setOf("state.lock", "other.tmp", "state.g2.bb.enc", "history.a.enc"), left())
+
+            add("state.g3.cc.enc", "history.new.enc")
+            folder.keepOnly("state.g3.cc.enc", setOf("history.a.enc"))
+            assertEquals(setOf("state.lock", "other.tmp", "state.g3.cc.enc", "history.a.enc", "history.new.enc"), left(), "it only looks for others when there may be some")
+
+            folder.mayHoldOthers()
+            folder.keepOnly("state.g3.cc.enc", setOf("history.a.enc"))
+            assertEquals(setOf("state.lock", "other.tmp", "state.g3.cc.enc", "history.a.enc"), left())
+
+            add("state.g4.dd.enc", "history.c.enc")
+            folder.keepOnly("state.g4.dd.enc", setOf("history.c.enc"))
+            assertEquals(setOf("state.lock", "other.tmp", "state.g4.dd.enc", "history.c.enc"), left(), "a page that was replaced goes too")
+        } finally {
+            dir.deleteRecursively()
         }
-        val index = bundle.reactionIndex.getValue("g")
-        assertEquals(MAX_REACTED_MESSAGES, index.size)
-        assertEquals(listOf(emptyMap(), mapOf("bob" to "👍")), listOf(index["m1"], index["m2"]))
     }
 
     @Test
@@ -170,11 +237,12 @@ class LocalHistoryTest {
         val pages = (1..3).map { HistoryPage("p$it", it.toLong()) }
         var works = false
         val loaded = mutableSetOf("p3")
-        fun load() = pages.loadPages(loaded, { if (it == "p2" && !works) null else listOf(message(it.drop(1).toInt())) }) { true }.also { loaded += it.files }
-        assertEquals(listOf("m1"), load().messages.map { it.eventIdHex })
-        assertEquals(false to setOf("p1", "p3"), load().reached to loaded, "it isn't taken for loaded")
+        fun load() = pages.loadNext(loaded) { if (it == "p2" && !works) null else listOf(message(it.drop(1).toInt())) }?.also { loaded += it.file }
+        assertEquals(listOf("m1"), load()?.messages?.map { it.eventIdHex })
+        assertNull(load())
+        assertEquals(setOf("p1", "p3"), loaded, "it isn't taken for loaded")
         works = true
-        assertEquals(listOf("m2"), load().messages.map { it.eventIdHex })
+        assertEquals(listOf("m2"), load()?.messages?.map { it.eventIdHex })
     }
 
     @Test

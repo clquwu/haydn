@@ -23,7 +23,14 @@ data class HistoryPage(
     val inBackup: Boolean = false,
     /** When the first message in it disappears. */
     val expiresAtMs: Long? = null,
-)
+    /** The file it was first written to, if that was another one. */
+    val firstFile: String? = null,
+) {
+    /** Stays the same when the page is written again, which can happen with every save. */
+    val name: String get() = firstFile ?: file
+
+    fun writtenTo(file: String) = copy(file = file, firstFile = name)
+}
 
 internal const val KEPT_IN_STATE = 500
 private const val HISTORY_PAGE_SIZE = 250
@@ -71,14 +78,74 @@ internal fun PersistedBetaBundle.withOlderMessagesInPages(
         val before = history[chat.id] ?: LocalHistory(sdkUpTo = conversationMeta[chat.id]?.messageCursor ?: 0L)
         val now = reactions[chat.id].orEmpty()
         val pages = split.pages.map { page ->
-            val messages = page.map { message -> now[message.eventIdHex]?.let { message.copy(reactions = it) } ?: message }
+            val messages = page.map { message -> now[message.eventIdHex]?.let { message.copy(reactions = message.reactions.changedBy(it)) } ?: message }
             pageOf(write(chat.id, messages), messages)
         }
-        if (now.isNotEmpty()) reactions[chat.id] = now.withPaged(split.pages.flatMapTo(HashSet()) { page -> page.map { it.eventIdHex } })
+        if (now.isNotEmpty()) reactions[chat.id] = now - split.pages.flatMapTo(HashSet()) { page -> page.map { it.eventIdHex } }
         history[chat.id] = before.copy(pages = (before.pages + pages).sortedBy { it.newestAtMs })
         chat.copy(messages = split.kept)
     }
     return copy(appState = appState.copy(conversations = chats), localHistory = history, reactionIndex = reactions)
+}
+
+/**
+ * Writes changed reactions into the pages of their messages once too many wait in the list, so that none gets lost. What is
+ * left belongs to no message here, and most of that is made up, so only the newest stays.
+ */
+internal fun PersistedBetaBundle.withReactionsInPages(
+    read: (conversationId: String, file: String) -> List<BetaMessage>?,
+    write: (conversationId: String, messages: List<BetaMessage>) -> String,
+    rewritten: (old: String, new: String) -> Unit = { _, _ -> },
+): PersistedBetaBundle {
+    var next = this
+    for ((chat, changes) in reactionIndex) {
+        if (changes.size <= MAX_REACTIONS_APART) continue
+        val recent = appState.conversations.firstOrNull { it.id == chat }?.messages.orEmpty().mapTo(HashSet()) { it.eventIdHex }
+        val older = changes.filterKeys { it !in recent }.toMutableMap()
+        if (older.size <= MAX_REACTIONS_APART) continue
+        val history = localHistory[chat]?.let { local ->
+            local.copy(
+                pages = local.pages.map { page ->
+                    val messages = read(chat, page.file)
+                    if (messages == null || messages.none { it.eventIdHex in older }) return@map page
+                    val changed = messages.map { it.copy(reactions = it.reactions.changedBy(older.remove(it.eventIdHex))) }
+                    page.writtenTo(write(chat, changed).also { rewritten(page.file, it) })
+                },
+            )
+        }
+        val left = older.keys.toList().takeLast(MAX_REACTIONS_APART / 2).toSet()
+        next = next.copy(
+            localHistory = if (history == null) next.localHistory else next.localHistory + (chat to history),
+            reactionIndex = next.reactionIndex + (chat to changes.filterKeys { it in recent || it in left }),
+        )
+    }
+    return next
+}
+
+/** A message in the state, or among the [older] ones that are loaded, by chat. */
+private fun PersistedBetaBundle.loadedMessage(conversationId: String, id: String, older: Map<String, List<BetaMessage>>): BetaMessage? =
+    appState.conversations.firstOrNull { it.id == conversationId }?.messages?.firstOrNull { it.eventIdHex == id }
+        ?: older[conversationId]?.firstOrNull { it.eventIdHex == id }
+
+/** The message that a reply to [id] quotes. */
+internal fun PersistedBetaBundle.quotedMessage(
+    conversationId: String,
+    id: String?,
+    older: Map<String, List<BetaMessage>>,
+    nowMs: Long = PlatformCrypto.nowEpochMillis(),
+): BetaMessage? = id?.let { loadedMessage(conversationId, it, older) }
+    ?.takeUnless { it.hiddenLocally || it.isExpired(nowMs) || it.eventIdHex in hiddenMessageIds(conversationId) }
+
+internal fun PersistedBetaBundle.withReaction(
+    conversationId: String,
+    target: String,
+    actor: String,
+    emoji: String?,
+    older: Map<String, List<BetaMessage>>,
+): PersistedBetaBundle {
+    val reactions = reactionIndex[conversationId].orEmpty()
+        .withReaction(target, actor, emoji, before = loadedMessage(conversationId, target, older)?.reactions)
+    return copy(reactionIndex = reactionIndex + (conversationId to reactions))
 }
 
 private fun List<BetaMessage>.firstDeadline(): Long? = mapNotNull { it.expiresAtMs }.minOrNull()
@@ -102,7 +169,7 @@ internal fun expireHistoryPages(
             val (gone, left) = messages.partition { it.isExpired(nowMs) }
             expired[chat] = expired[chat].orEmpty() + gone.map { it.eventIdHex }
             if (left.isEmpty()) null
-            else page.copy(file = write(chat, left).also { rewritten(page.file, it) }, expiresAtMs = left.firstDeadline())
+            else page.writtenTo(write(chat, left).also { rewritten(page.file, it) }).copy(expiresAtMs = left.firstDeadline())
         }
         local.copy(pages = pages, hiddenEventIds = local.hiddenEventIds - expired[chat].orEmpty())
     }
@@ -164,17 +231,56 @@ internal val PersistedBetaBundle.historyFiles: Set<String>
 internal fun PersistedBetaBundle.hiddenMessageIds(conversationId: String): Set<String> =
     (conversationMeta[conversationId]?.hiddenEventIds.orEmpty() + localHistory[conversationId]?.hiddenEventIds.orEmpty()).toSet()
 
-/** Only the open [chat] keeps its older messages in memory. Another one loads them again when somebody scrolls up. */
+internal fun PersistedBetaBundle.withOpenChat(conversationId: String) = copy(
+    appState = appState.copy(
+        activeConversationId = conversationId,
+        realCoppiceEncryptionActive = appState.conversations.any { it.id == conversationId && it.isLocalCoppiceBacked },
+    ),
+)
+
+/** Only the [open] chats keep their older messages in memory. Another one loads them again when somebody scrolls up. */
 internal fun forgetOtherChats(
-    chat: String,
-    history: LocalHistory?,
+    open: Set<String>,
+    history: Map<String, LocalHistory>,
     messages: MutableMap<String, List<BetaMessage>>,
     cursors: MutableMap<String, Long>,
     loadedPages: MutableSet<String>,
 ) {
-    messages.keys.retainAll(setOf(chat))
-    cursors.keys.retainAll(setOf(chat))
-    loadedPages.retainAll(history?.pages.orEmpty().mapTo(HashSet()) { it.file })
+    messages.keys.retainAll(open)
+    cursors.keys.retainAll(open)
+    loadedPages.retainAll(open.flatMapTo(HashSet()) { chat -> history[chat]?.pages.orEmpty().map { it.file } })
+}
+
+/** Remembers what the screen shows of each chat, because most changes are in another chat or in a Space. */
+internal class ShownChats {
+    private class Entry(val from: List<Any?>, val chat: BetaConversation, val untilMs: Long)
+
+    private var entries: Map<String, Entry> = emptyMap()
+
+    /** Calls [build] for a chat when something that it is made [from] has changed, and when something in it disappears. */
+    fun of(
+        chats: List<BetaConversation>,
+        nowMs: Long,
+        from: (BetaConversation) -> List<Any?>,
+        build: (BetaConversation) -> BetaConversation,
+    ): List<BetaConversation> {
+        entries = chats.associate { chat ->
+            val parts = from(chat)
+            chat.id to (entries[chat.id]?.takeIf { nowMs < it.untilMs && it.from == parts } ?: entry(parts, build(chat), nowMs))
+        }
+        return entries.values.map { it.chat }
+    }
+
+    private fun entry(from: List<Any?>, built: BetaConversation, nowMs: Long): Entry {
+        // Never show an expired message, even before the next sync deletes it.
+        val shown = built.withoutExpired(nowMs) ?: built
+        val untilMs = shown.messages.minOfOrNull { minOf(it.expiresAtMs ?: Long.MAX_VALUE, it.replyExpiresAtMs?.takeIf { at -> at > nowMs } ?: Long.MAX_VALUE) }
+        return Entry(from, shown, untilMs ?: Long.MAX_VALUE)
+    }
+
+    fun clear() {
+        entries = emptyMap()
+    }
 }
 
 /** For a search. Null when it can't be read now. After a second try it counts as damaged, so that the rest stays within reach. */
@@ -211,39 +317,22 @@ internal suspend fun readInSteps(
     }
 }
 
-/** What [loadPages] read. [reached] means that the wanted message is in it. */
-internal class LoadedPages(val messages: List<BetaMessage>, val files: List<String>, val reached: Boolean)
+internal class LoadedPage(val file: String, val messages: List<BetaMessage>)
 
 /**
- * Reads the pages that aren't [loaded], newest first, up to one with a message that is [wanted]. One that can't be read
- * doesn't keep the older ones out of reach. It still counts as not loaded, so it is tried again the next time.
+ * The newest page that isn't [loaded]. One that can't be read doesn't keep the older ones out of reach. It still counts as
+ * not loaded, so it is tried again the next time.
  */
-internal fun List<HistoryPage>.loadPages(
-    loaded: Set<String>,
-    read: (file: String) -> List<BetaMessage>?,
-    wanted: (BetaMessage) -> Boolean,
-): LoadedPages {
-    val found = mutableListOf<BetaMessage>()
-    val files = mutableListOf<String>()
-    for (page in asReversed()) {
-        if (page.file in loaded) continue
-        val messages = read(page.file) ?: continue
-        files += page.file
-        found += messages
-        if (messages.any(wanted)) return LoadedPages(found, files, reached = true)
-    }
-    return LoadedPages(found, files, reached = false)
-}
+internal fun List<HistoryPage>.loadNext(loaded: Set<String>, read: (file: String) -> List<BetaMessage>?): LoadedPage? =
+    asReversed().asSequence().filter { it.file !in loaded }.firstNotNullOfOrNull { page -> read(page.file)?.let { LoadedPage(page.file, it) } }
 
-/** Loads the next older pages into the open thread, up to one with a message that is [wanted]. True if there was one. */
-internal fun AndroidHaydnBetaController.loadHistoryPages(conversationId: String, wanted: (BetaMessage) -> Boolean): Boolean {
+/** Loads the next older page into the open thread. True if there was one. */
+internal fun AndroidHaydnBetaController.loadHistoryPage(conversationId: String): Boolean {
     val next = bundle.localHistory[conversationId]?.pages.orEmpty()
-        .loadPages(loadedHistoryPages, { stateStore.readHistoryPage(conversationId, it) }, wanted)
-    loadedHistoryPages += next.files
-    if (next.messages.isNotEmpty()) {
-        hydratedOlderMessages[conversationId] = (next.messages + hydratedOlderMessages[conversationId].orEmpty())
-            .distinctBy { it.eventIdHex }
-            .sortedBy { it.createdAtMs }
-    }
-    return next.reached
+        .loadNext(loadedHistoryPages) { stateStore.readHistoryPage(conversationId, it) } ?: return false
+    loadedHistoryPages += next.file
+    hydratedOlderMessages[conversationId] = (next.messages + hydratedOlderMessages[conversationId].orEmpty())
+        .distinctBy { it.eventIdHex }
+        .sortedBy { it.createdAtMs }
+    return true
 }

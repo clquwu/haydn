@@ -1,6 +1,7 @@
 package chat.haydn.app
 
 import chat.haydn.shared.HaydnKeyBackup
+import chat.haydn.shared.MessageBackupResult
 import java.io.ByteArrayInputStream
 import java.io.IOException
 import kotlinx.coroutines.CancellationException
@@ -16,6 +17,14 @@ class BackupFilesTest {
     private val app = "chat.haydn.app"
     // A header fixture only. Authentication and word validation happen at unlock.
     private val header = """{"magic":"haydn.keybackup.v1","version":1,"kdf":"argon2id-v1","saltHex":"00","ciphertextHex":"00"}"""
+
+    @Test
+    fun aBackupThatIsNotFinishedIsNotCalledUpToDate() {
+        assertEquals("Message backup is up to date", backupResultText(MessageBackupResult(0)))
+        for (result in listOf(MessageBackupResult(0, changesWait = true), MessageBackupResult(0, serversNotReached = 1, changesWait = true))) {
+            assertEquals("Part of your backup couldn’t be updated. Haydn tries again later.", backupResultText(result))
+        }
+    }
 
     @Test
     fun acceptsOnlyExternalContentAuthorities() {

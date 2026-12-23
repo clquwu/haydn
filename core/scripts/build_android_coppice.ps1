@@ -107,8 +107,12 @@ foreach ($abi in $Abis) {
     [IO.File]::WriteAllText((Join-Path $newDir "built-from"), ($lines -join "`n") + "`n")
 
     $abiOutDir = Join-Path $OutJniLibs $abi
+    # First onto the same disk: a move that fails halfway must not cost the old ones.
+    $readyDir = Join-Path (Split-Path $OutJniLibs) ".jniLibs-new"
+    if (Test-Path $readyDir) { Remove-Item -Recurse -Force $readyDir }
+    Copy-Item -Recurse $newDir $readyDir
     if (Test-Path $abiOutDir) { Remove-Item -Recurse -Force $abiOutDir }
-    Move-Item $newDir $abiOutDir
+    Move-Item $readyDir $abiOutDir
     Get-ChildItem $abiOutDir | Format-Table Name, Length -AutoSize
 }
 
