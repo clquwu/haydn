@@ -180,7 +180,11 @@ class SpacesIntegrationTest {
         val vault = space.toSpace(null, listOf(changed)).channel("vault")!!
         assertFalse(vault.privacyClaims)
         assertTrue(vault.readOnly)
+        assertTrue(vault.canBrowse)
         assertFalse(vault.canChat)
+        val archived = space.toSpace(null, listOf(group.copy(isReadOnlyArchive = true))).channel("vault")!!
+        assertTrue(archived.canBrowse && !archived.canChat)
+        assertFalse(space.toSpace(null, emptyList()).channel("vault")!!.canBrowse)
     }
 
     @Test fun hostedComposerRequiresAllChannelSendPermissions() = runBlocking {

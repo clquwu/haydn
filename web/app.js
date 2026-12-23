@@ -243,7 +243,12 @@ $('linkForm').addEventListener('submit', async (event) => {
       $('linkStatus').textContent = `Now approve this browser on your phone. Its ID is ${id}.`;
     });
     $('linkInput').value = '';
-    await saveLink(link);
+    await saveLink(link).catch(async () => {
+      // The phone has approved this browser already. After a goodbye it sends nothing here.
+      await new PhoneChannel(link, {}).post('bye', {}, 10_000).catch(() => {});
+      await eraseLink().catch(() => {});
+      throw new LinkError('This browser couldn’t save its link. If your phone still lists this browser, remove it there. Then free some space, or leave private browsing, and try again.');
+    });
     otherTabs.postMessage('changed');
     start(link);
   } catch (error) {

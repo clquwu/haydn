@@ -271,7 +271,10 @@ private suspend fun AndroidHaydnBetaController.restoreMessages(subkeys: Recovery
                     val id = ref.objectIdHex
                     var server = ""
                     ref to runCatching {
-                        relay.getBackupChunk(id, proofSigner("GET", "/v1/backup/chunks/$id"), onFound = { server = it.trim().trimEnd('/') })
+                        relay.getBackupChunk(
+                            id, proofSigner("GET", "/v1/backup/chunks/$id"),
+                            onFound = { server = it.trim().trimEnd('/') }, expectedSha256Hex = ref.sha256Hex,
+                        )
                     }.onFailure { if (it is CancellationException) throw it }.getOrNull()?.let { server to it }
                 }
             }.awaitAll()

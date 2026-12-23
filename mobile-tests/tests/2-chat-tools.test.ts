@@ -49,6 +49,8 @@ test('searching opens an old message in a long chat', async ({ phones: { alice, 
   await openTab(bob, 'Chats');
   await text(bob, 'Search chats & messages').tap();
   await fill(bob.screen.getByRole('textfield').last(), `Needle ${tag}`);
+  // Until the result is there, the only match is the search field.
+  await expect.poll(() => text(bob, new RegExp(`Needle ${tag}`)).count()).toBeGreaterThan(1);
   await text(bob, new RegExp(`Needle ${tag}`)).last().tap();
   await expect(bob.screen.getByLabel('Attach photo or file')).toBeVisible();
   await expect(text(bob, `Needle ${tag}`)).toBeVisible();

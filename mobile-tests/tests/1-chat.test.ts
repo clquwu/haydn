@@ -13,6 +13,8 @@ test('Bob replies to an invite within two minutes', async ({ phones: { alice, bo
 
   await bob.openUrl(await scanQr(alice));
   // No "Chat with Alice" preview here: the invite's server is only known once Bob's setup adds it.
+  // On an emulator that has just started, the first field is selected and the keyboard covers the button.
+  await bob.screen.keyboard.hide();
   await expect(text(bob, 'Continue & send hello')).toBeVisible();
   await createAccount(bob, 'Bob', { hello: 'Hi Alice, it is Bob' });
 

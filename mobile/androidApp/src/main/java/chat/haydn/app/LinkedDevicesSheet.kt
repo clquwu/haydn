@@ -158,6 +158,7 @@ internal fun LinkedDevicesSheet(state: HaydnAppState, controller: HaydnBetaContr
                 }
                 if (!BuildConfig.LINKED_BROWSER) return@EditorSheet
                 SheetHint("A browser contacts the server directly, so the server sees that computer’s IP address together with your account.")
+                SheetHint("The page in the browser comes from a website. Whoever runs that website could change the page and read your chats.")
                 if (full) SheetHint("Remove a device before linking another.")
                 Button(
                     onClick = {

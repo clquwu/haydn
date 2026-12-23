@@ -44,10 +44,17 @@ test('the answer is asked for again when the connection drops halfway', async ()
   let tries = 0;
   globalThis.fetch = async () => {
     if (++tries === 1) throw new TypeError('Failed to fetch');
-    if (tries === 2) return { ok: true, arrayBuffer: async () => { throw new TypeError('network error'); } };
+    if (tries === 2) return new Response(new ReadableStream({ start(answer) { answer.error(new TypeError('network error')); } }));
     return new Response(new Uint8Array([1, 2]));
   };
   assert.deepEqual([...await waitForReply('https://relay.example', Date.now() + 5_000, 1)], [1, 2]);
+});
+
+test('an endless answer to a link is cut off', async () => {
+  let sent = 0;
+  globalThis.fetch = async () => new Response(new ReadableStream({ pull(answer) { sent++; answer.enqueue(new Uint8Array(64 * 1024)); } }));
+  await assert.rejects(waitForReply('https://relay.example', Date.now() + 20, 10), /expired/);
+  assert.ok(sent < 100, `${sent} pieces were read`);
 });
 
 test('saying goodbye gives up quickly', async () => {

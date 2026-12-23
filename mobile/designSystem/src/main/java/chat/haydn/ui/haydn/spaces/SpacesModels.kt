@@ -67,7 +67,8 @@ data class SpaceChannel(
     }
     val canBrowse get() = when (kind) {
         ChannelKind.Public, ChannelKind.Members -> canReadHosted
-        ChannelKind.Vault -> privacyClaims && !readOnly
+        // Only a vault with a chat is read-only, and what is in the chat stays readable.
+        ChannelKind.Vault -> privacyClaims || readOnly
         ChannelKind.Stage, ChannelKind.Newer -> false
     }
     val canChat get() = canBrowse && !readOnly

@@ -25,7 +25,9 @@ function textsOn(phone: Phone) {
     const program = `mobilecli-${process.platform}-${process.arch === 'x64' ? 'amd64' : process.arch}`;
     const cli = join(__dirname, '../../node_modules/@mobilenext', program, program);
     const screen = execFileSync(cli, ['dump', 'ui', '--device', phone.id], { encoding: 'utf8', timeout: 20_000, stdio: 'pipe' });
-    return [...screen.matchAll(/"(?:text|label)": *"([^"]+)"/g)].map((found) => found[1]).join('\n');
+    return [...screen.matchAll(/"(?:text|label)": *"([^"]+)"/g)].map((found) => found[1])
+      // A failure on the screen with the recovery words must not leave them in a file.
+      .map((line) => line.replace(/^(Word \d+), \w+/, '$1').replace(/([a-z]{3,8}\s+){11,}[a-z]{3,8}/, '(words)')).join('\n');
   } catch (e) {
     return String(e);
   }

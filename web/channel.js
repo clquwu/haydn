@@ -15,7 +15,7 @@ export class LinkError extends Error {}
 const request = (url, ms, options) => fetch(url, { credentials: 'omit', signal: AbortSignal.timeout(Math.max(1, ms)), ...options });
 
 /** A server that is broken or hostile must not fill the tab's memory. */
-export async function readJson(response, most = 8 * 1024 * 1024) {
+async function readBlob(response, most) {
   const parts = [];
   let size = 0;
   for (const reader = response.body.getReader(); ;) {
@@ -25,8 +25,10 @@ export async function readJson(response, most = 8 * 1024 * 1024) {
     if (size > most) { await reader.cancel().catch(() => {}); throw new Error('too long'); }
     parts.push(value);
   }
-  return JSON.parse(await new Blob(parts).text());
+  return new Blob(parts);
 }
+
+export const readJson = async (response, most = 8 * 1024 * 1024) => JSON.parse(await (await readBlob(response, most)).text());
 
 export const randomHex = (bytes) => toHex(crypto.getRandomValues(new Uint8Array(bytes)));
 const toHex = (bytes) => Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
@@ -189,7 +191,7 @@ export async function waitForReply(url, deadline, pause = 1_500) {
     if (left <= 0) throw new LinkError('The link expired. Make a new one on your phone.');
     try {
       const response = await request(url, Math.min(left, 20_000));
-      if (response.ok) return new Uint8Array(await response.arrayBuffer());
+      if (response.ok) return new Uint8Array(await (await readBlob(response, 1024 * 1024)).arrayBuffer());
     } catch {
       // The connection dropped. The answer may still be there.
     }

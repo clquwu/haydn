@@ -7,6 +7,7 @@ sdk="$root/core/vendor/coppice-client/browser"
 out=${COPPICE_WEB_BUILD:-"$root/target/coppice-web"}
 dest="$root/web/vendor/coppice"
 
+python3 -I "$root/core/scripts/verify_coppice_pin.py"
 (cd "$sdk" && cargo fetch --locked --target wasm32-unknown-unknown)
 # Newer Rust refuses functions supplied by the page unless told to expect them.
 CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS="-C link-arg=--allow-undefined" \

@@ -617,9 +617,12 @@ class HttpRelayClient(
         var failureCount = 0
         var lastErr: String? = null
 
-        for (base in operators) {
+        val answers = operators.map { base ->
+            async { runCatching { getRaw("$base/v1/accounts/$accountIdHex/statements/latest", MAX_JSON_BYTES) } }
+        }.awaitAll()
+        for ((base, answer) in operators.zip(answers)) {
             try {
-                val (code, body) = getRaw("$base/v1/accounts/$accountIdHex/statements/latest", MAX_JSON_BYTES)
+                val (code, body) = answer.getOrThrow()
                 when (code) {
                     200 -> {
                         val txt = body.toString(Charsets.UTF_8)
@@ -1973,6 +1976,7 @@ class HttpRelayClient(
         proofForOp: OperatorProofSigner,
         onUnreachable: (String) -> Unit,
         onFound: (String) -> Unit,
+        expectedSha256Hex: String?,
     ): ByteArray? = withContext(Dispatchers.IO) {
         requireHex64(objectIdHex, "objectIdHex")
         val operators = failoverPool.orderedFor(OperatorCapability.SIA, System.currentTimeMillis())
@@ -1987,6 +1991,9 @@ class HttpRelayClient(
                 )
                 when (code) {
                     200 -> {
+                        if (expectedSha256Hex != null && !PlatformCrypto.sha256(body).toHexLower().equals(expectedSha256Hex, ignoreCase = true)) {
+                            throw IOException("Damaged backup chunk")
+                        }
                         failoverPool.recordSuccess(base, OperatorCapability.SIA)
                         onFound(base)
                         return@withContext body

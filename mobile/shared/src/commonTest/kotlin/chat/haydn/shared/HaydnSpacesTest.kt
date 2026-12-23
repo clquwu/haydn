@@ -63,6 +63,8 @@ class HaydnSpacesTest {
         // Wrong index or truncated siblings MUST fail closed!
         assertFalse(SpaceMerkleVerifier.verify(validBobProof.copy(leafIndex = 0)))
         assertFalse(SpaceMerkleVerifier.verify(validBobProof.copy(siblingsHex = emptyList())))
+        // A hub can name any number, and the phone still has to finish.
+        for (leaves in listOf((1 shl 30) + 1, Int.MAX_VALUE)) assertFalse(SpaceMerkleVerifier.verify(validBobProof.copy(totalLeaves = leaves)))
 
         // Audit H-06: length-prefixed leaf hash prevents delimiter collision!
         val collidingName = alice.copy(displayName = "Alice|admin", roleIds = emptyList())
@@ -119,6 +121,10 @@ class HaydnSpacesTest {
         val withBackups = SpaceInviteLink.build("sp-1", "a1b2c3d4e5f60718", hubs[0], hubs)
         assertEquals("haydn://space/sp-1?code=a1b2c3d4e5f60718&hub=https%3A%2F%2Fa.example&hub2=https%3A%2F%2Fb.example&hub3=https%3A%2F%2Fc.example", withBackups)
         assertEquals(ParsedSpaceInvite("sp-1", "a1b2c3d4e5f60718", hubs[0], hubs.subList(1, 3)), SpaceInviteLink.parse(withBackups))
+
+        for (text in listOf("Join us ($withBackups).", "Here it is: $withBackups!", "“$withBackups”, see you")) {
+            assertEquals(SpaceInviteLink.parse(withBackups), SpaceInviteLink.parse(text), text)
+        }
 
         // Reject short/non-hex invite code, bad scheme, traversal space ID, and invalid hub scheme.
         assertEquals(null, SpaceInviteLink.parse("https://evil.example/other/sp-1?code=a1b2c3d4e5f60718"))

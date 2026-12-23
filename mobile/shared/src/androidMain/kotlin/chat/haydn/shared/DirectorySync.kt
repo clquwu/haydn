@@ -2,6 +2,9 @@ package chat.haydn.shared
 
 import java.io.IOException
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 
@@ -114,16 +117,16 @@ internal class DirectorySync(private val app: DirectoryPhone, private val dirKey
     /** The newest list on the servers in [from], with the contacts of all its pages. */
     suspend fun read(from: List<String> = own): StoredDirectory {
         val unreachable = mutableSetOf<String>()
-        suspend fun newest(slotId: String, servers: List<String>, orFail: Boolean = false) = servers.mapNotNull { server ->
-            try {
-                open(server, slotId, orFail)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: Exception) {
-                unreachable += server
-                null
-            }
-        }.sortedByDescending { it.revision }
+        suspend fun newest(slotId: String, servers: List<String>, orFail: Boolean = false): List<RecoveryDirectoryPayload> {
+            val answers = coroutineScope { servers.map { server -> async { runCatching { open(server, slotId, orFail) } } }.awaitAll() }
+            return servers.zip(answers).mapNotNull { (server, answer) ->
+                answer.getOrElse {
+                    if (it !is Exception || it is CancellationException) throw it
+                    unreachable += server
+                    null
+                }
+            }.sortedByDescending { it.revision }
+        }
 
         val first = newest(slot(0), from, orFail = true).firstOrNull()
         val unreached = unreachable.toSet()

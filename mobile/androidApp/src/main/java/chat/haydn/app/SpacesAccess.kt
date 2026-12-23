@@ -11,20 +11,19 @@ internal const val BAN_MEMBERS = 1L shl 3
 internal const val MANAGE_CHANNELS = 1L shl 4
 private const val MANAGE_ROLES = 1L shl 5
 private const val ADMIN = 1L shl 6
-private const val MANAGEMENT = MANAGE_MESSAGES or BAN_MEMBERS or MANAGE_CHANNELS or MANAGE_ROLES or ADMIN
+private const val EVERYTHING = DEFAULT_MEMBER_PERMS or MANAGE_MESSAGES or BAN_MEMBERS or MANAGE_CHANNELS or MANAGE_ROLES or ADMIN
 
 internal class SpaceAccess(private val mask: Long = 0, val owner: Boolean = false) {
     val admin get() = mask and ADMIN != 0L
     val channels get() = admin || mask and MANAGE_CHANNELS != 0L
     val messages get() = admin || mask and MANAGE_MESSAGES != 0L
     val members get() = admin || mask and BAN_MEMBERS != 0L
-    val roles get() = admin && mask and MANAGE_ROLES != 0L
+    val roles get() = admin || mask and MANAGE_ROLES != 0L
 
-    fun canRead(channel: SpaceChannelInfo): Boolean =
-        admin || (mask and channel.minReadPerm) == channel.minReadPerm
-
-    fun canSend(channel: SpaceChannelInfo): Boolean =
-        admin || (mask and channel.minSendPerm) == channel.minSendPerm
+    /** Without exceptions, like the hub: an admin's role can lack a permission too. */
+    fun has(permissions: Long) = mask and permissions == permissions
+    fun canRead(channel: SpaceChannelInfo) = has(channel.minReadPerm)
+    fun canSend(channel: SpaceChannelInfo) = has(channel.minSendPerm)
 }
 
 internal val defaultMemberAccess = SpaceAccess(DEFAULT_MEMBER_PERMS)
@@ -33,7 +32,7 @@ internal suspend fun SpaceManifestInfo.accessFor(
     me: String, loadPage: suspend (Int) -> SpaceMembersPage?,
 ): SpaceAccess {
     if (me.isBlank()) return SpaceAccess()
-    if (founderAccountHex == me || me in adminAccounts) return SpaceAccess(MANAGEMENT, owner = founderAccountHex == me)
+    if (founderAccountHex == me || me in adminAccounts) return SpaceAccess(EVERYTHING, owner = founderAccountHex == me)
     var cursor = 0
     while (true) {
         val page = loadPage(cursor) ?: return defaultMemberAccess

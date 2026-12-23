@@ -400,6 +400,8 @@ interface HaydnRelayApi {
         onUnreachable: (String) -> Unit = {},
         /** Called with the server that had it. */
         onFound: (String) -> Unit = {},
+        /** With this, a server whose copy is damaged counts as unreachable, and the next one is asked. */
+        expectedSha256Hex: String? = null,
     ): ByteArray?
 
     suspend fun deleteBackupChunk(

@@ -35,7 +35,8 @@ Servers keep encrypted backups of all this for about 8 days, and of message back
 - Once a day the app asks your servers, and Haydn's spare server through them, for updates and the signed list of servers. If none of your servers answers, you can choose under **App updates** to ask the spare server directly. It then sees your IP address, but not your account.
 - With a proxy such as Tor, the servers see the proxy's address. Calls and voice channels don't use it.
 - **A linked browser contacts one server directly.** (The first version of the app can't link one yet.) That server sees the computer's IP address together with your account number, even if your phone uses two servers or a proxy. To hide it, use a VPN or Tor on the computer too.
-- If you remove a browser that is offline, the chats on its screen stay readable there until it's online again or the tab is closed.
+- **The page that shows your chats in a browser comes from a website.** Whoever runs that website, or breaks into it, could change the page and read your chats there. The app on your phone doesn't have this weakness.
+- If you remove a browser that is offline, the chats on its screen stay readable there until it's online again or the tab is closed. The same is true if its server holds the news back.
 - Your contacts don't see your IP address while **Hide my IP address from contacts** is on. Calls then go through a call server, which can't listen.
 - **During a call, one server can link your IP address and your account.** The app contacts the call server directly. It runs on one of your chat's servers, which also knows which account asked for it. It sees the addresses and the amount of data.
 

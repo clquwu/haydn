@@ -26,7 +26,7 @@ internal fun SpaceManagement(
         manifest.roles.sortedByDescending { it.position }.joinToString(" · ") { it.name }) {
         if (access.roles) {
             SheetHint("Assign roles under Members.")
-            CreateRole(space, controller, action)
+            CreateRole(space, access, controller, action)
         } else manifest.roles.forEach { Text(it.name) }
     }
     ExpandableRow("Members", Icons.Rounded.Group, "${manifest.memberCount} in this Space") {
@@ -185,7 +185,7 @@ private fun ChannelSettings(space: BetaSpace, initial: String?, controller: Hayd
 }
 
 @Composable
-private fun CreateRole(space: BetaSpace, controller: HaydnBetaController, action: EditorAction) {
+private fun CreateRole(space: BetaSpace, access: SpaceAccess, controller: HaydnBetaController, action: EditorAction) {
     val name = remember { TextFieldState() }
     val title = name.text.toString().trim()
     val id = title.lowercase().replace(Regex("\\s+"), "-")
@@ -197,7 +197,8 @@ private fun CreateRole(space: BetaSpace, controller: HaydnBetaController, action
     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         for ((bit, label) in listOf(MANAGE_MESSAGES to "Manage messages", BAN_MEMBERS to "Moderate members",
             MANAGE_CHANNELS to "Manage channels")) {
-            FilterChip(permissions and bit != 0L, { permissions = permissions xor bit }, { Text(label) },
+            // Nobody can give away what they don't have.
+            if (access.has(bit)) FilterChip(permissions and bit != 0L, { permissions = permissions xor bit }, { Text(label) },
                 Modifier.sizeIn(48.dp, 48.dp), enabled = !action.busy)
         }
     }

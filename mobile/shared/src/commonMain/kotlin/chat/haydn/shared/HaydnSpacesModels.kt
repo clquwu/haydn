@@ -741,7 +741,8 @@ object SpaceMerkleVerifier {
         if (proof.totalLeaves <= 0 || proof.leafIndex < 0 || proof.leafIndex >= proof.totalLeaves) {
             return false
         }
-        var width = 1
+        // The number comes from the hub, and as an Int the width would wrap around to 0 and never reach a large one.
+        var width = 1L
         var depth = 0
         while (width < proof.totalLeaves) {
             width = width shl 1
@@ -983,7 +984,9 @@ object SpaceInviteLink {
 
     fun parse(raw: String): ParsedSpaceInvite? {
         // People paste the whole message that it came in. Nothing makes web links yet, but a newer app may.
-        val rest = raw.split(Regex("\\s+")).firstNotNullOfOrNull { word ->
+        val rest = raw.split(Regex("\\s+")).firstNotNullOfOrNull { part ->
+            // Links that [build] makes have none of these at their ends.
+            val word = part.trimStart { it in "([{<\"'“‘«" }.trimEnd { it in ")]}>\"'”’».,;:!?" }
             LINK_START.matchAt(word, 0)?.let { word.substring(it.value.length) }
         } ?: return null
         val qIdx = rest.indexOf('?')

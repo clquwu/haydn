@@ -63,11 +63,16 @@ test('nothing goes around a forwarding server that is down', async ({ phones: { 
   test.setTimeout(120_000);
   for (const phone of [alice, bob]) allow(phone, TARGET);
   await stop(FORWARDER);
+  // Counted at the server too: Bob couldn't see a message that went around the forwarding server.
+  const received = () => ask(TARGET, 'SELECT ifnull(max(seq), 0) FROM mailboxes');
+  const before = received();
   await send(alice, 'Waits for the server');
   await new Promise((done) => setTimeout(done, 15_000));
+  expect(received()).toBe(before);
   await expect(text(bob, 'Waits for the server')).toHaveCount(0);
   await start(FORWARDER, TARGET);
   await expect(text(bob, 'Waits for the server')).toHaveCount(1, { timeout: 60_000 });
+  expect(Number(received())).toBeGreaterThan(Number(before));
 });
 
 test('a server that comes back with a different key gets nothing', async ({ phones: { alice, bob } }) => {

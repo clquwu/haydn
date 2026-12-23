@@ -88,7 +88,8 @@ internal fun SpacesScreenHost(
         if (sid == null) return@LaunchedEffect
         lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
             while (isActive) {
-                controller.refreshSpaceVoice(sid)
+                val channels = controller.state.value.spaces.firstOrNull { it.id == sid }?.manifest?.channels.orEmpty()
+                if (channels.any { it.kind == SpaceChannelKind.AUDIO_STAGE }) controller.refreshSpaceVoice(sid)
                 controller.refreshSpacesAndDigests()
                 delay(if (visible) 20_000 else 5_000)
             }
