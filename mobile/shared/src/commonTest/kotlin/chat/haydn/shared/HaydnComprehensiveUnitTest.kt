@@ -229,7 +229,7 @@ class HaydnComprehensiveUnitTest {
     @Test
     fun aServerThatIsDownIsSkippedOnlyWhileAnotherAnswers() {
         val outages = ServerOutages()
-        outages.failed("a", nowMs = 1_000L)
+        outages.failed("a", sentAtMs = 1_000L, nowMs = 1_000L)
         // Nothing answers: the phone may be offline, so keep trying.
         assertFalse(outages.skip("a", nowMs = 1_100L))
         assertEquals(12_000, outages.timeoutMs("a", 12_000))
@@ -242,10 +242,10 @@ class HaydnComprehensiveUnitTest {
         assertEquals(1_500, outages.timeoutMs("a", 1_500))
 
         // The pauses grow, but never beyond half a minute.
-        outages.failed("a", nowMs = 11_000L)
+        outages.failed("a", sentAtMs = 11_000L, nowMs = 11_000L)
         outages.answered("b", nowMs = 11_100L)
         assertTrue(outages.skip("a", nowMs = 30_900L))
-        repeat(9) { outages.failed("a", nowMs = 40_000L) }
+        repeat(9) { outages.failed("a", sentAtMs = 40_000L, nowMs = 40_000L) }
         outages.answered("b", nowMs = 40_000L)
         assertTrue(outages.skip("a", nowMs = 69_999L))
         assertFalse(outages.skip("a", nowMs = 70_000L))
@@ -255,6 +255,17 @@ class HaydnComprehensiveUnitTest {
         outages.answered("a", nowMs = 70_100L)
         assertFalse(outages.skip("a", nowMs = 70_200L))
         assertEquals(12_000, outages.timeoutMs("a", 12_000))
+
+        // Both were asked together, and only this one stayed silent. The next request doesn't wait as long again.
+        outages.answered("b", nowMs = 80_100L)
+        outages.failed("a", sentAtMs = 80_000L, nowMs = 92_000L)
+        assertTrue(outages.skip("a", nowMs = 92_001L))
+
+        // One request got lost, but another one to the same server was answered.
+        outages.answered("a", nowMs = 103_000L)
+        outages.answered("b", nowMs = 103_000L)
+        outages.failed("a", sentAtMs = 102_000L, nowMs = 104_000L)
+        assertFalse(outages.isDown("a"))
     }
 
     // --- 7. OutboxCoordinator ---

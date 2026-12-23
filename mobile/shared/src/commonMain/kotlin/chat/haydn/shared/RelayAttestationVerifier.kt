@@ -155,4 +155,11 @@ object OhttpRoutingPolicy {
         if (distinctProd.size < 2) return emptyList()
         return distinctProd.filter { it != targetOrigin }
     }
+
+    /**
+     * Somebody else to pass a request on when none of the user's [own] servers answered. Only one, because without a
+     * connection it fails as well.
+     */
+    fun spareForwarder(targetOrigin: String, own: List<String>, spares: List<String>): String? =
+        (spares.map(::normalizeOrigin).filter(::isProductionHttpsOrigin) - own.map(::normalizeOrigin).toSet() - targetOrigin).distinct().randomOrNull()
 }

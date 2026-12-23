@@ -149,7 +149,17 @@ import java.io.IOException
 class MainActivity : FragmentActivity() {
     internal val authSession by viewModels<AuthSession>()
     private var sensitiveScreen = false
+    /** No longer in front. Android can take its picture for the list of recent apps from here on. */
     private var stopped = false
+
+    override fun onPause() {
+        // Later than this is too late on older versions. Newer ones are told once, in onCreate.
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+            stopped = true
+            window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        }
+        super.onPause()
+    }
 
     override fun onStop() {
         stopped = true
@@ -160,8 +170,12 @@ class MainActivity : FragmentActivity() {
 
     override fun onStart() {
         authSession.start(SystemClock.elapsedRealtime())
-        stopped = false
         super.onStart()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        stopped = false
         val state = HaydnAppControllerHolder.get(this).state.value
         if (authSession.requiresSecureWindow(state, sensitiveScreen)) {
             window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
@@ -180,6 +194,7 @@ class MainActivity : FragmentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge(statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT))
         super.onCreate(savedInstanceState)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) setRecentsScreenshotEnabled(false)
         // Android may restore the original launch URI from task history after process death.
         if (savedInstanceState == null && intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY == 0) {
             extractInviteFromIntent(intent)
@@ -1969,6 +1984,8 @@ private fun HaydnBetaApp(
                         Text("${pending.fileName} · $sizeKb KB")
                         if (pending.mimeType.startsWith("image/")) {
                             Text("Haydn removes location details from JPEG, PNG, WebP and GIF images.")
+                        } else {
+                            Text("Haydn sends this file as it is. Videos and documents can contain the place where they were made.")
                         }
                     }
                 },

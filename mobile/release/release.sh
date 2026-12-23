@@ -52,6 +52,8 @@ for key in $LIST_KEYS; do
 done
 [ "$signed" -ge $((keys / 2 + 1)) ] || fail "Only $signed of $keys people have signed $SERVER_LIST"
 echo "Servers in this release: $listed"
+# Phones that lose all their servers find updates and new servers only here, and it can't be changed on them later.
+[ -n "${SERVERS:-}" ] || fail "SERVERS is empty. Name the servers that every phone can ask for updates"
 mkdir "$work/assets"
 cp "$SERVER_LIST" "$work/assets/servers.json"
 

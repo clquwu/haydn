@@ -142,11 +142,39 @@ internal suspend fun AndroidHaydnBetaController.joinSpaceLocked(
     return space
 }
 
-internal suspend fun AndroidHaydnBetaController.selectSpaceChannelLocked(
-    spaceId: String,
-    channelId: String,
-) {
-    val app = bundle.appState
+/** What a hub said about a channel, and the Space as it was when it was asked. */
+private class LoadedChannel(val asked: BetaSpace, val hub: String, val newest: SpaceEventsPage?, val catchUp: SpaceCatchUp)
+
+/** Asks the hub without keeping messages and calls waiting for a slow one. */
+internal suspend fun AndroidHaydnBetaController.loadSpaceChannel(spaceId: String, channelId: String) {
+    fun changed(a: BetaSpace, b: BetaSpace) = a.activeHubUrl != b.activeHubUrl || a.hubs != b.hubs ||
+        a.messagesByChannel[channelId] != b.messagesByChannel[channelId] ||
+        a.seenSeqByChannel[channelId] != b.seenSeqByChannel[channelId] ||
+        a.seenChangeByChannel[channelId] != b.seenChangeByChannel[channelId]
+    repeat(3) {
+        val loaded = askForChannel(serializedTx { bundle.appState }, spaceId, channelId)
+        val done = serializedTx {
+            val now = bundle.appState.spaces.firstOrNull { it.id == spaceId }
+            when {
+                // Left, or the user has gone to another channel.
+                now == null || spaceHubUpkeep.opening.let { it != null && it != spaceId to channelId } -> true
+                changed(loaded.asked, now) -> false
+                else -> {
+                    showChannelLocked(loaded, spaceId, channelId)
+                    true
+                }
+            }
+        }
+        if (done) return
+    }
+    // The channel is so busy that something changes each time.
+    serializedTx { selectSpaceChannelLocked(spaceId, channelId) }
+}
+
+internal suspend fun AndroidHaydnBetaController.selectSpaceChannelLocked(spaceId: String, channelId: String) =
+    showChannelLocked(askForChannel(bundle.appState, spaceId, channelId), spaceId, channelId)
+
+private suspend fun AndroidHaydnBetaController.askForChannel(app: HaydnAppState, spaceId: String, channelId: String): LoadedChannel {
     val target = app.spaces.firstOrNull { it.id == spaceId }
         ?: error("Space not found.")
     require(target.supportsHostedText(channelId))
@@ -173,9 +201,18 @@ internal suspend fun AndroidHaydnBetaController.selectSpaceChannelLocked(
         val moved = target.activeHubUrl.isNotBlank() && hub != target.activeHubUrl
         if (moved || !catchUp.add(page)) newest = latest(listOf(hub)).second
     }
+    return LoadedChannel(target, usedHub, newest, catchUp)
+}
+
+private suspend fun AndroidHaydnBetaController.showChannelLocked(loaded: LoadedChannel, spaceId: String, channelId: String) {
+    val app = bundle.appState
+    val target = app.spaces.firstOrNull { it.id == spaceId } ?: error("Space not found.")
+    val held = target.messagesByChannel[channelId].orEmpty()
+    val usedHub = loaded.hub
+    val catchUp = loaded.catchUp
     val wasOpen = app.activeSpaceId == spaceId && app.activeSpaceChannelId == channelId
     val here = target.onHub(usedHub)
-    val page = newest
+    val page = loaded.newest
     val updatedSpace = when (page) {
         // Somebody may have scrolled up in it.
         null -> here.withMessages(channelId, catchUp.messages(if (wasOpen) maxOf(200, held.size) else 200), catchUp.seq, catchUp.change)
@@ -496,14 +533,14 @@ private suspend fun AndroidHaydnBetaController.streamSpaceChannel(
     var backoffMs = 1_000L
     while (true) {
         try {
-            val (hub, token, socks5) = serializedTx {
+            val (hub, account, socks5) = serializedTx {
                 val app = bundle.appState
                 val target = app.spaces.firstOrNull { it.id == spaceId } ?: error("Space not found")
                 val usedHub = target.activeHubUrl.ifBlank { app.spaceHubUrls.firstOrNull().orEmpty() }
                 require(usedHub.isNotBlank()) { "No Space hub configured" }
-                val tok = spaceClient().obtainSessionToken(usedHub, app.meAccountIdHex)
-                Triple(usedHub, tok, app.socks5ProxyAddress)
+                Triple(usedHub, app.meAccountIdHex, app.socks5ProxyAddress)
             }
+            val token = spaceClient().obtainSessionToken(hub, account)
             // Audit H10 & H-10: subscribe BEFORE HTTP catch-up (zero gap window!), trigger catch-up on
             // `resync_required` lag notices, and evict cached token immediately if WS auth is rejected!
             whileOnHub(spaceId, hub) { SpaceWebSocketClient(socks5ProxyAddress = socks5).streamSession(
@@ -513,17 +550,13 @@ private suspend fun AndroidHaydnBetaController.streamSpaceChannel(
                 channelId = channelId,
                 onConnected = {
                     backoffMs = 1_000L
-                    runCatching {
-                        serializedTx { selectSpaceChannelLocked(spaceId, channelId) }
-                    }
+                    quietly { loadSpaceChannel(spaceId, channelId) }
                 },
                 onAuthRejected = {
                     spaceClient().evictSessionToken(hub)
                 },
                 onResyncRequired = {
-                    runCatching {
-                        serializedTx { selectSpaceChannelLocked(spaceId, channelId) }
-                    }
+                    quietly { loadSpaceChannel(spaceId, channelId) }
                 },
                 onEvent = { incoming ->
                     serializedTx {
@@ -544,7 +577,7 @@ private suspend fun AndroidHaydnBetaController.streamSpaceChannel(
         } catch (_: Throwable) {
             // Reconnect with bounded exponential backoff if hub restarts or network drops.
             // Reading the channel also moves the Space to a backup hub if this one stays silent.
-            runCatching { serializedTx { selectSpaceChannelLocked(spaceId, channelId) } }
+            quietly { loadSpaceChannel(spaceId, channelId) }
         }
         delay(backoffMs)
         backoffMs = (backoffMs * 2L).coerceAtMost(15_000L)

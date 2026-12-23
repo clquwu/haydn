@@ -74,7 +74,9 @@ internal suspend fun AndroidHaydnBetaController.startDeviceLinkSessionInternal()
         runCatching {
             val app = bundle.appState
             require(app.isOnboarded && app.meAccountIdHex.isNotBlank()) { "Set up your account first." }
-            val relayOrigin = app.relayUrls.firstOrNull()?.trim()?.trimEnd('/')
+            val own = app.relayUrls.map { it.trim().trimEnd('/') }
+            // Any of them, so that not everybody's browsers end up on the first server of the list.
+            val relayOrigin = (own.filterNot { serverOutages.isDown(OhttpRoutingPolicy.normalizeOrigin(it)) }.ifEmpty { own }).randomOrNull()
                 ?: error("Connect to a server before linking a device.")
             val sessionId = PlatformCrypto.randomBytes(16).toHexLower()
             val pairingKey = PlatformCrypto.randomBytes(32).toHexLower()

@@ -1,4 +1,6 @@
 import { execFileSync } from 'node:child_process';
+import { writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { test as base, expect } from '@mobilewright/test';
 import { android } from 'mobilewright';
 
@@ -16,6 +18,16 @@ function closeApp(phone: Phone) {
   try {
     execFileSync('adb', ['-s', serial(phone), 'shell', 'am', 'force-stop', APP], { timeout: 60_000, stdio: 'ignore' });
   } catch { /* The next test reports a phone that doesn't answer. */ }
+}
+
+function textsOn(phone: Phone) {
+  try {
+    const cli = join(__dirname, '../../node_modules/@mobilenext/mobilecli-darwin-arm64/mobilecli-darwin-arm64');
+    const screen = execFileSync(cli, ['dump', 'ui', '--device', phone.id], { encoding: 'utf8', timeout: 20_000, stdio: 'pipe' });
+    return [...screen.matchAll(/"(?:text|label)": *"([^"]+)"/g)].map((found) => found[1]).join('\n');
+  } catch (e) {
+    return String(e);
+  }
 }
 
 /** `alice` and `bob` are two separate phones, connected once and shared by the tests in a file. */
@@ -39,8 +51,10 @@ export const test = base.extend<{ failureShots: void }, { phones: { alice: Phone
     await use();
     if (testInfo.status === testInfo.expectedStatus) return;
     for (const [name, phone] of Object.entries(phones)) {
+      // Haydn hides some screens from screenshots, so the texts are kept too.
       const body = await phone.screen.screenshot().catch(() => null);
-      if (body) await testInfo.attach(name, { body, contentType: 'image/png' });
+      if (body) writeFileSync(testInfo.outputPath(`${name}.png`), body);
+      writeFileSync(testInfo.outputPath(`${name}.txt`), textsOn(phone));
     }
     // A call that a failed test leaves open keeps both emulators so busy that they stop answering.
     for (const phone of Object.values(phones)) closeApp(phone);

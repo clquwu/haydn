@@ -52,9 +52,14 @@ async function createSpace(phone: Phone, name: string) {
   return `haydn://space/${id}?code=${code}&hub=${encodeURIComponent(HUB)}`;
 }
 
-async function joinSpace(phone: Phone, link: string) {
+async function joinSpace(phone: Phone, name: string, link: string) {
   await phone.openUrl(link);
   await text(phone, 'Join Space').last().tap();
+  await expect(text(phone, 'Join Space')).not.toBeVisible();
+  // A phone that was in a channel shows one of the new Space.
+  const channels = phone.screen.getByLabel('Show channels or swipe right');
+  if (await channels.isVisible()) await channels.tap();
+  await expect(text(phone, name).first()).toBeVisible();
   await expect(text(phone, '2 members')).toBeVisible();
 }
 
@@ -85,12 +90,12 @@ test('Bob has a chat, a Space of his own and a post in another one', async ({ ph
   await openTab(bob, 'Chats');
   await expect(text(bob, new RegExp(`Hello Bob ${tag}`)).first()).toBeVisible({ timeout: 60_000 });
 
-  await joinSpace(bob, await createSpace(alice, shared));
+  await joinSpace(bob, shared, await createSpace(alice, shared));
   await openChannel(alice, 'general');
   await openChannel(bob, 'general');
   await send(bob, `Tomatoes ${tag}`);
   await expect(text(alice, `Tomatoes ${tag}`)).toBeVisible({ timeout: 30_000 });
-  await joinSpace(alice, await createSpace(bob, his));
+  await joinSpace(alice, his, await createSpace(bob, his));
   expect(onHub(`Tomatoes ${tag}`)).toBe(true);
 });
 

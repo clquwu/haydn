@@ -13,6 +13,18 @@ import java.net.InetSocketAddress
 import java.net.Proxy
 import java.net.URL
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+
+/** An upload stopped because somebody was waiting for it. */
+internal class GaveWayException : IOException("Something more important came up")
+
+private const val UNDISTURBED_UPLOAD_MS = 2_000L
+
+private val uploadWatch by lazy {
+    Executors.newSingleThreadScheduledExecutor { Thread(it, "upload-watch").apply { isDaemon = true } }
+}
 
 /**
  * Multi-operator Android HTTP client for `services/haydn-relay` with:
@@ -35,6 +47,10 @@ class HttpRelayClient(
     private val otherChatServers: Set<String> = emptySet(),
     private val keyring: ServerKeyring = ServerKeyring(),
     private val outages: ServerOutages = ServerOutages(),
+    /** Asked during an upload that takes long. True cuts it off with a [GaveWayException]. */
+    private val uploadsGiveWay: (() -> Boolean)? = null,
+    /** Other servers that can pass a request on to this one when none of the user's own answers. */
+    private val spareForwarders: (String) -> List<String> = { emptyList() },
 ) : HaydnRelayApi {
 
     private val json = Json { ignoreUnknownKeys = true }
@@ -2076,6 +2092,7 @@ class HttpRelayClient(
             instanceFollowRedirects = false
             extraHeaders.forEach { (k, v) -> setRequestProperty(k, v) }
         }
+        val sentAtMs = System.currentTimeMillis()
         return try {
             val code = conn.responseCode
             outages.answered(server, System.currentTimeMillis())
@@ -2085,7 +2102,7 @@ class HttpRelayClient(
             code to body
         } catch (t: Throwable) {
             runCatching { conn.disconnect() }
-            if (t is IOException && !isFile(url)) outages.failed(server, System.currentTimeMillis())
+            if (t is IOException && !isFile(url)) outages.failed(server, sentAtMs, System.currentTimeMillis())
             throw t
         }
     }
@@ -2153,6 +2170,16 @@ class HttpRelayClient(
                 setFixedLengthStreamingMode(body.size)
             }
         }
+        val sentAtMs = System.currentTimeMillis()
+        val gaveWay = AtomicBoolean()
+        val watch = uploadsGiveWay?.takeIf { body != null }?.let { someoneWaits ->
+            uploadWatch.scheduleWithFixedDelay({
+                if (someoneWaits()) {
+                    gaveWay.set(true)
+                    conn.disconnect()
+                }
+            }, UNDISTURBED_UPLOAD_MS, 250L, TimeUnit.MILLISECONDS)
+        }
         return try {
             if (body != null) {
                 conn.outputStream.use { it.write(body) }
@@ -2164,8 +2191,11 @@ class HttpRelayClient(
             code to resp
         } catch (t: Throwable) {
             runCatching { conn.disconnect() }
-            if (t is IOException && quick) outages.failed(server, System.currentTimeMillis())
+            if (gaveWay.get()) throw GaveWayException()
+            if (t is IOException && quick) outages.failed(server, sentAtMs, System.currentTimeMillis())
             throw t
+        } finally {
+            watch?.cancel(false)
         }
     }
 
@@ -2185,11 +2215,18 @@ class HttpRelayClient(
         val path = URL(targetUrl).file.ifEmpty { "/" }
         val headers = extraHeaders + listOfNotNull(contentType?.let { "content-type" to it })
         var error: IOException? = null
-        for (forwarder in keyring.othersFirst(target, forwarders)) {
+        var answered = false
+        val spare = sequence {
+            if (!answered && error !is ServerKeyChangedException && ohttpGatewayUrl.isBlank()) {
+                OhttpRoutingPolicy.spareForwarder(target, routingUrls, spareForwarders(target))?.let { yield(it) }
+            }
+        }
+        for (forwarder in keyring.othersFirst(target, forwarders).asSequence() + spare) {
             try {
                 // The second time with new keys, if the server has replaced its own.
                 repeat(2) {
                     val request = SealedRequest(keysOf(target, forwarder, forwarders), method, path, headers, body ?: ByteArray(0))
+                    val sentAtMs = System.currentTimeMillis()
                     val (code, reply) = sendRawDirect(
                         method = "POST",
                         url = "$forwarder/v1/forward",
@@ -2199,6 +2236,7 @@ class HttpRelayClient(
                         maxResp = maxResp + SealedRequest.OVERHEAD_BYTES,
                         extraHeaders = mapOf(FORWARD_TO to target),
                     )
+                    answered = true
                     if (code == 200) {
                         val opened = request.open(reply)
                         if (opened.body.size > maxResp) throw IOException("The reply is too large.")
@@ -2206,11 +2244,13 @@ class HttpRelayClient(
                         opened.backupRevision.takeIf { it > 0L }?.let(onBackupRevision)
                         return opened.status to opened.body
                     }
-                    if (code == 502 || code == 504) outages.failed(target, System.currentTimeMillis())
+                    if (code == 502 || code == 504) outages.failed(target, sentAtMs, System.currentTimeMillis())
                     if (code != 421) throw IOException("The request was not passed on (HTTP $code)")
                     keyring.forgetCurrent(target)
                 }
                 throw IOException("The server's keys keep changing.")
+            } catch (e: GaveWayException) {
+                throw e
             } catch (e: IOException) {
                 if (error !is ServerKeyChangedException) error = e
             }

@@ -59,6 +59,8 @@ test('messages and a photo get through a very slow network', async ({ phones: { 
   test.setTimeout(150_000);
   setNetwork(alice, 'gsm', 'gprs');
   await send(alice, `Slow ${tag}`);
+  // The search left Bob far up in the chat.
+  await text(bob, 'New messages').tap({ timeout: 60_000 });
   await expect(text(bob, `Slow ${tag}`)).toBeVisible({ timeout: 60_000 });
   await send(bob, `Slow back ${tag}`);
   await expect(text(alice, `Slow back ${tag}`)).toBeVisible({ timeout: 60_000 });

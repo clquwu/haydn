@@ -20,6 +20,8 @@ internal class SpaceHubUpkeep {
     val lock = Mutex()
     /** Only used under the transaction lock. */
     var unconfirmedPost: UnconfirmedPost? = null
+    /** The Space and channel that the user opened last. */
+    @Volatile var opening: Pair<String, String>? = null
 }
 
 private const val CLEAN_UP_EVERY_MS = 30 * 60_000L

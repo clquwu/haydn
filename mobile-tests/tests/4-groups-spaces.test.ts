@@ -1,5 +1,5 @@
 import { expect, test } from './support/phones';
-import { fill, openChannel, openTab, send, text } from './support/haydn';
+import { fill, openChannel, openChat, openTab, send, servers, text } from './support/haydn';
 
 // Needs the chat between Alice and Bob from 1-chat.test.ts.
 const HUB = process.env.HAYDN_HUB_URL ?? 'http://10.0.2.2:8788';
@@ -112,5 +112,22 @@ test('two people can talk in a voice channel', async ({ phones: { alice, bob } }
   for (const phone of [bob, alice]) {
     await phone.screen.getByLabel('Leave voice channel').tap();
     await expect(text(phone, 'Voice connected')).not.toBeVisible();
+  }
+});
+
+test('a Space server that stops answering does not hold up chats', async ({ phones: { alice, bob } }) => {
+  test.skip(!!process.env.HAYDN_HUB_URL, 'Only the local server can be paused.');
+  await openTab(bob, 'Chats');
+  await openChat(bob, group);
+  await openTab(alice, 'Spaces');
+  servers('pause', 'space');
+  try {
+    await text(alice, 'announcements').first().tap();
+    await openTab(alice, 'Chats');
+    await openChat(alice, group);
+    await send(alice, `Not held up ${tag}`);
+    await expect(text(bob, `Not held up ${tag}`)).toBeVisible({ timeout: 8_000 });
+  } finally {
+    servers('resume', 'space');
   }
 });

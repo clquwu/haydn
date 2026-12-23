@@ -14,6 +14,9 @@ private const val IN_STATE_ANYWAY = 250L
 private const val COMPACT_ARCHIVE_AT = 48
 private const val SMALL_ARCHIVE_CHUNK = 16
 private const val SERVER_RETRY_MS = 60_000L
+/** Every round uploads a whole chunk, however little is new. So one round waits for a few messages, and on a slow connection for longer. */
+private const val ROUND_PAUSE_MS = 60_000L
+private const val LONGEST_ROUND_PAUSE_MS = 10 * 60_000L
 private const val FIRST_RESTORE_RETRY_MS = 30_000L
 private const val LONGEST_RESTORE_RETRY_MS = 3_600_000L
 private const val DAY_MS = 24 * 3_600_000L
@@ -36,6 +39,7 @@ internal class BackupMemory {
     var restoreRetryAtMs = 0L
     var restorePauseMs = FIRST_RESTORE_RETRY_MS
     var lastChunk: Pair<String, List<ArchivedTextMessage>>? = null
+    var nextRoundAtMs = 0L
 
     /** Doesn't jump when the user sets the clock. */
     fun nowMs() = System.nanoTime() / 1_000_000L
@@ -64,11 +68,11 @@ internal interface BackupPhone {
     fun timeLabel(ms: Long): String
 }
 
-private class ControllerPhone(private val app: AndroidHaydnBetaController, private val slotId: String) : BackupPhone {
+private class ControllerPhone(private val app: AndroidHaydnBetaController, private val slotId: String, private val givesWay: Boolean) : BackupPhone {
     private val servers = mutableMapOf<String, BackupServer>()
     override val bundle get() = app.bundle
     override fun commitBundle(next: PersistedBetaBundle) = app.commitBundle(next)
-    override fun server(address: String) = servers.getOrPut(address) { RelayBackupServer(app, address, slotId) }
+    override fun server(address: String) = servers.getOrPut(address) { RelayBackupServer(app, address, slotId, givesWay) }
     override fun historyPage(conversationId: String, file: String) = app.stateStore.readHistoryPage(conversationId, file)
     override fun sdkHistory(conversationId: String, after: Long, limit: Int) = app.fetchCanonicalMessagesRange(
         app.bundle.conversationMeta.getValue(conversationId), app.bundle.appState.conversations.first { it.id == conversationId }, after, limit,
@@ -76,9 +80,14 @@ private class ControllerPhone(private val app: AndroidHaydnBetaController, priva
     override fun timeLabel(ms: Long) = app.formatTime(ms)
 }
 
-private class RelayBackupServer(private val app: AndroidHaydnBetaController, address: String, private val slotId: String) : BackupServer {
+private class RelayBackupServer(
+    private val app: AndroidHaydnBetaController,
+    address: String,
+    private val slotId: String,
+    givesWay: Boolean,
+) : BackupServer {
     // Only this server is asked, but the request still goes through another one of the user's.
-    private val relay = app.relayClientFor(listOf(address), through = app.bundle.appState.relayUrls.ifEmpty { listOf(address) })
+    private val relay = app.relayClientFor(listOf(address), through = app.bundle.appState.relayUrls.ifEmpty { listOf(address) }, givesWay)
     private val slot = "/v1/backup/slots/$slotId"
     private fun chunkPath(id: String) = "/v1/backup/chunks/$id"
     private fun unreachable(): Nothing = throw IOException("The backup server didn’t answer")
@@ -131,6 +140,7 @@ internal suspend fun AndroidHaydnBetaController.setMessageBackupEnabledLocked(en
     }
     commitBundle(bundle.copy(appState = bundle.appState.copy(messageBackupEnabled = true)))
     backupMemory.serverRetryAtMs.clear()
+    backupMemory.nextRoundAtMs = 0L
     runCatching { syncRecoveryDirectoryLocked(force = false) }
     runCatching { syncMessageArchiveLocked() }
 }
@@ -144,7 +154,7 @@ internal suspend fun AndroidHaydnBetaController.syncMessageArchiveLocked(now: Bo
     dirKey.fill(0)
     try {
         val slotId = bundle.archiveManifestSlotIdHex.ifEmpty { archiveListSlotId(archiveKey) }
-        val sync = ArchiveSync(ControllerPhone(this, slotId), archiveKey, slotId, backupMemory, now)
+        val sync = ArchiveSync(ControllerPhone(this, slotId, givesWay = !now), archiveKey, slotId, backupMemory, now)
         sync.deleteOldBackups()
         return if (app.messageBackupEnabled) sync.run() else MessageBackupResult(0)
     } finally {
@@ -213,9 +223,18 @@ internal class ArchiveSync(
         var added = publish()
         // What an upload that was cut off left behind would fill up the server.
         deleteUnused()
-        do {
-            val hasMore = app.bundle.pendingBackup == null && addNew { added += it }
-        } while (now && hasMore)
+        if (now || memory.nowMs() >= memory.nextRoundAtMs) {
+            val startMs = memory.nowMs()
+            do {
+                val before = app.bundle.archiveManifestRevision
+                val hasMore = app.bundle.pendingBackup == null && addNew { added += it }
+                if (app.bundle.archiveManifestRevision != before || app.bundle.pendingBackup != null) {
+                    val tookMs = memory.nowMs() - startMs
+                    memory.nextRoundAtMs = memory.nowMs() +
+                        if (hasMore) 2 * tookMs else (20 * tookMs).coerceIn(ROUND_PAUSE_MS, LONGEST_ROUND_PAUSE_MS)
+                }
+            } while (now && hasMore)
+        }
         if (app.bundle.pendingBackup != null) throw IOException("No server has the whole message backup yet")
         deleteUnused()
         leaveOldServers()
@@ -232,6 +251,10 @@ internal class ArchiveSync(
             work()
             memory.serverRetryAtMs.remove(server)
         } catch (e: CancellationException) {
+            throw e
+        } catch (e: GaveWayException) {
+            // Messages and calls go first. This isn't the server's fault, but the others would take as long.
+            own.forEach { memory.serverRetryAtMs[it] = memory.nowMs() + SERVER_RETRY_MS }
             throw e
         } catch (_: Exception) {
             failures[server] = (failures[server] ?: 0) + 1

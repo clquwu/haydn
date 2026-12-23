@@ -164,9 +164,22 @@ class AndroidHaydnBetaController(
     internal val txMutex = Mutex()
     internal val controllerScope = CoroutineScope(SupervisorJob() + singleWriter)
 
+    /** How many are waiting for their turn. */
+    internal val waitingTurns = java.util.concurrent.atomic.AtomicInteger()
+
     internal suspend inline fun <T> serializedTx(crossinline block: suspend () -> T): T =
         withContext(singleWriter) {
-            txMutex.withLock { block() }
+            waitingTurns.incrementAndGet()
+            try {
+                txMutex.lock()
+            } finally {
+                waitingTurns.decrementAndGet()
+            }
+            try {
+                block()
+            } finally {
+                txMutex.unlock()
+            }
         }
 
     /** One sync at a time. Always taken before [txMutex], never while holding it. */
@@ -191,6 +204,8 @@ class AndroidHaydnBetaController(
     @Volatile
     internal var serverList: ServerList? = null
         private set
+    @Volatile
+    internal var spareServers: List<String> = emptyList()
 
     internal fun useServerList(list: ServerList?) {
         serverList = list
@@ -205,6 +220,11 @@ class AndroidHaydnBetaController(
             }
         }
     }
+
+    /** True when [server] is silent although others answer. */
+    private suspend fun doesNotAnswer(server: String, askedThrough: List<String>): Boolean =
+        relayClientFor(listOf(server), through = (askedThrough + bundle.appState.relayUrls).distinct())
+            .accountStatus(server, bundle.appState.meAccountIdHex) == null && serverOutages.isDown(OhttpRoutingPolicy.normalizeOrigin(server))
 
     internal val serverKeyring = ServerKeyring({ serverList }) { bundle.serverIdentities }
     /** Which version of the user's own account record each chat server has, since the app started. */
@@ -506,7 +526,7 @@ class AndroidHaydnBetaController(
     }
 
     /** A client for [urls] with the same proxy and gateway as every other request, routed through each other or [through]. */
-    internal fun relayClientFor(urls: List<String>, through: List<String> = urls) = HttpRelayClient(
+    internal fun relayClientFor(urls: List<String>, through: List<String> = urls, givesWay: Boolean = false) = HttpRelayClient(
         operatorUrls = urls,
         socks5ProxyAddress = bundle.appState.socks5ProxyAddress,
         ohttpGatewayUrl = bundle.appState.ohttpGatewayUrl,
@@ -514,6 +534,9 @@ class AndroidHaydnBetaController(
         otherChatServers = bundle.chatServers(),
         keyring = serverKeyring,
         outages = serverOutages,
+        uploadsGiveWay = if (givesWay) ({ waitingTurns.get() > 0 }) else null,
+        // Only for servers on the signed list. Nobody else learns that somebody uses a server of their own.
+        spareForwarders = { target -> serverList?.takeIf { it.identityOf(target) != null }?.let { list -> spareServers + list.servers.map { it.address } }.orEmpty() },
     )
 
     /**
@@ -987,7 +1010,8 @@ class AndroidHaydnBetaController(
             // Chats, invites and groups keep using their server without it. Only usernames need it.
             val newSet = cleaned.map { it.trim().trimEnd('/').lowercase() }.toSet()
             // A server that is gone can't give a username back, and must not keep anybody from leaving it.
-            val gone = bundle.appState.relayUrls.map { it.trim().trimEnd('/') }.filter { it !in cleaned && isGivenUp(it) }.toSet()
+            val gone = bundle.appState.relayUrls.map { it.trim().trimEnd('/') }
+                .filter { it !in cleaned && (isGivenUp(it) || doesNotAnswer(it, askedThrough = cleaned)) }.toSet()
             // A request to somebody on a server of their own doesn't depend on this list.
             val old = bundle.appState.relayUrls.map { it.trim().trimEnd('/').lowercase() }.toSet()
             fun leaves(origin: String) = origin in old && origin !in newSet && origin !in gone.map { it.lowercase() }
@@ -3644,7 +3668,7 @@ class AndroidHaydnBetaController(
                 }
             },
             tokenProvider = { hubUrl, acct ->
-                serializedTx { spaceClient().obtainSessionToken(hubUrl, acct) }
+                spaceClient().obtainSessionToken(hubUrl, acct)
             },
             sfuGrantProvider = { hubUrl, spaceId, channelId ->
                 serializedTx {
@@ -3678,8 +3702,9 @@ class AndroidHaydnBetaController(
         runCatching { joinSpaceLocked(spaceId, inviteCode, hubUrl) }
     }
 
-    override suspend fun selectSpaceChannel(spaceId: String, channelId: String): Result<Unit> = serializedTx {
-        runCatching { selectSpaceChannelLocked(spaceId, channelId) }
+    override suspend fun selectSpaceChannel(spaceId: String, channelId: String): Result<Unit> {
+        spaceHubUpkeep.opening = spaceId to channelId
+        return runCatching { loadSpaceChannel(spaceId, channelId) }.onFailure { if (it is CancellationException) throw it }
     }
 
     override suspend fun sendSpaceMessage(

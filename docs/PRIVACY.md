@@ -29,9 +29,11 @@ Servers keep encrypted backups of all this for about 8 days, and of message back
 
 ## Your IP address
 
-- With two or more servers, the app never contacts one directly for private chats. (Spaces are different, see below.) One server sees your IP address but can't open the request. The other one opens it but doesn't see your address. **If the same people run both, they could put the two together.** This only protects you fully once somebody independent runs one of them.
+- With two or more servers, the app never contacts one directly for private chats. (Spaces are different, see below.) One server sees your IP address but can't open the request. The other one opens it but doesn't see your address. **If the same people run both, they could put the two together.** This only protects you fully once somebody independent runs one of them. If none of your other servers answers, another server from Haydn's signed list passes the request on in the same way.
 - With only one server, that server sees your IP address.
 - With a proxy such as Tor, the servers see the proxy's address. Calls and voice channels don't use it.
+- **A linked browser contacts one server directly.** That server sees the computer's IP address together with your account number, even if your phone uses two servers or a proxy. To hide it, use a VPN or Tor on the computer too.
+- If you remove a browser that is offline, the chats on its screen stay readable there until it's online again or the tab is closed.
 - Your contacts don't see your IP address while **Hide my IP address from contacts** is on. Calls then go through a call server, which sees the addresses and the amount of data, but can't listen.
 
 ## Spaces
@@ -40,6 +42,8 @@ A Space is not a private chat. The server that hosts it can read its channels, i
 
 - **A Space's servers see your IP address** together with your account, because the app contacts them directly. With a proxy they see the proxy's address.
 - Voice channels in a Space aren't end-to-end encrypted: the Space's server hands out their keys, so whoever runs it could listen.
+
+What people edit or delete in a Space leaves the server's disk within a few minutes, and its backups after about 9 days.
 
 The owner can delete a Space, or move it to other servers. A server that a Space has left deletes its messages as soon as the owner's phone has collected the last ones from it. If it can't be reached, that has to wait. It can keep the settings and the list of members for up to 90 days, so that members who were away still find the new server. After that, everything about the Space goes there. When a Space changes hands, the servers keep the public keys that prove it. They also keep the account numbers, without the names, of people who left or were removed, so that a copy from another server can't bring them back.
 

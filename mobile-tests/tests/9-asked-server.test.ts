@@ -4,10 +4,12 @@ import { address, localServers } from './support/local-servers';
 
 test.describe.configure({ mode: 'serial' });
 
-// Alice uses both servers, Bob only the first. Alice's app wants the chat on both, but only Bob decides whom his phone contacts.
+// Alice uses both servers, Bob only one. Alice's app wants the chat on both, but only Bob decides whom his phone contacts.
 const ONE = 8797;
 const TWO = 8798;
 const { start, stop, allow, cutOff, ask, stopAll } = localServers('asked');
+/** New chats are spread over Alice's servers. Bob uses the one that her invite names. */
+let [shared, hers] = [ONE, TWO];
 const bobIsOn = (port: number) => ask(port, 'SELECT COUNT(DISTINCT account_id) FROM account_statements');
 
 test.beforeAll(() => servers('apps'));
@@ -26,21 +28,23 @@ test('a phone asks before it uses a server that somebody else chose', async ({ p
   await createAccount(alice, 'Alice', undefined, `${address(ONE)}, ${address(TWO)}`);
   await alice.screen.getByLabel('New chat').tap();
   await text(alice, 'Create one-time invite').tap();
-  await bob.openUrl(await scanQr(alice));
+  const link = await scanQr(alice);
+  if (new URL(link).searchParams.get('r')!.endsWith(`:${TWO}`)) [shared, hers] = [TWO, ONE];
+  await bob.openUrl(link);
   await expect(text(bob, 'Continue & send hello')).toBeVisible();
-  await createAccount(bob, 'Bob', { hello: 'Hi Alice' }, address(ONE));
+  await createAccount(bob, 'Bob', { hello: 'Hi Alice' }, address(shared));
   await text(alice, 'Requests (1)').tap();
   await text(alice, 'Accept').tap();
   await openChat(bob, 'Alice');
   await expect(text(bob, 'Use another server?')).toBeVisible({ timeout: 90_000 });
-  await expect(text(bob, address(TWO))).toBeVisible();
-  expect(String(bobIsOn(TWO))).toBe('1');
+  await expect(text(bob, address(hers))).toBeVisible();
+  expect(String(bobIsOn(hers))).toBe('1');
   await text(bob, 'Not now').tap();
-  await send(bob, 'Only the first for me');
-  await expect(text(alice, 'Only the first for me')).toBeVisible();
+  await send(bob, 'Only this one for me');
+  await expect(text(alice, 'Only this one for me')).toBeVisible();
   await send(alice, 'Fine');
   await expect(text(bob, 'Fine')).toBeVisible();
-  expect(String(bobIsOn(TWO))).toBe('1');
+  expect(String(bobIsOn(hers))).toBe('1');
 });
 
 test('after agreeing, the chat goes on without the first server', async ({ phones: { alice, bob } }) => {
@@ -50,8 +54,8 @@ test('after agreeing, the chat goes on without the first server', async ({ phone
   // The question covers the chat, so openChat would wait for the message box.
   await text(bob, 'Alice').first().tap();
   await text(bob, 'Use it').tap();
-  await expect.poll(() => String(bobIsOn(TWO)), { timeout: 60_000 }).toBe('2');
-  await stop(ONE);
+  await expect.poll(() => String(bobIsOn(hers)), { timeout: 60_000 }).toBe('2');
+  await stop(shared);
   await send(alice, 'The first is gone');
   await expect(text(bob, 'The first is gone')).toBeVisible({ timeout: 60_000 });
   await send(bob, 'I still get this');

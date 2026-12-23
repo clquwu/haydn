@@ -54,8 +54,14 @@ export async function scanQr(phone: Phone) {
 }
 
 export async function send(phone: Phone, message: string) {
-  await fill(phone.screen.getByRole('textfield').last(), message);
-  await phone.screen.getByLabel('Send message').tap();
+  const field = phone.screen.getByRole('textfield').last();
+  await fill(field, message);
+  // A keyboard that is still sliding up moves the button away from the tap.
+  await expect.poll(async () => {
+    await phone.screen.getByLabel('Send message').tap();
+    await new Promise((done) => setTimeout(done, 300));
+    return (await field.getText()).includes(message);
+  }, { timeout: 15_000 }).toBe(false);
 }
 
 /** Opens the chat with `name`, from the chat list or if it is already open. */

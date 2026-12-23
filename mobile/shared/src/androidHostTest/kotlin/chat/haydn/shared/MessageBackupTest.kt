@@ -78,7 +78,8 @@ class MessageBackupTest {
         }
         override fun timeLabel(ms: Long) = "$ms"
 
-        fun check(now: Boolean = true): MessageBackupResult = runBlocking {
+        fun check(now: Boolean = true, rested: Boolean = true): MessageBackupResult = runBlocking {
+            if (rested) memory.nextRoundAtMs = 0L
             val sync = ArchiveSync(this@Phone, key, slot, memory, now)
             sync.deleteOldBackups()
             if (bundle.appState.messageBackupEnabled) sync.run() else MessageBackupResult(0)
@@ -123,6 +124,24 @@ class MessageBackupTest {
             val chunk = requireNotNull(server.chunks[ref.objectIdHex]) { "The list names a chunk that isn't there" }
             RecoveryBackupCrypto.openArchiveChunk(key, "aa".repeat(32), ref.objectIdHex, ref.sha256Hex, chunk).messages
         }
+    }
+
+    @Test
+    fun newMessagesWaitForEachOther() {
+        val phone = phone(A)
+        phone.write(message("one"))
+        phone.sync(now = false)
+        assertEquals(setOf("one"), restorable(a))
+        phone.write(message("two"))
+        repeat(3) { phone.check(now = false, rested = false) }
+        assertEquals(1, a.uploads)
+        phone.write(message("three"))
+        phone.check(now = false)
+        assertEquals(2, a.uploads)
+        phone.write(message("four"))
+        // Somebody who asks for it doesn't wait.
+        assertEquals(1, phone.check(rested = false).newMessages)
+        assertEquals(setOf("one", "two", "three", "four"), restorable(a))
     }
 
     @Test

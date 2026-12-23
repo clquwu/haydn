@@ -267,6 +267,25 @@ class HaydnSharedTest {
     }
 
     @Test
+    fun anotherServerPassesRequestsOnWhenAllOwnOnesAreSilent() {
+        val own = listOf("https://a1.example", "https://a2.example/", "https://c.example")
+        fun spare(vararg spares: String) = OhttpRoutingPolicy.spareForwarder("https://c.example", own, spares.toList())
+        assertEquals("https://b.example", spare("https://a2.example", "https://c.example", "https://b.example/", "http://d.example"))
+        assertNull(spare("https://a1.example", "https://c.example"))
+        assertNull(spare())
+    }
+
+    @Test
+    fun aLinkedBrowserIsNamedAsSeenByAServer() {
+        fun servers(state: HaydnAppState) = state.privacyTransparencyRows()
+            .first { it.observer == "Servers that deliver your messages" }.visibility
+        val phone = LinkedDeviceInfo("aa", "This phone", isCurrentDevice = true)
+        assertFalse(servers(HaydnAppState(linkedDevices = listOf(phone))).contains("browser"))
+        val linked = HaydnAppState(linkedDevices = listOf(phone, LinkedDeviceInfo("bb", "Linked browser")))
+        assertTrue(servers(linked).contains("that server sees the computer’s IP address together with your account"))
+    }
+
+    @Test
     fun exactHandleValidationMatchesRelayRules() {
         assertEquals("alice.chat", HandlePolicy.normalizeExact("@Alice.Chat"))
         assertEquals("bob_99", HandlePolicy.normalizeExact("  bob_99 "))

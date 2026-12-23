@@ -20,7 +20,10 @@ class KnownServers(context: Context, private val controller: AndroidHaydnBetaCon
     private val _list = MutableStateFlow(listOfNotNull(verified(saved.getString(LIST, "").orEmpty()), verified(builtIn)).maxByOrNull { it.version })
     val list: StateFlow<ServerList?> = _list.asStateFlow()
 
-    init { controller.useServerList(_list.value) }
+    init {
+        controller.spareServers = spareServers
+        controller.useServerList(_list.value)
+    }
 
     /** Quiet when that fails: the list we have goes on working. */
     suspend fun checkDaily() {

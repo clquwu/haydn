@@ -160,7 +160,11 @@ data class HaydnAppState(
                     "Your requests go through a second server, which sees your IP address but can’t read them. The server that reads them doesn’t see your IP address. If the same operator runs both, it could still link your IP address to your account. Haydn runs all of its own servers today. Servers can still see account and device IDs on signed requests, group registration, and message timing."
                 else ->
                     "Servers can still see your IP address on a single-server connection (add a second HTTPS server from another operator to hide it, or set a Tor/SOCKS5 proxy), account and device IDs on signed requests, group registration, and message timing."
-            }),
+            }) + if (linkedDevices.any { !it.isCurrentDevice }) {
+                " Your linked browser contacts one server directly, so that server sees the computer’s IP address together with your account."
+            } else {
+                ""
+            },
         ),
         PrivacyObserverRow(
             observer = "Your IP address with contacts",

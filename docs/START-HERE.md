@@ -26,7 +26,7 @@ Before the launch:
 
 1. Finish the review rounds (security, privacy, performance, architecture) until one finds nothing serious.
 2. Order the servers, set them up with `services/haydn-node/README.md` in `haydn-nodes`, and run the tests that need real servers and phones: [UNTESTED.md](UNTESTED.md).
-   At least one server, and one spare address for updates and the list of servers, belong on a second domain at another registrar, both with automatic renewal. Otherwise one lost domain cuts off every phone.
+   Each of the three servers belongs on a domain of its own, best at different registrars, all with automatic renewal. Then one lost domain takes away one server, and everybody goes on with the other two. A spare address for updates and the list of servers (`SERVERS` in the release settings) belongs on one more domain, or on the independent operator's.
 3. Find the independent operator for one of the three servers.
 4. Get the independent audit that the [plan](HAYDN-UNIFIED-PLAN.md) asks for, or change the plan.
 5. Make the keys, the signed list of servers and the first release: [mobile/release/README.md](../mobile/release/README.md).

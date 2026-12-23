@@ -150,6 +150,7 @@ internal fun LinkedDevicesSheet(state: HaydnAppState, controller: HaydnBetaContr
                             "A device you removed may still have access there.",
                     )
                 }
+                SheetHint("A browser contacts the server directly, so the server sees that computer’s IP address together with your account.")
                 if (full) SheetHint("Remove a device before linking another.")
                 Button(
                     onClick = {
