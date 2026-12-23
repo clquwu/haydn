@@ -14,6 +14,9 @@ class ServerOutages {
     @Volatile private var outages: Map<String, Outage> = emptyMap()
     @Volatile private var lastAnswerAtMs = Long.MIN_VALUE
 
+    /** True while [server] doesn't answer and others do. */
+    fun isDown(server: String): Boolean = known(server) != null
+
     /** True when a request to [server] would only wait in vain. */
     fun skip(server: String, nowMs: Long): Boolean {
         val outage = known(server) ?: return false

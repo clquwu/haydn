@@ -111,7 +111,7 @@ internal fun AndroidHaydnBetaController.chatsWithNews(news: News): List<String>?
     return watchedChats().map { it.groupIdHex }.filter { chat ->
         val mark = news.chats[chat]
         mark == null || changeMemory.watch.hasNews(chat, mark) || hasUnsent(chat) || chat in bundle.chatsWithOldName ||
-            bundle.conversationMeta[chat]?.let { secondServerIsOff(it) } == true
+            bundle.conversationMeta[chat]?.let { serversNeedWork(it) } == true
     }
 }
 

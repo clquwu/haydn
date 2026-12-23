@@ -34,6 +34,17 @@ internal fun AndroidHaydnBetaController.newNameNotice(eventIdHex: String, before
     isNotice = true,
 )
 
+/** For something a newer app sent and this one can't show. */
+internal fun AndroidHaydnBetaController.updateNeededNotice(eventIdHex: String, who: String, atMs: Long) = BetaMessage(
+    eventIdHex = eventIdHex,
+    fromMe = false,
+    senderName = who,
+    text = "$who sent something that this version can’t show. Update Haydn to see new messages like this.",
+    createdAtMs = atMs,
+    timeLabel = formatTime(atMs),
+    isNotice = true,
+)
+
 internal fun PersistedBetaBundle.withNameInGroups(account: String, name: String): PersistedBetaBundle {
     val groups = smallGroups.mapValues { (_, group) ->
         if (account in group.memberAccountIds) group.copy(memberDisplayNames = group.memberDisplayNames + (account to name)) else group

@@ -197,6 +197,8 @@ class AndroidHaydnBetaController(
     internal val secondServerRetryAtMs = java.util.concurrent.ConcurrentHashMap<String, Long>()
     /** By chat, servers that didn't want to be its second one in this round. */
     internal val refusedSecondServers = java.util.concurrent.ConcurrentHashMap<String, Set<String>>()
+    /** Chats that their first server doesn't know any more, but the second does. The owner registers them again. */
+    internal val chatsLostByServer: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
     /** Read while the phone is locked: where to ask about a wake channel when the first server is down. */
     @Volatile internal var secondWakeServers: Map<String, String> = emptyMap()
     internal var cachedRelaySocks5: String = ""
@@ -929,28 +931,31 @@ class AndroidHaydnBetaController(
 
             // Chats, invites and groups keep using their server without it. Only usernames need it.
             val newSet = cleaned.map { it.trim().trimEnd('/').lowercase() }.toSet()
+            // A server that is gone can't give a username back, and must not keep anybody from leaving it.
+            val gone = bundle.appState.relayUrls.map { it.trim().trimEnd('/') }.filter { it !in cleaned && it in bundle.serversDownSinceMs }.toSet()
+            fun leaves(origin: String) = origin.isNotEmpty() && origin !in newSet && origin !in gone.map { it.lowercase() }
             val dependentOrigins = buildList {
                 bundle.pendingOutgoingHandles.values.forEach { h ->
                     val orig = h.originOperatorUrl.trim().trimEnd('/').lowercase()
-                    if (orig.isNotEmpty() && orig !in newSet) add("pending handle @${h.handle} ($orig)")
+                    if (leaves(orig)) add("pending handle @${h.handle} ($orig)")
                 }
                 bundle.appState.pendingHandleRequests.forEach { hreq ->
                     val orig = hreq.originOperatorUrl.trim().trimEnd('/').lowercase()
-                    if (orig.isNotEmpty() && orig !in newSet) add("incoming handle request #${hreq.id} ($orig)")
+                    if (leaves(orig)) add("incoming handle request #${hreq.id} ($orig)")
                 }
                 // Audit Codex R11-H04 / R12-H04 / Neon R14-M01: prohibit dropping an operator while our public
                 // handle is published, pending publication/removal, OR still unreconciled after restore!
                 bundle.publishedHandleBindings.forEach { hb ->
                     val orig = hb.originOperatorUrl.trim().trimEnd('/').lowercase()
-                    if (orig.isNotEmpty() && orig !in newSet) add("published handle @${hb.handle} ($orig)")
+                    if (leaves(orig)) add("published handle @${hb.handle} ($orig)")
                 }
                 bundle.pendingHandlePublications.forEach { hp ->
                     val orig = hp.originOperatorUrl.trim().trimEnd('/').lowercase()
-                    if (orig.isNotEmpty() && orig !in newSet) add(WAITING_FOR_USERNAME)
+                    if (leaves(orig)) add(WAITING_FOR_USERNAME)
                 }
                 bundle.pendingHandleRemovals.forEach { hr ->
                     val orig = hr.originOperatorUrl.trim().trimEnd('/').lowercase()
-                    if (orig.isNotEmpty() && orig !in newSet) add(WAITING_TO_REMOVE_USERNAME)
+                    if (leaves(orig)) add(WAITING_TO_REMOVE_USERNAME)
                 }
                 if (!bundle.handleDiscoveryReconciled) {
                     val reconciledNorm = bundle.reconciledHandleDiscoveryOrigins
@@ -958,7 +963,7 @@ class AndroidHaydnBetaController(
                         .toSet()
                     bundle.appState.relayUrls.forEach { oldOp ->
                         val orig = oldOp.trim().trimEnd('/').lowercase()
-                        if (orig.isNotEmpty() && orig !in newSet && orig !in reconciledNorm) {
+                        if (leaves(orig) && orig !in reconciledNorm) {
                             add(CHECKING_USERNAME)
                         }
                     }
@@ -1016,6 +1021,13 @@ class AndroidHaydnBetaController(
                         pendingStatementPublicationJson = pendingPubRemaining,
                         reconciledHandleDiscoveryOrigins = retainedReconciled,
                         handleDiscoveryReconciled = nextDiscoveryReconciled,
+                        publishedHandleBindings = bundle.publishedHandleBindings.filterNot { it.originOperatorUrl.trim().trimEnd('/') in gone },
+                        pendingHandlePublications = bundle.pendingHandlePublications.filterNot { it.originOperatorUrl.trim().trimEnd('/') in gone },
+                        pendingHandleRemovals = bundle.pendingHandleRemovals.filterNot { it.originOperatorUrl.trim().trimEnd('/') in gone },
+                        pendingOutgoingHandles = bundle.pendingOutgoingHandles.filterValues { it.originOperatorUrl.trim().trimEnd('/') !in gone },
+                        // The user's own chats leave it too.
+                        serversDownSinceMs = bundle.serversDownSinceMs - cleaned.toSet() +
+                            bundle.appState.relayUrls.map { it.trim().trimEnd('/') }.filter { it !in cleaned }.associateWith { REMOVED_BY_USER },
                         appState = bundle.appState.copy(relayUrls = cleaned, lastError = null),
                     ),
                 ),
@@ -3916,7 +3928,7 @@ class AndroidHaydnBetaController(
         }
         val strictOp = meta.originOperatorUrl.ifEmpty { null }
         if (kind == 0) {
-            relay.exchangeDeliveryBlocking(req, strictOp, meta.secondOperatorUrl.ifEmpty { null })
+            relay.exchangeDeliveryBlocking(req, strictOp, meta.secondOperatorUrl.ifEmpty { null }) { chatsLostByServer += meta.groupIdHex }
         } else {
             // Audit M-05: NEVER reenter CoppiceAccount inside a CoppiceEndpoint transport callback!
             val (tok, base) = ownerSession

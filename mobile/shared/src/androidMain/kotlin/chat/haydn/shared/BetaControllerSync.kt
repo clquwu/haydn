@@ -152,6 +152,7 @@ private suspend fun AndroidHaydnBetaController.beginSync(news: News?): SyncRound
     val relay = relayClient()
     val syncIssues = mutableListOf<String>()
     runCatching { checkRelayHealthInternal() }.onFailure { syncIssues += "checking the server connection" }
+    noteServersThatAreDown()
     // Fast-fail when zero operators are reachable so background sync never holds serializedTx
     // across 8+ sequential dead-relay HTTP timeouts and never freezes user taps!
     if (!bundle.appState.relayConnected) {
@@ -342,7 +343,7 @@ private suspend fun AndroidHaydnBetaController.syncChat(groupId: String, sync: S
         if (groupId in bundle.chatsWithOldName) {
             runCatching { sendNewName(latestMeta) }.onFailure { syncIssues += "sending your new name" }
         }
-        bundle.conversationMeta[groupId]?.takeIf { secondServerIsOff(it) }?.let { settleSecondServer(it) }
+        bundle.conversationMeta[groupId]?.takeIf { serversNeedWork(it) }?.let { settleServers(it) }
         // Both accounts were just checked, so a chat with nothing left to send needs no second check.
         val unsent = hasUnsent(groupId)
         val reconcileRes = runCatching {

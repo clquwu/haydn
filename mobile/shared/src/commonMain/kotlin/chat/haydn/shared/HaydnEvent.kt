@@ -1,15 +1,19 @@
 package chat.haydn.shared
 
+import kotlinx.serialization.EncodeDefault
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.modules.SerializersModule
 
 /**
  * Versioned encrypted application event carried inside Coppice opaque payload bytes.
  * Never carries a trusted author claim — author identity is always resolved from
  * the authenticated Coppice member binding.
  */
+@OptIn(ExperimentalSerializationApi::class)
 @Serializable
 data class HaydnEvent(
     val version: Int = HaydnConstants.EVENT_ENVELOPE_VERSION,
@@ -17,6 +21,11 @@ data class HaydnEvent(
     @SerialName("created_at_ms") val createdAtMs: Long,
     @SerialName("expires_at_ms") val expiresAtMs: Long? = null,
     val kind: EventKind,
+    /**
+     * For a kind that came after the first release: set it when people miss something if their app can't show it.
+     * An app that doesn't know the kind then says so. Without it, the event is skipped quietly.
+     */
+    @EncodeDefault(EncodeDefault.Mode.NEVER) val important: Boolean = false,
 ) {
     fun validate() {
         require(version == HaydnConstants.EVENT_ENVELOPE_VERSION) {
@@ -30,6 +39,7 @@ data class HaydnEvent(
         require(createdAtMs >= 0L) { "created_at_ms must be non-negative" }
         expiresAtMs?.let { require(it >= 0L) { "expires_at_ms must be non-negative" } }
         when (kind) {
+            is EventKind.Unknown -> Unit
             is EventKind.Text -> {
                 val len = kind.body.encodeToByteArray().size
                 require(len in 1..MAX_TEXT_BODY_BYTES) { "text body must be 1..$MAX_TEXT_BODY_BYTES bytes" }
@@ -104,7 +114,9 @@ data class HaydnEvent(
                 kind.displayName == kind.displayName.trim() && kind.displayName.isNotEmpty() &&
                     DisplayNamePolicy.fits(kind.displayName) && kind.displayName.none(DisplayNamePolicy::isInvisibleControl),
             ) { "invalid display name" }
-            is EventKind.ChatServers -> require(kind.servers.size in 1..2 && kind.servers.all { it.length in 8..300 }) { "invalid chat servers" }
+            is EventKind.ChatServers -> require(kind.servers.size in 1..2 && kind.servers.all { it.length in 8..300 } && kind.revision > 0) {
+                "invalid chat servers"
+            }
             is EventKind.GroupSync -> {
                 val hex64 = Regex("^[0-9a-f]{64}$")
                 require(hex64.matches(kind.groupId)) { "group_id must be 64 lowercase hex chars" }
@@ -125,6 +137,7 @@ data class HaydnEvent(
 
     fun encode(): ByteArray {
         validate()
+        require(kind != EventKind.Unknown) { "an event needs a kind" }
         val encoded = EventJson.encodeToString(this).encodeToByteArray()
         return padEventJson(encoded)
     }
@@ -136,9 +149,13 @@ data class HaydnEvent(
         val EVENT_PAD_BUCKETS: IntArray = intArrayOf(512, 2048, 8192, MAX_TRANSPORT_EVENT_BYTES)
 
         private val EventJson = Json {
-            ignoreUnknownKeys = false
+            // Newer apps may say more. Refusing that would make their messages vanish here without a trace.
+            ignoreUnknownKeys = true
             encodeDefaults = true
             explicitNulls = false
+            serializersModule = SerializersModule {
+                polymorphicDefaultDeserializer(EventKind::class) { EventKind.Unknown.serializer() }
+            }
         }
 
         private fun padEventJson(jsonBytes: ByteArray): ByteArray {
@@ -189,7 +206,10 @@ data class HaydnEvent(
             }
             val jsonBytes = unpadEventJson(bytes)
             // Audit R5-L02: strict UTF-8 decoding (reject invalid byte sequences instead of U+FFFD replacement!)
-            val ev = EventJson.decodeFromString<HaydnEvent>(jsonBytes.decodeToString(throwOnInvalidSequence = true))
+            val read = EventJson.decodeFromString<HaydnEvent>(jsonBytes.decodeToString(throwOnInvalidSequence = true))
+            // A later version changes what the fields mean, so nothing but its existence is shown.
+            val ev = if (read.version <= HaydnConstants.EVENT_ENVELOPE_VERSION) read
+            else read.copy(version = HaydnConstants.EVENT_ENVELOPE_VERSION, kind = EventKind.Unknown, important = true)
             ev.validate()
             return ev
         }
@@ -198,6 +218,11 @@ data class HaydnEvent(
 
 @Serializable
 sealed class EventKind {
+    /** From a newer app. Never sent. */
+    @Serializable
+    @SerialName("unknown")
+    data object Unknown : EventKind()
+
     @Serializable
     @SerialName("text")
     data class Text(
@@ -298,10 +323,13 @@ sealed class EventKind {
     @SerialName("profile")
     data class Profile(@SerialName("display_name") val displayName: String) : EventKind()
 
-    /** From the chat's owner: the first server and, if there is one, the second. */
+    /**
+     * From the chat's owner: the first server and, if there is one, the second. Both can change, for example when a
+     * server is gone for good. The highest [revision] counts.
+     */
     @Serializable
     @SerialName("chat_servers")
-    data class ChatServers(val servers: List<String>) : EventKind()
+    data class ChatServers(val servers: List<String>, val revision: Long = 1) : EventKind()
 
     @Serializable
     @SerialName("group_sync")

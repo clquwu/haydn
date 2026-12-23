@@ -28,75 +28,121 @@ internal fun chooseSecondServer(groupIdHex: String, first: String, own: List<Str
     return (list?.othersFirst(clean(first), others) ?: others).firstOrNull()
 }
 
-/** Whether this phone still has to add or remove the second server of a chat. */
-internal fun AndroidHaydnBetaController.secondServerIsOff(meta: ConversationCryptoMeta): Boolean {
+/** A server that didn't answer for this long is given up. Its chats go on without it. */
+private const val GIVE_UP_AFTER_MS = 3 * 24 * 3_600_000L
+internal const val REMOVED_BY_USER = 0L
+
+private class ChatPair(val first: String, val second: String)
+
+/** Remembers since when a server is down, also after a restart of the app. Called once in a full sync. */
+internal fun AndroidHaydnBetaController.noteServersThatAreDown() {
+    val now = PlatformCrypto.nowEpochMillis()
+    val down = (bundle.appState.relayUrls + bundle.chatServers()).map(::clean).distinct()
+        .filter { serverOutages.isDown(OhttpRoutingPolicy.normalizeOrigin(it)) }
+        .associateWith { bundle.serversDownSinceMs[it] ?: now } + bundle.serversDownSinceMs.filterValues { it == REMOVED_BY_USER }
+    if (down != bundle.serversDownSinceMs) commitBundle(bundle.copy(serversDownSinceMs = down))
+}
+
+/** Gone for good, or the user took it off the list. */
+private fun AndroidHaydnBetaController.isGivenUp(server: String): Boolean =
+    bundle.serversDownSinceMs[server]?.let { PlatformCrypto.nowEpochMillis() - it > GIVE_UP_AFTER_MS } == true
+
+/** Where this chat should be. The owner decides, and changes as little as possible. */
+private fun AndroidHaydnBetaController.wantedServers(meta: ConversationCryptoMeta): ChatPair {
+    val (first, second) = clean(meta.originOperatorUrl) to meta.secondOperatorUrl
+    val kept = when {
+        !isGivenUp(first) -> first
+        second.isNotEmpty() && !isGivenUp(second) -> second
+        // Nobody could be told about a new place.
+        else -> first
+    }
+    if (!bundle.appState.keepChatsOnTwoServers) return ChatPair(kept, "")
+    val other = listOf(first, second).firstOrNull { it.isNotEmpty() && it != kept && !isGivenUp(it) }
+    return ChatPair(kept, other ?: secondServerFor(meta, kept).orEmpty())
+}
+
+private fun AndroidHaydnBetaController.secondServerFor(meta: ConversationCryptoMeta, first: String): String? {
+    val refused = refusedSecondServers[meta.groupIdHex].orEmpty()
+    return chooseSecondServer(meta.groupIdHex, first, bundle.appState.relayUrls.filter { clean(it) !in refused && !isGivenUp(clean(it)) }, serverList)
+}
+
+/** Whether this phone, as the chat's owner, still has to add, replace or remove a server. */
+internal fun AndroidHaydnBetaController.serversNeedWork(meta: ConversationCryptoMeta): Boolean {
     if (!meta.isOwner || !meta.enrollmentComplete || !meta.joinerFinalizedAcked || meta.originOperatorUrl.isBlank()) return false
     if (bundle.appState.conversations.any { it.id == meta.groupIdHex && it.isReadOnlyArchive }) return false
     if (PlatformCrypto.nowEpochMillis() < (secondServerRetryAtMs[meta.groupIdHex] ?: 0L)) return false
-    if (!bundle.appState.keepChatsOnTwoServers) return meta.secondOperatorUrl.isNotEmpty()
-    return !meta.secondServerReady && (meta.secondOperatorUrl.isNotEmpty() ||
-        secondServerFor(meta) != null)
+    val wanted = wantedServers(meta)
+    return wanted.first != clean(meta.originOperatorUrl) || wanted.second != meta.secondOperatorUrl ||
+        (wanted.second.isNotEmpty() && (!meta.secondServerReady || meta.groupIdHex in chatsLostByServer))
 }
 
-private fun AndroidHaydnBetaController.secondServerFor(meta: ConversationCryptoMeta): String? {
-    val refused = refusedSecondServers[meta.groupIdHex].orEmpty()
-    return chooseSecondServer(meta.groupIdHex, meta.originOperatorUrl, bundle.appState.relayUrls.filter { clean(it) !in refused }, serverList)
-}
-
-/** Adds or removes the second server. If that fails, the chat goes on with one, and this is tried again later. */
-internal suspend fun AndroidHaydnBetaController.settleSecondServer(meta: ConversationCryptoMeta) {
+/** If that fails, the chat goes on as it is, and this is tried again later. */
+internal suspend fun AndroidHaydnBetaController.settleServers(meta: ConversationCryptoMeta) {
+    val group = meta.groupIdHex
+    val wanted = wantedServers(meta)
     try {
-        if (bundle.appState.keepChatsOnTwoServers) addSecondServer(meta) else removeSecondServer(meta)
-        secondServerRetryAtMs.remove(meta.groupIdHex)
+        if (wanted.second.isEmpty()) keepOnOne(meta, wanted.first) else keepOnTwo(meta, wanted)
+        secondServerRetryAtMs.remove(group)
+        chatsLostByServer.remove(group)
     } catch (e: CancellationException) {
         throw e
     } catch (e: Exception) {
+        val next = wantedServers(bundle.conversationMeta[group] ?: return).second
         val pause = when {
-            bundle.appState.keepChatsOnTwoServers && bundle.conversationMeta[meta.groupIdHex]?.secondOperatorUrl == "" && secondServerFor(meta) != null -> 0L
+            next.isNotEmpty() && next != wanted.second -> 0L
             e is MirrorRefusedException -> TRY_AGAIN_LATER_MS
             else -> TRY_AGAIN_MS
         }
         // After that, all of them get another chance.
-        if (pause > 0L) refusedSecondServers.remove(meta.groupIdHex)
-        secondServerRetryAtMs[meta.groupIdHex] = PlatformCrypto.nowEpochMillis() + pause
+        if (pause > 0L) refusedSecondServers.remove(group)
+        secondServerRetryAtMs[group] = PlatformCrypto.nowEpochMillis() + pause
     }
 }
 
 internal class MirrorRefusedException(code: Int) : IOException("This server doesn't keep chats together with others (HTTP $code)")
 
-private suspend fun AndroidHaydnBetaController.addSecondServer(meta: ConversationCryptoMeta) {
+private suspend fun AndroidHaydnBetaController.keepOnTwo(meta: ConversationCryptoMeta, wanted: ChatPair) {
     val group = meta.groupIdHex
-    val first = clean(meta.originOperatorUrl)
-    // Saved first, so a second try uses the same server and key.
-    val second = meta.secondOperatorUrl.ifEmpty { secondServerFor(meta) ?: return }
-    val key = meta.mirrorKeyHex.ifEmpty { PlatformCrypto.randomBytes(32).toHexLower() }
-    saveSecondServer(group) { it.copy(secondOperatorUrl = second, mirrorKeyHex = key) }
+    val same = wanted.first == clean(meta.originOperatorUrl) && wanted.second == meta.secondOperatorUrl
+    // Saved first, so a second try uses the same key. A new pair gets a new one.
+    val key = meta.mirrorKeyHex.takeIf { same && it.isNotEmpty() } ?: PlatformCrypto.randomBytes(32).toHexLower()
     val members = listOf(meta.peerAccountIdHex)
     try {
-        shareAccountWithChatServer(second)
-        registerOnServer(meta, second)
+        shareAccountWithChatServer(wanted.second)
+        registerOnServer(meta, wanted.second)
         // This one first: the other then finds it ready.
-        setMirror(second, group, peer = first, key = key, members = members)
+        setMirror(wanted.second, group, peer = wanted.first, key = key, members = members)
     } catch (e: IOException) {
         // Perhaps another one of the user's servers takes it.
-        refusedSecondServers.compute(group) { _, before -> before.orEmpty() + second }
-        saveSecondServer(group) { it.copy(secondOperatorUrl = "", mirrorKeyHex = "") }
+        refusedSecondServers.compute(group) { _, before -> before.orEmpty() + wanted.second }
         throw e
     }
-    setMirror(first, group, peer = second, key = key, members = members)
-    tellAboutServers(group, listOf(first, second))
-    saveSecondServer(group) { it.copy(secondServerReady = true) }
+    // After a restore the first server may have forgotten the chat.
+    if (group in chatsLostByServer) registerOnServer(meta, wanted.first)
+    setMirror(wanted.first, group, peer = wanted.second, key = key, members = members)
+    saveServers(group) {
+        it.copy(originOperatorUrl = wanted.first, secondOperatorUrl = wanted.second, mirrorKeyHex = key, serversRevision = it.serversRevision + 1)
+    }
+    tellAboutServers(group, listOf(wanted.first, wanted.second))
+    saveServers(group) { it.copy(secondServerReady = true) }
 }
 
-private suspend fun AndroidHaydnBetaController.removeSecondServer(meta: ConversationCryptoMeta) {
-    tellAboutServers(meta.groupIdHex, listOf(clean(meta.originOperatorUrl)))
-    // Both are asked, also when one of them doesn't answer.
-    listOf(meta.originOperatorUrl, meta.secondOperatorUrl).map { server -> runCatching { setMirror(clean(server), meta.groupIdHex) } }
-        .forEach { it.getOrThrow() }
-    saveSecondServer(meta.groupIdHex) { it.copy(secondOperatorUrl = "", mirrorKeyHex = "", secondServerReady = false) }
+private suspend fun AndroidHaydnBetaController.keepOnOne(meta: ConversationCryptoMeta, server: String) {
+    val group = meta.groupIdHex
+    saveServers(group) {
+        it.copy(originOperatorUrl = server, secondOperatorUrl = "", mirrorKeyHex = "", secondServerReady = false, serversRevision = it.serversRevision + 1)
+    }
+    tellAboutServers(group, listOf(server))
+    // One that doesn't answer keeps its copy until it is cleaned up. It gets nothing new.
+    for (old in listOf(clean(meta.originOperatorUrl), meta.secondOperatorUrl).filter { it.isNotEmpty() }) {
+        try {
+            setMirror(old, group)
+        } catch (_: IOException) {
+        }
+    }
 }
 
-private fun AndroidHaydnBetaController.saveSecondServer(group: String, change: (ConversationCryptoMeta) -> ConversationCryptoMeta) {
+private fun AndroidHaydnBetaController.saveServers(group: String, change: (ConversationCryptoMeta) -> ConversationCryptoMeta) {
     val meta = bundle.conversationMeta[group] ?: return
     commitBundle(bundle.copy(conversationMeta = bundle.conversationMeta + (group to change(meta))))
 }
@@ -106,18 +152,21 @@ private suspend fun AndroidHaydnBetaController.tellAboutServers(group: String, s
     val event = HaydnEvent(
         eventIdHex = PlatformCrypto.randomBytes(16).toHexLower(),
         createdAtMs = PlatformCrypto.nowEpochMillis(),
-        kind = EventKind.ChatServers(servers),
+        kind = EventKind.ChatServers(servers, bundle.conversationMeta.getValue(group).serversRevision),
     )
     enqueueAndTransmitControlEvent(bundle.conversationMeta.getValue(group), event)
 }
 
-/** What the chat's owner said about its servers. Anything else is ignored. */
-internal fun AndroidHaydnBetaController.secondServerFrom(event: EventKind.ChatServers, meta: ConversationCryptoMeta): String? {
-    if (meta.isOwner) return null
-    val servers = event.servers.map { canonicalizeOperatorOriginUrl(it, allowLanHttp = testBuild)?.let(::clean) ?: return null }
-    if (servers.firstOrNull() != clean(meta.originOperatorUrl) || servers.size > 2) return null
-    return servers.getOrNull(1).orEmpty().takeIf { it != servers.first() }
+/** What the chat's owner said about its servers. Anything else, and anything older, changes nothing. */
+internal fun ConversationCryptoMeta.withServersFrom(event: EventKind.ChatServers, testBuild: Boolean): ConversationCryptoMeta {
+    if (isOwner || event.revision <= serversRevision) return this
+    val servers = event.servers.map { canonicalizeOperatorOriginUrl(it, allowLanHttp = testBuild)?.let(::clean) ?: return this }
+    if (servers.size !in 1..2 || servers.distinct().size != servers.size) return this
+    return copy(originOperatorUrl = servers[0], secondOperatorUrl = servers.getOrElse(1) { "" }, serversRevision = event.revision)
 }
+
+internal fun ConversationCryptoMeta.withServersOf(other: ConversationCryptoMeta) =
+    copy(originOperatorUrl = other.originOperatorUrl, secondOperatorUrl = other.secondOperatorUrl, serversRevision = other.serversRevision)
 
 private suspend fun AndroidHaydnBetaController.setMirror(
     server: String, group: String, peer: String? = null, key: String = "", members: List<String> = emptyList(),

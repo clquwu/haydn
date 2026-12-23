@@ -250,6 +250,8 @@ data class PersistedBetaBundle(
     val conversationMeta: Map<String, ConversationCryptoMeta> = emptyMap(),
     /** Chats where the other person hasn't got this account's new display name yet. */
     val chatsWithOldName: Set<String> = emptySet(),
+    /** Servers that haven't answered since then, while others did. */
+    val serversDownSinceMs: Map<String, Long> = emptyMap(),
     val pendingOutgoingInvites: Map<String, PendingOutgoingInvite> = emptyMap(),
     /** The key that identifies each server, by address. See [ServerKeyring]. */
     val serverIdentities: Map<String, String> = emptyMap(),
@@ -409,6 +411,8 @@ data class ConversationCryptoMeta(
     /** Only the owner has these: what the two servers recognise each other by, and whether all is done. */
     val mirrorKeyHex: String = "",
     val secondServerReady: Boolean = false,
+    /** Counts the changes of this chat's servers. */
+    val serversRevision: Long = 0L,
     /** Unlinkable capability-token enrollment mailbox channels & caps (zero account IDs on wire). */
     val toOwnerMailboxChannel: String = "",
     val toOwnerMailboxCap: String = "",

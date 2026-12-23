@@ -846,7 +846,7 @@ internal suspend fun AndroidHaydnBetaController.pollConversationMessages(meta: C
     val nowMs = PlatformCrypto.nowEpochMillis()
 
     var peerName = convo.title
-    var secondServer = liveMeta.secondOperatorUrl
+    var servers = liveMeta
 
     fun addNotice(notice: BetaMessage) {
         mutableMsgs.add(notice)
@@ -1044,7 +1044,8 @@ internal suspend fun AndroidHaydnBetaController.pollConversationMessages(meta: C
                 val current = timerChange?.second ?: convo.disappearingSetAtMs
                 if (safeTs >= current) timerChange = k.seconds to safeTs
             }
-            is EventKind.ChatServers -> secondServerFrom(k, meta)?.let { secondServer = it }
+            is EventKind.Unknown -> if (decoded.important) addNotice(updateNeededNotice(decoded.eventIdHex, peerName, safeTs))
+            is EventKind.ChatServers -> servers = servers.withServersFrom(k, testBuild)
             is EventKind.Profile -> if (k.displayName != peerName) {
                 if (!convo.groupOnly) mutableMsgs.add(newNameNotice(decoded.eventIdHex, peerName, k.displayName, safeTs))
                 peerName = k.displayName
@@ -1092,7 +1093,7 @@ internal suspend fun AndroidHaydnBetaController.pollConversationMessages(meta: C
     }
     commitBundle(
         bundle.copy(
-            conversationMeta = bundle.conversationMeta + (meta.groupIdHex to finalUpdatedMeta.copy(secondOperatorUrl = secondServer)),
+            conversationMeta = bundle.conversationMeta + (meta.groupIdHex to finalUpdatedMeta.withServersOf(servers)),
             reactionIndex = updatedReactionIndex,
             expiringRows = if (newExpiringRows.isEmpty()) bundle.expiringRows
             else bundle.expiringRows + (convo.id to bundle.expiringRows[convo.id].orEmpty() + newExpiringRows),

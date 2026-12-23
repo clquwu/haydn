@@ -32,3 +32,52 @@ class TwoServersTest {
         assertFailsWith<IllegalArgumentException> { event("https://a.example", "https://b.example", "https://c.example").encode() }
     }
 }
+
+class ChatServersEventTest {
+    private val joiner = ConversationCryptoMeta(
+        groupIdHex = "g", isOwner = false, ownerContactHex = "", ownerPublicKeyHex = "", peerAccountIdHex = "p", originOperatorUrl = "https://a.example",
+    )
+    private fun tell(meta: ConversationCryptoMeta, revision: Long, vararg servers: String) =
+        meta.withServersFrom(EventKind.ChatServers(servers.toList(), revision), testBuild = false).let { it.originOperatorUrl to it.secondOperatorUrl }
+
+    @Test
+    fun aChatCanMoveAndAnOldMessageDoesNotMoveItBack() {
+        assertEquals("https://a.example" to "https://b.example", tell(joiner, 1, "https://a.example", "https://b.example"))
+        val moved = joiner.withServersFrom(EventKind.ChatServers(listOf("https://b.example", "https://c.example"), 2), false)
+        assertEquals("https://b.example" to "https://c.example", moved.originOperatorUrl to moved.secondOperatorUrl)
+        for (old in 1L..2L) assertEquals("https://b.example" to "https://c.example", tell(moved, old, "https://a.example"))
+        assertEquals("https://b.example" to "", tell(moved, 3, "https://b.example"))
+    }
+
+    @Test
+    fun onlyTheOwnerDecidesAndOnlyRealAddressesCount() {
+        val before = "https://a.example" to ""
+        assertEquals(before, tell(joiner.copy(isOwner = true), 1, "https://b.example"))
+        assertEquals(before, tell(joiner, 1, "https://b.example", "http://192.168.1.4:80"))
+        assertEquals(before, tell(joiner, 1, "https://b.example", "https://b.example/"))
+    }
+}
+
+class NewerAppTest {
+    private fun read(json: String) = HaydnEvent.decode(json.encodeToByteArray())
+    private val head = """"event_id":"${"c".repeat(32)}","created_at_ms":5"""
+
+    @Test
+    fun aFieldThatCameLaterDoesNotHideTheMessage() {
+        val event = read("""{"version":1,$head,"mood":"fine","kind":{"type":"text","body":"Hello","font":"serif"}}""")
+        assertEquals(EventKind.Text("Hello"), event.kind)
+    }
+
+    @Test
+    fun aKindThatCameLaterIsNamedOnlyWhenItMatters() {
+        val quiet = read("""{"version":1,$head,"kind":{"type":"typing"}}""")
+        assertEquals(EventKind.Unknown to false, quiet.kind to quiet.important)
+        val poll = read("""{"version":1,$head,"important":true,"kind":{"type":"poll","question":"Pizza?"}}""")
+        assertEquals(EventKind.Unknown to true, poll.kind to poll.important)
+        val later = read("""{"version":2,$head,"kind":{"type":"text","body":{"new":"shape"}}}""".replace("""{"new":"shape"}""", "\"x\""))
+        assertEquals(EventKind.Unknown to true, later.kind to later.important)
+        assertFailsWith<IllegalArgumentException> { quiet.encode() }
+        // Older apps would refuse a field they don't know, so it is only there when it is needed.
+        assertEquals(false, "important" in HaydnEvent(eventIdHex = "d".repeat(32), createdAtMs = 1, kind = EventKind.Text("x")).encode().decodeToString())
+    }
+}

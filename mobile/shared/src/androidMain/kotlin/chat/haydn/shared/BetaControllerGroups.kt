@@ -317,6 +317,9 @@ internal suspend fun AndroidHaydnBetaController.handleIncomingGroupSync(
                     )
                     addIncomingMessage(gid, msg)
                 }
+                is EventKind.Unknown -> if (innerEvent.important && groupConvo.messages.none { it.eventIdHex == innerEvent.eventIdHex }) {
+                    addIncomingMessage(gid, updateNeededNotice(innerEvent.eventIdHex, senderLabel, safeTs))
+                }
                 is EventKind.DisappearingTimer -> {
                     if (groupConvo.messages.any { it.eventIdHex == innerEvent.eventIdHex }) return
                     val notice = timerNotice(innerEvent.eventIdHex, senderLabel, k.seconds, safeTs)

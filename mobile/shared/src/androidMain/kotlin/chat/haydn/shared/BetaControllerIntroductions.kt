@@ -419,6 +419,10 @@ internal data class ParsedInviteLink(
     val creatorDisplayName: String? = null,
 )
 
+/** Newer apps may add parts to a link. One that starts with "!" changes what the link means, so it can't be skipped. */
+private fun skipUnknownPart(name: String) =
+    require(!name.startsWith("!")) { "This link needs a newer version of Haydn." }
+
 internal fun AndroidHaydnBetaController.parseInviteLinkPins(
     input: String,
     requirePins: Boolean = true,
@@ -452,7 +456,7 @@ internal fun AndroidHaydnBetaController.parseInviteLinkPins(
                     require(creatorDisplayName == null) { "Duplicate creator display name in invite link." }
                     creatorDisplayName = SealedIntroCrypto.decodeFragmentName(rawVal)
                 }
-                else -> error("Unexpected parameter in invite link fragment.")
+                else -> skipUnknownPart(k)
             }
         }
         raw.substringBefore('#')
@@ -479,7 +483,7 @@ internal fun AndroidHaydnBetaController.parseInviteLinkPins(
                                 throw IllegalArgumentException("Malformed relay origin in invite link.")
                             }
                         }
-                        else -> error("Unexpected query parameter in invite link.")
+                        else -> skipUnknownPart(kv[0])
                     }
                 }
             }
