@@ -38,7 +38,7 @@ class HttpRelayClient(
 ) : HaydnRelayApi {
 
     private val json = Json { ignoreUnknownKeys = true }
-    /** Servers that were restored from a backup and wait for an account's newer record, as `server|account`. */
+    /** Servers that miss an account's record, for example since they were restored from a backup, as `server|account`. */
     private val waitingForRecord: MutableSet<String> = ConcurrentHashMap.newKeySet()
 
     fun isWaitingForRecord(accountIdHex: String): Boolean = operatorUrls.any { "$it|$accountIdHex" in waitingForRecord }
@@ -580,7 +580,9 @@ class HttpRelayClient(
         if (requireAllOperators && bestJson != null && bestRev > 0L) {
             val donorBase = operators.firstOrNull { (perOperatorRev[it] ?: 0L) == bestRev }
             for ((base, opRev) in perOperatorRev.toMap()) {
-                if (opRev < bestRev) {
+                // Not one of this person's servers. It shouldn't even learn that we know them.
+                if (opRev == 0L) waitingForRecord += "$base|$accountIdHex"
+                else if (opRev < bestRev) {
                     val repaired = runCatching {
                         if (opRev + 1L == bestRev) {
                             postBytes(
@@ -677,6 +679,7 @@ class HttpRelayClient(
             }
             var highestObservedRev = 0L
             var highestObservedDigest = ""
+            var strangers = emptyList<String>()
             val mustCheckHeads = requireAllOperators || expectedMinRevision > 0L
             val allowLaggingForRepair = requireAllOperators && operators.size >= 2
             if (mustCheckHeads) {
@@ -739,6 +742,12 @@ class HttpRelayClient(
                 }
                 // The others didn't answer, and there are enough without them.
                 if (requireAllOperators) operators = operators.filter { it in opHeadRev }
+                // Somebody else's account isn't on all of our servers. Those shouldn't even learn that we know them.
+                if (highestObservedRev > 0L) {
+                    strangers = operators.filter { opHeadRev[it] == 0L }
+                    strangers.forEach { waitingForRecord += "$it|$accountIdHex" }
+                    operators = operators - strangers.toSet()
+                }
                 // Benchmark optimization (zero security tradeoff):
                 // When EVERY configured operator returned 200 on `/latest` at `expectedMinRevision` with the
                 // exact expected verified digest (zero lagging operators, zero newer revisions) and the caller
@@ -863,7 +872,7 @@ class HttpRelayClient(
                     lastErr = t
                 }
             }
-            if (healthyOperators == 0 || (requireAllOperators && !enoughAnswers(healthyOperators, allowOutage))) {
+            if (healthyOperators == 0 || (requireAllOperators && !enoughAnswers(healthyOperators + strangers.size, allowOutage))) {
                 throw (lastErr ?: IOException("Anchor quorum failed ($failedOperators/${operators.size} operators unreachable)"))
             }
             // Audit R4-H02 / R5-H08 / R8-H07: verify EVERY operator reaches exact (targetMaxRev, targetMaxDigest),

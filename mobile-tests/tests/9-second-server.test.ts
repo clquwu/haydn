@@ -36,6 +36,10 @@ test('a new chat is soon on both servers', async ({ phones: { alice, bob } }) =>
   await send(bob, 'Both are up');
   await expect(text(alice, 'Both are up')).toBeVisible();
   await expect.poll(kept, { timeout: 60_000 }).toBe('1 1');
+  // Bob hears about the second server inside the chat. Whatever comes after that shows that he knows.
+  await new Promise((done) => setTimeout(done, 3_000));
+  await send(alice, 'Now on two');
+  await expect(text(bob, 'Now on two')).toBeVisible();
 });
 
 for (const [name, port, other] of [['first', ONE, TWO], ['second', TWO, ONE]] as const) {
