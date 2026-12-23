@@ -260,6 +260,7 @@ internal fun AndroidHaydnBetaController.retireAndAcknowledgeIntroductionSlot(slo
 internal suspend fun AndroidHaydnBetaController.ensureIntroductionPeerCheckpointUpToDate(
     peerAccountIdHex: String,
     latestPeerStmtJson: String,
+    relay: HttpRelayClient,
 ) {
     val myStmtJson = requireNotNull(bundle.myLatestStatementJson) { "Missing own statement" }
     val latestInfo = verifyStatementJsonAndMeta(peerAccountIdHex, latestPeerStmtJson, previousJson = null)
@@ -282,12 +283,12 @@ internal suspend fun AndroidHaydnBetaController.ensureIntroductionPeerCheckpoint
         if (res.isNull("pin")) 0L else res.optJSONObject("pin")?.optLong("revision", 0L) ?: 0L
     }
     if (pinnedRev == 0L || pinnedRev >= latestInfo.revision) return
-    val relay = relayClient()
     val chain = relay.fetchAccountStatementsFromChecked(
         accountIdHex = peerAccountIdHex,
         fromRevision = pinnedRev + 1L,
         verifier = statementVerifier(),
         requireAllOperators = (relay.operatorUrls.size >= 2),
+        allowOutage = true,
         expectedMinRevision = latestInfo.revision,
         expectedDigestAtMinRev = latestInfo.digestHex,
     ).getOrThrow()
@@ -418,7 +419,11 @@ internal data class ParsedInviteLink(
     val creatorDisplayName: String? = null,
 )
 
-internal fun AndroidHaydnBetaController.parseInviteLinkPins(input: String, requirePins: Boolean = true): ParsedInviteLink {
+internal fun AndroidHaydnBetaController.parseInviteLinkPins(
+    input: String,
+    requirePins: Boolean = true,
+    allowServer: String? = null,
+): ParsedInviteLink {
     val raw = input.trim()
     var accountPin: String? = null
     var offerSha256Pin: String? = null
@@ -496,13 +501,18 @@ internal fun AndroidHaydnBetaController.parseInviteLinkPins(input: String, requi
         val port = u.port
         val defaultPort = if (scheme == "https") 443 else 80
         val candidate = if (port > 0 && port != defaultPort) "$scheme://$host:$port" else "$scheme://$host"
-        bundle.appState.relayUrls
+        (bundle.appState.relayUrls + bundle.chatServers())
             .firstOrNull { it.trim().trimEnd('/').equals(candidate, ignoreCase = true) }
             ?.trim()
             ?.trimEnd('/')
-            ?: throw IllegalArgumentException(
-                "Invite link relay ($candidate) is not in your configured relay operators.",
-            )
+            ?: run {
+                val server = requireNotNull(canonicalizeOperatorOriginUrl(candidate, allowLanHttp = isDebuggableBuild())) {
+                    "The server in this invite link can't be used."
+                }
+                // Contacting it shows it an IP address, so the user decides first.
+                if (server != allowServer) throw OtherServerException(server)
+                server
+            }
     } else null
     val token = beforeQuery.substringAfterLast('/').lowercase()
     require(Regex("^[0-9a-f]{32}$").matches(token)) {

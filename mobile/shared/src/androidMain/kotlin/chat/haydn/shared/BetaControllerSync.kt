@@ -32,12 +32,14 @@ import java.io.IOException
 import java.text.SimpleDateFormat
 import java.util.Date
 
-/** What the start of a full sync found out, for the turns after it. */
-private class FullSync(
+/** What the start of a sync found out, for the turns after it. */
+private class SyncRound(
     val accountIdHex: String,
     val issues: MutableList<String>,
     val ownFresh: Boolean,
     val peerFresh: Map<String, Boolean>,
+    /** The chats to look at, or null for all of them and the account itself. */
+    val only: List<String>? = null,
 )
 
 /**
@@ -48,19 +50,28 @@ private class FullSync(
  * instructions, and never compiles one half that size.
  */
 internal suspend fun AndroidHaydnBetaController.syncNowInternal(): Result<Unit> = syncMutex.withLock {
-    val sync = serializedTx { runCatching { beginSync() } }.getOrElse { return@withLock Result.failure(it) }
+    val news = askWhatChanged()
+    val sync = serializedTx { runCatching { beginSync(news) } }.getOrElse { return@withLock Result.failure(it) }
         ?: return@withLock Result.success(Unit)
-    for (groupId in serializedTx { bundle.conversationMeta.keys.toList() }) {
-        serializedTx { if (bundle.appState.meAccountIdHex == sync.accountIdHex) syncChat(groupId, sync) }
+    for (groupId in sync.only ?: serializedTx { bundle.conversationMeta.keys.toList() }) {
+        serializedTx {
+            if (bundle.appState.meAccountIdHex == sync.accountIdHex) {
+                val finished = syncChat(groupId, sync)
+                news?.chats?.get(groupId)?.let { mark -> changeMemory.watch.looked(groupId, mark, finished) }
+            }
+        }
     }
     for (step in finishingSteps) {
         serializedTx { if (bundle.appState.meAccountIdHex == sync.accountIdHex) runCatching { step(sync) } }
     }
-    serializedTx { runCatching { if (bundle.appState.meAccountIdHex == sync.accountIdHex) reportSync(sync) } }
+    serializedTx {
+        if (sync.only == null) news?.account?.forEach { (name, mark) -> changeMemory.watch.looked(name, mark, sync.issues.isEmpty()) }
+        runCatching { if (bundle.appState.meAccountIdHex == sync.accountIdHex) reportSync(sync) }
+    }
 }
 
 /** Everything about the account itself. Null when that was all there was to do. */
-private suspend fun AndroidHaydnBetaController.beginSync(): FullSync? {
+private suspend fun AndroidHaydnBetaController.beginSync(news: News?): SyncRound? {
     // A save was cut off, for example by locking the phone. Only the disk knows whether it went through.
     if (stateStore.needsReload) {
         bundle = syncHandleDiscoveryFields(reopenExistingAccountStatus(stateStore.load()))
@@ -78,7 +89,16 @@ private suspend fun AndroidHaydnBetaController.beginSync(): FullSync? {
     runCatching { purgeExpiredMessagesLocked(PlatformCrypto.nowEpochMillis()) }
     serveLinkedBrowsersLocked()
 
-    // Active-chat fast-path: while the user is inside an enrolled, healthy chat with no pending
+    val chats = news?.let { chatsWithNews(it) }
+    if (chats != null) {
+        if (chats.isEmpty()) {
+            showSynced(syncedLabel())
+            return null
+        }
+        return beginShortSync(chats)
+    }
+
+    // For servers that can't say what changed. Active-chat fast-path: while the user is inside an enrolled, healthy chat with no pending
     // account/invite/username housekeeping, poll ONLY the active conversation (with strict
     // self + peer statement freshness checks preserved!) and run full multi-endpoint housekeeping
     // every 6s so 1.5s active-thread polling never stalls Send taps behind txMutex.
@@ -86,21 +106,12 @@ private suspend fun AndroidHaydnBetaController.beginSync(): FullSync? {
     val fgId = foregroundThreadConversationId
     val fgMeta = fgId?.let { bundle.conversationMeta[it] }
     val hasPendingHousekeeping =
-        !bundle.pendingStatementPublicationJson.isNullOrBlank() ||
-        bundle.pendingHandlePublications.isNotEmpty() ||
-        bundle.pendingHandleRemovals.isNotEmpty() ||
+        hasUnfinishedRequests(nowTickMs) ||
         bundle.pendingOutgoingInvites.values.any { !it.groupOnly } ||
         bundle.heldInviteRequests.values.any { !it.groupOnly } ||
-        bundle.pendingOutgoingHandles.isNotEmpty() ||
-        bundle.pendingOwnerDecisions.isNotEmpty() ||
-        // An unused invite holds its slot for days. Until then there is nothing to do.
-        bundle.pendingSlotRetirements.any {
-            !it.receiptHex.isNullOrEmpty() ||
-                if (it.sdkOfferExpiresSecs > 0L) nowTickMs / 1000L >= it.sdkOfferExpiresSecs else nowTickMs >= it.expiresAtMs
-        } ||
-        bundle.pendingGroupRegistrations.isNotEmpty() ||
-        !bundle.handleDiscoveryReconciled
+        bundle.pendingOutgoingHandles.isNotEmpty()
     val canUseActiveThreadFastPath =
+        news == null &&
         fgId != null &&
         fgMeta != null &&
         fgMeta.enrollmentComplete &&
@@ -197,7 +208,12 @@ private suspend fun AndroidHaydnBetaController.beginSync(): FullSync? {
     }
 
     // 3. Refresh local + peer AccountStatements strictly BEFORE any enrollment/reconcile/poll (Audit R2-C02, H-01, R3-H02)
-    val ownFreshOk = runCatching { refreshOwnStatementsStrict() }
+    var ownFresh = runCatching { refreshOwnStatementsStrict() }
+    if (ownFresh.isFailure || relay.isWaitingForRecord(app.meAccountIdHex)) {
+        runCatching { sendOwnRecordAgain() }
+        ownFresh = runCatching { refreshOwnStatementsStrict() }
+    }
+    val ownFreshOk = ownFresh
         .onFailure { syncIssues += "checking your account for changes" }
         .isSuccess
     val peerFreshOk = mutableMapOf<String, Boolean>()
@@ -267,19 +283,47 @@ private suspend fun AndroidHaydnBetaController.beginSync(): FullSync? {
             ),
         )
     }
-    return FullSync(app.meAccountIdHex, syncIssues, ownFreshOk, peerFreshOk)
+    return SyncRound(app.meAccountIdHex, syncIssues, ownFreshOk, peerFreshOk)
 }
+
+/** Only for [chats]. As before every look at a chat, both accounts are checked first. */
+private suspend fun AndroidHaydnBetaController.beginShortSync(chats: List<String>): SyncRound {
+    val issues = mutableListOf<String>()
+    val ownFresh = runCatching { refreshOwnStatementsStrict() }.onFailure { issues += "checking your account for changes" }.isSuccess
+    val peerFresh = chats.mapNotNull { bundle.conversationMeta[it]?.peerAccountIdHex }.distinct().associateWith { peer ->
+        runCatching { refreshPeerStatementsStrict(peer) }.onFailure { issues += "checking your contacts’ accounts for changes" }.isSuccess
+    }
+    return SyncRound(bundle.appState.meAccountIdHex, issues, ownFresh, peerFresh, only = chats)
+}
+
+/** Something this phone started and has to finish. */
+internal fun AndroidHaydnBetaController.hasUnfinishedRequests(nowMs: Long): Boolean =
+    !bundle.pendingStatementPublicationJson.isNullOrBlank() ||
+        bundle.pendingHandlePublications.isNotEmpty() ||
+        bundle.pendingHandleRemovals.isNotEmpty() ||
+        bundle.pendingOwnerDecisions.isNotEmpty() ||
+        // An unused invite holds its slot for days. Until then there is nothing to do.
+        bundle.pendingSlotRetirements.any {
+            !it.receiptHex.isNullOrEmpty() ||
+                if (it.sdkOfferExpiresSecs > 0L) nowMs / 1000L >= it.sdkOfferExpiresSecs else nowMs >= it.expiresAtMs
+        } ||
+        bundle.pendingGroupRegistrations.isNotEmpty() ||
+        !bundle.handleDiscoveryReconciled
 
 /**
  * 5. Advance enrollment, reconcile encrypted outbox drafts (H-03), and poll messages of one chat, STRICTLY ONLY when
  * statement freshness succeeded for BOTH self & peer AND the conversation is unfenced (Audit R4-H01 / R5-M13)!
+ * True when nothing is left to do until something changes.
  */
-private suspend fun AndroidHaydnBetaController.syncChat(groupId: String, sync: FullSync) {
+private suspend fun AndroidHaydnBetaController.syncChat(groupId: String, sync: SyncRound): Boolean {
     val syncIssues = sync.issues
     // Gone when the chat was deleted since the sync began.
-    val liveMeta = bundle.conversationMeta[groupId] ?: return
+    val liveMeta = bundle.conversationMeta[groupId] ?: return true
     val statementsFresh = sync.ownFresh && sync.peerFresh[liveMeta.peerAccountIdHex] == true
-    if (!statementsFresh || isConversationFenced(groupId)) return
+    if (!statementsFresh) return false
+    if (isConversationFenced(groupId)) return true
+    val issuesBefore = syncIssues.size
+    var finished = false
 
     if (liveMeta.isOwner) {
         runCatching { serviceOwnerPendingRpcsAndEnrollment(liveMeta) }
@@ -293,10 +337,13 @@ private suspend fun AndroidHaydnBetaController.syncChat(groupId: String, sync: F
         runCatching { advanceJoinerEnrollment(liveMeta) }
             .onFailure { syncIssues += "setting up a chat you joined" }
     }
-    val latestMeta = bundle.conversationMeta[groupId] ?: return
+    val latestMeta = bundle.conversationMeta[groupId] ?: return true
     if (latestMeta.enrollmentComplete && !isConversationFenced(groupId)) {
+        if (groupId in bundle.chatsWithOldName) {
+            runCatching { sendNewName(latestMeta) }.onFailure { syncIssues += "sending your new name" }
+        }
         // Both accounts were just checked, so a chat with nothing left to send needs no second check.
-        val unsent = bundle.outboxDrafts[groupId].orEmpty().any { it.status != "uploaded" && it.status != "abandoned" }
+        val unsent = hasUnsent(groupId)
         val reconcileRes = runCatching {
             if (unsent) reconcileOutboxDrafts(latestMeta) else { retireResolvedPrefixIfNeeded(groupId, forceIfAny = false); true }
         }
@@ -307,13 +354,17 @@ private suspend fun AndroidHaydnBetaController.syncChat(groupId: String, sync: F
         val afterReconcile = bundle.conversationMeta[groupId] ?: latestMeta
         // Audit R4-H01 / R5-H09: NEVER invoke pollConversationMessages if reconcileOutboxDrafts failed or tripped fence!
         if (reconcileOk && !isConversationFenced(groupId)) {
-            runCatching { pollConversationMessages(afterReconcile) }
+            runCatching { finished = pollConversationMessages(afterReconcile) }
                 .onFailure { syncIssues += "checking for new messages" }
         }
     }
+    val settled = bundle.conversationMeta[groupId]?.let {
+        it.pendingFinalizedAckJson.isEmpty() && (it.isOwner || it.messageCursor > 0L)
+    } ?: true
+    return finished && settled && syncIssues.size == issuesBefore
 }
 
-private val finishingSteps: List<suspend AndroidHaydnBetaController.(FullSync) -> Unit> = listOf(
+private val finishingSteps: List<suspend AndroidHaydnBetaController.(SyncRound) -> Unit> = listOf(
     { sync ->
         // Audit Neon R9-M02 / Codex R9-M01: sweep cross-chat resolved prefixes whenever global active outbox
         // bytes exceed half the 4 MiB ceiling so sub-threshold chats can NEVER deadlock global admission!
@@ -339,23 +390,29 @@ private val finishingSteps: List<suspend AndroidHaydnBetaController.(FullSync) -
     { if (bundle.appState.activeDeviceLinkSession != null) pollDeviceLinkSessionLocked() },
 )
 
-private fun AndroidHaydnBetaController.reportSync(sync: FullSync) {
+private fun AndroidHaydnBetaController.syncedLabel() = "Synced · ${formatTime(PlatformCrypto.nowEpochMillis())}"
+
+/** Only the time changed, which is not worth writing everything. The next save includes it. */
+private fun AndroidHaydnBetaController.showSynced(label: String) {
+    if (label == bundle.appState.lastSyncLabel) return
+    bundle = bundle.copy(appState = bundle.appState.copy(lastSyncLabel = label))
+    publishUiState(bundle)
+}
+
+private fun AndroidHaydnBetaController.reportSync(sync: SyncRound) {
     val uniqueIssues = sync.issues.distinct()
     val syncLabel = if (uniqueIssues.isEmpty()) {
-        "Synced · ${formatTime(PlatformCrypto.nowEpochMillis())}"
+        syncedLabel()
     } else {
         "Sync incomplete · ${uniqueIssues.first()}"
     }
     val syncErr = if (uniqueIssues.isEmpty()) null else "Sync issues: ${uniqueIssues.joinToString(", ")}"
-    val next = bundle.copy(appState = bundle.appState.copy(lastSyncLabel = syncLabel, lastError = syncErr))
     if (syncErr != bundle.appState.lastError) {
-        commitBundle(next)
-    } else if (syncLabel != bundle.appState.lastSyncLabel) {
-        // Only the time changed, which is not worth writing everything. The next save includes it.
-        bundle = next
-        publishUiState(next)
+        commitBundle(bundle.copy(appState = bundle.appState.copy(lastSyncLabel = syncLabel, lastError = syncErr)))
+    } else {
+        showSynced(syncLabel)
     }
-    lastFullHousekeepingAtMs = PlatformCrypto.nowEpochMillis()
+    if (sync.only == null) lastFullHousekeepingAtMs = PlatformCrypto.nowEpochMillis()
     if (syncErr != null) error(syncErr)
 }
 
@@ -431,6 +488,8 @@ private suspend fun AndroidHaydnBetaController.publishAccountChanges(
             syncIssues += "confirming your account"
         }
     }
+
+    if (!updateChatServers()) syncIssues += "updating the server of a chat"
 
     // 0c. Reconcile ambiguous pre-PUT public handle publications & retry pending removals (Audit Codex R11-H04 / R12-H04)
     if (bundle.pendingHandlePublications.isNotEmpty()) {
@@ -638,7 +697,8 @@ private suspend fun AndroidHaydnBetaController.checkInviteRequests(
     // Preserve cached per-origin invite requests whenever an operator fails during a partial refresh!
     val inviteFetchRes = runCatching {
         val target = "/v1/invites/inbox/${app.meAccountIdHex}"
-        relay.listInviteRequestsChecked(app.meAccountIdHex, proofSigner("GET", target))
+        val inviteServers = bundle.publishedInviteOffers.values.map { it.originOperatorUrl }.toSet()
+        relay.listInviteRequestsChecked(app.meAccountIdHex, proofSigner("GET", target), chatServerUrls = inviteServers)
     }.onFailure { syncIssues += "checking invites" }.getOrNull()
     val inviteSucceededOrigins = inviteFetchRes?.succeededOrigins.orEmpty()
     val inviteFailedOrigins = if (inviteFetchRes != null) {
@@ -687,11 +747,13 @@ private suspend fun AndroidHaydnBetaController.checkInviteRequests(
             continue
         }
         val opened = runCatching {
+            val senderRelay = relayClientForChat(req.originOperatorUrl)
             val senderStmt = when (
-                val r = relay.fetchLatestAccountStatementChecked(
+                val r = senderRelay.fetchLatestAccountStatementChecked(
                     req.joinerAccount,
                     statementVerifier(),
-                    requireAllOperators = (relay.operatorUrls.size >= 2),
+                    requireAllOperators = (senderRelay.operatorUrls.size >= 2),
+                    allowOutage = true,
                 )
             ) {
                 is StatementFetchResult.Found -> {
@@ -703,7 +765,7 @@ private suspend fun AndroidHaydnBetaController.checkInviteRequests(
             // Audit R7-M05 / Codex R9-M05: advance IntroductionInbox peer checkpoint before opening sealed envelope,
             // AND if a prior crash happened AFTER SDK `receive` committed and BEFORE Android persisted
             // `verifiedIntroductions`, recover the opened introduction via `pending(slot, receipt)`!
-            ensureIntroductionPeerCheckpointUpToDate(req.joinerAccount, senderStmt)
+            ensureIntroductionPeerCheckpointUpToDate(req.joinerAccount, senderStmt, senderRelay)
             val liveSlot = activeSlotStates?.get(offerMeta.slot)
             if (liveSlot != null &&
                 liveSlot.offerIdHex == offerMeta.offerIdHex &&
@@ -794,6 +856,7 @@ private suspend fun AndroidHaydnBetaController.checkHandleRequests(
                         hreq.senderAccount,
                         statementVerifier(),
                         requireAllOperators = (relay.operatorUrls.size >= 2),
+                        allowOutage = true,
                     )
                 ) {
                     is StatementFetchResult.Found -> {

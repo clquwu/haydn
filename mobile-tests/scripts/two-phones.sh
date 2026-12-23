@@ -36,6 +36,11 @@ stop_pid() { # name
     local file="$run/$1.pid"
     [ -f "$file" ] || return 0
     local pid; pid="$(cat "$file")"
+    # After a restart of the computer, the number can belong to another program.
+    case "$(ps -p "$pid" -o command= 2>/dev/null)" in
+        *haydn*|*turnserver*) ;;
+        *) rm -f "$file"; return 0 ;;
+    esac
     if kill "$pid" 2>/dev/null; then
         for _ in $(seq 1 50); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
     fi

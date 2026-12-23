@@ -1,0 +1,22 @@
+# Copy this file to a place outside the repository, and fill it in. It holds no secrets itself.
+
+# `yubikey` once key-to-yubikey.sh in haydn-nodes/services/haydn-node/release has put the key on one, or a file made with
+# make-key.sh from there. Keep the file off every server.
+RELEASE_KEY=yubikey
+
+# Android's signing key, a file locked with a password. If it is lost, nobody can update any more. Make it with
+# make-android-key.sh and copy it with copy-keys.sh, both from the same place.
+KEYSTORE=$HOME/haydn-keys/haydn.p12
+KEY_ALIAS=haydn
+
+# Where finished releases are kept on this computer.
+OUT=$HOME/haydn-releases
+
+# Haydn servers with our releases. The app asks the user's own servers first, then these.
+SERVERS=https://fi-relay.haydn.example,https://at-relay.haydn.example,https://pl-relay.haydn.example
+
+# SERVER:FOLDER for ssh. Leave it out to copy the files yourself.
+# PUBLISH_TO="fi:haydn/releases at:haydn/releases pl:haydn/releases"
+
+# Apps older than this number are told that they need to update.
+# MIN_VERSION_CODE=1

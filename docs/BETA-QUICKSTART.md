@@ -22,9 +22,9 @@ cargo run --release -p haydn-relay -- --listen 127.0.0.1:8787 --public-origin 12
 ```
 Configure the app's Relay URL as `http://127.0.0.1:8787` (debug builds allow cleartext HTTP strictly to `10.0.2.2`, `127.0.0.1`, and `localhost`; release builds require `https://`).
 
-- **Physical Phone over LAN / Production HTTPS:**
-Deploy behind Caddy/TLS (`haydn-node`) with `--public-origin op1.haydn.example`, and configure the app's Relay URL as `https://op1.haydn.example` (plus a second independent operator `https://op2.haydn.example` for multi-operator failover).
-> **Multi-Operator Beta Availability Note:** When `>= 2` operators are configured, strict `AccountStatement` verification requires agreement across all configured operators (to prevent split-view revocation withholding), and each chat's Coppice delivery mailbox is pinned to its origin operator. Taking an entire operator offline pauses account-statement refreshes and chats originated on that operator; disabling only one subsystem (`HAYDN_SVC_SIA=0` or `HAYDN_SVC_TURN=0`) allows TURN credential issuance and new encrypted media uploads to fail over automatically. Small encrypted blobs (`<= 512 KiB` ciphertext) use best-effort mirroring across healthy operators (an upload can still succeed with 1 stored copy if the other operator is unavailable), while large encrypted blobs (`> 512 KiB` ciphertext) are stored as a single encrypted copy on one healthy operator.
+- **A real server (HTTPS):**
+Set one up as described in `services/haydn-node/README.md` in the `haydn-nodes` repository, and use its address (`https://relay.example.org`) as the app's Relay URL.
+> **With several servers:** each chat stays on the server where it was started. If that server stops, its chats wait until it is back, and the ones on other servers go on. With two or more public servers every request is passed on by another one, so use three: with exactly two, each is only reached through the other.
 
 Optional second local operator (adjust `--public-origin` to match emulator `10.0.2.2:8788` or USB `127.0.0.1:8788`):
 ```powershell
@@ -37,7 +37,7 @@ cargo run --release -p haydn-relay -- --listen 127.0.0.1:8788 --public-origin 10
 pwsh -NoProfile -ExecutionPolicy Bypass -File core\scripts\build_android_coppice.ps1
 ```
 
-Outputs `libcoppice_mobile.so` + `libcoppice_mobile_jni.so` (16 KiB ELF aligned, API 28+) for `arm64-v8a` and `x86_64`.
+Outputs `libcoppice_mobile.so` + `libcoppice_mobile_jni.so` (16 KiB ELF aligned, API 28+) for `arm64-v8a` and `x86_64`. The app only ships `arm64-v8a`.
 
 ## 3. Build & Install the Android Beta APK (JDK 21)
 

@@ -4,8 +4,12 @@ package chat.haydn.shared
 object DisplayNamePolicy {
     fun fits(value: String): Boolean = value.encodeToByteArray().size <= 64
 
+    /** Line breaks and marks that turn the reading direction around. */
+    fun isInvisibleControl(c: Char): Boolean =
+        c.isISOControl() || c in '\u202A'..'\u202E' || c in '\u2066'..'\u2069' || c == '\u200E' || c == '\u200F'
+
     fun requireValid(raw: String): String {
-        val name = raw.trim()
+        val name = raw.filterNot(::isInvisibleControl).trim()
         require(name.isNotEmpty()) { "Enter a display name" }
         require(fits(name)) { "Enter a shorter display name" }
         return name

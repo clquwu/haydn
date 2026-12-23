@@ -1,0 +1,73 @@
+package chat.haydn.shared
+
+import java.io.File
+
+/**
+ * Pictures, GIFs and voice notes that were already downloaded, so that they aren't downloaded again.
+ * Names and contents are encrypted with [key], and what was not used for longest goes first. A file from a chat also
+ * keeps its own encryption: once its message is gone, nobody can open it, even before it is deleted here.
+ */
+class MediaCache(private val folder: File, private val maxBytes: Long = MAX_BYTES, private val key: () -> ByteArray?) {
+    private var secret: ByteArray? = null
+    private var size = -1L
+
+    @Synchronized
+    fun get(id: String): ByteArray? = quietly { secret ->
+        val file = file(id, secret).takeIf { it.isFile } ?: return@quietly null
+        val content = runCatching { PlatformCrypto.aes256GcmDecrypt(secret, file.readBytes(), id.encodeToByteArray()) }.getOrNull()
+        // Damaged, or cut off when the phone ran out of battery.
+        if (content == null) remove(file) else file.setLastModified(System.currentTimeMillis())
+        content
+    }
+
+    @Synchronized
+    fun has(id: String): Boolean = quietly { file(id, it).isFile } == true
+
+    @Synchronized
+    fun put(id: String, content: ByteArray) {
+        quietly { secret ->
+            if (content.size > maxBytes / 4) return@quietly
+            val file = file(id, secret)
+            if (file.isFile) return@quietly
+            folder.mkdirs()
+            if (size < 0) size = files().sumOf { it.length() }
+            val sealed = PlatformCrypto.aes256GcmEncrypt(secret, content, id.encodeToByteArray())
+            val unfinished = File(folder, "unfinished")
+            unfinished.writeBytes(sealed)
+            if (!unfinished.renameTo(file)) return@quietly
+            size += sealed.size
+            if (size > maxBytes) {
+                // A bit more than needed, so this doesn't happen again with the next picture.
+                for (old in files().sortedBy { it.lastModified() }) {
+                    if (size <= maxBytes * 9 / 10) break
+                    remove(old)
+                }
+            }
+        }
+    }
+
+    /** For a wiped account. The next one gets another key. */
+    @Synchronized
+    fun clear() {
+        folder.deleteRecursively()
+        secret?.fill(0)
+        secret = null
+        size = -1
+    }
+
+    private fun files(): List<File> = folder.listFiles().orEmpty().toList()
+
+    private fun file(id: String, secret: ByteArray) = File(folder, PlatformCrypto.sha256(secret + id.encodeToByteArray()).toHexLower())
+
+    private fun remove(file: File) {
+        val length = file.length()
+        if (file.delete() && size >= 0) size -= length
+    }
+
+    /** Without the cache everything still works, only slower. */
+    private fun <T> quietly(work: (ByteArray) -> T): T? = runCatching { (secret ?: key()?.also { secret = it })?.let(work) }.getOrNull()
+
+    companion object {
+        const val MAX_BYTES = 100L * 1024 * 1024
+    }
+}

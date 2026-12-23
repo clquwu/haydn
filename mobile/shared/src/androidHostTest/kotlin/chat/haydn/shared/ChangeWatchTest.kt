@@ -1,0 +1,40 @@
+package chat.haydn.shared
+
+import kotlin.test.Test
+import kotlin.test.assertFalse
+import kotlin.test.assertTrue
+
+class ChangeWatchTest {
+    private val watch = ChangeWatch()
+    private fun mark(number: Long, since: String = "a") = ChangeMark("https://s.example", since, number)
+
+    @Test
+    fun aChatIsLeftAloneOnlyAfterTwoCompleteLooks() {
+        assertTrue(watch.hasNews("chat", mark(0)), "never looked at, even if nothing happened since the server started")
+        watch.looked("chat", mark(1), finished = true)
+        assertTrue(watch.hasNews("chat", mark(1)))
+        watch.looked("chat", mark(1), finished = true)
+        assertFalse(watch.hasNews("chat", mark(1)))
+        assertTrue(watch.hasNews("chat", mark(2)))
+        assertTrue(watch.hasNews("other", mark(1)))
+    }
+
+    @Test
+    fun aLookThatEndedEarlyDoesNotCount() {
+        watch.looked("chat", mark(1), finished = true)
+        watch.looked("chat", mark(1), finished = false)
+        watch.looked("chat", mark(1), finished = true)
+        assertTrue(watch.hasNews("chat", mark(1)))
+        watch.looked("chat", mark(1), finished = true)
+        assertFalse(watch.hasNews("chat", mark(1)))
+        // Something new arrived in between: the older look says nothing about it.
+        watch.looked("chat", mark(2), finished = true)
+        assertTrue(watch.hasNews("chat", mark(2)))
+    }
+
+    @Test
+    fun afterARestartEverythingIsNew() {
+        repeat(2) { watch.looked("chat", mark(1), finished = true) }
+        assertTrue(watch.hasNews("chat", mark(1, since = "b")))
+    }
+}

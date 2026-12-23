@@ -13,9 +13,6 @@ import java.net.InetSocketAddress
 import java.net.Proxy
 import java.net.URL
 import java.util.concurrent.ConcurrentHashMap
-import javax.crypto.Cipher
-import javax.crypto.spec.IvParameterSpec
-import javax.crypto.spec.SecretKeySpec
 
 /**
  * Multi-operator Android HTTP client for `services/haydn-relay` with:
@@ -34,10 +31,18 @@ class HttpRelayClient(
     val autoTwoHopOhttp: Boolean = true,
     /** Servers that may pass requests on to each other. Can be more than the ones this client talks to. */
     private val routingUrls: List<String> = operatorUrls,
+    /** Servers of single chats. Only requests pinned to one of them go there. */
+    private val otherChatServers: Set<String> = emptySet(),
+    private val keyring: ServerKeyring = ServerKeyring(),
+    private val outages: ServerOutages = ServerOutages(),
 ) : HaydnRelayApi {
 
     private val json = Json { ignoreUnknownKeys = true }
-    private val cachedOhttpKeys = ConcurrentHashMap<String, OhttpKeyConfig>()
+    /** Servers that were restored from a backup and wait for an account's newer record, as `server|account`. */
+    private val waitingForRecord: MutableSet<String> = ConcurrentHashMap.newKeySet()
+
+    fun isWaitingForRecord(accountIdHex: String): Boolean = operatorUrls.any { "$it|$accountIdHex" in waitingForRecord }
+
     private val cachedTurn = ConcurrentHashMap<String, Pair<TurnCredentials, Long>>()
 
     private fun resolveProxy(): Proxy? {
@@ -51,7 +56,17 @@ class HttpRelayClient(
     private fun openDirectConnection(url: String): HttpURLConnection {
         val proxy = resolveProxy()
         val u = URL(url)
-        return (if (proxy != null) u.openConnection(proxy) else u.openConnection()) as HttpURLConnection
+        return NetworkWatch.watch((if (proxy != null) u.openConnection(proxy) else u.openConnection()) as HttpURLConnection)
+    }
+
+    /** Up to 1 MiB of a file of an app release. Null when this server doesn't have it. */
+    suspend fun fetchReleasePiece(server: String, name: String, from: Long): ByteArray? = withContext(Dispatchers.IO) {
+        val (code, piece) = getRaw("$server/v1/releases/$name?from=$from", 1024 * 1024)
+        when (code) {
+            200 -> piece
+            404 -> null
+            else -> throw IOException("HTTP $code")
+        }
     }
 
     suspend fun fetchAttestation(operatorUrl: String): RelayAttestationReport =
@@ -94,6 +109,24 @@ class HttpRelayClient(
         val body = org.json.JSONObject().put("channels", org.json.JSONArray(channels))
         val reply = postBytes("${relayUrl.trimEnd('/')}/v1/wake/check", body.toString().toByteArray(), "application/json")
         json.decodeFromString<WakeReport>(reply.toString(Charsets.UTF_8))
+    }
+
+    /** Marks for all [names] at once. See [ChangeReply]. */
+    suspend fun askWhatChanged(names: List<String>, relayUrl: String): ChangeReply = withContext(Dispatchers.IO) {
+        val body = org.json.JSONObject().put("names", org.json.JSONArray(names))
+        val reply = postBytes("${relayUrl.trimEnd('/')}/v1/changes", body.toString().toByteArray(), "application/json")
+        json.decodeFromString<ChangeReply>(reply.toString(Charsets.UTF_8))
+    }
+
+    /** The name for one's own account in [askWhatChanged]. Null from a server that is too old to know. */
+    suspend fun changeName(relayUrl: String, proofForOp: OperatorProofSigner): ChangeName? = withContext(Dispatchers.IO) {
+        val base = relayUrl.trimEnd('/')
+        val (code, body) = getRaw("$base/v1/changes/name", 1024, extraHeaders = proofHeaderFor(base, proofForOp))
+        when (code) {
+            200 -> json.decodeFromString<ChangeName>(body.toString(Charsets.UTF_8))
+            404 -> null
+            else -> throw IOException("HTTP $code")
+        }
     }
 
     /** Leaves one sealed message for a linked browser. [to] is `browser` or `phone`. */
@@ -204,6 +237,8 @@ class HttpRelayClient(
         private const val MAX_OWNER_RPC_BYTES = 2 * 1024 * 1024
         private const val MAX_BLOB_BYTES = 8 * 1024 * 1024
         private const val MAX_GIF_BYTES = 7 * 1024 * 1024
+        /** The server a sealed request is for. The rest of the request says nothing about it. */
+        private const val FORWARD_TO = "X-Haydn-Forward-To"
         private val HEX_32 = Regex("^[0-9a-f]{32}$")
         private val HEX_64 = Regex("^[0-9a-f]{64}$")
         private val CHANNEL_SAFE = Regex("^[a-zA-Z0-9._-]{1,128}$")
@@ -238,6 +273,22 @@ class HttpRelayClient(
     private fun proofHeaderFor(baseUrl: String, proofForOp: OperatorProofSigner): Map<String, String> =
         mapOf("X-Haydn-Proof" to proofForOp(originAuthority(baseUrl)))
 
+    /** All servers must answer, or with [allowOutage] at least half of them. */
+    private fun enoughAnswers(answers: Int, allowOutage: Boolean): Boolean {
+        val total = failoverPool.operators.size
+        return if (allowOutage) answers > 0 && answers * 2 >= total else answers == total
+    }
+
+    /** Where to look up account records. [maySkip] leaves out servers that just failed, so they don't slow down every chat. */
+    private fun recordServers(maySkip: Boolean): List<String> {
+        val now = System.currentTimeMillis()
+        val answering = failoverPool.withoutRecentFailure(OperatorCapability.QUIL_ANCHOR, now)
+        return if (maySkip && enoughAnswers(answering.size, allowOutage = true)) answering
+        else failoverPool.orderedFor(OperatorCapability.QUIL_ANCHOR, now)
+    }
+
+    private fun isKnownServer(url: String) = url in failoverPool.operators || url in otherChatServers
+
     private fun orderedWithPreferred(
         capability: OperatorCapability,
         preferredOperatorUrl: String?,
@@ -259,8 +310,7 @@ class HttpRelayClient(
     ): T {
         val clean = strictOperatorUrl?.trim()?.trimEnd('/')?.takeIf { it.isNotEmpty() }
         if (clean != null) {
-            val configured = failoverPool.operators
-            require(clean in configured) { "Origin operator is not in configured operators. Failing closed." }
+            require(isKnownServer(clean)) { "Origin operator is not in configured operators. Failing closed." }
             val now = System.currentTimeMillis()
             return try {
                 val res = block(clean)
@@ -335,7 +385,7 @@ class HttpRelayClient(
     ) = withContext(Dispatchers.IO) {
         val targets = if (!strictOperatorUrl.isNullOrBlank()) {
             val clean = strictOperatorUrl.trim().trimEnd('/')
-            require(clean in failoverPool.operators) { "Pinned delivery operator not configured" }
+            require(isKnownServer(clean)) { "Pinned delivery operator not configured" }
             listOf(clean)
         } else {
             failoverPool.orderedFor(OperatorCapability.EDGE, System.currentTimeMillis())
@@ -398,9 +448,19 @@ class HttpRelayClient(
         var failCount = 0
         var lastErr: Throwable? = null
         val bytes = statementJson.toByteArray(Charsets.UTF_8)
+        var work: String? = null
         for (base in operators) {
             try {
-                postBytes("$base/v1/accounts/$accountIdHex/statements", bytes, "application/json")
+                val url = "$base/v1/accounts/$accountIdHex/statements"
+                var (code, reply) = sendRaw("POST", if (work == null) url else "$url?work=$work", bytes, "application/json", 12_000)
+                if (code == 428) {
+                    // New here. The same result counts on every server, unless one asks for more.
+                    val bits = JSONObject(reply.decodeToString()).getInt("work")
+                    work = AccountWork.compute(accountIdHex, bits) ?: throw IOException("This server asks for too much computing")
+                    code = sendRaw("POST", "$url?work=$work", bytes, "application/json", 12_000).first
+                }
+                if (code == 503) throw SubsystemUnavailableException(code)
+                if (code !in 200..299) throw IOException("POST ${safeHostLabel(url)} -> HTTP $code")
                 failoverPool.recordSuccess(base, OperatorCapability.QUIL_ANCHOR)
                 okCount++
             } catch (t: Throwable) {
@@ -425,9 +485,10 @@ class HttpRelayClient(
         accountIdHex: String,
         verifier: StatementSignatureVerifier,
         requireAllOperators: Boolean,
+        allowOutage: Boolean,
     ): StatementFetchResult = withContext(Dispatchers.IO) {
         requireHex64(accountIdHex, "accountIdHex")
-        val operators = failoverPool.orderedFor(OperatorCapability.QUIL_ANCHOR, System.currentTimeMillis())
+        val operators = recordServers(requireAllOperators && allowOutage)
         if (operators.isEmpty()) return@withContext StatementFetchResult.NetworkError("No anchor operators configured")
 
         val verifiedDigestByRev = mutableMapOf<Long, String>()
@@ -481,7 +542,7 @@ class HttpRelayClient(
             }
         }
 
-        if (requireAllOperators && failureCount > 0) {
+        if (requireAllOperators && !enoughAnswers(operators.size - failureCount, allowOutage)) {
             return@withContext StatementFetchResult.NetworkError(
                 "Anchor quorum incomplete ($failureCount/${operators.size} failed: ${lastErr ?: "error"})",
             )
@@ -490,8 +551,7 @@ class HttpRelayClient(
         // (even multi-revision lag!) consecutively from its verified head AND verify exact (rev, digest) readback on ALL operators!
         if (requireAllOperators && bestJson != null && bestRev > 0L) {
             val donorBase = operators.firstOrNull { (perOperatorRev[it] ?: 0L) == bestRev }
-            for (base in operators) {
-                val opRev = perOperatorRev[base] ?: 0L
+            for ((base, opRev) in perOperatorRev.toMap()) {
                 if (opRev < bestRev) {
                     val repaired = runCatching {
                         if (opRev + 1L == bestRev) {
@@ -569,10 +629,11 @@ class HttpRelayClient(
         requireAllOperators: Boolean,
         expectedMinRevision: Long,
         expectedDigestAtMinRev: String?,
+        allowOutage: Boolean,
     ): Result<List<String>> = withContext(Dispatchers.IO) {
         runCatching {
             requireHex64(accountIdHex, "accountIdHex")
-            val operators = failoverPool.orderedFor(OperatorCapability.QUIL_ANCHOR, System.currentTimeMillis())
+            var operators = recordServers(requireAllOperators && allowOutage)
             require(operators.isNotEmpty()) { "No anchor operators configured" }
 
             // Audit R5-H08 / R7-H06 / R8-H07 / Neon R8-M03:
@@ -596,6 +657,7 @@ class HttpRelayClient(
                 for (base in operators) {
                     try {
                         val (code, body) = getRaw("$base/v1/accounts/$accountIdHex/statements/latest", MAX_JSON_BYTES)
+                        if (code == 409) waitingForRecord += "$base|$accountIdHex" else waitingForRecord -= "$base|$accountIdHex"
                         when (code) {
                             200 -> {
                                 val txt = body.toString(Charsets.UTF_8)
@@ -629,11 +691,12 @@ class HttpRelayClient(
                         }
                     } catch (t: Throwable) {
                         if (t is IllegalStateException) throw t // Propagate verified fork immediately!
+                        failoverPool.recordFailure(base, OperatorCapability.QUIL_ANCHOR, System.currentTimeMillis())
                         headFailErr = t
-                        if (requireAllOperators) throw t
+                        if (requireAllOperators && !allowOutage) throw t
                     }
                 }
-                if (headOkCount == 0) {
+                if (headOkCount == 0 || (requireAllOperators && !enoughAnswers(headOkCount, allowOutage))) {
                     throw (headFailErr ?: IOException("No operator verified account head >= rev $expectedMinRevision"))
                 }
                 if (expectedMinRevision > 0L && highestObservedRev < expectedMinRevision) {
@@ -646,6 +709,8 @@ class HttpRelayClient(
                 ) {
                     error("Account head digest diverged from local trusted checkpoint at revision $expectedMinRevision")
                 }
+                // The others didn't answer, and there are enough without them.
+                if (requireAllOperators) operators = operators.filter { it in opHeadRev }
                 // Benchmark optimization (zero security tradeoff):
                 // When EVERY configured operator returned 200 on `/latest` at `expectedMinRevision` with the
                 // exact expected verified digest (zero lagging operators, zero newer revisions) and the caller
@@ -770,7 +835,7 @@ class HttpRelayClient(
                     lastErr = t
                 }
             }
-            if (healthyOperators == 0 || (requireAllOperators && failedOperators > 0)) {
+            if (healthyOperators == 0 || (requireAllOperators && !enoughAnswers(healthyOperators, allowOutage))) {
                 throw (lastErr ?: IOException("Anchor quorum failed ($failedOperators/${operators.size} operators unreachable)"))
             }
             // Audit R4-H02 / R5-H08 / R8-H07: verify EVERY operator reaches exact (targetMaxRev, targetMaxDigest),
@@ -783,7 +848,7 @@ class HttpRelayClient(
             if (requireAllOperators) {
                 if (targetMaxRev > 0L) {
                     val donorBase = operators.firstOrNull { (opMaxRev[it] ?: 0L) >= targetMaxRev }
-                    for (base in operators) {
+                    for (base in operators.filter { it in opMaxRev }) {
                         val hadRev = opHeadRev[base] ?: 0L
                         val hadDigest = opHeadDigest[base].orEmpty()
                         if (hadRev < targetMaxRev || hadDigest != targetMaxDigest) {
@@ -870,9 +935,9 @@ class HttpRelayClient(
 
     // --- Single-Use NTRU-Sealed Private Invitations (Strict Origin Pinning — Audit M-10 / R4-H13 / Neon L-02) ---
 
-    override suspend fun createInvite(bodyBytes: ByteArray, proofForOp: OperatorProofSigner): String =
+    override suspend fun createInvite(bodyBytes: ByteArray, proofForOp: OperatorProofSigner, strictOperatorUrl: String?): String =
         withContext(Dispatchers.IO) {
-            failoverCapabilityBlocking(OperatorCapability.EDGE) { base ->
+            executePinnedOrFailoverBlocking(OperatorCapability.EDGE, strictOperatorUrl) { base ->
                 postBytes("$base/v1/invites", bodyBytes, "application/json", extraHeaders = proofHeaderFor(base, proofForOp))
                 base
             }
@@ -889,7 +954,7 @@ class HttpRelayClient(
             // query ONLY that configured operator (never silently hopping to another operator!).
             val candidates = if (!strictOperatorUrl.isNullOrBlank()) {
                 val clean = strictOperatorUrl.trim().trimEnd('/')
-                require(clean in failoverPool.operators) {
+                require(isKnownServer(clean)) {
                     "Invitation link origin is not in your configured operators. Failing closed."
                 }
                 listOf(clean)
@@ -962,11 +1027,12 @@ class HttpRelayClient(
     override suspend fun listInviteRequestsChecked(
         creatorAccount: String,
         proofForOp: OperatorProofSigner,
+        chatServerUrls: Set<String>,
     ): InboxFetchResult<PendingInviteRequest> = withContext(Dispatchers.IO) {
         requireHex64(creatorAccount, "creatorAccount")
         // Audit Neon L-02 / R4-H13 / Codex R11-M05: aggregate invite inbox across ALL healthy operators
         // AND report exact succeeded vs failed origins so partial outages never drop cached items/keys!
-        val operators = failoverPool.orderedFor(OperatorCapability.EDGE, System.currentTimeMillis())
+        val operators = failoverPool.orderedFor(OperatorCapability.EDGE, System.currentTimeMillis()) + (chatServerUrls intersect otherChatServers)
         require(operators.isNotEmpty()) { "No relay operators configured" }
         val merged = linkedMapOf<String, PendingInviteRequest>()
         val succeeded = linkedSetOf<String>()
@@ -1498,15 +1564,18 @@ class HttpRelayClient(
         ciphertext: ByteArray,
         proofForOp: OperatorProofSigner,
         mirrorAllHealthy: Boolean,
+        chatServerUrls: List<String>,
     ): List<String> = withContext(Dispatchers.IO) {
         requireHex64(objectIdHex, "objectIdHex")
         val now = System.currentTimeMillis()
-        val candidates = failoverPool.orderedFor(OperatorCapability.SIA, now)
+        // The other person may not use any of our own servers, but both use the chat's.
+        val chatServers = chatServerUrls.map { it.trim().trimEnd('/') }.filter(::isKnownServer).take(HaydnConstants.MAX_MEDIA_COPIES)
+        val candidates = (chatServers + failoverPool.orderedFor(OperatorCapability.SIA, now)).distinct()
         require(candidates.isNotEmpty()) { "No Sia media operators configured" }
 
         val accepted = mutableListOf<String>()
         var lastError: Throwable? = null
-        val targetMirrors = if (mirrorAllHealthy) 2 else 1
+        val targetMirrors = maxOf(if (mirrorAllHealthy) 2 else 1, chatServers.size)
 
         for (base in candidates) {
             try {
@@ -1528,6 +1597,10 @@ class HttpRelayClient(
             }
         }
         if (accepted.isEmpty()) throw (lastError ?: IOException("All Sia media operators failed"))
+        // Someone on another server could never fetch a file that is only on ours.
+        if (chatServers.any { it !in failoverPool.operators } && accepted.none { it in chatServers }) {
+            throw lastError ?: IOException("The chat's server did not take the file")
+        }
         accepted
     }
 
@@ -1556,7 +1629,7 @@ class HttpRelayClient(
         val now = System.currentTimeMillis()
         // Audit Neon M-07 / R8-M17: NEVER dial arbitrary peer-supplied mirror URLs — strictly intersect with user's configured operators,
         // and track unconfigured mirrors so unrelated operators returning 404 do not falsely claim expiration!
-        val configuredSet = failoverPool.operators.map { canonicalizeOperatorOriginUrl(it, allowLanHttp = true) ?: it.trim().trimEnd('/') }.toSet()
+        val configuredSet = (failoverPool.operators + otherChatServers).map { canonicalizeOperatorOriginUrl(it, allowLanHttp = true) ?: it.trim().trimEnd('/') }.toSet()
         val normalizedMirrors = mirrorOperators.mapNotNull { canonicalizeOperatorOriginUrl(it, allowLanHttp = true) }
         val safeMirrors = normalizedMirrors.filter { it in configuredSet }
         val unconfiguredMirrors = normalizedMirrors.filterNot { it in configuredSet }
@@ -1852,6 +1925,15 @@ class HttpRelayClient(
         return if (host == "127.0.0.1" || host == "10.0.2.2" || host == "localhost") 1_500 else 5_000
     }
 
+    /** A large file on a slow connection takes a while, and the server may have to fetch it from elsewhere first. */
+    private fun readTimeoutFor(url: String, usual: Int) = if (isFile(url)) maxOf(usual, 75_000) else usual
+
+    private fun isFile(url: String) = "/v1/blobs/" in url || "/v1/releases/" in url
+
+    private fun requireNoOutage(server: String) {
+        if (outages.skip(server, System.currentTimeMillis())) throw IOException("${safeHostLabel(server)} didn't answer a moment ago")
+    }
+
     private fun getRaw(
         url: String,
         maxResp: Int,
@@ -1865,7 +1947,7 @@ class HttpRelayClient(
             autoTwoHopEnabled = autoTwoHopOhttp,
         )
         if (gateways.isNotEmpty()) {
-            return sendViaOhttpPool(gateways, "GET", url, null, null, 10_000, maxResp, extraHeaders, onBackupRevision)
+            return sendSealed(gateways, "GET", url, null, null, readTimeoutFor(url, 10_000), maxResp, extraHeaders, onBackupRevision)
         }
         return getRawDirect(url, maxResp, extraHeaders, onBackupRevision)
     }
@@ -1876,22 +1958,26 @@ class HttpRelayClient(
         extraHeaders: Map<String, String> = emptyMap(),
         onBackupRevision: (Long) -> Unit = {},
     ): Pair<Int, ByteArray> {
+        val server = OhttpRoutingPolicy.normalizeOrigin(url)
+        requireNoOutage(server)
         val conn = openDirectConnection(url).apply {
             requestMethod = "GET"
-            connectTimeout = connectTimeoutFor(url)
-            readTimeout = 10_000
+            connectTimeout = outages.timeoutMs(server, connectTimeoutFor(url))
+            readTimeout = if (isFile(url)) readTimeoutFor(url, 10_000) else outages.timeoutMs(server, 10_000)
             useCaches = false
             instanceFollowRedirects = false
             extraHeaders.forEach { (k, v) -> setRequestProperty(k, v) }
         }
         return try {
             val code = conn.responseCode
+            outages.answered(server, System.currentTimeMillis())
             conn.getHeaderField("X-Haydn-Backup-Revision")?.trim()?.toLongOrNull()?.let(onBackupRevision)
             val stream = if (code in 200..299) conn.inputStream else conn.errorStream
             val body = stream?.use { readBounded(it, maxResp) } ?: ByteArray(0)
             code to body
         } catch (t: Throwable) {
             runCatching { conn.disconnect() }
+            if (t is IOException && !isFile(url)) outages.failed(server, System.currentTimeMillis())
             throw t
         }
     }
@@ -1928,9 +2014,9 @@ class HttpRelayClient(
             autoTwoHopEnabled = autoTwoHopOhttp,
         )
         if (gateways.isNotEmpty()) {
-            return sendViaOhttpPool(gateways, method, url, body, contentType, readTimeoutMs, maxResp, extraHeaders)
+            return sendSealed(gateways, method, url, body, contentType, readTimeoutFor(url, readTimeoutMs), maxResp, extraHeaders)
         }
-        return sendRawDirect(method, url, body, contentType, readTimeoutMs, maxResp, extraHeaders)
+        return sendRawDirect(method, url, body, contentType, readTimeoutFor(url, readTimeoutMs), maxResp, extraHeaders)
     }
 
     private fun sendRawDirect(
@@ -1942,10 +2028,14 @@ class HttpRelayClient(
         maxResp: Int = MAX_JSON_BYTES,
         extraHeaders: Map<String, String> = emptyMap(),
     ): Pair<Int, ByteArray> {
+        val server = OhttpRoutingPolicy.normalizeOrigin(url)
+        requireNoOutage(server)
+        // Sending something large says little about whether the server is up.
+        val quick = !isFile(url) && (body?.size ?: 0) < 64 * 1024
         val conn = openDirectConnection(url).apply {
             requestMethod = method
-            connectTimeout = connectTimeoutFor(url)
-            readTimeout = readTimeoutMs
+            connectTimeout = outages.timeoutMs(server, connectTimeoutFor(url))
+            readTimeout = if (quick) outages.timeoutMs(server, readTimeoutMs) else readTimeoutMs
             useCaches = false
             instanceFollowRedirects = false
             if (contentType != null) setRequestProperty("Content-Type", contentType)
@@ -1960,17 +2050,19 @@ class HttpRelayClient(
                 conn.outputStream.use { it.write(body) }
             }
             val code = conn.responseCode
+            outages.answered(server, System.currentTimeMillis())
             val stream = if (code in 200..299) conn.inputStream else conn.errorStream
             val resp = stream?.use { readBounded(it, maxResp) } ?: ByteArray(0)
             code to resp
         } catch (t: Throwable) {
             runCatching { conn.disconnect() }
+            if (t is IOException && quick) outages.failed(server, System.currentTimeMillis())
             throw t
         }
     }
 
-    private fun sendViaOhttpPool(
-        gateways: List<String>,
+    private fun sendSealed(
+        forwarders: List<String>,
         method: String,
         targetUrl: String,
         body: ByteArray?,
@@ -1980,151 +2072,74 @@ class HttpRelayClient(
         extraHeaders: Map<String, String>,
         onBackupRevision: (Long) -> Unit = {},
     ): Pair<Int, ByteArray> {
-        var lastErr: IOException? = null
-        for (gw in gateways) {
+        val target = OhttpRoutingPolicy.normalizeOrigin(targetUrl)
+        requireNoOutage(target)
+        val path = URL(targetUrl).file.ifEmpty { "/" }
+        val headers = extraHeaders + listOfNotNull(contentType?.let { "content-type" to it })
+        var error: IOException? = null
+        for (forwarder in keyring.othersFirst(target, forwarders)) {
             try {
-                return sendViaOhttp(gw, method, targetUrl, body, contentType, readTimeoutMs, maxResp, extraHeaders, onBackupRevision)
-            } catch (err: IOException) {
-                lastErr = err
-            }
-        }
-        // Fail closed: never silently downgrade active 2-hop OHTTP routing to direct IP.
-        throw lastErr ?: IOException("2-hop OHTTP gateway unavailable")
-    }
-
-    /**
-     * 2-hop Oblivious HTTP (OHTTP) encapsulation (fail closed; never falls back to direct IP).
-     * Encrypts target origin, path, headers & body with ephemeral X25519 + HKDF-SHA256 + ChaCha20-Poly1305.
-     */
-    private fun sendViaOhttp(
-        gatewayOrigin: String,
-        method: String,
-        targetUrl: String,
-        body: ByteArray?,
-        contentType: String?,
-        readTimeoutMs: Int,
-        maxResp: Int,
-        extraHeaders: Map<String, String>,
-        onBackupRevision: (Long) -> Unit = {},
-    ): Pair<Int, ByteArray> {
-        val gw = gatewayOrigin.trim().trimEnd('/')
-        val keyCfg = cachedOhttpKeys[gw] ?: run {
-            val (kCode, kBody) = getRawDirect("$gw/v1/ohttp/key", MAX_JSON_BYTES)
-            if (kCode != 200) throw IOException("OHTTP gateway key fetch failed (HTTP $kCode)")
-            val parsed = json.decodeFromString<OhttpKeyConfig>(kBody.toString(Charsets.UTF_8))
-            if (!parsed.gatewayEnabled || !HEX_64.matches(parsed.publicKeyHex.lowercase())) {
-                throw IOException("OHTTP gateway is not enabled or returned an invalid public key")
-            }
-            cachedOhttpKeys[gw] = parsed
-            parsed
-        }
-        val u = URL(targetUrl)
-        val defaultPort = if (u.protocol.equals("https", ignoreCase = true)) 443 else 80
-        val portPart = if (u.port > 0 && u.port != defaultPort) ":${u.port}" else ""
-        val targetOrigin = "${u.protocol.lowercase()}://${u.host.lowercase()}$portPart"
-        val pathWithQuery = buildString {
-            append(u.path.ifEmpty { "/" })
-            if (!u.query.isNullOrEmpty()) {
-                append('?')
-                append(u.query)
-            }
-        }
-        val hdrs = JSONObject()
-        if (contentType != null) hdrs.put("content-type", contentType)
-        extraHeaders.forEach { (k, v) -> hdrs.put(k.lowercase(), v) }
-        val innerJson = JSONObject()
-            .put("target_origin", targetOrigin)
-            .put("method", method)
-            .put("path", pathWithQuery)
-            .put("headers", hdrs)
-            .put(
-                "body_b64",
-                if (body != null && body.isNotEmpty()) {
-                    android.util.Base64.encodeToString(body, android.util.Base64.NO_WRAP)
-                } else "",
-            )
-            .toString()
-            .toByteArray(Charsets.UTF_8)
-
-        val gwPub = keyCfg.publicKeyHex.lowercase().hexToBytes()
-        val ephPriv = X25519.generatePrivateKey()
-        val ephPub = X25519.publicFromPrivate(ephPriv)
-        val shared = X25519.scalarMult(ephPriv, gwPub)
-        try {
-            if (X25519.isAllZero(shared)) throw IOException("OHTTP rejected low-order gateway key")
-            val salt = ephPub + gwPub
-            val reqKey = RecoveryBackupCrypto.hkdfSha256(shared, salt, "haydn.ohttp.req.v1".encodeToByteArray(), 32)
-            val respKey = RecoveryBackupCrypto.hkdfSha256(shared, salt, "haydn.ohttp.resp.v1".encodeToByteArray(), 32)
-            try {
-                val reqNonce = PlatformCrypto.randomBytes(12)
-                val aad = keyCfg.keyId.toByteArray(Charsets.UTF_8)
-                val reqCt = chacha20Poly1305Encrypt(reqKey, reqNonce, innerJson, aad)
-                val envBody = JSONObject()
-                    .put("v", 1)
-                    .put("key_id", keyCfg.keyId)
-                    .put("epk", ephPub.toHexLower())
-                    .put("ct", (reqNonce + reqCt).toHexLower())
-                    .toString()
-                    .toByteArray(Charsets.UTF_8)
-                val (gwCode, gwResp) = sendRawDirect(
-                    method = "POST",
-                    url = "$gw/v1/ohttp",
-                    body = envBody,
-                    contentType = "application/json",
-                    readTimeoutMs = readTimeoutMs + 5_000,
-                    maxResp = maxResp / 3 * 8 + 64 * 1024, // The reply is base64 inside hex.
-                )
-                if (gwCode != 200) {
-                    if (gwCode == 400) cachedOhttpKeys.remove(gw) // Key may have rotated
-                    throw IOException("OHTTP gateway forward failed (HTTP $gwCode)")
+                // The second time with new keys, if the server has replaced its own.
+                repeat(2) {
+                    val request = SealedRequest(keysOf(target, forwarder, forwarders), method, path, headers, body ?: ByteArray(0))
+                    val (code, reply) = sendRawDirect(
+                        method = "POST",
+                        url = "$forwarder/v1/forward",
+                        body = request.bytes,
+                        contentType = SEALED_TYPE,
+                        readTimeoutMs = readTimeoutMs + 5_000,
+                        maxResp = maxResp + SealedRequest.OVERHEAD_BYTES,
+                        extraHeaders = mapOf(FORWARD_TO to target),
+                    )
+                    if (code == 200) {
+                        val opened = request.open(reply)
+                        if (opened.body.size > maxResp) throw IOException("The reply is too large.")
+                        outages.answered(target, System.currentTimeMillis())
+                        opened.backupRevision.takeIf { it > 0L }?.let(onBackupRevision)
+                        return opened.status to opened.body
+                    }
+                    if (code == 502 || code == 504) outages.failed(target, System.currentTimeMillis())
+                    if (code != 421) throw IOException("The request was not passed on (HTTP $code)")
+                    keyring.forgetCurrent(target)
                 }
-                val respEnv = JSONObject(gwResp.toString(Charsets.UTF_8))
-                val respCombined = respEnv.getString("ct").hexToBytes()
-                if (respCombined.size <= 28) throw IOException("Malformed OHTTP response")
-                val respNonce = respCombined.copyOfRange(0, 12)
-                val respCiphertext = respCombined.copyOfRange(12, respCombined.size)
-                val respPlain = chacha20Poly1305Decrypt(respKey, respNonce, respCiphertext, aad)
-                val innerResp = JSONObject(respPlain.toString(Charsets.UTF_8))
-                val status = innerResp.getInt("status")
-                innerResp.optLong("backup_revision").takeIf { it > 0L }?.let(onBackupRevision)
-                val bodyB64 = innerResp.optString("body_b64", "")
-                val decodedBody = if (bodyB64.isNotEmpty()) {
-                    android.util.Base64.decode(bodyB64, android.util.Base64.DEFAULT)
-                } else ByteArray(0)
-                if (decodedBody.size > maxResp) throw IOException("OHTTP inner response exceeded ceiling")
-                return status to decodedBody
-            } finally {
-                reqKey.fill(0)
-                respKey.fill(0)
+                throw IOException("The server's keys keep changing.")
+            } catch (e: IOException) {
+                if (error !is ServerKeyChangedException) error = e
             }
-        } finally {
-            ephPriv.fill(0)
-            shared.fill(0)
         }
+        // Never directly: the user asked for the IP address to stay hidden.
+        throw error ?: IOException("No server can pass the request on.")
     }
 
-    private fun chacha20Poly1305Encrypt(
-        key32: ByteArray,
-        nonce12: ByteArray,
-        plaintext: ByteArray,
-        aad: ByteArray,
-    ): ByteArray {
-        val cipher = Cipher.getInstance("ChaCha20-Poly1305")
-        cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(key32, "ChaCha20"), IvParameterSpec(nonce12))
-        if (aad.isNotEmpty()) cipher.updateAAD(aad)
-        return cipher.doFinal(plaintext)
+    /** The keys of [target], asked through [forwarder]. The first time, every forwarder must name the same identity. */
+    private fun keysOf(target: String, forwarder: String, forwarders: List<String>): SealedServerKeys {
+        keyring.get(target)?.let { return it }
+        val asked = if (keyring.identityOf(target) == null) listOf(forwarder) + (forwarders - forwarder) else listOf(forwarder)
+        var error: IOException? = null
+        val answers = asked.mapNotNull {
+            try {
+                askForKeys(it, target)
+            } catch (e: IOException) {
+                error = e
+                null
+            }
+        }
+        val keys = answers.firstOrNull() ?: throw error ?: IOException("The server's keys are not available.")
+        if (answers.any { !it.identity.contentEquals(keys.identity) }) throw ServerKeyChangedException(target)
+        keyring.remember(target, keys)
+        return keys
     }
 
-    private fun chacha20Poly1305Decrypt(
-        key32: ByteArray,
-        nonce12: ByteArray,
-        ciphertextAndTag: ByteArray,
-        aad: ByteArray,
-    ): ByteArray {
-        val cipher = Cipher.getInstance("ChaCha20-Poly1305")
-        cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(key32, "ChaCha20"), IvParameterSpec(nonce12))
-        if (aad.isNotEmpty()) cipher.updateAAD(aad)
-        return cipher.doFinal(ciphertextAndTag)
+    private fun askForKeys(forwarder: String, target: String): SealedServerKeys {
+        val (code, body) = getRawDirect("$forwarder/v1/forward/key", 4096, mapOf(FORWARD_TO to target))
+        if (code != 200) throw IOException("The server's keys are not available (HTTP $code)")
+        return try {
+            val reply = JSONObject(body.decodeToString())
+            fun key(name: String) = reply.getString(name).also { require(HEX_64.matches(it)) }.hexToBytes()
+            SealedServerKeys(key("identity_hex"), key("key_hex"))
+        } catch (e: Exception) {
+            throw IOException("The server's keys can't be read.", e)
+        }
     }
 
     private fun readBounded(stream: InputStream, maxBytes: Int): ByteArray {

@@ -1,0 +1,74 @@
+#!/bin/sh
+# Builds, signs and publishes a release of the app. One command:
+#   mobile/release/release.sh SETTINGS VERSION "What is new"
+# SETTINGS is a file on your own computer, outside this repository. See settings.example.
+# Android's own signing key and the release key are different keys. An update needs both.
+set -eu
+umask 077
+settings=${1:?usage: release.sh SETTINGS VERSION NOTES}
+version=${2:?usage: release.sh SETTINGS VERSION NOTES}
+notes=${3:?usage: release.sh SETTINGS VERSION NOTES}
+. "$settings"
+: "${RELEASE_KEY:?}" "${KEYSTORE:?}" "${KEY_ALIAS:?}" "${OUT:?}"
+here=$(cd "$(dirname "$0")" && pwd)
+mobile=$(dirname "$here")
+tools=$(ls -d "${ANDROID_HOME:?}"/build-tools/* | sort -V | tail -1)
+fail() { echo "$*" >&2; exit 1; }
+case $version in *[!0-9.]* | '') fail "The version must look like 0.3.0" ;; esac
+[ -n "${HAYDN_ALLOW_CHANGES:-}" ] || [ -z "$(git -C "$mobile" status --porcelain)" ] || fail "Commit your changes first, so the release can be traced to its source"
+
+mkdir -p "$OUT"
+last=$(cat "$OUT/last-version-code" 2>/dev/null || echo 0)
+code=$((last > ${FIRST_VERSION_CODE:-1} - 1 ? last + 1 : ${FIRST_VERSION_CODE:-1}))
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+
+"$here/with-key.sh" public "$RELEASE_KEY" > "$work/public"
+public=$(sed '/^-/d' "$work/public" | tr -d '\n')
+[ -n "$public" ] || fail "The release key can't be read"
+type=${BUILD_TYPE:-release}
+(cd "$mobile" && sh gradlew -q ":androidApp:assemble$(printf '%s' "$type" | cut -c1 | tr a-z A-Z)$(printf '%s' "$type" | cut -c2-)" \
+  "-Phaydn.releaseKey=$public" "-Phaydn.releaseServers=${SERVERS:-}" "-Phaydn.versionCode=$code" "-Phaydn.version=$version")
+built=$(ls "$mobile/androidApp/build/outputs/apk/$type/"*.apk | head -1)
+"$tools/zipalign" -f -P 16 4 "$built" "$work/aligned.apk"
+apk=haydn-$code.apk
+# The password comes from KEYSTORE_PASSWORD, or apksigner asks for it.
+"$tools/apksigner" sign --ks "$KEYSTORE" --ks-key-alias "$KEY_ALIAS" ${KEYSTORE_PASSWORD:+--ks-pass env:KEYSTORE_PASSWORD} \
+  --v4-signing-enabled false --out "$work/$apk" "$work/aligned.apk"
+"$tools/apksigner" verify --min-sdk-version 28 "$work/$apk"
+
+python3 -I - "$code" "$version" "${MIN_VERSION_CODE:-0}" "$apk" "$work/$apk" "$notes" "${SERVERS:-}" > "$work/release.json" <<'P'
+import hashlib, json, os, sys, time
+code, version, oldest, name, path, notes, servers = sys.argv[1:]
+with open(path, "rb") as f:
+    digest = hashlib.file_digest(f, "sha256").hexdigest() if hasattr(hashlib, "file_digest") else hashlib.sha256(f.read()).hexdigest()
+print(json.dumps({
+    "version_code": int(code), "version": version, "min_version_code": int(oldest), "made_at_ms": int(time.time() * 1000),
+    "file": name, "size": os.path.getsize(path), "sha256": digest, "notes": notes,
+    "servers": [s.strip() for s in servers.split(",") if s.strip()],
+}))
+P
+{ printf 'haydn-app-release-v1\n'; cat "$work/release.json"; } > "$work/text"
+"$here/with-key.sh" sign "$RELEASE_KEY" < "$work/text" > "$work/signature"
+openssl dgst -sha256 -verify "$work/public" -signature "$work/signature" "$work/text" > /dev/null || fail "The signature is wrong. Nothing was published."
+printf '{"release":"%s","signature":"%s"}\n' "$(openssl base64 -A -in "$work/release.json")" "$(openssl base64 -A -in "$work/signature")" > "$work/latest.json"
+hash=$(openssl dgst -sha256 -r "$work/$apk" | cut -d' ' -f1)
+megabytes=$((($(wc -c < "$work/$apk") + 999999) / 1000000))
+sed -e "s/@APK@/$apk/g" -e "s/@VERSION@/$version/g" -e "s/@SHA256@/$hash/g" -e "s/@SIZE@/$megabytes MB/g" "$here/download.html" > "$work/index.html"
+
+for file in "$apk" index.html latest.json; do cp "$work/$file" "$OUT/$file.part" && mv "$OUT/$file.part" "$OUT/$file"; done
+chmod 644 "$OUT/$apk" "$OUT/index.html" "$OUT/latest.json"
+echo "$code" > "$OUT/last-version-code"
+echo "Version $version ($code) is in $OUT"
+
+# The file that announces the release goes last, when every server already has the app itself.
+for step in "$apk index.html" latest.json; do
+  for target in ${PUBLISH_TO:-}; do
+    host=${target%%:*}
+    dir=${target#*:}
+    for file in $step; do
+      ssh "$host" "umask 022; cat > '$dir/$file.part' && mv '$dir/$file.part' '$dir/$file'" < "$OUT/$file"
+    done
+    echo "$host has: $step"
+  done
+done

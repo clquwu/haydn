@@ -3,17 +3,31 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
+// Updates from our own servers. Without a key, or with -Phaydn.updater=false for a store build, the app has no updater.
+val releaseKey = providers.gradleProperty("haydn.releaseKey").getOrElse("")
+    .takeIf { providers.gradleProperty("haydn.updater").getOrElse("true") != "false" }.orEmpty()
+val releaseServers = providers.gradleProperty("haydn.releaseServers").getOrElse("")
+
 android {
     namespace = "chat.haydn.app"
-    compileSdk = 37
+    compileSdk { version = release(37) { minorApiLevel = 0 } }
 
     defaultConfig {
         applicationId = "chat.haydn.app"
         // API 28+ is required by org.coppice.client.CoppiceKeyStore (SealedKeyStore).
         minSdk = 28
         targetSdk = 36
-        versionCode = 1
-        versionName = "0.1.0-p0"
+        // Coppice is only built for these phones. Without this, others could install an app that can't start.
+        ndk { abiFilters += "arm64-v8a" }
+        versionCode = providers.gradleProperty("haydn.versionCode").getOrElse("1").toInt()
+        versionName = providers.gradleProperty("haydn.version").getOrElse("0.1.0")
+        buildConfigField("String", "RELEASE_KEY", "\"$releaseKey\"")
+        buildConfigField("String", "RELEASE_SERVERS", "\"$releaseServers\"")
+        // Public keys of the people who sign the list of servers, separated by commas. Most of them have to sign.
+        // The list itself is src/main/assets/servers.json.
+        buildConfigField("String", "LIST_KEYS", "\"${providers.gradleProperty("haydn.listKeys").getOrElse("")}\"")
+        manifestPlaceholders["installPermission"] =
+            if (releaseKey.isEmpty()) "android.permission.INTERNET" else "android.permission.REQUEST_INSTALL_PACKAGES"
     }
 
     sourceSets {
@@ -24,16 +38,26 @@ android {
 
     buildFeatures {
         compose = true
+        buildConfig = true
     }
 
+    val shrinkRules = arrayOf(
+        getDefaultProguardFile("proguard-android-optimize.txt"),
+        "proguard-rules.pro",
+        "../../core/vendor/coppice-client/mobile/android/consumer-rules.pro",
+    )
     buildTypes {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
-            proguardFiles(
-                getDefaultProguardFile("proguard-android-optimize.txt"),
-                "../../core/vendor/coppice-client/mobile/android/consumer-rules.pro",
-            )
+            proguardFiles(*shrinkRules)
+        }
+        // -Phaydn.shrinkDebug=true: shrunk like a release, but it can still reach a server on this computer.
+        if (providers.gradleProperty("haydn.shrinkDebug").getOrElse("false").toBoolean()) debug {
+            isDebuggable = false
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(*shrinkRules)
         }
     }
 

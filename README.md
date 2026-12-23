@@ -21,7 +21,7 @@ expect it next to this folder (`../haydn-nodes`), or set `HAYDN_BIN` to the fold
 
 ## Building & Testing the Android UI
 
-Requires **JDK 21** (Android Studio JBR) and Android SDK 36:
+Requires **JDK 21** (Android Studio JBR) and Android SDK Platform 37.0:
 
 ```powershell
 cd mobile
@@ -35,3 +35,11 @@ $env:ANDROID_HOME = "$env:LOCALAPPDATA\Android\Sdk"
 # Re-record Paparazzi PNG snapshots after intentional UI changes
 .\gradlew.bat :designSystem:recordPaparazziDebug --no-daemon
 ```
+
+## Privacy
+
+[What Haydn knows about you](docs/PRIVACY.md), including what servers can still see.
+
+## License
+
+AGPL-3.0, see [LICENSE](LICENSE). The Coppice SDK in `core/` has its own license, MIT or Apache-2.0.

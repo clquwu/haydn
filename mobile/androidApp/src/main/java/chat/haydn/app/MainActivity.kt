@@ -8,7 +8,6 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.media.MediaDataSource
 import android.media.MediaPlayer
 import android.net.Uri
@@ -83,18 +82,25 @@ import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import chat.haydn.shared.AndroidHaydnBetaController
 import chat.haydn.shared.AndroidVoiceRecorder
+import chat.haydn.shared.AppUpdates
+import chat.haydn.shared.NetworkWatch
+import chat.haydn.shared.KnownServers
 import chat.haydn.shared.BetaConversation
 import chat.haydn.shared.BetaTrustStatus
 import chat.haydn.shared.CallPhase
 import chat.haydn.shared.ChatInput
 import chat.haydn.shared.HandlePolicy
+import chat.haydn.shared.decodePhoto
+import chat.haydn.shared.photoThatFits
 import chat.haydn.shared.HaydnBetaController
 import chat.haydn.shared.HaydnErrorCopy
 import chat.haydn.shared.InvitePreview
+import chat.haydn.shared.OtherServerException
 import chat.haydn.shared.P0SelfTestReport
 import chat.haydn.shared.ParsedSpaceInvite
 import chat.haydn.shared.SpaceInviteLink
@@ -327,8 +333,31 @@ object HaydnAppControllerHolder {
 
     fun get(context: android.content.Context): AndroidHaydnBetaController =
         instance ?: synchronized(this) {
-            instance ?: AndroidHaydnBetaController(context.applicationContext).also { instance = it }
+            instance ?: AndroidHaydnBetaController(context.applicationContext).also {
+                instance = it
+                servers(context.applicationContext)
+            }
         }
+
+    private var updates: AppUpdates? = null
+
+    /** Null in a build without the updater. Only used on the main thread. */
+    fun updates(context: android.content.Context): AppUpdates? {
+        if (BuildConfig.RELEASE_KEY.isEmpty()) return null
+        val spare = BuildConfig.RELEASE_SERVERS.split(',').map { it.trim() }.filter { it.isNotEmpty() }
+        return updates ?: AppUpdates(context, get(context), BuildConfig.RELEASE_KEY, spare).also { updates = it }
+    }
+
+    private var servers: KnownServers? = null
+
+    /** The signed list of servers. Null in a build that has none. */
+    fun servers(context: android.content.Context): KnownServers? = synchronized(this) {
+        if (BuildConfig.LIST_KEYS.isEmpty()) return null
+        servers ?: run {
+            val builtIn = runCatching { context.assets.open("servers.json").use { it.readBytes().decodeToString() } }.getOrDefault("")
+            KnownServers(context, get(context), BuildConfig.LIST_KEYS.split(','), builtIn).also { servers = it }
+        }
+    }
 }
 
 private data class PendingAttachmentConfirm(
@@ -342,17 +371,6 @@ private data class PendingAttachmentConfirm(
 
 private const val MAX_ATTACHMENT_BYTES = 7 * 1024 * 1024
 private class AttachmentReadError(val userMessage: String) : IOException()
-
-private fun attachmentPreview(bytes: ByteArray, size: Int): Bitmap? {
-    val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-    BitmapFactory.decodeByteArray(bytes, 0, size, options)
-    if (options.outWidth <= 0 || options.outHeight <= 0) return null
-    val longest = maxOf(options.outWidth, options.outHeight)
-    options.inSampleSize = 1
-    while (longest > 512L * options.inSampleSize) options.inSampleSize *= 2
-    options.inJustDecodeBounds = false
-    return BitmapFactory.decodeByteArray(bytes, 0, size, options)
-}
 
 // Both pickers return provider-controlled URIs. Check before querying even the display name.
 private suspend fun loadAttachment(
@@ -385,13 +403,16 @@ private suspend fun loadAttachment(
             }
             // Probe for EOF so an exact 7 MiB file is accepted without truncating larger files.
             if (size == buffer.size && stream.read() != -1) {
-                throw AttachmentReadError("That file is larger than 7 MB.")
+                if (keyboardGif || !isInlinePhotoType(mime)) throw AttachmentReadError("That file is larger than 7 MB.")
+                val smaller = runCatching { photoThatFits(resolver, uri, buffer.size) }.getOrNull() ?: throw AttachmentReadError("Couldn’t read that photo.")
+                val preview = decodePhoto(smaller, side = 512) ?: throw AttachmentReadError("Couldn’t read that photo.")
+                return PendingAttachmentConfirm(conversationId, conversationTitle, "${name.substringBeforeLast('.')}.jpg", "image/jpeg", smaller, preview)
             }
         } ?: throw IOException()
         if (size == 0) throw AttachmentReadError("That file is empty. Choose another file.")
         currentCoroutineContext().ensureActive()
         val preview = if (!keyboardGif && mime.startsWith("image/")) {
-            attachmentPreview(buffer, size) ?: throw AttachmentReadError("Couldn’t read that photo.")
+            decodePhoto(buffer, size, side = 512) ?: throw AttachmentReadError("Couldn’t read that photo.")
         } else null
         return PendingAttachmentConfirm(conversationId, conversationTitle, name, mime, buffer.copyOf(size), preview)
     } finally {
@@ -424,6 +445,9 @@ private fun HaydnBetaApp(
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val controller = remember(context) { HaydnAppControllerHolder.get(context) }
+    val updates = remember(context) { HaydnAppControllerHolder.updates(context) }
+    val servers = remember(context) { HaydnAppControllerHolder.servers(context) }
+    val serverList = servers?.list?.collectAsState()?.value
     val state by controller.state.collectAsState()
     LaunchedEffect(controller) {
         // Still open when the screen is only rebuilt, or when the service kept it running.
@@ -514,6 +538,8 @@ private fun HaydnBetaApp(
     var sheetPrefill by remember { mutableStateOf("") }
     var inviteProgress by remember { mutableStateOf<String?>(null) }
     var inviteError by remember { mutableStateOf<String?>(null) }
+    // The server, and the request to send if the user agrees to contact it.
+    var otherServer by remember { mutableStateOf<Pair<String, () -> Unit>?>(null) }
     var usernameProgress by remember { mutableStateOf<String?>(null) }
     var usernameError by remember { mutableStateOf<String?>(null) }
 
@@ -603,7 +629,7 @@ private fun HaydnBetaApp(
                     is java.io.IOException -> "Couldn’t reach the server. Check your connection and try again."
                     is IllegalArgumentException -> when {
                         error.message == "Invalid username format" -> HandlePolicy.FORMAT_ERROR
-                        error.message == "Invite not found or expired." -> "This invite has expired or is no longer available."
+                        error.message == "Invite not found or expired." || error.message == "This invitation has expired." -> "This invite has expired or is no longer available."
                         error.message?.startsWith("No account found") == true -> "No one uses that username. Check the spelling."
                         else -> fallback
                     }
@@ -611,6 +637,17 @@ private fun HaydnBetaApp(
                 }
             } finally {
                 inviteProgress = null
+            }
+        }
+    }
+
+    fun sendInviteRequest(code: String, intro: String, allowServer: String? = null) {
+        runInviteAction("Sending request…", "Couldn’t verify this invite. Ask your friend for the full link.") {
+            try {
+                if (controller.reserveInvite(code, intro, allowServer).getOrThrow()) dismissInvites()
+                else inviteError = "This link is no longer available. Ask your friend for a new one."
+            } catch (other: OtherServerException) {
+                otherServer = other.server to { sendInviteRequest(code, intro, other.server) }
             }
         }
     }
@@ -1122,6 +1159,7 @@ private fun HaydnBetaApp(
             HaydnConnectionService.appInFront.value = true
             HaydnAlerts.clearUnread(context)
             try { while (isActive) {
+                val returns = NetworkWatch.returns.value
                 controller.syncNow()
                 val latest = controller.state.value
                 val phase = controller.activeCall.value.phase
@@ -1146,6 +1184,7 @@ private fun HaydnBetaApp(
                     merge(
                         snapshotFlow { screen == BetaScreen.Thread }.dropWhile { it == inActiveThread },
                         snapshotFlow { inviteSheet != null }.dropWhile { it == invitesSheetOpen },
+                        NetworkWatch.returns.dropWhile { it == returns }.map { true },
                         controller.state.map { it.relayConnected }.dropWhile { it == latest.relayConnected },
                         controller.state.map { SyncPollingPolicy.hasActiveEnrollment(it) }.dropWhile { it == enrolling },
                     ).first { it }
@@ -1807,12 +1846,7 @@ private fun HaydnBetaApp(
                         controller.declineContactRequest(token).getOrThrow()
                     }
                 },
-                onReserveCode = { code, intro ->
-                    runInviteAction("Sending request…", "Couldn’t verify this invite. Ask your friend for the full link.") {
-                        if (controller.reserveInvite(code, intro).getOrThrow()) dismissInvites()
-                        else inviteError = "This link is no longer available. Ask your friend for a new one."
-                    }
-                },
+                onReserveCode = { code, intro -> sendInviteRequest(code, intro) },
                 onSendHandleRequest = { handle, intro ->
                     runInviteAction("Sending request…", "Couldn’t send your request. Check the username and try again.") {
                         if (controller.sendHandleContactRequest(handle, intro).getOrThrow()) dismissInvites()
@@ -1830,6 +1864,33 @@ private fun HaydnBetaApp(
                 },
             )
         }
+
+        otherServer?.let { (server, send) ->
+            AlertDialog(
+                onDismissRequest = { otherServer = null },
+                title = { Text("Use another server?") },
+                text = {
+                    Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("This invite uses a server you don’t use yet:")
+                        Text(server, style = MaterialTheme.typography.titleMedium)
+                        Text("Haydn will use it only for this chat. The server can see your IP address unless you use a proxy.")
+                    }
+                },
+                confirmButton = {
+                    TextButton(onClick = {
+                        otherServer = null
+                        send()
+                    }) { Text("Send request") }
+                },
+                dismissButton = { TextButton(onClick = { otherServer = null }) { Text("Cancel") } },
+            )
+        }
+
+        updates?.let { AppUpdateOffer(it, enabled = state.isOnboarded) }
+        servers?.let { LifecycleResumeEffect(it, state.isOnboarded) {
+            val check = if (state.isOnboarded) scope.launch { it.checkDaily() } else null
+            onPauseOrDispose { check?.cancel() }
+        } }
 
         val backupDocument = key(state.meAccountIdHex) { rememberKeyBackupDocument() }
         if (showRecoveryKeyBackupSheet && screen == BetaScreen.Recovery) {
@@ -1918,6 +1979,8 @@ private fun HaydnBetaApp(
             SettingsSheet(
                 state = state,
                 controller = controller,
+                updates = updates,
+                serverList = serverList,
                 initials = fixture.meInitials,
                 onOpenDevices = {
                     showSettingsSheet = false
@@ -1928,7 +1991,7 @@ private fun HaydnBetaApp(
                     showSettingsSheet = false
                     usernameError = null
                 },
-                onSaveRelayUrls = { urls -> scope.launch { controller.updateRelayUrls(urls) } },
+                onSaveRelayUrls = controller::updateRelayUrls,
                 onUpdateDisplayName = controller::updateDisplayName,
                 usernameProgress = usernameProgress,
                 usernameError = usernameError,

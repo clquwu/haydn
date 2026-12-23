@@ -1,0 +1,124 @@
+package chat.haydn.shared
+
+import android.os.SystemClock
+
+/*
+ * A chat stays on the server its invite came from. When that isn't one of the user's own servers, it is a chat server:
+ * it only gets requests for its chats, and never usernames, backups, new invites or requests that need every own server.
+ */
+
+private const val CHAT_SERVER_RETRY_MS = 60_000L
+
+private fun clean(url: String) = url.trim().trimEnd('/')
+
+/** Servers of chats, requests and group invites that aren't in the user's own list. */
+internal fun PersistedBetaBundle.chatServers(includeArchived: Boolean = true): Set<String> {
+    val own = appState.relayUrls.map(::clean).toSet()
+    val archived = if (includeArchived) emptySet() else appState.conversations.filter { it.isReadOnlyArchive }.map { it.id }.toSet()
+    val used = conversationMeta.filterKeys { it !in archived }.values.map { it.originOperatorUrl } +
+        pendingOutgoingInvites.values.map { it.originOperatorUrl } +
+        heldInviteRequests.values.mapNotNull { it.strictOriginUrl } +
+        publishedInviteOffers.values.map { it.originOperatorUrl } +
+        verifiedIntroductions.values.map { it.originOperatorUrl } +
+        pendingOwnerDecisions.values.map { it.originOperatorUrl } +
+        pendingGroupRegistrations.values.map { it.originOperatorUrl }
+    return used.map(::clean).filter { it.isNotEmpty() && it !in own }.toSet()
+}
+
+/** The saved and [learned] server identities. A server that is no longer used is forgotten when the app restarts. */
+internal fun PersistedBetaBundle.identitiesInUse(learned: Map<String, String>): Map<String, String> {
+    val used = (appState.relayUrls + chatServers()).map(OhttpRoutingPolicy::normalizeOrigin).toSet()
+    return (learned + serverIdentities).filterKeys { it in used }
+}
+
+/** For everything about one chat or request on [server]. */
+internal fun AndroidHaydnBetaController.relayClientForChat(server: String?): HttpRelayClient = relayClientOn(setOfNotNull(server))
+
+/** For checking someone's account. Servers they don't use have no record of them, and shouldn't learn that we know them. */
+internal fun AndroidHaydnBetaController.relayClientForPeer(accountIdHex: String): HttpRelayClient {
+    val archived = bundle.appState.conversations.filter { it.isReadOnlyArchive }.map { it.id }.toSet()
+    val (old, active) = bundle.conversationMeta.entries.filter { it.value.peerAccountIdHex == accountIdHex }.partition { it.key in archived }
+    val chats = active.ifEmpty { old }.map { it.value.originOperatorUrl }
+    return relayClientOn(
+        chats.ifEmpty {
+            bundle.pendingOutgoingInvites.values.filter { it.creatorAccount == accountIdHex }.map { it.originOperatorUrl } +
+                bundle.verifiedIntroductions.values.filter { it.senderAccount == accountIdHex }.map { it.originOperatorUrl }
+        },
+    )
+}
+
+private fun AndroidHaydnBetaController.relayClientOn(servers: Collection<String>): HttpRelayClient {
+    val own = bundle.appState.relayUrls
+    val ownClean = own.map(::clean).toSet()
+    val (mine, others) = servers.map(::clean).filter { it.isNotEmpty() }.distinct().partition { it in ownClean }
+    if (others.isEmpty()) return relayClient()
+    // Only the user's own servers pass requests on, so a chat server never sees traffic for another one.
+    return relayClientFor(if (mine.isEmpty()) others else own + others, through = own)
+}
+
+/** Where a file for [conversationId] must go so that everyone in it can fetch it. */
+internal fun PersistedBetaBundle.mediaServers(conversationId: String): List<String> {
+    val group = smallGroups[conversationId]
+    val archived = appState.conversations.filter { it.isReadOnlyArchive }.map { it.id }.toSet()
+    val chats = if (group == null) listOfNotNull(conversationMeta[conversationId]) else {
+        conversationMeta.filterKeys { it !in archived }.values
+            .filter { it.peerAccountIdHex in group.memberAccountIds && it.peerAccountIdHex != appState.meAccountIdHex }
+    }
+    return chats.map { clean(it.originOperatorUrl) }.filter { it.isNotEmpty() }.distinct()
+}
+
+/** Puts the user's own account record on [server], which refuses requests from accounts it doesn't know. */
+internal suspend fun AndroidHaydnBetaController.shareAccountWithChatServer(server: String) {
+    val target = clean(server)
+    val own = bundle.appState.relayUrls
+    if (target.isEmpty() || own.any { clean(it) == target }) return
+    val me = bundle.appState.meAccountIdHex
+    val statement = requireNotNull(bundle.myLatestStatementJson) { "Missing own statement" }
+    val current = "$me|${PlatformCrypto.sha256(statement.toByteArray(Charsets.UTF_8)).toHexLower()}"
+    if (sharedAccountRecords[target] == current) return
+    backfillAccountHistoryToOperators(
+        accountIdHex = me,
+        targetUrls = listOf(target),
+        donorUrls = own,
+        extraKnownStatements = listOf(statement),
+        requireAllDestinations = true,
+        through = own,
+    )
+    sharedAccountRecords[target] = current
+}
+
+/**
+ * Tells every chat server about a changed account, for example after a browser was removed. True if all of them know.
+ * A server that doesn't answer is left alone for a minute, unless [now] is set, so it can't hold up the other chats.
+ */
+internal suspend fun AndroidHaydnBetaController.updateChatServers(now: Boolean = false): Boolean =
+    bundle.chatServers(includeArchived = false).map { server ->
+        val retryAt = chatServerRetryAtMs[server]
+        if (!now && retryAt != null && SystemClock.elapsedRealtime() < retryAt) return@map false
+        runCatching { shareAccountWithChatServer(server) }
+            .onSuccess { chatServerRetryAtMs.remove(server) }
+            .onFailure { chatServerRetryAtMs[server] = SystemClock.elapsedRealtime() + CHAT_SERVER_RETRY_MS }
+            .isSuccess
+    }.all { it }
+
+/**
+ * A server that was restored from a backup can miss the user's last changes, or a new account altogether. It then
+ * refuses the account until it has the newest record, which this phone still holds.
+ */
+internal suspend fun AndroidHaydnBetaController.sendOwnRecordAgain() {
+    val me = bundle.appState.meAccountIdHex
+    val latest = bundle.myLatestStatementJson ?: return
+    val older = relayClient().fetchAccountStatementsFromChecked(me, 1L, statementVerifier(), requireAllOperators = false)
+        .getOrElse { emptyList() }
+    val records = (older + latest).associateBy { verifyStatementJsonAndMeta(me, it, previousJson = null).revision }.toSortedMap()
+    val own = bundle.appState.relayUrls
+    for (server in own) {
+        val relay = relayClientFor(listOf(server), through = own)
+        val known = runCatching { relay.fetchLatestAccountStatementChecked(me, statementVerifier(), requireAllOperators = false) }
+            .getOrNull() as? StatementFetchResult.Found
+        // It takes the ones that follow what it has, and refuses the others.
+        records.tailMap((known?.revision ?: 0L) + 1L).values.forEach { record ->
+            runCatching { relay.publishAccountStatement(me, record, requireAllOperators = true) }
+        }
+    }
+}

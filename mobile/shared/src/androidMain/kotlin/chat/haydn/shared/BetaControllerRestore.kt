@@ -48,6 +48,7 @@ internal suspend fun AndroidHaydnBetaController.backfillAccountHistoryToOperator
     expectedRevision: Long? = null,
     expectedDigestHex: String? = null,
     requireAllDestinations: Boolean = (targetUrls.size >= 2),
+    through: List<String>? = null,
 ): List<String> {
     val historyByRev = java.util.TreeMap<Long, String>()
     val digestByRev = mutableMapOf<Long, String>()
@@ -68,7 +69,7 @@ internal suspend fun AndroidHaydnBetaController.backfillAccountHistoryToOperator
 
     val distinctDonors = (donorUrls + targetUrls).distinct()
     if (distinctDonors.isNotEmpty()) {
-        val donorRelay = relayClientFor(distinctDonors)
+        val donorRelay = relayClientFor(distinctDonors, through = through ?: distinctDonors)
         val donorRes = donorRelay.fetchAccountStatementsFromChecked(
             accountIdHex = accountIdHex,
             fromRevision = 1L,
@@ -92,7 +93,7 @@ internal suspend fun AndroidHaydnBetaController.backfillAccountHistoryToOperator
     var lastDestErr: Throwable? = null
     for (dest in targetUrls.distinct()) {
         try {
-            val singleDest = relayClientFor(listOf(dest), through = targetUrls)
+            val singleDest = relayClientFor(listOf(dest), through = through ?: targetUrls)
             val destHead = singleDest.fetchLatestAccountStatementChecked(
                 accountIdHex = accountIdHex,
                 verifier = statementVerifier(),
@@ -130,7 +131,7 @@ internal suspend fun AndroidHaydnBetaController.backfillAccountHistoryToOperator
         throw (lastDestErr ?: IOException("No destination operators accepted account history backfill"))
     }
 
-    val destRelay = relayClientFor(targetUrls)
+    val destRelay = relayClientFor(targetUrls, through = through ?: targetUrls)
     if (expectedRevision != null && !expectedDigestHex.isNullOrEmpty()) {
         when (
             val confirm = destRelay.fetchLatestAccountStatementChecked(

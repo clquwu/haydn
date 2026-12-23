@@ -9,6 +9,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -63,17 +64,22 @@ internal const val INVITE_LIFE_MS = 24L * 60 * 60 * 1000
 
 /** As long as Coppice keeps the slot anyway, so a member who is away for days needs only one. */
 internal const val GROUP_INVITE_LIFE_MS = 6L * INVITE_LIFE_MS
+private const val MAX_FILE_BYTES = 7 * 1024 * 1024
 internal const val ANDROID_MAX_OUTBOX_BYTES = 4 * 1024 * 1024
 
 internal class MalformedMailboxFrameException(message: String, cause: Throwable? = null) : Exception(message, cause)
 
 internal class CoppiceCommandError(val code: String) : IllegalStateException("Coppice error: $code")
 
+/** Only the debug build says so in its manifest, also when it is shrunk like a release. */
+fun Context.isTestBuild(): Boolean =
+    packageManager.getApplicationInfo(packageName, android.content.pm.PackageManager.GET_META_DATA).metaData?.getBoolean("chat.haydn.TEST_BUILD") == true
+
 class AndroidHaydnBetaController(
     context: Context,
 ) : HaydnBetaController {
 
-    internal val appContext = context.applicationContext
+    internal val appContext = context.applicationContext.also(NetworkWatch::start)
     internal val stateStore = AndroidEncryptedStateStore(appContext)
     internal val p0Engine = AndroidCoppiceEngine(appContext)
     internal val callSm = CallStateMachine()
@@ -177,6 +183,16 @@ class AndroidHaydnBetaController(
     internal val deploymentHex = HaydnConstants.DEPLOYMENT_BETA_V1_HEX
 
     internal var cachedRelayUrls: List<String> = emptyList()
+    private var cachedChatServers: Set<String> = emptySet()
+    private val serverOutages = ServerOutages()
+    /** The signed list of servers, once it was read. */
+    @Volatile
+    internal var serverList: ServerList? = null
+
+    private val serverKeyring = ServerKeyring({ serverList }) { bundle.serverIdentities }
+    /** Which version of the user's own account record each chat server has, since the app started. */
+    internal val sharedAccountRecords = java.util.concurrent.ConcurrentHashMap<String, String>()
+    internal val chatServerRetryAtMs = java.util.concurrent.ConcurrentHashMap<String, Long>()
     internal var cachedRelaySocks5: String = ""
     internal var cachedRelayOhttp: String = ""
     internal var cachedRelayClient: HttpRelayClient? = null
@@ -191,6 +207,7 @@ class AndroidHaydnBetaController(
     internal var cachedAccount: CoppiceAccount? = null
     internal val cachedKeyStores = mutableMapOf<String, CoppiceKeyStore>()
     internal var lastFullHousekeepingAtMs: Long = 0L
+    internal val changeMemory = ChangeMemory()
     internal var nextSpaceRestoreMs: Long = 0L
 
     /**
@@ -428,12 +445,14 @@ class AndroidHaydnBetaController(
         val urls = app.relayUrls
         val socks = app.socks5ProxyAddress
         val ohttp = app.ohttpGatewayUrl
+        val chatServers = bundle.chatServers()
         val existing = cachedRelayClient
-        if (existing != null && cachedRelayUrls == urls && cachedRelaySocks5 == socks && cachedRelayOhttp == ohttp) {
+        if (existing != null && cachedRelayUrls == urls && cachedChatServers == chatServers && cachedRelaySocks5 == socks && cachedRelayOhttp == ohttp) {
             return existing
         }
         val created = relayClientFor(urls)
         cachedRelayUrls = urls
+        cachedChatServers = chatServers
         cachedRelaySocks5 = socks
         cachedRelayOhttp = ohttp
         cachedRelayClient = created
@@ -446,6 +465,9 @@ class AndroidHaydnBetaController(
         socks5ProxyAddress = bundle.appState.socks5ProxyAddress,
         ohttpGatewayUrl = bundle.appState.ohttpGatewayUrl,
         routingUrls = through,
+        otherChatServers = bundle.chatServers(),
+        keyring = serverKeyring,
+        outages = serverOutages,
     )
 
     /**
@@ -544,7 +566,7 @@ class AndroidHaydnBetaController(
     }
 
     internal fun commitBundle(next: PersistedBetaBundle) {
-        val normalized = reconcileVaultBindings(next)
+        val normalized = reconcileVaultBindings(next.copy(serverIdentities = next.identitiesInUse(serverKeyring.learned)))
         val persisted = stateStore.save(normalized)
         // Audit Codex R11-M09: whenever stateStore.save() compacts a >500-message chat while older history
         // is already hydrated for that chat, retain any displaced messages in hydratedOlderMessages so ZERO
@@ -664,8 +686,9 @@ class AndroidHaydnBetaController(
         }
     }
 
-    internal fun isDebuggableBuild(): Boolean =
-        (appContext.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0
+    private val testBuild by lazy { appContext.isTestBuild() }
+
+    internal fun isDebuggableBuild(): Boolean = testBuild
 
     /**
      * Audit R8-M13 / Codex R9-M14: canonicalize & validate operator URLs against the active Android build's
@@ -825,6 +848,7 @@ class AndroidHaydnBetaController(
             } else if (hasState) {
                 // Audit H-07 & R2-H07: existing protected state without onboarded projection -> fail closed!
                 bundle = PersistedBetaBundle()
+                serverKeyring.clear()
                 _state.value = HaydnAppState(
                     storageInitState = StorageInitState.LOCKED_OR_CORRUPTED,
                     hasPendingRestore = restoreStillPending,
@@ -851,6 +875,7 @@ class AndroidHaydnBetaController(
         } catch (t: Throwable) {
             // Audit H-07 & H-04: NEVER retain an unvalidated bundle or treat locked/corrupted Keystore as fresh!
             bundle = PersistedBetaBundle()
+            serverKeyring.clear()
             _state.value = HaydnAppState(
                 storageInitState = StorageInitState.LOCKED_OR_CORRUPTED,
                 lastError = HaydnErrorCopy.ACCOUNT_UNAVAILABLE,
@@ -879,12 +904,7 @@ class AndroidHaydnBetaController(
     )
 
     override suspend fun updateDisplayName(newName: String): Result<Unit> = serializedTx {
-        runCatching {
-            val updated = bundle.appState.withUpdatedDisplayName(newName)
-            if (updated.meName != bundle.appState.meName) {
-                commitBundle(bundle.copy(appState = updated))
-            }
-        }
+        runCatching { updateDisplayNameLocked(newName) }
     }
 
     override suspend fun updateRelayUrls(urls: List<String>): Result<Unit> = serializedTx {
@@ -901,42 +921,12 @@ class AndroidHaydnBetaController(
                 return@runCatching
             }
 
-            // Audit Codex R9-M07 / Codex R10-M02 / Neon R10-L01:
-            // Check COMPLETE durable origin dependency inventory BEFORE removing any operator
-            // (active unarchived chats, outbound invites/handles, owner decisions, group registrations,
-            // unexpired published invite offers, verified incoming introductions, and incoming handle requests!).
-            val nowMs = PlatformCrypto.nowEpochMillis()
+            // Chats, invites and groups keep using their server without it. Only usernames need it.
             val newSet = cleaned.map { it.trim().trimEnd('/').lowercase() }.toSet()
-            val archivedIds = bundle.appState.conversations.filter { it.isReadOnlyArchive }.map { it.id }.toSet()
             val dependentOrigins = buildList {
-                bundle.conversationMeta.forEach { (gid, m) ->
-                    val orig = m.originOperatorUrl.trim().trimEnd('/').lowercase()
-                    if (orig.isNotEmpty() && gid !in archivedIds && orig !in newSet) add("active chat $gid ($orig)")
-                }
-                bundle.pendingOutgoingInvites.values.forEach { inv ->
-                    val orig = inv.originOperatorUrl.trim().trimEnd('/').lowercase()
-                    if (orig.isNotEmpty() && orig !in newSet) add("pending invite ${inv.token} ($orig)")
-                }
                 bundle.pendingOutgoingHandles.values.forEach { h ->
                     val orig = h.originOperatorUrl.trim().trimEnd('/').lowercase()
                     if (orig.isNotEmpty() && orig !in newSet) add("pending handle @${h.handle} ($orig)")
-                }
-                bundle.pendingOwnerDecisions.values.forEach { d ->
-                    val orig = d.originOperatorUrl.trim().trimEnd('/').lowercase()
-                    if (orig.isNotEmpty() && orig !in newSet) add("pending decision ${d.key} ($orig)")
-                }
-                bundle.pendingGroupRegistrations.values.forEach { r ->
-                    val orig = r.originOperatorUrl.trim().trimEnd('/').lowercase()
-                    if (orig.isNotEmpty() && orig !in newSet) add("pending group registration ${r.key} ($orig)")
-                }
-                bundle.publishedInviteOffers.values.forEach { pub ->
-                    val orig = pub.originOperatorUrl.trim().trimEnd('/').lowercase()
-                    val unexpired = pub.expiresAtMs == 0L || pub.expiresAtMs >= nowMs
-                    if (orig.isNotEmpty() && unexpired && orig !in newSet) add("published invite ${pub.token} ($orig)")
-                }
-                bundle.verifiedIntroductions.values.forEach { intro ->
-                    val orig = intro.originOperatorUrl.trim().trimEnd('/').lowercase()
-                    if (orig.isNotEmpty() && orig !in newSet) add("incoming invite ${intro.token} ($orig)")
                 }
                 bundle.appState.pendingHandleRequests.forEach { hreq ->
                     val orig = hreq.originOperatorUrl.trim().trimEnd('/').lowercase()
@@ -969,7 +959,11 @@ class AndroidHaydnBetaController(
                 }
             }
             require(dependentOrigins.isEmpty()) {
-                "You still need this server for a chat, invite or username. Keep it in the list for now."
+                if (dependentOrigins.all { it == CHECKING_USERNAME }) {
+                    "Haydn is still checking whether you have a username on this server. Try again in a minute."
+                } else {
+                    "You still need this server for your username. Keep it in the list for now."
+                }
             }
 
             // Audit Neon R9-H03 / Codex R10-H01: idempotent per-destination suffix backfill (tolerating unreachable
@@ -1140,8 +1134,11 @@ class AndroidHaydnBetaController(
 
     override suspend fun generateSingleUseInvite(): Result<Pair<String, String>> = serializedTx { runCatching { createInvite() } }
 
-    /** With [forGroupMember], the invite is for that account only and stays off the screen. */
-    internal suspend fun createInvite(forGroupMember: String = ""): Pair<String, String> {
+    /**
+     * With [forGroupMember], the invite is for that account only and stays off the screen.
+     * [server] puts it on that server instead of one of the user's own.
+     */
+    internal suspend fun createInvite(forGroupMember: String = "", server: String? = null): Pair<String, String> {
         val app = bundle.appState
         require(app.isOnboarded) { "Set up your account first." }
         val token = PlatformCrypto.randomBytes(16).toHexLower()
@@ -1175,7 +1172,7 @@ class AndroidHaydnBetaController(
             .put("expires_at_ms", expires)
         val bodyBytes = bodyObj.toString().toByteArray(Charsets.UTF_8)
         val originOp = try {
-            relayClient().createInvite(bodyBytes, proofSigner("POST", "/v1/invites", bodyBytes))
+            relayClient().createInvite(bodyBytes, proofSigner("POST", "/v1/invites", bodyBytes), strictOperatorUrl = server)
         } catch (t: Throwable) {
             // Roll back pre-persisted unpublished mapping cleanly if relay creation failed
             runCatching {
@@ -1227,10 +1224,10 @@ class AndroidHaydnBetaController(
         }
     }
 
-    override suspend fun reserveInvite(token: String, introText: String): Result<Boolean> =
+    override suspend fun reserveInvite(token: String, introText: String, allowServer: String?): Result<Boolean> =
         serializedTx {
             runCatching {
-                val parsed = parseInviteLinkPins(token, requirePins = true)
+                val parsed = parseInviteLinkPins(token, requirePins = true, allowServer = allowServer)
                 reserveInviteInternal(
                     token = parsed.token,
                     introText = introText,
@@ -1238,6 +1235,8 @@ class AndroidHaydnBetaController(
                     expectedOfferSha256 = parsed.offerSha256Pin!!,
                     strictOriginUrl = parsed.strictOriginUrl,
                 )
+            }.onFailure {
+                if (isDebuggableBuild()) android.util.Log.w("HaydnInvite", "request not sent: ${it.javaClass.simpleName}: ${it.message}")
             }
         }
 
@@ -1252,7 +1251,7 @@ class AndroidHaydnBetaController(
         val app = bundle.appState
         val trimmed = introText.trim().truncateUtf8Bytes(HaydnConstants.MAX_INTRO_TEXT_BYTES)
         require(trimmed.isNotEmpty()) { "Write a short hello first." }
-        val relay = relayClient()
+        val relay = relayClientForChat(strictOriginUrl)
         val preview = requireNotNull(relay.previewInvite(token, strictOperatorUrl = strictOriginUrl)) {
             "Invite not found or expired."
         }
@@ -1273,6 +1272,7 @@ class AndroidHaydnBetaController(
                 preview.creatorAccount,
                 statementVerifier(),
                 requireAllOperators = (relay.operatorUrls.size >= 2),
+                allowOutage = true,
             )
         ) {
             is StatementFetchResult.Found -> {
@@ -1302,7 +1302,8 @@ class AndroidHaydnBetaController(
         }
 
         // Audit R7-M05: advance IntroductionInbox's persistent peer checkpoint before sealing!
-        ensureIntroductionPeerCheckpointUpToDate(preview.creatorAccount, creatorStmt)
+        ensureIntroductionPeerCheckpointUpToDate(preview.creatorAccount, creatorStmt, relay)
+        shareAccountWithChatServer(preview.originOperatorUrl)
 
         // Audit R7-H05: if we already persisted an unsubmitted PendingOutgoingInvite for this token, reuse its
         // exact sealed envelope & receipt for idempotent reservation retry!
@@ -1751,6 +1752,7 @@ class AndroidHaydnBetaController(
                             lookup.accountId,
                             statementVerifier(),
                             requireAllOperators = (relay.operatorUrls.size >= 2),
+                            allowOutage = true,
                         )
                     ) {
                         is StatementFetchResult.Found -> {
@@ -1987,6 +1989,7 @@ class AndroidHaydnBetaController(
                     request.senderAccount,
                     statementVerifier(),
                     requireAllOperators = (relay.operatorUrls.size >= 2),
+                    allowOutage = true,
                 )
             ) {
                 is StatementFetchResult.Found -> {
@@ -2301,10 +2304,10 @@ class AndroidHaydnBetaController(
                 val safeWaveform = waveform.ifEmpty { listOf(20, 45, 70, 50, 35) }.take(256)
                 val nowPre = PlatformCrypto.nowEpochMillis()
                 val eventId = PlatformCrypto.randomBytes(16).toHexLower()
-                val worstCaseMirrors = bundle.appState.relayUrls
+                val worstCaseMirrors = (bundle.mediaServers(conversationId) + bundle.appState.relayUrls).distinct()
                     .filter { isShareableMediaMirrorUrl(it, allowDebugLoopback = isDebuggableBuild()) }
                     .sortedByDescending { it.length }
-                    .take(2)
+                    .take(HaydnConstants.MAX_MEDIA_COPIES)
                 val protoEvent = HaydnEvent(
                     eventIdHex = eventId,
                     createdAtMs = nowPre,
@@ -2351,7 +2354,10 @@ class AndroidHaydnBetaController(
                     ciphertext = ciphertext,
                     proofForOp = proofSigner("PUT", "/v1/blobs/$objectId", ciphertext),
                     mirrorAllHealthy = ciphertext.size <= 512 * 1024,
+                    chatServerUrls = bundle.mediaServers(conversationId),
                 )
+                // The sender's own chat shows it without downloading it again.
+                stateStore.mediaCache.put("file:$objectId", ciphertext)
                 // Audit Neon R8-M04 / R8-M13 / Codex R9-M14: apply explicit shareable media-mirror eligibility policy!
                 val wireMirrors = mirrors.filter { isShareableMediaMirrorUrl(it, allowDebugLoopback = isDebuggableBuild()) }
 
@@ -2463,11 +2469,13 @@ class AndroidHaydnBetaController(
                 // validate the complete prototype FileCard event with worst-case shareable mirror URLs BEFORE
                 // encrypting or uploading any blob to relay storage!
                 require(rawBytes.isNotEmpty()) { HaydnErrorCopy.EMPTY_FILE }
-                require(rawBytes.size <= 7 * 1024 * 1024) { HaydnErrorCopy.LARGE_FILE }
-                val safeName = sanitizeAttachmentName(displayName)
-                val safeMime = mimeType.trim().filter { it.code in 0x20..0x7E }.take(128).ifEmpty { "application/octet-stream" }
+                require(rawBytes.size <= MAX_FILE_BYTES) { HaydnErrorCopy.LARGE_FILE }
+                val givenMime = mimeType.trim().filter { it.code in 0x20..0x7E }.take(128).ifEmpty { "application/octet-stream" }
+                val heif = isHeif(rawBytes, givenMime)
+                val safeMime = if (heif) "image/jpeg" else givenMime
+                val safeName = sanitizeAttachmentName(displayName).let { if (heif) sanitizeAttachmentName(it.substringBeforeLast('.').take(60) + ".jpg") else it }
                 val sanitizedBytes = ExifStripper.stripImageMetadata(
-                    bytes = rawBytes,
+                    bytes = if (heif) heifToJpeg(rawBytes, MAX_FILE_BYTES) else rawBytes,
                     declaredMimeType = safeMime,
                     declaredFileName = safeName,
                 )
@@ -2477,10 +2485,10 @@ class AndroidHaydnBetaController(
                     require(sanitizedSize > 0L) { HaydnErrorCopy.EMPTY_FILE }
                     val nowPre = PlatformCrypto.nowEpochMillis()
                     // Audit Neon/Codex R12-H01: use REAL non-zero eventId & cap worstCaseMirrors to <= 2!
-                    val worstCaseMirrors = bundle.appState.relayUrls
+                    val worstCaseMirrors = (bundle.mediaServers(conversationId) + bundle.appState.relayUrls).distinct()
                         .filter { isShareableMediaMirrorUrl(it, allowDebugLoopback = isDebuggableBuild()) }
                         .sortedByDescending { it.length }
-                        .take(2)
+                        .take(HaydnConstants.MAX_MEDIA_COPIES)
                     val protoEvent = HaydnEvent(
                         eventIdHex = eventId,
                         createdAtMs = nowPre,
@@ -2510,10 +2518,14 @@ class AndroidHaydnBetaController(
                     throw t
                 }
 
-                val objectId = PlatformCrypto.randomBytes(32).toHexLower()
                 val mediaKey = PlatformCrypto.randomBytes(32)
                 val mediaKeyHex = mediaKey.toHexLower()
-                val aad = "haydn.media.v1|$conversationId|$objectId".toByteArray(Charsets.UTF_8)
+                // Without a preview the others just load the whole photo.
+                val preview = if (safeMime.startsWith("image/") && safeMime != "image/gif") {
+                    runCatching { sealPreview(conversationId, mediaKey, sanitizedBytes) }.getOrNull()
+                } else null
+                val objectId = preview?.photoIdHex ?: PlatformCrypto.randomBytes(32).toHexLower()
+                val aad = mediaAad(conversationId, objectId)
                 val paddedBytes = MediaBlobPadding.pad(sanitizedBytes)
                 val ciphertext = try {
                     PlatformCrypto.aes256GcmEncrypt(mediaKey, paddedBytes, aad)
@@ -2526,12 +2538,30 @@ class AndroidHaydnBetaController(
                 val shaHex = PlatformCrypto.sha256(ciphertext).toHexLower()
 
                 // Not inside serializedTx: a large upload would hold up every message and call.
-                val mirrors = relayClient().putEncryptedBlob(
-                    objectIdHex = objectId,
-                    ciphertext = ciphertext,
-                    proofForOp = proofSigner("PUT", "/v1/blobs/$objectId", ciphertext),
-                    mirrorAllHealthy = ciphertext.size <= 512 * 1024,
-                )
+                val servers = bundle.mediaServers(conversationId)
+                val mirrors = coroutineScope {
+                    if (preview != null) launch {
+                        runCatching {
+                            relayClient().putEncryptedBlob(
+                                objectIdHex = preview.idHex,
+                                ciphertext = preview.sealed,
+                                proofForOp = proofSigner("PUT", "/v1/blobs/${preview.idHex}", preview.sealed),
+                                mirrorAllHealthy = true,
+                                chatServerUrls = servers,
+                            )
+                            stateStore.mediaCache.put("file:${preview.idHex}", preview.sealed)
+                        }.onFailure { if (it is CancellationException) throw it }
+                    }
+                    relayClient().putEncryptedBlob(
+                        objectIdHex = objectId,
+                        ciphertext = ciphertext,
+                        proofForOp = proofSigner("PUT", "/v1/blobs/$objectId", ciphertext),
+                        mirrorAllHealthy = ciphertext.size <= 512 * 1024,
+                        chatServerUrls = servers,
+                    )
+                }
+                // The sender's own chat shows it without downloading it again.
+                stateStore.mediaCache.put("file:$objectId", ciphertext)
                 // Audit Neon R8-M04 / R8-M13 / Codex R9-M14: apply explicit shareable media-mirror eligibility policy!
                 val wireMirrors = mirrors.filter { isShareableMediaMirrorUrl(it, allowDebugLoopback = isDebuggableBuild()) }
 
@@ -2615,6 +2645,57 @@ class AndroidHaydnBetaController(
         }
     }
 
+    private fun mediaAad(conversationId: String, objectIdHex: String) = "haydn.media.v1|$conversationId|$objectIdHex".toByteArray(Charsets.UTF_8)
+
+    private class SealedPreview(val idHex: String, val sealed: ByteArray, val photoIdHex: String)
+
+    private fun sealPreview(conversationId: String, photoKey: ByteArray, photo: ByteArray): SealedPreview? {
+        val preview = photoPreview(photo) ?: return null
+        val address = PreviewAddress(photoKey)
+        val padded = MediaBlobPadding.pad(preview)
+        val sealed = try {
+            PlatformCrypto.aes256GcmEncrypt(address.key, padded, mediaAad(conversationId, address.idHex))
+        } finally {
+            address.key.fill(0)
+            padded.fill(0)
+            preview.fill(0)
+        }
+        return SealedPreview(address.idHex, sealed, PreviewAddress.photoIdHex(photoKey, sealed))
+    }
+
+    override suspend fun loadPhoto(
+        groupIdHex: String,
+        objectIdHex: String,
+        keyHex: String,
+        expectedSha256Hex: String,
+        mirrorOperators: List<String>,
+    ): Result<ByteArray> = withContext(Dispatchers.Default) {
+        val preview = runCatching { loadPreview(groupIdHex, objectIdHex, keyHex, mirrorOperators) }
+            .onFailure { if (it is CancellationException) throw it }.getOrNull()
+        if (preview != null) Result.success(preview)
+        else downloadAndDecryptMedia(groupIdHex, objectIdHex, keyHex, expectedSha256Hex, mirrorOperators)
+    }
+
+    private suspend fun loadPreview(groupIdHex: String, photoIdHex: String, photoKeyHex: String, servers: List<String>): ByteArray? {
+        val photoKey = photoKeyHex.hexToBytes()
+        val address = PreviewAddress(photoKey)
+        try {
+            val cache = stateStore.mediaCache
+            val name = "file:${address.idHex}"
+            val kept = withContext(Dispatchers.IO) { cache.get(name) }
+            // Nothing to save when the whole photo is here already.
+            if (kept == null && withContext(Dispatchers.IO) { cache.has("file:$photoIdHex") }) return null
+            val sealed = kept ?: (relayClient().getEncryptedBlobChecked(address.idHex, servers, null) as? MediaDownloadResult.Ok)?.bytes ?: return null
+            if (PreviewAddress.photoIdHex(photoKey, sealed) != photoIdHex) return null
+            val padded = PlatformCrypto.aes256GcmDecrypt(address.key, sealed, mediaAad(groupIdHex, address.idHex))
+            if (kept == null) withContext(Dispatchers.IO) { cache.put(name, sealed) }
+            return MediaBlobPadding.unpad(padded)
+        } finally {
+            address.key.fill(0)
+            photoKey.fill(0)
+        }
+    }
+
     override suspend fun downloadAndDecryptMedia(
         groupIdHex: String,
         objectIdHex: String,
@@ -2629,7 +2710,9 @@ class AndroidHaydnBetaController(
             require(Regex("^[0-9a-f]{64}$").matches(expectedShaLower)) {
                 "Missing or invalid media SHA-256 commitment. Refusing unauthenticated blob."
             }
-            val ciphertext = when (
+            val cached = withContext(Dispatchers.IO) { stateStore.mediaCache.get("file:$objectIdHex") }
+                ?.takeIf { PlatformCrypto.sha256(it).toHexLower() == expectedShaLower }
+            val ciphertext = cached ?: when (
                 val res = relayClient().getEncryptedBlobChecked(
                     objectIdHex = objectIdHex,
                     mirrorOperators = mirrorOperators,
@@ -2655,6 +2738,8 @@ class AndroidHaydnBetaController(
             } finally {
                 key.fill(0)
             }
+            // Only what could be opened is worth keeping.
+            if (cached == null) withContext(Dispatchers.IO) { stateStore.mediaCache.put("file:$objectIdHex", ciphertext) }
             MediaBlobPadding.unpad(decrypted)
         }
     }
@@ -2672,7 +2757,12 @@ class AndroidHaydnBetaController(
     }
 
     override suspend fun downloadRelayGif(pathOrUrl: String): Result<ByteArray> =
-        runCatching { relayClient().downloadRelayGif(pathOrUrl) }
+        runCatching {
+            withContext(Dispatchers.IO) { stateStore.mediaCache.get("gif:$pathOrUrl") }
+                ?: relayClient().downloadRelayGif(pathOrUrl).also { gif ->
+                    withContext(Dispatchers.IO) { stateStore.mediaCache.put("gif:$pathOrUrl", gif) }
+                }
+        }
 
     override suspend fun toggleFavoriteGif(gif: GifSearchItem): Result<Boolean> = serializedTx {
         runCatching {

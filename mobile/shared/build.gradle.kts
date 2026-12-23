@@ -9,7 +9,7 @@ kotlin {
 
     android {
         namespace = "chat.haydn.shared"
-        compileSdk = 37
+        compileSdk { version = release(37) { minorApiLevel = 0 } }
         minSdk = 28
 
         withHostTestBuilder {}

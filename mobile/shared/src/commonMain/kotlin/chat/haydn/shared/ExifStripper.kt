@@ -6,7 +6,8 @@ package chat.haydn.shared
  * - **JPEG:** parses ALL segments and entropy-coded scans cleanly through EOI (`0xFF 0xD9`),
  *   **allowlisting ONLY** clean 14-byte `JFIF\0` (`xThumb == 0 && yThumb == 0`) inside `APP0`,
  *   stripping all other `APP0` (`JFXX`, `AVI1`, thumbnails), `APP1..APP15`, and `COM`, while
- *   failing closed on malformed markers or trailing bytes after EOI.
+ *   failing closed on malformed markers. Of the EXIF data only the rotation stays, written anew. What
+ *   follows EOI (the video of a motion photo, the second picture of an Ultra HDR photo) is left out.
  * - **PNG:** **allowlists ONLY** safe standard rendering chunks (`IHDR`, `PLTE`, `IDAT`, `IEND`,
  *   `tRNS`, `gAMA`, `cHRM`, `sRGB`, `sBIT`, `bKGD`, `pHYs`, `acTL`, `fcTL`, `fdAT`), stripping
  *   `eXIf`, `tEXt`, `zTXt`, `iTXt`, `tIME`, `iCCP`, and all private ancillary chunks.
@@ -158,10 +159,12 @@ object ExifStripper {
     }
 
     private fun stripJpeg(bytes: ByteArray): ByteArray {
-        val out = ByteArray(bytes.size)
+        // Room for the rotation, which can be a little longer than what it replaces.
+        val out = ByteArray(bytes.size + ROTATION_SEGMENT.size)
         var outLen = 0
         out[outLen++] = 0xFF.toByte()
         out[outLen++] = 0xD8.toByte()
+        var rotationDone = false
 
         var i = 2
         while (i < bytes.size) {
@@ -175,11 +178,8 @@ object ExifStripper {
             val marker = bytes[i].toInt() and 0xff
             i++
 
-            // EOI (0xD9): must terminate cleanly with zero trailing bytes (Audit R2-L01)
+            // The picture ends here. Nothing after it is copied.
             if (marker == 0xD9) {
-                if (i != bytes.size) {
-                    throw IllegalArgumentException("Trailing bytes after JPEG EOI. Refusing unstripped metadata.")
-                }
                 out[outLen++] = 0xFF.toByte()
                 out[outLen++] = 0xD9.toByte()
                 return out.copyOf(outLen)
@@ -252,10 +252,52 @@ object ExifStripper {
                 out[outLen++] = marker.toByte()
                 bytes.copyInto(out, outLen, i, i + segLen)
                 outLen += segLen
+            } else if (marker == 0xE1 && !rotationDone) {
+                val rotation = exifRotation(bytes, i + 2, i + segLen)
+                if (rotation in 2..8) {
+                    ROTATION_SEGMENT.copyInto(out, outLen)
+                    out[outLen + ROTATION_AT] = rotation.toByte()
+                    outLen += ROTATION_SEGMENT.size
+                    rotationDone = true
+                }
             }
             i += segLen
         }
         throw IllegalArgumentException("JPEG missing EOI marker. Refusing unstripped image.")
+    }
+
+    /** EXIF with a single entry, the rotation (0x0112). Cameras save photos as the sensor saw them, and this says how to turn them. */
+    private val ROTATION_SEGMENT = intArrayOf(
+        0xFF, 0xE1, 0x00, 0x22, 'E'.code, 'x'.code, 'i'.code, 'f'.code, 0, 0,
+        'M'.code, 'M'.code, 0, 0x2A, 0, 0, 0, 8,
+        0, 1, 0x01, 0x12, 0, 3, 0, 0, 0, 1, 0, 0, 0, 0,
+        0, 0, 0, 0,
+    ).map { it.toByte() }.toByteArray()
+    private const val ROTATION_AT = 29
+
+    /** 1 to 8, or 0 if [bytes] from [start] to [end] is no EXIF with a rotation. */
+    private fun exifRotation(bytes: ByteArray, start: Int, end: Int): Int {
+        if (end - start < 14 || bytes.copyOfRange(start, start + 6).decodeToString() != "Exif\u0000\u0000") return 0
+        val tiff = start + 6
+        val big = when (bytes[tiff].toInt() to bytes[tiff + 1].toInt()) {
+            'M'.code to 'M'.code -> true
+            'I'.code to 'I'.code -> false
+            else -> return 0
+        }
+        fun number(at: Int, length: Int): Long {
+            if (at < tiff || at + length > end) return -1
+            var value = 0L
+            for (n in 0 until length) value = (value shl 8) or (bytes[if (big) at + n else at + length - 1 - n].toLong() and 0xff)
+            return value
+        }
+        val first = number(tiff + 4, 4)
+        if (first !in 8..(end - tiff).toLong()) return 0
+        val table = tiff + first.toInt()
+        for (n in 0 until number(table, 2).coerceIn(0, 200).toInt()) {
+            val entry = table + 2 + n * 12
+            if (number(entry, 2) == 0x0112L) return number(entry + 8, 2).takeIf { number(entry + 2, 2) == 3L && it in 1..8 }?.toInt() ?: 0
+        }
+        return 0
     }
 
     private fun stripPng(bytes: ByteArray): ByteArray {
@@ -306,10 +348,8 @@ object ExifStripper {
             i += totalChunk
             chunkIndex++
             if (type == "IEND") {
+                // The picture ends here. Nothing after it is copied.
                 sawIend = true
-                if (i != bytes.size) {
-                    throw IllegalArgumentException("Trailing bytes after PNG IEND. Refusing unstripped metadata.")
-                }
                 break
             }
         }

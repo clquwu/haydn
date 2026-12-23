@@ -53,6 +53,7 @@ internal suspend fun AndroidHaydnBetaController.refreshOwnStatementsStrict() {
             fromRevision = currentRev + 1,
             verifier = statementVerifier(),
             requireAllOperators = (relay.operatorUrls.size >= 2),
+            allowOutage = true,
             expectedMinRevision = currentRev,
             expectedDigestAtMinRev = cachedInfo?.digestHex,
         )
@@ -185,7 +186,7 @@ internal suspend fun AndroidHaydnBetaController.refreshPeerStatementsStrict(peer
     val cachedInfo = cachedJson?.let { verifyStatementJsonAndMeta(peerAccount, it, previousJson = null) }
     val currentRev = cachedInfo?.revision ?: 0L
     val prevDevices = cachedInfo?.devicePubKeys ?: emptySet()
-    val relay = relayClient()
+    val relay = relayClientForPeer(peerAccount)
     // Audit H-02 / R3-M04 / R7-H06: check /latest against trusted local (revision, digest) even single-op,
     // and require all configured operators when >= 2 are configured to block split-view withholding!
     val newer = relay
@@ -194,6 +195,7 @@ internal suspend fun AndroidHaydnBetaController.refreshPeerStatementsStrict(peer
             fromRevision = currentRev + 1,
             verifier = statementVerifier(),
             requireAllOperators = (relay.operatorUrls.size >= 2),
+            allowOutage = true,
             expectedMinRevision = currentRev,
             expectedDigestAtMinRev = cachedInfo?.digestHex,
         )

@@ -3,5 +3,8 @@
     xmlns:tools="http://schemas.android.com/tools">
     <application
         android:networkSecurityConfig="@xml/network_security_config"
-        tools:replace="android:networkSecurityConfig" />
+        tools:replace="android:networkSecurityConfig">
+        <!-- Lets this build use servers on the same computer. A release never has it. See isTestBuild. -->
+        <meta-data android:name="chat.haydn.TEST_BUILD" android:value="true" />
+    </application>
 </manifest>

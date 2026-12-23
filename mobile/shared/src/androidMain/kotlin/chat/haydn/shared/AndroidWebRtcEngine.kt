@@ -2,6 +2,7 @@ package chat.haydn.shared
 
 import android.content.Context
 import android.media.AudioManager
+import android.os.SystemClock
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.withTimeout
 import org.webrtc.AudioSource
@@ -69,6 +70,9 @@ class AndroidWebRtcEngine(
     private var surfaceTextureHelper: SurfaceTextureHelper? = null
 
     private val peerConnections = ConcurrentHashMap<String, PeerConnection>()
+
+    /** Connections that were closed, and when. See [freeClosedLocked]. */
+    private val closed = mutableListOf<Pair<Long, PeerConnection>>()
     private val pendingRemoteIce = ConcurrentHashMap<String, MutableList<IceCandidate>>()
     // Room for all seven others in a group.
     private val ringingIce = RingingIceBuffer<IceCandidate>(maxPerCall = 448)
@@ -194,7 +198,15 @@ class AndroidWebRtcEngine(
     ): PeerConnection {
         ensureLocalMediaLocked(enableVideo)
         val f = requireNotNull(factory)
-        peerConnections.remove(peerKey)?.close()
+        freeClosedLocked()
+        peerConnections.remove(peerKey)?.let { previous ->
+            closeLocked(previous)
+            // Its video is freed with it.
+            if (!activeIsGroup) {
+                remoteSink?.let { sink -> currentRemoteVideoTrack?.removeSink(sink) }
+                currentRemoteVideoTrack = null
+            }
+        }
         remoteDescSet[peerKey] = false
         iceModes[peerKey] = iceMode
         val cfg = buildRtcConfig(iceMode, turnServers)
@@ -395,11 +407,28 @@ class AndroidWebRtcEngine(
         }
     }
 
+    private fun closeLocked(connection: PeerConnection) {
+        runCatching { connection.close() }
+        closed += SystemClock.elapsedRealtime() to connection
+    }
+
+    /**
+     * Gives back the memory of connections that were closed a while ago. Not at once: an offer or answer that is
+     * still being made uses the connection outside the lock, and using a freed one crashes the app.
+     */
+    private fun freeClosedLocked() {
+        val old = SystemClock.elapsedRealtime() - FREE_AFTER_MS
+        closed.filter { (at, _) -> at <= old }.forEach { closing ->
+            closed -= closing
+            runCatching { closing.second.dispose() }
+        }
+    }
+
     /** Closes the connection to one person in a group call. */
     fun removePeer(callIdHex: String, peerKey: String) {
         synchronized(lock) {
             if (activeCallId != callIdHex) return
-            peerConnections.remove(peerKey)?.let { runCatching { it.close() } }
+            peerConnections.remove(peerKey)?.let(::closeLocked)
             pendingRemoteIce.remove(peerKey)
             remoteDescSet.remove(peerKey)
             iceModes.remove(peerKey)
@@ -418,9 +447,7 @@ class AndroidWebRtcEngine(
         activeIsGroup = false
         desiredMuted = false
         desiredSpeaker = null
-        for ((_, pc) in peerConnections) {
-            runCatching { pc.close() }
-        }
+        peerConnections.values.forEach(::closeLocked)
         peerConnections.clear()
         pendingRemoteIce.clear()
         remoteDescSet.clear()
@@ -525,5 +552,10 @@ class AndroidWebRtcEngine(
             sdp,
         )
         withTimeout(10_000L) { d.await() }
+    }
+
+    private companion object {
+        /** Longer than any offer or answer may take. */
+        const val FREE_AFTER_MS = 60_000L
     }
 }

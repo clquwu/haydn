@@ -4,6 +4,8 @@ package chat.haydn.app
 
 import androidx.activity.compose.LocalActivity
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.input.TextFieldState
@@ -17,6 +19,7 @@ import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -24,12 +27,19 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import chat.haydn.shared.HandlePolicy
 import chat.haydn.shared.HaydnAppState
 import chat.haydn.shared.HaydnBetaController
+import chat.haydn.shared.OhttpRoutingPolicy
+import chat.haydn.shared.ServerList
+import chat.haydn.shared.ListedServer
 import chat.haydn.shared.RelayAttestationStatus
 import kotlinx.coroutines.launch
 
@@ -84,6 +94,7 @@ internal fun DisplayNameRow(
     onUpdateDisplayName: suspend (String) -> Result<Unit>,
 ) {
     val scope = rememberCoroutineScope()
+    val focus = LocalFocusManager.current
     val name = remember(state.meName) { TextFieldState(state.meName) }
     var saving by remember { mutableStateOf(false) }
     var saved by remember { mutableStateOf<Boolean?>(null) }
@@ -94,6 +105,7 @@ internal fun DisplayNameRow(
         DisplayNameField(name, enabled = !saving)
         Button(
             onClick = {
+                focus.clearFocus()
                 saving = true
                 saved = null
                 scope.launch {
@@ -113,7 +125,7 @@ internal fun DisplayNameRow(
             message = saved?.let { if (it) "Saved" else "Couldn’t save your name. Try again." },
             isError = saved == false,
         )
-        SheetHint("New chats show this name. People you already chat with keep seeing the old one.")
+        SheetHint("Everybody you chat with gets the new name. Spaces you’re in keep the old one.")
     }
 }
 
@@ -177,8 +189,16 @@ internal val HaydnAppState.relayStatusLabel: String
         return if (relayConnected) label else "Last check · $label"
     }
 
+/** Messages written for people pass through. Everything else is about a server that didn't answer as it should. */
+private fun Throwable?.serverListMessage(): String =
+    (this as? IllegalArgumentException)?.message ?: "Couldn’t check these servers. Look at the addresses and try again."
+
 @Composable
-internal fun ServerRow(state: HaydnAppState, onSave: (List<String>) -> Unit) {
+internal fun ServerRow(state: HaydnAppState, list: ServerList?, onSave: suspend (List<String>) -> Result<Unit>) {
+    val scope = rememberCoroutineScope()
+    val focus = LocalFocusManager.current
+    var saving by remember { mutableStateOf(false) }
+    var outcome by remember { mutableStateOf<Result<Unit>?>(null) }
     val field = remember(state.relayUrls) { TextFieldState(state.relayUrls.joinToString(", ")) }
     ExpandableRow("Server addresses", Icons.Rounded.Dns, state.lastSyncLabel) {
         SheetHint(state.relayOperatorLabel)
@@ -191,8 +211,58 @@ internal fun ServerRow(state: HaydnAppState, onSave: (List<String>) -> Unit) {
             keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, keyboardType = KeyboardType.Uri),
         )
         val urls = field.text.split(',').map { it.trim() }.filter { it.isNotEmpty() }
-        FilledTonalButton(onClick = { onSave(urls) }, enabled = urls.isNotEmpty(), modifier = SheetControl) {
-            Text("Save servers")
+        val save = { wanted: List<String> ->
+            // Otherwise the keyboard comes back over the result once the saved text is shown.
+            focus.clearFocus()
+            saving = true
+            outcome = null
+            scope.launch {
+                try {
+                    outcome = onSave(wanted)
+                } finally {
+                    saving = false
+                }
+            }
+            Unit
+        }
+        FilledTonalButton(
+            onClick = { save(urls) },
+            enabled = !saving && urls.isNotEmpty(),
+            modifier = SheetControl,
+        ) {
+            Text(if (saving) "Saving…" else "Save servers")
+        }
+        InlineFeedback(
+            message = outcome?.let { result ->
+                if (result.isSuccess) "Saved" else result.exceptionOrNull().serverListMessage()
+            },
+            isError = outcome?.isFailure == true,
+        )
+        if (list != null) ListedServers(state.relayUrls, list, enabled = !saving) { save(state.relayUrls + it.address) }
+    }
+}
+
+/** Servers from the signed list that aren't used yet, and a word about the ones that aren't on it. */
+@Composable
+private fun ListedServers(used: List<String>, list: ServerList, enabled: Boolean, onAdd: (ListedServer) -> Unit) {
+    val origins = used.map(OhttpRoutingPolicy::normalizeOrigin)
+    val unknown = origins.filter { list.identityOf(it) == null }
+    if (unknown.isNotEmpty()) SheetHint("Not on the server list: ${unknown.joinToString { it.substringAfter("://") }}. You can use ${if (unknown.size == 1) "it" else "them"} all the same.")
+    val more = list.servers.filter { it.address !in origins }
+    if (more.isEmpty()) return
+    Text("Other servers", style = MaterialTheme.typography.titleSmall)
+    more.forEach { server ->
+        val name = server.address.substringAfter("://")
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            Column(Modifier.weight(1f)) {
+                Text(name)
+                Text(
+                    listOf("Run by ${server.operator}", server.country).filter { it.isNotBlank() }.joinToString(" · "),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            TextButton(onClick = { onAdd(server) }, enabled = enabled, modifier = Modifier.semantics { contentDescription = "Add $name" }) { Text("Add") }
         }
     }
 }

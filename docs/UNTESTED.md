@@ -6,24 +6,29 @@ What has not been checked by using the real app against the real servers. "Worki
 - **U**: only unit tests on the phone side.
 - **N**: nothing covers it.
 
+The tests run on a build that is shrunk like a release, because that alone broke starting, accepting contacts and calls once.
+
 Already covered on two phones: setup, invites, text, reply, reaction, offline send, restart, photos, files, voice notes, audio and video calls, group chat, group call, Spaces (create, join, post, private vault, voice), usernames, restore from 24 words, disappearing messages, browser linking.
 
 ## App: chats
 - [ ] Decline and block a request, and an invite that expired or was already used (S)
 - [ ] Verify a contact, and the "Device changed" screen through to a replacement chat (U)
 - [ ] Archive a chat, and start a new one with the same person (N)
-- [ ] Hide a message on this phone (U)
-- [ ] Load older messages in a long chat, and jump to a search result (U)
-- [ ] Change display name, and see it on the other phone (N)
+- [x] Hide a message on this phone
+- [x] Load older messages in a long chat, and jump to a search result
+- [x] Change your display name. People who already have you keep seeing the old one (the app says so)
 - [ ] Change or remove a username, and pick one that is taken (S)
 - [x] GIFs: search, favorites and sending
 - [ ] GIFs: from the phone and from the keyboard (S for media)
-- [ ] Photos in HEIC, files close to 7 MB, and a file whose server copy expired after 7 days (N)
-- [ ] Slow, lossy or changing networks (N)
+- [ ] A file whose server copy expired after 7 days, and a photo over 7 MB (N)
+- [x] Files close to 7 MB
+- [x] Slow networks, and networks that drop again and again
+- [ ] Changing between Wi-Fi and mobile data (N)
 - [ ] A disappearing timer reaching a phone that was offline past the deadline (U)
 
 ## App: calls
-- [ ] Mute, speaker, camera off and on, switch camera (N; the buttons are only seen on screen)
+- [x] Mute, speaker, and a short loss of network during a call
+- [ ] Camera off and on, switch camera (N; the buttons are only seen on screen)
 - [ ] The new call screens at 200% font size, and with a group call of many people (N)
 - [x] An incoming call while the app is closed or the phone is locked
 - [x] Decline and no answer
@@ -47,23 +52,27 @@ Already covered on two phones: setup, invites, text, reply, reaction, offline se
 - [ ] Upgrading from an older version with existing chats (N)
 
 ## App: network settings
-- [ ] SOCKS5 or Tor proxy (N)
-- [ ] Two servers: hiding the IP address through both, and one of them going down (S)
+- [x] Nothing goes around a proxy that is down
+- [ ] A SOCKS5 or Tor proxy that works (N)
+- [x] Two servers, and one of them going down
+- [x] Everything through a forwarding server that can't read the requests, without ever going around it
+- [ ] The same over real HTTPS between two real servers (N)
 - [ ] Server attestation check in the app (S)
 
 ## Spaces
 - [x] Edit, delete, pin, reply and react
 - [x] Create, rename and delete channels, and slow mode
 - [x] Roles, kick, ban, unban, leave, new invite code
-- [ ] Older posts, and transferring a Space to another owner, also with two hubs (S)
-- [ ] Stage channels: speaker, listener, raise hand, muted by a moderator (S)
-- [ ] Unread counts and reconnecting after the hub restarts (N)
+- [x] Older posts, and transferring a Space to another owner
+- [ ] Transferring a Space with two hubs (S)
+- [x] Stage channels: moved on and off the stage by a moderator
+- [x] Unread counts
 - [ ] A private vault with three or more people (N)
 
 ## Linked browser
 - [ ] Firefox and Safari, and a browser on another computer over HTTPS (N; tested in Chromium on the same computer)
-- [ ] Two linked browsers at once, and two tabs (N)
-- [ ] Unlink from the browser side (N)
+- [x] Two tabs, and unlinking from the browser
+- [ ] Two linked browsers at once (N)
 - [ ] The phone in the background or asleep: the browser stops updating by design (N)
 
 ## Relay (`haydn-relay`)
@@ -82,8 +91,9 @@ Already covered on two phones: setup, invites, text, reply, reaction, offline se
 - [ ] Publishing Space records to Quilibrium. Never sent: this needs your approval first (S for the encoding)
 
 ## Installing a node (`haydn-node` and Space hub packages)
-- [ ] `Dockerfile`, `Dockerfile.tee`, `docker-compose.yml`, systemd units and the reproducible build script (N)
-- [ ] Upgrading a server that already has data (N)
+- [ ] `Dockerfile`, `Dockerfile.tee`, `docker-compose.yml`, `setup.sh`, `update.sh`, `move.sh` and `harden.sh` on a real Linux server (their steps are tested with stand-ins for Docker and SSH)
+- [ ] Storing files and backups on the real Sia network (S, with a stand-in)
+- [ ] Upgrading a server that already has data (S)
 
 ## Devices
 - [ ] A real phone of any kind (N)

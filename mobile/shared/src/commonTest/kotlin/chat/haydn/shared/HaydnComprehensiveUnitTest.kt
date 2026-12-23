@@ -209,6 +209,13 @@ class HaydnComprehensiveUnitTest {
         assertEquals(listOf(op1, op2), pool.healthyFor(OperatorCapability.EDGE, nowMs = 2_000L))
         assertEquals(listOf(op2, op1), pool.orderedFor(OperatorCapability.SIA, nowMs = 2_000L))
 
+        // What a server says about itself doesn't matter here, only whether its last request failed.
+        pool.applyHealth(op2, RelayServicesHealth(edge = true, quilAnchor = false, sia = true, turn = true, wake = true), nowMs = 2_000L)
+        assertEquals(listOf(op1, op2), pool.withoutRecentFailure(OperatorCapability.QUIL_ANCHOR, nowMs = 2_000L))
+        pool.recordFailure(op1, OperatorCapability.QUIL_ANCHOR, nowMs = 3_000L)
+        assertEquals(listOf(op2), pool.withoutRecentFailure(OperatorCapability.QUIL_ANCHOR, nowMs = 4_000L))
+        assertEquals(listOf(op1, op2), pool.withoutRecentFailure(OperatorCapability.QUIL_ANCHOR, nowMs = 13_000L))
+
         // Cooldown elapsed -> op1.SIA recovers automatically
         assertEquals(listOf(op1, op2), pool.healthyFor(OperatorCapability.SIA, nowMs = 12_000L))
 
@@ -217,6 +224,37 @@ class HaydnComprehensiveUnitTest {
         assertEquals(listOf(op2), pool.healthyFor(OperatorCapability.TURN, nowMs = 15_000L))
         pool.recordSuccess(op1, OperatorCapability.TURN)
         assertEquals(listOf(op1, op2), pool.healthyFor(OperatorCapability.TURN, nowMs = 15_000L))
+    }
+
+    @Test
+    fun aServerThatIsDownIsSkippedOnlyWhileAnotherAnswers() {
+        val outages = ServerOutages()
+        outages.failed("a", nowMs = 1_000L)
+        // Nothing answers: the phone may be offline, so keep trying.
+        assertFalse(outages.skip("a", nowMs = 1_100L))
+        assertEquals(12_000, outages.timeoutMs("a", 12_000))
+
+        outages.answered("b", nowMs = 1_200L)
+        assertTrue(outages.skip("a", nowMs = 1_300L))
+        assertFalse(outages.skip("b", nowMs = 1_300L))
+        assertFalse(outages.skip("a", nowMs = 11_000L))
+        assertEquals(4_000, outages.timeoutMs("a", 12_000))
+        assertEquals(1_500, outages.timeoutMs("a", 1_500))
+
+        // The pauses grow, but never beyond half a minute.
+        outages.failed("a", nowMs = 11_000L)
+        outages.answered("b", nowMs = 11_100L)
+        assertTrue(outages.skip("a", nowMs = 30_900L))
+        repeat(9) { outages.failed("a", nowMs = 40_000L) }
+        outages.answered("b", nowMs = 40_000L)
+        assertTrue(outages.skip("a", nowMs = 69_999L))
+        assertFalse(outages.skip("a", nowMs = 70_000L))
+        // A clock that was set back doesn't stretch a pause.
+        assertFalse(outages.skip("a", nowMs = 39_000L))
+
+        outages.answered("a", nowMs = 70_100L)
+        assertFalse(outages.skip("a", nowMs = 70_200L))
+        assertEquals(12_000, outages.timeoutMs("a", 12_000))
     }
 
     // --- 7. OutboxCoordinator ---

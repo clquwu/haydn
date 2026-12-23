@@ -25,16 +25,6 @@ data class RelayAttestationReport(
     @SerialName("generated_at_ms") val generatedAtMs: Long = 0L,
 )
 
-@Serializable
-data class OhttpKeyConfig(
-    val v: Int = 1,
-    @SerialName("key_id") val keyId: String = "",
-    @SerialName("public_key_hex") val publicKeyHex: String = "",
-    val cipher: String = "",
-    @SerialName("gateway_enabled") val gatewayEnabled: Boolean = false,
-    @SerialName("allowed_targets") val allowedTargets: List<String> = emptyList(),
-)
-
 /**
  * Evaluates a relay's `/v1/attestation` document honestly without ever claiming hardware
  * enclave verification unless a real TEE mode + quote + pinned measurement match!

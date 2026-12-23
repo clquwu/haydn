@@ -1,6 +1,5 @@
 package chat.haydn.app
 
-import android.content.pm.ApplicationInfo
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.padding
@@ -16,6 +15,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
+import chat.haydn.shared.isTestBuild
 import chat.haydn.shared.HaydnAppState
 import chat.haydn.shared.HaydnBetaController
 import chat.haydn.shared.RelayAttestationStatus
@@ -42,7 +42,8 @@ internal fun NetworkPrivacySheet(state: HaydnAppState, controller: HaydnBetaCont
     val proxy = remember { TextFieldState(state.socks5ProxyAddress) }
     val gateway = remember { TextFieldState(state.ohttpGatewayUrl) }
     val pins = remember { TextFieldState(state.pinnedTeeMeasurements.joinToString("\n")) }
-    val debug = LocalContext.current.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0
+    val context = LocalContext.current
+    val debug = remember(context) { context.isTestBuild() }
     val input = remember(proxy.text, gateway.text, pins.text, debug) {
         NetworkPrivacyInput(proxy.text.toString(), gateway.text.toString(), pins.text.toString(), debug)
     }

@@ -31,6 +31,7 @@ import chat.haydn.shared.CallPhase
 import chat.haydn.shared.PlatformCrypto
 import chat.haydn.shared.StorageInitState
 import chat.haydn.shared.SyncPollingPolicy
+import chat.haydn.shared.NetworkWatch
 import chat.haydn.shared.WakeChannels
 import chat.haydn.shared.WakeUps
 import chat.haydn.shared.checkWake
@@ -192,6 +193,7 @@ class HaydnConnectionService : Service() {
         while (true) {
             appInFront.first { !it }
             val lockChange = lockChanges.value
+            val returns = NetworkWatch.returns.value
             val reached = try {
                 if (keyguard.isDeviceLocked) {
                     checkWhileLocked(controller, channels, seen, upToDateAtMs)
@@ -216,6 +218,7 @@ class HaydnConnectionService : Service() {
                 merge(
                     controller.activeCall.filter { it.phase.ongoing && it.phase != phase },
                     lockChanges.filter { it != lockChange },
+                    NetworkWatch.returns.filter { it != returns },
                 ).first()
             }
         }

@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { test as base, expect } from '@mobilewright/test';
 import { android } from 'mobilewright';
 
@@ -7,6 +8,15 @@ export type Phone = Awaited<ReturnType<typeof android.launch>>;
 // Mobilewright names an emulator after its AVD, not its adb serial.
 const launch = (deviceId: string) =>
   android.launch({ deviceId, bundleId: APP, animations: 'off', actionTimeout: 15_000, expectTimeout: 30_000 });
+
+const serials: Record<string, string> = { haydn_a: 'emulator-5570', haydn_b: 'emulator-5572', haydn_c: 'emulator-5574' };
+export const serial = (phone: Phone) => serials[phone.id] ?? phone.id;
+
+function closeApp(phone: Phone) {
+  try {
+    execFileSync('adb', ['-s', serial(phone), 'shell', 'am', 'force-stop', APP], { timeout: 60_000, stdio: 'ignore' });
+  } catch { /* The next test reports a phone that doesn't answer. */ }
+}
 
 /** `alice` and `bob` are two separate phones, connected once and shared by the tests in a file. */
 export const test = base.extend<{ failureShots: void }, { phones: { alice: Phone; bob: Phone } }>({
@@ -32,6 +42,8 @@ export const test = base.extend<{ failureShots: void }, { phones: { alice: Phone
       const body = await phone.screen.screenshot().catch(() => null);
       if (body) await testInfo.attach(name, { body, contentType: 'image/png' });
     }
+    // A call that a failed test leaves open keeps both emulators so busy that they stop answering.
+    for (const phone of Object.values(phones)) closeApp(phone);
   }, { auto: true }],
 });
 

@@ -101,13 +101,10 @@ internal fun InlineImageView(
     ) {
         if (visible && cache != null) {
             GifTile(cache, id, if (photo) "Photo" else "Animated GIF", Modifier.matchParentSize(), photo = photo) {
-                controller.downloadAndDecryptMedia(
-                    groupIdHex = conversation.coppiceGroupIdHex,
-                    objectIdHex = id,
-                    keyHex = requireNotNull(message.fileKeyHex),
-                    expectedSha256Hex = requireNotNull(message.fileSha256Hex),
-                    mirrorOperators = message.mediaMirrors,
-                ).getOrThrow()
+                val (key, sha256) = requireNotNull(message.fileKeyHex) to requireNotNull(message.fileSha256Hex)
+                val chat = conversation.coppiceGroupIdHex
+                if (photo) controller.loadPhoto(chat, id, key, sha256, message.mediaMirrors).getOrThrow()
+                else controller.downloadAndDecryptMedia(chat, id, key, sha256, message.mediaMirrors).getOrThrow()
             }
         }
     }

@@ -259,12 +259,13 @@ internal suspend fun AndroidHaydnBetaController.verifyPeerAsyncDeviceDocument(
     val signingStmtJson = if (stmtRev == latestInfo.revision) {
         peerLatestStmtJson
     } else {
-        val relay = relayClient()
+        val relay = relayClientForPeer(peerAccountIdHex)
         val chain = relay.fetchAccountStatementsFromChecked(
             peerAccountIdHex,
             stmtRev,
             statementVerifier(),
             requireAllOperators = (relay.operatorUrls.size >= 2),
+            allowOutage = true,
         ).getOrThrow()
         var prev: String? = null
         var matchedAtRev: String? = null
@@ -737,7 +738,7 @@ internal suspend fun AndroidHaydnBetaController.createDirectDmAsOwner(
     onCommitted: (PersistedBetaBundle) -> PersistedBetaBundle,
 ): String {
     val app = bundle.appState
-    val relay = relayClient()
+    val relay = relayClientForChat(originOperatorUrl)
     val myStmtJson = requireNotNull(bundle.myLatestStatementJson) { "Missing own statement" }
     // Audit H-02: if peer is already pinned locally, advance monotonically instead of overwriting statelessly!
     val peerStmtJson = if (bundle.peerStatementsJson.containsKey(peerAccount)) {
@@ -749,6 +750,7 @@ internal suspend fun AndroidHaydnBetaController.createDirectDmAsOwner(
                 peerAccount,
                 statementVerifier(),
                 requireAllOperators = (relay.operatorUrls.size >= 2),
+                allowOutage = true,
             )
         ) {
             is StatementFetchResult.Found -> {

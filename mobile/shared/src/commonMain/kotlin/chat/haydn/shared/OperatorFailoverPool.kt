@@ -83,6 +83,10 @@ class OperatorFailoverPool(
     fun healthyFor(capability: OperatorCapability, nowMs: Long): List<String> =
         operators.filter { slot(it, capability).isHealthy(nowMs, failureCooldownMs) }
 
+    /** Operators whose last request for [capability] didn't just fail, whatever they say about themselves. */
+    fun withoutRecentFailure(capability: OperatorCapability, nowMs: Long): List<String> =
+        operators.filter { op -> slot(op, capability).failedAtMs?.let { nowMs - it >= failureCooldownMs } ?: true }
+
     /**
      * Return operators ordered for failover on [capability]:
      * 1. Currently healthy operators first (in configured order)

@@ -28,7 +28,7 @@ test('a call takes the microphone from a voice channel', async ({ phones: { alic
   await expect(text(bob, timer)).toBeVisible();
   // Leaving the channel must not take the call's sound with it.
   await wait(8);
-  expect(adb(alice, 'shell', 'dumpsys audio | grep -m1 -i "mode owner\\|mAudioMode\\|Actual mode"')).toMatch(/COMMUNICATION|3/);
+  expect(adb(alice, 'shell', 'dumpsys audio | grep "Actual mode"')).toMatch(/COMMUNICATION|3/);
   await bob.screen.getByLabel('End call').tap();
   await expect(alice.screen.getByLabel('End call')).not.toBeVisible();
   await expect(alice.screen.getByLabel('Leave voice channel')).not.toBeVisible();
@@ -36,6 +36,8 @@ test('a call takes the microphone from a voice channel', async ({ phones: { alic
 
 test('a call ends by itself when the other phone never connects', async ({ phones: { alice, bob } }) => {
   test.setTimeout(150_000);
+  await openTab(bob, 'Chats');
+  await openChat(bob, 'Alice');
   await openTab(alice, 'Chats');
   await openChat(alice, 'Bob');
   await alice.screen.getByLabel('Audio call').tap();

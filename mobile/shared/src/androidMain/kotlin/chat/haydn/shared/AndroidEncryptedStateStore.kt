@@ -248,7 +248,11 @@ data class PersistedBetaBundle(
     val pendingStatementPublicationJson: String? = null,
     val peerStatementsJson: Map<String, String> = emptyMap(),
     val conversationMeta: Map<String, ConversationCryptoMeta> = emptyMap(),
+    /** Chats where the other person hasn't got this account's new display name yet. */
+    val chatsWithOldName: Set<String> = emptySet(),
     val pendingOutgoingInvites: Map<String, PendingOutgoingInvite> = emptyMap(),
+    /** The key that identifies each server, by address. See [ServerKeyring]. */
+    val serverIdentities: Map<String, String> = emptyMap(),
     /** Requests that go out once this phone's clock has caught up with the invite's, by invite token. */
     val heldInviteRequests: Map<String, HeldInviteRequest> = emptyMap(),
     val pendingOutgoingHandles: Map<String, PendingOutgoingHandleRequest> = emptyMap(),
@@ -479,6 +483,7 @@ class AndroidEncryptedStateStore(context: Context) {
     private val appContext = context.applicationContext
     private val namespace = "haydn.beta.appstate.v1"
     private val keySlot = "appstate.aes256.key"
+    private val mediaKeySlot = "media.cache.key"
     private val witnessNamespace = "haydn.state.witness.v1"
     private val witnessSlot = "appstate.generation.witness"
     private val recoveryNamespace = "haydn.recovery.pending.v1"
@@ -586,6 +591,16 @@ class AndroidEncryptedStateStore(context: Context) {
         val fresh = PlatformCrypto.randomBytes(32)
         check(keyStore.compareExchange(keySlot, null, fresh)) { "Failed to seal app-state key" }
         return fresh
+    }
+
+    /** Kept in the sealed store and erased with it. */
+    internal val mediaCache = MediaCache(File(appContext.cacheDir, "media")) {
+        val existing = keyStore.read(mediaKeySlot)
+        if (existing != null && existing.size == 32 + 32) {
+            existing.copyOfRange(32, 64).also { existing.fill(0) }
+        } else {
+            PlatformCrypto.randomBytes(32).takeIf { keyStore.compareExchange(mediaKeySlot, null, it) }
+        }
     }
 
     private var expectedWitnessVersion: ByteArray? = null
@@ -1200,6 +1215,7 @@ class AndroidEncryptedStateStore(context: Context) {
         expectedWitnessVersion = null
         lastCommittedGeneration = 0L
         commitUncertain = false
+        mediaCache.clear()
         CoppiceKeyStore.eraseNamespace(appContext, namespace)
         CoppiceKeyStore.eraseNamespace(appContext, witnessNamespace)
         CoppiceKeyStore.eraseNamespace(appContext, backupKeysNamespace)

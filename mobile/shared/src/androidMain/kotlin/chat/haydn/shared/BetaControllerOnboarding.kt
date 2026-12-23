@@ -605,7 +605,11 @@ internal suspend fun AndroidHaydnBetaController.completeOnboardingInternal(
                 commitBundle(
                     bundle.copy(
                         appState = bundle.appState.copy(
-                            lastError = "Your account is ready. We couldn’t confirm your request. Check the link and try again.",
+                            lastError = if (it is OtherServerException) {
+                                "Your account is ready. This invite uses another server. Send your request again to see which one."
+                            } else {
+                                "Your account is ready. We couldn’t confirm your request. Check the link and try again."
+                            },
                         ),
                     ),
                 )

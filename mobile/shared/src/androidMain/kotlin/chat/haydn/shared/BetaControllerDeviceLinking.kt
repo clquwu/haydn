@@ -263,6 +263,7 @@ internal suspend fun AndroidHaydnBetaController.approveDeviceLinkRequestInternal
             ),
         )
         commitBundle(updatedBundle)
+        updateChatServers(now = true)
         updatedBundle.appState.linkedDevices.firstOrNull { it.deviceIdHex == req.deviceIdHex }
             ?: LinkedDeviceInfo(
                 deviceIdHex = req.deviceIdHex,
@@ -388,6 +389,8 @@ internal suspend fun AndroidHaydnBetaController.revokeLinkedDeviceInternal(
                 ),
             ),
         )
+        // The next sync repeats this for any server that did not answer.
+        updateChatServers(now = true)
         Unit
     }
 }

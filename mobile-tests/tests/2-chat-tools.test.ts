@@ -132,15 +132,18 @@ test('a call can be muted, put on speaker, and survives a short loss of network'
   await expect(text(bob, `After the call ${tag}`)).toBeVisible();
 });
 
-test('a new display name is saved, and says who will see it', async ({ phones: { alice } }) => {
+test('a new display name reaches people who already chat with me', async ({ phones: { alice, bob } }) => {
+  await openChat(bob, 'Alice');
   await openTab(alice, 'You');
   await text(alice, 'Display name').first().tap();
-  await expect(text(alice, /New chats show this name/)).toBeVisible();
+  await expect(text(alice, /Everybody you chat with gets the new name/)).toBeVisible();
   for (const name of [`Alice ${tag}`, 'Alice']) {
     await fill(alice.screen.getByRole('textfield').first(), name);
     await alice.screen.keyboard.hide();
     await text(alice, 'Save name').tap();
     await expect(text(alice, 'Saved')).toBeVisible();
     await expect(text(alice, name).first()).toBeVisible();
+    await expect(text(bob, `is now called ${name}`)).toBeVisible();
   }
+  await openTab(alice, 'Chats');
 });

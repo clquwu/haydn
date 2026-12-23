@@ -3,10 +3,12 @@ package chat.haydn.shared
 import kotlinx.serialization.json.Json
 import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
+import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
+import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
@@ -657,7 +659,29 @@ class HaydnSharedTest {
         assertEquals(0xD9.toByte(), stripped[stripped.size - 1])
 
         val jpegWithTrailingAfterEoi = jpegWithPostScanMetadata + "SECRET".encodeToByteArray()
-        assertFailsWith<IllegalArgumentException> { ExifStripper.stripIfJpeg(jpegWithTrailingAfterEoi) }
+        assertContentEquals(stripped, ExifStripper.stripIfJpeg(jpegWithTrailingAfterEoi), "like the video of a motion photo")
+    }
+
+    @Test
+    fun photosKeepTheirRotationAndNothingElse() {
+        fun word(value: Int, big: Boolean) = byteArrayOf((value shr 8).toByte(), value.toByte()).also { if (!big) it.reverse() }
+        fun long(value: Int, big: Boolean) = if (big) word(0, true) + word(value, true) else word(value, false) + word(0, false)
+        fun jpeg(rotation: Int, big: Boolean, type: Int = 3): ByteArray {
+            val head = "Exif\u0000\u0000".encodeToByteArray() + (if (big) "MM" else "II").encodeToByteArray() + word(42, big) + long(8, big)
+            val maker = word(0x010F, big) + word(2, big) + long(12, big) + long(38, big)
+            val turned = word(0x0112, big) + word(type, big) + long(1, big) + word(rotation, big) + word(0, big)
+            val exif = head + word(2, big) + maker + turned + long(0, big) + "CameraMaker\u0000GPS here".encodeToByteArray()
+            return byteArrayOf(-1, 0xD8.toByte(), -1, 0xE1.toByte()) + word(exif.size + 2, true) + exif +
+                byteArrayOf(-1, 0xDA.toByte(), 0, 4, 1, 2, 0x11, 0x22, -1, 0xD9.toByte())
+        }
+        for (big in listOf(true, false)) {
+            val clean = ExifStripper.stripImageMetadata(jpeg(6, big), "image/jpeg", "photo.jpg")
+            assertEquals("ffd8ffe100224578696600004d4d002a00000008000101120003000000010006000000000000ffda000401021122ffd9", clean.toHexLower())
+            assertContentEquals(clean, ExifStripper.stripIfJpeg(clean), "cleaning it again changes nothing")
+            for (none in listOf(jpeg(1, big), jpeg(9, big), jpeg(6, big, type = 4))) {
+                assertEquals("ffd8ffda000401021122ffd9", ExifStripper.stripIfJpeg(none).toHexLower())
+            }
+        }
     }
 
     @Test
@@ -1143,7 +1167,9 @@ class HaydnSharedTest {
         val prodState = HaydnAppState(relayUrls = prodNodes, realCoppiceEncryptionActive = true)
         val prodRelayRow = prodState.privacyTransparencyRows()
             .first { it.observer == "Servers that deliver your messages" }
-        assertTrue(prodRelayRow.visibility.contains("2-hop OHTTP"))
+        assertTrue(prodRelayRow.visibility.contains("second server"))
+        // Honest while one operator runs both.
+        assertTrue(prodRelayRow.visibility.contains("could still link your IP address"))
 
         // 4. Explicit pinned OHTTP gateway is honored strictly (even for local HTTP tests) and never self-routed
         assertEquals(
@@ -1173,5 +1199,32 @@ class HaydnSharedTest {
             requireUsernameFree("me", listOf("a", "b")) { if (it == "b") owned("other") else null }
         }
         assertFailsWith<IllegalStateException> { requireUsernameFree("me", listOf("a")) { error("offline") } }
+    }
+
+    @Test
+    fun anAppReleaseIsReadAndOfferedWithinADay() {
+        val text = """{"version_code":7,"version":"0.3.0","min_version_code":5,"made_at_ms":1000,"file":"haydn-7.apk","size":9,
+            "sha256":"${"ab".repeat(32)}","notes":"New","later":true}"""
+        val release = assertNotNull(AppRelease.parse(text))
+        assertTrue(release.isNeededFor(4) && !release.isNeededFor(5))
+        val offers = (1L..200L).map { release.offeredFromMs(it * 7_919_993) - 1000 }
+        assertTrue(offers.all { it in 0 until AppRelease.SPREAD_MS } && offers.toSet().size > 150)
+        for (bad in listOf("haydn-7.apk" to "../x", "\"size\":9" to "\"size\":0", "abab" to "zz", "\"version_code\":7" to "\"version_code\":4")) {
+            assertNull(AppRelease.parse(text.replace(bad.first, bad.second)), bad.second)
+        }
+    }
+
+    @Test
+    fun theServerListPrefersAnotherOperatorAndRefusesNonsense() {
+        fun server(name: String, operator: String) = """{"address":"https://$name.example","operator":"$operator","identity":"${"0a".repeat(32)}"}"""
+        fun text(vararg servers: String) = """{"version":3,"made_at_ms":1,"servers":[${servers.joinToString()}]}"""
+        val list = assertNotNull(ServerList.parse(text(server("fi", "Haydn"), server("at", "Haydn"), server("club", "Club"))))
+        val others = listOf("https://at.example", "https://own.example", "https://club.example")
+        assertEquals(listOf("https://club.example", "https://at.example", "https://own.example"), list.othersFirst("https://fi.example", others))
+        assertEquals(others, list.othersFirst("https://unknown.example", others))
+        assertNull(ServerList.parse(text(server("fi", "Haydn"), server("fi", "Other"))), "twice")
+        assertNull(ServerList.parse(text(server("FI", "Haydn"))), "not in the usual form")
+        assertNull(ServerList.parse(text(server("fi", ""))), "nobody runs it")
+        assertNull(ServerList.parse(text(server("fi", "Haydn")).replace("0a0a", "zz")), "a bad key")
     }
 }

@@ -144,9 +144,9 @@ data class HaydnAppState(
                 socks5ProxyAddress.isNotBlank() ->
                     "Your IP address is routed through your SOCKS5 proxy. Servers can still see account and device IDs on signed requests, group registration, and message timing."
                 OhttpRoutingPolicy.isAutoTwoHopActive(relayUrls, ohttpGatewayUrl) ->
-                    "Your IP address is hidden from the destination server via 2-hop OHTTP routing across your servers. Servers can still see account and device IDs on signed requests, group registration, and message timing."
+                    "Your requests go through a second server, which sees your IP address but can’t read them. The server that reads them doesn’t see your IP address. If the same operator runs both, it could still link your IP address to your account. Haydn runs all of its own servers today. Servers can still see account and device IDs on signed requests, group registration, and message timing."
                 else ->
-                    "Servers can still see your IP address on a single-server connection (add a second HTTPS server for automatic 2-hop OHTTP IP hiding, or set a Tor/SOCKS5 proxy), account and device IDs on signed requests, group registration, and message timing."
+                    "Servers can still see your IP address on a single-server connection (add a second HTTPS server from another operator to hide it, or set a Tor/SOCKS5 proxy), account and device IDs on signed requests, group registration, and message timing."
             }),
         ),
         PrivacyObserverRow(

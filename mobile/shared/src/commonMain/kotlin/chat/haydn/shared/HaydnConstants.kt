@@ -19,4 +19,6 @@ object HaydnConstants {
     const val MAX_UNRETIRED_SENDS: Int = 4096
     const val RETIRE_SOFT_LIMIT: Int = 3584
     const val MAX_INTRO_TEXT_BYTES: Int = 512
+    /** Servers one file can be on. Every version of the app refuses a file that lists more. */
+    const val MAX_MEDIA_COPIES: Int = 4
 }

@@ -198,6 +198,8 @@ interface HaydnRelayApi {
         accountIdHex: String,
         verifier: StatementSignatureVerifier,
         requireAllOperators: Boolean = false,
+        /** With [requireAllOperators]: a server that can't be reached doesn't count while at least half of them answer. */
+        allowOutage: Boolean = false,
     ): StatementFetchResult
 
     suspend fun fetchAccountStatementsFromChecked(
@@ -207,10 +209,12 @@ interface HaydnRelayApi {
         requireAllOperators: Boolean = false,
         expectedMinRevision: Long = 0L,
         expectedDigestAtMinRev: String? = null,
+        /** With [requireAllOperators]: a server that can't be reached doesn't count while at least half of them answer. */
+        allowOutage: Boolean = false,
     ): Result<List<String>>
 
     // Single-use NTRU-sealed private invitations (returns origin operator URL on createInvite — Audit M-10 / R4-H13 / R5-M03)
-    suspend fun createInvite(bodyBytes: ByteArray, proofForOp: OperatorProofSigner): String
+    suspend fun createInvite(bodyBytes: ByteArray, proofForOp: OperatorProofSigner, strictOperatorUrl: String? = null): String
     suspend fun previewInvite(
         token: String,
         preferredOperatorUrl: String? = null,
@@ -226,6 +230,8 @@ interface HaydnRelayApi {
     suspend fun listInviteRequestsChecked(
         creatorAccount: String,
         proofForOp: OperatorProofSigner,
+        /** Servers outside the user's own list that also hold invites of this account. */
+        chatServerUrls: Set<String> = emptySet(),
     ): InboxFetchResult<PendingInviteRequest>
     suspend fun decideInvite(
         token: String,
@@ -340,6 +346,8 @@ interface HaydnRelayApi {
         ciphertext: ByteArray,
         proofForOp: OperatorProofSigner,
         mirrorAllHealthy: Boolean = false,
+        /** Servers everyone in the chat uses. They come first, so the others can fetch the file. */
+        chatServerUrls: List<String> = emptyList(),
     ): List<String>
 
     suspend fun getEncryptedBlob(

@@ -88,7 +88,7 @@ class HttpSpaceClient(
     ): HttpURLConnection {
         val proxy = resolveProxy()
         val u = URL(url)
-        return ((if (proxy != null) u.openConnection(proxy) else u.openConnection()) as HttpURLConnection).apply {
+        return NetworkWatch.watch((if (proxy != null) u.openConnection(proxy) else u.openConnection()) as HttpURLConnection).apply {
             requestMethod = method
             connectTimeout = 4_000
             readTimeout = 8_000
@@ -645,8 +645,10 @@ class HttpSpaceClient(
         val safeOwner = requireHexAccount(newOwnerAccountHex, "newOwnerAccountHex")
         return withHubFailover(hubs) { hub ->
             val tok = sessionTokenFor(hub, accountIdHex)
-            val req = JSONObject().put("new_owner_account_hex", safeOwner).toString()
-            val raw = requestJson("POST", "$hub/v1/spaces/$safeSpaceId/transfer-owner", req, tok)
+            val req = JSONObject().put("new_owner_account_hex", safeOwner).toString().toByteArray(Charsets.UTF_8)
+            // Signed, so the Space's other hubs can check who the new owner is.
+            val route = "/v1/spaces/$safeSpaceId/transfer-owner"
+            val raw = requestJsonBytes("POST", "$hub$route", req, tok, proofSigner("POST", originAuthority(hub), route, req))
             json.decodeFromString<SpaceManifestInfo>(raw)
         }
     }

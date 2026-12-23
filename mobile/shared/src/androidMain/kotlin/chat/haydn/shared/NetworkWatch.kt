@@ -1,0 +1,44 @@
+package chat.haydn.shared
+
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
+import java.net.HttpURLConnection
+import java.util.Collections
+import java.util.WeakHashMap
+import java.util.concurrent.Executors
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+
+/**
+ * Ends requests when the phone loses its connection. They would wait for an answer for up to ten seconds, and
+ * sending a message has to wait for them.
+ */
+object NetworkWatch {
+    private val open: MutableSet<HttpURLConnection> = Collections.synchronizedSet(Collections.newSetFromMap(WeakHashMap()))
+    private val returnsFlow = MutableStateFlow(0)
+    private val closer = Executors.newSingleThreadExecutor { Thread(it, "network-watch").apply { isDaemon = true } }
+
+    /** Goes up each time the phone is online again, which is a good moment to look for messages. */
+    val returns: StateFlow<Int> = returnsFlow.asStateFlow()
+
+    internal fun <T : HttpURLConnection> watch(connection: T): T = connection.also { open += it }
+
+    internal fun start(context: Context) {
+        val manager = context.getSystemService(ConnectivityManager::class.java) ?: return
+        // Some phones refuse this when too many apps ask. Then everything works as before, only slower.
+        runCatching {
+            manager.registerDefaultNetworkCallback(object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) = returnsFlow.update { it + 1 }
+                override fun onLost(network: Network) = closer.execute(::endAll)
+            })
+        }
+    }
+
+    internal fun endAll() {
+        val waiting = synchronized(open) { open.toList().also { open.clear() } }
+        waiting.forEach { runCatching { it.disconnect() } }
+    }
+}

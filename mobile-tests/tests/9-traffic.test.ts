@@ -1,0 +1,67 @@
+import { createServer, request, type Server } from 'node:http';
+import { expect, test } from './support/phones';
+import { adb, createAccount, openTab, scanQr, send, servers, text } from './support/haydn';
+
+// Counts what the app asks a server for. Starts over with two new accounts, and needs a relay on port HAYDN_COUNTED
+// that was started with `--public-origin 10.0.2.2:8796`. Everything passes through a counter on port 8796.
+const behind = Number(process.env.HAYDN_COUNTED ?? 0);
+const PORT = 8796;
+let seen: string[] = [];
+let server: Server;
+
+test.describe.configure({ mode: 'serial' });
+test.beforeAll(async () => {
+  test.skip(!behind, 'HAYDN_COUNTED is not set');
+  servers('apps');
+  server = createServer((from, to) => {
+    const path = (from.url ?? '').split('?')[0].replace(/[0-9a-f]{16,}/g, '*');
+    const out = request({ host: '127.0.0.1', port: behind, method: from.method, path: from.url, headers: from.headers }, (reply) => {
+      seen.push(`${from.method} ${path} ${reply.statusCode}`);
+      to.writeHead(reply.statusCode ?? 502, reply.headers);
+      reply.pipe(to);
+    });
+    out.on('error', () => to.destroy());
+    from.pipe(out);
+  });
+  await new Promise<void>((done) => server.listen(PORT, '127.0.0.1', done));
+});
+test.afterAll(() => void server?.close());
+
+/** Requests in half a minute, most frequent first. */
+async function count(what: string): Promise<number> {
+  seen = [];
+  await new Promise((done) => setTimeout(done, 30_000));
+  const kinds = new Map<string, number>();
+  for (const line of seen) kinds.set(line, (kinds.get(line) ?? 0) + 1);
+  console.log(`${what}: ${seen.length} in 30 s\n${[...kinds].sort((a, b) => b[1] - a[1]).map(([kind, n]) => `  ${n} ${kind}`).join('\n')}`);
+  return seen.length;
+}
+
+test('a phone with nothing to do asks for little', async ({ phones: { alice, bob } }) => {
+  test.setTimeout(420_000);
+  const relay = `http://10.0.2.2:${PORT}`;
+  await createAccount(alice, 'Alice', undefined, relay);
+  await alice.screen.getByLabel('New chat').tap();
+  await text(alice, 'Create one-time invite').tap();
+  await bob.openUrl(await scanQr(alice));
+  await expect(text(bob, 'Continue & send hello')).toBeVisible();
+  await createAccount(bob, 'Bob', { hello: 'Hi Alice' }, relay);
+  await text(alice, 'Requests (1)').tap();
+  await text(alice, 'Accept').tap();
+  await text(bob, 'Alice').tap();
+  await send(bob, 'Counting');
+  await expect(text(alice, 'Counting')).toBeVisible();
+  await send(alice, 'Counting back');
+  await expect(text(bob, 'Counting back')).toBeVisible();
+
+  await bob.screen.pressButton('HOME');
+  adb(bob, 'shell', 'am', 'force-stop', 'chat.haydn.app');
+  // Alice started the chat, so her phone also answers for its members.
+  const chat = await count('The chat is open');
+  await openTab(alice, 'Chats');
+  const list = await count('The list of chats is open');
+  await alice.screen.pressButton('HOME');
+  const closed = await count('The app is in the background');
+  const most = Number(process.env.HAYDN_MOST ?? 45);
+  expect(Math.max(chat, list, closed)).toBeLessThan(most);
+});

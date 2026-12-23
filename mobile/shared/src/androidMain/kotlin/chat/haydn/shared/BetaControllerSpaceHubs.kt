@@ -78,8 +78,10 @@ internal suspend fun AndroidHaydnBetaController.copyBetweenHubs(space: BetaSpace
         } catch (e: CancellationException) {
             throw e
         } catch (e: SpaceHttpStatusException) {
-            if (e.statusCode == 404) empty += hub
-            e.statusCode == 404
+            // It has no copy yet, or doesn't know the new owner yet. It gets everything.
+            val behind = e.statusCode == 404 || e.statusCode == 403
+            if (behind) empty += hub
+            behind
         } catch (_: Exception) {
             false
         }

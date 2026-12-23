@@ -58,7 +58,7 @@ object HaydnErrorCopy {
         }
     }
 
-    internal const val FILE_EXPIRED = "This file is no longer available. Files are kept for 7 days."
+    internal const val FILE_EXPIRED = "This file is no longer available. Servers only keep files for a while, usually 7 days."
     internal const val FILE_UNAVAILABLE = "Can’t reach the file server. Try again later."
 
     fun download(error: Throwable): String = when (val message = error.message) {

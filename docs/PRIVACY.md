@@ -1,0 +1,56 @@
+# What Haydn knows about you
+
+**Updated:** 23 December 2026. Written by the people who build Haydn. No lawyer has reviewed it, and no independent expert has checked the app or its encryption yet.
+
+## In short
+
+- Nobody but the people in a private chat can read it: not us, and not the servers. That goes for messages, photos, files, voice notes and calls.
+- There is no phone number, email address, advertising or tracking in Haydn. The app sends us no statistics and no crash reports.
+- Servers do learn **who chats with whom, and when**. We don't hide that today.
+- **Your IP address and your account can still be linked** as long as the same people run all the servers. Today we run all of Haydn's own servers.
+
+## What a server stores
+
+| What | Can the server read it? | How long |
+| :--- | :--- | :--- |
+| Your account number and the public keys of your devices | Yes | As long as the account exists |
+| Your public username and the name shown with it, if you choose one | Yes, and so can anybody who types it | Until you remove it |
+| Which accounts are in a chat together, and when messages pass | Yes | As long as the chat exists |
+| Private messages | No | At least 14 days, then deleted once they aren't needed any more |
+| Photos, files and voice notes | No, only their size | 7 days, or what the server's operator has set |
+| Invites and requests to chat | Which account sent them and when, not the name or text | Up to 30 days |
+| Message backup, if it's on | No | Until you turn it off, or a year without use |
+| Your contact list for restoring your account | No | As long as the account exists |
+
+Servers keep encrypted backups of all this for up to 7 days. Unused files can move to Sia, a storage network of many independent hosts. They are encrypted before they leave your phone.
+
+**Servers don't keep a log of requests or IP addresses.** While a request is being answered, a server has to know the address it came from. Its firewall also counts new connections per address for a short time, to stop attacks.
+
+## Your IP address
+
+- With two or more servers, the app never contacts one directly. One server sees your IP address but can't open the request. The other one opens it but doesn't see your address. **If the same people run both, they could put the two together.** This only protects you fully once somebody independent runs one of them.
+- With only one server, that server sees your IP address.
+- With a proxy such as Tor, the servers see the proxy's address. Calls and voice channels don't use it.
+- Your contacts don't see your IP address while **Hide my IP address from contacts** is on. Calls then go through a call server, which sees the addresses and the amount of data, but can't listen.
+
+## Spaces
+
+A Space is not a private chat. The server that hosts it can read its channels, its members and their names. In public channels everybody can. **Only private vaults are encrypted** like private chats. Copies of a Space on its backup servers can be read by those servers too.
+
+## Searching for GIFs
+
+Your search words go through our server to GifCities, a service of the Internet Archive. It sees our server, not you.
+
+## Notifications
+
+Haydn doesn't use Google's notification service. The app asks its servers itself whether something is new. That's why Android shows that Haydn is connected.
+
+## On your phone
+
+Messages and keys are stored encrypted, and Android leaves them out of its cloud backups. The 24 recovery words open your account, so whoever has them has everything in it. We can't restore them.
+
+## What we can't do yet
+
+- Delete an account from the servers with a button. Removing your username, blocking people and turning off the message backup do work today. Uninstalling the app only deletes what is on the phone.
+- Hide who chats with whom from the servers.
+- Promise what other people's servers do. Each server says who runs it, in which country, and how to reach them: in the app under **Other servers**, or at `https://SERVER/v1/node`. Ask them about your data there.

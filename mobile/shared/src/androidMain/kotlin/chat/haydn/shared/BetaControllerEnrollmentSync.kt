@@ -57,7 +57,7 @@ internal suspend fun AndroidHaydnBetaController.completeJoinerBootstrapFromDecis
     val ownerBindingObj = d.getJSONObject("owner_binding")
     val ownerAnchorBindingObj = d.optJSONObject("owner_anchor_binding") ?: return
 
-    val relay = relayClient()
+    val relay = relayClientForChat(originOperatorUrl)
     // Audit H-02: if ownerAccount is already pinned locally, advance monotonically instead of overwriting statelessly!
     val ownerStmtJson = if (bundle.peerStatementsJson.containsKey(ownerAccount)) {
         refreshPeerStatementsStrict(ownerAccount)
@@ -68,6 +68,7 @@ internal suspend fun AndroidHaydnBetaController.completeJoinerBootstrapFromDecis
                 ownerAccount,
                 statementVerifier(),
                 requireAllOperators = (relay.operatorUrls.size >= 2),
+                allowOutage = true,
             )
         ) {
             is StatementFetchResult.Found -> {

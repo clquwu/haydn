@@ -186,7 +186,9 @@ private suspend fun AndroidHaydnBetaController.advance(introduction: GroupIntrod
         if (bundle.publishedInviteOffers.size + bundle.pendingSlotRetirements.size >= MAX_SLOTS_IN_USE) {
             return note(introduction.copy(nextTryAtMs = now + RETRY_MS))
         }
-        val (token, link) = createInvite(forGroupMember = account)
+        // Both members have a chat with the owner, so its server is one they both use.
+        val owner = bundle.smallGroups[introduction.groupIdHex]?.let { findActiveDmMetaForAccount(it.ownerAccountIdHex) }
+        val (token, link) = createInvite(forGroupMember = account, server = owner?.originOperatorUrl?.ifBlank { null })
         invite = GroupIntroduction(account, introduction.groupIdHex, token, link, expiresAtMs = now + GROUP_INVITE_LIFE_MS)
         note(invite)
     }

@@ -1,0 +1,61 @@
+package chat.haydn.shared
+
+import android.content.Context
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.serialization.Serializable
+import java.util.Base64
+
+/**
+ * The signed list of servers. It comes with the app, and once a day from any server the user has. Most of [keys]
+ * have to have signed it, and an older list never replaces a newer one, so no server can change it.
+ */
+class KnownServers(context: Context, private val controller: AndroidHaydnBetaController, private val keys: List<String>, builtIn: String) {
+    private val saved = context.applicationContext.getSharedPreferences("haydn_server_list", Context.MODE_PRIVATE)
+    private val _list = MutableStateFlow(listOfNotNull(verified(saved.getString(LIST, "").orEmpty()), verified(builtIn)).maxByOrNull { it.version })
+    val list: StateFlow<ServerList?> = _list.asStateFlow()
+
+    init { controller.serverList = _list.value }
+
+    /** Quiet when that fails: the list we have goes on working. */
+    suspend fun checkDaily() {
+        val now = System.currentTimeMillis()
+        if (now - saved.getLong(CHECKED, 0) in 0..DAY_MS) return
+        val answers = controller.state.value.relayUrls.map { it.trim().trimEnd('/') }.mapNotNull { server ->
+            runCatching { controller.releasePiece(server, "servers.json", 0) }
+                .onFailure { if (it is CancellationException) throw it }
+                .getOrNull()?.toString(Charsets.UTF_8)
+        }
+        if (answers.isEmpty()) return
+        saved.edit().putLong(CHECKED, now).apply()
+        val (list, text) = answers.mapNotNull { text -> verified(text)?.let { it to text } }.maxByOrNull { it.first.version } ?: return
+        if (list.version <= (_list.value?.version ?: 0)) return
+        saved.edit().putString(LIST, text).apply()
+        _list.value = list
+        controller.serverList = list
+    }
+
+    private fun verified(text: String): ServerList? = runCatching { verifiedServerList(text, keys) }.getOrNull()
+
+    private companion object {
+        const val DAY_MS = 24 * 3_600_000L
+        const val LIST = "list"
+        const val CHECKED = "checked_at_ms"
+    }
+}
+
+@Serializable
+private class SignedList(val list: String, val signatures: List<String>)
+
+/** Made by `release/list.sh` in haydn-nodes. */
+internal fun verifiedServerList(text: String, keys: List<String>): ServerList? {
+    if (keys.isEmpty()) return null
+    val file = signedFiles.decodeFromString<SignedList>(text)
+    val list = Base64.getDecoder().decode(file.list)
+    val signatures = file.signatures.take(20).map { Base64.getDecoder().decode(it) }
+    // Each key counts once, whatever is in the file.
+    val signed = keys.distinct().count { key -> signatures.any { signedByUs("list", list, it, key) } }
+    return if (signed >= keys.distinct().size / 2 + 1) ServerList.parse(list.toString(Charsets.UTF_8)) else null
+}

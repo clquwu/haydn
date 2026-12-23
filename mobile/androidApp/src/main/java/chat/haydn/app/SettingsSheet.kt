@@ -40,7 +40,9 @@ import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.SecureFlagPolicy
+import chat.haydn.shared.AppUpdates
 import chat.haydn.shared.HaydnAppState
+import chat.haydn.shared.ServerList
 import chat.haydn.shared.HaydnBetaController
 import chat.haydn.shared.P0SelfTestReport
 import chat.haydn.ui.variants.codex.Monogram
@@ -49,11 +51,13 @@ import chat.haydn.ui.variants.codex.Monogram
 internal fun SettingsSheet(
     state: HaydnAppState,
     controller: HaydnBetaController,
+    updates: AppUpdates?,
+    serverList: ServerList?,
     initials: String,
     onOpenDevices: () -> Unit,
     p0Report: P0SelfTestReport?,
     onDismiss: () -> Unit,
-    onSaveRelayUrls: (List<String>) -> Unit,
+    onSaveRelayUrls: suspend (List<String>) -> Result<Unit>,
     onUpdateDisplayName: suspend (String) -> Result<Unit>,
     usernameProgress: String?,
     usernameError: String?,
@@ -165,12 +169,14 @@ internal fun SettingsSheet(
             }
 
             SheetGroup("Server & network") {
-                ServerRow(state, onSaveRelayUrls)
+                ServerRow(state, serverList, onSaveRelayUrls)
                 SheetDivider()
                 SheetRow("Network privacy & relay verification", Icons.Rounded.Shield, state.relayStatusLabel) {
                     networkPrivacy = true
                 }
             }
+
+            updates?.let { SheetGroup("App") { AppUpdateRow(it) } }
 
             SheetGroup("Advanced") {
                 ExpandableRow("Device self-test", Icons.AutoMirrored.Rounded.FactCheck) {

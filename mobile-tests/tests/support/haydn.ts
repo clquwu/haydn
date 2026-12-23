@@ -3,7 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { join } from 'node:path';
 import jsQR from 'jsqr';
 import { PNG } from 'pngjs';
-import type { Phone } from './phones';
+import { serial, type Phone } from './phones';
 
 const RELAY = process.env.HAYDN_RELAY_URL ?? 'http://10.0.2.2:8787';
 
@@ -17,7 +17,7 @@ export async function fill(target: Locator, value: string) {
   await expect.poll(async () => {
     if (!(await target.isFocused())) await target.tap();
     return target.isFocused();
-  }).toBe(true);
+  }, { timeout: 20_000 }).toBe(true);
   await target.fill(value);
 }
 
@@ -116,15 +116,16 @@ export function setOffline(phone: Phone, offline: boolean) {
 export const servers = (...command: string[]) =>
   execFileSync(join(__dirname, '../../scripts/two-phones.sh'), command, { stdio: ['ignore', 'ignore', 'inherit'] });
 
-const serials: Record<string, string> = { haydn_a: 'emulator-5570', haydn_b: 'emulator-5572', haydn_c: 'emulator-5574' };
 export const adb = (phone: Phone, ...args: string[]) =>
-  execFileSync('adb', ['-s', serials[phone.id] ?? phone.id, ...args], { encoding: 'utf8' });
+  execFileSync('adb', ['-s', serial(phone), ...args], { encoding: 'utf8' });
 
 /** Puts a file from tests/fixtures on a phone, where the photo and file pickers can find it. */
 export const pushFixture = (phone: Phone, name: string, target: string) => pushFile(phone, join(__dirname, '../fixtures', name), target);
 
 export function pushFile(phone: Phone, path: string, target: string) {
   adb(phone, 'push', path, target);
+  // It keeps the date it has here, and the pickers show the newest first.
+  adb(phone, 'shell', 'touch', target);
   adb(phone, 'shell', 'content call --uri content://media --method scan_volume --arg external_primary');
 }
 

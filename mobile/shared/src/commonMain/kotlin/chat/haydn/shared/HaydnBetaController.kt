@@ -53,7 +53,8 @@ interface HaydnBetaController {
     // Single-use private invitations
     suspend fun generateSingleUseInvite(): Result<Pair<String, String>>
     suspend fun previewInvite(token: String): Result<InvitePreview?>
-    suspend fun reserveInvite(token: String, introText: String): Result<Boolean>
+    /** Fails with [OtherServerException] when the invite's server is unknown and isn't [allowServer]. */
+    suspend fun reserveInvite(token: String, introText: String, allowServer: String? = null): Result<Boolean>
     suspend fun acceptContactRequest(request: PendingInviteRequest): Result<String>
     suspend fun declineContactRequest(token: String): Result<Unit>
 
@@ -88,6 +89,15 @@ interface HaydnBetaController {
         mimeType: String,
         rawBytes: ByteArray,
     ): Result<Unit>
+
+    /** A photo to show in the chat: its small preview, or the whole photo if there is none. */
+    suspend fun loadPhoto(
+        groupIdHex: String,
+        objectIdHex: String,
+        keyHex: String,
+        expectedSha256Hex: String,
+        mirrorOperators: List<String>,
+    ): Result<ByteArray> = downloadAndDecryptMedia(groupIdHex, objectIdHex, keyHex, expectedSha256Hex, mirrorOperators)
 
     /** Download, verify mandatory SHA-256 commitment, and AES-256-GCM decrypt a received encrypted media blob. */
     suspend fun downloadAndDecryptMedia(

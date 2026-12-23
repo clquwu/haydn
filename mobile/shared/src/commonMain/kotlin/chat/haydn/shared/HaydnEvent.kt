@@ -67,9 +67,7 @@ data class HaydnEvent(
                         !kind.displayName.contains('\\') &&
                         !kind.displayName.contains('\u0000') &&
                         !kind.displayName.contains("..") &&
-                        kind.displayName.none { c ->
-                            c.isISOControl() || c in '\u202A'..'\u202E' || c in '\u2066'..'\u2069' || c == '\u200E' || c == '\u200F'
-                        } &&
+                        kind.displayName.none(DisplayNamePolicy::isInvisibleControl) &&
                         kind.mimeType.isNotEmpty() &&
                         kind.mimeType.encodeToByteArray().size <= 128 &&
                         kind.sizeBytes > 0,
@@ -102,6 +100,10 @@ data class HaydnEvent(
             is EventKind.DisappearingTimer -> require(DisappearingMessages.isValidTimer(kind.seconds)) {
                 "invalid disappearing timer"
             }
+            is EventKind.Profile -> require(
+                kind.displayName == kind.displayName.trim() && kind.displayName.isNotEmpty() &&
+                    DisplayNamePolicy.fits(kind.displayName) && kind.displayName.none(DisplayNamePolicy::isInvisibleControl),
+            ) { "invalid display name" }
             is EventKind.GroupSync -> {
                 val hex64 = Regex("^[0-9a-f]{64}$")
                 require(hex64.matches(kind.groupId)) { "group_id must be 64 lowercase hex chars" }
@@ -290,6 +292,11 @@ sealed class EventKind {
     @SerialName("disappearing_timer")
     data class DisappearingTimer(val seconds: Int) : EventKind()
 
+    /** The sender's new name. Apps from before December 2026 skip it. */
+    @Serializable
+    @SerialName("profile")
+    data class Profile(@SerialName("display_name") val displayName: String) : EventKind()
+
     @Serializable
     @SerialName("group_sync")
     data class GroupSync(
@@ -319,7 +326,7 @@ data class EncryptedMediaRef(
         require(isHex64(objectId)) { "media object_id must be 64 lowercase hex chars" }
         require(isHex64(keyHex)) { "media key_hex must be 64 lowercase hex chars" }
         require(isHex64(ciphertextSha256Hex)) { "media ciphertext_sha256_hex must be 64 lowercase hex chars" }
-        require(mirrors.size <= 4) { "media mirrors list cannot exceed 4 entries" }
+        require(mirrors.size <= HaydnConstants.MAX_MEDIA_COPIES) { "media mirrors list cannot exceed 4 entries" }
         for (url in mirrors) {
             require(isValidOperatorOriginUrl(url)) { "invalid media mirror URL" }
         }

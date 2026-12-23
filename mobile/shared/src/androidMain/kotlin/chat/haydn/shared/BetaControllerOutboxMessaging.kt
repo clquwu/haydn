@@ -772,10 +772,11 @@ internal suspend fun AndroidHaydnBetaController.transmitImmutableDraft(
 }
 
 
-internal suspend fun AndroidHaydnBetaController.pollConversationMessages(meta: ConversationCryptoMeta) {
-    if (isConversationFenced(meta.groupIdHex)) return // Audit H-04 / R4-H01: never invoke delivery transport while fenced!
-    val myStmt = bundle.myLatestStatementJson ?: return
-    val peerStmt = bundle.peerStatementsJson[meta.peerAccountIdHex] ?: return
+/** True when everything on the server was read. */
+internal suspend fun AndroidHaydnBetaController.pollConversationMessages(meta: ConversationCryptoMeta): Boolean {
+    if (isConversationFenced(meta.groupIdHex)) return true // Audit H-04 / R4-H01: never invoke delivery transport while fenced!
+    val myStmt = bundle.myLatestStatementJson ?: return false
+    val peerStmt = bundle.peerStatementsJson[meta.peerAccountIdHex] ?: return false
     val relay = relayClient()
     // Audit M-05: pre-fetch Owner RPC session OUTSIDE CoppiceEndpoint!
     val ownerSession = preFetchOwnerSession(meta.groupIdHex, meta.originOperatorUrl)
@@ -785,11 +786,13 @@ internal suspend fun AndroidHaydnBetaController.pollConversationMessages(meta: C
     val transport = makeEndpointTransport(meta, relay, allowEgress = true, ownerSession = ownerSession)
 
     var shouldClearPending = false
+    var allRead = false
     val page = try {
         withEndpoint(meta, epCfg, epKs, transport) { ep ->
             // Audit R5-H09: verify & reconcile exact endpoint account pins BEFORE poll_delivery!
             shouldClearPending = reconcileEndpointAccountPins(ep, meta, myStmt, peerStmt)
-            decodeOk(ep.call("""{"op":"poll_delivery"}""".toByteArray()))
+            val report = decodeOk(ep.call("""{"op":"poll_delivery"}""".toByteArray()))
+            allRead = !report.optBoolean("mailbox_more") && report.optInt("unavailable") == 0
             decodeOk(
                 ep.call(
                     JSONObject().put("op", "messages").put("after", meta.messageCursor).put("limit", 32)
@@ -825,10 +828,10 @@ internal suspend fun AndroidHaydnBetaController.pollConversationMessages(meta: C
     val liveMeta = bundle.conversationMeta[meta.groupIdHex] ?: meta
     val nextCursor = page.getLong("after")
     val msgs = page.getJSONArray("messages")
-    if (msgs.length() == 0 && nextCursor == liveMeta.messageCursor) return
+    if (msgs.length() == 0 && nextCursor == liveMeta.messageCursor) return allRead
 
     val updatedMeta = liveMeta.copy(messageCursor = nextCursor)
-    val convo = bundle.appState.conversations.firstOrNull { it.id == meta.groupIdHex } ?: return
+    val convo = bundle.appState.conversations.firstOrNull { it.id == meta.groupIdHex } ?: return false
     val existingIds = convo.messages.map { it.eventIdHex }.toMutableSet()
     val mutableMsgs = convo.messages.toMutableList()
     var newUnread = convo.unreadCount
@@ -841,6 +844,8 @@ internal suspend fun AndroidHaydnBetaController.pollConversationMessages(meta: C
     val newExpiringRows = mutableMapOf<String, Long>()
     var timerChange: Pair<Int, Long>? = null
     val nowMs = PlatformCrypto.nowEpochMillis()
+
+    var peerName = convo.title
 
     fun addNotice(notice: BetaMessage) {
         mutableMsgs.add(notice)
@@ -874,7 +879,7 @@ internal suspend fun AndroidHaydnBetaController.pollConversationMessages(meta: C
         if (!existingIds.add(decoded.eventIdHex)) continue
 
         // Nobody accepted a chat with this person, so only their group messages count.
-        if (convo.groupOnly && decoded.kind !is EventKind.GroupSync) continue
+        if (convo.groupOnly && decoded.kind !is EventKind.GroupSync && decoded.kind !is EventKind.Profile) continue
 
         val safeTs = decoded.createdAtMs.coerceIn(nowMs - 30L * 86_400_000L, nowMs + 600_000L)
         val msgCursor = m.optLong("cursor", 0L).takeIf { it > 0L }
@@ -1038,6 +1043,10 @@ internal suspend fun AndroidHaydnBetaController.pollConversationMessages(meta: C
                 val current = timerChange?.second ?: convo.disappearingSetAtMs
                 if (safeTs >= current) timerChange = k.seconds to safeTs
             }
+            is EventKind.Profile -> if (k.displayName != peerName) {
+                if (!convo.groupOnly) mutableMsgs.add(newNameNotice(decoded.eventIdHex, peerName, k.displayName, safeTs))
+                peerName = k.displayName
+            }
             is EventKind.GroupSync -> {
                 runCatching {
                     handleIncomingGroupSync(
@@ -1055,6 +1064,7 @@ internal suspend fun AndroidHaydnBetaController.pollConversationMessages(meta: C
     val updatedConvos = bundle.appState.conversations.map {
         if (it.id != convo.id) it
         else it.copy(
+            title = peerName,
             messages = mutableMsgs,
             unreadCount = newUnread,
             disappearingSeconds = timerChange?.first ?: it.disappearingSeconds,
@@ -1090,7 +1100,7 @@ internal suspend fun AndroidHaydnBetaController.pollConversationMessages(meta: C
                 twoWayExchangesCompleted = if (triggerNudge) bundle.appState.twoWayExchangesCompleted + 1 else bundle.appState.twoWayExchangesCompleted,
                 showProgressiveRecoveryNudge = if (triggerNudge) true else bundle.appState.showProgressiveRecoveryNudge,
             ),
-        ),
+        ).let { if (peerName == convo.title) it else it.withNameInGroups(meta.peerAccountIdHex, peerName) },
     )
     // Audit Codex R12-M08: apply hydrated older reaction updates ONLY AFTER durable commitBundle succeeds!
     if (deferredHydratedReactions.isNotEmpty()) {
@@ -1101,6 +1111,7 @@ internal suspend fun AndroidHaydnBetaController.pollConversationMessages(meta: C
             publishUiState(bundle)
         }
     }
+    return allRead && msgs.length() < 32
 }
 
 

@@ -14,12 +14,19 @@ test('Alice publishes a username and reads her recovery words', async ({ phones:
   await text(alice, 'Username').first().tap();
   await fill(alice.screen.getByRole('textfield').last(), username);
   await alice.screen.keyboard.hide();
-  await text(alice, /^Publish/).last().tap();
+  await text(alice, /^(Publish|Update) username|^Publish/).last().tap();
   await expect(text(alice, new RegExp(`@${username}`)).first()).toBeVisible();
 
   const row = text(alice, /24 recovery words|Recovery words saved/).first();
   for (let i = 0; i < 5 && !(await row.isVisible()); i++) await alice.screen.swipe('up');
-  await row.tap();
+  // A tap misses while the list is still moving.
+  const inHaydn = () => adb(alice, 'shell', 'dumpsys window | grep mCurrentFocus').includes('MainActivity');
+  await expect.poll(async () => {
+    if (!inHaydn() || await text(alice, 'Reveal all').isVisible()) return true;
+    await row.tap();
+    await new Promise((done) => setTimeout(done, 1_500));
+    return false;
+  }, { timeout: 20_000 }).toBe(true);
   await enterPin(alice, () => text(alice, 'Reveal all').isVisible());
   await text(alice, 'Reveal all').tap();
   const found: Record<string, string> = {};
@@ -34,6 +41,8 @@ test('Alice publishes a username and reads her recovery words', async ({ phones:
 });
 
 test('a request sent while the phone is lost survives a restore from 24 words', async ({ phones: { alice, bob } }) => {
+  // Without them the account would be gone for good.
+  expect(words.split(' ')).toHaveLength(24);
   adb(alice, 'shell', 'pm', 'clear', APP);
   for (const p of ['POST_NOTIFICATIONS', 'RECORD_AUDIO', 'CAMERA']) {
     adb(alice, 'shell', 'pm', 'grant', APP, `android.permission.${p}`);
