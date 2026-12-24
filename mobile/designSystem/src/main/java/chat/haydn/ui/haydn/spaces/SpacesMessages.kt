@@ -155,7 +155,13 @@ internal fun ColumnScope.ChannelChat(
                     MessageRow(
                         message, grouped, actions.channel.takeIf { (channel.canReact || message.waiting) && found == null },
                         time = if (day == null || day == today) message.time else "${dayLabel(day, today)}, ${message.time}",
-                        openFound = found?.let { { actions.openFound(it.id, message.id) } },
+                        openLabel = if (found == null) "Go to message" else "Open channel",
+                        openFound = if (query.isBlank()) null else {
+                            {
+                                searching = false
+                                actions.openFound(found?.id ?: channel.id, message.id)
+                            }
+                        },
                     )
                 }
             }
@@ -187,16 +193,19 @@ private fun LoadOlderButton(load: () -> Unit) {
 
 @Composable
 private fun MessageRow(
-    message: SpaceMessage, grouped: Boolean, actions: ChannelActions?, time: String, openFound: (() -> Unit)?,
+    message: SpaceMessage, grouped: Boolean, actions: ChannelActions?, time: String,
+    openLabel: String, openFound: (() -> Unit)?,
 ) {
     val c = MaterialTheme.colorScheme
     val type = MaterialTheme.typography
     val available = actions?.takeUnless { message.deleted || message.waiting }
     val reply = available?.reply?.let { start -> { start(message) } }
-    val interaction = if (openFound != null) {
-        Modifier.heightIn(min = 48.dp).clickable(role = Role.Button, onClickLabel = "Open channel", onClick = openFound)
-    } else if (available == null) Modifier else Modifier.heightIn(min = 48.dp)
-        .messageActions("Message actions", { available.openMessage(message) }, reply)
+    val interaction = when {
+        available != null -> Modifier.heightIn(min = 48.dp).messageActions("Message actions", { available.openMessage(message) }, reply,
+            openLabel.takeIf { openFound != null }, openFound ?: {})
+        openFound != null -> Modifier.heightIn(min = 48.dp).clickable(role = Role.Button, onClickLabel = openLabel, onClick = openFound)
+        else -> Modifier
+    }
     SwipeReplyRow(message.id, reply, left = true) {
         available?.messageBar?.takeIf { it.messageId == message.id }?.let { MessageBar(it, fromMe = false) }
         Row(Modifier.fillMaxWidth().then(interaction).padding(top = if (grouped) 4.dp else 16.dp)

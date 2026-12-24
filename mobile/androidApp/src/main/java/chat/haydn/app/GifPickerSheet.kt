@@ -182,7 +182,18 @@ internal fun GifPickerSheet(
     ) {
         // Half open, all the GIFs would be behind the keyboard.
         val typing = WindowInsets.isImeVisible
-        LaunchedEffect(typing) { if (typing) sheet.expand() }
+        LaunchedEffect(typing) {
+            // The sheet may still be opening, which goes to the half and ends this without an error of its own.
+            for (i in 1..10) {
+                if (!typing || sheet.currentValue == SheetValue.Expanded) break
+                try {
+                    sheet.expand()
+                } catch (_: CancellationException) {
+                    ensureActive()
+                }
+                delay(100)
+            }
+        }
         Column(Modifier.fillMaxWidth().fillMaxHeight(0.95f).navigationBarsPadding().imePadding().padding(horizontal = 16.dp)) {
             val focus = LocalFocusManager.current
             Row(

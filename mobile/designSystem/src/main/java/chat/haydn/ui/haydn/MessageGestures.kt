@@ -41,10 +41,14 @@ internal fun Modifier.messageActions(
     label: String,
     open: (() -> Unit)?,
     reply: (() -> Unit)?,
+    /** What a short tap does, and how a screen reader says it. */
+    tapLabel: String? = null,
+    tap: () -> Unit = {},
 ): Modifier {
     val haptics = LocalHapticFeedback.current
     val clickable = if (open == null) this else combinedClickable(
-        onClick = {},
+        onClickLabel = tapLabel,
+        onClick = tap,
         onLongClickLabel = label,
         hapticFeedbackEnabled = false,
         onLongClick = {

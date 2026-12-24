@@ -155,7 +155,7 @@ class SpacesActions(
     val setSearchEverywhere: (Boolean) -> Unit = {},
     /** Where a channel's draft is kept, by channel ID. Without it, a draft is gone with the screen. */
     val draft: ((String) -> TextFieldState)? = null,
-    /** Opens the channel of a found message and goes to it, which is [goTo] until the list shows it. */
+    /** Ends the search, opens the channel of a found message and goes to it, which is [goTo] until the list shows it. */
     val openFound: (channelId: String, messageId: String) -> Unit = { _, _ -> },
     val goTo: String? = null,
     val wentTo: () -> Unit = {},

@@ -30,6 +30,9 @@ names=(haydn_a haydn_b)
 ports=(5570 5572)
 third=haydn_c
 third_port=5574
+# What the servers call themselves. A real phone reaches them at 127.0.0.1, through `adb reverse`, which carries only TCP.
+host="${HAYDN_HOST:-10.0.2.2}"
+turn_over=udp; [ "$host" = 10.0.2.2 ] || turn_over=tcp
 mkdir -p "$run"
 
 # After a restart of the computer, the number can belong to another program.
@@ -67,7 +70,7 @@ start_servers() { # [keep]
     [ "${1:-}" = keep ] || rm -rf "$run/relay-data" "$run/relay2-data" "$run/space-data" "$run/space2-data"
     # Calls hide IP addresses by default, so they need a TURN server. It only listens on this machine.
     if command -v turnserver >/dev/null; then
-        export HAYDN_TURN_SECRET=local-test-only HAYDN_TURN_URLS="turn:10.0.2.2:3478?transport=udp" \
+        export HAYDN_TURN_SECRET=local-test-only HAYDN_TURN_URLS="turn:$host:3478?transport=$turn_over" \
             HAYDN_TURN_HEALTH_ADDR=127.0.0.1:3478
         nohup turnserver -n --verbose --use-auth-secret --static-auth-secret="$HAYDN_TURN_SECRET" --realm=haydn.test \
             --listening-ip=127.0.0.1 --relay-ip=127.0.0.1 --listening-port=3478 --allow-loopback-peers \
@@ -88,12 +91,12 @@ start_servers() { # [keep]
 }
 
 start_relay() { # name port
-    nohup "$bin/haydn-relay" --listen "127.0.0.1:$2" --public-origin "10.0.2.2:$2" \
+    nohup "$bin/haydn-relay" --listen "127.0.0.1:$2" --public-origin "$host:$2" \
         --data-dir "$run/$1-data" --operator "Haydn-Test-$1" >"$run/$1.log" 2>&1 & echo $! >"$run/$1.pid"
 }
 
 start_hub() { # name port
-    nohup "$bin/haydn-space-node" --listen "127.0.0.1:$2" --public-origin "http://10.0.2.2:$2" \
+    nohup "$bin/haydn-space-node" --listen "127.0.0.1:$2" --public-origin "http://$host:$2" \
         --data-dir "$run/$1-data" --operator "Haydn-Test-$1" >"$run/$1.log" 2>&1 & echo $! >"$run/$1.pid"
 }
 

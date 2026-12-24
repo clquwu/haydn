@@ -74,7 +74,7 @@ internal fun SpacesScreenHost(
     val channel = spaces.find { it.id == sid }?.channel(channelId)
     val cid = channel?.id
     var visible by remember { mutableStateOf(false) }
-    /** A message that a search found in another channel. */
+    /** A message that a search found. */
     var goTo by remember(sid) { mutableStateOf<String?>(null) }
     var barMessageId by remember(sid, cid) { mutableStateOf<String?>(null) }
     val hosted = channel?.canReadHosted == true && space?.supportsHostedText(channel.id) == true
@@ -137,7 +137,11 @@ internal fun SpacesScreenHost(
             chats = onChats, you = onYou, selectSpace = { selected = it },
             sheet = { sheet = SpaceSheetRequest(it, channelId = cid) },
             selectChannel = { channelId = it; goTo = null }, goTo = goTo, wentTo = { goTo = null },
-            openFound = { channel, message -> channelId = channel; goTo = message }, chatVisible = { visible = it },
+            openFound = { channel, message ->
+                feed.search("")
+                channelId = channel
+                goTo = message
+            }, chatVisible = { visible = it },
             search = feed.search, searchEverywhere = feed.everywhere, setSearchEverywhere = feed.setEverywhere,
             send = feed.send, draft = sid?.let { { id -> drafts.inSpace(appState.meAccountIdHex, it, id) } },
             channel = feed.actions?.withBar(messageBar),

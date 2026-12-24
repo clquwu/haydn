@@ -65,8 +65,11 @@ test('Space messages can be found by person and by text', async ({ phones: { ali
   await bob.screen.getByLabel('Search channel').tap();
   await fill(bob.screen.getByRole('textfield').first(), 'alice welc');
   await expect(text(bob, 'Thanks Alice')).not.toBeVisible();
+  // A tap ends the search and goes to the message.
+  await text(bob, 'Welcome everyone').tap();
+  await expect(text(bob, 'Message #general')).toBeVisible();
   await expect(text(bob, 'Welcome everyone')).toBeVisible();
-  await bob.screen.getByLabel('Close search').tap();
+  await expect(text(bob, 'Thanks Alice')).toBeVisible();
 
   await openChannel(alice, 'announcements');
   await alice.screen.getByLabel('Search channel').tap();

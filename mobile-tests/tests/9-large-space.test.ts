@@ -153,8 +153,6 @@ test('the search answers quickly in a Space with four channels of 100,000 messag
   // One from not long ago opens in its channel. One from 100,000 messages ago is too far back, and Haydn says so.
   for (const [n, far] of [[EACH - 700, false], [500, true]] as const) {
     if (!(await text(bob, 'Whole Space').isVisible())) {
-      // A result opens its channel only from another one.
-      await openChannel(bob, 'general');
       await bob.screen.getByLabel('Search channel').tap();
       await text(bob, 'Whole Space').tap();
     }

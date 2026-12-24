@@ -69,7 +69,8 @@ Already covered on two phones: setup, invites, text, reply, reaction, offline se
 - [x] Turning the phone while recording, reviewing or sending a voice note: it stays, and is sent once (N)
 - [x] Record a voice note, then start a call or answer one, unlocked and from the lock screen: the note waits for review and the call has sound (U for the note)
 - [x] Speaking in a voice channel of a Space with Haydn in the background and the phone locked, with “Stay connected” on and off
-- [ ] Real microphones and cameras, Bluetooth and wired headsets (N)
+- [x] The microphone and the camera of a real phone: a voice note, an audio call and a video call with an emulator
+- [ ] How a call sounds to people, and Bluetooth and wired headsets (N)
 
 ## App: groups of 3 to 8
 - [x] Three members who never met: everyone can read and write
@@ -78,7 +79,7 @@ Already covered on two phones: setup, invites, text, reply, reaction, offline se
 
 ## App: account and safety
 - [x] Backup file: export and import with a password
-- [ ] Backup file with a passkey (U)
+- [x] A backup file is only made with a password. One that needs a passkey is refused, with what to do instead (U)
 - [x] Message backup on, off, and "erase from server"
 - [x] Screen lock on open, with the fingerprint and with the PIN, a wrong finger, and the 30 second rule
 - [ ] The second passkey step of the screen lock (U)
@@ -178,7 +179,8 @@ Not in the first version, so none of this holds up the launch.
 - [x] Upgrading a Space server that already has data
 
 ## Devices
-- [ ] A real phone of any kind (N)
+- [x] A real phone with Android 17: account from an invite in about 6 seconds, messages, reactions, a restart, a voice note and calls. Built like a release: a debug build takes over a minute for the account where Android only interprets it
+- [ ] Phones of other makers (N)
 - [x] Large text, a small phone and a tablet both ways, set on an emulator
 - [ ] Older Android versions, foldables, TalkBack (N)
 - [ ] 64-bit Intel Android (N; only arm64 is built)

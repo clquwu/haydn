@@ -22,7 +22,7 @@
         android:allowBackup="false"
         android:dataExtractionRules="@xml/haydn_data_extraction_rules"
         android:fullBackupContent="false"
-        android:label="Haydn"
+        android:label="${appName}"
         android:supportsRtl="true"
         android:usesCleartextTraffic="false">
         <activity

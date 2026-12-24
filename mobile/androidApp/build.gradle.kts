@@ -28,6 +28,7 @@ android {
         buildConfigField("String", "LIST_KEYS", "\"${providers.gradleProperty("haydn.listKeys").getOrElse("")}\"")
         // Not in the first version. For tests: -Phaydn.linkedBrowser=true
         buildConfigField("boolean", "LINKED_BROWSER", providers.gradleProperty("haydn.linkedBrowser").getOrElse("false").toBoolean().toString())
+        manifestPlaceholders["appName"] = "Haydn"
         manifestPlaceholders["installPermission"] =
             if (releaseKey.isEmpty()) "android.permission.INTERNET" else "android.permission.REQUEST_INSTALL_PACKAGES"
     }
@@ -58,6 +59,11 @@ android {
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(*shrinkRules)
+        }
+        // -Phaydn.testCopy=true: for a phone that already has Haydn. It is installed next to it, with its own data.
+        if (providers.gradleProperty("haydn.testCopy").getOrElse("false").toBoolean()) debug {
+            applicationIdSuffix = ".test"
+            manifestPlaceholders["appName"] = "Haydn Test"
         }
         // -Phaydn.shrinkDebug=true: shrunk like a release, but it can still reach a server on this computer.
         if (providers.gradleProperty("haydn.shrinkDebug").getOrElse("false").toBoolean()) debug {
