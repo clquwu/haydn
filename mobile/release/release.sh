@@ -202,8 +202,10 @@ signer=$(signer_of "$work/$apk")
 # The last app may be missing after a restore, but its announcement says who signed it.
 last_signer=$(cat "$work/last-signer" 2> /dev/null || :)
 if [ -e "$OUT/haydn-$highest.apk" ]; then
-  last_signer=$(signer_of "$OUT/haydn-$highest.apk")
-  [ -n "$last_signer" ] || fail "The certificate of $OUT/haydn-$highest.apk can't be read"
+  kept_signer=$(signer_of "$OUT/haydn-$highest.apk")
+  [ -n "$kept_signer" ] || fail "The certificate of $OUT/haydn-$highest.apk can't be read"
+  [ "${last_signer:-$kept_signer}" = "$kept_signer" ] || fail "$OUT/haydn-$highest.apk isn't signed with the key that $OUT/latest.json names. Remove whichever isn't from the last release"
+  last_signer=$kept_signer
 fi
 if [ -n "$last_signer" ]; then
   [ "$signer" = "$last_signer" ] || fail "KEYSTORE isn't the one of the last release in $OUT. $other_key"

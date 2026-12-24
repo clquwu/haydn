@@ -73,7 +73,7 @@ test('a locked phone rings without showing who calls, and answers once unlocked'
   }
 });
 
-test('a locked phone alerts once for a message, and lists a call nobody answered as missed', async ({ phones: { alice, bob } }) => {
+test('a locked phone alerts for a message, and lists a call nobody answered as missed', async ({ phones: { alice, bob } }) => {
   test.setTimeout(120_000);
   await openTab(bob, 'Chats');
   lock(bob);

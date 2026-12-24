@@ -181,6 +181,18 @@ class HaydnSpacesTest {
         val digest = SpaceManifestVerifier.anchorDigestHex(m1)
         assertEquals("833e743dfb659182dec9ed8acfd326db0da7e6002778a71a8e00cdbe4716f223", digest)
         assertEquals(digest, SpaceManifestVerifier.anchorDigestHex(m2))
+        // `model.rs` of the hub has the same Space with the same digest. A hub refuses an anchor with another one.
+        val full = m1.copy(
+            roles = listOf(SpaceRoleInfo("mod", "Moderator", 7L, 2), SpaceRoleInfo("everyone", "Everyone", 3L)),
+            channels = listOf(
+                SpaceChannelInfo(
+                    "vault", "Vault", "Only us", privacyTier = SpaceChannelPrivacyTier.PRIVATE_VAULT,
+                    minReadPerm = 4L, minSendPerm = 8L, coppiceGroupIdHex = "44".repeat(32),
+                ),
+                SpaceChannelInfo("stage", "Stage", "", SpaceChannelKind.AUDIO_STAGE, SpaceChannelPrivacyTier.MEMBERS_ONLY, slowModeSecs = 30),
+            ),
+        )
+        assertEquals("75ba09f5aa7fb28fbac70162213bb5eed519890c25927d65ea03c79d763e0ac5", SpaceManifestVerifier.anchorDigestHex(full))
 
         // Reordering activeHubs MUST change the digest (preserves failover priority order)!
         val reorderedHubs = m1.copy(activeHubs = listOf("https://fi.haydn.chat", "https://pl.haydn.chat"))
@@ -244,6 +256,32 @@ class HaydnSpacesTest {
         val old = "a".repeat(63)
         assertEquals(mapOf("core" to "g"), offers(old, listOf("core"), old))
         assertTrue(offers(old, listOf("core", "other"), old).isEmpty())
+    }
+
+    @Test
+    fun aVaultsGroupBelongsToThatVaultWhateverItIsCalled() {
+        fun group(id: String, title: String) =
+            BetaConversation(id = id, coppiceGroupIdHex = id, title = title, peerAccountIdHex = "", isGroup = true, isLocalCoppiceBacked = true)
+        fun space(id: String, name: String, used: Map<String, String> = emptyMap()) = BetaSpace(
+            SpaceManifestInfo("s", "Team", founderAccountHex = "aa",
+                channels = listOf(SpaceChannelInfo(id, name, privacyTier = SpaceChannelPrivacyTier.PRIVATE_VAULT))),
+            vaultConversationIdByChannel = used,
+        )
+        val title = SpaceVaultBindingPolicy.vaultTitle("Team", "planning")
+        val old = group("g1", title)
+        val new = group("g2", title)
+        val names = mapOf("g1" to SpaceVaultBindingPolicy.vaultId("s", "one"), "g2" to SpaceVaultBindingPolicy.vaultId("s", "two"))
+        fun offers(space: BetaSpace, groups: List<BetaConversation>, names: Map<String, String>) =
+            SpaceVaultBindingPolicy.withOffers(listOf(space), groups, groups.associate { it.id to "aa" }, names).single().offeredVaultByChannel
+
+        assertEquals(mapOf("one" to "g1"), offers(space("one", "projects"), listOf(old), names), "renamed before the group arrived")
+
+        // Deleted, and made again with other people.
+        val again = space("two", "planning", used = mapOf("one" to "g1"))
+        assertTrue(offers(again, listOf(old), names).isEmpty())
+        assertTrue(offers(again, listOf(old), emptyMap()).isEmpty(), "also if an older app made the group")
+        assertEquals(mapOf("two" to "g2"), offers(again, listOf(old, new), names))
+        assertTrue(offers(space("two", "planning"), listOf(old), names).isEmpty(), "nobody agreed to use the first one")
     }
 
     @Test

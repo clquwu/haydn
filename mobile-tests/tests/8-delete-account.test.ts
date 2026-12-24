@@ -46,6 +46,9 @@ async function accept(phone: Phone) {
 
 async function createSpace(phone: Phone, name: string) {
   await openTab(phone, 'Spaces');
+  // A restored phone asks once about the second server of the Space from 9-two-hubs.test.ts.
+  await new Promise((done) => setTimeout(done, 3_000));
+  if (await text(phone, 'Use it').isVisible()) await text(phone, 'Use it').tap();
   if (await text(phone, 'Add').isVisible()) await text(phone, 'Add').tap();
   await text(phone, 'Create Space').first().tap();
   await fill(phone.screen.getByRole('textfield').first(), name);

@@ -222,6 +222,18 @@ class SpacesIntegrationTest {
         assertFalse(banned.channel("vault")!!.readOnly)
     }
 
+    @Test fun channelManagersOnlyGetWhatTheHubLetsThemDo() = runBlocking {
+        val vault = manifest.channels[1].copy(minReadPerm = 64, minSendPerm = 64)
+        val roles = manifest.copy(roles = manifest.roles + SpaceRoleInfo("planner", "Planner", MANAGE_CHANNELS or 3L))
+        suspend fun access(id: String, vararg roleIds: String) =
+            roles.accessFor(id) { SpaceMembersPage(listOf(SpaceMemberInfo(id, id, roleIds.toList()))) }
+        val planner = access("user", "planner")
+        assertTrue(planner.canManage(manifest.channels[0]))
+        assertFalse(planner.canManage(vault))
+        assertTrue(access("owner").canManage(vault))
+        assertFalse(access("user", "member").canManage(manifest.channels[0]))
+    }
+
     @Test fun olderMessagesCanBeAskedForUntilThereReallyAreNone() {
         val vault = group.copy(hasOlderMessages = true)
         // A page of a vault can add nothing to show, although more follows.

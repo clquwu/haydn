@@ -8,6 +8,8 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
@@ -144,7 +146,7 @@ class HttpRelayClient(
 
     /** Tells the relay that something was sent on a wake [channel], without saying what. */
     suspend fun postWake(channel: String, kind: WakeKind, relayUrl: String) = withContext(Dispatchers.IO) {
-        val body = org.json.JSONObject().put("channel", channel).put("kind", kind.wire)
+        val body = buildJsonObject { put("channel", channel); put("kind", kind.wire) }
         postBytes("${relayUrl.trimEnd('/')}/v1/wake", body.toString().toByteArray(), "application/json")
         Unit
     }

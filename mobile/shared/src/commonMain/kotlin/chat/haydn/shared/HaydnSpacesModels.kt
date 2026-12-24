@@ -557,7 +557,8 @@ data class BetaSpace(
 
     /**
      * Forgets what is here of channels that were deleted or are of another kind now. A new one can have the same ID.
-     * The link to a vault's group stays, because the hub must not be able to turn a vault into a channel it can read.
+     * The link to a vault's group stays, because the hub must not be able to turn a vault into a channel it can read, and
+     * so that the group is never offered for another channel.
      */
     internal fun withoutReplacedChannels(before: BetaSpace?): BetaSpace {
         val now = manifest.channels.associateBy { it.channelId }
@@ -600,6 +601,19 @@ data class BetaSpace(
 
     /** An admin's phone brings the posts sooner. If none does, a Space must not stay on two hubs for good. */
     internal fun waitsForMain(nowMs: Long): Boolean = mainBackSinceMs == 0L || nowMs - mainBackSinceMs in 0..<SpaceCopy.WAIT_FOR_MAIN_MS
+
+    /** The longer nobody brings the posts of others there, the less often this phone looks. */
+    internal fun pauseForMainMs(nowMs: Long): Long =
+        if (mainBackSinceMs == 0L) SpaceCopy.UNCHANGED_MS else (nowMs - mainBackSinceMs).coerceIn(SpaceCopy.UNCHANGED_MS, SpaceCopy.LONGEST_PAUSE_MS)
+
+    /**
+     * On the [main] hub, which got everything that was missing there since this Space was as [compared]. Stays if [me] has
+     * posted something since, because that may be missing too, or if the Space has moved.
+     */
+    internal fun backOn(main: String, compared: BetaSpace, me: String): BetaSpace {
+        fun BetaSpace.own() = messagesByChannel.values.flatten().filter { it.authorAccountHex == me }.mapTo(HashSet()) { it.eventId }
+        return if (activeHubUrl == compared.activeHubUrl && compared.own().containsAll(own())) onHub(main) else this
+    }
 
     /** Each hub numbers messages itself, so after moving to another one the messages have to be loaded again. */
     internal fun onHub(hubUrl: String, nowMs: Long = PlatformCrypto.nowEpochMillis()): BetaSpace =
@@ -694,12 +708,14 @@ data class BetaSpace(
     internal fun withAnswer(asked: BetaSpace, hub: String, event: SpaceMessageInfo, onScreen: Boolean): BetaSpace {
         fun BetaSpace.held() = messagesByChannel[event.channelId].orEmpty().firstOrNull { it.eventId == event.eventId }
         val held = held()
-        return when {
+        val next = when {
             activeHubUrl.isNotBlank() && activeHubUrl != hub -> if (activeHubUrl == asked.activeHubUrl) onHub(hub) else this
             // The hub sends every change to the open channel, so what came meanwhile is newer or followed by this one.
             held == asked.held() || event.deleted && held != null -> onHub(hub).withEvent(event, onScreen)
             else -> this
         }
+        // A post that another hub took goes on waiting. The hub this Space moved to meanwhile gets it too, with the same ID.
+        return if (next.activeHubUrl == hub) next.withoutPosts(setOf(event.eventId)) else next
     }
 
     /** With the settings that [hub] answered, unless newer ones came since this Space was [asked] about. */
@@ -711,6 +727,10 @@ data class BetaSpace(
     }
 
     val name: String get() = manifest.name
+
+    /** A hub gives the same answer when messages come too fast for the channel and when somebody changes too much. */
+    internal fun tooFast(channelId: String): String =
+        if (manifest.channels.any { it.channelId == channelId && it.slowModeSecs > 0 }) HaydnErrorCopy.SLOW_MODE else HaydnErrorCopy.TOO_FAST
 
     // A send acknowledgement can arrive ahead of posts we have not fetched yet.
     // Only advance past our own message if the previous sequence is already known.
@@ -923,15 +943,17 @@ object SpaceManifestVerifier {
 }
 
 /** The last time one Space was copied to its other hubs. */
-internal data class SpaceCopy(val version: Long, val atMs: Long, val complete: Boolean) {
+internal data class SpaceCopy(val version: Long, val atMs: Long, val complete: Boolean, val pauseMs: Long = UNCHANGED_MS) {
     /** Changes go out after a minute. Edits and reactions have no number of their own, so also copy now and then. */
     fun isDue(currentVersion: Long, nowMs: Long): Boolean =
-        nowMs - atMs >= if (complete && currentVersion != version) CHANGED_MS else UNCHANGED_MS
+        // The clock may have been set back.
+        nowMs - atMs !in 0..<if (complete && currentVersion != version) CHANGED_MS else pauseMs
 
     companion object {
         const val CHECK_EVERY_MS = 15_000L
         const val CHANGED_MS = 60_000L
         const val UNCHANGED_MS = 600_000L
+        const val LONGEST_PAUSE_MS = 3_600_000L
         const val WAIT_FOR_MAIN_MS = 24 * 3_600_000L
         /** Copied again each time, because hubs and phones disagree about the time. */
         const val OVERLAP_MS = 3_600_000L
@@ -1116,9 +1138,9 @@ object SpaceWsFrameCodec {
  * channels and admins, so a match alone proves nothing and the user is asked.
  *
  * Fail-closed rules:
- * - Only active (`!isReadOnlyArchive`), `isLocalCoppiceBacked` group conversations qualify.
+ * - Only active (`!isReadOnlyArchive`), `isLocalCoppiceBacked` group conversations qualify, and none that a channel already uses.
  * - Group owner MUST be the Space founder or an explicit Space admin (`manifest.adminAccounts`).
- * - Exact match of [vaultTitle] and a single unambiguous candidate.
+ * - The group names this channel, or it names none and has the exact [vaultTitle]. A single unambiguous candidate.
  * - Channels with a valid live binding get no offer.
  */
 object SpaceVaultBindingPolicy {
@@ -1132,44 +1154,42 @@ object SpaceVaultBindingPolicy {
     /** Older apps cut the end off. */
     private fun oldVaultTitle(spaceName: String, channelName: String) = DisplayNamePolicy.clean("$spaceName · #$channelName")
 
+    /** Names a vault in the invitation to its group. The title doesn't after somebody renamed the channel or made it again. */
+    fun vaultId(spaceId: String, channelId: String): String = "$spaceId/$channelId"
+
     fun withOffers(
         spaces: List<BetaSpace>,
         conversations: List<BetaConversation>,
         groupOwnerById: Map<String, String>,
+        /** The [vaultId] by group. Those from older apps have none. */
+        vaultByGroup: Map<String, String> = emptyMap(),
     ): List<BetaSpace> {
-        val activeConvosById = conversations.associateBy { it.id }
-        val activeGroups = conversations.filter { it.isGroup && it.isLocalCoppiceBacked && !it.isReadOnlyArchive }
+        val active = conversations.filter { it.isGroup && it.isLocalCoppiceBacked && !it.isReadOnlyArchive }
+        val activeIds = active.mapTo(HashSet()) { it.id }
+        val used = spaces.flatMapTo(HashSet()) { it.vaultConversationIdByChannel.values }
+        val free = active.filter { it.id !in used && !groupOwnerById[it.id].isNullOrBlank() }
         return spaces.map { space ->
-            val authorizedManagers = buildSet {
-                if (space.manifest.founderAccountHex.isNotBlank()) {
-                    add(space.manifest.founderAccountHex.trim().lowercase())
-                }
-                space.manifest.adminAccounts.forEach { acct ->
-                    if (acct.isNotBlank()) add(acct.trim().lowercase())
-                }
-            }
-            val offers = mutableMapOf<String, String>()
-            for (ch in space.manifest.channels) {
-                if (ch.privacyTier != SpaceChannelPrivacyTier.PRIVATE_VAULT) continue
-                val existingId = space.vaultConversationIdByChannel[ch.channelId]
-                val existingValid = existingId != null &&
-                    activeConvosById[existingId]?.let { it.isLocalCoppiceBacked && !it.isReadOnlyArchive } == true
-                if (existingValid) continue
-                val old = oldVaultTitle(space.name, ch.name)
-                val titles = setOf(vaultTitle(space.name, ch.name), old.takeIf {
-                    space.manifest.channels.count {
-                        it.privacyTier == SpaceChannelPrivacyTier.PRIVATE_VAULT && oldVaultTitle(space.name, it.name) == old
-                    } == 1
-                })
-                val match = activeGroups.filter { convo ->
-                    convo.title in titles &&
-                        groupOwnerById[convo.id]?.trim()?.lowercase() in authorizedManagers
-                }.singleOrNull()
-                if (match != null) {
-                    offers[ch.channelId] = match.id
-                }
-            }
+            val groups = free.filter { space.isAdmin(groupOwnerById.getValue(it.id).trim().lowercase()) }
+            val offers = if (groups.isEmpty()) emptyMap() else space.offersAmong(groups, activeIds, vaultByGroup)
             if (offers == space.offeredVaultByChannel) space else space.copy(offeredVaultByChannel = offers)
         }
+    }
+
+    private fun BetaSpace.offersAmong(groups: List<BetaConversation>, activeIds: Set<String>, vaultByGroup: Map<String, String>): Map<String, String> {
+        val (named, unnamed) = groups.partition { it.id in vaultByGroup }
+        val byVault = named.groupBy { vaultByGroup[it.id] }
+        val byTitle = unnamed.groupBy { it.title }
+        val vaults = manifest.channels.filter { it.privacyTier == SpaceChannelPrivacyTier.PRIVATE_VAULT }
+        val oldTitles = if (byTitle.isEmpty()) emptyMap() else vaults.groupingBy { oldVaultTitle(name, it.name) }.eachCount()
+        val offers = mutableMapOf<String, String>()
+        for (ch in vaults) {
+            if (vaultConversationIdByChannel[ch.channelId] in activeIds) continue
+            val matches = byVault[vaultId(id, ch.channelId)] ?: if (byTitle.isEmpty()) continue else {
+                val old = oldVaultTitle(name, ch.name)
+                setOf(vaultTitle(name, ch.name), old.takeIf { oldTitles[it] == 1 }).flatMap { byTitle[it].orEmpty() }
+            }
+            matches.singleOrNull()?.let { offers[ch.channelId] = it.id }
+        }
+        return offers
     }
 }

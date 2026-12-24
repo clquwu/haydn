@@ -265,6 +265,11 @@ echo 7 > "$work/out/last-version-code"
 echo theirs > "$work/other-signer"
 ! release || fail "released with another KEYSTORE after a restore"
 grep -q "KEYSTORE isn't the one" "$work/said" || fail "nothing said about KEYSTORE after a restore"
+# Also when an app that was signed with it came back instead of the released one.
+(cd "$work" && echo theirs > signer && zip -q out/haydn-7.apk signer)
+! release || fail "trusted an app that isn't the announced one"
+grep -q "isn't signed with the key that" "$work/said" || fail "nothing said about the app that isn't the announced one"
+rm "$work/signer" "$work/out/haydn-7.apk"
 rm "$work/other-signer"
 # Announcements from before didn't say who signed the app.
 cp "$work/out/latest.json" "$work/kept/"

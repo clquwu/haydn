@@ -147,6 +147,8 @@ class SpacesActions(
     val leaveVoice: () -> Unit = {},
     val channel: ChannelActions? = null,
     val canManageChannels: Boolean = false,
+    /** Other phones only take a vault's group from an admin. */
+    val canActivateVaults: Boolean = false,
     val useOfferedGroup: () -> Unit = {},
     /** Whether search covers the whole Space. Null when there is only one channel to search. */
     val searchEverywhere: Boolean? = null,

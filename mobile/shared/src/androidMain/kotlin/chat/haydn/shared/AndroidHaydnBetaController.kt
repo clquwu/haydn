@@ -691,6 +691,7 @@ class AndroidHaydnBetaController(
             spaces = app.spaces,
             conversations = app.conversations,
             groupOwnerById = target.smallGroups.mapValues { it.value.ownerAccountIdHex },
+            vaultByGroup = target.smallGroups.mapValues { it.value.vault }.filterValues { it.isNotEmpty() },
         )
         return if (updatedSpaces != app.spaces) {
             target.copy(appState = app.copy(spaces = updatedSpaces))
@@ -3625,6 +3626,10 @@ class AndroidHaydnBetaController(
     @Volatile
     var readUpTo = ReadUpTo()
         internal set
+
+    /** Whether the user declined the call that began then on this wake channel while the phone was locked. */
+    @Volatile
+    var turnedAway: (channel: String, createdAtMs: Long) -> Boolean = { _, _ -> false }
 
     override suspend fun syncNow(): Result<Unit> = syncNowInternal().also {
         if (state.value.accountDeletion != null) return@also

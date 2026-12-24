@@ -1,5 +1,6 @@
 package chat.haydn.shared
 
+import java.io.IOException
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.HttpURLConnection
@@ -424,5 +425,43 @@ class OnlyServerIsTheGatewayTest {
             assertEquals(0, requests.get())
             assertEquals(200 to 200, ask(""))
         }
+    }
+
+    @Test
+    fun norWhenTheProxyOrTheGatewayIsDown() {
+        val requests = AtomicInteger()
+        val down = localServer().use { it.localPort }
+        localServer().onRequest { socket, _, _ -> requests.incrementAndGet(); socket.reply("200 OK") }.use { server ->
+            val asks = listOf<suspend (HttpRelayClient) -> Any?>(
+                { it.deleteAccount(server.url, "aa".repeat(32)) { "proof" } },
+                { it.fetchReleasePiece(server.url, "latest.json", 0L) },
+                { it.postWake("cc".repeat(16), WakeKind.entries.first(), server.url) },
+                { it.checkWake(listOf("cc".repeat(16)), server.url) },
+                { it.awaitChanges(listOf("a"), server.url, "b", listOf(1L), seconds = 1) },
+                { it.fetchAttestation(server.url) },
+            )
+            for (ask in asks) for (relay in listOf(
+                HttpRelayClient(listOf(server.url), socks5ProxyAddress = "127.0.0.1:$down", autoTwoHopOhttp = false),
+                HttpRelayClient(listOf(server.url), ohttpGatewayUrl = "http://127.0.0.1:$down"),
+            )) assertFailsWith<IOException> { runBlocking { ask(relay) } }
+            assertEquals(0, requests.get())
+        }
+    }
+}
+
+class SentDraftsTest {
+    @Test
+    fun onlyWhatIsSentBeforeTheFirstThatWaitsIsForgotten() {
+        fun drafts(vararg statuses: String, bytes: Int = 1) =
+            statuses.mapIndexed { i, status -> PersistedOutboxDraft(i + 5L, "$i", "x".repeat(bytes), status) }
+        val some = drafts("uploaded", "abandoned", "queued", "uploaded")
+        assertEquals(6L, some.retirableThrough(retired = 4L, forceIfAny = true))
+        assertNull(some.retirableThrough(retired = 4L, forceIfAny = false), "too few")
+        assertNull(some.retirableThrough(retired = 6L, forceIfAny = true), "done already")
+        for (waits in listOf("queued", "prepared", "quarantined")) assertNull(drafts(waits, "uploaded").retirableThrough(4L, true), waits)
+        assertNull(emptyList<PersistedOutboxDraft>().retirableThrough(0L, true))
+        val many = Array(ANDROID_OUTBOX_RETIRE_THRESHOLD) { "uploaded" }
+        assertEquals(4L + many.size, drafts(*many, "queued").retirableThrough(4L, false))
+        assertEquals(6L, drafts("uploaded", "uploaded", "queued", bytes = 256 * 1024).retirableThrough(4L, false))
     }
 }

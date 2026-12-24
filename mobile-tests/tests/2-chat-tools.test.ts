@@ -160,8 +160,9 @@ test('a call can be muted, put on speaker, and survives a short loss of network'
   setOffline(bob, false);
   await new Promise((done) => setTimeout(done, 15_000));
   // Either the call is still going on both phones, or it ended on both. One must never be left alone in it.
-  const going = await Promise.all([alice, bob].map((phone) => phone.screen.getByLabel('End call').isVisible()));
-  if (going[0]) await alice.screen.getByLabel('End call').tap();
+  const going = () => Promise.all([alice, bob].map((phone) => phone.screen.getByLabel('End call').isVisible()));
+  await expect.poll(async () => { const [hers, his] = await going(); return hers === his; }, { timeout: 45_000 }).toBe(true);
+  if ((await going())[0]) await alice.screen.getByLabel('End call').tap();
   for (const phone of [alice, bob]) await expect(phone.screen.getByLabel('Attach photo or file')).toBeVisible({ timeout: 45_000 });
   await send(alice, `After the call ${tag}`);
   await expect(text(bob, `After the call ${tag}`)).toBeVisible();

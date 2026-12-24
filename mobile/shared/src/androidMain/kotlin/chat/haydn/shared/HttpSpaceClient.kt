@@ -13,6 +13,9 @@ import kotlinx.serialization.json.addJsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.long
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
 import org.json.JSONArray
@@ -26,6 +29,8 @@ import java.net.Proxy
 import java.net.URL
 import java.net.URLEncoder
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.FutureTask
 import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 
@@ -84,6 +89,9 @@ internal suspend fun makeOnce(
     }
 }
 
+/** What an answer may take. A list of several hundred Spaces fits, and what a search finds with a thousand reactions to each post. */
+private const val MAX_ANSWER_BYTES = 8 * 1024 * 1024
+
 /** A search cut short would find something else than what was asked for. */
 internal fun spaceSearchTerm(query: String): String = query.trim().also {
     if (it.encodeToByteArray().size > MAX_SEARCH_BYTES) throw NotDoneException("That search is too long. Use fewer words.")
@@ -91,6 +99,12 @@ internal fun spaceSearchTerm(query: String): String = query.trim().also {
 
 /** What a hub takes. */
 private const val MAX_SEARCH_BYTES = 400
+
+internal fun postRequest(body: String, clientEventId: String, replyToEventId: String?): ByteArray = buildJsonObject {
+    put("body", body)
+    put("client_event_id", clientEventId)
+    if (replyToEventId != null) put("reply_to_event_id", replyToEventId)
+}.toString().toByteArray(Charsets.UTF_8)
 
 /** One part of a Space from one hub for another. What the phone doesn't look at goes on as it came. */
 internal class SpaceExport(val raw: String, val head: Head) {
@@ -177,7 +191,7 @@ class HttpSpaceClient(
         }
     }
 
-    private fun readBounded(stream: InputStream, maxBytes: Int = 2 * 1024 * 1024): ByteArray {
+    private fun readBounded(stream: InputStream, maxBytes: Int = MAX_ANSWER_BYTES): ByteArray {
         val out = ByteArrayOutputStream()
         val buf = ByteArray(8192)
         var total = 0
@@ -197,16 +211,16 @@ class HttpSpaceClient(
         bodyBytes: ByteArray? = null,
         token: String? = null,
         proofHeader: String? = null,
-        maxBytes: Int = 2 * 1024 * 1024,
+        maxBytes: Int = MAX_ANSWER_BYTES,
     ): String {
         val conn = openConn(url, method, token, proofHeader)
         val hub = url.substringBefore("/v1/")
         val sentAtMs = System.currentTimeMillis()
         // After a failure the next question gets less time, so that the other hub gets its turn.
-        val quick = method == "GET" && maxBytes <= 2 * 1024 * 1024
+        val quick = method == "GET" && maxBytes <= MAX_ANSWER_BYTES
         if (quick) conn.readTimeout = outages.timeoutMs(hub, conn.readTimeout)
         // The read timeout restarts with every byte, so a hub could keep a request open for good.
-        val large = maxBytes > 2 * 1024 * 1024 || (bodyBytes?.size ?: 0) > 256 * 1024
+        val large = maxBytes > MAX_ANSWER_BYTES || (bodyBytes?.size ?: 0) > 256 * 1024
         val tooLong = watchdog.schedule({ runCatching { conn.disconnect() } }, if (large) 90L else 20L, TimeUnit.SECONDS)
         try {
             if (bodyBytes != null) {
@@ -244,7 +258,7 @@ class HttpSpaceClient(
         body: String? = null,
         token: String? = null,
         proofHeader: String? = null,
-        maxBytes: Int = 2 * 1024 * 1024,
+        maxBytes: Int = MAX_ANSWER_BYTES,
     ): String = requestJsonBytes(
         method = method,
         url = url,
@@ -257,17 +271,20 @@ class HttpSpaceClient(
     private fun sessionTokenFor(hubUrl: String, accountIdHex: String): String {
         val hub = hubUrl.trim().trimEnd('/')
         val cacheKey = "$hub|$accountIdHex"
-        val now = System.currentTimeMillis()
-        val cached = tokensByHub[cacheKey]
-        if (cached != null && now + 60_000L < cached.second) {
-            return cached.first
-        }
+        fun cached() = tokensByHub[cacheKey]?.takeIf { System.currentTimeMillis() + 60_000L < it.second }?.first
+        cached()?.let { return it }
+        // Several requests start together when a Space opens. The first one signs in for all of them.
+        val own = FutureTask { cached() ?: signInTo(hub, accountIdHex).also { tokensByHub[cacheKey] = it }.first }
+        val first = signingIn.putIfAbsent(cacheKey, own)
+        if (first == null) try { own.run() } finally { signingIn.remove(cacheKey, own) }
+        return try { (first ?: own).get() } catch (e: ExecutionException) { throw e.cause ?: e }
+    }
+
+    /** Returns the token, and until when it is good. */
+    private fun signInTo(hub: String, accountIdHex: String): Pair<String, Long> {
         val stmtJson = statementJsonProvider()?.takeIf { it.isNotBlank() }
             ?: throw IOException("Missing signed Falcon account statement")
-        val bodyBytes = JSONObject()
-            .put("statement", JSONObject(stmtJson))
-            .toString()
-            .toByteArray(Charsets.UTF_8)
+        val bodyBytes = buildJsonObject { put("statement", json.parseToJsonElement(stmtJson)) }.toString().toByteArray(Charsets.UTF_8)
         fun signIn(query: String): String {
             val proof = proofSigner("POST", originAuthority(hub), "/v1/session", bodyBytes)
             return requestJsonBytes("POST", "$hub/v1/session$query", bodyBytes, token = null, proofHeader = proof)
@@ -280,11 +297,8 @@ class HttpSpaceClient(
             val work = runBlocking { AccountWork.compute(accountIdHex, bits) } ?: throw IOException("This hub asks for too much computing")
             signIn("?work=$work")
         }
-        val obj = JSONObject(raw)
-        val tok = obj.getString("token")
-        val exp = obj.getLong("expires_at_ms")
-        tokensByHub[cacheKey] = tok to exp
-        return tok
+        val answer = json.parseToJsonElement(raw).jsonObject
+        return answer.getValue("token").jsonPrimitive.content to answer.getValue("expires_at_ms").jsonPrimitive.long
     }
 
     suspend fun obtainSessionToken(hubUrl: String, accountIdHex: String): String =
@@ -344,14 +358,17 @@ class HttpSpaceClient(
         /** Read and save what a hub had before a try, see [makeOnce]. */
         unsure: suspend (attempt: String) -> Set<String>?,
         note: suspend (attempt: String, had: Set<String>?) -> Unit,
-    ): Pair<String, SpaceManifestInfo> = withHubFailover(hubs) { hub ->
+    ): Pair<String, SpaceManifestInfo> = withHubFailover(
+        // One that may have made it in an earlier try is asked first, so that no other makes a second one.
+        hubs.partition { unsure(creationOf(name, it)) != null }.let { (tried, others) -> tried + others },
+    ) { hub ->
         // The one that has it comes first, because the others get their copy from there.
-        val body = JSONObject()
-            .put("name", name)
-            .put("description", description)
-            .put("founder_display_name", founderDisplayName)
-            .put("active_hubs", JSONArray(listOf(hub) + (hubs - hub)))
-            .toString()
+        val body = buildJsonObject {
+            put("name", name)
+            put("description", description)
+            put("founder_display_name", founderDisplayName)
+            putJsonArray("active_hubs") { (listOf(hub) + (hubs - hub)).forEach { add(it) } }
+        }.toString()
         val attempt = creationOf(name, hub)
         makeOnce(
             unsure(attempt), note = { note(attempt, it) },
@@ -534,18 +551,17 @@ class HttpSpaceClient(
         return withHubFailover(hubs) { hub ->
             val tok = sessionTokenFor(hub, accountIdHex)
             val routeTarget = "/v1/spaces/$safeSpaceId/channels/$safeChannelId/events"
-            val bodyBytes = buildJsonObject {
-                put("body", bodyText)
-                put("client_event_id", clientEventId)
-                if (!replyToEventId.isNullOrBlank()) put("reply_to_event_id", requireSafeId(replyToEventId, "replyToEventId"))
-            }.toString().toByteArray(Charsets.UTF_8)
+            val bodyBytes = postRequest(bodyText, clientEventId, replyToEventId?.ifBlank { null }?.let { requireSafeId(it, "replyToEventId") })
             val proof = if (privacyTier == SpaceChannelPrivacyTier.PUBLIC_SIGNED) {
                 proofSigner("POST", originAuthority(hub), routeTarget, bodyBytes)
             } else {
                 null
             }
             val raw = requestJsonBytes("POST", "$hub$routeTarget", bodyBytes, tok, proof)
-            json.decodeFromString<SpaceMessageInfo>(raw)
+            // Anything else says nothing about this post, which goes on waiting.
+            json.decodeFromString<SpaceMessageInfo>(raw).also {
+                if (it.eventId != clientEventId || it.spaceId != safeSpaceId || it.channelId != safeChannelId) throw IOException("The hub answered with another post")
+            }
         }
     }
 
@@ -563,7 +579,7 @@ class HttpSpaceClient(
         val safeEventId = requireSafeId(eventId, "eventId")
         return withHubFailover(hubs) { hub ->
             val tok = sessionTokenFor(hub, accountIdHex)
-            val req = JSONObject().put("body", newBody).toString().toByteArray(Charsets.UTF_8)
+            val req = buildJsonObject { put("body", newBody) }.toString().toByteArray(Charsets.UTF_8)
             val routeTarget = "/v1/spaces/$safeSpaceId/channels/$safeChannelId/events/$safeEventId/edit"
             val proof = if (privacyTier == SpaceChannelPrivacyTier.PUBLIC_SIGNED) proofSigner("POST", originAuthority(hub), routeTarget, req) else null
             val raw = requestJsonBytes("POST", "$hub$routeTarget", req, tok, proof)
@@ -1005,6 +1021,8 @@ class HttpSpaceClient(
     }
 
     companion object {
+        /** By hub and account. Each call has a client of its own. */
+        private val signingIn = ConcurrentHashMap<String, FutureTask<String>>()
         private val SAFE_ID_RE = Regex("^[a-zA-Z0-9_-]{1,64}$")
         private val watchdog = ScheduledThreadPoolExecutor(1) { Thread(it, "space-timeout").apply { isDaemon = true } }
             .apply { removeOnCancelPolicy = true }

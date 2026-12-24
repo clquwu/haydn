@@ -1,5 +1,6 @@
 package chat.haydn.shared
 
+import android.os.SystemClock
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.conflate
@@ -11,6 +12,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.serialization.json.JsonPrimitive
 import java.io.IOException
 
 internal fun AndroidHaydnBetaController.spaceClient(): HttpSpaceClient =
@@ -302,7 +304,7 @@ internal suspend fun Result<Unit>.orSaved(isSaved: suspend (eventId: String) -> 
 internal fun AndroidHaydnBetaController.addPostLocked(spaceId: String, channelId: String, body: String, replyToEventId: String?) {
     val target = bundle.appState.spaces.firstOrNull { it.id == spaceId } ?: error("Space not found.")
     require(target.supportsHostedText(channelId)) { "Hosted text messaging is not enabled on this channel." }
-    require(body.trim().encodeToByteArray().size in 1..MAX_POST_BYTES) { "text body must be 1 to $MAX_POST_BYTES bytes" }
+    require(body.trim().fitsIntoPost()) { "text body must be 1 to $MAX_POST_BYTES bytes" }
     val eventId = PlatformCrypto.randomBytes(16).toHexLower()
     saveOrReload(
         save = { changeSpaceLocked(spaceId) { it.withPost(channelId, body.trim(), replyToEventId, System.currentTimeMillis(), eventId) } },
@@ -311,8 +313,13 @@ internal fun AndroidHaydnBetaController.addPostLocked(spaceId: String, channelId
     )
 }
 
-/** What a hub takes. */
+/** What a hub takes: the text, and all that is sent with it. */
 private const val MAX_POST_BYTES = 8192
+internal const val MAX_POST_REQUEST_BYTES = 16 * 1024
+
+/** Quotation marks and line breaks take twice the room when they are sent. The rest around the text is short. */
+internal fun String.fitsIntoPost(): Boolean =
+    encodeToByteArray().size in 1..MAX_POST_BYTES && JsonPrimitive(this).toString().encodeToByteArray().size <= MAX_POST_REQUEST_BYTES - 256
 
 internal fun BetaSpace.withPost(channelId: String, body: String, replyToEventId: String?, nowMs: Long, eventId: String): BetaSpace =
     copy(waitingPosts = waitingPosts + WaitingPost(channelId, body, replyToEventId, eventId, nowMs))
@@ -344,13 +351,12 @@ internal fun AndroidHaydnBetaController.sendWaitingPosts(spaceId: String) = cont
                         replyToEventId = post.replyToEventId,
                     )
                     val reload = serializedTx {
-                        val open = quietly { takeInEventLocked(target, post.channelId, hub, event) }
-                        changeSpaceLocked(spaceId) { it.withoutPosts(setOf(post.eventId)) }
-                        open
+                        takeInEventLocked(target, post.channelId, hub, event)
                     }
                     if (reload != null) quietly { loadSpaceChannel(spaceId, reload) }
                 },
                 refuse = { post, why -> serializedTx { changePostLocked(spaceId, post.eventId) { it.copy(problem = why) } } },
+                tooFast = { post -> serializedTx { bundle.appState.spaces.firstOrNull { it.id == spaceId } }?.tooFast(post.channelId) ?: HaydnErrorCopy.TOO_FAST },
             )
         }
     }
@@ -361,7 +367,7 @@ internal fun AndroidHaydnBetaController.changePostLocked(spaceId: String, eventI
 
 /** Called with every sync. */
 internal fun AndroidHaydnBetaController.sendAllWaitingPosts() {
-    val now = System.currentTimeMillis()
+    val now = SystemClock.elapsedRealtime()
     val waiting = state.value.spaces.filter { space -> space.waitingPosts.any { it.problem == null } }
     if (waiting.isEmpty() || now < spaceHubUpkeep.nextSendAtMs.get()) return
     spaceHubUpkeep.nextSendAtMs.set(now + SEND_AGAIN_MS)
@@ -375,6 +381,7 @@ internal suspend fun sendInOrder(
     next: suspend () -> WaitingPost?,
     send: suspend (WaitingPost) -> Unit,
     refuse: suspend (WaitingPost, why: String) -> Unit,
+    tooFast: suspend (WaitingPost) -> String,
 ): Boolean {
     while (true) {
         val post = next() ?: return true
@@ -382,7 +389,7 @@ internal suspend fun sendInOrder(
             send(post)
         } catch (e: SpaceHttpStatusException) {
             when (e.statusCode) {
-                429 -> refuse(post, HaydnErrorCopy.SLOW_MODE)
+                429 -> refuse(post, tooFast(post))
                 403 -> refuse(post, HaydnErrorCopy.NO_POSTING)
                 401, 408 -> return false
                 in 400..499 -> refuse(post, HaydnErrorCopy.NOT_POSTED)
@@ -431,10 +438,9 @@ private suspend fun AndroidHaydnBetaController.changeMessage(
 
 private suspend fun AndroidHaydnBetaController.changeSettings(
     spaceId: String,
-    also: (BetaSpace) -> BetaSpace = { it },
     ask: suspend HttpSpaceClient.(AskedSpace) -> Pair<String, SpaceManifestInfo>,
 ): SpaceManifestInfo = changeOnHub(spaceId, ask) { asked, hub, manifest ->
-    changeSpaceLocked(spaceId) { also(it.withAnswer(asked, hub, manifest)) }
+    changeSpaceLocked(spaceId) { it.withAnswer(asked, hub, manifest) }
 }.first
 
 internal suspend fun AndroidHaydnBetaController.createSpaceChannelNow(
@@ -444,7 +450,9 @@ internal suspend fun AndroidHaydnBetaController.createSpaceChannelNow(
     topic: String,
     kind: SpaceChannelKind,
     privacyTier: SpaceChannelPrivacyTier,
-): SpaceManifestInfo = changeSettings(spaceId) { (_, hubs, me) ->
+): SpaceManifestInfo = changeSettings(spaceId) { (space, hubs, me) ->
+    // A hub only compares the IDs, and every new channel has its own.
+    require(space.manifest.channels.none { it.name.equals(name.trim(), ignoreCase = true) }) { "There is a channel with this name already." }
     createChannel(hubs, me, spaceId, channelId.trim().lowercase(), name.trim(), topic.trim(), kind, privacyTier)
 }
 
@@ -773,6 +781,7 @@ internal suspend fun loadOlder(
 
 internal suspend fun AndroidHaydnBetaController.editSpaceMessageNow(spaceId: String, channelId: String, eventId: String, newBody: String): SpaceMessageInfo =
     changeMessage(spaceId, channelId) { (space, hubs, me) ->
+        if (!newBody.fitsIntoPost()) throw NotDoneException(HaydnErrorCopy.LONG_EDIT)
         val channel = space.manifest.channels.firstOrNull { it.channelId == channelId } ?: error("Channel not found.")
         editMessage(hubs, me, spaceId, channelId, eventId, newBody, channel.privacyTier)
     }
@@ -809,11 +818,8 @@ internal suspend fun AndroidHaydnBetaController.updateSpaceChannelNow(
     slowModeSecs: Int?,
 ): SpaceManifestInfo = changeSettings(spaceId) { (_, hubs, me) -> updateChannel(hubs, me, spaceId, channelId, name, topic, slowModeSecs) }
 
-internal suspend fun AndroidHaydnBetaController.deleteSpaceChannelNow(spaceId: String, channelId: String): SpaceManifestInfo = changeSettings(
-    spaceId,
-    // The rest of what is here of the channel goes when this is saved.
-    also = { it.copy(vaultConversationIdByChannel = it.vaultConversationIdByChannel - channelId) },
-) { (_, hubs, me) -> deleteChannel(hubs, me, spaceId, channelId) }
+internal suspend fun AndroidHaydnBetaController.deleteSpaceChannelNow(spaceId: String, channelId: String): SpaceManifestInfo =
+    changeSettings(spaceId) { (_, hubs, me) -> deleteChannel(hubs, me, spaceId, channelId) }
 
 internal suspend fun AndroidHaydnBetaController.upsertSpaceRoleNow(spaceId: String, role: SpaceRoleInfo): SpaceManifestInfo =
     changeSettings(spaceId) { (_, hubs, me) -> upsertRole(hubs, me, spaceId, role) }
@@ -884,6 +890,8 @@ internal suspend fun AndroidHaydnBetaController.activateSpacePrivateVaultFlow(
         val linked = target.vaultConversationIdByChannel[channelId]?.takeIf { cid ->
             app.conversations.any { it.id == cid && it.isLocalCoppiceBacked }
         }
+        // Other phones only take a group of an admin.
+        require(linked != null || target.isAdmin(app.meAccountIdHex)) { "Only an admin can activate this vault." }
         linked to SpaceVaultBindingPolicy.vaultTitle(target.name, ch.name)
     }
     if (existing != null) return existing
@@ -891,7 +899,7 @@ internal suspend fun AndroidHaydnBetaController.activateSpacePrivateVaultFlow(
         "Select at least one verified contact to open this encrypted private vault."
     }
     // Saved in one step. Otherwise the next try would make a second group, and invite everybody again.
-    return createSmallGroupInternal(vaultTitle, memberConversationIds) { withVault(spaceId, channelId, it) }.getOrThrow()
+    return createSmallGroupInternal(vaultTitle, memberConversationIds, SpaceVaultBindingPolicy.vaultId(spaceId, channelId)) { withVault(spaceId, channelId, it) }.getOrThrow()
 }
 
 internal fun PersistedBetaBundle.withVault(spaceId: String, channelId: String, groupId: String): PersistedBetaBundle =

@@ -21,7 +21,7 @@ internal fun SpaceManagement(
     val manifest = space.manifest
     if (access.channels) {
         ExpandableRow("Channel settings", Icons.Rounded.Tune) {
-            ChannelSettings(space, channelId, controller, action)
+            ChannelSettings(space, channelId, access, controller, action)
         }
     }
     ExpandableRow("Roles", Icons.Rounded.Badge,
@@ -134,7 +134,7 @@ private fun SpaceAnchor(space: BetaSpace, controller: HaydnBetaController, actio
 }
 
 @Composable
-private fun ChannelSettings(space: BetaSpace, initial: String?, controller: HaydnBetaController, action: EditorAction) {
+private fun ChannelSettings(space: BetaSpace, initial: String?, access: SpaceAccess, controller: HaydnBetaController, action: EditorAction) {
     val channels = space.manifest.channels
     var selected by remember { mutableStateOf(initial ?: space.activeChannelId) }
     val channel = channels.find { it.channelId == selected } ?: channels.firstOrNull() ?: return
@@ -143,6 +143,10 @@ private fun ChannelSettings(space: BetaSpace, initial: String?, controller: Hayd
             FilterChip(channel.channelId == option.channelId, { selected = option.channelId },
                 { Text("#${option.name}") }, Modifier.sizeIn(48.dp, 48.dp), enabled = !action.busy)
         }
+    }
+    if (!access.canManage(channel)) {
+        SheetHint("Only an admin can change this channel.")
+        return
     }
     val cid = channel.channelId
     key(cid, channel.name, channel.topic, channel.slowModeSecs) {

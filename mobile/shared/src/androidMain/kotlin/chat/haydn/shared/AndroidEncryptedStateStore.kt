@@ -389,6 +389,10 @@ data class PersistedBetaBundle(
     @SerialName("hiddenWhileUnchecked") val hiddenFromBackup: Set<String> = emptySet(),
     /** The same as [directorySeen] for the message backup, without this phone's own lists. */
     val archiveSeen: Map<String, Long> = emptyMap(),
+    /** The last chunks whose messages went into newer ones, here or on another phone. */
+    val replacedChunks: List<String> = emptyList(),
+    /** Those of [missingBackupChunks] that another phone in use has on its list. It can have replaced them since. */
+    val chunksFromOthers: Set<String> = emptySet(),
     /** Hardware-Keystore-encrypted X25519 sealed-intro keypair for E2E encrypted username requests. */
     val sealedIntroPrivHex: String = "",
     val sealedIntroPubHex: String = "",
@@ -490,6 +494,8 @@ data class SmallGroupMeta(
     val ownerLostReadOnly: Boolean = false,
     /** Whether the user ever wrote in it. Null for a group from an earlier version, until [withAnswersFromHistory] looks. */
     val answered: Boolean? = null,
+    /** The vault this group is for, see [SpaceVaultBindingPolicy.vaultId]. Empty for other groups and those from older apps. */
+    val vault: String = "",
 )
 
 @Serializable

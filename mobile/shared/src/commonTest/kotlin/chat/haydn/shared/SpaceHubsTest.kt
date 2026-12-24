@@ -171,6 +171,12 @@ class SpaceHubsTest {
         assertTrue(copied.isDue(1, 600_000))
         // A hub that didn't answer is not asked every minute.
         assertFalse(copied.copy(complete = false).isDue(2, 60_000))
+        assertTrue(copied.copy(atMs = 5_000_000).isDue(1, 4_000_000), "the clock was set back")
+        // Whoever waits for the main hub looks less often after a while, but every hour.
+        val minute = 60_000L
+        val pauses = listOf(5L, 25L, 500L).map { space.copy(mainBackSinceMs = 1).pauseForMainMs(1 + it * minute) / minute }
+        assertEquals(listOf(10L, 25L, 60L), pauses)
+        assertEquals(10L, space.pauseForMainMs(500 * minute) / minute)
     }
 
     private fun BetaSpace.on(vararg hubs: String, revision: Long = 2) = copy(manifest = manifest.copy(activeHubs = hubs.toList(), manifestRevision = revision))
@@ -245,6 +251,25 @@ class SpaceHubsTest {
         assertEquals(moved, moved.withAnswer(space, second, settings(2, "Mine")))
         val behind = renamed.withAnswer(renamed, second, settings(2, "Mine"))
         assertEquals("Renamed" to second, behind.name to behind.activeHubUrl)
+    }
+
+    @Test
+    fun aPostFromTheMomentTheMainHubReturnsReachesIt() {
+        val away = space.onHub(second).copy(waitingPosts = listOf(WaitingPost("general", "Late", eventId = "late", atMs = 5)))
+        val late = message.copy(eventId = "late", seq = 3, body = "Late")
+        // The other hub took it after the phone had looked what the main hub lacks.
+        val posted = away.withAnswer(away, second, late, onScreen = true)
+        assertEquals(emptyList(), posted.waitingPosts)
+        assertEquals(second, posted.backOn(first, compared = away, me = "me").activeHubUrl)
+        assertEquals(first, posted.backOn(first, compared = posted, me = "me").activeHubUrl)
+        // Its answer comes when the phone is on the main hub again, which gets the same post then.
+        val back = away.backOn(first, compared = away, me = "me")
+        assertEquals(first, back.activeHubUrl)
+        val waiting = back.withAnswer(away, second, late, onScreen = true)
+        assertEquals(listOf("late"), waiting.waitingPosts.map { it.eventId })
+        assertEquals(emptyList(), waiting.withAnswer(waiting, first, late, onScreen = true).waitingPosts)
+        // Another change to the Space in the meantime doesn't matter, but another move does.
+        assertEquals("https://three.example", away.onHub("https://three.example").backOn(first, compared = away, me = "me").activeHubUrl)
     }
 
     @Test

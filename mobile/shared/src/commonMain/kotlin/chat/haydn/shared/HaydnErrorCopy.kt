@@ -39,6 +39,8 @@ object HaydnErrorCopy {
     internal const val SPACE_DELETED = "The owner deleted this Space."
 
     internal const val SLOW_MODE = "Slow mode is on. Wait a moment before you send again."
+    internal const val TOO_FAST = "Too many messages or changes at once. Try again in a minute."
+    internal const val LONG_EDIT = "This message is too long. Shorten it and save again."
     internal const val NO_POSTING = "You can’t post in this channel."
 
     internal const val NOT_POSTED = "Not sent. The server didn’t take this message."

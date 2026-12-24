@@ -567,9 +567,22 @@ internal class ArchiveSync(
         val ref = (app.bundle.backupList + app.bundle.chunksOverLimit).firstOrNull { it.objectIdHex == id }
         val found = ref?.let { find(it) }
         val messages = found?.bytes?.let { bytes -> runCatching { open(ref, bytes) }.getOrNull() }
-        if (messages == null && ref != null) return
-        app.commitBundle(app.bundle.withLateMessages(id, messages.orEmpty()) { app.timeLabel(it) })
+        if (messages == null && ref != null) {
+            if (found?.gone == true && id in app.bundle.chunksFromOthers) app.commitBundle(app.bundle.withoutMissingChunks(setOf(id)))
+            return
+        }
+        app.commitBundle(app.bundle.withLateMessages(id, messages.orEmpty(), inPages(messages.orEmpty())) { app.timeLabel(it) })
     }
+
+    /** Which of [messages] this phone moved to its history already. */
+    private fun inPages(messages: List<ArchivedTextMessage>): Set<Pair<String, String>> =
+        messages.groupBy { it.conversationId }.flatMapTo(HashSet()) { (chat, list) ->
+            val ids = list.mapTo(HashSet()) { it.eventIdHex }
+            app.bundle.localHistory[chat]?.pages.orEmpty()
+                .filter { page -> page.newestAtMs >= list.minOf { it.createdAtMs } }
+                .flatMap { app.historyPage(chat, it.file).orEmpty() }
+                .mapNotNull { message -> (chat to message.eventIdHex).takeIf { message.eventIdHex in ids } }
+        }
 
     /** Brings every server up to date, and returns how many messages are safe because of it. */
     private suspend fun publish(): Int {
@@ -693,6 +706,7 @@ internal class ArchiveSync(
                 completeUpTo = if (complete) 0L else app.bundle.restoredBackupRevision,
                 writer = writer, seen = seen.withNewest(mapOf(writer to revision)),
                 hidden = (app.bundle.hiddenFromBackup + app.bundle.hiddenInBackup.keys).toList(),
+                replaced = app.bundle.replacedChunks,
             ),
         )
         if (!app.server(server).putList(revision, sealed)) {
@@ -871,7 +885,7 @@ internal class ArchiveSync(
         val packedIds = plan.batches.flatMapTo(HashSet()) { batch -> batch.map { it.backupId } }
         val (stay, leave) = found.messages.map { it.backupId }.partition { it in packedIds }
         app.commitBundle(
-            uploaded.withMessagesLeaving(until).copy(
+            uploaded.withMessagesLeaving(until).withReplaced(refs.ids() - kept).copy(
                 pendingBackup = PendingBackup(
                     revision = app.bundle.archiveManifestRevision + 1,
                     chunks = plan.kept + new,
@@ -1148,17 +1162,19 @@ internal fun List<BetaConversation>.withArchived(messages: List<BetaMessage>, co
     )
 }
 
-/** The missing chunk [id] arrived with [messages], or it isn't on the list any more and there are none. */
+/** The missing chunk [id] arrived with [messages], or it isn't on the list any more and there are none. Those [inPages] are here already. */
 internal fun PersistedBetaBundle.withLateMessages(
     id: String,
     messages: List<ArchivedTextMessage>,
+    inPages: Set<Pair<String, String>> = emptySet(),
     timeLabel: (Long) -> String,
 ): PersistedBetaBundle {
     val archived = archivedMessageEventIds.toSet()
-    val new = messages.without(hiddenInBackup.keys + hiddenFromBackup).filter { it.eventIdHex !in archived && it.backupId !in archived }
-    val missing = missingBackupChunks - id
-    return copy(
-        missingBackupChunks = missing,
+    val new = messages.without(hiddenInBackup.keys + hiddenFromBackup).filter {
+        it.eventIdHex !in archived && it.backupId !in archived && it.conversationId to it.eventIdHex !in inPages
+    }
+    val next = notMissing(setOf(id))
+    return next.copy(
         archivedMessageEventIds = archivedMessageEventIds + new.map { it.backupId },
         backupChunkText = backupChunkText + (id to messages.textByChat()),
         backupChunkBytes = backupChunkBytes + (id to RecoveryBackupCrypto.messageBytes(messages)),
@@ -1166,7 +1182,7 @@ internal fun PersistedBetaBundle.withLateMessages(
             conversations = new.groupBy { it.conversationId }.entries.fold(appState.conversations) { chats, (chat, list) ->
                 chats.withArchived(list.map { it.toMessage(timeLabel(it.createdAtMs)) }, chat)
             },
-            restoringMessages = missing.isNotEmpty(),
+            restoringMessages = next.missingBackupChunks.isNotEmpty(),
         ),
     )
 }

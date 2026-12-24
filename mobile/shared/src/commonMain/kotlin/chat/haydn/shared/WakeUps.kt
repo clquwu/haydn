@@ -95,6 +95,11 @@ class WakeWatch(private val ringMs: Long) {
     fun takeDeclined(channels: Set<String>, nowMs: Long): Boolean =
         channels.mapNotNull { declined.remove(it) }.any { nowMs - it.atMs < 60_000L }
 
+    /** Whether a call that began [agoMs] ago on [channel] is the one that was declined last. The phones' clocks differ a little. */
+    @Synchronized
+    fun wasDeclined(channel: String, agoMs: Long, nowMs: Long): Boolean =
+        declined[channel]?.let { nowMs - agoMs in it.beganMs - 15_000L..it.atMs } == true
+
     @Synchronized
     fun rangInApp(channels: Set<String>, nowMs: Long) {
         for (channel in channels) rangInApp[channel] = nowMs
@@ -116,6 +121,8 @@ class WakeWatch(private val ringMs: Long) {
         var message = false
         for (answer in answers) for (channel in answer.channels) {
             val now = answer.report.now
+            // The server's clock was set back, so its earlier times say nothing any more.
+            if (seen[answer.server to channel].let { it != null && now < it.messages }) seen -= answer.server to channel
             val before = seen.getOrPut(answer.server to channel) {
                 val known = maxOf(asked[channel] ?: 0L, readUpTo(channel))
                 fun onServer(atMs: Long) = (now - (nowMs - atMs)).coerceAtLeast(0L)

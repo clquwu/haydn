@@ -28,6 +28,8 @@ internal class SpaceAccess(private val mask: Long = 0, val owner: Boolean = fals
     fun has(permissions: Long) = mask and permissions == permissions
     fun canRead(channel: SpaceChannelInfo) = has(channel.minReadPerm)
     fun canSend(channel: SpaceChannelInfo) = has(channel.minSendPerm)
+    /** Change its settings or delete it. */
+    fun canManage(channel: SpaceChannelInfo) = channels && canRead(channel)
 }
 
 internal val defaultMemberAccess = SpaceAccess(DEFAULT_MEMBER_PERMS)

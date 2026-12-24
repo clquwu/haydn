@@ -33,6 +33,8 @@ internal fun PersistedBetaBundle.isOwnerLost(owner: String, isFenced: (String) -
 internal suspend fun AndroidHaydnBetaController.createSmallGroupInternal(
     title: String,
     memberConversationIds: List<String>,
+    /** See [SmallGroupMeta.vault]. */
+    vault: String = "",
     /** Saved in the same step as the group. Gets its ID. */
     alongside: PersistedBetaBundle.(String) -> PersistedBetaBundle = { this },
 ): Result<String> = serializedTx {
@@ -68,6 +70,7 @@ internal suspend fun AndroidHaydnBetaController.createSmallGroupInternal(
             memberAccountIds = allAccounts,
             memberDisplayNames = allAccounts.zip(memberNamesOrdered).toMap(),
             createdAtMs = nowMs,
+            vault = vault,
         )
         val groupConvo = BetaConversation(
             id = groupIdHex,
@@ -337,6 +340,7 @@ internal suspend fun AndroidHaydnBetaController.handleIncomingGroupSync(
                 memberDisplayNames = syncEvent.memberAccounts.zip(memberNames).toMap(),
                 createdAtMs = createdAtMs,
                 answered = false,
+                vault = syncEvent.vault?.takeIf { it.length <= 129 }.orEmpty(),
             )
             commitBundle(bundle.withNewGroup(meta))
             if (gid in bundle.smallGroups) showEarlyMessages(meta)
@@ -467,7 +471,7 @@ internal suspend fun AndroidHaydnBetaController.handleIncomingGroupSync(
                         }
                     }
                     // Otherwise too late, or on another call.
-                    if (incoming == null && before != true) return show(notice)
+                    if (incoming == null && before != true) return if (isTurnedAway(senderAccountIdHex, safeTs)) keep(bundle) else show(notice)
                     ifRinging(RingingCall(k.callIdHex, gid, notice))?.let { commitBundle(alongside(settled(bundle).copy(ringing = it))) }
                 }
                 is EventKind.CallAnswer -> memberAnsweredCall(senderAccountIdHex, k)

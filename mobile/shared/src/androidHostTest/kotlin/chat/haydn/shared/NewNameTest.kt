@@ -64,11 +64,13 @@ class NewNameTest {
     fun aGroupWithLongNamesCanStillBeSent() {
         val ids = List(8) { "$it$it".repeat(32) }
         val long = "Bob" + "\u0001".repeat(6_000)
-        val group = SmallGroupMeta("ab".repeat(32), "王".repeat(22), ids[0], ids, ids.associateWith { long + "x".repeat(100) })
+        val vault = SpaceVaultBindingPolicy.vaultId("s".repeat(64), "c".repeat(64))
+        val group = SmallGroupMeta("ab".repeat(32), "王".repeat(22), ids[0], ids, ids.associateWith { long + "x".repeat(100) }, vault = vault)
         val invite = WaitingGroupEvent(group.groupIdHex, "i", "", action = GROUP_CREATE)
         val sent = HaydnEvent.decode(invite.wrapped(group)!!.encode()).kind as EventKind.GroupSync
         assertEquals("王".repeat(21), sent.title)
         assertEquals(8, sent.memberNames.size)
+        assertEquals(vault, sent.vault)
         assertEquals(null, WaitingGroupEvent(group.groupIdHex, "m", "0".repeat(40_000)).wrapped(group), "what can never be sent is let go")
 
         val saved = PersistedBetaBundle(

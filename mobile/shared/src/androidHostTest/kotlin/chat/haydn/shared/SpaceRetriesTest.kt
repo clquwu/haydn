@@ -71,6 +71,7 @@ class SpaceRetriesTest {
                     space = space.withEvent(hub.getValue(post.eventId))
                 },
                 refuse = { post, why -> change(post, why) },
+                tooFast = { space.tooFast(it.channelId) },
             )
         }
 
@@ -102,7 +103,9 @@ class SpaceRetriesTest {
         tap()
         send()
         val refused = space.waitingPosts.single()
-        assertEquals(HaydnErrorCopy.SLOW_MODE, refused.problem)
+        assertEquals(HaydnErrorCopy.TOO_FAST, refused.problem, "nobody turned on slow mode here")
+        val slow = space.copy(manifest = space.manifest.copy(channels = listOf(SpaceChannelInfo("general", "general", slowModeSecs = 5))))
+        assertEquals(HaydnErrorCopy.SLOW_MODE, slow.tooFast("general"))
         hasIt = true
         problem = null
         tap()
@@ -185,6 +188,98 @@ class SpaceRetriesTest {
     )
 
     @Test
+    fun aSpaceIsNotMadeOnASecondHubAfterTheAppWasClosed() = runBlocking {
+        class Hub {
+            val spaces = java.util.concurrent.CopyOnWriteArrayList<SpaceManifestInfo>()
+            @Volatile var down = false
+            val server = localServer().onRequest { socket, head, _ ->
+                if (down) return@onRequest socket.reply("503 Service Unavailable")
+                val new = SpaceManifestInfo("made${spaces.size}", "Club", founderAccountHex = "me", manifestRevision = 1)
+                if (head.startsWith("POST")) spaces += new
+                socket.reply("200 OK", (if (head.startsWith("POST")) Json.encodeToString(new) else Json.encodeToString(spaces.toList())).toByteArray())
+            }
+        }
+        val (first, second) = Hub() to Hub()
+        val noted = mutableMapOf<String, Set<String>>()
+        suspend fun create() = hubs(first.server, second.server).createSpace(
+            listOf(first.server.url, second.server.url), "me", "Club", "", "Me", known = emptySet(),
+            unsure = { noted[it] }, note = { attempt, had -> if (had == null) noted -= attempt else noted[attempt] = had },
+        )
+        first.server.use { second.server.use {
+            first.down = true
+            // The app is closed before it saves the answer, so the note stays.
+            val made = create()
+            first.down = false
+            assertEquals(made, create())
+            assertEquals(second.server.url, made.first)
+            assertEquals(listOf(0, 1), listOf(first.spaces.size, second.spaces.size))
+            // Saved now, so the next one is made on the first hub again.
+            noted.clear()
+            assertEquals(first.server.url, create().first)
+        } }
+    }
+
+    @Test
+    fun aSpaceThatThisAppCannotReadIsNotTakenForGone() = runBlocking {
+        val club = SpaceManifestInfo("s", "Club", founderAccountHex = "me")
+        val unreadable = """{"space_id":"new","name":["not","text"]}"""
+        var isThere = true
+        localServer().onRequest { socket, head, _ ->
+            when {
+                "/manifest" !in head -> socket.reply("200 OK", "[${Json.encodeToString(club)},$unreadable]".toByteArray())
+                isThere -> socket.reply("200 OK", unreadable.toByteArray())
+                else -> socket.reply("404 Not Found")
+            }
+        }.use { hub ->
+            val client = hubs(hub)
+            val listed = client.listSpaces(listOf(hub.url), "me").second
+            assertEquals("Club", client.findIn(listed, hub.url, "me", "s")?.name)
+            assertTrue(runCatching { client.findIn(listed, hub.url, "me", "new") }.isFailure)
+            isThere = false
+            assertNull(client.findIn(listed, hub.url, "me", "new"))
+        }
+    }
+
+    @Test
+    fun aLongListOfSpacesIsReadWhole() = runBlocking {
+        val channels = List(20) { SpaceChannelInfo("channel$it", "Channel $it", "t".repeat(160)) }
+        val list = Json.encodeToString(List(500) { SpaceManifestInfo("s$it", "Club", channels = channels) }).toByteArray()
+        assertTrue(list.size > 2 * 1024 * 1024)
+        localServer().onRequest { socket, _, _ -> socket.reply("200 OK", list) }.use { hub ->
+            assertEquals(500, hubs(hub).listSpaces(listOf(hub.url), "me").second.size)
+        }
+    }
+
+    @Test
+    fun requestsThatStartTogetherSignInOnce() = runBlocking {
+        val signIns = AtomicInteger()
+        val answer = java.util.concurrent.CountDownLatch(1)
+        localServer().onRequest { socket, head, _ ->
+            when {
+                "/v1/session" !in head -> socket.reply("200 OK", "[]".toByteArray())
+                signIns.incrementAndGet() == 1 -> { answer.await(); socket.reply("503 Service Unavailable") }
+                else -> socket.reply("200 OK", """{"token":"t","expires_at_ms":${Long.MAX_VALUE}}""".toByteArray())
+            }
+        }.use { hub ->
+            // Each request has a client of its own, as in the app.
+            val tokens = ConcurrentHashMap<String, Pair<String, Long>>()
+            val asking = AtomicInteger()
+            suspend fun ask() = HttpSpaceClient(
+                tokensByHub = tokens, statementJsonProvider = { "{}" }, proofSigner = { _, _, _, _ -> "proof" },
+            ).also { asking.incrementAndGet() }.listSpaces(listOf(hub.url), "me")
+            val together = List(3) { async(Dispatchers.IO) { runCatching { ask() } } }
+            withTimeout(5_000) { while (signIns.get() == 0 || asking.get() < 3) delay(10) }
+            delay(200)
+            answer.countDown()
+            assertTrue(together.all { it.await().isFailure })
+            assertEquals(1, signIns.get())
+            ask()
+            ask()
+            assertEquals(2, signIns.get())
+        }
+    }
+
+    @Test
     fun anInviteCodeIsNotReplacedTwiceWhenTheAnswerGetsLost() = runBlocking {
         val changedOn = ConcurrentLinkedQueue<String>()
         fun hub(name: String) = localServer().onRequest { socket, head, _ ->
@@ -196,6 +291,21 @@ class SpaceRetriesTest {
             first.close()
             assertFailsWith<IOException> { hubs(first, second).rotateInviteCode(listOf(first.url, second.url), "me", "s") }
             assertEquals(listOf("first", "second"), changedOn.toList(), "one that is down doesn't get in the way")
+        } }
+    }
+
+    @Test
+    fun anAnswerAboutAnotherPostDoesNotCount() = runBlocking {
+        val mine = "aa".repeat(16)
+        fun hub(eventId: String) = localServer().onRequest { socket, _, _ ->
+            val event = SpaceMessageInfo(seq = 1, spaceId = "s", channelId = "general", eventId = eventId, authorAccountHex = "me", authorName = "Me", body = "hi", createdAtMs = 1)
+            socket.reply("200 OK", Json.encodeToString(event).toByteArray())
+        }
+        suspend fun post(vararg on: ServerSocket) =
+            hubs(*on).postMessage(on.map { it.url }, "me", "s", "general", mine, "hi", SpaceChannelPrivacyTier.MEMBERS_ONLY).first
+        hub("bb".repeat(16)).use { wrong -> hub(mine).use { right ->
+            assertFailsWith<IOException> { post(wrong) }
+            assertEquals(right.url, post(wrong, right))
         } }
     }
 
@@ -506,6 +616,18 @@ class SpaceRetriesTest {
                 assertTrue(tookMs < 2_000, "It took $tookMs ms")
                 assertEquals(-1, input.read(), "the hub hears of it too")
             }
+        }
+    }
+
+    @Test
+    fun aHubTakesEveryPostThatWasLetThrough() {
+        fun size(text: String) = postRequest(text, "a".repeat(32), "b".repeat(64)).size
+        for (longest in listOf("a".repeat(8192), "é".repeat(4096), "\"".repeat(8059), "a\n".repeat(4096), "\u0001".repeat(2687))) {
+            assertTrue(longest.fitsIntoPost())
+            assertTrue(size(longest) <= MAX_POST_REQUEST_BYTES)
+        }
+        for (tooLong in listOf("", "a".repeat(8193), "\"".repeat(8192), "\n\\".repeat(4096), "\u0001".repeat(8192))) {
+            assertFalse(tooLong.fitsIntoPost())
         }
     }
 

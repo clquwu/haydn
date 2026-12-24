@@ -228,7 +228,12 @@ private suspend fun AndroidHaydnBetaController.sendIntroduction(
 )
 
 private fun AndroidHaydnBetaController.noteMissingMembers() {
-    val missing = bundle.missingMembers(canReach = { findActiveDmMetaForAccount(it) != null }, isKnown = { chatsWith(it).isNotEmpty() })
+    // Looked up once here, because this runs with every sync and people share many groups.
+    val chats = bundle.appState.conversations.filter { !it.isGroup }
+    val known = chats.mapTo(HashSet()) { it.peerAccountIdHex }
+    val ready = bundle.conversationMeta.values.filter { it.enrollmentComplete && !isConversationFenced(it.groupIdHex) }.mapTo(HashSet()) { it.groupIdHex }
+    val reachable = chats.filter { !it.isReadOnlyArchive && it.id in ready }.mapTo(HashSet()) { it.peerAccountIdHex }
+    val missing = bundle.missingMembers(canReach = reachable::contains, isKnown = known::contains)
     if (missing != bundle.groupIntroductions) commitBundle(bundle.copy(groupIntroductions = missing))
 }
 
@@ -357,5 +362,6 @@ private fun WaitingGroupEvent.toGroupSync(group: SmallGroupMeta?): EventKind.Gro
         ownerAccount = group.ownerAccountIdHex,
         memberAccounts = group.memberAccountIds,
         memberNames = group.memberAccountIds.map { DisplayNamePolicy.clean(group.memberDisplayNames[it].orEmpty()) ?: "Contact" },
+        vault = group.vault.ifEmpty { null },
     )
 }

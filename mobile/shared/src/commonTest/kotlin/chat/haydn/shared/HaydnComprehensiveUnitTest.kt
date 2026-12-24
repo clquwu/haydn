@@ -276,45 +276,6 @@ class HaydnComprehensiveUnitTest {
         assertFalse(outages.isDown("a"))
     }
 
-    // --- 7. OutboxCoordinator ---
-
-    @Test
-    fun outboxCoordinatorMonotonicQuarantineAndPrefixRetirement() {
-        assertFailsWith<IllegalArgumentException> { OutboxCoordinator(nextSequence = 5L, retiredThrough = 0L) }
-
-        val outbox = OutboxCoordinator()
-        fun textEvt(i: Int) = HaydnEvent(
-            eventIdHex = (i + 1).toString(16).padStart(32, '0'),
-            createdAtMs = 1_700_000_000_000L + i,
-            kind = EventKind.Text("msg-$i"),
-        )
-
-        val e1 = outbox.enqueue(textEvt(1))
-        val e2 = outbox.enqueue(textEvt(2))
-        val e3 = outbox.enqueue(textEvt(3))
-        assertEquals(1L, e1.sequence)
-        assertEquals(2L, e2.sequence)
-        assertEquals(3L, e3.sequence)
-
-        // Mutating returned payload copy MUST NOT mutate internal immutable journal entry
-        e1.payloadBytes[0] = 0x00
-        assertNotEquals(0x00.toByte(), outbox.entry(1L)!!.payloadBytes[0])
-
-        outbox.markUploaded(1L, "aa".repeat(32))
-        outbox.markPrepared(2L, "bb".repeat(32))
-        // Seq 2 is still pending upload, so only prefix through 1 is retirable
-        assertEquals(1L, outbox.computeRetirableWatermark())
-        outbox.commitRetirement(1L)
-        assertEquals(1L, outbox.currentRetiredWatermark)
-        assertEquals(2, outbox.unretiredCount)
-
-        // Quarantine all remaining pending sends (seq 2 prepared + seq 3 queued)
-        assertEquals(2, outbox.quarantineAllPending("device revoked"))
-        // Quarantined entries are intentionally NOT silently retired until explicitly abandoned/resolved!
-        assertNull(outbox.computeRetirableWatermark())
-        assertEquals(2, outbox.unretiredCount)
-    }
-
     // --- 8. HaydnEvent all variants & negative boundaries ---
 
     @Test

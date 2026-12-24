@@ -82,23 +82,7 @@ internal suspend fun AndroidHaydnBetaController.retireResolvedPrefixIfNeeded(
     val mNow = bundle.conversationMeta[conversationId] ?: return
     if (!mNow.enrollmentComplete) return
     val updatedDrafts = bundle.outboxDrafts[conversationId].orEmpty().sortedBy { it.sequence }
-    if (updatedDrafts.isEmpty()) return
-    var retirableThrough: Long? = null
-    var retirableCount = 0
-    var retirableBytes = 0
-    for (d in updatedDrafts) {
-        if (d.status == "uploaded" || d.status == "abandoned") {
-            retirableThrough = d.sequence
-            retirableCount++
-            retirableBytes += d.eventBytesB64.length
-        } else {
-            break
-        }
-    }
-    val shouldRetire = retirableThrough != null &&
-        retirableThrough > mNow.retiredThroughSequence &&
-        (forceIfAny || retirableCount >= ANDROID_OUTBOX_RETIRE_THRESHOLD || retirableBytes >= 512 * 1024)
-    if (!shouldRetire || retirableThrough == null) return
+    val retirableThrough = updatedDrafts.retirableThrough(mNow.retiredThroughSequence, forceIfAny) ?: return
 
     // Once the SDK forgot them, only the saved state can say that they were sent.
     saveOutcomes()
@@ -116,6 +100,16 @@ internal suspend fun AndroidHaydnBetaController.retireResolvedPrefixIfNeeded(
             outboxDrafts = bundle.outboxDrafts + (conversationId to remaining),
         ),
     )
+}
+
+/**
+ * Up to which one the drafts, in their order, are done with, so the SDK can forget them. Never past one that still waits.
+ * Null while they are too few for the work, unless [forceIfAny].
+ */
+internal fun List<PersistedOutboxDraft>.retirableThrough(retired: Long, forceIfAny: Boolean): Long? {
+    val done = takeWhile { it.status == "uploaded" || it.status == "abandoned" }
+    val enough = forceIfAny || done.size >= ANDROID_OUTBOX_RETIRE_THRESHOLD || done.sumOf { it.eventBytesB64.length } >= 512 * 1024
+    return done.lastOrNull()?.sequence?.takeIf { enough && it > retired }
 }
 
 /** What waits in a stopped chat doesn't count, see [withoutStoppedText]. */
@@ -1010,7 +1004,7 @@ internal suspend fun AndroidHaydnBetaController.pollConversationMessages(meta: C
                     }
                 }
                 // Otherwise too late, or on another call.
-                if (incoming != null || before == true) ringing = ifRinging(rings) else addNotice(rings.notice)
+                if (incoming != null || before == true) ringing = ifRinging(rings) else if (!isTurnedAway(meta.peerAccountIdHex, safeTs)) addNotice(rings.notice)
             }
             is EventKind.CallAnswer -> {
                 // Audit R2-M10 / Neon L-02 / R7-M18: enforce peer's RELAY_ONLY requirement & fail closed without TURN!
@@ -1040,7 +1034,8 @@ internal suspend fun AndroidHaydnBetaController.pollConversationMessages(meta: C
                 // Everyone in a group call knows its ID, so an end only counts in the chat the call is in.
                 val ended = if (synchronized(callSm) { callSm.state.conversationId } == convo.id) endCallFromPeer(k) else null
                 if (ended?.phase == CallPhase.INCOMING_RINGING) {
-                    (ringing ?: bundle.ringing)?.takeIf { it.callIdHex == k.callIdHex }?.let { addNotice(it.notice) }
+                    (ringing ?: bundle.ringing)?.takeIf { it.callIdHex == k.callIdHex }
+                        ?.takeIf { !isTurnedAway(meta.peerAccountIdHex, it.notice.createdAtMs) }?.let { addNotice(it.notice) }
                 }
             }
             is EventKind.DisappearingTimer -> {

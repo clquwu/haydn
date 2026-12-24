@@ -354,9 +354,11 @@ object RecoveryBackupCrypto {
     ): ByteArray {
         require(archiveKey.size == 32) { "Archive key must be 32 bytes" }
         require(manifest.revision >= 1L) { "Archive manifest revision must be >= 1" }
-        // The chunks go first. Of what was hidden, the newest that still fit.
-        val room = ARCHIVE_MANIFEST_BUCKET_BYTES - 4 - json.encodeToString(manifest.copy(hidden = emptyList())).encodeToByteArray().size
-        val raw = json.encodeToString(manifest.copy(hidden = manifest.hidden.asReversed().fitting(room).asReversed())).encodeToByteArray()
+        // The chunks go first. Of what was hidden and then of what was replaced, the newest that still fit.
+        fun ArchiveManifestPayload.room() = ARCHIVE_MANIFEST_BUCKET_BYTES - 4 - json.encodeToString(this).encodeToByteArray().size
+        val bare = manifest.copy(hidden = emptyList(), replaced = emptyList())
+        val withHidden = bare.copy(hidden = manifest.hidden.asReversed().fitting(bare.room()).asReversed())
+        val raw = json.encodeToString(withHidden.copy(replaced = manifest.replaced.asReversed().fitting(withHidden.room()).asReversed())).encodeToByteArray()
         val padded = padToFixedBucket(raw, ARCHIVE_MANIFEST_BUCKET_BYTES)
         try {
             return PlatformCrypto.aes256GcmEncrypt(
@@ -527,4 +529,6 @@ data class ArchiveManifestPayload(
     val seen: Map<String, Long> = emptyMap(),
     /** Messages that the user hid. In the list of another phone, they can still be in some chunk. */
     val hidden: List<String> = emptyList(),
+    /** Chunks whose messages are in newer ones since. Another phone that still has them on its list takes them off. */
+    val replaced: List<String> = emptyList(),
 )

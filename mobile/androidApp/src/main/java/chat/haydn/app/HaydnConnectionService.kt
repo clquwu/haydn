@@ -152,6 +152,9 @@ class HaydnConnectionService : Service() {
         }
         if (!started) {
             started = true
+            controller.turnedAway = { channel, createdAtMs ->
+                watch.wasDeclined(channel, System.currentTimeMillis() - createdAtMs, SystemClock.elapsedRealtime())
+            }
             ContextCompat.registerReceiver(this, lockReceiver, IntentFilter().apply {
                 addAction(Intent.ACTION_USER_PRESENT)
                 addAction(Intent.ACTION_SCREEN_OFF)

@@ -128,6 +128,7 @@ internal fun SpacesScreenHost(
         voiceJoinError = voiceJoinError, waitingSpaces = appState.waitingSpaces.size,
         actions = SpacesActions(
             canManageChannels = access.channels,
+            canActivateVaults = space?.isAdmin(appState.meAccountIdHex) == true,
             useOfferedGroup = {
                 if (sid != null && cid != null) scope.launch { saveOrSay(context) { controller.useOfferedVault(sid, cid).getOrThrow() } }
             },

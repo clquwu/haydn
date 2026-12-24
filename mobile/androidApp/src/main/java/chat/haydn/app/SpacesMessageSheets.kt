@@ -29,7 +29,7 @@ internal fun EditSpaceMessage(
             close()
             null
         }
-    }, SheetControl, enabled = !action.busy && text != message.body && text.encodeToByteArray().size in 1..8192) {
+    }, SheetControl, enabled = !action.busy && text != message.body && text.isNotEmpty()) {
         Text("Save changes")
     }
 }

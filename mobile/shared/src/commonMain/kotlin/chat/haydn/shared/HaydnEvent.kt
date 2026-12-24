@@ -329,6 +329,8 @@ sealed class EventKind {
         @SerialName("member_accounts") val memberAccounts: List<String> = emptyList(),
         @SerialName("member_names") val memberNames: List<String> = emptyList(),
         @SerialName("payload_json") val payloadJson: String? = null,
+        /** The vault that a new group is for, see [SpaceVaultBindingPolicy.vaultId]. Older apps only look at the title. */
+        val vault: String? = null,
     ) : EventKind()
 }
 

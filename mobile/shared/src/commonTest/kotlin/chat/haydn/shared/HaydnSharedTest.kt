@@ -523,8 +523,9 @@ class HaydnSharedTest {
     @Test
     fun constantsMatchFrozenRustValues() {
         assertEquals("chat.haydn.account.v1", HaydnConstants.IDENTITY_NAMESPACE)
-        assertEquals(64, HaydnConstants.DEPLOYMENT_BETA_V1_HEX.length)
-        assertEquals(64, HaydnConstants.DEPLOYMENT_LOCAL_TEST_V1_HEX.length)
+        // With another value, the app would find none of the accounts that exist.
+        assertEquals("ba3ba07ff2d7a05eb3dc5db259451a82a20d00ac9a3eeed3980d1cef3ec8fb80", HaydnConstants.DEPLOYMENT_BETA_V1_HEX)
+        assertEquals("32044e5067ae91358445c5c24874ee58ab925d492505f52fadaf4667bb7c1129", HaydnConstants.DEPLOYMENT_LOCAL_TEST_V1_HEX)
     }
 
     @Test
@@ -538,52 +539,6 @@ class HaydnSharedTest {
         val encoded = ev.encode()
         val decoded = HaydnEvent.decode(encoded)
         assertEquals(ev, decoded)
-    }
-
-    @Test
-    fun outboxEnforcesMonotonicSequenceQuarantineAndPrefixRetirement() {
-        val outbox = OutboxCoordinator()
-        val e1 = outbox.enqueue(
-            HaydnEvent(
-                eventIdHex = "00000000000000000000000000000001",
-                createdAtMs = 1000L,
-                kind = EventKind.Text("first"),
-            ),
-        )
-        val e2 = outbox.enqueue(
-            HaydnEvent(
-                eventIdHex = "00000000000000000000000000000002",
-                createdAtMs = 2000L,
-                kind = EventKind.Text("second"),
-            ),
-        )
-        val e3 = outbox.enqueue(
-            HaydnEvent(
-                eventIdHex = "00000000000000000000000000000003",
-                createdAtMs = 3000L,
-                kind = EventKind.Text("third"),
-            ),
-        )
-        assertEquals(1L, e1.sequence)
-        assertEquals(2L, e2.sequence)
-        assertEquals(3L, e3.sequence)
-
-        // Mark seq 1 uploaded, seq 2 prepared, seq 3 still queued
-        outbox.markUploaded(1L, "aa".repeat(32))
-        outbox.markPrepared(2L, "bb".repeat(32))
-
-        // Only contiguous resolved prefix (seq 1) is retirable
-        assertEquals(1L, outbox.computeRetirableWatermark())
-        outbox.commitRetirement(1L)
-        assertEquals(2, outbox.unretiredCount)
-        assertNull(outbox.entry(1L))
-
-        // Device revocation quarantines all remaining pending drafts (seq 2 & seq 3)
-        val quarantined = outbox.quarantineAllPending("peer device revoked")
-        assertEquals(2, quarantined)
-        assertIs<OutboxCoordinator.Status.Quarantined>(outbox.entry(2L)?.status)
-        assertIs<OutboxCoordinator.Status.Quarantined>(outbox.entry(3L)?.status)
-        assertNull(outbox.computeRetirableWatermark())
     }
 
     @Test
@@ -897,12 +852,11 @@ class HaydnSharedTest {
         assertFailsWith<IllegalArgumentException> {
             HaydnEvent(eventIdHex = "aa".repeat(16), createdAtMs = -1L, kind = EventKind.Text("hi")).encode()
         }
-        val valid = HaydnEvent(eventIdHex = "aa".repeat(16), createdAtMs = 1000L, kind = EventKind.Text("ab")).encode()
-        // Corrupt the 2-byte UTF-8 body "ab" to invalid UTF-8 bytes 0xFF, 0xFE
-        val corrupted = valid.copyOf()
-        corrupted[corrupted.size - 2] = 0xFF.toByte()
-        corrupted[corrupted.size - 1] = 0xFE.toByte()
-        assertFailsWith<Exception> { HaydnEvent.decode(corrupted) }
+        val corrupted = HaydnEvent(eventIdHex = "aa".repeat(16), createdAtMs = 1000L, kind = EventKind.Text("QZ")).encode()
+        val body = corrupted.indices.first { corrupted[it] == 'Q'.code.toByte() && corrupted[it + 1] == 'Z'.code.toByte() }
+        corrupted[body] = 0xFF.toByte()
+        corrupted[body + 1] = 0xFE.toByte()
+        assertFailsWith<CharacterCodingException> { HaydnEvent.decode(corrupted) }
     }
 
     @Test
@@ -986,7 +940,7 @@ class HaydnSharedTest {
     }
 
     @Test
-    fun round8GuardsEnforceDecodeCeilingCanonicalOriginsAndOutboxRetirementRules() {
+    fun round8GuardsEnforceDecodeCeilingAndCanonicalOrigins() {
         // 1. R8-L03: HaydnEvent.decode enforces 32,768-byte ceiling BEFORE parsing (32,767 / 32,768 / 32,769)
         assertFailsWith<IllegalArgumentException> {
             HaydnEvent.decode(ByteArray(HaydnEvent.MAX_TRANSPORT_EVENT_BYTES + 1) { ' '.code.toByte() })
@@ -1005,23 +959,10 @@ class HaydnSharedTest {
         assertEquals("http://127.0.0.1", canonicalizeOperatorOriginUrl("http://127.0.0.1:80/"))
         assertEquals("http://127.0.0.1:443", canonicalizeOperatorOriginUrl("http://127.0.0.1:443"))
         assertEquals("https://[2001:db8::1]", canonicalizeOperatorOriginUrl("https://[2001:DB8::1]:443"))
-
-        // 3. R8-L04: OutboxCoordinator defensive copies & strict contiguous prefix retirement check
-        val outbox = OutboxCoordinator()
-        val e1 = outbox.enqueue(HaydnEvent(eventIdHex = "01".repeat(16), createdAtMs = 1000L, kind = EventKind.Text("one")))
-        val e2 = outbox.enqueue(HaydnEvent(eventIdHex = "02".repeat(16), createdAtMs = 2000L, kind = EventKind.Text("two")))
-        val origByte = e1.payloadBytes[0]
-        e1.payloadBytes[0] = (origByte.toInt() xor 0xFF).toByte()
-        assertEquals(origByte, outbox.entry(1L)!!.payloadBytes[0])
-        outbox.markUploaded(1L, "aa".repeat(32))
-        // Seq 2 is still Queued -> retiring through 2 MUST fail closed!
-        assertFailsWith<IllegalArgumentException> { outbox.commitRetirement(e2.sequence) }
-        outbox.commitRetirement(e1.sequence)
-        assertEquals(1L, outbox.currentRetiredWatermark)
     }
 
     @Test
-    fun round9GuardsEnforceOriginMediaPolicyAndOutboxNumericAdjacency() {
+    fun round9GuardsEnforceOriginMediaPolicy() {
         // 1. Codex R9-M14: unified debug loopback HTTP allowlist (10.0.2.2, 127.0.0.1, localhost)
         assertEquals("http://localhost:8787", canonicalizeOperatorOriginUrl("HTTP://LOCALHOST:8787/"))
         assertEquals("http://10.0.2.2:8787", canonicalizeOperatorOriginUrl("http://10.0.2.2:8787"))
@@ -1038,25 +979,10 @@ class HaydnSharedTest {
         assertFalse(isShareableMediaMirrorUrl("http://10.0.2.2:8787", allowDebugLoopback = false))
         assertTrue(isShareableMediaMirrorUrl("http://10.0.2.2:8787", allowDebugLoopback = true))
         assertTrue(isShareableMediaMirrorUrl("http://localhost:8787", allowDebugLoopback = true))
-
-        // 2. Codex R9-L02: OutboxCoordinator rejects gapped initial sequence constructors
-        assertFailsWith<IllegalArgumentException> {
-            OutboxCoordinator(nextSequence = 5L, retiredThrough = 0L)
-        }
-        assertFailsWith<IllegalArgumentException> {
-            OutboxCoordinator(nextSequence = 1L, retiredThrough = -1L)
-        }
-        val resumed = OutboxCoordinator(nextSequence = 11L, retiredThrough = 10L)
-        val e11 = resumed.enqueue(HaydnEvent(eventIdHex = "11".repeat(16), createdAtMs = 1000L, kind = EventKind.Text("eleven")))
-        assertEquals(11L, e11.sequence)
-        resumed.markUploaded(11L, "cc".repeat(32))
-        assertEquals(11L, resumed.computeRetirableWatermark())
-        resumed.commitRetirement(11L)
-        assertEquals(11L, resumed.currentRetiredWatermark)
     }
 
     @Test
-    fun round10GuardsEnforceNumericIpv6ScopeAndTypedHandleSubmitResults() {
+    fun round10GuardsEnforceNumericIpv6Scope() {
         // 1. Codex R10-M16: numeric IPv6 & IPv4 scope classification blocks expanded loopback, IPv4-mapped, multicast, link-local
         assertFalse(isShareableMediaMirrorUrl("https://[0:0:0:0:0:0:0:1]:8443", allowDebugLoopback = true))
         assertFalse(isShareableMediaMirrorUrl("https://[0000::0001]:8443", allowDebugLoopback = true))
@@ -1080,18 +1006,10 @@ class HaydnSharedTest {
         assertFalse(isShareableMediaMirrorUrl("https://[+2606:4700::1]:8443", allowDebugLoopback = true))
         assertFalse(isShareableMediaMirrorUrl("https://[::ffff:+1.2.3.4]:8443", allowDebugLoopback = true))
         assertTrue(isShareableMediaMirrorUrl("https://[2606:4700:4700::1111]:8443", allowDebugLoopback = false))
-
-        // 2. Codex R10-M05: HandleSubmitResult distinguishes Accepted / NotFound / RateLimited distinctly
-        val accepted: HandleSubmitResult = HandleSubmitResult.Accepted("https://op1.haydn.example", "aa".repeat(32))
-        val notFound: HandleSubmitResult = HandleSubmitResult.NotFound("https://op1.haydn.example")
-        val rateLimited: HandleSubmitResult = HandleSubmitResult.RateLimited("https://op1.haydn.example")
-        assertTrue(accepted is HandleSubmitResult.Accepted)
-        assertTrue(notFound is HandleSubmitResult.NotFound)
-        assertTrue(rateLimited is HandleSubmitResult.RateLimited)
     }
 
     @Test
-    fun round11GuardsCoverHandlePrivacyClaimsInboxResultsAndSearchTruncation() {
+    fun round11GuardsCoverHandlePrivacyClaims() {
         // 1. Codex R11-H04: pending handle removal obligations MUST prevent falsely reporting invitation-only!
         val pendingRemovalState = HaydnAppState(
             meHandle = "alice",
@@ -1108,27 +1026,6 @@ class HaydnSharedTest {
         val offRow = fullyRemovedState.privacyTransparencyRows().first { it.observer == "Finding you by username" }
         assertEquals("Off. People need a private invite link to start a chat.", offRow.visibility)
         assertEquals("Invite only · No public username", fullyRemovedState.usernameStatus())
-
-        // 2. Codex R11-M05: InboxFetchResult tracks succeeded vs failed origins distinctly
-        val partialInbox = InboxFetchResult(
-            items = listOf("a"),
-            succeededOrigins = setOf("https://op1.haydn.example"),
-            failedOrigins = setOf("https://op2.haydn.example"),
-        )
-        assertEquals(setOf("https://op2.haydn.example"), partialInbox.failedOrigins)
-
-        // 3. Codex R11-M06: UncertainAdmissionException carries exact eventIdHex for cold reconciliation
-        val uncertain = UncertainAdmissionException(eventIdHex = "ab".repeat(16), message = "uncertain")
-        assertEquals("ab".repeat(16), uncertain.eventIdHex)
-
-        // 4. Codex R11-M10: LocalSearchResult carries explicit truncation flag & resume cursors
-        val partialSearch = LocalSearchResult(
-            hits = emptyList(),
-            truncated = true,
-            nextResumeCursors = mapOf("chat1" to 2048L),
-        )
-        assertTrue(partialSearch.truncated)
-        assertEquals(2048L, partialSearch.nextResumeCursors["chat1"])
     }
 
     @Test

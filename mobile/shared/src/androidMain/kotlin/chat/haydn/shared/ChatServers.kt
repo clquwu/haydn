@@ -152,21 +152,16 @@ internal suspend fun AndroidHaydnBetaController.checkRemovalEverywhere() {
  * refuses the account until it has the newest record, which this phone still holds.
  */
 internal suspend fun AndroidHaydnBetaController.sendOwnRecordAgain() {
-    val me = bundle.appState.meAccountIdHex
-    val latest = bundle.myLatestStatementJson ?: return
-    val older = relayClient().fetchAccountStatementsFromChecked(me, 1L, statementVerifier(), requireAllOperators = false)
-        .getOrElse { emptyList() }
-    val records = (older + latest).associateBy { verifyStatementJsonAndMeta(me, it, previousJson = null).revision }.toSortedMap()
     val own = bundle.appState.relayUrls
-    for (server in own) {
-        val relay = relayClientFor(listOf(server), through = own)
-        val known = runCatching { relay.fetchLatestAccountStatementChecked(me, statementVerifier(), requireAllOperators = false) }
-            .getOrNull() as? StatementFetchResult.Found
-        // It takes the ones that follow what it has, and refuses the others.
-        records.tailMap((known?.revision ?: 0L) + 1L).values.forEach { record ->
-            runCatching { relay.publishAccountStatement(me, record, requireAllOperators = true) }
-        }
-    }
+    // Also with the older records that this phone keeps, for when all servers went back.
+    backfillAccountHistoryToOperators(
+        accountIdHex = bundle.appState.meAccountIdHex,
+        targetUrls = own,
+        donorUrls = own,
+        extraKnownStatements = listOfNotNull(bundle.myLatestStatementJson),
+        requireAllDestinations = false,
+        through = own,
+    )
 }
 
 /** Whoever took a name on one of the user's servers must not get what is meant for somebody else on another. */

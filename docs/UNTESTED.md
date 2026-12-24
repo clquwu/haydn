@@ -101,6 +101,7 @@ Already covered on two phones: setup, invites, text, reply, reaction, offline se
 - [x] A chat on two servers: each of them going down and coming back, and turning it off and on
 - [ ] A locked phone hearing about a message while the chat's first server is down (N)
 - [x] A server restored from a backup, with the phones going on
+- [ ] The same with an account that linked and removed a browser since that backup, and no other server (U)
 - [x] Everything through a forwarding server that can't read the requests, without ever going around it
 - [ ] The same over real HTTPS between two real servers (N)
 - [ ] Server attestation check in the app (S)
@@ -146,6 +147,10 @@ Not in the first version, so none of this holds up the launch.
 - [ ] Kicked or banned while in a voice channel: the phone leaves it at the next reconnect, and the microphone notification goes away
 - [ ] In a voice channel, the microphone button of a chat only says to leave the channel first (N)
 - [ ] A raised hand is up again after the network was gone for a moment (U)
+- [ ] A post sent while the phone goes back to the main hub arrives there once (U for each step)
+- [ ] A vault deleted and made again with the same name and other people: the earlier member can't write to the new one's group, and the new one is offered its own (U)
+- [ ] A vault renamed while an invited phone is offline: that phone is still offered its group (U)
+- [ ] A call declined on the lock screen, unlocked minutes later: no missed call (U)
 - [ ] A voice note whose sending fails after the chat was closed or the app locked is still there to try again
 - [ ] Publishing Space records to Quilibrium. Never sent: this needs your approval first (S for the encoding)
 

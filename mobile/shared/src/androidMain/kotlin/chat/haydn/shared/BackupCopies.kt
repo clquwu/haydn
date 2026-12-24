@@ -11,6 +11,8 @@ import kotlinx.serialization.Serializable
 /** The list of chunks has a fixed size and holds about 67. */
 internal const val MAX_ARCHIVE_CHUNKS = 64
 
+private const val MAX_REPLACED_CHUNKS = 64
+
 private const val MONTH_MS = 30 * 24 * 3_600_000L
 /** A server deletes the chunks of an account that wasn't used for a year, but not the list. A month less, because of [BackupCopy.seenAtMs]. */
 private const val CHUNKS_MAY_BE_GONE_MS = 11 * MONTH_MS
@@ -141,6 +143,7 @@ internal fun PersistedBetaBundle.withRestoredList(lists: RestoredLists, messages
     missingBackupChunks = missing,
     backupUnchecked = lists.unchecked,
     archiveSeen = lists.newest?.seen.orEmpty(),
+    replacedChunks = lists.newest?.replaced.orEmpty(),
     hiddenFromBackup = lists.hidden,
     // Its phone may not have got to every chunk.
     hiddenInBackup = if (missing.isNotEmpty() || messages.hasAny(lists.hidden)) lists.hidden.associateWith { 0L } else emptyMap(),
@@ -157,16 +160,26 @@ internal fun PersistedBetaBundle.withBackupTried(ended: Boolean, nowMs: Long): P
     return copy(appState = appState.copy(messageBackupFailsSinceMs = if (worked) 0L else nowMs))
 }
 
-/** The user no longer waits for the messages that a restore couldn't get. */
-internal fun PersistedBetaBundle.withoutMissingChunks(): PersistedBetaBundle {
+/** The user no longer waits for the messages that a restore couldn't get, or [gone] ones were replaced by another phone. */
+internal fun PersistedBetaBundle.withoutMissingChunks(gone: Set<String> = missingBackupChunks.keys): PersistedBetaBundle {
     val next = pendingBackup ?: PendingBackup(archiveManifestRevision, archivedChunkRefs)
     return copy(
-        pendingBackup = next.copy(revision = next.revision + 1, chunks = next.chunks.filterNot { it.objectIdHex in missingBackupChunks }),
-        chunksOverLimit = chunksOverLimit.filterNot { it.objectIdHex in missingBackupChunks },
-        missingBackupChunks = emptyMap(),
-        appState = appState.copy(restoringMessages = false),
+        pendingBackup = next.copy(revision = next.revision + 1, chunks = next.chunks.filterNot { it.objectIdHex in gone }),
+        chunksOverLimit = chunksOverLimit.filterNot { it.objectIdHex in gone },
+    ).notMissing(gone)
+}
+
+internal fun PersistedBetaBundle.notMissing(chunks: Set<String>): PersistedBetaBundle {
+    val missing = missingBackupChunks - chunks
+    return copy(
+        missingBackupChunks = missing, chunksFromOthers = chunksFromOthers - chunks,
+        appState = appState.copy(restoringMessages = missing.isNotEmpty()),
     )
 }
+
+/** The newest are last. Others can still have older ones on their lists, but then they notice that those are gone. */
+internal fun PersistedBetaBundle.withReplaced(chunks: Collection<String>) =
+    copy(replacedChunks = (replacedChunks - chunks.toSet() + chunks).takeLast(MAX_REPLACED_CHUNKS))
 
 /** What another phone hid leaves this backup too, and later lists say that [list] is a part of them. */
 private fun PersistedBetaBundle.withPartsOf(list: ArchiveManifestPayload?): PersistedBetaBundle {
@@ -182,14 +195,13 @@ private fun PersistedBetaBundle.withPartsOf(list: ArchiveManifestPayload?): Pers
 internal fun PersistedBetaBundle.withStoredList(server: String, found: ArchiveManifestPayload?, nowMs: Long): PersistedBetaBundle {
     val revision = found?.revision ?: 0L
     val stored = found?.chunks.orEmpty()
-    val list = backupList
     val mine = pendingBackup?.revision ?: archiveManifestRevision
     // No list at all has the number 0, but there can be one without chunks.
-    if (revision == mine && revision > 0 && stored.ids() == list.ids()) {
+    if (revision == mine && revision > 0 && stored.ids() == backupList.ids()) {
         // It should have them all, so it is asked before anything is uploaded again.
-        return withPartsOf(found).withListOn(server).withBackupCopy(server) { it.copy(unsure = it.unsure + (stored.ids() - it.chunks)) }
+        return withPartsOf(found).withReplaced(found!!.replaced).withListOn(server).withBackupCopy(server) { it.copy(unsure = it.unsure + (stored.ids() - it.chunks)) }
     }
-    val known = list.ids() + chunksOverLimit.ids() + backupCopies.values.flatMap { it.chunks + it.unsure }
+    val known = backupList.ids() + chunksOverLimit.ids() + replacedChunks + backupCopies.values.flatMap { it.chunks + it.unsure }
     val unknown = stored.filter { it.objectIdHex !in known }
     val adopt = unknown.isNotEmpty() && when {
         // Each phone goes on counting by itself, so only its own number says anything.
@@ -199,12 +211,18 @@ internal fun PersistedBetaBundle.withStoredList(server: String, found: ArchiveMa
         server in backupUnchecked -> revision > restoredBackupRevision || !found.complete
         else -> revision > archiveManifestRevision
     }
+    // Only when what they were replaced with is on this list as well, or their messages would be missing.
+    val replaced = found?.replaced.orEmpty().toSet().takeIf { replaced ->
+        val left = backupList.count { it.objectIdHex !in replaced }
+        if (unknown.isEmpty()) left > 0 else adopt && unknown.size <= MAX_ARCHIVE_CHUNKS - left
+    }.orEmpty()
+    val list = backupList.filterNot { it.objectIdHex in replaced }
     // It had a newer list before, so it went back to an older state. Only what its list names is surely there.
     val wentBack = revision < (backupCopies[server]?.revision ?: 0L)
     val next = withPartsOf(found).withBackupCopy(server) {
         val there = if (wentBack) it.chunks intersect stored.ids() else it.chunks
         it.copy(revision = 0L, chunks = there, unsure = it.unsure + it.chunks + stored.ids() - there)
-    }.withBackupChecked(server)
+    }.withBackupChecked(server).withReplaced(replaced).notMissing(replaced)
     // Nobody has read the unknown ones here, so what doesn't fit waits until there is room. See [ArchiveSync.pack].
     val fitting = if (adopt) unknown.sortedByDescending { it.maxCreatedAtMs }.take((MAX_ARCHIVE_CHUNKS - list.size).coerceAtLeast(0)).toSet() else emptySet()
     val merged = unknown.filter { it in fitting } + list
@@ -216,17 +234,23 @@ internal fun PersistedBetaBundle.withStoredList(server: String, found: ArchiveMa
                 (pendingBackup ?: PendingBackup(0L, emptyList())).copy(revision = revision + 1)
             } else pendingBackup,
         )
-        !adopt && revision < mine -> next
+        !adopt && revision < mine && list.size == backupList.size -> next
         else -> next.copy(
             pendingBackup = (pendingBackup ?: PendingBackup(0L, merged)).copy(revision = maxOf(mine, revision) + 1, chunks = merged),
-            chunksOverLimit = if (adopt) chunksOverLimit + (unknown - fitting) else chunksOverLimit,
-            missingBackupChunks = if (adopt) missingBackupChunks + unknown.associate { it.objectIdHex to nowMs } else missingBackupChunks,
+            chunksOverLimit = (if (adopt) chunksOverLimit + (unknown - fitting) else chunksOverLimit).filterNot { it.objectIdHex in replaced },
+            missingBackupChunks = if (adopt) next.missingBackupChunks + unknown.associate { it.objectIdHex to nowMs } else next.missingBackupChunks,
+            // What only a server that a restore couldn't ask has is waited for.
+            chunksFromOthers = if (adopt && server !in backupUnchecked && found!!.writer != directoryWriter) next.chunksFromOthers + unknown.ids() else next.chunksFromOthers,
             // They can also have what was hidden in the meantime.
-            hiddenInBackup = if (adopt) (next.hiddenInBackup.keys + hiddenFromBackup).associateWith { 0L } else next.hiddenInBackup,
-            appState = if (adopt) appState.copy(restoringMessages = true) else appState,
+            hiddenInBackup = if (adopt) next.hiddenInBackup.searchedFrom(unknown.minOf { it.maxCreatedAtMs }, hiddenFromBackup) else next.hiddenInBackup,
+            appState = if (adopt) appState.copy(restoringMessages = true) else next.appState,
         )
     }
 }
+
+/** Looks for these and for what is [hidden] already in every chunk with something from [atMs] or later. */
+private fun Map<String, Long>.searchedFrom(atMs: Long, hidden: Set<String>) =
+    mapValues { (_, fromMs) -> minOf(fromMs, atMs) } + (hidden - keys).associateWith { atMs }
 
 /** Takes chunks off the list that no server has any more. [archivedIds] are the messages in the ones that are left. */
 internal fun PersistedBetaBundle.withoutLostChunks(lost: Set<String>, archivedIds: List<String>): PersistedBetaBundle = copy(
@@ -268,6 +292,8 @@ internal fun PersistedBetaBundle.withoutMessageBackup(servers: List<String>, now
         pendingBackup = null,
         missingBackupChunks = emptyMap(),
         chunksOverLimit = emptyList(),
+        replacedChunks = emptyList(),
+        chunksFromOthers = emptySet(),
         backupUnchecked = emptyList(),
         hiddenFromBackup = hiddenFromBackup + hiddenInBackup.keys,
         localHistory = localHistory.withPagesToBackUp(),

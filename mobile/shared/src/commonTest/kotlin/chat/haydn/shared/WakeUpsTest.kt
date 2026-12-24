@@ -55,6 +55,13 @@ class WakeUpsTest {
     private val ringing = WakeSignal(message = false, ringing = true)
 
     @Test
+    fun aServerWhoseClockWasSetBackStillWakesAPhone() {
+        assertEquals(nothing, take(1_000, answer("s", "a", 500_000)))
+        assertEquals(nothing, take(2_000, answer("s", "a", 101_000, WakeTimes(message = 99_000))), "from before the last question")
+        assertEquals(WakeSignal(message = true, ringing = true), take(3_000, answer("s", "a", 90_000, WakeTimes(message = 89_500, call = 89_500))))
+    }
+
+    @Test
     fun aCallRingsUntilItEndsOrGetsOld() {
         assertEquals(ringing, take(1_000, answer("s", "a", 101_000, WakeTimes(call = 100_500))))
         assertEquals(ringing, take(2_000, answer("s", "a", 102_000, WakeTimes(call = 100_500))))
@@ -74,6 +81,19 @@ class WakeUpsTest {
         assertFalse(watch.takeDeclined(setOf("bob"), nowMs = 4_000))
         assertTrue(watch.takeDeclined(setOf("alice"), nowMs = 4_000))
         assertFalse(watch.takeDeclined(setOf("alice"), nowMs = 5_000), "the next call")
+    }
+
+    @Test
+    fun aDeclinedCallIsNotAMissedOneHoweverLateThePhoneIsUnlocked() {
+        take(1_000, answer("s", "a", 101_000, WakeTimes(call = 100_500)))
+        watch.decline(nowMs = 9_000)
+        watch.clear()
+        val unlockedAt = 600_000L
+        fun wasDeclined(channel: String, beganAt: Long) = watch.wasDeclined(channel, unlockedAt - beganAt, unlockedAt)
+        assertTrue(wasDeclined("a", 400))
+        assertTrue(wasDeclined("a", 400), "it can be read again")
+        assertFalse(wasDeclined("a", 30_000), "a later call")
+        assertFalse(wasDeclined("b", 400))
     }
 
     @Test

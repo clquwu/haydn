@@ -155,7 +155,7 @@ private suspend fun AndroidHaydnBetaController.deleteOnRelay(server: String): De
         // It is too old for this request, or misses the newest record and so doesn't believe it.
         if (attempt > 0) serializedTx {
             sharedAccountRecords.remove(server)
-            sendOwnRecordAgain()
+            runCatching { sendOwnRecordAgain() }
             shareAccountWithChatServer(server)
         }
         changeDeletion { it?.asking(server) }

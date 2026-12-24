@@ -285,7 +285,7 @@ class SpaceCopiesTest {
         val client = HttpSpaceClient(tokensByHub = tokens)
         val channels = listOf(SpaceChannelInfo("general", "General", privacyTier = SpaceChannelPrivacyTier.MEMBERS_ONLY))
         val away = BetaSpace(space.copy(channels = channels, activeHubs = listOf(main.url, backup.url)), activeHubUrl = backup.url)
-        suspend fun mayGoBack(from: BetaSpace = away, wholeOutage: Boolean = true) = client.bringPostsTo(main.url, from, "bob", now, wholeOutage) == true
+        suspend fun mayGoBack(from: BetaSpace = away) = client.bringPostsTo(main.url, from, "bob", now) == true
 
         // Nobody has brought Ann's post yet. Bob's own one goes there from his phone, once.
         assertFalse(mayGoBack())
@@ -294,10 +294,11 @@ class SpaceCopiesTest {
         main.posts += post("hers", "ann", 10)
         assertTrue(mayGoBack())
 
-        // A post from before the newest page of the main hub is there, just further back.
+        // The main hub was restored without the channel's posts. Its numbers start higher then, and somebody has posted since.
         main.posts.clear()
         main.posts += post("later", "ann", 500)
-        assertTrue(mayGoBack())
+        assertFalse(mayGoBack())
+        assertEquals(setOf("later", "bobs"), main.posts.map { it.eventId }.toSet())
 
         // Nothing to wait for in a channel that this account can't read there any more.
         main.posts.clear()
@@ -328,12 +329,22 @@ class SpaceCopiesTest {
         main.posts += List(400) { post("ann$it", "ann", 2L + it).copy(seq = 1L + it) }
         val twice = away.copy(manifest = away.manifest.copy(activeHubs = listOf(main.url, earlier.url, backup.url)), leftMainAtMs = now)
         tokens["${earlier.url}|bob"] = "token" to Long.MAX_VALUE
-        assertTrue(mayGoBack(twice, wholeOutage = false))
-        assertEquals(400, main.posts.size)
         assertTrue(mayGoBack(twice))
         assertEquals(setOf("own", "on the earlier one"), main.posts.filter { it.authorAccountHex == "bob" }.map { it.eventId }.toSet())
         earlier.down = true
         assertTrue(mayGoBack(twice), "one that isn't used any more must not hold up the way back")
+
+        // The first of Ann's posts is missing, behind a whole page that is on both. That doesn't change by looking twice.
+        val gap = away.copy(leftMainAtMs = now)
+        backup.posts.clear()
+        backup.posts += List(201) { post("ann$it", "ann", 1L + it) }
+        main.posts.clear()
+        main.posts += List(200) { post("ann${it + 1}", "ann", 2L + it).copy(seq = 1L + it) }
+        repeat(2) { assertFalse(mayGoBack(gap)) }
+        main.posts += post("ann0", "ann", 1).copy(seq = 201)
+        assertTrue(mayGoBack(gap))
+        backup.posts.clear()
+        backup.posts += post("own", "bob", 1)
 
         // Slow mode in one channel doesn't keep the others waiting.
         val both = away.copy(manifest = away.manifest.copy(channels = channels + channels.single().copy(channelId = "other", name = "Other")))

@@ -1,5 +1,6 @@
 package chat.haydn.shared
 
+import android.os.SystemClock
 import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
@@ -25,13 +26,14 @@ internal class PostSender {
     }
 }
 
-/** What this session knows about keeping Spaces on several hubs in step. */
+/**
+ * What this session knows about keeping Spaces on several hubs in step. [nextAtMs], [nextCleanUpAtMs] and [nextSendAtMs]
+ * count from when the phone started, because its clock can be set back.
+ */
 internal class SpaceHubUpkeep {
     val running = AtomicBoolean()
     val nextAtMs = AtomicLong()
     val copies = mutableMapOf<String, SpaceCopy>()
-    /** By Space, the outage of which this phone has brought all its own posts to the main hub, see [BetaSpace.leftMainAtMs]. */
-    val broughtOwnPosts = mutableMapOf<String, Long>()
     /** Hubs that still have to delete something are only asked now and then. */
     val nextCleanUpAtMs = AtomicLong()
     /** The regular copies must not work with a list of hubs that is just changing. */
@@ -113,11 +115,22 @@ private suspend fun AndroidHaydnBetaController.askHubsOfRestoredSpaces(only: Str
         // The hub's list also carries the current invite code, which may have changed since the backup.
         val mine = quietly { spaceClient().listSpaces(listOf(hub), state.value.meAccountIdHex).second }
         val left = if (mine == null) entries else entries.filter { entry ->
-            quietly { reopenSpace(entry, mine.firstOrNull { it.spaceId == entry.spaceId }) } == null
+            quietly { reopenSpace(entry, spaceClient().findIn(mine, hub, state.value.meAccountIdHex, entry.spaceId)) } == null
         }
         if (left.isEmpty()) pauses.end(hub)
         else pauses.failed(hub, System.currentTimeMillis(), offline = !state.value.relayConnected)
     }
+}
+
+/** Null if the account isn't in the Space any more. Fails if the hub may only have left it out of [listed] because this app can't read it. */
+internal suspend fun HttpSpaceClient.findIn(listed: List<SpaceManifestInfo>, hub: String, me: String, spaceId: String): SpaceManifestInfo? {
+    listed.firstOrNull { it.spaceId == spaceId }?.let { return it }
+    try {
+        hasSpace(hub, me, spaceId)
+    } catch (e: SpaceHttpStatusException) {
+        if (e.statusCode != 404 && e.statusCode != 410) throw e
+    }
+    return null
 }
 
 /**
@@ -125,7 +138,7 @@ private suspend fun AndroidHaydnBetaController.askHubsOfRestoredSpaces(only: Str
  * Runs next to message sync and never holds it up.
  */
 internal fun AndroidHaydnBetaController.keepSpaceHubsInStep() {
-    val now = System.currentTimeMillis()
+    val now = SystemClock.elapsedRealtime()
     val app = state.value
     val cleanUp = now >= spaceHubUpkeep.nextCleanUpAtMs.get() &&
         (app.spaces.any { it.leavingHubs.isNotEmpty() } || app.deletedSpaces.any { it.waitingFor.isNotEmpty() })
@@ -141,7 +154,8 @@ internal fun AndroidHaydnBetaController.keepSpaceHubsInStep() {
                     state.value.spaces.filter { it.leavingHubs.isNotEmpty() }.forEach { runCatching { finishLeaving(it.id) } }
                     finishDeletingSpaces()
                 }
-                for (space in state.value.spaces.filter { it.hubs.size > 1 && it.interruptedHubs.isEmpty() }) runCatching { keepInStep(space) }
+                val listings = SpaceListings { spaceClient().listSpaces(listOf(it), state.value.meAccountIdHex).second }
+                for (space in state.value.spaces.filter { it.hubs.size > 1 && it.interruptedHubs.isEmpty() }) runCatching { keepInStep(space.id, listings) }
             }
         } finally {
             spaceHubUpkeep.running.set(false)
@@ -149,12 +163,13 @@ internal fun AndroidHaydnBetaController.keepSpaceHubsInStep() {
     }
 }
 
-private suspend fun AndroidHaydnBetaController.keepInStep(space: BetaSpace) {
+private suspend fun AndroidHaydnBetaController.keepInStep(spaceId: String, listings: SpaceListings) {
+    val space = serializedTx { bundle.appState.spaces.firstOrNull { it.id == spaceId } } ?: return
     val me = state.value.meAccountIdHex
     val first = space.hubs.first()
     val away = space.activeHubUrl.isNotBlank() && space.activeHubUrl != first
     if (away) {
-        val back = runCatching { spaceClient().listSpaces(listOf(first), me).second }.getOrNull()
+        val back = listings.of(first).getOrNull()
         if (back?.any { it.spaceId == space.id } != true) {
             val deleted = back != null && runCatching { spaceClient().hasSpace(first, me, space.id) }.saysDeleted()
             if (deleted) {
@@ -168,19 +183,19 @@ private suspend fun AndroidHaydnBetaController.keepInStep(space: BetaSpace) {
         // What was sent meanwhile goes first, so nobody comes back to a gap.
         val inStep = space.isAdmin(me) && copyBetweenHubs(space, first) == space.hubs.size - 1
         // Also after the wait, because the main hub can have been away once more.
-        val hasAll = inStep || spaceClient().bringPostsTo(first, space, me, now, wholeOutage = spaceHubUpkeep.broughtOwnPosts[space.id] != space.leftMainAtMs)
-            .also { if (it != null) spaceHubUpkeep.broughtOwnPosts[space.id] = space.leftMainAtMs } == true
-        if (!hasAll && space.waitsForMain(now)) {
+        val hasAll = if (inStep) true else spaceClient().bringPostsTo(first, space, me, now)
+        if (hasAll != true && space.waitsForMain(now)) {
             // Looking reads a lot, so new messages don't make it look sooner.
-            spaceHubUpkeep.copies[space.id] = SpaceCopy(space.copyVersion, now, complete = false)
+            val pauseMs = if (hasAll == null) SpaceCopy.UNCHANGED_MS else space.pauseForMainMs(now)
+            spaceHubUpkeep.copies[space.id] = SpaceCopy(space.copyVersion, now, complete = false, pauseMs)
             if (space.mainBackSinceMs == 0L) serializedTx {
                 changeSpaceLocked(space.id) { if (it.activeHubUrl == space.activeHubUrl) it.copy(mainBackSinceMs = now) else it }
             }
             return
         }
         spaceHubUpkeep.copies.remove(space.id)
-        spaceHubUpkeep.broughtOwnPosts -= space.id
-        serializedTx { changeSpaceLocked(space.id) { it.onHub(first) } }
+        // If it stays, the next round looks again.
+        serializedTx { changeSpaceLocked(space.id) { it.backOn(first, compared = space, me) } }
         return
     }
     if (!space.isAdmin(me)) return
@@ -200,16 +215,16 @@ private const val OUTAGE_PAGES = 50
 /**
  * Returns whether [main] has the newest posts of the hub that a Space is on, or null if that couldn't be found out. Only an
  * admin's phone can bring those of others, but everybody can send their own again: a post keeps its ID, so it stays one
- * post. For [wholeOutage], it looks at everything since this phone left the main hub, or else only at what is new.
+ * post. Looks at everything since this phone left the main hub, because a gap can be behind posts that are on both.
  */
-internal suspend fun HttpSpaceClient.bringPostsTo(main: String, space: BetaSpace, me: String, nowMs: Long, wholeOutage: Boolean = true): Boolean? {
+internal suspend fun HttpSpaceClient.bringPostsTo(main: String, space: BetaSpace, me: String, nowMs: Long): Boolean? {
     val here = space.activeHubUrl
     val sinceMs = space.leftMainAtMs.takeIf { it > 0L }?.minus(SpaceCopy.OVERLAP_MS)
     val channels = space.manifest.channels.filter { space.supportsHostedText(it.channelId) }.associateBy { it.channelId }
     var hasAll = true
     var tooSoon = false
     // This phone may have been on another one before, when that one failed too.
-    for (hub in (if (wholeOutage) space.hubs - main - here else emptyList()) + here) {
+    for (hub in space.hubs - main - here + here) {
         val digests = channels.keys.chunked(200).flatMap { ids ->
             quietly { fetchDigests(hub, me, ids.map { Triple(space.id, it, 0L) }) }
                 // A hub that fails may only do so for a moment, and still have the only copy of something. The wait ends
@@ -219,7 +234,7 @@ internal suspend fun HttpSpaceClient.bringPostsTo(main: String, space: BetaSpace
         for (id in digests.filter { it.latestAtMs > (sinceMs ?: (nowMs - OUTAGE_POSTS_MS)) }.map { it.channelId }) {
             val channel = channels[id] ?: continue
             val missing = try {
-                missingPosts(hub, main, me, space.id, id, sinceMs.takeIf { wholeOutage })
+                missingPosts(hub, main, me, space.id, id, sinceMs)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -259,7 +274,10 @@ private class MissingPosts(
 /** The posts of a channel that [here] has and [main] doesn't. Goes back until a whole page is on both, and at least to [sinceMs]. */
 private suspend fun HttpSpaceClient.missingPosts(here: String, main: String, me: String, spaceId: String, channelId: String, sinceMs: Long?): MissingPosts {
     suspend fun page(hub: String, before: Long) = fetchEventsBefore(listOf(hub), me, spaceId, channelId, before, limit = 200).second.events
+    // After a restore a hub's numbers start higher, so often only an empty page shows that there is nothing before.
+    fun List<SpaceMessageInfo>.isStart() = isEmpty() || first().seq <= 1
     var there = page(main, Long.MAX_VALUE)
+    var isWhole = there.isStart()
     var before = Long.MAX_VALUE
     var own = emptyList<SpaceMessageInfo>()
     var hasOthers = false
@@ -267,12 +285,12 @@ private suspend fun HttpSpaceClient.missingPosts(here: String, main: String, me:
         val posts = page(here, before)
         val oldest = posts.firstOrNull() ?: return MissingPosts(own, hasOthers)
         var more = OUTAGE_PAGES
-        while (there.isNotEmpty() && there.first().seq > 1 && there.first().createdAtMs > oldest.createdAtMs && more-- > 0) {
+        while (!isWhole && there.first().createdAtMs > oldest.createdAtMs && more-- > 0) {
             val older = page(main, there.first().seq)
-            if (older.isEmpty()) break
+            isWhole = older.isStart()
             there = older + there
         }
-        val new = posts.missingIn(there)
+        val new = posts.missingIn(there, isWhole)
         own = new.filter { it.authorAccountHex == me } + own
         if (new.any { it.authorAccountHex != me }) hasOthers = true
         if (new.isEmpty() && (sinceMs == null || oldest.createdAtMs < sinceMs) || oldest.seq <= 1) return MissingPosts(own, hasOthers)
@@ -281,10 +299,10 @@ private suspend fun HttpSpaceClient.missingPosts(here: String, main: String, me:
     return MissingPosts(own, hasOthers = true)
 }
 
-/** Those that [there], the newest posts of another hub, should have. What is older than those may still be there. */
-private fun List<SpaceMessageInfo>.missingIn(there: List<SpaceMessageInfo>): List<SpaceMessageInfo> {
+/** Those that [there], the newest posts of another hub, should have. What is older than those may still be there, unless [isWhole]. */
+private fun List<SpaceMessageInfo>.missingIn(there: List<SpaceMessageInfo>, isWhole: Boolean): List<SpaceMessageInfo> {
     val known = there.mapTo(HashSet()) { it.eventId }
-    val sinceMs = there.firstOrNull()?.takeIf { it.seq > 1 }?.createdAtMs ?: 0L
+    val sinceMs = if (isWhole) 0L else there.first().createdAtMs
     return filter { !it.deleted && it.eventId !in known && it.createdAtMs >= sinceMs }
 }
 

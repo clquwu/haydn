@@ -32,6 +32,7 @@ class MessageBackupTest {
         var room = Int.MAX_VALUE
         var takesMore = Int.MAX_VALUE
         var requests = 0
+        var downloads = 0
 
         private fun check() {
             requests++
@@ -50,6 +51,7 @@ class MessageBackupTest {
         override suspend fun chunk(id: String): ByteArray? {
             check()
             if (id in broken) throw IOException("503")
+            downloads++
             return chunks[id]
         }
         /** Like the real one, which never replaces a chunk. */
@@ -583,6 +585,27 @@ class MessageBackupTest {
         assertEquals(setOf("m0", "m1", "m2", "new"), restorable(a))
     }
 
+    /** Another phone packed it too. The note that it is in the backup is gone by then, because its page is. */
+    @Test
+    fun aMessageInTheOlderHistoryDoesNotArriveASecondTime() {
+        val old = phone(A)
+        old.write(message("known", at = 1), message("missed", at = 2))
+        old.sync()
+        val refs = old.bundle.archivedChunkRefs
+        val new = phone(A)
+        new.pages["p"] = listOf(message("known", at = 1), message("other", at = 5))
+        new.commitBundle(
+            new.bundle.copy(
+                archivedChunkRefs = refs, archiveManifestRevision = old.bundle.archiveManifestRevision,
+                missingBackupChunks = mapOf(refs.single().objectIdHex to PlatformCrypto.nowEpochMillis()),
+                localHistory = mapOf("c" to LocalHistory(listOf(HistoryPage("p", newestAtMs = 5, inBackup = true)))),
+            ),
+        )
+        new.sync()
+        assertTrue(new.bundle.missingBackupChunks.isEmpty())
+        assertEquals(listOf("missed"), new.bundle.appState.conversations.single().messages.map { it.eventIdHex })
+    }
+
     @Test
     fun aBackupThatWasOutOfReachDuringTheRestoreIsMergedLater() {
         val old = phone(A)
@@ -904,6 +927,58 @@ class MessageBackupTest {
         }
         assertEquals(setOf("old") + (1..80).flatMap { listOf("one $it", "two $it") }, restorable(a))
         assertTrue(two.listed().size < MAX_ARCHIVE_CHUNKS, "${two.listed().size}")
+    }
+
+    /** Each replaces chunks that the other one took over, and in the background nobody looks at all of them. */
+    @Test
+    fun twoPhonesInUseMissNothingInTheBackground() {
+        // With an older app, or after a very long time, nobody says what was replaced.
+        for (noted in listOf(true, false)) {
+            servers.values.forEach { it.list = null; it.chunks.clear() }
+            fun Phone.syncNow() {
+                memory.restoreRetryAtMs = 0L
+                memory.serverRetryAtMs.clear()
+                sync(now = false)
+                if (!noted) commitBundle(bundle.copy(replacedChunks = emptyList()))
+            }
+            val one = phone(A)
+            one.write(message("hidden", at = 1), message("old", at = 2))
+            one.sync()
+            val two = restored(A)
+            one.hide("hidden")
+            for (n in 1..40) {
+                one.write(message("one $n", at = 10L * n))
+                one.syncNow()
+                two.write(message("two $n", at = 10L * n + 1))
+                two.syncNow()
+            }
+            repeat(4) { one.syncNow(); two.syncNow() }
+            if (noted) assertEquals(setOf("old") + (1..40).flatMap { listOf("one $it", "two $it") }, restorable(a))
+            for (phone in listOf(one, two)) {
+                assertEquals(emptyMap(), phone.bundle.missingBackupChunks, "$noted")
+                assertFalse(phone.bundle.appState.restoringMessages)
+            }
+        }
+    }
+
+    /** What was hidden long ago can only be in the chunks that are new here. */
+    @Test
+    fun aNewChunkFromAnotherPhoneIsNoReasonToSearchAllOfThem() {
+        val one = phone(A)
+        one.write(*Array(20) { big("m$it", it + 1L) }, message("hidden", at = 30))
+        one.sync()
+        one.hide("hidden")
+        one.sync()
+        val two = restored(A)
+        two.write(big("two", 40))
+        two.sync()
+        a.downloads = 0
+        one.write(message("three", at = 50))
+        one.sync(now = false)
+        one.memory.restoreRetryAtMs = 0L
+        repeat(3) { one.sync(now = false) }
+        assertTrue(one.bundle.appState.conversations.single().messages.any { it.eventIdHex == "two" })
+        assertTrue(a.downloads < 8, "${a.downloads}")
     }
 
     /** B was away, so this phone counts far ahead of the list that the other one left there. */

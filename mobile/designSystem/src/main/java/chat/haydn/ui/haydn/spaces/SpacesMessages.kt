@@ -77,7 +77,7 @@ internal fun ColumnScope.ChannelChat(
         controls()
     }
     val unlinkedVault = channel.kind == ChannelKind.Vault && !channel.privacyClaims && !channel.readOnly
-    if (!unlinkedVault || actions.canManageChannels) {
+    if (!unlinkedVault || actions.canActivateVaults) {
         Text(channel.notice.detail, Modifier.fillMaxWidth().background(c.surfaceContainerLow)
             .padding(horizontal = 14.dp, vertical = 10.dp), style = type.bodySmall, color = c.onSurfaceVariant)
     }
@@ -105,12 +105,12 @@ internal fun ColumnScope.ChannelChat(
                         Text(offer, color = c.onSurfaceVariant)
                         Button(actions.useOfferedGroup, Modifier.heightIn(min = 48.dp)) { Text("Use this group") }
                     }
-                } else if (actions.canManageChannels) {
+                } else if (actions.canActivateVaults) {
                     Button({ actions.sheet(SpaceSheet.Vault) }, Modifier.heightIn(min = 48.dp)) {
                         Text("Activate encrypted vault")
                     }
                 } else {
-                    Text("Ask an admin to activate this private vault.", color = c.onSurfaceVariant)
+                    Text("Ask the owner to activate this private vault.", color = c.onSurfaceVariant)
                 }
             } else if (loadOlder != null) {
                 // What is loaded can all be hidden.

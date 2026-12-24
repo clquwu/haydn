@@ -178,10 +178,11 @@ private suspend fun AndroidHaydnBetaController.answerBrowserLocked(
             "ping" -> reply { n -> BrowserUpdate(epoch = request.epoch, n = n, type = "pong") }
             "send" -> {
                 val recent = kotlin.math.abs(nowMs - request.at) < BrowserCompanion.MAX_REQUEST_AGE_MS
-                val ok = recent && sendForBrowserLocked(deviceId, request)
+                val ok = sendForBrowserLocked(deviceId, request, recent)
                 // The browser shows what it sent until the chat comes, also when the message is not among the newest any more.
                 session.sendAgain(request.chat)
-                reply { n -> BrowserUpdate(epoch = request.epoch, n = n, type = "sent", id = request.id, ok = ok) }
+                // Without an answer the browser asks again.
+                if (ok != null) reply { n -> BrowserUpdate(epoch = request.epoch, n = n, type = "sent", id = request.id, ok = ok) }
             }
         }
     }
@@ -226,13 +227,16 @@ private suspend fun AndroidHaydnBetaController.answerBrowserLocked(
     return updates
 }
 
-private suspend fun AndroidHaydnBetaController.sendForBrowserLocked(deviceId: String, request: BrowserRequest): Boolean {
+/** Null while nobody can say whether the message was saved. */
+private suspend fun AndroidHaydnBetaController.sendForBrowserLocked(deviceId: String, request: BrowserRequest, recent: Boolean): Boolean? {
     val link = bundle.browserLinks[deviceId] ?: return false
     if (request.id in link.doneRequestIds) return true
     val chat = bundle.appState.conversations.firstOrNull { it.id == request.chat }
         ?.takeIf { !it.isLocked && !it.groupOnly && !it.isReadOnlyArchive } ?: return false
-    val ok = chat.messages.any { it.eventIdHex == request.id } ||
-        sendTextLocked(chat.id, request.text, request.replyTo, eventId = request.id).isSuccess
+    fun isSaved() = bundle.appState.conversations.any { it.id == chat.id && it.messages.any { m -> m.eventIdHex == request.id } }
+    val ok = isSaved() || recent && sendTextLocked(chat.id, request.text, request.replyTo, eventId = request.id)
+        .orSaved { runCatching { reloadState(); isSaved() } }
+        .fold({ true }, { if (it is NotDoneException && it.userMessage == HaydnErrorCopy.SAVE_UNKNOWN) return null else false })
     if (ok) {
         val done = (link.doneRequestIds + request.id).takeLast(200)
         commitBundle(bundle.copy(browserLinks = bundle.browserLinks + (deviceId to link.copy(doneRequestIds = done))))

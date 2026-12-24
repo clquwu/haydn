@@ -15,6 +15,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import chat.haydn.shared.*
 import chat.haydn.ui.haydn.spaces.SpaceSheet
+import java.util.UUID
 
 private val SpaceSheet.title get() = when (this) {
     SpaceSheet.Add -> "Add a Space"
@@ -36,7 +37,8 @@ internal fun SpacesSheet(
 ) {
     val channelId = request.channelId
     val page = request.page
-    if (!roster.access.channels && page in setOf(SpaceSheet.Channel, SpaceSheet.Vault, SpaceSheet.Invite)) {
+    if (!roster.access.channels && page in setOf(SpaceSheet.Channel, SpaceSheet.Invite) ||
+        page == SpaceSheet.Vault && space?.isAdmin(state.meAccountIdHex) != true) {
         LaunchedEffect(request) { navigate(null) }
         return
     }
@@ -182,6 +184,8 @@ private fun CreateChannel(spaceId: String, controller: HaydnBetaController, acti
     var kind by remember { mutableStateOf(SpaceChannelKind.TEXT) }
     var tier by remember { mutableStateOf(SpaceChannelPrivacyTier.MEMBERS_ONLY) }
     val id = name.value().lowercase().replace(Regex("\\s+"), "-")
+    // Not made from the name: a channel that takes the place of a deleted one must not be taken for it. The same for another try.
+    val channelId = remember(id) { UUID.randomUUID().toString() }
     val valid = id.matches(Regex("[a-z0-9_-]{1,48}")) && name.value().isShortName && topic.value().characters <= MAX_TOPIC
     SheetTextField(name, "Channel name", singleLine = true, enabled = !action.busy,
         supportingText = { Text("Use up to 48 letters, numbers, spaces, hyphens or underscores.") })
@@ -217,7 +221,7 @@ private fun CreateChannel(spaceId: String, controller: HaydnBetaController, acti
     }
     Button({
         action.run("Creating…", "Check your permissions or try a different channel name.") {
-            controller.createSpaceChannel(spaceId, id, name.value(), topic.value(), kind, tier).getOrThrow()
+            controller.createSpaceChannel(spaceId, channelId, name.value(), topic.value(), kind, tier).getOrThrow()
             close()
             null
         }

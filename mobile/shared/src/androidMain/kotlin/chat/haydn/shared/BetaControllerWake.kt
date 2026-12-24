@@ -40,6 +40,10 @@ fun AndroidHaydnBetaController.wakeChannelsOf(call: ActiveCallState): Set<String
     .filter { it.groupIdHex == call.conversationId || (call.isGroupCall && it.peerAccountIdHex == call.callerAccountIdHex) }
     .mapTo(HashSet()) { wakeChannel(it.groupIdHex, bundle.appState.meAccountIdHex) }
 
+/** A call that [caller] began at [createdAtMs], if it was declined on the lock screen. It isn't a missed one. */
+internal fun AndroidHaydnBetaController.isTurnedAway(caller: String, createdAtMs: Long): Boolean =
+    bundle.conversationMeta.values.any { it.peerAccountIdHex == caller && turnedAway(wakeChannel(it.groupIdHex, bundle.appState.meAccountIdHex), createdAtMs) }
+
 suspend fun AndroidHaydnBetaController.wakeChannels(): WakeChannels = serializedTx {
     val me = bundle.appState.meAccountIdHex
     val chats = bundle.conversationMeta.values
