@@ -1,7 +1,7 @@
 import { execFileSync, spawnSync } from 'node:child_process';
 import { join } from 'node:path';
 import { expect, test, type Phone } from './support/phones';
-import { createAccount, enterPin, fill, joinSpace, openChannel, openChat, openTab, inviteLink, send, servers, text } from './support/haydn';
+import { createAccount, enterPin, fill, joinSpace, openChannel, openChat, openTab, inviteLink, send, servers, text, tapAdd } from './support/haydn';
 
 // Needs Alice and Bob, with any history. Deletes Bob's account and gives his phone a new one, for the tests after this.
 const HUB = 'http://10.0.2.2:8788';
@@ -49,7 +49,7 @@ async function createSpace(phone: Phone, name: string) {
   // A restored phone asks once about the second server of the Space from 9-two-hubs.test.ts.
   await new Promise((done) => setTimeout(done, 3_000));
   if (await text(phone, 'Use it').isVisible()) await text(phone, 'Use it').tap();
-  if (await text(phone, 'Add').isVisible()) await text(phone, 'Add').tap();
+  await tapAdd(phone);
   await text(phone, 'Create Space').first().tap();
   await fill(phone.screen.getByRole('textfield').first(), name);
   await fill(phone.screen.getByRole('textfield').last(), HUB);
@@ -59,7 +59,8 @@ async function createSpace(phone: Phone, name: string) {
   const id = await text(phone, /^sp-[0-9a-f]{32}$/).getText();
   const code = await text(phone, /^[0-9a-f]{24}$/).getText();
   await phone.screen.getByLabel('Close sheet').first().tap();
-  const both = await text(phone, '2 hubs').isVisible();
+  // An owner who knows a second hub adds it a moment later. Without it in the link, the other phone asks before using it.
+  const both = await expect(text(phone, '2 hubs')).toBeVisible({ timeout: 15_000 }).then(() => true, () => false);
   return `haydn://space/${id}?code=${code}&hub=${encodeURIComponent(HUB)}${both ? `&hub2=${encodeURIComponent(BACKUP)}` : ''}`;
 }
 
@@ -123,8 +124,14 @@ test('a hub that does not answer is named, and trying again finishes it', async 
 test('Alice sees that Bob is gone', async ({ phones: { alice } }) => {
   test.setTimeout(200_000);
   // Bob's own Space went with him.
-  await expect(text(alice, `“${his}” was deleted`)).toBeVisible({ timeout: 60_000 });
+  const notice = text(alice, `“${his}” was deleted`);
+  await expect.poll(async () => {
+    // His Spaces from earlier tests come up one after the other.
+    if (!(await notice.isVisible()) && await text(alice, /^“.*” was deleted$/).isVisible()) await text(alice, 'OK').tap();
+    return notice.isVisible();
+  }, { timeout: 60_000 }).toBe(true);
   await text(alice, 'OK').tap();
+  for (let i = 0; i < 3 && await text(alice, /^“.*” was deleted$/).isVisible(); i++) await text(alice, 'OK').tap();
   await openTab(alice, 'Spaces');
   await openChannel(alice, 'general');
   // Every Space has a channel with this name. Hers is only in the right one, once it has loaded.

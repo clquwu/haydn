@@ -140,5 +140,5 @@ test('a chat can be archived and started again with the same person', async ({ p
   // Everything is still there after a restart.
   adb(bob, 'shell', 'am', 'force-stop', APP);
   await bob.launchApp(APP);
-  await expect(text(bob, 'Hello again').first()).toBeVisible();
+  await expect(text(bob, /Hello again$/).first()).toBeVisible();
 });

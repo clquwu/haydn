@@ -159,6 +159,8 @@ class RingingCallTest {
         val declined = rings.after(CallOver("call", missed = false))
         assertEquals(emptyList<BetaMessage>() to null, declined.missed() to declined.ringing)
         assertEquals(listOf(notice), rings.after(CallOver("another call", missed = false)).missed())
+        val onLockScreen = rings.withRingingSettled("", CallOver("call", missed = true), turnedAway = { it.callIdHex == "call" }) { false }
+        assertEquals(emptyList<BetaMessage>() to null, onLockScreen.missed() to onLockScreen.ringing, "the caller gave up before the phone was unlocked")
     }
 }
 

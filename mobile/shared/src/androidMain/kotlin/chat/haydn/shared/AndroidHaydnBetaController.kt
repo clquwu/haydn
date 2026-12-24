@@ -1769,8 +1769,9 @@ class AndroidHaydnBetaController(
                 oldBindings.map { PendingHandleRemoval(handle = it.handle, originOperatorUrl = it.originOperatorUrl, requestedAtMs = nowMs) } +
                     oldPendingPubs.map { PendingHandleRemoval(handle = it.handle, originOperatorUrl = it.originOperatorUrl, requestedAtMs = nowMs) }
                 ).distinctBy { it.handle to it.originOperatorUrl }
+            // With the name, so that a server that is down now gets the username once it is back. By then it has lost the old one.
             val prePutTargets = app.relayUrls.map { op ->
-                PendingHandlePublication(handle = clean, originOperatorUrl = op, requestedAtMs = nowMs)
+                PendingHandlePublication(handle = clean, originOperatorUrl = op, requestedAtMs = nowMs, onboardingDisplayName = app.meName)
             }
             val preCommitBundle = syncHandleDiscoveryFields(
                 bundle.copy(

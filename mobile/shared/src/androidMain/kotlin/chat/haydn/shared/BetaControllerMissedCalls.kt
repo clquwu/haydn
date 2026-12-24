@@ -29,17 +29,25 @@ internal fun AndroidHaydnBetaController.ifRinging(call: RingingCall): RingingCal
 
 /** [next] with the missed call in its chat, once the call that rang is over. */
 internal fun AndroidHaydnBetaController.settled(next: PersistedBetaBundle): PersistedBetaBundle = synchronized(callSm) {
-    next.withRingingSettled(callSm.state.callIdHex, callOver) { it == foregroundThreadConversationId }
+    next.withRingingSettled(callSm.state.callIdHex, callOver, ::wasTurnedAway) { it == foregroundThreadConversationId }
+}
+
+/** The caller gave up before this phone was unlocked, so it read the call and its end at once and never declined it here. */
+private fun AndroidHaydnBetaController.wasTurnedAway(call: RingingCall): Boolean {
+    val caller = call.notice.senderAccount ?: bundle.conversationMeta.values.firstOrNull { it.groupIdHex == call.conversationId }?.peerAccountIdHex
+    return caller != null && isTurnedAway(caller, call.notice.createdAtMs)
 }
 
 /**
  * A call that rings is saved together with its offer, and answering it deletes it. So one that is still there when
  * nothing rings was missed, also if the app was ended or the phone was locked. Only one that was declined was not.
  */
-internal fun PersistedBetaBundle.withRingingSettled(current: String, over: CallOver?, isOpen: (String) -> Boolean): PersistedBetaBundle {
+internal fun PersistedBetaBundle.withRingingSettled(
+    current: String, over: CallOver?, turnedAway: (RingingCall) -> Boolean = { false }, isOpen: (String) -> Boolean,
+): PersistedBetaBundle {
     val call = ringing?.takeIf { it.callIdHex != current } ?: return this
     val settled = copy(ringing = null)
-    val declined = over != null && over.callIdHex == call.callIdHex && !over.missed
+    val declined = over != null && over.callIdHex == call.callIdHex && !over.missed || turnedAway(call)
     val chat = appState.conversations.firstOrNull { it.id == call.conversationId }
     return if (declined || chat == null || chat.messages.any { it.eventIdHex == call.notice.eventIdHex }) settled
     else settled.withIncomingMessage(call.conversationId, call.notice, isOpen(call.conversationId))

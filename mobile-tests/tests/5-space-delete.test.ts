@@ -2,7 +2,7 @@ import { spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { APP, expect, test, type Phone } from './support/phones';
-import { adb, fill, joinSpace, openActions, openChannel, openChat, openTab, send, servers, text } from './support/haydn';
+import { adb, fill, joinSpace, openActions, openChannel, openChat, openTab, send, servers, text, tapAdd } from './support/haydn';
 
 // Needs Alice and Bob from 1-chat.test.ts and the Space from 4-groups-spaces.test.ts. Makes Spaces of its own.
 const FIRST = 'http://10.0.2.2:8788';
@@ -46,7 +46,7 @@ async function confirm(phone: Phone, label: string, lastRow = false) {
 
 async function createSpace(phone: Phone, name: string, hub = FIRST) {
   await openTab(phone, 'Spaces');
-  await text(phone, 'Add').first().tap();
+  await tapAdd(phone);
   await text(phone, 'Create Space').first().tap();
   await fill(phone.screen.getByRole('textfield').first(), name);
   await fill(phone.screen.getByRole('textfield').last(), hub);

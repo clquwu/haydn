@@ -37,7 +37,7 @@ data class PendingHandlePublication(
     val handle: String,
     val originOperatorUrl: String,
     val requestedAtMs: Long = 0L,
-    // Only the name explicitly submitted at signup may be sent by a later automatic retry.
+    /** Set if the user chose this username for the server, at signup or later. Only then it is sent again. Servers never get this name. */
     val onboardingDisplayName: String? = null,
 ) {
     internal enum class Outcome { CONFIRMED, WAITING, ABSENT, TAKEN }

@@ -1,5 +1,5 @@
 import { expect, test } from './support/phones';
-import { fill, openChannel, openChat, openTab, send, servers, text } from './support/haydn';
+import { fill, openChannel, openChat, openTab, send, servers, text, tapAdd } from './support/haydn';
 
 // Needs the chat between Alice and Bob from 1-chat.test.ts.
 const HUB = process.env.HAYDN_HUB_URL ?? 'http://10.0.2.2:8788';
@@ -36,7 +36,7 @@ test('a group audio call connects', async ({ phones: { alice, bob } }) => {
 
 test('a Space can be created, joined and used', async ({ phones: { alice, bob } }) => {
   await openTab(alice, 'Spaces');
-  if (await text(alice, 'Add').isVisible()) await text(alice, 'Add').tap();
+  await tapAdd(alice);
   await text(alice, 'Create Space').first().tap();
   await fill(alice.screen.getByRole('textfield').first(), space);
   await fill(alice.screen.getByRole('textfield').last(), HUB);

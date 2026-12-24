@@ -1,7 +1,7 @@
 import { spawnSync } from 'node:child_process';
 import { join } from 'node:path';
 import { expect, test } from './support/phones';
-import { fill, joinSpace, openChannel, openTab, send, servers, text } from './support/haydn';
+import { fill, joinSpace, openChannel, openTab, send, servers, text, tapAdd } from './support/haydn';
 
 // Needs the Space from 4-groups-spaces.test.ts, to reach its hub settings.
 const hubs = ['http://10.0.2.2:8788', 'http://10.0.2.2:8789'];
@@ -29,7 +29,7 @@ test('a Space keeps working when its first hub goes down', async ({ phones: { al
     await alice.screen.pressButton('BACK');
     await new Promise((done) => setTimeout(done, 1_000));
   }
-  await text(alice, 'Add').tap();
+  await tapAdd(alice);
   await text(alice, 'Create Space').first().tap();
   await fill(alice.screen.getByRole('textfield').first(), space);
   await fill(alice.screen.getByRole('textfield').last(), hubs[0]);

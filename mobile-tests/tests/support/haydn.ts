@@ -136,6 +136,22 @@ export async function joinSpace(phone: Phone, name: string, link: string) {
   await expect(text(phone, '2 members')).toBeVisible();
 }
 
+/** Opens the sheet for a new Space. Without any Space its buttons are on the screen already. */
+export async function tapAdd(phone: Phone) {
+  const add = text(phone, 'Add').first();
+  await expect(add.or(text(phone, 'Create Space')).first()).toBeVisible({ timeout: 5_000 }).catch(() => {});
+  if (await text(phone, 'Create Space').first().isVisible()) return;
+  // Past the edge once there are more than four Spaces.
+  const [width, height] = /(\d+)x(\d+)\s*$/.exec(adb(phone, 'shell', 'wm size').trim())!.slice(1).map(Number);
+  const y = Math.round(height * 0.063);
+  for (let i = 0; i < 10 && !(await add.isVisible()); i++) {
+    // A long swipe over the end of the strip goes on to the channel.
+    adb(phone, 'shell', `input swipe ${Math.round(width * 0.85)} ${y} ${Math.round(width * 0.55)} ${y} 700`);
+    await new Promise((done) => setTimeout(done, 700));
+  }
+  await add.tap();
+}
+
 /** Opens a channel of the open Space, once its channel list has finished sliding away. */
 export async function openChannel(phone: Phone, name: string) {
   await phone.screen.keyboard.hide();
