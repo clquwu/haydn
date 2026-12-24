@@ -87,6 +87,14 @@ class AuthRequirementPolicyTest {
     }
 
     @Test
+    fun tooManyWrongFingersSayWhatToDo() {
+        val short = AuthRequirementPolicy.promptError(BiometricPrompt.ERROR_LOCKOUT).userMessage
+        val long = AuthRequirementPolicy.promptError(BiometricPrompt.ERROR_LOCKOUT_PERMANENT).userMessage
+        assertTrue(short, "30 seconds" in short)
+        assertTrue(long, "unlock it with your PIN" in long)
+    }
+
+    @Test
     fun returningToAnOrdinaryScreenClearsSecureFlagUnlessLocked() {
         val session = AuthSession()
         val locked = ready.copy(appLockEnabled = true)

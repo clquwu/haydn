@@ -182,6 +182,7 @@ Not in the first version, so none of this holds up the launch.
 - [x] A real phone with Android 17: account from an invite in about 6 seconds, messages, reactions, a restart, a voice note and calls. Built like a release: a debug build takes over a minute for the account where Android only interprets it
 - [ ] Phones of other makers (N)
 - [x] Large text, a small phone and a tablet both ways, set on an emulator
-- [ ] Older Android versions, foldables, TalkBack (N)
+- [x] A phone that is folded and unfolded (the screen changes on an emulator): unsent text, a video call, a voice note, a Space and an open sheet stay
+- [ ] Older Android versions, a real foldable phone, TalkBack (N)
 - [ ] 64-bit Intel Android (N; only arm64 is built)
 - [ ] iPhone: not started

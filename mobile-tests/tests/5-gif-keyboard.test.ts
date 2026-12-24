@@ -63,6 +63,8 @@ test('the GIF sheet is not half behind a keyboard that comes back while it opens
     await wait(1);
     // Closing that sheet brings the keyboard back.
     adb(alice, 'shell', 'input keyevent KEYCODE_BACK');
+    // On a busy phone the first one only closes the keyboard.
+    if (await alice.screen.getByLabel('Close sheet').isVisible()) adb(alice, 'shell', 'input keyevent KEYCODE_BACK');
     await wait(i * 0.15);
     await alice.screen.getByLabel('GIFs').tap();
     await wait(3);

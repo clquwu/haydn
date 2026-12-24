@@ -38,6 +38,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
 internal enum class GifTab { Favorites, Trending }
@@ -183,12 +184,13 @@ internal fun GifPickerSheet(
         // Half open, all the GIFs would be behind the keyboard.
         val typing = WindowInsets.isImeVisible
         LaunchedEffect(typing) {
-            // The sheet may still be opening, which goes to the half and ends this without an error of its own.
-            for (i in 1..10) {
-                if (!typing || sheet.currentValue == SheetValue.Expanded) break
+            // It comes to the half by itself while it opens, however long that takes on a busy phone.
+            while (typing) {
+                snapshotFlow { sheet.currentValue }.first { it == SheetValue.PartiallyExpanded }
                 try {
                     sheet.expand()
                 } catch (_: CancellationException) {
+                    // The opening or a finger was faster.
                     ensureActive()
                 }
                 delay(100)
