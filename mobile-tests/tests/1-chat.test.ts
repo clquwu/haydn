@@ -1,8 +1,10 @@
 import { APP, expect, test } from './support/phones';
-import { createAccount, openChat, inviteLink, send, setOffline, text } from './support/haydn';
+import { createAccount, openChat, inviteLink, send, startOver, setOffline, text } from './support/haydn';
 
 // One conversation from first launch onwards. Start from `scripts/two-phones.sh up` or `reset`.
 test.describe.configure({ mode: 'serial' });
+
+test.beforeAll(({ phones: { alice, bob } }) => startOver(alice, bob));
 
 test('Bob replies to an invite within two minutes', async ({ phones: { alice, bob } }) => {
   // Longer than the limit that it checks.

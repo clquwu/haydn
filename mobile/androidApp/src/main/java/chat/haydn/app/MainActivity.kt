@@ -1295,8 +1295,7 @@ private fun HaydnBetaApp(
         lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
             var consecutiveOfflinePolls = 0
             var enrollingPolls = 0
-            HaydnAlerts.clearUnread(context)
-            HaydnConnectionService.screens.whileInFront { while (isActive) {
+            HaydnConnectionService.screens.whileInFront { HaydnAlerts.clearUnread(context); while (isActive) {
                 val returns = NetworkWatch.returns.value
                 controller.syncNow()
                 val latest = controller.state.value

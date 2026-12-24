@@ -535,6 +535,8 @@ data class BetaSpace(
     val mainBackSinceMs: Long = 0L,
     /** Since when this phone uses other hubs than the main one. 0 if it does, or if nobody noted it. */
     val leftMainAtMs: Long = 0L,
+    /** The invite code this account joined with while the main hub was away, until that one knows the account too. */
+    val joinMainWith: String = "",
 ) {
     val id: String get() = manifest.spaceId
     /** All hubs in the Space's settings, the one everyone should use first. */
@@ -614,6 +616,10 @@ data class BetaSpace(
         fun BetaSpace.own() = messagesByChannel.values.flatten().filter { it.authorAccountHex == me }.mapTo(HashSet()) { it.eventId }
         return if (activeHubUrl == compared.activeHubUrl && compared.own().containsAll(own())) onHub(main) else this
     }
+
+    /** Right after joining on [hub]. The others don't know this account yet. */
+    internal fun joinedOn(hub: String): BetaSpace =
+        copy(joinMainWith = if (hubs.firstOrNull().let { it == null || it == hub }) "" else manifest.inviteCode)
 
     /** Each hub numbers messages itself, so after moving to another one the messages have to be loaded again. */
     internal fun onHub(hubUrl: String, nowMs: Long = PlatformCrypto.nowEpochMillis()): BetaSpace =

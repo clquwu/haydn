@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { APP, expect, test } from './support/phones';
-import { fill, openTab, text } from './support/haydn';
+import { adb, fill, openTab, text } from './support/haydn';
 
 // Needs an account on Bob's phone, an app built with `haydn.listKeys` (a.pub,b.pub,c.pub in HAYDN_LIST_KEYS), and a relay at
 // HAYDN_LIST_SERVER that serves the folder HAYDN_RELEASES. The list itself is made with release/list.sh from haydn-nodes.
@@ -45,6 +45,8 @@ test('servers from the signed list can be added with one tap', async ({ phones: 
 
   // The list is fetched in the background when the app starts, and shown the next time the settings open.
   await bob.terminateApp(APP);
+  // As if it never asked for a list: it asks once a day, and the app may have come with one.
+  adb(bob, 'shell', 'run-as', APP, 'rm', '-f', 'shared_prefs/haydn_server_list.xml');
   await bob.launchApp(APP);
   await openServers();
   await text(bob, 'Other servers').scrollIntoViewIfNeeded();

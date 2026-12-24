@@ -25,7 +25,7 @@ test('a Space keeps working when its first hub goes down', async ({ phones: { al
   await save.tap();
 
   // The sheet is scrolled down, so its close button is out of sight.
-  for (let i = 0; i < 3 && !(await text(alice, 'Add').isVisible()); i++) {
+  for (let i = 0; i < 3 && await alice.screen.getByLabel('Drag handle').isVisible(); i++) {
     await alice.screen.pressButton('BACK');
     await new Promise((done) => setTimeout(done, 1_000));
   }

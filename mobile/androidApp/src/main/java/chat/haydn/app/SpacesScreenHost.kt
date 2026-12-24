@@ -23,6 +23,8 @@ internal class SpaceSheetRequest(
     val linkId: Long? = null,
 )
 
+private val addsSpace = listOf(SpaceSheet.Add, SpaceSheet.Create, SpaceSheet.Join)
+
 @Composable
 internal fun SpacesScreenHost(
     appState: HaydnAppState,
@@ -52,7 +54,7 @@ internal fun SpacesScreenHost(
         shown.clear()
         shown += now
         // Adding or joining another Space can go on.
-        if (gone.isNotEmpty() && sheet?.page !in listOf(SpaceSheet.Add, SpaceSheet.Create, SpaceSheet.Join)) sheet = null
+        if (gone.isNotEmpty() && sheet?.page !in addsSpace) sheet = null
         val left = gone - appState.deletedSpaces.map { it.id }.toSet()
         if (left.isNotEmpty()) Toast.makeText(context, "You’re no longer in ${left.values.joinToString()}.", Toast.LENGTH_LONG).show()
     }
@@ -149,7 +151,8 @@ internal fun SpacesScreenHost(
         ),
     )
     SpaceNotices(appState, space, controller)
-    key(request, sid) {
+    // A Space that is added can become the open one before its sheet has closed. That must not end what the sheet is doing.
+    key(request, sid.takeUnless { request?.page in addsSpace }) {
         val action = rememberEditorAction()
         // Let an already confirmed operation finish before replacing its editor.
         LaunchedEffect(spaceInvite?.first, action.busy) {

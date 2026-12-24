@@ -32,7 +32,8 @@ test('sheets stay open while the phone is turned', async ({ phones: { alice } })
   const back = async () => { adb(alice, 'shell', 'input keyevent KEYCODE_BACK'); await wait(1); };
   await openTab(alice, 'Chats');
   await alice.screen.getByLabel('New chat').tap();
-  await stays(alice, text(alice, 'Create one-time invite'));
+  // An invite from an earlier test may still be open.
+  await stays(alice, text(alice, 'Create one-time invite').or(text(alice, 'Copy link')).first());
   await text(alice, 'New group').first().tap();
   await fill(alice.screen.getByRole('textfield').first(), `Turned ${tag}`);
   await alice.screen.keyboard.hide();

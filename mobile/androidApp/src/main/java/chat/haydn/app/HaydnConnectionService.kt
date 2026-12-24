@@ -265,12 +265,11 @@ class HaydnConnectionService : Service() {
         val startedAtMs = SystemClock.elapsedRealtime()
         val hurried = QuickAnswers()
         while (true) {
-            if (appInFront.value) {
+            val wasOpen = appInFront.value
+            if (wasOpen) {
                 appInFront.first { !it }
                 // Chats that were made meanwhile. The phone may be locked by now, and this only reads memory.
                 channels = controller.wakeChannels()
-                watch.clear()
-                alertedWhileLocked = false
             }
             // The open app syncs too, and what it read was seen there.
             val read = controller.readUpTo
@@ -278,6 +277,12 @@ class HaydnConnectionService : Service() {
             val lockChange = lockChanges.value
             val returns = NetworkWatch.returns.value
             val locked = keyguard.isDeviceLocked
+            // After a short look at the app, the message it was unlocked for is still no news. What the locked phone knew
+            // is only good for the first check after that.
+            if (wasOpen && (locked || !alertedWhileLocked)) {
+                watch.clear()
+                alertedWhileLocked = false
+            }
             deviceLocked.value = locked
             nothingToCheck.value = locked && channels.isEmpty()
             fun interruptions(phase: CallPhase) = merge(
@@ -377,10 +382,10 @@ class HaydnConnectionService : Service() {
         return true
     }
 
-    /** Whether the locked phone already alerted about all that is on the servers. If one doesn't answer, nobody knows. */
+    /** Whether the locked phone already alerted about all that is on the servers. If none answers, nobody knows. */
     private suspend fun nothingSince(controller: AndroidHaydnBetaController, channels: WakeChannels, readUpTo: (String) -> Long): Boolean {
         val askedAtMs = SystemClock.elapsedRealtime()
-        return watch.nothingSince(channels.values.flatten(), askAll(controller, channels), readUpTo, askedAtMs, SystemClock.elapsedRealtime())
+        return watch.nothingSince(askAll(controller, channels), readUpTo, askedAtMs, SystemClock.elapsedRealtime())
     }
 
     /** At once, so that a server that is down doesn't hold up hearing that a call is over. */
@@ -606,7 +611,10 @@ internal object HaydnAlerts {
         context.getSystemService(NotificationManager::class.java)?.cancel(MESSAGE_NOTIFICATION)
     }
 
+    /** True if the user knows now, also because the app is on the screen. */
     fun post(context: Context): Boolean {
+        val appInFront = HaydnConnectionService.appInFront
+        if (appInFront.value) return true
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && ContextCompat.checkSelfPermission(
                 context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) return false
         val manager = context.getSystemService(NotificationManager::class.java) ?: return false
@@ -622,6 +630,8 @@ internal object HaydnAlerts {
             .setContentIntent(openApp(context))
             .setAutoCancel(true)
             .build())
+        // It was opened just now, and has cleared the alerts already.
+        if (appInFront.value) clearUnread(context)
         return true
     }
 }

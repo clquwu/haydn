@@ -496,6 +496,8 @@ data class SmallGroupMeta(
     val answered: Boolean? = null,
     /** The vault this group is for, see [SpaceVaultBindingPolicy.vaultId]. Empty for other groups and those from older apps. */
     val vault: String = "",
+    /** Members whose phone was replaced since. Their new one doesn't have this group, so it would drop every message for it. */
+    val lostMembers: Set<String> = emptySet(),
 )
 
 @Serializable

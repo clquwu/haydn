@@ -271,14 +271,13 @@ internal suspend fun AndroidHaydnBetaController.refreshPeerStatementsStrict(peer
         } else {
             bundle.appState.conversations
         }
-        commitBundle(
-            bundle.copy(
-                peerStatementsJson = bundle.peerStatementsJson + (peerAccount to prev),
-                conversationMeta = updatedMetaMap,
-                outboxDrafts = updatedOutbox,
-                appState = bundle.appState.copy(conversations = updatedConvos),
-            ),
+        val next = bundle.copy(
+            peerStatementsJson = bundle.peerStatementsJson + (peerAccount to prev),
+            conversationMeta = updatedMetaMap,
+            outboxDrafts = updatedOutbox,
+            appState = bundle.appState.copy(conversations = updatedConvos),
         )
+        commitBundle(if (fencedIds.isEmpty()) next else next.withoutLostPhone(peerAccount))
     }
 }
 

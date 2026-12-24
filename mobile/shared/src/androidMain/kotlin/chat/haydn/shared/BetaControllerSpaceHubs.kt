@@ -171,13 +171,16 @@ private suspend fun AndroidHaydnBetaController.keepInStep(spaceId: String, listi
     if (away) {
         val back = listings.of(first).getOrNull()
         if (back?.any { it.spaceId == space.id } != true) {
-            val deleted = back != null && runCatching { spaceClient().hasSpace(first, me, space.id) }.saysDeleted()
-            if (deleted) {
+            val there = if (back == null) null else runCatching { spaceClient().hasSpace(first, me, space.id) }
+            if (there?.saysDeleted() == true) {
                 serializedTx { commitBundle(bundle.copy(appState = bundle.appState.withoutDeletedSpace(space.id))) }
                 spaceHubUpkeep.nextCleanUpAtMs.set(0)
+            } else if (space.joinMainWith.isNotEmpty() && there?.getOrNull() == true) {
+                joinOnMain(space, first)
             }
             return
         }
+        if (space.joinMainWith.isNotEmpty()) serializedTx { changeSpaceLocked(space.id) { it.copy(joinMainWith = "") } }
         val now = System.currentTimeMillis()
         if (space.mainBackSinceMs != 0L && spaceHubUpkeep.copies[space.id]?.isDue(space.copyVersion, now) == false) return
         // What was sent meanwhile goes first, so nobody comes back to a gap.
@@ -204,6 +207,18 @@ private suspend fun AndroidHaydnBetaController.keepInStep(spaceId: String, listi
     if (spaceHubUpkeep.copies[space.id]?.isDue(version, now) == false) return
     val complete = copyBetweenHubs(space, first) == space.hubs.size - 1
     spaceHubUpkeep.copies[space.id] = SpaceCopy(version, now, complete)
+}
+
+/** Otherwise nobody there sees what this account writes until an admin's phone has copied its membership. */
+private suspend fun AndroidHaydnBetaController.joinOnMain(space: BetaSpace, main: String) {
+    try {
+        spaceClient().joinSpace(listOf(main), state.value.meAccountIdHex, space.id, space.joinMainWith, state.value.nameInSpaces) {}
+    } catch (e: SpaceHttpStatusException) {
+        // The code was changed, or an admin doesn't want this account there.
+        if (e.statusCode !in 400..499 || e.statusCode in setOf(401, 408, 429)) return
+    }
+    // Only once. Whoever is taken out of the Space later must not come back by itself.
+    serializedTx { changeSpaceLocked(space.id) { it.copy(joinMainWith = "") } }
 }
 
 /** Where nobody noted when an outage began, only channels with a message in this time are looked at. */

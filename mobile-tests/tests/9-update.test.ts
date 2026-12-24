@@ -44,6 +44,13 @@ test.beforeEach(({ phones: { bob } }) => {
   putBack(JSON.parse(Buffer.from(JSON.parse(readFileSync(file('latest.json'), 'utf8')).release, 'base64').toString()).file);
 });
 
+test('a normal build shows no linked devices', async ({ phones: { bob } }) => {
+  await openTab(bob, 'You');
+  await expect(text(bob, 'My card')).toBeVisible();
+  for (let i = 0; i < 6; i++) { await expect(text(bob, /^Linked devices/)).not.toBeVisible(); await bob.screen.swipe('up'); }
+  await expect(text(bob, 'App updates')).toBeVisible();
+});
+
 test('a release that somebody else made is ignored', async ({ phones: { bob } }) => {
   test.setTimeout(90_000);
   const real = JSON.parse(readFileSync(file('latest.json'), 'utf8'));

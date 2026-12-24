@@ -22,6 +22,7 @@ object HaydnErrorCopy {
 
     internal const val ACCOUNT_DELETED = "This account was deleted. It can’t be restored."
     const val CONTACT_DELETED = "This person deleted their account."
+    const val GROUP_OWNER_LOST = "Group owner is no longer active. Haydn never silently recreates groups. Start a new group if needed."
 
     fun account(error: Throwable, restoring: Boolean): String = when (val message = error.message) {
         SERVER_ADDRESS, SETUP_PENDING, ACCOUNT_UNAVAILABLE, ACCOUNT_NOT_ON_SERVERS, ACCOUNT_NOT_FOUND_YET, RESTORED_ELSEWHERE, DEVICE_REMOVED,

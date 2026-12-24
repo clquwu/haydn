@@ -26,7 +26,7 @@ async function accept(alice: Phone, guest: Phone, name: string) {
   await text(guest, 'Cancel').tap();
   await expect(text(guest, 'Use another server?')).toHaveCount(0);
   await new Promise((done) => setTimeout(done, 20_000));
-  await expect(text(alice, /^Requests/)).toHaveCount(0);
+  await expect(text(alice, /^Requests \(/)).toHaveCount(0);
 
   await request.tap();
   await expect(text(guest, 'Use another server?')).toBeVisible();

@@ -11,6 +11,7 @@ import chat.haydn.shared.BetaTrustStatus
 import chat.haydn.shared.CallPhase
 import chat.haydn.shared.ChatInput
 import chat.haydn.shared.HaydnAppState
+import chat.haydn.shared.HaydnErrorCopy
 import chat.haydn.shared.ParsedSpaceInvite
 import chat.haydn.shared.VOICE_ROOM_FULL
 import kotlinx.coroutines.CompletableDeferred
@@ -63,6 +64,9 @@ class GroupAndCallTest {
         assertEquals("2 members", fixture.chatStatus)
         assertEquals(group.memberNames, fixture.groupMemberNames)
         assertEquals("Archived · Read only", fixture.copy(isReadOnlyArchive = true).chatStatus)
+        val lost = group.copy(isReadOnlyArchive = true, archiveDividerNote = HaydnErrorCopy.GROUP_OWNER_LOST)
+        val shown = HaydnFixtureMapper.toFixture(selected.copy(conversations = selected.conversations.map { if (it.id == lost.id) lost else it }))
+        assertEquals(HaydnErrorCopy.GROUP_OWNER_LOST, shown.chatStatus)
         assertNull(HaydnFixtureMapper.toFixture(state).groupMemberNames)
     }
 

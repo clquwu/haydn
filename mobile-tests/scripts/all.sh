@@ -6,7 +6,9 @@
 set -uo pipefail
 cd "$(dirname "$0")/.."
 failed=0
-for round in "1- 2-" 3- 6- 4- 5- 7- 9-two-hubs 8- lost-servers "9-asked 9-other 9-second 9-forwarding 9-two-relays"; do
+for round in 0- "1- 2-" 3- 6- 4- 5- "9-two-hubs 9-three-hubs" 7-account 8-backup lost-servers \
+    "1- 4-groups 7-forget" "1- 4-groups 7-handed 7-restore" 7-username "1- 8-delete" \
+    "9-asked 9-other 9-second 9-forwarding 9-two-relays 9-locked 9-server-down"; do
     # shellcheck disable=SC2086
     npx mobilewright test --max-failures=0 $round || failed=1
 done

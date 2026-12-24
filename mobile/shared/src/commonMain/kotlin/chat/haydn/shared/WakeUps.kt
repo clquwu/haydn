@@ -158,9 +158,12 @@ class WakeWatch(private val ringMs: Long) {
         return WakeSignal(message, ringing.isNotEmpty())
     }
 
-    /** Whether nothing came to [channels] since the last alert. False if there is no answer about one of them. */
-    fun nothingSince(channels: Collection<String>, answers: List<WakeAnswer>, readUpTo: (String) -> Long, askedAtMs: Long, nowMs: Long): Boolean =
-        answers.flatMapTo(HashSet()) { it.channels }.containsAll(channels) &&
+    /**
+     * Whether nothing came since the last alert, as far as the servers that answer know. From one that is down, the phone
+     * can't have got anything new either. False without any answer.
+     */
+    fun nothingSince(answers: List<WakeAnswer>, readUpTo: (String) -> Long, askedAtMs: Long, nowMs: Long): Boolean =
+        answers.isNotEmpty() &&
             take(answers, readUpTo, askedAtMs, nowMs).let { !it.message && !it.ringing }
 
     companion object {

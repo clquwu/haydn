@@ -46,8 +46,15 @@ export async function restoreFrom(phone: Phone, name: string, words: string, rel
     await text(phone, 'Remove all other devices').tap();
     await expect(text(phone, /^Your contacts keep writing to your old phone/)).toBeVisible();
   }
-  await text(phone, 'Advanced network settings').scrollIntoViewIfNeeded();
-  await text(phone, 'Advanced network settings').tap();
+  // Until the section has opened, the last field is the one with the words. A tap right after scrolling can get lost.
+  await expect.poll(async () => {
+    const opened = () => text(phone, 'Server addresses (comma-separated)').count();
+    if (await opened()) return true;
+    await text(phone, 'Advanced network settings').scrollIntoViewIfNeeded();
+    await text(phone, 'Advanced network settings').tap();
+    for (let i = 0; i < 6 && !(await opened()); i++) await new Promise((next) => setTimeout(next, 500));
+    return await opened() > 0;
+  }, { timeout: 30_000 }).toBe(true);
   await phone.screen.getByRole('textfield').last().scrollIntoViewIfNeeded();
   await fill(phone.screen.getByRole('textfield').last(), relays);
   await phone.screen.keyboard.hide();

@@ -144,12 +144,18 @@ export async function tapAdd(phone: Phone) {
   // Past the edge once there are more than four Spaces.
   const [width, height] = /(\d+)x(\d+)\s*$/.exec(adb(phone, 'shell', 'wm size').trim())!.slice(1).map(Number);
   const y = Math.round(height * 0.063);
-  for (let i = 0; i < 10 && !(await add.isVisible()); i++) {
+  for (let i = 0; i < 10; i++) {
+    // Half of it can be on the screen, where a tap in its middle goes beside it.
+    if (await add.isVisible()) {
+      await add.tap();
+      await new Promise((done) => setTimeout(done, 1_000));
+      if (await text(phone, 'Create Space').first().isVisible()) return;
+    }
     // A long swipe over the end of the strip goes on to the channel.
     adb(phone, 'shell', `input swipe ${Math.round(width * 0.85)} ${y} ${Math.round(width * 0.55)} ${y} 700`);
     await new Promise((done) => setTimeout(done, 700));
   }
-  await add.tap();
+  throw new Error('The button that adds a Space was not found');
 }
 
 /** Opens a channel of the open Space, once its channel list has finished sliding away. */

@@ -67,7 +67,7 @@ test('a vault goes on when Haydn is closed while it is being made', async ({ pho
 });
 
 test('a link still works when its first server is down', async ({ phones: { alice, bob } }) => {
-  test.setTimeout(240_000);
+  test.setTimeout(420_000);
   await openTab(alice, 'Spaces');
   await alice.screen.getByLabel('Space info and members').first().tap();
   await tap(alice, 'Hub settings');
@@ -82,9 +82,10 @@ test('a link still works when its first server is down', async ({ phones: { alic
   adb(alice, 'shell', 'input keyevent KEYCODE_BACK');
   await wait(60);
 
-  // Haydn asks as soon as he looks at the Space.
+  // Haydn asks as soon as he looks at the Space, unless another Space of his is on that server already.
   await openTab(bob, 'Spaces');
-  await text(bob, 'Use it').tap({ timeout: 60_000 });
+  await text(bob, 'Use it').tap({ timeout: 40_000 }).catch(() => {});
+  await expect(text(bob, '2 hubs')).toBeVisible();
   // Bob leaves, so that he has to join through the link again.
   await bob.screen.getByLabel('Space info and members').first().tap();
   await tap(bob, 'Leave Space');
@@ -100,12 +101,21 @@ test('a link still works when its first server is down', async ({ phones: { alic
     await expect(text(bob, name).first()).toBeVisible({ timeout: 60_000 });
     await openChannel(bob, 'general');
     await send(bob, `Through the second ${tag}`);
+    // Without the owner's phone, only Bob's can bring this to the first server.
+    adb(alice, 'shell', 'am', 'force-stop', APP);
   } finally {
     servers('resume', 'space');
   }
-  await openTab(alice, 'Spaces');
-  await openChannel(alice, 'general');
-  await expect(text(alice, `Through the second ${tag}`)).toHaveCount(1, { timeout: 90_000 });
+  await wait(60);
+  servers('pause', 'space2');
+  try {
+    await alice.launchApp(APP);
+    await openTab(alice, 'Spaces');
+    await openChannel(alice, 'general');
+    await expect(text(alice, `Through the second ${tag}`)).toHaveCount(1, { timeout: 60_000 });
+  } finally {
+    servers('resume', 'space2');
+  }
 });
 
 test('a message goes out at once while Haydn waits for a silent Space server', async ({ phones: { alice, bob } }) => {

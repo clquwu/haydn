@@ -147,9 +147,10 @@ class WakeUpsTest {
     fun whatTheLockedPhoneAlertedIsKnownWhenItIsUnlocked() {
         val first = WakeTimes(message = 100_800)
         take(1_000, answer("s", "a", 101_000, first), answer("s", "b", 101_000))
-        fun known(nowMs: Long, vararg answers: WakeAnswer) = watch.nothingSince(listOf("a", "b"), answers.toList(), { 0 }, nowMs, nowMs)
+        fun known(nowMs: Long, vararg answers: WakeAnswer) = watch.nothingSince(answers.toList(), { 0 }, nowMs, nowMs)
         assertTrue(known(2_000, answer("s", "a", 102_000, first), answer("s", "b", 102_000)))
-        assertFalse(known(3_000, answer("s", "a", 103_000, first)), "nobody knows about b")
+        assertTrue(known(3_000, answer("s", "a", 103_000, first)), "the server of b is down, so nothing came from there")
+        assertFalse(known(3_500), "nobody answers")
         assertFalse(known(4_000, answer("s", "a", 104_000, first), answer("s", "b", 104_000, WakeTimes(message = 103_500))))
     }
 

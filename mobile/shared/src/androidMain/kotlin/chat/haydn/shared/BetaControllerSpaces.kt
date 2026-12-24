@@ -190,7 +190,7 @@ private suspend fun AndroidHaydnBetaController.askToJoin(
 
 private fun AndroidHaydnBetaController.saveJoinedLocked(joined: JoinedSpace): BetaSpace {
     val app = bundle.appState
-    val space = joined.space(app.spaces.firstOrNull { it.id == joined.manifest.spaceId })
+    val space = joined.space(app.spaces.firstOrNull { it.id == joined.manifest.spaceId }).joinedOn(joined.hub)
     val spaces = app.spaces.filterNot { it.id == space.id } + space
     commitBundle(
         bundle.copy(

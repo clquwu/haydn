@@ -87,19 +87,13 @@ test('after "Device changed", a new chat replaces the old one', async ({ phones:
   await expect(text(alice, `Same person ${tag}`)).toBeVisible();
 });
 
-test('nothing written in a group whose owner lost the phone gets lost unseen', async ({ phones: { alice, bob } }) => {
+test('a group whose owner lost the phone can only be read, and says why', async ({ phones: { alice, bob } }) => {
   test.setTimeout(150_000);
   await openTab(alice, 'Chats');
   await text(alice, group).first().tap();
   await expect(text(alice, `From the owner ${tag}`)).toBeVisible();
   await alice.screen.keyboard.hide();
-  // Either the group can only be read, or what is written there reaches the owner's new phone.
-  if (!(await alice.screen.getByLabel('Attach photo or file').isVisible())) return;
-  await fill(alice.screen.getByRole('textfield').last(), `To the owner ${tag}`);
-  await alice.screen.getByLabel('Send message').tap();
-  await new Promise((done) => setTimeout(done, 20_000));
-  if (!(await alice.screen.getByLabel('Attach photo or file').isVisible())) return;
-  await openTab(bob, 'Chats');
-  await text(bob, group).first().tap();
-  await expect(text(bob, `To the owner ${tag}`)).toBeVisible();
+  // The owner's new phone doesn't have the group, so nobody could answer.
+  await expect(text(alice, /^Group owner is no longer active/)).toBeVisible();
+  await expect(alice.screen.getByLabel('Attach photo or file')).not.toBeVisible();
 });

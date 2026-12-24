@@ -96,6 +96,35 @@ class GroupDeliveryTest {
     }
 
     @Test
+    fun aNewChatDoesNotHideThatSomebodyLostThePhoneWithTheGroup() {
+        fun meta(id: String, fenced: Boolean) = ConversationCryptoMeta(
+            groupIdHex = id, isOwner = true, ownerContactHex = "", ownerPublicKeyHex = "", peerAccountIdHex = "ada", enrollmentComplete = true, egressFenced = fenced,
+        )
+        fun event(group: String) = WaitingGroupEvent(group, "event-$group", "00", null)
+        fun bundle(fenced: Boolean) = PersistedBetaBundle(
+            appState = HaydnAppState(
+                conversations = listOf(BetaConversation("dm", "dm", "Ada", "ada")) +
+                    listOf("hers", "mine", "other").map { BetaConversation(it, it, it, "", isGroup = true) },
+            ),
+            conversationMeta = mapOf("dm" to meta("dm", fenced)),
+            smallGroups = mapOf(
+                "hers" to SmallGroupMeta("hers", "Hers", "ada", listOf("ada", "me")),
+                "mine" to SmallGroupMeta("mine", "Mine", "me", listOf("me", "ada", "bob")),
+                "other" to SmallGroupMeta("other", "Other", "me", listOf("me", "bob")),
+            ),
+            waitingGroupEvents = mapOf("ada" to listOf(event("mine")), "bob" to listOf(event("mine"))),
+        )
+        val before = bundle(fenced = false)
+        assertEquals(before, before.withoutLostPhone("ada"))
+
+        val after = bundle(fenced = true).withoutLostPhone("ada")
+        assertEquals(listOf("hers"), after.smallGroups.filterValues { it.ownerLostReadOnly }.keys.toList())
+        assertEquals(listOf("hers"), after.appState.conversations.filter { it.isReadOnlyArchive }.map { it.id })
+        assertEquals(mapOf("hers" to setOf("ada"), "mine" to setOf("ada"), "other" to emptySet()), after.smallGroups.mapValues { it.value.lostMembers })
+        assertEquals(setOf("bob"), after.waitingGroupEvents.keys)
+    }
+
+    @Test
     fun aGroupThatWasInterruptedAtTheStartIsFinished() {
         fun early(group: String) = EarlyGroupEvent(group, "ada", "Ada", "00", createdAtMs = 1)
         val cut = bundle(BetaDeliveryStatus.SENDING).copy(earlyGroupEvents = listOf(early("g"), early("g"), early("not here yet")))

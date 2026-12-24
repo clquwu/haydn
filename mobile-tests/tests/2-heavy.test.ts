@@ -63,6 +63,8 @@ test('a large file is saved whole while the phone is turned', async ({ phones: {
   await openActions(bob, name);
   await bob.screen.getByLabel('Save file').tap();
   await text(bob, /^save$/i).tap();
+  // Android's own picker makes an empty file and forgets to answer when it is turned right now.
+  await expect(text(bob, /^save$/i)).not.toBeVisible();
   adb(bob, 'shell', 'settings put system accelerometer_rotation 0');
   try {
     for (const turned of [1, 0, 1, 0]) { adb(bob, 'shell', `settings put system user_rotation ${turned}`); await wait(1); }

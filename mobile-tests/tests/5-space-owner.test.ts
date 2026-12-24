@@ -114,6 +114,10 @@ test('a Space can be handed to another owner and back', async ({ phones: { alice
   await openChannel(alice, 'general');
   await openInfo(alice, 'Members');
   await tap(alice, 'Bob');
+  // Below the roles, of which there can be many.
+  for (let i = 0; i < 4 && !(await text(alice, 'Transfer ownership').first().isVisible()); i++) await alice.screen.swipe('up');
   await expect(text(alice, 'Transfer ownership').first()).toBeVisible();
-  await closeSheet(alice);
+  // Its close button is out of sight now.
+  adb(alice, 'shell', 'input keyevent KEYCODE_BACK');
+  await expect(alice.screen.getByLabel('Drag handle')).not.toBeVisible();
 });

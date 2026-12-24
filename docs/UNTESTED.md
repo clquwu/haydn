@@ -27,13 +27,16 @@ Already covered on two phones: setup, invites, text, reply, reaction, offline se
 - [ ] GIFs from the keyboard (S for media)
 - [x] A JPEG with a name that ends in `.gif` arrives as a photo
 - [x] Open a chat, leave the app and let Android end it, come back: that chat or the inbox, never another chat
-- [ ] Open an invite, change the hello and turn the phone: both are still there. After the app locks, only the invite is (U)
-- [ ] The light setting on every screen and sheet, with wallpaper colors, and changing between light and dark during a call (S)
+- [x] Open an invite, change the hello and turn the phone: both are still there. After the app locks, only the invite is (U)
+- [x] The light setting on the main screens: chats, a chat, attaching, a Space and its channels, a video call
+- [x] Changing between light and dark during a video call
+- [ ] The light setting on the protected screens (no pictures possible on an emulator), and with wallpaper colors (S)
 - [x] Turning the phone during account setup with an invite: what was typed stays, the account appears once and one request arrives
 - [x] Turning the phone in a voice channel and in the sheets: nothing closes
-- [ ] Turning the phone in a video call: the call goes on and the picture is upright (N)
-- [ ] Turning the phone while a GIF is being sent: it is sent once. Scrolling past the first GIFs with a real provider key (N)
-- [ ] Turning the phone while the photo or file picker is open: the chosen file is offered in the same chat, also after unlocking Haydn (N)
+- [x] Turning the phone in a video call: the call goes on and the picture is upright (N)
+- [x] Turning the phone while a GIF from the phone is being sent: it is sent once
+- [ ] Scrolling past the first GIFs with a real provider key (N)
+- [x] Turning the phone while the file picker is open: the chosen file is offered in the same chat
 - [x] Several GIFs of 4000 × 4000 pixels in one chat: they stand still, and the app stays open (N)
 - [x] Changing the phone's time zone while a chat is open: its times follow within a minute
 - [x] A photo over 7 MB
@@ -44,49 +47,52 @@ Already covered on two phones: setup, invites, text, reply, reaction, offline se
 - [x] Changing between Wi-Fi and mobile data
 - [x] A disappearing timer reaching a phone that was offline past the deadline
 - [x] A chat left open without a connection past a message's deadline: the message goes from the screen
-- [ ] Many long messages waiting for somebody who then restores on a new phone: messages to others still go out (U)
+- [x] Many long messages waiting for somebody who then restores on a new phone: messages to others still go out (U)
 - [x] Saving a file over an existing one while Haydn is closed: the existing file stays (U)
 
 ## App: calls
 - [x] Mute, speaker, and a short loss of network during a call
 - [x] Camera off and on, switch camera
-- [ ] The new call screens at 200% font size, and with a group call of many people (N)
+- [x] The call screens at 200% font size, on a small phone and on a tablet
+- [ ] The call screens with a group call of many people (N)
 - [x] An incoming call while the app is closed or the phone is locked
 - [x] Decline and no answer
 - [x] Busy, and losing the network mid-call
 - [x] Group call with three people, and one of them leaving
 - [ ] Group call with four to eight people (N)
-- [ ] Declining on the lock screen while somebody else calls right after, and turning the phone while an invite link or an answered call waits (U)
+- [x] Declining on the lock screen while somebody else calls right after: the second call still rings and connects
+- [x] Turning the phone while an answered call waits for the unlock (U)
 - [x] A third person calling during a call on a locked phone: no second ringtone, the button still hangs up the first call, and the third rings once it is over (U)
 - [x] Video call where one side turns the camera off and on, then both
 - [x] Hanging up while the server doesn't answer, then calling again at once
 - [x] A voice note that is being listened to before sending stops when the app goes to the background
-- [ ] Turning the phone while recording, reviewing or sending a voice note: it stays, and is sent once (N)
+- [x] Turning the phone while recording, reviewing or sending a voice note: it stays, and is sent once (N)
 - [x] Record a voice note, then start a call or answer one, unlocked and from the lock screen: the note waits for review and the call has sound (U for the note)
-- [ ] Speaking in a voice channel of a Space while the app is closed and the phone locked, with “Stay connected” on and off (U)
+- [x] Speaking in a voice channel of a Space with Haydn in the background and the phone locked, with “Stay connected” on and off
 - [ ] Real microphones and cameras, Bluetooth and wired headsets (N)
 
 ## App: groups of 3 to 8
 - [x] Three members who never met: everyone can read and write
 - [x] Three members reacting and sharing files, and a member who was away while the others went on
-- [ ] The owner's phone is lost: the group must become read only (U)
+- [x] The owner's phone is lost: the group becomes read only, and says why
 
 ## App: account and safety
 - [x] Backup file: export and import with a password
 - [ ] Backup file with a passkey (U)
 - [x] Message backup on, off, and "erase from server"
-- [ ] Screen lock on open, with the fingerprint and with the PIN, the 30 second rule, and the second passkey step (U)
+- [x] Screen lock on open, with the fingerprint and with the PIN, a wrong finger, and the 30 second rule
+- [ ] The second passkey step of the screen lock (U)
 - [ ] With the passkey and the app lock on, add a fingerprint to the phone: Haydn says why it stays locked, and the 24 words turn the passkey off
 - [x] Restore an account with a username, then another person sends a request to that username
 - [x] With the app lock on, choose a file for longer than 30 seconds: it is not sent (the test can’t see the short message that says so)
 - [x] Turn the phone while “Save file” downloads and writes a large file: one whole file is saved (N)
-- [ ] Get a message on a locked phone, unlock it without opening Haydn: no second alert. The next message alerts again (U)
+- [x] Get a message on a locked phone, unlock it without opening Haydn: no second alert. The next message alerts again (U)
 - [ ] Two phones on one account with a username: neither signs it again all the time (N)
 - [x] Unsent text stays while switching chats and channels and turning the phone, and is gone after the app lock (U)
 - [x] A restore that is cut off (app killed) while one of two servers is down (U)
 - [x] One account on two phones that take turns adding contacts: a third phone then restores the contacts of both (U)
 - [x] A restore with one of two servers off, then a second restore with both on: no contact is missing (U)
-- [ ] One account on two phones and two servers: each phone writes while it reaches only one of them. After a restore and a backup with both, all messages come back from either server, and hidden ones don't (U)
+- [x] One account on two phones and two servers: each phone writes while it reaches only one of them. After a restore and a backup with both, all messages come back from either server, and hidden ones don't (U)
 - [x] Restore an account that has a username: it appears again and is renewed (N)
 - [x] Change the username while one of two servers is down, then bring it back: the new name stays (U)
 - [x] Paste an invite and a greeting into the new account form, then restore instead: no request goes out. An invite opened from a link comes up after the restore (N)
@@ -101,12 +107,13 @@ Already covered on two phones: setup, invites, text, reply, reaction, offline se
 - [x] Nothing goes around a proxy that is down
 - [x] A SOCKS5 proxy that works: messages and files go through it, and nothing around it (a local one, not Tor)
 - [x] Two servers, and one of them going down
-- [ ] A normal build shows no **Linked devices** in the settings (U)
-- [ ] All servers of a phone gone: **App updates** offers to ask the spare server directly (U)
-- [ ] A Space link whose first server is down: the app asks the two others in the link (U)
-- [ ] A new two-phone check that a locked phone gets messages at once, and uses little mobile data and battery overnight (N)
+- [x] A normal build shows no **Linked devices** in the settings (U)
+- [ ] All servers of a phone gone: **App updates** offers to ask the spare server directly (U). Needs real HTTPS servers: with local addresses the app always asks directly
+- [x] A Space link whose first server is down: the app asks the two others in the link (U)
+- [x] A locked phone in deep sleep gets a message and a call at once
+- [ ] A locked phone uses little mobile data and battery overnight (N)
 - [x] A chat on two servers: each of them going down and coming back, and turning it off and on
-- [ ] A locked phone hearing about a message while the chat's first server is down (N)
+- [x] A locked phone hearing about a message while the chat's first server is down (N)
 - [x] A server restored from a backup, with the phones going on
 - [ ] The same with an account that linked and removed a browser since that backup, and no other server (U)
 - [x] Everything through a forwarding server that can't read the requests, without ever going around it
@@ -125,17 +132,18 @@ Already covered on two phones: setup, invites, text, reply, reaction, offline se
 - [x] The app closed while a private vault is being made: there is one group, and the channel uses it (N)
 - [x] A voice channel that somebody joins after more than ten minutes, through the relay only (U)
 - [ ] Removing a hub while the Space's main hub has a damaged channel, with real servers (U)
-- [ ] Two hubs of a Space failing in a row: what you wrote on the second and third is there once the first is back (U)
-- [ ] Sending a message while a full sync waits for a slow server: it goes out at once (N)
+- [x] Two hubs of a Space failing in a row: what you wrote on the second and third is there once the first is back (U)
+- [x] Sending a message while a full sync waits for a slow server: it goes out at once (N)
 - [x] A restored Space whose server is gone: "Try again" and "Remove from this phone" under **Add** (U)
+- [x] A chat of 800 messages: read back to the first one, searched, and all there after a restore
 - [ ] A long chat with a gap in its older messages: the second "Load older messages" button fills it (U)
-- [ ] A copied post without its author's signature says "Not signed by the author" (U, S)
+- [x] A copied post without its author's signature says "Not signed by the author"
 
 ## Linked browser
 Not in the first version, so none of this holds up the launch.
 - [ ] Firefox and Safari, and a browser on another computer over HTTPS (N; tested in Chromium on the same computer)
 - [x] Two tabs, and unlinking from the browser
-- [ ] Two linked browsers at once (N)
+- [x] Two linked browsers at once (N)
 - [ ] The phone in the background or asleep: the browser stops updating by design (N)
 
 ## Relay (`haydn-relay`)
@@ -146,7 +154,8 @@ Not in the first version, so none of this holds up the launch.
 - [ ] GIF search with a real provider key (N)
 
 ## Space hub (`haydn-space-node`)
-- [ ] Search in a Space with many channels and hundreds of thousands of messages (S for 5,000 messages in one channel)
+- [x] Search among 400,000 messages of one channel: 2 to 29 milliseconds in the index on this computer
+- [ ] Search in a Space with many large channels, on a small server
 - [x] Two running hubs copying a Space, and phones switching when one goes down and back when it returns
 - [x] Members or settings changed on both hubs while they were apart (N)
 - [x] Copied messages stay the same, and a new owner takes over on every hub (S)
@@ -155,7 +164,7 @@ Not in the first version, so none of this holds up the launch.
 - [x] In a voice channel, the microphone button of a chat only says to leave the channel first
 - [x] A raised hand is up again after the network was gone for a moment
 - [x] A post sent while the phone goes back to the main hub arrives there once (U for each step)
-- [ ] A vault deleted and made again with the same name and other people: the earlier member can't write to the new one's group, and the new one is offered its own (U)
+- [x] A vault deleted and made again with the same name and other people: the earlier member can't write to the new one's group, and the new one is offered its own (U)
 - [x] A vault renamed while an invited phone is offline: that phone is still offered its group (U)
 - [x] A call declined on the lock screen, unlocked at once or minutes later: no missed call
 - [x] A voice note whose sending fails after the chat was closed or the app locked is still there to try again
@@ -169,6 +178,7 @@ Not in the first version, so none of this holds up the launch.
 
 ## Devices
 - [ ] A real phone of any kind (N)
-- [ ] Older Android versions, tablets, foldables, large text, TalkBack (N)
+- [x] Large text, a small phone and a tablet both ways, set on an emulator
+- [ ] Older Android versions, foldables, TalkBack (N)
 - [ ] 64-bit Intel Android (N; only arm64 is built)
 - [ ] iPhone: not started

@@ -106,11 +106,16 @@ test('Bob’s old chat pauses once the lost phone is removed', async ({ phones: 
 
 test('Spaces come back after the restore', async ({ phones: { alice, bob } }) => {
   await openTab(alice, 'Spaces');
+  // Other tests can have left more Spaces.
+  if (await alice.screen.getByLabel('Show channels or swipe right').isVisible()) await alice.screen.getByLabel('Show channels or swipe right').tap();
+  await text(alice, /^Club /).first().tap();
   await expect(text(alice, '2 members')).toBeVisible();
   await text(alice, 'general').first().tap();
   // 5-space-owner.test.ts fills the channel, which pushes the first post off the latest page.
   await expect(text(alice, /^(Welcome everyone|Post 55 .*)$/).first()).toBeVisible();
   await openTab(bob, 'Spaces');
+  if (await bob.screen.getByLabel('Show channels or swipe right').isVisible()) await bob.screen.getByLabel('Show channels or swipe right').tap();
+  await text(bob, /^Club /).first().tap();
   await text(bob, 'general').first().tap();
   await send(alice, 'I am back');
   await expect(text(bob, 'I am back')).toBeVisible();

@@ -201,6 +201,17 @@ class SpaceCopiesTest {
     }
 
     @Test
+    fun whoeverJoinsOnTheBackupHubAlsoJoinsOnTheMainOneOnceItIsBack() {
+        val hubs = listOf("https://main.example", "https://backup.example")
+        val manifest = space.copy(activeHubs = hubs, inviteCode = "code")
+        fun joinedOn(hub: String, agreed: List<String>) = BetaSpace(manifest, activeHubUrl = hub, agreedHubs = agreed).joinedOn(hub).joinMainWith
+        assertEquals("code", joinedOn(hubs[1], hubs))
+        assertEquals("", joinedOn(hubs[0], hubs))
+        // The main hub wasn't in the link, so it doesn't hear of this phone.
+        assertEquals("", joinedOn(hubs[1], hubs.drop(1)))
+    }
+
+    @Test
     fun aHubIsNotedBeforeItLetsSomebodyIn() = runBlocking {
         val asked = java.util.concurrent.CopyOnWriteArrayList<String>()
         var known = false

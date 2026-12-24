@@ -1,5 +1,5 @@
 import { APP, expect, test, type Phone } from './support/phones';
-import { adb, enterPin, lock, notifications, openChat, openTab, pushFixture, send, text, unlock } from './support/haydn';
+import { adb, enterPin, lock, openChat, openTab, pushFixture, send, text, unlock } from './support/haydn';
 
 // Needs the chat from 1-chat.test.ts.
 const tag = Date.now().toString(36).slice(-4);
@@ -46,57 +46,36 @@ test('a file chosen while Haydn got locked is not sent', async ({ phones: { alic
   }
 });
 
-test('a message on a locked phone alerts once, and the next one again', async ({ phones: { alice, bob } }) => {
-  test.setTimeout(150_000);
-  const ours = () => notifications(bob).split('NotificationRecord').join('\n');
-  await openTab(alice, 'Chats');
-  await openChat(alice, 'Bob');
-  await openTab(bob, 'Chats');
-  lock(bob);
-  try {
-    await send(alice, `First alert ${tag}`);
-    await expect.poll(ours, { timeout: 25_000 }).toContain('You may have new messages');
-  } finally {
-    await unlock(bob);
-  }
-  // Without the lock, the names may show, but still only one alert for the same message.
-  adb(bob, 'shell', 'input keyevent KEYCODE_HOME');
-  await wait(20);
-  expect(ours().match(/You may have new messages|First alert/g)?.length ?? 0).toBeLessThanOrEqual(2);
-  lock(bob);
-  try {
-    await send(alice, `Second alert ${tag}`);
-    await expect.poll(ours, { timeout: 25_000 }).toContain('You may have new messages');
-  } finally {
-    await unlock(bob);
-  }
-  adb(bob, 'shell', `am start -n ${APP}/.MainActivity`);
-  await openChat(bob, 'Alice');
-  for (const word of ['First', 'Second']) await expect(text(bob, `${word} alert ${tag}`)).toHaveCount(1);
-});
-
-test('a voice channel goes on with "Stay connected" off and Haydn in the background', async ({ phones: { alice, bob } }) => {
+for (const on of [true, false]) test(`a voice channel goes on with "Stay connected" ${on ? 'on' : 'off'} while the phone is locked`, async ({ phones: { alice, bob } }) => {
   test.setTimeout(150_000);
   const spaces = async (phone: Phone) => {
     await openTab(phone, 'Spaces');
     const channels = phone.screen.getByLabel('Show channels or swipe right');
     if (await channels.isVisible()) await channels.tap();
   };
-  await toggle(bob, 'Stay connected');
+  if (!on) await toggle(bob, 'Stay connected');
   try {
     for (const phone of [alice, bob]) {
       await spaces(phone);
       await text(phone, 'town-hall').first().tap();
       await expect(text(phone, 'Voice connected')).toBeVisible();
     }
+    await expect(text(alice, 'Muted')).toHaveCount(2);
+    await bob.screen.getByLabel('Unmute').tap();
+    await expect(text(alice, 'Muted')).toHaveCount(1);
     adb(bob, 'shell', 'input keyevent KEYCODE_HOME');
     lock(bob);
-    await wait(25);
+    await wait(40);
     await expect(text(alice, /1 peer/)).toBeVisible();
+    // Still speaking, and Android has not taken the microphone away.
+    await expect(text(alice, 'Muted')).toHaveCount(1);
+    const recording = adb(bob, 'shell', 'dumpsys audio').split('\n').filter((line) => line.includes('pack:chat.haydn.app')).pop() ?? '';
+    expect(recording).toContain('not silenced');
+    expect(recording).not.toContain('rec stop');
   } finally {
     await unlock(bob);
     adb(bob, 'shell', `am start -n ${APP}/.MainActivity`);
     for (const phone of [alice, bob]) if (await phone.screen.getByLabel('Leave voice channel').isVisible()) await phone.screen.getByLabel('Leave voice channel').tap();
-    await toggle(bob, 'Stay connected');
+    if (!on) await toggle(bob, 'Stay connected');
   }
 });

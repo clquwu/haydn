@@ -121,7 +121,7 @@ private const val NOBODY_REACHABLE = "No active encrypted member chats are reach
 internal fun AndroidHaydnBetaController.requireGroupForFile(conversationId: String) {
     requireOpenGroup(conversationId)
     val group = bundle.smallGroups[conversationId] ?: return
-    require(group.memberAccountIds.any { it != bundle.appState.meAccountIdHex && canGetCopies(it) }) { NOBODY_REACHABLE }
+    require(group.memberAccountIds.any { it != bundle.appState.meAccountIdHex && it !in group.lostMembers && canGetCopies(it) }) { NOBODY_REACHABLE }
 }
 
 internal fun AndroidHaydnBetaController.requireOpenGroup(conversationId: String) {
@@ -161,11 +161,11 @@ internal suspend fun AndroidHaydnBetaController.sendGroupInnerEvent(
         .distinct()
     if (action == "message") {
         require(groupIdHex !in bundle.archivedGroups()) { HaydnErrorCopy.ARCHIVED }
-        sendGroupMessage(groupIdHex, innerEvent, innerJson, recipients, outOfReach, alongside, localPreviewMessage?.invoke(BetaDeliveryStatus.SENDING))
+        sendGroupMessage(groupIdHex, innerEvent, innerJson, recipients, outOfReach + group.lostMembers, alongside, localPreviewMessage?.invoke(BetaDeliveryStatus.SENDING))
         return@runCatching
     }
     // A call can't wait for members who are still being connected.
-    val peerMetas = recipients.mapNotNull { acct -> findActiveDmMetaForAccount(acct) }
+    val peerMetas = (recipients - group.lostMembers).mapNotNull { acct -> findActiveDmMetaForAccount(acct) }
     require(peerMetas.isNotEmpty()) { NOBODY_REACHABLE }
     val reached = peerMetas.count { dmMeta ->
         val wrapped = HaydnEvent(
@@ -213,19 +213,41 @@ internal fun PersistedBetaBundle.withOwnGroupMessage(groupIdHex: String, message
 )
 
 internal fun AndroidHaydnBetaController.markSmallGroupOwnerLostReadOnly(groupIdHex: String) {
-    val g = bundle.smallGroups[groupIdHex] ?: return
-    if (g.ownerLostReadOnly || groupIdHex in bundle.archivedGroups()) return
-    val note = "Group owner is no longer active. Haydn never silently recreates groups. Start a new group if needed."
-    commitBundle(
-        bundle.copy(
-            smallGroups = bundle.smallGroups + (groupIdHex to g.copy(ownerLostReadOnly = true)),
-            appState = bundle.appState.copy(
-                conversations = bundle.appState.conversations.map { c ->
-                    if (c.id == groupIdHex) c.copy(isReadOnlyArchive = true, archiveDividerNote = note) else c
-                },
-            ),
+    val next = bundle.withOwnerLost(groupIdHex)
+    if (next !== bundle) commitBundle(next)
+}
+
+private fun PersistedBetaBundle.withOwnerLost(groupIdHex: String): PersistedBetaBundle {
+    val g = smallGroups[groupIdHex] ?: return this
+    if (g.ownerLostReadOnly || groupIdHex in archivedGroups()) return this
+    return copy(
+        smallGroups = smallGroups + (groupIdHex to g.copy(ownerLostReadOnly = true)),
+        appState = appState.copy(
+            conversations = appState.conversations.map { c ->
+                if (c.id == groupIdHex) c.copy(isReadOnlyArchive = true, archiveDividerNote = HaydnErrorCopy.GROUP_OWNER_LOST) else c
+            },
         ),
     )
+}
+
+/**
+ * The phone of [account] that this one had chats with was replaced, and groups don't come back with a restore. Noted right
+ * away, because a new chat with the same person looks as if they could still be reached.
+ */
+internal fun PersistedBetaBundle.withoutLostPhone(account: String): PersistedBetaBundle {
+    val isStillThere = appState.conversations.any { chat ->
+        !chat.isGroup && !chat.isReadOnlyArchive && chat.peerAccountIdHex == account &&
+            conversationMeta[chat.id]?.let { it.enrollmentComplete && !it.egressFenced } == true
+    }
+    if (isStillThere) return this
+    val groups = smallGroups.values.filter { account in it.memberAccountIds }.map { it.groupIdHex }.toSet()
+    if (groups.isEmpty()) return this
+    val waiting = waitingGroupEvents[account].orEmpty().filter { it.groupIdHex !in groups }
+    val noted = copy(
+        smallGroups = smallGroups.mapValues { (id, group) -> if (id in groups) group.copy(lostMembers = group.lostMembers + account) else group },
+        waitingGroupEvents = if (waiting.isEmpty()) waitingGroupEvents - account else waitingGroupEvents + (account to waiting),
+    )
+    return groups.filter { smallGroups.getValue(it).ownerAccountIdHex == account }.fold(noted) { next, id -> next.withOwnerLost(id) }
 }
 
 /** One contact can't fill the chat list and the contact backup with groups that the user never writes in. */

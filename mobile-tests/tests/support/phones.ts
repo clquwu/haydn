@@ -20,7 +20,7 @@ function closeApp(phone: Phone) {
   } catch { /* The next test reports a phone that doesn't answer. */ }
 }
 
-function textsOn(phone: Phone) {
+export function textsOn(phone: Phone) {
   try {
     const program = `mobilecli-${process.platform}-${process.arch === 'x64' ? 'amd64' : process.arch}`;
     const cli = join(__dirname, '../../node_modules/@mobilenext', program, program);
