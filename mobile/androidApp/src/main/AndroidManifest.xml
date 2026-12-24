@@ -23,6 +23,7 @@
         android:dataExtractionRules="@xml/haydn_data_extraction_rules"
         android:fullBackupContent="false"
         android:label="${appName}"
+        android:largeHeap="true"
         android:supportsRtl="true"
         android:usesCleartextTraffic="false">
         <activity
