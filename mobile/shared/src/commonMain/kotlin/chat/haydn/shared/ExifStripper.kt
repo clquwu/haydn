@@ -290,6 +290,21 @@ object ExifStripper {
 
     private fun bigEndian(number: Int) = ByteArray(4) { (number ushr (24 - 8 * it)).toByte() }
 
+    /** How a JPEG is to be turned, 1 to 8, or 0 if it doesn't say. The start of the file is enough. */
+    fun jpegRotation(bytes: ByteArray): Int {
+        var i = 2
+        while (i + 4 <= bytes.size && bytes[i] == 0xFF.toByte()) {
+            val marker = bytes[i + 1].toInt() and 0xff
+            if (marker == 0xDA) return 0
+            val length = ((bytes[i + 2].toInt() and 0xff) shl 8) or (bytes[i + 3].toInt() and 0xff)
+            if (length < 2) return 0
+            val end = i + 2 + length
+            if (marker == 0xE1 && end <= bytes.size) exifRotation(bytes, i + 4, end).let { if (it != 0) return it }
+            i = end
+        }
+        return 0
+    }
+
     /** 1 to 8, or 0 if [bytes] from [start] to [end] is no EXIF with a rotation. JPEG always has a word before it, others sometimes. */
     private fun exifRotation(bytes: ByteArray, start: Int, end: Int, word: Boolean = true): Int {
         val hasWord = end - start >= 6 && bytes.copyOfRange(start, start + 6).decodeToString() == "Exif\u0000\u0000"

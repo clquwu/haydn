@@ -2,10 +2,14 @@ package chat.haydn.shared
 
 import android.content.ContentResolver
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.ImageDecoder
+import android.graphics.Matrix
 import android.net.Uri
 import android.os.Build
+import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.io.InputStream
 import java.nio.ByteBuffer
 
 private const val PREVIEW_SIDE = 640
@@ -35,9 +39,9 @@ internal class PreviewAddress(photoKey: ByteArray) {
 
 /** Decodes a photo the right way up, no larger than [side]. */
 fun decodePhoto(bytes: ByteArray, size: Int = bytes.size, side: Int): Bitmap? =
-    decodePhoto(ImageDecoder.createSource(ByteBuffer.wrap(bytes, 0, size)), side)
+    decodePhoto(ImageDecoder.createSource(ByteBuffer.wrap(bytes, 0, size)), side) { ByteArrayInputStream(bytes, 0, size) }
 
-private fun decodePhoto(source: ImageDecoder.Source, side: Int): Bitmap? = runCatching {
+private fun decodePhoto(source: ImageDecoder.Source, side: Int, open: () -> InputStream): Bitmap? = runCatching {
     ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
         val (width, height) = info.size.width to info.size.height
         require(width.toLong() * height <= MAX_PIXELS)
@@ -47,6 +51,31 @@ private fun decodePhoto(source: ImageDecoder.Source, side: Int): Bitmap? = runCa
             decoder.setTargetSize((width.toLong() * side / longest).toInt().coerceAtLeast(1), (height.toLong() * side / longest).toInt().coerceAtLeast(1))
         }
     }
+}.getOrNull() ?: if (Build.VERSION.SDK_INT < 29) decodeSideways(side, open) else null
+
+/** Android 9 can't make a JPEG smaller that is saved sideways, and phones save most photos like that. */
+private fun decodeSideways(side: Int, open: () -> InputStream): Bitmap? = runCatching {
+    val head = ByteArray(256 * 1024)
+    val read = open().use { stream ->
+        var at = 0
+        while (at < head.size) at += stream.read(head, at, head.size - at).takeIf { it > 0 } ?: break
+        at
+    }
+    val rotation = ExifStripper.jpegRotation(head.copyOf(read))
+    require(rotation in 5..8)
+    val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    open().use { BitmapFactory.decodeStream(it, null, options) }
+    val longest = maxOf(options.outWidth, options.outHeight)
+    require(longest > 0 && options.outWidth.toLong() * options.outHeight <= MAX_PIXELS)
+    options.inJustDecodeBounds = false
+    options.inSampleSize = Integer.highestOneBit(longest / side).coerceAtLeast(1)
+    val saved = requireNotNull(open().use { BitmapFactory.decodeStream(it, null, options) })
+    val scale = minOf(1f, side.toFloat() / maxOf(saved.width, saved.height))
+    val turn = Matrix().apply {
+        setScale(if (rotation == 5 || rotation == 7) -scale else scale, scale)
+        postRotate(if (rotation == 6 || rotation == 7) 90f else 270f)
+    }
+    Bitmap.createBitmap(saved, 0, 0, saved.width, saved.height, turn, true).also { if (it !== saved) saved.recycle() }
 }.getOrNull()
 
 internal fun hasNoPreview(photoBytes: Long): Boolean = photoBytes < PREVIEW_FROM_BYTES
@@ -73,13 +102,14 @@ fun isHeif(bytes: ByteArray, mimeType: String): Boolean =
 
 /** The same photo as a JPEG with nothing but the picture in it. */
 fun heifToJpeg(bytes: ByteArray, maxBytes: Int): ByteArray =
-    toJpeg(ImageDecoder.createSource(ByteBuffer.wrap(bytes)), maxBytes)
+    toJpeg(ImageDecoder.createSource(ByteBuffer.wrap(bytes)), maxBytes) { ByteArrayInputStream(bytes) }
 
 /** Large cameras make photos that are too large to send. This one fits, and still fills any screen. */
-fun photoThatFits(resolver: ContentResolver, photo: Uri, maxBytes: Int): ByteArray = toJpeg(ImageDecoder.createSource(resolver, photo), maxBytes)
+fun photoThatFits(resolver: ContentResolver, photo: Uri, maxBytes: Int): ByteArray =
+    toJpeg(ImageDecoder.createSource(resolver, photo), maxBytes) { requireNotNull(resolver.openInputStream(photo)) }
 
-private fun toJpeg(source: ImageDecoder.Source, maxBytes: Int): ByteArray {
-    val bitmap = requireNotNull(decodePhoto(source, LARGE_SIDE)) { "This image can't be read." }
+private fun toJpeg(source: ImageDecoder.Source, maxBytes: Int, open: () -> InputStream): ByteArray {
+    val bitmap = requireNotNull(decodePhoto(source, LARGE_SIDE, open)) { "This image can't be read." }
     return try {
         requireNotNull(listOf(90, 80, 65).firstNotNullOfOrNull { quality -> bitmap.compressed(Bitmap.CompressFormat.JPEG, quality).takeIf { it.size <= maxBytes } }) { HaydnErrorCopy.LARGE_FILE }
     } finally {

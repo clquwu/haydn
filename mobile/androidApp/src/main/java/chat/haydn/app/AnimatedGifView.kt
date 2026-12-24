@@ -4,6 +4,9 @@ import android.graphics.BitmapFactory
 import android.graphics.ImageDecoder
 import android.graphics.drawable.AnimatedImageDrawable
 import android.graphics.drawable.BitmapDrawable
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.view.View
 import android.widget.ImageView
 import androidx.compose.foundation.background
@@ -251,15 +254,20 @@ internal fun AnimatedGifBytesView(
                     // Android may read the source again for every frame. Keep it until detached,
                     // including cancellation while the worker is still decoding.
                     onClaim()
+                    var direct: ByteBuffer? = null
                     try {
                         val drawable = withContext(Dispatchers.Default) {
                             val pixels = pixelsOf(bytes)
                             // A photo has the same limit here as when it was chosen for sending.
                             require(photo || pixels <= MAX_GIF_PIXELS)
-                            if (pixels > MAX_ANIMATED_PIXELS) {
+                            // Android 9 can't show most photos of phones any other way.
+                            if (pixels > MAX_ANIMATED_PIXELS || Build.VERSION.SDK_INT < 29 && imageTypeOf(bytes) == "image/jpeg") {
                                 return@withContext BitmapDrawable(context.resources, requireNotNull(decodePhoto(bytes, side = 768)))
                             }
-                            val source = ImageDecoder.createSource(ByteBuffer.wrap(bytes))
+                            // Android 9 reads the next frames on a thread that may not touch Java memory, and the app dies.
+                            val data = if (Build.VERSION.SDK_INT >= 29) ByteBuffer.wrap(bytes)
+                                else ByteBuffer.allocateDirect(bytes.size).also { it.put(bytes); it.flip(); direct = it }
+                            val source = ImageDecoder.createSource(data)
                             ImageDecoder.decodeDrawable(source) { decoder, info, _ ->
                                 require(if (photo) isInlinePhotoType(info.mimeType) else info.mimeType == "image/gif")
                                 val size = info.size
@@ -280,6 +288,12 @@ internal fun AnimatedGifBytesView(
                     } finally {
                         (view.drawable as? AnimatedImageDrawable)?.stop()
                         view.setImageDrawable(null)
+                        direct?.let { copy ->
+                            copy.clear()
+                            copy.put(ByteArray(copy.capacity()))
+                            // Android doesn't hold on to it, and may still be reading the frame it had begun.
+                            Handler(Looper.getMainLooper()).postDelayed({ copy.clear() }, 10_000)
+                        }
                         bytes.fill(0)
                     }
                 }

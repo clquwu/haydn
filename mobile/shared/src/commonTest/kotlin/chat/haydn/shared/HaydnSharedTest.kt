@@ -718,6 +718,7 @@ class HaydnSharedTest {
             val clean = ExifStripper.stripImageMetadata(jpeg(6, big), "image/jpeg", "photo.jpg")
             assertEquals("ffd8ffe100224578696600004d4d002a00000008000101120003000000010006000000000000ffda000401021122ffd9", clean.toHexLower())
             assertContentEquals(clean, ExifStripper.stripIfJpeg(clean), "cleaning it again changes nothing")
+            assertEquals(listOf(6, 6, 1, 0, 0), listOf(jpeg(6, big), clean, jpeg(1, big), jpeg(9, big), jpeg(6, big).copyOf(20)).map(ExifStripper::jpegRotation))
             for (none in listOf(jpeg(1, big), jpeg(9, big), jpeg(6, big, type = 4))) {
                 assertEquals("ffd8ffda000401021122ffd9", ExifStripper.stripIfJpeg(none).toHexLower())
             }
