@@ -78,7 +78,7 @@ internal fun HaydnAuthLockScreen(
     var attempt by remember { mutableIntStateOf(0) }
     var failure by remember { mutableStateOf<AuthError?>(null) }
     val description = if (state.passkeyEnabled) {
-        "Use your phone’s screen lock, then your fingerprint for your passkey."
+        "Use your fingerprint to open Haydn."
     } else {
         "Use your fingerprint, PIN, pattern or password to open Haydn."
     }

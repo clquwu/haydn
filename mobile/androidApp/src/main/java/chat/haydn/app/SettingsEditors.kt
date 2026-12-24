@@ -51,7 +51,7 @@ internal fun PasskeyRow(state: HaydnAppState, controller: HaydnBetaController, i
     var isLost by remember(state.passkeyEnabled) { mutableStateOf(false) }
     SettingSwitchRow(
         title = "Passkey for login & linking",
-        subtitle = "Asks for your fingerprint as a second step. Your passkey stays on this phone.",
+        subtitle = "Haydn then only accepts your fingerprint, not your phone’s PIN. Your passkey stays on this phone.",
         checked = state.passkeyEnabled,
         enabled = !action.busy,
         modifier = inset,
@@ -78,7 +78,7 @@ internal fun AppLockRow(state: HaydnAppState, controller: HaydnBetaController, i
     val action = rememberEditorAction()
     SettingSwitchRow(
         title = "Screen lock for Haydn",
-        subtitle = "Asks for your fingerprint, PIN, pattern or password when you open Haydn or come back after 30 seconds. With a passkey, it asks for that too.",
+        subtitle = "Asks for your fingerprint, PIN, pattern or password when you open Haydn or come back after 30 seconds. With a passkey, only your fingerprint works.",
         checked = state.appLockEnabled,
         enabled = !action.busy,
         modifier = inset,

@@ -82,7 +82,7 @@ Already covered on two phones: setup, invites, text, reply, reaction, offline se
 - [x] A backup file is only made with a password. One that needs a passkey is refused, with what to do instead (U)
 - [x] Message backup on, off, and "erase from server"
 - [x] Screen lock on open, with the fingerprint and with the PIN, a wrong finger, and the 30 second rule
-- [ ] The second passkey step of the screen lock (U)
+- [x] The screen lock with a passkey: one fingerprint opens Haydn, turns the passkey on and turns it off, tried on a real phone
 - [ ] With the passkey and the app lock on, add a fingerprint to the phone: Haydn says why it stays locked, and the 24 words turn the passkey off
 - [x] Restore an account with a username, then another person sends a request to that username
 - [x] With the app lock on, choose a file for longer than 30 seconds: it is not sent (the test can’t see the short message that says so)

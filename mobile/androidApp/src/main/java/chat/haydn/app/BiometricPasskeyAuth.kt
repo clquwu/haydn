@@ -44,10 +44,11 @@ internal object AuthRequirementPolicy {
     fun requiresAppLock(state: HaydnAppState) =
         state.appLockEnabled && state.isOnboarded && state.storageInitState == StorageInitState.READY
 
-    fun requiredSteps(action: AuthAction, state: HaydnAppState): List<AuthStep> = when {
-        action == AuthAction.APP_OPEN && !requiresAppLock(state) -> emptyList()
-        state.passkeyEnabled -> listOf(AuthStep.SCREEN_LOCK, AuthStep.PASSKEY)
-        else -> listOf(AuthStep.SCREEN_LOCK)
+    /** Always one check. The passkey only takes a fingerprint, which would pass the screen lock too. */
+    fun requiredStep(action: AuthAction, state: HaydnAppState): AuthStep? = when {
+        action == AuthAction.APP_OPEN && !requiresAppLock(state) -> null
+        state.passkeyEnabled -> AuthStep.PASSKEY
+        else -> AuthStep.SCREEN_LOCK
     }
 
     fun identityCheckError(status: Int, legacyDeviceSecure: Boolean): AuthError? = when {
@@ -63,6 +64,10 @@ internal object AuthRequirementPolicy {
         BiometricPrompt.ERROR_NO_BIOMETRICS,
         BiometricPrompt.ERROR_HW_NOT_PRESENT,
         BiometricPrompt.ERROR_NO_DEVICE_CREDENTIAL -> AuthError(SETUP, offerSettings = true)
+        // Only the passkey gets here, because the screen lock then takes the PIN.
+        BiometricPrompt.ERROR_LOCKOUT -> AuthError("Too many tries. Wait 30 seconds, then try again.")
+        BiometricPrompt.ERROR_LOCKOUT_PERMANENT ->
+            AuthError("Too many tries. Lock your phone, unlock it with your PIN, pattern or password, then try again.")
         else -> AuthError("Couldn’t confirm your identity. Try again.")
     }
 }
@@ -195,7 +200,10 @@ internal suspend fun enrollHardwarePasskey(activity: FragmentActivity, accountId
         var verified = false
         try {
             val publicKeyHex = withContext(Dispatchers.IO) { generatePasskey(accountIdHex) }
-            verifyHardwarePasskey(activity, accountIdHex, publicKeyHex).getOrThrow()
+            verifyHardwarePasskey(
+                activity, accountIdHex, publicKeyHex,
+                "Turn on passkey", "Use your fingerprint to turn on your passkey.",
+            ).getOrThrow()
             verified = true
             publicKeyHex
         } finally {
@@ -216,6 +224,8 @@ internal suspend fun verifyHardwarePasskey(
     activity: FragmentActivity,
     accountIdHex: String,
     expectedPublicKeyHex: String,
+    title: String,
+    subtitle: String,
 ): Result<Unit> = authResult(PASSKEY_ERROR) {
     val signer = withContext(Dispatchers.IO) {
         val store = keyStore()
@@ -232,7 +242,7 @@ internal suspend fun verifyHardwarePasskey(
             throw lost
         }
     }
-    prompt(activity, "Confirm with passkey", "Use your fingerprint to confirm your device passkey.", signature = signer)
+    prompt(activity, title, subtitle, signature = signer)
     withContext(Dispatchers.IO) {
         val challenge = ByteArray(32).also { SecureRandom().nextBytes(it) }
         signer.update(challenge)
@@ -261,12 +271,8 @@ internal suspend fun changePasskeySetting(
     if (enable && !state.wordsSaved) {
         throw AuthError("Save your 24 recovery words first. You need them if the fingerprints on this phone change.")
     }
-    authenticateForLoginOrLinking(
-        activity, state, AuthAction.SECURITY_SETTINGS,
-        if (enable) "Turn on passkey" else "Turn off passkey",
-        "Confirm your identity to change your passkey settings.",
-    ).getOrThrow()
     if (enable) {
+        // Asks for the fingerprint itself.
         val publicKey = enrollHardwarePasskey(activity, account).getOrThrow()
         try {
             activity.lifecycle.withResumed {
@@ -281,6 +287,10 @@ internal suspend fun changePasskeySetting(
             }
         }
     } else {
+        authenticateForLoginOrLinking(
+            activity, state, AuthAction.SECURITY_SETTINGS,
+            "Turn off passkey", "Confirm your identity to change your passkey settings.",
+        ).getOrThrow()
         withContext(NonCancellable) {
             // A failed save must never strand a locked account without its required key.
             controller.setPasskeyAuthConfig(false).getOrThrow()
@@ -301,16 +311,14 @@ internal suspend fun authenticateForLoginOrLinking(
     actionSubtitle: String,
 ): Result<Unit> = authResult("Couldn’t confirm your identity. Try again.") {
     val generation = activity.authSession.generation
-    val steps = AuthRequirementPolicy.requiredSteps(action, state)
-    check(steps.isNotEmpty())
-    for (step in steps) {
-        when (step) {
-            AuthStep.SCREEN_LOCK -> confirmScreenLock(activity, actionTitle, actionSubtitle)
-            AuthStep.PASSKEY -> verifyHardwarePasskey(activity, state.meAccountIdHex, state.passkeyPublicKeyHex).getOrThrow()
-        }
-        activity.lifecycle.withResumed {
-            check(generation == activity.authSession.generation)
-            check(state.sameAuthAs(HaydnAppControllerHolder.get(activity).state.value))
-        }
+    when (checkNotNull(AuthRequirementPolicy.requiredStep(action, state))) {
+        AuthStep.SCREEN_LOCK -> confirmScreenLock(activity, actionTitle, actionSubtitle)
+        AuthStep.PASSKEY -> verifyHardwarePasskey(
+            activity, state.meAccountIdHex, state.passkeyPublicKeyHex, actionTitle, actionSubtitle,
+        ).getOrThrow()
+    }
+    activity.lifecycle.withResumed {
+        check(generation == activity.authSession.generation)
+        check(state.sameAuthAs(HaydnAppControllerHolder.get(activity).state.value))
     }
 }
