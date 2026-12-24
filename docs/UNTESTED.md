@@ -87,7 +87,7 @@ Already covered on two phones: setup, invites, text, reply, reaction, offline se
 - [x] With the app lock on, choose a file for longer than 30 seconds: it is not sent (the test can’t see the short message that says so)
 - [x] Turn the phone while “Save file” downloads and writes a large file: one whole file is saved (N)
 - [x] Get a message on a locked phone, unlock it without opening Haydn: no second alert. The next message alerts again (U)
-- [ ] Two phones on one account with a username: neither signs it again all the time (N)
+- [x] Two phones on one account with a username: the first one signs it once more, then neither does again
 - [x] Unsent text stays while switching chats and channels and turning the phone, and is gone after the app lock (U)
 - [x] A restore that is cut off (app killed) while one of two servers is down (U)
 - [x] One account on two phones that take turns adding contacts: a third phone then restores the contacts of both (U)
@@ -96,10 +96,10 @@ Already covered on two phones: setup, invites, text, reply, reaction, offline se
 - [x] Restore an account that has a username: it appears again and is renewed (N)
 - [x] Change the username while one of two servers is down, then bring it back: the new name stays (U)
 - [x] Paste an invite and a greeting into the new account form, then restore instead: no request goes out. An invite opened from a link comes up after the restore (N)
-- [ ] Update a very old test version whose saved state still has the old format (N)
+- [x] Update a very old test version whose saved state still has the old format
 - [x] Notifications and background sync while the app is closed
 - [ ] Battery use of "Stay connected" on a real phone (N)
-- [ ] Upgrading from an older version with existing chats (N)
+- [x] Upgrading from the first version with existing chats, groups, a Space and a vault, first the servers and then the app
 - [x] The security code in a chat's info is the same on both phones, and **The codes are the same** marks the person as checked
 - [x] A Space handed over while **Delete account** is open: the phone asks again and deletes nothing before that (U)
 
@@ -115,7 +115,7 @@ Already covered on two phones: setup, invites, text, reply, reaction, offline se
 - [x] A chat on two servers: each of them going down and coming back, and turning it off and on
 - [x] A locked phone hearing about a message while the chat's first server is down (N)
 - [x] A server restored from a backup, with the phones going on
-- [ ] The same with an account that linked and removed a browser since that backup, and no other server (U)
+- [x] The same with an account that linked and removed a browser since that backup, and no other server
 - [x] Everything through a forwarding server that can't read the requests, without ever going around it
 - [ ] The same over real HTTPS between two real servers (N)
 - [ ] Server attestation check in the app (S)
@@ -131,12 +131,12 @@ Already covered on two phones: setup, invites, text, reply, reaction, offline se
 - [x] A private vault with three or more people (N)
 - [x] The app closed while a private vault is being made: there is one group, and the channel uses it (N)
 - [x] A voice channel that somebody joins after more than ten minutes, through the relay only (U)
-- [ ] Removing a hub while the Space's main hub has a damaged channel, with real servers (U)
+- [x] Removing a hub while the Space's main hub has a damaged channel: the removed hub keeps its copy until the main one has everything. The owner can also move the Space away
 - [x] Two hubs of a Space failing in a row: what you wrote on the second and third is there once the first is back (U)
 - [x] Sending a message while a full sync waits for a slow server: it goes out at once (N)
 - [x] A restored Space whose server is gone: "Try again" and "Remove from this phone" under **Add** (U)
 - [x] A chat of 800 messages: read back to the first one, searched, and all there after a restore
-- [ ] A long chat with a gap in its older messages: the second "Load older messages" button fills it (U)
+- [x] A chat of 1,000 messages with a gap, because a stored piece could not be read for a while: "Load older messages" at the gap fills it
 - [x] A copied post without its author's signature says "Not signed by the author"
 
 ## Linked browser
@@ -144,7 +144,7 @@ Not in the first version, so none of this holds up the launch.
 - [ ] Firefox and Safari, and a browser on another computer over HTTPS (N; tested in Chromium on the same computer)
 - [x] Two tabs, and unlinking from the browser
 - [x] Two linked browsers at once (N)
-- [ ] The phone in the background or asleep: the browser stops updating by design (N)
+- [x] Haydn in the background with "Stay connected": the browser goes on. Phone locked or Haydn closed: the browser says that it can't reach the phone, and what was written meanwhile arrives once afterwards
 
 ## Relay (`haydn-relay`)
 - [ ] Running for days with real use: cleanup, storage limits, memory (N)
@@ -155,7 +155,8 @@ Not in the first version, so none of this holds up the launch.
 
 ## Space hub (`haydn-space-node`)
 - [x] Search among 400,000 messages of one channel: 2 to 29 milliseconds in the index on this computer
-- [ ] Search in a Space with many large channels, on a small server
+- [x] Search in a Space with four channels of 100,000 messages: results after about a second, also for the newest messages when the memory for words is full
+- [ ] The same on a small rented server
 - [x] Two running hubs copying a Space, and phones switching when one goes down and back when it returns
 - [x] Members or settings changed on both hubs while they were apart (N)
 - [x] Copied messages stay the same, and a new owner takes over on every hub (S)
@@ -174,7 +175,7 @@ Not in the first version, so none of this holds up the launch.
 - [ ] `Dockerfile`, `Dockerfile.tee`, `docker-compose.yml`, `setup.sh`, `update.sh`, `move.sh` and `harden.sh` on a real Linux server (their steps are tested with stand-ins for Docker and SSH)
 - [ ] Storing files and backups on the real Sia network, and `setup.sh sia` with the real s3d (S, with stand-ins)
 - [x] Upgrading a relay that already has data: from database format 2 to 7, with every row still there
-- [ ] Upgrading a Space server that already has data (S)
+- [x] Upgrading a Space server that already has data
 
 ## Devices
 - [ ] A real phone of any kind (N)

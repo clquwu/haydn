@@ -81,7 +81,8 @@ start_servers() { # [keep]
     start_relay relay 8787; start_relay relay2 8791
     start_hub space 8788; start_hub space2 8789
     for port in 8787 8788 8789 8791; do
-        for _ in $(seq 1 50); do nc -z 127.0.0.1 $port 2>/dev/null && continue 2; sleep 0.1; done
+        # With very many messages a Space server reads for a while before it answers.
+        for _ in $(seq 1 600); do nc -z 127.0.0.1 $port 2>/dev/null && continue 2; sleep 0.1; done
         echo "Nothing is listening on $port. See $run/*.log" >&2; exit 1
     done
 }

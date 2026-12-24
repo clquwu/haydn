@@ -1,4 +1,4 @@
-@file:OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
+@file:OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
 
 package chat.haydn.app
 
@@ -164,12 +164,13 @@ internal fun GifPickerSheet(
 
     val colors = MaterialTheme.colorScheme
     val matches = if (term == null) favoriteGifs else results.items
+    val sheet = rememberBottomSheetState(
+        initialValue = SheetValue.PartiallyExpanded,
+        enabledValues = setOf(SheetValue.Hidden, SheetValue.PartiallyExpanded, SheetValue.Expanded),
+    )
     ModalBottomSheet(
         onDismissRequest = { if (!sending) onDismiss() },
-        sheetState = rememberBottomSheetState(
-            initialValue = SheetValue.PartiallyExpanded,
-            enabledValues = setOf(SheetValue.Hidden, SheetValue.PartiallyExpanded, SheetValue.Expanded),
-        ),
+        sheetState = sheet,
         sheetGesturesEnabled = !sending,
         dragHandle = { BottomSheetDefaults.DragHandle() },
         properties = ModalBottomSheetProperties(
@@ -179,6 +180,9 @@ internal fun GifPickerSheet(
         ),
         containerColor = colors.surfaceContainerLow,
     ) {
+        // Half open, all the GIFs would be behind the keyboard.
+        val typing = WindowInsets.isImeVisible
+        LaunchedEffect(typing) { if (typing) sheet.expand() }
         Column(Modifier.fillMaxWidth().fillMaxHeight(0.95f).navigationBarsPadding().imePadding().padding(horizontal = 16.dp)) {
             val focus = LocalFocusManager.current
             Row(

@@ -37,7 +37,11 @@ export async function restoreFrom(phone: Phone, name: string, words: string, rel
   { open = true, until }: { open?: boolean; until?: RegExp } = {}) {
   if (open) await phone.launchApp(APP);
   await fill(field(phone, 0), name);
-  await phone.screen.keyboard.hide();
+  // On an emulator that has just started, the keyboard can come only after it was hidden, and then it covers the button.
+  await expect.poll(async () => {
+    await phone.screen.keyboard.hide();
+    return text(phone, 'Restore with 24 words or a backup file').isVisible();
+  }, { timeout: 30_000 }).toBe(true);
   await text(phone, 'Restore with 24 words or a backup file').tap();
   await fill(field(phone, 1), words);
   await phone.screen.keyboard.hide();

@@ -1,6 +1,6 @@
 # Haydn in a browser
 
-A linked browser shows your chats and sends messages through your phone. It works while Haydn is open on the phone.
+A linked browser shows your chats and sends messages through your phone. It works while Haydn is open on the phone, and with **Stay connected** also in the background, but not while the phone is locked.
 
 ```sh
 core/scripts/build_web_coppice.sh                 # once: builds the Coppice browser module into web/vendor
