@@ -14,6 +14,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -121,12 +122,17 @@ internal fun ColumnScope.ChannelChat(
         }
     } else key(query) {
         val list = rememberLazyListState()
+        val view = LocalView.current
         val newest = messages.last().id
         var followed by remember { mutableStateOf(newest) }
         LaunchedEffect(newest) {
             // The list stays on the post it showed, so with several new ones the old bottom has moved up.
             withFrameNanos { }
             val follow = followsNewest(messages, followed, list.firstVisibleItemIndex)
+            val new = if (query.isBlank()) postsAfter(messages, followed) else emptyList()
+            // Nothing else tells a screen reader that somebody wrote.
+            @Suppress("DEPRECATION")
+            if (new.isNotEmpty()) view.announceForAccessibility(new.takeLast(3).joinToString(". ") { "${it.author}: ${it.body}" })
             followed = newest
             if (follow) list.scrollToItem(0)
         }
@@ -184,6 +190,12 @@ internal fun ColumnScope.ChannelChat(
 internal fun followsNewest(messages: List<SpaceMessage>, followed: String, firstVisible: Int): Boolean {
     val at = messages.indexOfFirst { it.id == followed }
     return firstVisible <= (if (at < 0) 0 else messages.lastIndex - at) + 1
+}
+
+/** What others wrote after [followed]. Nothing if that one is gone, because then it is not known what is new. */
+internal fun postsAfter(messages: List<SpaceMessage>, followed: String): List<SpaceMessage> {
+    val at = messages.indexOfFirst { it.id == followed }
+    return if (at < 0) emptyList() else messages.drop(at + 1).filterNot { it.fromMe || it.deleted }
 }
 
 @Composable

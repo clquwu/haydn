@@ -4,6 +4,7 @@ import android.graphics.BitmapFactory
 import android.graphics.ImageDecoder
 import android.graphics.drawable.AnimatedImageDrawable
 import android.graphics.drawable.BitmapDrawable
+import android.view.View
 import android.widget.ImageView
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -189,10 +190,11 @@ internal fun GifTile(
             if (pending != null && !pending.claimed) pending.bytes.fill(0)
         }
     }
+    // Said here and not by the Android view inside, which a screen reader leaves out when it reads the whole message.
+    val said = if (ready) Modifier.semantics { contentDescription = description } else Modifier
     val pick = if (ready && onPick != null) {
-        Modifier.semantics { contentDescription = description }
-            .clickable(role = Role.Button, onClickLabel = "Send GIF", onClick = onPick)
-    } else Modifier
+        said.clickable(role = Role.Button, onClickLabel = "Send GIF", onClick = onPick)
+    } else said
     Box(modifier.background(MaterialTheme.colorScheme.surfaceContainerHigh).then(pick), contentAlignment = Alignment.Center) {
         val frame = source
         when {
@@ -207,7 +209,7 @@ internal fun GifTile(
             ) { Text(if (photo) "Retry photo" else "Retry GIF") }
             frame == null -> GifLoading(photo)
             else -> AnimatedGifBytesView(
-                frame.bytes, if (onPick == null) description else "", Modifier.matchParentSize(),
+                frame.bytes, Modifier.matchParentSize(),
                 onClaim = { frame.claimed = true },
                 onReady = { ready = true },
                 onFailure = { failed = true },
@@ -227,7 +229,6 @@ internal fun GifLoading(photo: Boolean = false) {
 @Composable
 internal fun AnimatedGifBytesView(
     bytes: ByteArray,
-    contentDescription: String,
     modifier: Modifier = Modifier,
     onClaim: () -> Unit = {},
     onReady: () -> Unit = {},
@@ -242,7 +243,10 @@ internal fun AnimatedGifBytesView(
         AndroidView(
             modifier = Modifier.matchParentSize(),
             factory = { context ->
-                val view = ImageView(context).apply { scaleType = ImageView.ScaleType.CENTER_CROP }
+                val view = ImageView(context).apply {
+                    scaleType = ImageView.ScaleType.CENTER_CROP
+                    importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                }
                 job = scope.launch(start = CoroutineStart.UNDISPATCHED) {
                     // Android may read the source again for every frame. Keep it until detached,
                     // including cancellation while the worker is still decoding.
@@ -281,7 +285,6 @@ internal fun AnimatedGifBytesView(
                 }
                 view
             },
-            update = { it.contentDescription = contentDescription.ifBlank { null } },
             onRelease = { job?.cancel() },
         )
     }

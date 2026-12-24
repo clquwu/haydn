@@ -145,7 +145,7 @@ internal fun SpaceMessageInfo.toMessage(manifest: SpaceManifestInfo, byId: Map<S
 internal fun BetaSpace.waitingMessages(channelId: String, me: String, myName: String, byId: Map<String, SpaceMessageInfo>): List<SpaceMessage> =
     waitingPosts.filter { it.channelId == channelId && it.eventId !in byId }.map { post ->
         SpaceMessageInfo(0, id, channelId, post.eventId, me, myName, createdAtMs = post.atMs, body = post.body, replyToEventId = post.replyToEventId)
-            .toMessage(manifest, byId).copy(waiting = true, problem = post.problem)
+            .toMessage(manifest, byId).copy(waiting = true, problem = post.problem, fromMe = true)
     }
 
 private val messageTime = DateTimeFormatter.ofPattern("HH:mm")
@@ -236,7 +236,7 @@ internal fun BetaConversation.vaultMessages(query: String): List<SpaceMessage> {
                 authorId = if (msg.fromMe) "self" else "member:${msg.senderAccount ?: author}", timestamp = msg.createdAtMs,
                 id = msg.eventIdHex, replyPreview = msg.replyPreviewText.takeIf { msg.replyToEventIdHex !in hidden },
                 reactions = msg.reactions.values.groupingBy { it }.eachCount().toList(),
-                delivery = with(HaydnFixtureMapper) { msg.toDeliveryState() },
+                delivery = with(HaydnFixtureMapper) { msg.toDeliveryState() }, fromMe = msg.fromMe,
             )
         }.filter { query.isBlank() || matchesSearch(query, it.body, it.author) }.toList()
 }

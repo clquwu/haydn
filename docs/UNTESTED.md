@@ -183,6 +183,7 @@ Not in the first version, so none of this holds up the launch.
 - [ ] Phones of other makers (N)
 - [x] Large text, a small phone and a tablet both ways, set on an emulator
 - [x] A phone that is folded and unfolded (the screen changes on an emulator): unsent text, a video call, a voice note, a Space and an open sheet stay
-- [ ] Older Android versions, a real foldable phone, TalkBack (N)
+- [x] TalkBack on an emulator, only with its swipes and what it says: setup, chats, a group, a call, sheets, message options, a channel and settings. It says who wrote a message and reads new ones out
+- [ ] Older Android versions, a real foldable phone (N)
 - [ ] 64-bit Intel Android (N; only arm64 is built)
 - [ ] iPhone: not started

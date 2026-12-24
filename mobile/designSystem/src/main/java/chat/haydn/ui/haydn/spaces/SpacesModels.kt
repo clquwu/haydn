@@ -33,6 +33,7 @@ data class SpaceMessage(
     val unsigned: Boolean = false,
     /** For an own message in a vault. It goes out by itself, like in the vault's group. */
     val delivery: DeliveryState? = null,
+    val fromMe: Boolean = false,
 )
 
 data class SpaceChannelRef(val id: String, val name: String)

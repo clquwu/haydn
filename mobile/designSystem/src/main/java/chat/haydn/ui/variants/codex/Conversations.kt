@@ -21,6 +21,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
@@ -63,7 +64,8 @@ fun Monogram(
         initials.firstOrNull()?.code?.rem(2) == 1 -> colors.secondaryContainer to colors.onSecondaryContainer
         else -> colors.primaryContainer to colors.onPrimaryContainer
     }
-    Box(modifier.size(48.dp).background(fill, shape), contentAlignment = Alignment.Center) {
+    // The name is always next to it, so a screen reader would only add a letter.
+    Box(modifier.size(48.dp).background(fill, shape).clearAndSetSemantics {}, contentAlignment = Alignment.Center) {
         BadgeText(initials, color = ink, style = MaterialTheme.typography.titleMedium)
     }
 }

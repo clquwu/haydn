@@ -72,10 +72,12 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.LastBaseline
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.style.TextAlign
@@ -177,7 +179,7 @@ fun HaydnThreadScreen(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         if (!largeText) {
-                            Monogram(initials, modifier = Modifier.size(40.dp).clearAndSetSemantics {})
+                            Monogram(initials, modifier = Modifier.size(40.dp))
                             Spacer(Modifier.width(10.dp))
                         }
                         Column {
@@ -224,10 +226,17 @@ fun HaydnThreadScreen(
             val tail = messages.lastOrNull()?.id
             var previous by remember(draftKey) { mutableStateOf(messages.size to tail) }
             var newBelow by remember(draftKey) { mutableStateOf(false) }
+            val view = LocalView.current
             LaunchedEffect(draftKey, messages.size, tail) {
                 val (oldSize, oldTail) = previous
                 previous = messages.size to tail
                 if (oldTail != tail && tail != null && (messages.size > oldSize || messages.any { it.id == oldTail })) {
+                    val new = messages.takeLastWhile { it.id != oldTail }.filterNot { it.fromMe }
+                    // A live region would be one more thing to swipe through, and rows that are new don't count as a change.
+                    @Suppress("DEPRECATION")
+                    if (oldTail != null && new.isNotEmpty()) {
+                        view.announceForAccessibility(new.takeLast(3).joinToString(". ") { it.spoken(fixture.activeConversationTitle) })
+                    }
                     // Someone reading further up stays where they are.
                     if (messages.last().fromMe || oldTail == null || list.layoutInfo.visibleItemsInfo.any { it.key == oldTail }) {
                         list.animateScrollToItem(0)
@@ -290,12 +299,7 @@ fun HaydnThreadScreen(
                                         {
                                             if (message.isLastInRun) {
                                                 val sender = message.senderName?.trim()?.takeIf { fixture.groupMemberNames != null && it.isNotEmpty() }
-                                                Monogram(
-                                                    sender?.let { firstLetter(it) } ?: initials,
-                                                    modifier = Modifier.size(36.dp).clearAndSetSemantics {
-                                                        if (sender != null) contentDescription = sender
-                                                    },
-                                                )
+                                                Monogram(sender?.let { firstLetter(it) } ?: initials, modifier = Modifier.size(36.dp))
                                             } else {
                                                 Spacer(Modifier.width(36.dp))
                                             }
@@ -307,7 +311,8 @@ fun HaydnThreadScreen(
                                         Box {
                                             Surface(
                                                 modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)
-                                                    .messageActions("Message options", open, reply),
+                                                    .messageActions("Message options", open, reply)
+                                                    .semantics { stateDescription = message.sender(fixture.activeConversationTitle) },
                                                 border = when {
                                                     isTarget -> BorderStroke(2.dp, colors.primary)
                                                     voiceState == VoiceNoteState.Playing -> BorderStroke(1.dp, colors.primary)
@@ -503,6 +508,23 @@ private fun DeliveryReceipt(delivery: DeliveryState, time: String, keyChanged: B
         )
         Text(statusText, Modifier.clearAndSetSemantics {}, color = colors.onSurfaceVariant, style = style)
     }
+}
+
+/** Only colors and sides show who wrote a message, so a screen reader says it. */
+internal fun ChatMessage.sender(chat: String): String =
+    if (fromMe) "You" else senderName?.trim()?.takeIf { it.isNotEmpty() } ?: chat
+
+/** A message that just came, for a screen reader. */
+internal fun ChatMessage.spoken(chat: String): String {
+    val kind = when {
+        voiceDurationSecs != null -> "Voice note, $voiceDurationSecs seconds"
+        file == null -> null
+        file.isGif -> "GIF"
+        file.isPhoto -> "Photo"
+        else -> "File ${file.name}"
+    }
+    val what = listOfNotNull(kind, text ?: voiceCaption).joinToString(", ")
+    return if (isNotice) what else "${sender(chat)}: $what"
 }
 
 internal val ColorScheme.outgoingQuoteColor

@@ -82,6 +82,7 @@ internal fun rememberSpacesFeed(
                 val byId = if (query.isBlank()) here else here + rows.associate { it.eventId to newerOf(it, here[it.eventId], heldThen[it.eventId]) }
                 rows.map { row ->
                     (byId[row.eventId] ?: row).toMessage(space.manifest, byId).copy(
+                        fromMe = row.authorAccountHex == me,
                         foundIn = if (row.channelId == cid) null
                             else space.manifest.channels.first { it.channelId == row.channelId }.let { SpaceChannelRef(it.channelId, it.name) },
                     )
