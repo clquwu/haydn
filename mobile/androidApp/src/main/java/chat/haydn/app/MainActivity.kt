@@ -7,6 +7,7 @@ import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.media.MediaDataSource
 import android.media.MediaPlayer
@@ -17,7 +18,6 @@ import android.os.SystemClock
 import android.provider.OpenableColumns
 import android.view.WindowManager
 import android.widget.Toast
-import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -200,8 +200,14 @@ class MainActivity : FragmentActivity() {
 
     internal val waiting by viewModels<WaitingActions>()
 
+    /** The phone went from light to dark or back. Only the bars of the system don't notice by themselves. */
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        enableEdgeToEdge()
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
-        enableEdgeToEdge(statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT))
+        enableEdgeToEdge()
         super.onCreate(savedInstanceState)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) setRecentsScreenshotEnabled(false)
         // Android may restore the original launch URI from task history after process death.
@@ -485,7 +491,7 @@ private fun HaydnBetaApp(
     }
     // Audit H-04: never flash onboarding/reset screen while protected storage is still initializing!
     if (state.storageInitState == StorageInitState.INITIALIZING) {
-        HaydnTheme(darkTheme = true) {
+        HaydnTheme {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
@@ -1508,7 +1514,7 @@ private fun HaydnBetaApp(
         HaydnFixtureMapper.toFixture(chatState, pendingRecoveryWords, chats, noThread)
     }
 
-    HaydnTheme(darkTheme = true) {
+    HaydnTheme {
         val motion = MaterialTheme.motionScheme
         val end = if (LocalLayoutDirection.current == LayoutDirection.Ltr) 1 else -1
         Box(Modifier.fillMaxSize()) {

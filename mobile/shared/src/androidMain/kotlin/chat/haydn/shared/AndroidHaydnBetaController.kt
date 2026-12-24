@@ -1070,17 +1070,20 @@ class AndroidHaydnBetaController(
         revokeOtherDevicesOnRestore: Boolean,
         forceResetCorruptedStorage: Boolean,
         publicUsername: String?,
-    ): Result<Unit> = completeOnboardingInternal(
-        displayName = displayName,
-        restoreWords = restoreWords,
-        // A restore must never send a request left in the new-account form.
-        inviteToken = inviteToken.takeIf { restoreWords == null },
-        introText = introText,
-        relayUrls = relayUrls,
-        revokeOtherDevicesOnRestore = revokeOtherDevicesOnRestore,
-        forceResetCorruptedStorage = forceResetCorruptedStorage,
-        publicUsername = publicUsername,
-    )
+    ): Result<Unit> = controllerScope.async {
+        // Not in the screen's scope: closing it after the account is saved would drop the request without a word.
+        completeOnboardingInternal(
+            displayName = displayName,
+            restoreWords = restoreWords,
+            // A restore must never send a request left in the new-account form.
+            inviteToken = inviteToken.takeIf { restoreWords == null },
+            introText = introText,
+            relayUrls = relayUrls,
+            revokeOtherDevicesOnRestore = revokeOtherDevicesOnRestore,
+            forceResetCorruptedStorage = forceResetCorruptedStorage,
+            publicUsername = publicUsername,
+        )
+    }.await()
 
     override suspend fun updateDisplayName(newName: String): Result<Unit> = serializedTx {
         runCatching { updateDisplayNameLocked(newName) }

@@ -80,7 +80,7 @@ internal fun AccountDeletionScreen(deletion: AccountDeletion, controller: HaydnB
     val state by controller.state.collectAsState()
     val action = rememberEditorAction()
     var erase by remember { mutableStateOf(false) }
-    HaydnTheme(darkTheme = true) {
+    HaydnTheme {
         Surface(Modifier.fillMaxSize()) {
             Column(
                 Modifier.fillMaxSize().safeDrawingPadding().verticalScroll(rememberScrollState()).padding(24.dp),

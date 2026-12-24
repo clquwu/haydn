@@ -41,7 +41,7 @@ fun HaydnSpacesScreen(
     voiceJoinError: String? = null,
     waitingSpaces: Int = 0,
 ) {
-    HaydnTheme(darkTheme = true, colorSchemeOverride = colorSchemeOverride) {
+    HaydnTheme(colorSchemeOverride = colorSchemeOverride) {
         PixelFrame(Modifier.fillMaxSize()) {
             val space = spaces.find { it.id == spaceId } ?: spaces.firstOrNull()
             if (space == null) {

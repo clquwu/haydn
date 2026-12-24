@@ -119,7 +119,7 @@ fun HaydnOnboardingScreen(
     LifecycleEventEffect(Lifecycle.Event.ON_STOP) { if (importedWords) forgetBackup() }
     ClearSecrets { restoreWordsInput.clearText() }
 
-    HaydnTheme(darkTheme = true) {
+    HaydnTheme {
         Surface(
             modifier = Modifier.fillMaxSize(),
             color = MaterialTheme.colorScheme.background,

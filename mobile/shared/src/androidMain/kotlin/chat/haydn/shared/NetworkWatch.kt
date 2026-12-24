@@ -53,7 +53,8 @@ object NetworkWatch {
 
     /** Only those open right now. By the time [closer] gets to them, new ones may use another network. */
     internal fun endAll(closer: Executor) {
-        val waiting = synchronized(open) { open.toList().also { open.clear() } }
+        // Not with toList(), which asks for the size first. Android can drop a connection right after, and then it throws.
+        val waiting = synchronized(open) { buildList { for (connection in open) add(connection) }.also { open.clear() } }
         closer.execute { waiting.forEach { runCatching { it.disconnect() } } }
     }
 }

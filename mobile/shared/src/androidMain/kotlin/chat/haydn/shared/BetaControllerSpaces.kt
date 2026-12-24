@@ -356,7 +356,13 @@ internal fun AndroidHaydnBetaController.sendWaitingPosts(spaceId: String) = cont
                     if (reload != null) quietly { loadSpaceChannel(spaceId, reload) }
                 },
                 refuse = { post, why -> serializedTx { changePostLocked(spaceId, post.eventId) { it.copy(problem = why) } } },
-                tooFast = { post -> serializedTx { bundle.appState.spaces.firstOrNull { it.id == spaceId } }?.tooFast(post.channelId) ?: HaydnErrorCopy.TOO_FAST },
+                tooFast = { post ->
+                    whyTooFast(post.channelId, { serializedTx { bundle.appState.spaces.firstOrNull { it.id == spaceId } } }) {
+                        val asked = serializedTx { candidateHubsFor(spaceId) }.space
+                        val manifest = spaceClient().manifest(asked.activeHubUrl, state.value.meAccountIdHex, spaceId)
+                        serializedTx { changeSpaceLocked(spaceId) { it.withAnswer(asked, asked.activeHubUrl, manifest) } }
+                    }
+                },
             )
         }
     }
@@ -375,6 +381,12 @@ internal fun AndroidHaydnBetaController.sendAllWaitingPosts() {
 }
 
 private const val SEND_AGAIN_MS = 10_000L
+
+/** Somebody may have turned on slow mode a moment ago. The hub knows that before this phone does. */
+internal suspend fun whyTooFast(channelId: String, space: suspend () -> BetaSpace?, reload: suspend () -> Unit): String {
+    if (space()?.tooFast(channelId) != HaydnErrorCopy.SLOW_MODE) quietly { reload() }
+    return space()?.tooFast(channelId) ?: HaydnErrorCopy.TOO_FAST
+}
 
 /** Sends one post after the other until all are through, or returns false if no hub answers. What a hub turned down doesn't hold up the others. */
 internal suspend fun sendInOrder(

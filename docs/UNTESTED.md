@@ -20,40 +20,45 @@ Already covered on two phones: setup, invites, text, reply, reaction, offline se
 - [x] Change your display name, also for people who already have you
 - [x] Ask somebody on another server by username (`@name@server`)
 - [x] Change a username, and pick one that is taken
-- [ ] Remove a username (S)
+- [x] Remove a username
 - [x] GIFs: search, favorites and sending
-- [ ] GIFs: from the phone and from the keyboard (S for media)
-- [ ] A JPEG with a name that ends in `.gif` arrives as a photo (U)
-- [ ] Open a chat, leave the app and let Android end it, come back: that chat or the inbox, never another chat (U)
+- [x] GIFs from the phone
+- [ ] GIFs from the keyboard (S for media)
+- [x] A JPEG with a name that ends in `.gif` arrives as a photo
+- [x] Open a chat, leave the app and let Android end it, come back: that chat or the inbox, never another chat
 - [ ] Open an invite, change the hello and turn the phone: both are still there. After the app locks, only the invite is (U)
+- [ ] The light setting on every screen and sheet, with wallpaper colors, and changing between light and dark during a call (S)
+- [ ] Turning the phone during account setup with an invite: the account appears once and the request arrives, or Haydn says that it wasn’t sent. Before that, everything typed stays, also “Remove all other devices” (N)
+- [ ] Turning the phone in a video call, a voice channel and every sheet: the picture is upright and nothing closes (N)
 - [ ] Turning the phone while a GIF is being sent: it is sent once. Scrolling past the first GIFs with a real provider key (N)
 - [ ] Turning the phone while the photo or file picker is open: the chosen file is offered in the same chat, also after unlocking Haydn (N)
 - [ ] Several GIFs of 4000 × 4000 pixels in one chat: they stand still, and the app stays open (N)
-- [ ] Changing the phone's time zone while a chat is open: its times follow within a minute (N)
-- [ ] A file whose server copy expired, and a photo over 7 MB (N)
+- [x] Changing the phone's time zone while a chat is open: its times follow within a minute
+- [x] A photo over 7 MB
+- [ ] A file whose server copy expired (N)
 - [x] iPhone photos (HEIC)
 - [x] Files close to 7 MB
 - [x] Slow networks, and networks that drop again and again
 - [ ] Changing between Wi-Fi and mobile data (N)
-- [ ] A disappearing timer reaching a phone that was offline past the deadline (U)
-- [ ] A chat left open without a connection past a message's deadline: the message goes from the screen (U)
+- [x] A disappearing timer reaching a phone that was offline past the deadline
+- [x] A chat left open without a connection past a message's deadline: the message goes from the screen
 - [ ] Many long messages waiting for somebody who then restores on a new phone: messages to others still go out (U)
 - [ ] Saving a file over an existing one while Haydn is closed: the existing file stays (U)
 
 ## App: calls
 - [x] Mute, speaker, and a short loss of network during a call
-- [ ] Camera off and on, switch camera (N; the buttons are only seen on screen)
+- [x] Camera off and on, switch camera
 - [ ] The new call screens at 200% font size, and with a group call of many people (N)
 - [x] An incoming call while the app is closed or the phone is locked
 - [x] Decline and no answer
-- [ ] Busy, and losing the network mid-call (N)
+- [x] Busy, and losing the network mid-call
 - [x] Group call with three people, and one of them leaving
 - [ ] Group call with four to eight people (N)
 - [ ] Declining on the lock screen while somebody else calls right after, and turning the phone while an invite link or an answered call waits (U)
 - [ ] A third person calling during a call on a locked phone: no second ringtone, the button still hangs up the first call, and the third rings once it is over (U)
-- [ ] Video call where one side turns the camera off and on, then both (U)
-- [ ] Hanging up while the server doesn't answer, then calling again at once (U)
-- [ ] A voice note that is being listened to before sending stops when the app goes to the background
+- [x] Video call where one side turns the camera off and on, then both
+- [x] Hanging up while the server doesn't answer, then calling again at once
+- [x] A voice note that is being listened to before sending stops when the app goes to the background
 - [ ] Turning the phone while recording, reviewing or sending a voice note: it stays, and is sent once (N)
 - [ ] Record a voice note, then start a call or answer one, unlocked and from the lock screen: the note waits for review and the call has sound (U for the note)
 - [ ] Speaking in a voice channel of a Space while the app is closed and the phone locked, with “Stay connected” on and off (U)
@@ -67,7 +72,7 @@ Already covered on two phones: setup, invites, text, reply, reaction, offline se
 ## App: account and safety
 - [x] Backup file: export and import with a password
 - [ ] Backup file with a passkey (U)
-- [ ] Message backup on, off, and "erase from server" (S)
+- [x] Message backup on, off, and "erase from server"
 - [ ] Screen lock on open, with the fingerprint and with the PIN, the 30 second rule, and the second passkey step (U)
 - [ ] With the passkey and the app lock on, add a fingerprint to the phone: Haydn says why it stays locked, and the 24 words turn the passkey off
 - [ ] Restore an account with a username, then another person sends a request to that username
@@ -87,7 +92,7 @@ Already covered on two phones: setup, invites, text, reply, reaction, offline se
 - [x] Notifications and background sync while the app is closed
 - [ ] Battery use of "Stay connected" on a real phone (N)
 - [ ] Upgrading from an older version with existing chats (N)
-- [ ] The security code in a chat's info is the same on both phones, and **The codes are the same** marks the person as checked (U)
+- [x] The security code in a chat's info is the same on both phones, and **The codes are the same** marks the person as checked
 - [ ] A Space handed over while **Delete account** is open: the phone asks again and deletes nothing before that (U)
 
 ## App: network settings
@@ -144,9 +149,9 @@ Not in the first version, so none of this holds up the launch.
 - [ ] Members or settings changed on both hubs while they were apart (N)
 - [ ] Copied messages stay the same, and a new owner takes over on every hub (S)
 - [ ] Large voice rooms through the LiveKit sidecar (S for tokens only). The app has no client for it yet, so `voice` stays off on the servers: with it on, no voice channel there has any sound
-- [ ] Kicked or banned while in a voice channel: the phone leaves it at the next reconnect, and the microphone notification goes away
-- [ ] In a voice channel, the microphone button of a chat only says to leave the channel first (N)
-- [ ] A raised hand is up again after the network was gone for a moment (U)
+- [x] Kicked or banned while in a voice channel: the phone leaves it at the next reconnect, and the microphone notification goes away
+- [x] In a voice channel, the microphone button of a chat only says to leave the channel first
+- [x] A raised hand is up again after the network was gone for a moment
 - [ ] A post sent while the phone goes back to the main hub arrives there once (U for each step)
 - [ ] A vault deleted and made again with the same name and other people: the earlier member can't write to the new one's group, and the new one is offered its own (U)
 - [ ] A vault renamed while an invited phone is offline: that phone is still offered its group (U)

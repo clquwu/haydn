@@ -50,6 +50,14 @@ test('an account can be moved with a backup file, and its messages come back', a
   await scrollTo(bob, /^24 recovery words/);
   await fill(bob.screen.getByRole('textfield').last(), words);
   await bob.screen.keyboard.hide();
+  for (const turned of ['1', '0']) {
+    adb(bob, 'shell', 'settings', 'put', 'system', 'accelerometer_rotation', '0');
+    adb(bob, 'shell', 'settings', 'put', 'system', 'user_rotation', turned);
+    await new Promise((done) => setTimeout(done, 1_500));
+    if (turned === '1') continue;
+    await scrollTo(bob, words);
+    await expect(text(bob, words)).toBeVisible();
+  }
   for (const [away, stays] of [[3_000, true], [32_000, false]] as const) {
     await bob.screen.pressButton('HOME');
     await new Promise((done) => setTimeout(done, away));

@@ -2,6 +2,7 @@
 
 package chat.haydn.ui.haydn
 
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -36,7 +37,7 @@ import chat.haydn.ui.variants.codex.PixelFrame
 fun HaydnContactDevicesScreen(
     fixture: HaydnFixture = FixtureState.sample(privacyClaims = true),
     modifier: Modifier = Modifier,
-    darkTheme: Boolean = true,
+    darkTheme: Boolean = isSystemInDarkTheme(),
     colorSchemeOverride: ColorScheme? = null,
     onClose: (() -> Unit)? = null,
     onShareInvite: (() -> Unit)? = null,

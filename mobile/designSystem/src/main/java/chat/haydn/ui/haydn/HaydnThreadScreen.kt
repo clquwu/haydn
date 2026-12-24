@@ -25,6 +25,7 @@ import androidx.compose.foundation.content.contentReceiver
 import androidx.compose.foundation.content.hasMediaType
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
@@ -114,7 +115,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 fun HaydnThreadScreen(
     fixture: HaydnFixture = FixtureState.sample(privacyClaims = true),
     modifier: Modifier = Modifier,
-    darkTheme: Boolean = true,
+    darkTheme: Boolean = isSystemInDarkTheme(),
     colorSchemeOverride: ColorScheme? = null,
     draftKey: String = fixture.activeConversationTitle,
     /** Where the draft is kept. Without it, it is gone with the screen. */

@@ -32,6 +32,8 @@ import chat.haydn.ui.variants.codex.messengerTypography
  * [dynamicDarkColorScheme] / [dynamicLightColorScheme].
  */
 val HaydnFallbackDarkColorScheme = darkColorScheme(
+    background = Color(0xFF121316),
+    onBackground = Color(0xFFE4E5EC),
     surface = Color(0xFF121316),
     surfaceContainerLowest = Color(0xFF0C0D10),
     surfaceContainerLow = Color(0xFF1A1B1F),
@@ -67,6 +69,8 @@ val HaydnFallbackDarkColorScheme = darkColorScheme(
 )
 
 val HaydnFallbackLightColorScheme = lightColorScheme(
+    background = Color(0xFFF9F9FC),
+    onBackground = Color(0xFF1A1B1F),
     surface = Color(0xFFF9F9FC),
     surfaceContainerLowest = Color(0xFFFFFFFF),
     surfaceContainerLow = Color(0xFFF3F3F7),
@@ -89,6 +93,12 @@ val HaydnFallbackLightColorScheme = lightColorScheme(
     onTertiary = Color(0xFFFFFFFF),
     tertiaryContainer = Color(0xFFFCD8EE),
     onTertiaryContainer = Color(0xFF291323),
+    inverseSurface = Color(0xFF2F3035),
+    inverseOnSurface = Color(0xFFF1F0F5),
+    inversePrimary = Color(0xFFB8C7E8),
+    surfaceDim = Color(0xFFD9DADF),
+    surfaceBright = Color(0xFFF9F9FC),
+    surfaceTint = Color(0xFF4A5D82),
 )
 
 /** Sample warm phone-wallpaper dynamic palette used only in previews/tests to prove adaptability. */

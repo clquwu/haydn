@@ -10,6 +10,7 @@ import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import app.cash.paparazzi.DeviceConfig
 import app.cash.paparazzi.Paparazzi
+import com.android.resources.NightMode
 import chat.haydn.ui.haydn.HaydnFallbackDarkColorScheme
 import chat.haydn.ui.haydn.spaces.*
 import org.junit.Assert.assertTrue
@@ -47,7 +48,7 @@ internal object SpacesSample {
 
 class SpacesProposalsPaparazziTest {
     @get:Rule val paparazzi = Paparazzi(
-        deviceConfig = DeviceConfig.PIXEL_6,
+        deviceConfig = DeviceConfig.PIXEL_6.copy(nightMode = NightMode.NIGHT),
         theme = "android:Theme.Material.NoActionBar",
         useDeviceResolution = true,
     )

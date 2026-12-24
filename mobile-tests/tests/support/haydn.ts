@@ -103,6 +103,18 @@ export async function openTab(phone: Phone, tab: 'Chats' | 'Spaces' | 'You') {
   await text(phone, tab).last().tap();
 }
 
+/** Waits for one of `what` below the message `before`. Counting doesn't work: a long chat only has what is on the screen. */
+export async function arrivesBelow(phone: Phone, what: Locator, before: string, timeout = 30_000) {
+  await expect.poll(async () => {
+    const line = await text(phone, before).last().boundingBox().catch(() => null);
+    for (let i = await what.count() - 1; i >= 0; i--) {
+      const box = await what.nth(i).boundingBox().catch(() => null);
+      if (box && (!line || box.y > line.y)) return true;
+    }
+    return false;
+  }, { timeout }).toBe(true);
+}
+
 /** Long-presses a message until its bar opens. A press misses while a new message is still sliding in. */
 export async function openActions(phone: Phone, message: string) {
   await expect.poll(async () => {

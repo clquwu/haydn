@@ -87,12 +87,19 @@ class WakeUpsTest {
     fun aDeclinedCallIsNotAMissedOneHoweverLateThePhoneIsUnlocked() {
         take(1_000, answer("s", "a", 101_000, WakeTimes(call = 100_500)))
         watch.decline(nowMs = 9_000)
+        // The caller gives up and calls once more, which is declined too.
+        take(70_000, answer("s", "a", 170_000, WakeTimes(call = 100_500, callEnd = 160_000)))
+        assertEquals(ringing, take(90_000, answer("s", "a", 190_000, WakeTimes(call = 189_000, callEnd = 160_000))))
+        watch.decline(nowMs = 95_000)
+        take(100_000, answer("s", "a", 200_000, WakeTimes(call = 189_000, callEnd = 199_000)))
         watch.clear()
         val unlockedAt = 600_000L
         fun wasDeclined(channel: String, beganAt: Long) = watch.wasDeclined(channel, unlockedAt - beganAt, unlockedAt)
         assertTrue(wasDeclined("a", 400))
         assertTrue(wasDeclined("a", 400), "it can be read again")
-        assertFalse(wasDeclined("a", 30_000), "a later call")
+        assertTrue(wasDeclined("a", 89_000), "the second call")
+        assertFalse(wasDeclined("a", 30_000), "one in between")
+        assertFalse(wasDeclined("a", 120_000), "a later one")
         assertFalse(wasDeclined("b", 400))
     }
 

@@ -5,6 +5,7 @@ package chat.haydn.ui.haydn
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.background
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
@@ -49,7 +50,7 @@ import chat.haydn.ui.variants.codex.wordNumber
 fun HaydnRecoveryScreen(
     fixture: HaydnFixture = FixtureState.sample(privacyClaims = true),
     modifier: Modifier = Modifier,
-    darkTheme: Boolean = true,
+    darkTheme: Boolean = isSystemInDarkTheme(),
     colorSchemeOverride: ColorScheme? = null,
     initialRevealedCount: Int = 9,
     /** With a message backup. */

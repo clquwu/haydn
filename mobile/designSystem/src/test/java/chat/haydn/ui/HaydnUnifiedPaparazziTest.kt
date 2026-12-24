@@ -13,6 +13,7 @@ import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import app.cash.paparazzi.DeviceConfig
 import app.cash.paparazzi.Paparazzi
+import com.android.resources.NightMode
 import chat.haydn.ui.haydn.HaydnContactDevicesScreen
 import chat.haydn.ui.haydn.HaydnFallbackDarkColorScheme
 import chat.haydn.ui.haydn.HaydnInboxScreen
@@ -42,7 +43,7 @@ import org.junit.Test
 class HaydnUnifiedPaparazziTest {
     @get:Rule
     val paparazzi = Paparazzi(
-        deviceConfig = DeviceConfig.PIXEL_6,
+        deviceConfig = DeviceConfig.PIXEL_6.copy(nightMode = NightMode.NIGHT),
         theme = "android:Theme.Material.NoActionBar",
     )
 

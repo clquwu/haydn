@@ -47,6 +47,17 @@ class SpaceRetriesTest {
     }
 
     @Test
+    fun slowModeIsNamedAlsoWhenItWasTurnedOnAMomentAgo() = runTest {
+        fun space(secs: Int) = BetaSpace(SpaceManifestInfo("s", "Club", channels = listOf(SpaceChannelInfo("general", "General", slowModeSecs = secs))))
+        var here = space(0)
+        assertEquals(HaydnErrorCopy.SLOW_MODE, whyTooFast("general", { here }) { here = space(60) })
+        assertEquals(HaydnErrorCopy.SLOW_MODE, whyTooFast("general", { here }) { error("known already") })
+        here = space(0)
+        assertEquals(HaydnErrorCopy.TOO_FAST, whyTooFast("general", { here }) {})
+        assertEquals(HaydnErrorCopy.TOO_FAST, whyTooFast("general", { here }) { throw IOException("no answer") })
+    }
+
+    @Test
     fun oneTapIsOnePostAndTwoTapsAreTwo() = runTest {
         var space = BetaSpace(SpaceManifestInfo("s", "Club", channels = listOf(SpaceChannelInfo("general", "General"))))
         /** Keeps one post per ID, as the hub does. */

@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- What stands there until the first screen is drawn. -->
+    <style name="Theme.Haydn" parent="@android:style/Theme.Material.NoActionBar" />
+</resources>

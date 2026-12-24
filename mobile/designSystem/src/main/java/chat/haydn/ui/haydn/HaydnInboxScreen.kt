@@ -11,6 +11,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkHorizontally
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.lazy.LazyColumn
@@ -68,7 +69,7 @@ import chat.haydn.ui.variants.codex.PixelFrame
 fun HaydnInboxScreen(
     fixture: HaydnFixture = FixtureState.sample(privacyClaims = true),
     modifier: Modifier = Modifier,
-    darkTheme: Boolean = true,
+    darkTheme: Boolean = isSystemInDarkTheme(),
     colorSchemeOverride: ColorScheme? = null,
     onOpenConversation: ((String) -> Unit)? = null,
     onOpenRequests: (() -> Unit)? = null,

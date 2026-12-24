@@ -89,7 +89,7 @@ internal fun HaydnAuthLockScreen(
             .onFailure { failure = it as? AuthError ?: AuthError("Couldn’t unlock Haydn. Try again.") }
     }
 
-    HaydnTheme(darkTheme = true) {
+    HaydnTheme {
         Surface(Modifier.fillMaxSize()) {
             Column(
                 Modifier.fillMaxSize().safeDrawingPadding().verticalScroll(rememberScrollState()).padding(24.dp),

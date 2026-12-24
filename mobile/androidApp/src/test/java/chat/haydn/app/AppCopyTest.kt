@@ -8,16 +8,14 @@ class AppCopyTest {
     private val mobile = generateSequence(File("").absoluteFile) { it.parentFile }
         .first { it.resolve("androidApp/src/main").isDirectory && it.resolve("designSystem/src/main").isDirectory }
 
+    /** Haydn is light or dark like the phone, on every screen. */
     @Test
-    fun everyAndroidThemeUsesDarkMode() {
-        val theme = Regex("""\bHaydnTheme\s*(?:\(([^)]*)\))?\s*\{""")
-        val calls = mobile.resolve("androidApp/src/main").walkTopDown()
-            .filter { it.isFile && it.extension == "kt" }
-            .flatMap { file -> theme.findAll(file.readText()).map { file.name to it.groupValues[1] } }
-            .toList()
-        assertTrue("Lock screen theme missing", calls.any { it.first == "AuthLockScreen.kt" })
-        for ((file, args) in calls) {
-            assertTrue("Use the dark theme in $file", Regex("""\bdarkTheme\s*=\s*true\b""").containsMatchIn(args))
+    fun noScreenIsAlwaysLightOrDark() {
+        val fixed = Regex("""\bdarkTheme(\s*:\s*Boolean)?\s*=\s*(true|false)\b""")
+        for (module in listOf("androidApp", "designSystem")) {
+            val sources = mobile.resolve("$module/src/main").walkTopDown().filter { it.extension == "kt" }.toList()
+            assertTrue("No files scanned in $module", sources.isNotEmpty())
+            for (file in sources) assertTrue("${file.name} doesn't follow the phone", !fixed.containsMatchIn(file.readText()))
         }
     }
 
