@@ -205,7 +205,7 @@ data class HaydnAppState(
         PrivacyObserverRow(
             observer = "Lock screen & Android backups",
             visibility = (if (genericLockscreenAlerts) "Notifications hide names and messages while locked."
-                else "Notifications hide messages while locked, but a call shows who is calling.") + " Android leaves your keys and chats out of cloud backups and transfers to other devices.",
+                else "Notifications hide messages while locked, but a call shows who you’re talking to.") + " Android leaves your keys and chats out of cloud backups and transfers to other devices.",
         ),
         PrivacyObserverRow(
             observer = "Message history backup",

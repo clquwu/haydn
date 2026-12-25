@@ -45,6 +45,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableLongStateOf
@@ -56,9 +57,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.keepScreenOn
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
@@ -70,6 +73,8 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.DialogWindowProvider
+import androidx.core.view.WindowCompat
 import chat.haydn.shared.ActiveCallState
 import chat.haydn.shared.CallPhase
 import chat.haydn.shared.HaydnBetaController
@@ -126,6 +131,16 @@ internal fun HaydnCallOverlay(
                 failed = egl == null
             }
             val video = egl?.takeUnless { failed }
+            // This window doesn't follow the app's: dark clock and signs on the plain light screen, white ones on the dimmed app or a video.
+            val view = LocalView.current
+            val darkSigns = !incoming && video == null && MaterialTheme.colorScheme.surface.luminance() > 0.5f
+            SideEffect {
+                val window = (view.parent as? DialogWindowProvider)?.window ?: return@SideEffect
+                WindowCompat.getInsetsController(window, view).apply {
+                    isAppearanceLightStatusBars = darkSigns
+                    isAppearanceLightNavigationBars = darkSigns
+                }
+            }
             if (incoming) {
                 // Ringing takes only the room it needs. The app stays visible, dimmed, behind it.
                 Box(Modifier.fillMaxSize().safeDrawingPadding().padding(12.dp), contentAlignment = Alignment.TopCenter) {

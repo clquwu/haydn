@@ -70,12 +70,14 @@ start_servers() { # [keep]
     done
     # Only the data this script created.
     [ "${1:-}" = keep ] || rm -rf "$run/relay-data" "$run/relay2-data" "$run/space-data" "$run/space2-data"
-    # Calls hide IP addresses by default, so they need a TURN server. It only listens on this machine.
+    # Calls hide IP addresses by default, so they need a TURN server. It only listens on this machine. Like a real one, it
+    # refuses private addresses: trying to send to a phone's own address would break the whole connection.
     if command -v turnserver >/dev/null; then
         export HAYDN_TURN_SECRET=local-test-only HAYDN_TURN_URLS="turn:$host:3478?transport=$turn_over" \
             HAYDN_TURN_HEALTH_ADDR=127.0.0.1:3478
         nohup turnserver -n --verbose --use-auth-secret --static-auth-secret="$HAYDN_TURN_SECRET" --realm=haydn.test \
             --listening-ip=127.0.0.1 --relay-ip=127.0.0.1 --listening-port=3478 --allow-loopback-peers \
+            --denied-peer-ip=10.0.0.0-10.255.255.255 \
             --no-tls --log-file=stdout --pidfile="$run/turnserver.pid" >"$run/turn.log" 2>&1 & echo $! >"$run/turn.pid"
         # The relay checks the TURN server once at startup and then only every 30 seconds.
         for _ in $(seq 1 50); do nc -z 127.0.0.1 3478 2>/dev/null && break; sleep 0.1; done

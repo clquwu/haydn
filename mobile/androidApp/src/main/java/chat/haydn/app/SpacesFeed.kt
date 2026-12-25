@@ -111,9 +111,8 @@ internal fun rememberSpacesFeed(
     }
     val before = events.minOfOrNull { it.seq }
     val oldest = if (hosted && before != null) HubPosition(space?.activeHubUrl.orEmpty(), before) else null
-    val canPage = (query.isBlank() || searchingVault) && hasOlder(vault, oldest, firstOfAll)
+    val canPage = browsing && (query.isBlank() || searchingVault) && hasOlder(vault, oldest, firstOfAll)
     val loadOlder: suspend () -> Boolean = older@{
-        if (!browsing) return@older false
         if (loading) {
             snapshotFlow { loading }.first { !it }
             return@older true

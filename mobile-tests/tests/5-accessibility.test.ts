@@ -34,7 +34,10 @@ function problems(phone: Phone, name: string): string[] {
         (r.width > 300 * density && (x <= r.x || x + width >= r.x + r.width) && width < 48 * density));
       if (!words) found.push(`${name}: nothing to read for ${node.class} at ${x},${y} ${width}x${height}`);
       if (!cut && (width / density < 47.5 || height / density < 47.5)) {
-        found.push(`${name}: "${words.slice(0, 40)}" is ${Math.round(width / density)} x ${Math.round(height / density)} dp at ${x},${y}`);
+        // A message that is scrolled behind the bar above it is reported as if it were not cut off there. It isn't drawn or tapped there:
+        // a tap on the lower edge of the call button over such a message starts the call.
+        const under = name === 'chat' && y < 100 * density && all.some((n) => Math.abs(n.rect.y - y - height) <= 2 && n.rect.x < x + width && n.rect.x + n.rect.width > x);
+        if (!under) found.push(`${name}: "${words.slice(0, 40)}" is ${Math.round(width / density)} x ${Math.round(height / density)} dp at ${x},${y}`);
         const below = all.filter((n) => n.clickable && Math.abs(n.rect.y - y - height) <= 2 && n.rect.x < x + width && n.rect.x + n.rect.width > x);
         for (const n of below) console.log(`Below "${words.slice(0, 40)}": "${wordsIn(n).slice(0, 40)}" ${JSON.stringify(n.rect)}`);
       }
@@ -85,7 +88,8 @@ test('everything that can be tapped has words and is large enough', async ({ pho
   await back();
   await alice.screen.getByLabel('GIFs').tap();
   await check('GIFs');
-  await back();
+  // The first press can close only the keyboard.
+  for (let i = 0; i < 3 && !(await alice.screen.getByLabel('Chat info').isVisible()); i++) await back();
   await alice.screen.keyboard.hide();
   await alice.screen.getByLabel('Chat info').tap();
   await check('chat info');

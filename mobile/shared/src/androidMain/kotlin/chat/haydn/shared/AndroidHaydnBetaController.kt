@@ -3737,9 +3737,11 @@ class AndroidHaydnBetaController(
             },
         ).also { voice ->
             controllerScope.launch {
-                // A refresh can take a Space away, for example when its owner deleted it.
-                state.map { app -> app.spaces.map { it.id } }.distinctUntilChanged().collect { spaces ->
-                    if (voice.activeVoice.value?.let { it.spaceId !in spaces } == true) voice.leave()
+                // A refresh can take a Space or a channel away, for example when its owner deleted it.
+                state.map { it.spaces }.distinctUntilChanged { a, b -> a === b }.collect { spaces ->
+                    val here = voice.activeVoice.value ?: return@collect
+                    val space = spaces.firstOrNull { it.id == here.spaceId }
+                    if (space?.manifest?.channels.orEmpty().none { it.channelId == here.channelId }) voice.leave()
                 }
             }
         }

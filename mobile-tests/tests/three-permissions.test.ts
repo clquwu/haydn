@@ -124,3 +124,60 @@ test('somebody banned by a moderator can’t come back until the ban is removed'
   await expect(text(carol, '3 members')).toBeVisible();
   await expect(text(alice, `Rules ${tag}`).first()).toBeVisible();
 });
+
+for (const [permission, name] of [['Moderate members', 'Guard'], ['Manage messages', 'Editor']] as const) {
+  test(`a role with only “${permission}” gives just that`, async ({ phones: { alice, bob }, carol }) => {
+    test.setTimeout(400_000);
+    await openInfo(alice, 'Roles');
+    await fill(alice.screen.getByRole('textfield').first(), `${name} ${tag}`);
+    await alice.screen.keyboard.hide();
+    await tap(alice, permission);
+    await tap(alice, 'Create role');
+    await expect(text(alice, 'Role created. Open Members to assign it.')).toBeVisible();
+    await closeSheet(alice);
+    await openInfo(alice, 'Members');
+    await tap(alice, 'Bob');
+    // From the test before he is a moderator or a guard.
+    await tap(alice, name === 'Guard' ? 'Moderator' : `Guard ${tag}`, true);
+    await tap(alice, `${name} ${tag}`, true);
+    await tap(alice, 'Save roles');
+    await expect(text(alice, 'Roles saved.')).toBeVisible();
+    await closeSheet(alice);
+
+    await openChannel(carol, 'general');
+    await send(carol, `Seen by ${name} ${tag}`);
+    await openChannel(bob, 'general');
+    await expect(text(bob, `Seen by ${name} ${tag}`)).toBeVisible();
+    await openActions(bob, `Seen by ${name} ${tag}`);
+    const messages = name === 'Editor';
+    await expect(bob.screen.getByLabel('Pin message')).toHaveCount(messages ? 1 : 0);
+    await expect(bob.screen.getByLabel('Delete message')).toHaveCount(messages ? 1 : 0);
+    if (messages) {
+      await bob.screen.getByLabel('Delete message').tap();
+      await text(bob, 'Delete').last().tap();
+      await expect(text(carol, `Seen by ${name} ${tag}`)).not.toBeVisible();
+    } else await text(bob, '👍').tap();
+    const channels = bob.screen.getByLabel('Show channels or swipe right');
+    if (await channels.isVisible()) await channels.tap();
+    await expect(bob.screen.getByLabel('Create channel')).not.toBeVisible();
+
+    await openInfo(bob, 'Members');
+    if (messages) {
+      await expect(text(bob, 'Carol').first()).toBeVisible();
+      await tap(bob, 'Carol');
+      await expect(text(bob, 'Kick member')).not.toBeVisible();
+      await expect(text(bob, 'Ban member')).not.toBeVisible();
+      await closeSheet(bob);
+      return;
+    }
+    await tap(bob, 'Carol');
+    await expect(text(bob, 'Save roles')).not.toBeVisible();
+    await tap(bob, 'Kick member');
+    await tap(bob, 'Kick member', true);
+    await expect(text(bob, 'Member removed.')).toBeVisible();
+    await closeSheet(bob);
+    await carol.openUrl(link);
+    await text(carol, 'Join Space').last().tap();
+    await expect(text(carol, '3 members')).toBeVisible();
+  });
+}

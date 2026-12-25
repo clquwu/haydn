@@ -52,10 +52,17 @@ Already covered on two phones: setup, invites, text, reply, reaction, offline se
 - [x] A chat left open without a connection past a message's deadline: the message goes from the screen
 - [x] Many long messages waiting for somebody who then restores on a new phone: messages to others still go out (U)
 - [x] Saving a file over an existing one while Haydn is closed: the existing file stays (U)
+- [x] Answers and reactions to photos, files and voice notes, changing and taking back a reaction, and swiping to answer
+- [x] Messages in Arabic, Hebrew and Japanese, with emoji, with one very long word and with 200 words
+- [x] Empty files, damaged photos and very long file names, cancelling, and **Don’t show this again** for files
+- [x] Starting a chat from the search, a username that nobody has, the filters, and an invite that was replaced or lost its end
 
 ## App: calls
 - [x] Mute, speaker, and a short loss of network during a call
 - [x] Camera off and on, switch camera
+- [x] Calls with and without **Hide my IP address from contacts**. The two emulators can’t reach each other directly, so without it the call falls back to the call server
+- [x] The microphone, the camera or notifications refused, and allowed again
+- [x] The caller’s side of a call that nobody answers
 - [x] The call screens at 200% font size, on a small phone and on a tablet
 - [ ] The call screens with a group call of many people (N)
 - [x] An incoming call while the app is closed or the phone is locked
@@ -102,6 +109,9 @@ Already covered on two phones: setup, invites, text, reply, reaction, offline se
 - [x] Paste an invite and a greeting into the new account form, then restore instead: no request goes out. An invite opened from a link comes up after the restore (N)
 - [x] Update a very old test version whose saved state still has the old format
 - [x] Notifications and background sync while the app is closed
+- [x] The same after the phone was restarted, without opening Haydn
+- [x] What a locked phone shows: never who wrote or what, and the other person’s name in a call only when **Hide details when locked** is off
+- [x] Confirming the 24 words, and entering them for a backup file afterwards, also with a wrong word
 - [ ] Battery use of "Stay connected" on a real phone (N)
 - [x] Upgrading from the first version with existing chats, groups, a Space and a vault, first the servers and then the app
 - [x] The security code in a chat's info is the same on both phones, and **The codes are the same** marks the person as checked
@@ -127,8 +137,10 @@ Already covered on two phones: setup, invites, text, reply, reaction, offline se
 ## Spaces
 - [x] Edit, delete, pin, reply and react
 - [x] Create, rename and delete channels, and slow mode
+- [x] New public and voice channels, also a voice channel that is deleted while people are in it, and a post that slow mode refused
+- [x] Copying a Space to its backup hub and signing its settings by hand
 - [x] Roles, kick, ban, unban, leave, new invite code
-- [x] What a member without a role, a moderator and somebody with only “Manage channels” can and can’t do, and that permissions that are taken away are gone at once, also in an open sheet
+- [x] What a member without a role, a moderator and somebody with only “Manage channels”, “Moderate members” or “Manage messages” can and can’t do, and that permissions that are taken away are gone at once, also in an open sheet
 - [x] Three people: a moderator deletes a post, kicks, bans and moves somebody off the stage, but can do nothing to the owner or with roles
 - [x] Older posts, and transferring a Space to another owner
 - [x] Transferring a Space with two hubs (S)

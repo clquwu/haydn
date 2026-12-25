@@ -138,10 +138,10 @@ export async function arrivesBelow(phone: Phone, what: Locator, before: string, 
 /** Long-presses a message until its bar opens. A press misses while a new message is still sliding in. */
 export async function openActions(phone: Phone, message: string) {
   await expect.poll(async () => {
-    // Where somebody can only react, there is no button to reply.
-    const bar = text(phone, '🙏');
-    if (!(await bar.isVisible())) await text(phone, message).last().longPress();
-    return bar.isVisible();
+    // Where somebody can only react there is no button to reply, and a bar with many buttons has fewer emoji.
+    const open = async () => (await phone.screen.getByLabel('Reply to message').isVisible()) || text(phone, '🙏').isVisible();
+    if (!(await open())) await text(phone, message).last().longPress();
+    return open();
   }, { timeout: 15_000 }).toBe(true);
 }
 
@@ -190,7 +190,7 @@ export async function openChannel(phone: Phone, name: string) {
 
 /** The titles and texts of the notifications Haydn is showing. The test tool can't see the banner itself. */
 export const notifications = (phone: Phone) =>
-  adb(phone, 'shell', "dumpsys notification --noredact | grep -E 'NotificationRecord|android.title=|android.text='")
+  adb(phone, 'shell', "dumpsys notification --noredact | grep -E 'NotificationRecord|android.title=|android.text=' || true")
     .split('NotificationRecord').filter((n) => n.includes(`pkg=${'chat.haydn.app'}`)).join('\n');
 
 /** Turns all of a phone's networking off or on. */

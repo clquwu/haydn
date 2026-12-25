@@ -1775,7 +1775,9 @@ private fun HaydnBetaApp(
                                         onDismiss = { actionTargetMessageId = null },
                                         onReact = if (readOnly) null else { emoji ->
                                             scope.launch {
-                                                controller.sendReaction(activeThreadConvo.id, id, emoji).onFailure {
+                                                // The same one again takes it back.
+                                                val mine = target.reactions[state.meAccountIdHex]
+                                                controller.sendReaction(activeThreadConvo.id, id, emoji.takeUnless { it == mine }).onFailure {
                                                     Toast.makeText(
                                                         context, sendError(it, "Couldn’t send your reaction. Try again."), Toast.LENGTH_LONG,
                                                     ).show()

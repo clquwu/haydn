@@ -136,7 +136,7 @@ internal fun SettingsSheet(
                 SheetDivider()
                 SettingSwitchRow(
                     title = "Hide details when locked",
-                    subtitle = "Hide names, messages and replies on the lock screen.",
+                    subtitle = "Don’t show who you’re in a call with. Alerts about messages never show names or text.",
                     checked = state.genericLockscreenAlerts,
                     modifier = inset,
                     onCheckedChange = onToggleGenericLockscreen,
