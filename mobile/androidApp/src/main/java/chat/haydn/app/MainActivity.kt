@@ -1377,7 +1377,9 @@ private fun HaydnBetaApp(
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_RESUME -> {
-                    controller.setForegroundThread(if (screen == BetaScreen.Thread) state.activeConversationId else null)
+                    // After a while away, the lock screen is about to replace the chat. Nobody has read anything until it is gone.
+                    val shown = screen == BetaScreen.Thread && !activity.authSession.requiresUnlock(controller.state.value)
+                    controller.setForegroundThread(if (shown) state.activeConversationId else null)
                 }
                 Lifecycle.Event.ON_PAUSE -> {
                     controller.setForegroundThread(null)

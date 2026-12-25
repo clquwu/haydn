@@ -110,6 +110,8 @@ export async function openChat(phone: Phone, name: string) {
 
 /** Leaves any open chat, sheet or keyboard and opens a bottom tab. */
 export async function openTab(phone: Phone, tab: 'Chats' | 'Spaces' | 'You') {
+  // A test that failed can have left the app lock on.
+  if (lockAsks(phone)) await enterPin(phone, async () => !lockAsks(phone));
   await phone.screen.keyboard.hide();
   for (const label of ['Close sheet', 'Close settings', 'Back to chats', 'Show channels or swipe right']) {
     const button = phone.screen.getByLabel(label).first();
@@ -252,11 +254,14 @@ export function allow(phone: Phone) {
   for (const p of permissions) adb(phone, 'shell', 'pm', 'grant', APP, `android.permission.${p}`);
 }
 
+const lockAsks = (phone: Phone) =>
+  /ConfirmLock|ConfirmDeviceCredential|BiometricPrompt|Credential/.test(adb(phone, 'shell', 'dumpsys window | grep mCurrentFocus'));
+
 /** Unlocks with the PIN set by scripts/two-phones.sh, once the system's lock screen is in front. */
 export async function enterPin(phone: Phone, done: () => Promise<boolean>) {
   await expect.poll(async () => {
     if (await done()) return true;
-    if (/ConfirmLock|ConfirmDeviceCredential|BiometricPrompt|Credential/.test(adb(phone, 'shell', 'dumpsys window | grep mCurrentFocus'))) {
+    if (lockAsks(phone)) {
       adb(phone, 'shell', 'input text 1234; input keyevent KEYCODE_ENTER');
       await new Promise((r) => setTimeout(r, 2_000));
     }
