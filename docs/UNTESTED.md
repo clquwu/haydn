@@ -189,6 +189,21 @@ Not in the first version, so none of this holds up the launch.
 - [x] A voice note whose sending fails after the chat was closed or the app locked is still there to try again
 - [ ] Publishing Space records to Quilibrium. Never sent: this needs your approval first (S for the encoding)
 
+## Messages over Quilibrium
+On three private nodes on one Mac, with the real node software.
+- [x] One person alone changes nothing. When both turn it on, the chat moves, and back when one turns it off
+- [x] One copy goes to our node, the other to somebody else's
+- [x] Texts, a long one, a photo, a reply, a reaction, a group, and calls in such a chat
+- [x] No Haydn server answers, also after a restart of the app
+- [x] Any one node stops answering, or all of them: then the servers carry the messages
+- [x] A phone that was offline, and one that is locked
+- [x] A chat moves to other nodes when its own are no longer known (U)
+- [x] With a SOCKS5 proxy, no connection goes around it (U)
+- [ ] A chat with a phone that has an older version of the app (U for what it is told)
+- [ ] A phone that was away for more than 7 days (U, with a moved clock)
+- [ ] Battery and data of a phone that uses it all day
+- [ ] The public network. It needs the owner's approval first
+
 ## Installing a node (`haydn-node` and Space hub packages)
 - [ ] `Dockerfile`, `Dockerfile.tee`, `docker-compose.yml`, `setup.sh`, `update.sh`, `move.sh` and `harden.sh` on a real Linux server (their steps are tested with stand-ins for Docker and SSH)
 - [ ] Storing files and backups on the real Sia network, and `setup.sh sia` with the real s3d (S, with stand-ins)

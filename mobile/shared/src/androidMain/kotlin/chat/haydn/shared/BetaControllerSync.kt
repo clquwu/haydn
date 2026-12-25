@@ -65,12 +65,14 @@ internal suspend fun AndroidHaydnBetaController.syncNowInternal(): Result<Unit> 
         val mail = async { runCatching { readLinkedBrowsers() }.getOrDefault(emptyMap()) }
         askWhatChanged() to mail.await()
     }
+    syncQuilibrium(news)
     val (known, needsAll) = serializedTx {
         changeMemory.last = news
         runCatching { beginSync(news, mail, startedAtMs) }
     }.getOrElse { return@withLock Result.failure(it) }
     val sync = known ?: (if (needsAll) beginFullSync(news) else Result.success(null))
         .getOrElse { return@withLock Result.failure(it) }
+        ?: serializedTx { beginSyncWithoutServers() }
         ?: return@withLock Result.success(Unit)
     for (groupId in sync.only ?: serializedTx { bundle.conversationMeta.keys.toList() }) {
         do serializedTx {
@@ -354,6 +356,13 @@ private suspend fun AndroidHaydnBetaController.beginShortSync(chats: List<String
     return SyncRound(bundle.appState.meAccountIdHex, issues, ownFresh, only = chats)
 }
 
+/** Chats over Quilibrium don't need a server for every message. */
+private fun AndroidHaydnBetaController.beginSyncWithoutServers(): SyncRound? {
+    if (!bundle.appState.isOnboarded || bundle.appState.relayConnected || stateStore.needsReload) return null
+    return chatsWithoutServers().filter { it in quilibriumMemory.news || hasUnsent(it) }.takeIf { it.isNotEmpty() }
+        ?.let { SyncRound(bundle.appState.meAccountIdHex, mutableListOf(), ownFresh = false, only = it) }
+}
+
 /** Also when the account was deleted: its chats are closed then, and there is nothing more to check. */
 private suspend fun AndroidHaydnBetaController.isUpToDate(peer: String, issues: MutableList<String>): Boolean {
     if (isDeletedContact(peer)) return true
@@ -388,7 +397,9 @@ private suspend fun AndroidHaydnBetaController.syncChat(groupId: String, sync: S
     // Nothing happens in an archived chat any more, so nobody has to ask its server, which may be gone.
     if (isConversationFenced(groupId) && bundle.appState.conversations.any { it.id == groupId && it.isReadOnlyArchive }) return true
     // In the turn of the chat, because checking all contacts in one would hold up every message and call.
-    if (!sync.ownFresh || !sync.peerFresh.getOrPut(peer) { isUpToDate(peer, syncIssues) }) return false
+    val checked = sync.ownFresh && sync.peerFresh.getOrPut(peer) { isUpToDate(peer, syncIssues) }
+    if (checked) bundle.conversationMeta[groupId]?.let { noteAccountsChecked(it) }
+    else if (bundle.conversationMeta[groupId]?.let { goesOnWithoutServers(it) } != true) return false
     // Read after the check, which can change or stop the chat.
     val liveMeta = bundle.conversationMeta[groupId] ?: return true
     if (isConversationFenced(groupId)) return true
@@ -396,7 +407,9 @@ private suspend fun AndroidHaydnBetaController.syncChat(groupId: String, sync: S
     var finished = false
     refusedChats.remove(groupId)
 
-    if (liveMeta.isOwner) {
+    if (!checked) {
+        // Setting up a chat needs its server.
+    } else if (liveMeta.isOwner) {
         runCatching { serviceOwnerPendingRpcsAndEnrollment(liveMeta) }
             .onFailure { syncIssues += "setting up a chat you started" }
     } else if (!liveMeta.enrollmentComplete ||
@@ -416,7 +429,8 @@ private suspend fun AndroidHaydnBetaController.syncChat(groupId: String, sync: S
         if (groupId in bundle.chatsToTellRead) {
             runCatching { sendReadReceipt(groupId) }.onFailure { syncIssues += "sending a read receipt" }
         }
-        bundle.conversationMeta[groupId]?.takeIf { serversNeedWork(it) }?.let { settleServers(it) }
+        bundle.conversationMeta[groupId]?.takeIf { checked && serversNeedWork(it) }?.let { settleServers(it) }
+        if (quilibriumNeedsWork(latestMeta)) settleQuilibrium(groupId)
         // Both accounts were just checked, so a chat with nothing left to send needs no second check.
         val unsent = hasUnsent(groupId)
         val reconcileRes = runCatching {
@@ -431,7 +445,7 @@ private suspend fun AndroidHaydnBetaController.syncChat(groupId: String, sync: S
         val afterReconcile = bundle.conversationMeta[groupId] ?: latestMeta
         // Audit R4-H01 / R5-H09: NEVER invoke pollConversationMessages if reconcileOutboxDrafts failed or tripped fence!
         if (reconcileOk && !isConversationFenced(groupId)) {
-            runCatching { finished = pollConversationMessages(afterReconcile); if (finished) sync.unread -= groupId }
+            runCatching { finished = pollConversationMessages(afterReconcile); if (finished) { sync.unread -= groupId; quilibriumMemory.news -= groupId } }
                 .onFailure { syncIssues += "checking for new messages" }
         }
     }

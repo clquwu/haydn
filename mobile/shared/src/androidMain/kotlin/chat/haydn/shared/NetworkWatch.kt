@@ -29,6 +29,9 @@ object NetworkWatch {
     /** Goes up each time the phone is online again, which is a good moment to look for messages. */
     val returns: StateFlow<Int> = returnsFlow.asStateFlow()
 
+    /** Ends what isn't an [HttpURLConnection]. */
+    @Volatile internal var endOthers: () -> Unit = {}
+
     internal fun <T : HttpURLConnection> watch(connection: T): T = connection.also { open += it }
 
     internal fun start(context: Context) {
@@ -55,6 +58,10 @@ object NetworkWatch {
     internal fun endAll(closer: Executor) {
         // Not with toList(), which asks for the size first. Android can drop a connection right after, and then it throws.
         val waiting = synchronized(open) { buildList { for (connection in open) add(connection) }.also { open.clear() } }
-        closer.execute { waiting.forEach { runCatching { it.disconnect() } } }
+        val others = endOthers
+        closer.execute {
+            waiting.forEach { runCatching { it.disconnect() } }
+            runCatching { others() }
+        }
     }
 }

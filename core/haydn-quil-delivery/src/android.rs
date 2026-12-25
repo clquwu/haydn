@@ -1,0 +1,227 @@
+//! What `QuilibriumNative.kt` calls. Every call may block, so never from the main thread.
+
+use crate::{merge, Delivery, Error, Reply, Result};
+use jni::objects::{JByteArray, JClass, JObject, JString};
+use jni::sys::{jboolean, jbyteArray, jlong, jobjectArray, jstring};
+use jni::JNIEnv;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::{Arc, OnceLock};
+
+const DONE: u8 = 0;
+const INCOMPLETE: u8 = 1;
+const ASK_SERVER: u8 = 2;
+
+fn runtime() -> &'static tokio::runtime::Runtime {
+    static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+    RUNTIME.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().expect("threads can be started")
+    })
+}
+
+/// Errors and panics become an `IOException`, and the answer is then `default`.
+fn run<T>(env: &mut JNIEnv, default: T, work: impl FnOnce(&mut JNIEnv) -> Result<T>) -> T {
+    let why = match catch_unwind(AssertUnwindSafe(|| work(env))) {
+        Ok(Ok(answer)) => return answer,
+        Ok(Err(error)) => error.to_string(),
+        Err(_) => "Quilibrium stopped unexpectedly".to_string(),
+    };
+    if !env.exception_check().unwrap_or(true) {
+        let _ = env.throw_new("java/io/IOException", why);
+    }
+    default
+}
+
+impl From<jni::errors::Error> for Error {
+    fn from(_: jni::errors::Error) -> Self {
+        Error::Other("Android didn't take the answer")
+    }
+}
+
+/// # Safety
+/// `handle` comes from `open` and `close` wasn't called with it.
+unsafe fn delivery(handle: jlong) -> Arc<Delivery> {
+    let held = unsafe { &*(handle as *const Arc<Delivery>) };
+    held.clone()
+}
+
+fn text(env: &mut JNIEnv, from: &JString) -> Result<String> {
+    Ok(env.get_string(from)?.into())
+}
+
+#[no_mangle]
+extern "system" fn Java_chat_haydn_shared_QuilibriumNative_open(mut env: JNIEnv, _: JClass, folder: JString) -> jlong {
+    run(&mut env, 0, |env| {
+        let folder = text(env, &folder)?;
+        let delivery = Arc::new(Delivery::open(std::path::Path::new(&folder))?);
+        Ok(Box::into_raw(Box::new(delivery)) as jlong)
+    })
+}
+
+/// # Safety
+/// See [`delivery`]. No other call may be under way.
+#[no_mangle]
+unsafe extern "system" fn Java_chat_haydn_shared_QuilibriumNative_close(mut env: JNIEnv, _: JClass, handle: jlong) {
+    run(&mut env, (), |_| {
+        drop(unsafe { Box::from_raw(handle as *mut Arc<Delivery>) });
+        Ok(())
+    })
+}
+
+/// # Safety
+/// See [`delivery`].
+#[no_mangle]
+unsafe extern "system" fn Java_chat_haydn_shared_QuilibriumNative_setChat(mut env: JNIEnv, _: JClass, handle: jlong, chat: JString) {
+    let delivery = unsafe { delivery(handle) };
+    run(&mut env, (), |env| {
+        let chat = serde_json::from_str(&text(env, &chat)?).map_err(|_| Error::Other("not a chat"))?;
+        delivery.set_chat(&chat)
+    })
+}
+
+/// # Safety
+/// See [`delivery`].
+#[no_mangle]
+unsafe extern "system" fn Java_chat_haydn_shared_QuilibriumNative_forgetChat(mut env: JNIEnv, _: JClass, handle: jlong, group: JString) {
+    let delivery = unsafe { delivery(handle) };
+    run(&mut env, (), |env| delivery.forget_chat(&text(env, &group)?))
+}
+
+/// # Safety
+/// See [`delivery`].
+#[no_mangle]
+unsafe extern "system" fn Java_chat_haydn_shared_QuilibriumNative_exchange(
+    mut env: JNIEnv,
+    _: JClass,
+    handle: jlong,
+    group: JString,
+    request: JByteArray,
+) -> jbyteArray {
+    let delivery = unsafe { delivery(handle) };
+    run(&mut env, std::ptr::null_mut(), |env| {
+        let (group, request) = (text(env, &group)?, env.convert_byte_array(&request)?);
+        let (kind, reply) = match delivery.exchange(&group, &request)? {
+            Reply::Done(reply) => (DONE, reply),
+            Reply::Incomplete(reply) => (INCOMPLETE, reply),
+            Reply::AskServer => (ASK_SERVER, Vec::new()),
+        };
+        Ok(env.byte_array_from_slice(&[&[kind], &reply[..]].concat())?.into_raw())
+    })
+}
+
+/// # Safety
+/// See [`delivery`].
+#[no_mangle]
+unsafe extern "system" fn Java_chat_haydn_shared_QuilibriumNative_sync(
+    mut env: JNIEnv,
+    _: JClass,
+    handle: jlong,
+    groups: JString,
+    proxy: JString,
+) -> jstring {
+    let delivery = unsafe { delivery(handle) };
+    run(&mut env, std::ptr::null_mut(), |env| {
+        let groups: Option<Vec<String>> = serde_json::from_str(&text(env, &groups)?).map_err(|_| Error::Other("not a list of chats"))?;
+        let proxy = text(env, &proxy)?;
+        delivery.set_proxy((!proxy.is_empty()).then_some(proxy));
+        let synced = runtime().block_on(delivery.sync(groups.as_deref()))?;
+        let answer = serde_json::to_string(&synced).map_err(|_| Error::Other("can't be written"))?;
+        Ok(env.new_string(answer)?.into_raw())
+    })
+}
+
+/// True if a node has everything now.
+///
+/// # Safety
+/// See [`delivery`].
+#[no_mangle]
+unsafe extern "system" fn Java_chat_haydn_shared_QuilibriumNative_send(
+    mut env: JNIEnv,
+    _: JClass,
+    handle: jlong,
+    group: JString,
+    proxy: JString,
+) -> jboolean {
+    let delivery = unsafe { delivery(handle) };
+    run(&mut env, 0, |env| {
+        let (group, proxy) = (text(env, &group)?, text(env, &proxy)?);
+        delivery.set_proxy((!proxy.is_empty()).then_some(proxy));
+        runtime().block_on(delivery.send(&group))?;
+        Ok(!delivery.is_waiting(&group)? as jboolean)
+    })
+}
+
+/// # Safety
+/// See [`delivery`].
+#[no_mangle]
+unsafe extern "system" fn Java_chat_haydn_shared_QuilibriumNative_forServer(mut env: JNIEnv, _: JClass, handle: jlong, group: JString) -> jobjectArray {
+    let delivery = unsafe { delivery(handle) };
+    run(&mut env, std::ptr::null_mut(), |env| {
+        let requests = delivery.for_server(&text(env, &group)?)?;
+        let list = env.new_object_array(requests.len() as i32, "[B", JObject::null())?;
+        for (index, request) in requests.iter().enumerate() {
+            let request = env.byte_array_from_slice(request)?;
+            env.set_object_array_element(&list, index as i32, &request)?;
+            env.delete_local_ref(request)?;
+        }
+        Ok(list.into_raw())
+    })
+}
+
+/// # Safety
+/// See [`delivery`].
+#[no_mangle]
+unsafe extern "system" fn Java_chat_haydn_shared_QuilibriumNative_handedOver(
+    mut env: JNIEnv,
+    _: JClass,
+    handle: jlong,
+    group: JString,
+    request: JByteArray,
+) {
+    let delivery = unsafe { delivery(handle) };
+    run(&mut env, (), |env| delivery.handed_over(&text(env, &group)?, &env.convert_byte_array(&request)?))
+}
+
+/// # Safety
+/// See [`delivery`].
+#[no_mangle]
+unsafe extern "system" fn Java_chat_haydn_shared_QuilibriumNative_networkChanged(mut env: JNIEnv, _: JClass, handle: jlong) {
+    let delivery = unsafe { delivery(handle) };
+    run(&mut env, (), |_| {
+        delivery.network_changed();
+        Ok(())
+    })
+}
+
+/// # Safety
+/// See [`delivery`].
+#[no_mangle]
+unsafe extern "system" fn Java_chat_haydn_shared_QuilibriumNative_cleanUp(mut env: JNIEnv, _: JClass, handle: jlong) {
+    let delivery = unsafe { delivery(handle) };
+    run(&mut env, (), |_| delivery.clean_up())
+}
+
+/// # Safety
+/// See [`delivery`].
+#[no_mangle]
+unsafe extern "system" fn Java_chat_haydn_shared_QuilibriumNative_chats(mut env: JNIEnv, _: JClass, handle: jlong) -> jstring {
+    let delivery = unsafe { delivery(handle) };
+    run(&mut env, std::ptr::null_mut(), |env| {
+        let groups: Vec<String> = delivery.chats()?.into_iter().map(|chat| chat.group).collect();
+        let answer = serde_json::to_string(&groups).map_err(|_| Error::Other("can't be written"))?;
+        Ok(env.new_string(answer)?.into_raw())
+    })
+}
+
+#[no_mangle]
+extern "system" fn Java_chat_haydn_shared_QuilibriumNative_merge(
+    mut env: JNIEnv,
+    _: JClass,
+    request: JByteArray,
+    own: JByteArray,
+    server: JByteArray,
+) -> jbyteArray {
+    run(&mut env, std::ptr::null_mut(), |env| {
+        let [request, own, server] = [request, own, server].map(|bytes| env.convert_byte_array(&bytes));
+        Ok(env.byte_array_from_slice(&merge(&request?, &own?, &server?))?.into_raw())
+    })
+}

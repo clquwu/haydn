@@ -260,11 +260,7 @@ internal suspend fun AndroidHaydnBetaController.transmitAdmittedDraftLocked(
     if (!currentMeta.enrollmentComplete) return
 
     // Gate actual cryptographic send/upload strictly on statement freshness (Audit H-01, R2-C02)
-    val freshOk = runCatching {
-        refreshOwnStatementsStrict()
-        refreshPeerStatementsStrict(currentMeta.peerAccountIdHex)
-    }.isSuccess
-    if (!freshOk) {
+    if (!areAccountsChecked(currentMeta)) {
         // Safely queued offline; will reconcile once statements refresh
         val waiting = bundle.withWaitingShown(conversationId)
         if (waiting != bundle) commitBundle(waiting)
@@ -473,11 +469,7 @@ internal suspend fun AndroidHaydnBetaController.reconcileOutboxDrafts(
     if (drafts.isEmpty()) return true
 
     // Fail closed if statement freshness cannot be established
-    val freshOk = runCatching {
-        refreshOwnStatementsStrict()
-        refreshPeerStatementsStrict(meta.peerAccountIdHex)
-    }.isSuccess
-    if (!freshOk) return false
+    if (!areAccountsChecked(meta)) return false
 
     if (isConversationFenced(meta.groupIdHex)) return false
     sendWaiting(meta.groupIdHex, after = after, onMore = onMore)
@@ -587,7 +579,7 @@ internal suspend fun AndroidHaydnBetaController.retireContiguousPrefixOnEndpoint
     val peerStmt = bundle.peerStatementsJson[meta.peerAccountIdHex] ?: error("Missing peer statement for retire_sends")
     val relay = relayClient()
     // Audit M-05: pre-fetch Owner RPC session OUTSIDE CoppiceEndpoint to avoid FFI reentry!
-    val ownerSession = preFetchOwnerSession(meta.groupIdHex, meta.originOperatorUrl)
+    val ownerSession = ownerSessionFor(meta)
     val epNs = endpointNs(meta.groupIdHex, meta.endpointAttempt)
     val epKs = keyStoreFor(epNs)
     val epCfg = existingEndpointConfig(meta, epNs)
@@ -654,7 +646,7 @@ internal suspend fun AndroidHaydnBetaController.transmitImmutableDraft(
     return try {
         val relay = relayClient()
         // Audit M-05: pre-fetch Owner RPC session OUTSIDE CoppiceEndpoint so transport callbacks NEVER reenter FFI!
-        val ownerSession = preFetchOwnerSession(meta.groupIdHex, meta.originOperatorUrl)
+        val ownerSession = ownerSessionFor(meta)
         val epNs = endpointNs(meta.groupIdHex, meta.endpointAttempt)
         val epKs = keyStoreFor(epNs)
         val epCfg = existingEndpointConfig(meta, epNs)
@@ -725,8 +717,10 @@ internal suspend fun AndroidHaydnBetaController.transmitImmutableDraft(
         val op = reply.getJSONObject("operation")
         val msgId = if (op.isNull("message_id")) null else op.optString("message_id", "").ifEmpty { null }
         val pending = op.optBoolean("upload_pending", true)
-        val status = if (!pending) BetaDeliveryStatus.SENT_TO_RELAY else BetaDeliveryStatus.QUEUED_OFFLINE
-        if (!pending) wakePeer(meta, exactEventBytes)
+        // So far a chat over Quilibrium only left it on this phone. It is tried again like any other that isn't sent.
+        val sent = !pending && (!meta.isOnQuilibrium() || sendOverQuilibrium(meta))
+        val status = if (sent) BetaDeliveryStatus.SENT_TO_RELAY else BetaDeliveryStatus.QUEUED_OFFLINE
+        if (sent) wakePeer(meta, exactEventBytes)
         SendTry(status, msgId)
     } catch (cf: CoppiceFailure) {
         logSendFailure(draft.sequence, cf)
@@ -788,11 +782,12 @@ internal suspend fun AndroidHaydnBetaController.pollConversationMessages(meta: C
     val peerStmt = bundle.peerStatementsJson[meta.peerAccountIdHex] ?: return false
     val relay = relayClient()
     // Audit M-05: pre-fetch Owner RPC session OUTSIDE CoppiceEndpoint!
-    val ownerSession = preFetchOwnerSession(meta.groupIdHex, meta.originOperatorUrl)
+    val ownerSession = ownerSessionFor(meta)
     val epNs = endpointNs(meta.groupIdHex, meta.endpointAttempt)
     val epKs = keyStoreFor(epNs)
     val epCfg = existingEndpointConfig(meta, epNs)
-    val transport = makeEndpointTransport(meta, relay, allowEgress = true, ownerSession = ownerSession)
+    var atServer = false
+    val transport = makeEndpointTransport(meta, relay, allowEgress = true, ownerSession = ownerSession) { atServer }
 
     var shouldClearPending = false
     var allRead = false
@@ -800,8 +795,23 @@ internal suspend fun AndroidHaydnBetaController.pollConversationMessages(meta: C
         withEndpoint(meta, epCfg, epKs, transport) { ep ->
             // Audit R5-H09: verify & reconcile exact endpoint account pins BEFORE poll_delivery!
             shouldClearPending = reconcileEndpointAccountPins(ep, meta, myStmt, peerStmt)
-            val report = decodeOk(ep.call("""{"op":"poll_delivery"}""".toByteArray()))
-            allRead = !report.optBoolean("mailbox_more") && report.optInt("unavailable") == 0
+            fun readAll(): Boolean {
+                val report = decodeOk(ep.call("""{"op":"poll_delivery"}""".toByteArray()))
+                return !report.optBoolean("mailbox_more") && report.optInt("unavailable") == 0
+            }
+            allRead = readAll()
+            if (meta.readsQuilibrium() && serverMayHaveMore(meta)) {
+                atServer = true
+                try {
+                    allRead = readAll() && allRead
+                } catch (e: CoppiceFailure) {
+                    if (e.code == "unauthorized" || e.code == "conflict") throw e
+                    // Once it is back, it says whether it has anything.
+                    allRead = allRead && serverOutages.isSilent(OhttpRoutingPolicy.normalizeOrigin(meta.originOperatorUrl))
+                } finally {
+                    atServer = false
+                }
+            }
             decodeOk(
                 ep.call(
                     JSONObject().put("op", "messages").put("after", meta.messageCursor).put("limit", 32)
@@ -1042,7 +1052,7 @@ internal suspend fun AndroidHaydnBetaController.pollConversationMessages(meta: C
                 timed = timed.withTimer(decoded) { mutableMsgs.add(timerNotice(decoded.eventIdHex, peerName, k.seconds, minOf(safeTs, nowMs))) }
             }
             is EventKind.Unknown -> if (decoded.important) addNotice(updateNeededNotice(decoded.eventIdHex, peerName, safeTs))
-            is EventKind.ChatServers -> servers = servers.withServersFrom(k, testBuild, ::mayContact)
+            is EventKind.ChatServers -> servers = servers.withServersFrom(k, testBuild, ::mayContact).withQuilibriumFrom(k, nowMs)
             is EventKind.ReadReceipt -> if (bundle.appState.readReceiptsEnabled) {
                 timed = timed.withReadByPeer(k.upToIdHex, safeTs, mutableMsgs, hydratedOlderMessages[convo.id].orEmpty())
             }

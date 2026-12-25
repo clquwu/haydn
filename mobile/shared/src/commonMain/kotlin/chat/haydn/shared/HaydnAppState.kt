@@ -56,6 +56,8 @@ data class HaydnAppState(
     val ohttpGatewayUrl: String = "",
     val hideIpFromContacts: Boolean = true,
     val keepChatsOnTwoServers: Boolean = true,
+    /** See `Quilibrium.kt`. Only in chats where both people turned it on. */
+    val messagesOverQuilibrium: Boolean = false,
     val genericLockscreenAlerts: Boolean = true,
     /** Keeps checking for calls and messages while the app is closed. */
     val stayConnected: Boolean = true,
@@ -223,6 +225,13 @@ data class HaydnAppState(
             observer = "Hiding & disappearing messages",
             visibility = "“Hide on this phone” only hides the message here. Others can still see it. Disappearing messages are deleted from every phone in the chat when their time is up. A phone that is off, or has closed Haydn, deletes them the next time Haydn runs. Someone can still copy or photograph them first.",
         ),
+    ) + listOfNotNull(
+        PrivacyObserverRow(
+            observer = "Quilibrium nodes",
+            visibility = "In chats where both of you turned Quilibrium on, its nodes see " +
+                (if (socks5ProxyAddress.isNotBlank()) "your proxy’s address" else "your IP address") +
+                ", the other person’s, and the time and size of encrypted messages. They don’t see your accounts, names, or what you write. Haydn’s servers still hear that something was sent, so they can wake the other phone.",
+        ).takeIf { messagesOverQuilibrium },
     )
 }
 

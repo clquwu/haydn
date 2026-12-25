@@ -277,6 +277,8 @@ data class PersistedBetaBundle(
     /** Statement JSONs still needing publication confirmation across all configured operators (Audit R4-H02). */
     val pendingStatementPublicationJson: String? = null,
     val peerStatementsJson: Map<String, String> = emptyMap(),
+    /** By chat over Quilibrium, when both accounts were last found unchanged, see `goesOnWithoutServers`. */
+    val accountsCheckedAtMs: Map<String, Long> = emptyMap(),
     val conversationMeta: Map<String, ConversationCryptoMeta> = emptyMap(),
     /** Chats where the other person hasn't got this account's new display name yet. */
     val chatsWithOldName: Set<String> = emptySet(),
@@ -549,6 +551,7 @@ data class ConversationCryptoMeta(
     val serversRevision: Long = 0L,
     /** Where the chat's owner moved it, while this phone still has to be allowed to contact one of them. */
     val offeredServers: List<String> = emptyList(),
+    val quilibrium: QuilibriumUse = QuilibriumUse(),
     /** Unlinkable capability-token enrollment mailbox channels & caps (zero account IDs on wire). */
     val toOwnerMailboxChannel: String = "",
     val toOwnerMailboxCap: String = "",

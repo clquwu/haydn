@@ -350,6 +350,68 @@ compensation and under reasonable terms and conditions that are
 demonstrably free of any unfair discrimination".
 
 
+Quilibrium library
+
+Haydn's own library for Quilibrium includes the third-party code below, besides Coppice and some of its dependencies. Their licenses are the ones they declare. The text of the MIT license is above and that of the Apache License 2.0 at the end. The Streamlined NTRU Prime code in pqcrypto-ntruprime comes from PQClean and is in the public domain.
+
+arrayvec, 0.7.9, MIT OR Apache-2.0
+atomic-waker, 1.1.2, Apache-2.0 OR MIT
+bs58, 0.5.1, MIT/Apache-2.0
+bytes, 1.12.2, MIT
+cesu8, 1.1.0, Apache-2.0/MIT
+clatter, 2.2.0, MIT
+combine, 4.6.10, MIT
+displaydoc, 0.2.7, MIT OR Apache-2.0
+dunce, 1.0.5, CC0-1.0 OR MIT-0 OR Apache-2.0
+equivalent, 1.0.3, Apache-2.0 OR MIT
+fn-dsa, 0.3.0, Unlicense
+fn-dsa-comm, 0.3.0, Unlicense
+fn-dsa-kgen, 0.3.0, Unlicense
+fn-dsa-sign, 0.3.0, Unlicense
+fn-dsa-vrfy, 0.3.0, Unlicense
+fnv, 1.0.7, Apache-2.0 / MIT
+futures-core, 0.3.34, MIT OR Apache-2.0
+futures-sink, 0.3.34, MIT OR Apache-2.0
+glob, 0.3.4, MIT OR Apache-2.0
+h2, 0.4.21, MIT
+http, 1.6.0, MIT OR Apache-2.0
+indexmap, 2.15.0, Apache-2.0 OR MIT
+jni, 0.21.1, MIT/Apache-2.0
+jni-sys, 0.3.1, MIT OR Apache-2.0
+jni-sys, 0.4.1, MIT OR Apache-2.0
+jni-sys-macros, 0.4.1, MIT OR Apache-2.0
+jobserver, 0.1.36, MIT OR Apache-2.0
+log, 0.4.35, MIT OR Apache-2.0
+mio, 1.2.6, MIT
+pin-project-lite, 0.2.19, Apache-2.0 OR MIT
+pqcrypto-internals, 0.2.11, MIT OR Apache-2.0
+pqcrypto-ntruprime, 0.1.6, MIT OR Apache-2.0
+pqcrypto-traits, 0.3.5, MIT OR Apache-2.0
+same-file, 1.0.6, Unlicense/MIT
+sha2, 0.10.9, MIT OR Apache-2.0
+slab, 0.4.12, MIT
+socket2, 0.6.7, MIT OR Apache-2.0
+thiserror-impl-no-std, 2.0.2, MIT OR Apache-2.0
+thiserror-no-std, 2.0.2, MIT OR Apache-2.0
+tinyvec, 1.13.3, Zlib OR Apache-2.0 OR MIT
+tokio, 1.55.0, MIT
+tokio-macros, 2.7.2, MIT
+tokio-util, 0.7.20, MIT
+tracing, 0.1.45, MIT
+tracing-core, 0.1.37, MIT
+walkdir, 2.5.1, Unlicense/MIT
+
+Under the MIT license alone:
+bytes, slab, Copyright (c) 2018, 2019 Carl Lerche
+clatter, Copyright (c) 2025 Joni Lepistö
+combine, Copyright (c) 2015 Markus Westerlind
+h2, Copyright (c) 2017 h2 authors
+mio, Copyright (c) 2014 Carl Lerche and other MIO contributors
+tokio, tokio-util, Copyright (c) Tokio Contributors
+tokio-macros, Copyright (c) 2019 Yoshua Wuyts, Copyright (c) Tokio Contributors
+tracing, tracing-core, Copyright (c) 2019 Tokio Contributors
+
+
 Apache License
                         Version 2.0, January 2004
                      http://www.apache.org/licenses/

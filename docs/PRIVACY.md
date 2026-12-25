@@ -42,6 +42,19 @@ Servers keep encrypted backups of all this for about 8 days, and of message back
 - Your contacts don't see your IP address while **Hide my IP address from contacts** is on. Calls then go through a call server, which can't listen.
 - **During a call, one server can link your IP address and your account.** The app contacts the call server directly. It runs on one of your chat's servers, which also knows which account asked for it. It sees the addresses and the amount of data.
 
+## Messages over Quilibrium
+
+**Not in the released app yet.** It works in test builds, on nodes of our own, and is off until you turn it on.
+
+[Quilibrium](https://quilibrium.com) is a network of nodes that many people run. In a chat where both people turned this on, messages go over its nodes instead of Haydn's servers.
+
+- **A node sees** your IP address, when you look for messages, and the time and size of each encrypted message in an inbox with a random address. One phone writes there and the other one reads, so a node can tell **which two IP addresses chat with each other**. The app contacts nodes directly. With a proxy they see the proxy's address.
+- **A node doesn't see** your accounts, your usernames, or anything you write.
+- Each message goes to two nodes. Once Haydn runs some of its own, one copy is on one of ours, and the other on somebody else's. **We could then put together** the times and IP addresses that our nodes see with what our servers know about accounts. As long as we run all of Haydn's own servers we could do that without Quilibrium too. Once somebody independent runs one of them, a node of ours is the weaker spot.
+- Nodes delete messages after 7 days. The sender's phone sends one again if the other phone didn't get it by then.
+- **Haydn's servers still have a part in it.** They hear that something was sent, so they can wake the other phone, and still know who has a chat with whom. They also carry files and calls, and messages that no node takes.
+- Only the servers can say that somebody removed a device. If none of them answers, a chat over Quilibrium goes on for up to 24 hours after the last check. So a removal can take that long to have an effect on such a chat.
+
 ## Computers of the future
 
 Messages, files and invites by link are protected against quantum computers. Three things aren't yet. Somebody who records them today could open them if such a computer is ever built:

@@ -279,6 +279,8 @@ class AndroidHaydnBetaController(
     internal var lastFullHousekeepingAtMs: Long = 0L
     internal val changeMemory = ChangeMemory()
     internal val holdTimes = HoldTimes()
+    internal val quilibrium = QuilibriumDelivery(File(appContext.noBackupFilesDir, "haydn-quilibrium")).also { NetworkWatch.endOthers = it::networkChanged }
+    internal val quilibriumMemory = QuilibriumMemory()
     internal var nextHistoryAtMs = 0L
 
     /**
@@ -1296,6 +1298,8 @@ class AndroidHaydnBetaController(
         }
     }
 
+    override val canUseQuilibrium: Boolean get() = quilibriumNodes().isNotEmpty()
+
     override suspend fun updatePrivacySettings(
         hideIpFromContacts: Boolean?,
         genericLockscreenAlerts: Boolean?,
@@ -1305,12 +1309,17 @@ class AndroidHaydnBetaController(
         keepChatsOnTwoServers: Boolean?,
         tellAboutPhotoPlaces: Boolean?,
         askBeforeFiles: Boolean?,
+        messagesOverQuilibrium: Boolean?,
     ) {
         val mustDropDirectVoice = serializedTx {
             val cur = bundle.appState
             val nextHideIp = hideIpFromContacts ?: cur.hideIpFromContacts
             // Turned off, the servers hear it with the next sync, also after a try that failed just now.
             if (keepChatsOnTwoServers != null) secondServerRetryAtMs.clear()
+            if (messagesOverQuilibrium != null) {
+                quilibriumMemory.routeRetryAtMs.clear()
+                if (testBuild) android.util.Log.i("HaydnQuilibrium", if (messagesOverQuilibrium) "turned on" else "turned off")
+            }
             commitBundle(
                 bundle.copy(
                     appState = cur.copy(
@@ -1322,6 +1331,7 @@ class AndroidHaydnBetaController(
                         keepChatsOnTwoServers = keepChatsOnTwoServers ?: cur.keepChatsOnTwoServers,
                         tellAboutPhotoPlaces = tellAboutPhotoPlaces ?: cur.tellAboutPhotoPlaces,
                         askBeforeFiles = askBeforeFiles ?: cur.askBeforeFiles,
+                        messagesOverQuilibrium = messagesOverQuilibrium ?: cur.messagesOverQuilibrium,
                     ),
                 ).let { if (readReceiptsEnabled == false) it.withoutReadReceipts() else it },
             )
@@ -4056,6 +4066,8 @@ class AndroidHaydnBetaController(
         relay: HttpRelayClient,
         allowEgress: Boolean,
         ownerSession: Pair<String, String>?,
+        /** For a chat over Quilibrium: ask its servers now, instead of what came from the nodes. */
+        atServer: () -> Boolean = { false },
     ): CoppiceByteTransport = CoppiceByteTransport { kind, _, req ->
         // Audit H-04, R2-C02, R4-H01: fence delivery egress whenever live OR persisted quarantine is active!
         if (!allowEgress || meta.egressFenced || isConversationFenced(meta.groupIdHex)) {
@@ -4063,11 +4075,12 @@ class AndroidHaydnBetaController(
         }
         val strictOp = meta.originOperatorUrl.ifEmpty { null }
         if (kind == 0) {
-            relay.exchangeDeliveryBlocking(
-                req, strictOp, meta.secondOperatorUrl.ifEmpty { null },
+            fun askServer(request: ByteArray) = relay.exchangeDeliveryBlocking(
+                request, strictOp, meta.secondOperatorUrl.ifEmpty { null },
                 onLostChat = { chatsLostByServer += meta.groupIdHex },
                 onRefused = { refusedChats += meta.groupIdHex },
             )
+            if (atServer() || !meta.usesQuilibriumFor(req)) askServer(req) else quilibrium.exchange(meta.groupIdHex, req, ::askServer)
         } else {
             // Audit M-05: NEVER reenter CoppiceAccount inside a CoppiceEndpoint transport callback!
             val (tok, base) = ownerSession

@@ -79,6 +79,7 @@ internal fun SettingsSheet(
 ) {
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
+    val canUseQuilibrium = remember(controller) { controller.canUseQuilibrium }
     var linkedDevices by remember { mutableStateOf(false) }
     var networkPrivacy by remember { mutableStateOf(false) }
     var deleteAccount by remember { mutableStateOf(false) }
@@ -197,6 +198,16 @@ internal fun SettingsSheet(
                     onCheckedChange = { on -> scope.launch { saveOrSay(context) { controller.updatePrivacySettings(keepChatsOnTwoServers = on) } } },
                 )
                 SheetDivider()
+                if (canUseQuilibrium) {
+                    SettingSwitchRow(
+                        title = "Send messages over Quilibrium",
+                        subtitle = "A network of nodes that many people run. They see your IP address, but not your account or what you write. It’s used in chats where both of you turn this on. Files, calls and usernames still need Haydn’s servers.",
+                        checked = state.messagesOverQuilibrium,
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+                        onCheckedChange = { on -> scope.launch { saveOrSay(context) { controller.updatePrivacySettings(messagesOverQuilibrium = on) } } },
+                    )
+                    SheetDivider()
+                }
                 SheetRow("Network privacy & relay verification", Icons.Rounded.Shield, state.relayStatusLabel) {
                     networkPrivacy = true
                 }

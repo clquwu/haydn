@@ -1,0 +1,26 @@
+[package]
+name = "haydn-quil-client"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89.0"
+license = "AGPL-3.0-only"
+description = "Quilibrium TCP 8340 light client (post-quantum Noise, HTTP/2, Falcon-512 and inboxes)"
+
+[dependencies]
+clatter = { version = "=2.2.0", default-features = false, features = ["alloc", "getrandom", "use-chacha20poly1305", "use-sha"] }
+fn-dsa = "0.3.0"
+h2 = "0.4"
+bytes = "1"
+http = "1"
+bs58 = "0.5"
+pqcrypto-ntruprime = "=0.1.6"
+pqcrypto-traits = "0.3"
+rand_core = { version = "0.6", features = ["getrandom"] }
+sha2 = "0.10"
+sha3 = "0.10.8"
+tokio = { version = "1", features = ["net", "io-util", "time", "rt", "macros"] }
+thiserror = "2"
+
+[features]
+# A node in memory, for tests.
+stand-in = []

@@ -7,13 +7,14 @@
 2. Copy `settings.example` to a place outside this repository and fill it in.
 3. Make the signed list of servers with `list.sh`, also from there. Two of its three signers have to sign. New users start with the first three servers of different operators on it, so put servers with the most room first.
    `SERVERS` in the settings is built into the app: that address is asked for updates and new lists too, through the phone's own servers. When all of those are gone, the app offers to ask it directly. Name at least one that is none of the servers on the list, on another domain and best at another provider. It has to be a full Haydn server, a small one is enough: a plain web host can't send the app in the pieces that phones ask for.
-4. Build the encryption library, which isn't in the repository. It needs Rust and Android's NDK. Do it again whenever `core/vendor/coppice-client` has changed:
+4. Build the two libraries for encryption and for Quilibrium, which aren't in the repository. They need Rust and Android's NDK. Do it again whenever something in `core` has changed:
 
        git submodule update --init
        rustup target add aarch64-linux-android
        core/scripts/build_android_coppice.sh arm64-v8a
+       core/scripts/build_android_quil.sh arm64-v8a
 
-   The script notes what the library was built from in the file `built-from` next to it. The release script stops if that isn't `core/vendor/coppice-client` as it is now, or if the library was changed since.
+   The scripts note what the libraries were built from in the files `built-from` and `quil-built-from` next to them. The release script stops if that isn't `core` as it is now, or if a library was changed since.
 5. Commit everything, then run:
 
        mobile/release/release.sh ~/haydn-keys/settings 0.3.0 "What is new, in a sentence or two."

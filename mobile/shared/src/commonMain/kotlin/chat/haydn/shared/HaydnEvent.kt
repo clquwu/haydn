@@ -324,9 +324,15 @@ sealed class EventKind {
      * From the chat's owner: the first server and, if there is one, the second. Both can change, for example when a
      * server is gone for good. The highest [revision] counts.
      */
+    @OptIn(ExperimentalSerializationApi::class)
     @Serializable
     @SerialName("chat_servers")
-    data class ChatServers(val servers: List<String>, val revision: Long = 1) : EventKind()
+    data class ChatServers(
+        val servers: List<String>,
+        val revision: Long = 1,
+        /** Not about the servers, but older apps would show anything new as a message that they can't read. */
+        @EncodeDefault(EncodeDefault.Mode.NEVER) val quilibrium: QuilibriumWord? = null,
+    ) : EventKind()
 
     @Serializable
     @SerialName("group_sync")

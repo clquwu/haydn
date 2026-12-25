@@ -1,0 +1,515 @@
+//! Two phones with real encrypted chats. The first messages go over a Haydn server, the others over Quilibrium.
+
+use coppice::*;
+use haydn_quil_client::stand_in::StandIn;
+use haydn_quil_delivery::{merge, Chat, Delivery, NodeName, Reply, Synced};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const DAY: u64 = 24 * 60 * 60 * 1000;
+static AHEAD: AtomicU64 = AtomicU64::new(0);
+
+/// Tests that change it, or that need the real time, run one after another, see [`clock_is_mine`].
+fn clock() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64 + AHEAD.load(Ordering::SeqCst)
+}
+
+async fn clock_is_mine() -> tokio::sync::MutexGuard<'static, ()> {
+    static MINE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let guard = MINE.lock().await;
+    AHEAD.store(0, Ordering::SeqCst);
+    guard
+}
+
+/// What the app does between an endpoint and the network.
+#[derive(Clone)]
+struct Route {
+    server: MemoryDelivery,
+    server_is_up: Arc<Mutex<bool>>,
+    asked_server: Arc<Mutex<Vec<u8>>>,
+    /// Set while the endpoint looks at the server's list of messages and not at its own.
+    look_at_server: Arc<Mutex<bool>>,
+    quil: Arc<Mutex<Option<(String, Arc<Delivery>)>>>,
+}
+
+impl Route {
+    fn ask_server(&self, request: &[u8]) -> Result<Vec<u8>> {
+        if !*self.server_is_up.lock().unwrap() {
+            return Err(Error::State);
+        }
+        self.asked_server.lock().unwrap().push(request[4]);
+        self.server.clone().handle(request)
+    }
+}
+
+impl DeliveryTransport for Route {
+    fn server_identity(&self) -> Id {
+        [5; 32]
+    }
+
+    fn exchange(&mut self, request: &[u8]) -> Result<Vec<u8>> {
+        const POLL: u8 = 6;
+        let quil = self.quil.lock().unwrap().clone();
+        let Some((group, quil)) = quil.filter(|_| request[4] != POLL || !*self.look_at_server.lock().unwrap()) else {
+            return self.ask_server(request);
+        };
+        match quil.exchange(&group, request).map_err(|_| Error::State)? {
+            Reply::Done(reply) => Ok(reply),
+            Reply::Incomplete(reply) => Ok(self.ask_server(request).map_or(reply.clone(), |more| merge(request, &reply, &more))),
+            Reply::AskServer => self.ask_server(request),
+        }
+    }
+}
+
+type Device = Driver<MemoryStore, ReplicatedDelivery<Route>, Arc<Mutex<TrustedAuthority>>>;
+
+struct Phone {
+    device: Device,
+    route: Route,
+    chat: Chat,
+    quil: Arc<Delivery>,
+    folder: tempfile::TempDir,
+    read: Vec<String>,
+}
+
+impl Phone {
+    /// Reads what its own store has, and the server's list if `server`.
+    fn read(&mut self, server: bool) {
+        *self.route.look_at_server.lock().unwrap() = server;
+        loop {
+            let report = self.device.poll_delivery().unwrap();
+            for event in report.events {
+                if let Event::Message { plaintext, .. } = event {
+                    self.read.push(String::from_utf8(plaintext.to_vec()).unwrap());
+                }
+            }
+            if !report.mailbox_more {
+                break;
+            }
+        }
+        *self.route.look_at_server.lock().unwrap() = false;
+    }
+
+    fn send(&mut self, text: &str) {
+        self.device.send(text.as_bytes()).unwrap();
+    }
+
+    async fn sync(&mut self) -> Synced {
+        let synced = self.quil.sync(None).await.unwrap();
+        self.read(false);
+        synced
+    }
+
+    /// The app was closed and opened again.
+    fn restart(&mut self) {
+        *self.route.quil.lock().unwrap() = None;
+        // Only one at a time may have the files open.
+        let elsewhere = tempfile::tempdir().unwrap();
+        self.quil = Arc::new(Delivery::open(elsewhere.path()).unwrap());
+        self.quil = Arc::new(Delivery::open_with_clock(self.folder.path(), clock).unwrap());
+        *self.route.quil.lock().unwrap() = Some((self.chat.group.clone(), self.quil.clone()));
+    }
+}
+
+/// Two people whose chat was set up over a server that is down from now on.
+fn two_phones(nodes: Vec<NodeName>, copies: usize) -> [Phone; 2] {
+    let authority = Arc::new(Mutex::new(TrustedAuthority::new()));
+    let config = GroupConfig::new(authority.lock().unwrap().public_key(), Limits::default()).unwrap();
+    let server = MemoryDelivery::default();
+    server.register_group(config.delivery_config()).unwrap();
+    let mut phones = [true, false].map(|owner| {
+        let route = Route {
+            server: server.clone(),
+            server_is_up: Arc::new(Mutex::new(true)),
+            asked_server: Default::default(),
+            look_at_server: Default::default(),
+            quil: Default::default(),
+        };
+        let client = Client::create(MemoryStore::default(), config.clone()).unwrap();
+        let device =
+            Driver::new(client, ReplicatedDelivery::new(route.clone()), authority.clone(), DriverOptions::default()).unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let quil = Arc::new(Delivery::open_with_clock(folder.path(), clock).unwrap());
+        let chat = Chat {
+            group: hex::encode(config.group_id()),
+            config: hex::encode(config.delivery_config().to_service_bytes()),
+            secret: "2a".repeat(32),
+            owner,
+            nodes: nodes.clone(),
+            copies,
+        };
+        Phone { device, route, chat, quil, folder, read: Vec::new() }
+    });
+    let ids: Vec<Id> = phones.iter().map(|phone| phone.device.join_request().unwrap().device_id()).collect();
+    let plan = InventoryPlan::new(&ids).unwrap();
+    for publisher in plan.publishers() {
+        let required = plan.required_offers(publisher, ids[0]).unwrap();
+        let offers: Vec<_> = phones
+            .iter()
+            .map(|phone| phone.device.join_request().unwrap())
+            .filter(|offer| required.binary_search(&offer.device_id()).is_ok())
+            .collect();
+        let from = ids.iter().position(|id| *id == publisher).unwrap();
+        let (deliveries, _) = phones[from].device.provision_inventory(&plan, &offers, ids[0], 8).unwrap();
+        for delivery in deliveries {
+            let to = ids.iter().position(|id| *id == delivery.recipient).unwrap();
+            phones[to].device.accept_inventory(&[delivery.request]).unwrap();
+        }
+        phones.iter_mut().for_each(|phone| drop(phone.device.poll().unwrap()));
+    }
+    phones[0].device.change_members(&ids, Policy::None).unwrap();
+    phones[1].device.sync().unwrap();
+    phones[0].send("over the server");
+    phones[1].read(false);
+    assert_eq!(phones[1].read, ["over the server"]);
+
+    for phone in &mut phones {
+        phone.quil.set_chat(&phone.chat).unwrap();
+        *phone.route.quil.lock().unwrap() = Some((phone.chat.group.clone(), phone.quil.clone()));
+        *phone.route.server_is_up.lock().unwrap() = false;
+        phone.route.asked_server.lock().unwrap().clear();
+        phone.read.clear();
+    }
+    phones
+}
+
+fn names(nodes: &[StandIn]) -> Vec<NodeName> {
+    nodes.iter().map(|node| NodeName { address: node.address.clone(), id: Some(node.id.clone()) }).collect()
+}
+
+async fn three_nodes() -> Vec<StandIn> {
+    vec![StandIn::start().await, StandIn::start().await, StandIn::start().await]
+}
+
+/// A conversation in both directions, with every message arriving once and in order.
+async fn talk(phones: &mut [Phone; 2], rounds: usize) {
+    for round in 0..rounds {
+        for from in [0, 1] {
+            let text = format!("{round} from {from}");
+            phones[from].send(&text);
+            phones[from].sync().await;
+            phones[1 - from].sync().await;
+            assert_eq!(phones[1 - from].read.pop().as_deref(), Some(&text[..]));
+            assert!(phones[1 - from].read.is_empty(), "{:?}", phones[1 - from].read);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chat_goes_on_over_nodes_while_the_server_is_down() {
+    let _mine = clock_is_mine().await;
+    let nodes = three_nodes().await;
+    let mut phones = two_phones(names(&nodes), 2);
+    let texts: Vec<Vec<u8>> = {
+        talk(&mut phones, 5).await;
+        nodes.iter().flat_map(|node| node.messages()).map(|message| message.message).collect()
+    };
+    for phone in &phones {
+        assert!(phone.route.asked_server.lock().unwrap().is_empty());
+    }
+    let sizes: Vec<usize> = texts.iter().map(Vec::len).collect();
+    println!("{} packets for 10 messages on 2 nodes each, sizes {sizes:?}", sizes.len());
+    // Nodes see neither the text nor which chat it is.
+    let group = phones[0].chat.id_bytes();
+    for text in &texts {
+        assert!(!text.windows(32).any(|window| window == group));
+        assert!(!text.windows(6).any(|window| window == b" from "));
+    }
+    // Two copies of each, spread over the nodes.
+    assert!(nodes[2].messages().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn any_one_node_can_be_down_at_any_time() {
+    let mut nodes = three_nodes().await;
+    let mut phones = two_phones(names(&nodes), 2);
+    phones[0].send("while all are there");
+    let synced = phones[0].sync().await;
+    assert!(synced.refused.is_empty() && synced.thin.is_empty(), "{synced:?}");
+    // The one that both use first.
+    drop(nodes.remove(0));
+    let synced = phones[1].sync().await;
+    assert_eq!(phones[1].read, ["while all are there"]);
+    assert_eq!(synced.away.len(), 1);
+    phones[1].read.clear();
+    talk(&mut phones, 3).await;
+    assert!(!nodes[1].messages().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn messages_wait_until_a_node_is_back_and_survive_a_restart() {
+    let mut nodes = three_nodes().await;
+    let mut phones = two_phones(names(&nodes), 2);
+    nodes.iter().for_each(|node| node.set_full(true));
+    phones[0].send("first");
+    phones[0].send("second");
+    let synced = phones[0].sync().await;
+    assert_eq!(synced.refused.len(), 1);
+    phones[0].restart();
+    nodes[1].set_full(false);
+    let synced = phones[0].sync().await;
+    assert!(synced.refused.is_empty());
+    assert_eq!(synced.thin.len(), 1, "only one node has them");
+    phones[1].sync().await;
+    assert_eq!(phones[1].read, ["first", "second"]);
+
+    // The other copy follows as soon as another node has room. Nothing arrives twice.
+    nodes[2].set_full(false);
+    assert!(phones[0].sync().await.thin.is_empty());
+    phones[1].restart();
+    phones[1].sync().await;
+    assert_eq!(phones[1].read, ["first", "second"]);
+
+    // Nobody there at all.
+    nodes.clear();
+    phones[1].send("into the void");
+    let synced = phones[1].sync().await;
+    assert_eq!((synced.unread.len(), synced.refused.len(), synced.away.len()), (1, 1, 3));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chat_can_move_to_other_nodes() {
+    let before = three_nodes().await;
+    let mut phones = two_phones(names(&before), 2);
+    talk(&mut phones, 1).await;
+    phones[0].send("only on the old nodes");
+    assert!(phones[0].sync().await.thin.is_empty());
+
+    // One of them stays. The other two are gone for good before the message was read.
+    let new = StandIn::start().await;
+    let mut before = before.into_iter();
+    let stays = before.nth(2).unwrap();
+    drop(before);
+    let nodes = vec![names(std::slice::from_ref(&new)).remove(0), names(std::slice::from_ref(&stays)).remove(0)];
+    for phone in &mut phones {
+        phone.chat.nodes = nodes.clone();
+        phone.quil.set_chat(&phone.chat).unwrap();
+    }
+    assert!(phones[0].sync().await.thin.is_empty(), "both copies are on the new ones");
+    phones[1].sync().await;
+    assert_eq!(phones[1].read, ["only on the old nodes"]);
+    phones[1].read.clear();
+    talk(&mut phones, 2).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_waits_for_an_answer_over_a_network_that_is_gone() {
+    let nodes = three_nodes().await;
+    let mut phones = two_phones(names(&nodes), 2);
+    talk(&mut phones, 1).await;
+    nodes.iter().for_each(|node| node.set_silent(true));
+    phones[0].send("while the network changes");
+    let (sending, group) = (phones[0].quil.clone(), phones[0].chat.group.clone());
+    let sending = tokio::spawn(async move { sending.send(&group).await.unwrap() });
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert!(!sending.is_finished());
+    nodes.iter().for_each(|node| node.set_silent(false));
+    phones[0].quil.network_changed();
+    let synced = tokio::time::timeout(std::time::Duration::from_secs(4), sending).await.expect("it still waits").unwrap();
+    assert!(synced.refused.is_empty() && synced.thin.is_empty() && synced.away.is_empty(), "{synced:?}");
+    talk_after(&mut phones, "while the network changes").await;
+}
+
+async fn talk_after(phones: &mut [Phone; 2], waiting: &str) {
+    phones[1].sync().await;
+    assert_eq!(phones[1].read, [waiting]);
+    phones[1].read.clear();
+    talk(phones, 1).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_no_node_takes_goes_over_the_server() {
+    let nodes = three_nodes().await;
+    let mut phones = two_phones(names(&nodes), 2);
+    talk(&mut phones, 1).await;
+    nodes.iter().for_each(|node| node.set_full(true));
+    phones[0].send("no room on the nodes");
+    let synced = phones[0].sync().await;
+    let group = synced.refused.first().unwrap().clone();
+    *phones[0].route.server_is_up.lock().unwrap() = true;
+    for request in phones[0].quil.for_server(&group).unwrap() {
+        phones[0].route.ask_server(&request).unwrap();
+        phones[0].quil.handed_over(&group, &request).unwrap();
+    }
+    assert!(phones[0].sync().await.refused.is_empty());
+
+    *phones[1].route.server_is_up.lock().unwrap() = true;
+    phones[1].sync().await;
+    assert!(phones[1].read.is_empty());
+    phones[1].read(true);
+    assert_eq!(phones[1].read, ["no room on the nodes"]);
+
+    // One that is only on the server is found after a later one on the nodes.
+    phones[1].read.clear();
+    phones[0].send("first, on the server");
+    phones[0].sync().await;
+    for request in phones[0].quil.for_server(&group).unwrap() {
+        phones[0].route.ask_server(&request).unwrap();
+        phones[0].quil.handed_over(&group, &request).unwrap();
+    }
+    nodes.iter().for_each(|node| node.set_full(false));
+    phones[0].send("second, on the nodes");
+    phones[0].sync().await;
+    *phones[1].route.server_is_up.lock().unwrap() = false;
+    phones[1].sync().await;
+    assert_eq!(phones[1].read, ["second, on the nodes"]);
+    *phones[1].route.server_is_up.lock().unwrap() = true;
+    phones[1].read(true);
+    assert_eq!(phones[1].read, ["second, on the nodes", "first, on the server"]);
+
+    // Back to the nodes, and the server isn't needed any more.
+    phones[1].read.clear();
+    nodes.iter().for_each(|node| node.set_full(false));
+    phones.iter().for_each(|phone| *phone.route.server_is_up.lock().unwrap() = false);
+    talk(&mut phones, 2).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phone_that_was_off_for_weeks_still_gets_everything() {
+    let _mine = clock_is_mine().await;
+    let nodes = three_nodes().await;
+    let mut phones = two_phones(names(&nodes), 2);
+    phones[0].send("sent in the first week");
+    phones[0].sync().await;
+    for day in 1..=20 {
+        AHEAD.store(day * DAY, Ordering::SeqCst);
+        if day % 7 == 0 {
+            nodes.iter().for_each(StandIn::forget_all);
+        }
+        phones[0].sync().await;
+    }
+    phones[1].sync().await;
+    assert_eq!(phones[1].read, ["sent in the first week"]);
+
+    // Its answer confirms it, so it isn't sent again. Without an answer, a confirmation goes out by itself.
+    AHEAD.store(21 * DAY, Ordering::SeqCst);
+    phones[1].sync().await;
+    phones[0].sync().await;
+    nodes.iter().for_each(StandIn::forget_all);
+    AHEAD.store(40 * DAY, Ordering::SeqCst);
+    phones[0].sync().await;
+    assert!(nodes.iter().all(|node| node.messages().is_empty()));
+    phones[1].read.clear();
+    talk(&mut phones, 1).await;
+    AHEAD.store(0, Ordering::SeqCst);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rubbish_in_an_inbox_changes_nothing() {
+    let nodes = three_nodes().await;
+    let mut phones = two_phones(names(&nodes), 2);
+    talk(&mut phones, 1).await;
+    let real = nodes[0].messages().pop().unwrap();
+    let node = haydn_quil_client::node::Node::connect(
+        &nodes[0].address,
+        None,
+        &haydn_quil_client::identity::FalconPeerIdentity::generate(),
+    )
+    .await
+    .unwrap();
+    for (ahead, body) in [(0, vec![]), (1, vec![7; 3_000]), (600_000, real.message.iter().map(|byte| byte ^ 1).collect())] {
+        let message = haydn_quil_client::proto::InboxMessage {
+            address: real.address.clone(),
+            timestamp: clock() + ahead,
+            message: body,
+            ..Default::default()
+        };
+        node.put(message).await.unwrap();
+    }
+    talk(&mut phones, 3).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deleted_chat_leaves_nothing_behind() {
+    let nodes = three_nodes().await;
+    let mut phones = two_phones(names(&nodes), 2);
+    talk(&mut phones, 1).await;
+    let group = phones[0].chat.group.clone();
+    phones[0].quil.forget_chat(&group).unwrap();
+    assert!(phones[0].quil.chats().unwrap().is_empty());
+    assert_eq!(phones[0].quil.sync(None).await.unwrap(), Synced::default());
+}
+
+/// `HAYDN_QUIL_NODES="127.0.0.1:8340 127.0.0.1:8350 127.0.0.1:8360"`
+#[tokio::test(flavor = "multi_thread")]
+async fn real_nodes_carry_a_chat() {
+    let _mine = clock_is_mine().await;
+    let nodes = std::env::var("HAYDN_QUIL_NODES").unwrap_or_default();
+    let nodes: Vec<NodeName> = nodes.split_whitespace().map(|address| NodeName { address: address.into(), id: None }).collect();
+    assert!(nodes.iter().all(|node| node.address.starts_with("127.0.0.1:")), "only nodes on this computer");
+    if nodes.is_empty() {
+        return println!("skipped: HAYDN_QUIL_NODES names no node");
+    }
+    let mut phones = two_phones(nodes, 2);
+    // Not what another run left there.
+    let secret: Vec<u8> = clock().to_be_bytes().repeat(4);
+    for phone in &mut phones {
+        phone.chat.secret = hex::encode(&secret);
+        phone.quil.set_chat(&phone.chat).unwrap();
+    }
+    let started = std::time::Instant::now();
+    talk(&mut phones, 10).await;
+    println!("20 messages sent and read in {:?}", started.elapsed());
+}
+
+trait Bytes {
+    fn id_bytes(&self) -> Vec<u8>;
+}
+
+impl Bytes for Chat {
+    fn id_bytes(&self) -> Vec<u8> {
+        hex::decode(&self.group).unwrap()
+    }
+}
+
+/// A SOCKS5 proxy that writes down where it was asked to connect.
+async fn proxy(asked: Arc<Mutex<Vec<String>>>) -> (String, tokio::task::JoinHandle<()>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let running = tokio::spawn(async move {
+        let mut open = tokio::task::JoinSet::new();
+        while let Ok((mut phone, _)) = listener.accept().await {
+            let asked = asked.clone();
+            open.spawn(async move {
+                let mut hello = [0; 3];
+                phone.read_exact(&mut hello).await.unwrap();
+                assert_eq!(hello, [5, 1, 0]);
+                phone.write_all(&[5, 0]).await.unwrap();
+                let mut to = [0; 10];
+                phone.read_exact(&mut to).await.unwrap();
+                assert_eq!(to[..4], [5, 1, 0, 1]);
+                let node = format!("{}.{}.{}.{}:{}", to[4], to[5], to[6], to[7], u16::from_be_bytes([to[8], to[9]]));
+                asked.lock().unwrap().push(node.clone());
+                let mut node = tokio::net::TcpStream::connect(node).await.unwrap();
+                phone.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await.unwrap();
+                let _ = tokio::io::copy_bidirectional(&mut phone, &mut node).await;
+            });
+        }
+    });
+    (address, running)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn with_a_proxy_nothing_goes_around_it() {
+    let nodes = three_nodes().await;
+    let mut phones = two_phones(names(&nodes), 2);
+    talk(&mut phones, 1).await;
+    let asked: Arc<Mutex<Vec<String>>> = Default::default();
+    let (address, running) = proxy(asked.clone()).await;
+    phones.iter().for_each(|phone| phone.quil.set_proxy(Some(address.clone())));
+    talk(&mut phones, 2).await;
+    let reached: std::collections::BTreeSet<String> = asked.lock().unwrap().iter().cloned().collect();
+    assert_eq!(reached, nodes.iter().map(|node| node.address.clone()).collect(), "every node, by way of the proxy");
+
+    // Without the proxy there is no connection at all.
+    running.abort();
+    let _ = running.await;
+    phones.iter().for_each(|phone| phone.quil.network_changed());
+    let before: usize = nodes.iter().map(|node| node.messages().len()).sum();
+    phones[0].send("stays here");
+    let synced = phones[0].sync().await;
+    assert_eq!((synced.away.len(), synced.refused.len()), (3, 1));
+    assert_eq!(nodes.iter().map(|node| node.messages().len()).sum::<usize>(), before);
+}

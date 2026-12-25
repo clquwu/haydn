@@ -78,6 +78,8 @@ for abi in "$@"; do
             openssl dgst -sha256 -r "$new/$library" | cut -d' ' -f1
         done
     } >"$new/built-from"
+    # Built by build_android_quil.sh.
+    for other in libhaydn_quil_delivery.so quil-built-from; do [ ! -e "$out/$other" ] || cp -p "$out/$other" "$new/"; done
     rm -rf "$old"
     [ ! -e "$out" ] || mv "$out" "$old"
     mv "$new" "$out" || { [ ! -e "$old" ] || mv "$old" "$out"; exit 1; }

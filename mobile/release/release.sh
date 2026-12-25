@@ -40,6 +40,9 @@ if [ -z "${HAYDN_ALLOW_CHANGES:-}" ]; then
   } > "$work/built-from"
   cmp -s "$work/built-from" "$libraries/built-from" ||
     fail "The encryption library wasn't built from core/vendor/coppice-client as it is now. Build it with core/scripts/build_android_coppice.sh arm64-v8a, then run this script again"
+  sh "$core/scripts/quil_built_from.sh" "$libraries/libhaydn_quil_delivery.so" > "$work/quil-built-from" &&
+    cmp -s "$work/quil-built-from" "$libraries/quil-built-from" ||
+    fail "The library for Quilibrium wasn't built from core as it is now. Build it with core/scripts/build_android_quil.sh arm64-v8a, then run this script again"
 fi
 # Two releases at once would get the same number, and phones would ignore one of them.
 mkdir "$OUT/.running" || fail "Another release is being made. If that isn't so, one was cut off: delete the folder $OUT/.running and try again"
@@ -183,9 +186,9 @@ case $inside in
 esac
 grep -q "android.permission.REQUEST_INSTALL_PACKAGES" "$work/badging" || fail "Gradle made an app that can't update itself"
 # They aren't in the repository, and Gradle builds an app without them that can't open any account.
-for library in libcoppice_mobile.so libcoppice_mobile_jni.so; do
+for library in libcoppice_mobile.so libcoppice_mobile_jni.so libhaydn_quil_delivery.so; do
   python3 -I -c 'import sys, zipfile; sys.exit(sys.argv[2] not in zipfile.ZipFile(sys.argv[1]).namelist())' "$built" "lib/arm64-v8a/$library" ||
-    fail "$library is missing in the app. Build it with core/scripts/build_android_coppice.sh arm64-v8a, then run this script again"
+    fail "$library is missing in the app. Build it with core/scripts/build_android_coppice.sh or build_android_quil.sh arm64-v8a, then run this script again"
 done
 "$tools/zipalign" -f -P 16 4 "$built" "$work/aligned.apk"
 apk=haydn-$code.apk

@@ -279,6 +279,7 @@ internal fun AndroidHaydnBetaController.eraseEverythingLocked() = erasure.run {
     val root = appContext.noBackupFilesDir
     val gone = listOf("coppice-keystore-v2", "coppice-keystore", "coppice-state").map { File(root, it).deleteInside { name -> name !in kept } } +
         File(root, "haydn-voice-drafts").deleteInside() +
+        quilibrium.erase() +
         // An update of the app may be there, which has nothing to do with the account.
         appContext.cacheDir.deleteInside { it != "update" } +
         stateStore.wipeAll()

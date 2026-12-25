@@ -1,0 +1,8 @@
+[workspace]
+resolver = "2"
+members = ["haydn-quil-client", "haydn-quil-delivery"]
+exclude = ["vendor"]
+
+[profile.release]
+lto = "thin"
+strip = "debuginfo"

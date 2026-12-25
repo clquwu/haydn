@@ -237,6 +237,7 @@ internal fun ConversationCryptoMeta.withServersOf(other: ConversationCryptoMeta)
     secondOperatorUrl = other.secondOperatorUrl,
     serversRevision = other.serversRevision,
     offeredServers = other.offeredServers,
+    quilibrium = other.quilibrium,
 )
 
 /** Whether [server] already knows this phone, or won't see its IP address. */
@@ -274,7 +275,8 @@ private suspend fun AndroidHaydnBetaController.setMirror(
     relayClientForChat(server).putMirror(server, target, body, proofSigner("PUT", target, body))
 }
 
-private suspend fun AndroidHaydnBetaController.registerOnServer(meta: ConversationCryptoMeta, server: String) {
+/** Opens the owner's keys of a chat that this phone started. */
+internal suspend fun <T> AndroidHaydnBetaController.withChatOwner(meta: ConversationCryptoMeta, use: suspend (CoppiceOwner) -> T): T {
     val nameFile = File(CoppiceStorage.directory(appContext, "haydn.owner.${meta.groupIdHex}"), "owner.ns")
     check(nameFile.exists()) { "This phone doesn't have the owner's keys of this chat" }
     val namespace = nameFile.readText().trim()
@@ -284,8 +286,16 @@ private suspend fun AndroidHaydnBetaController.registerOnServer(meta: Conversati
         .toString().toByteArray(Charsets.UTF_8)
     // Only one at a time may use this store, and an open chat holds it.
     closeCachedEndpoint()
-    CoppiceOwner.open(config, keyStoreFor(namespace), strictOwnerPolicy(meta.groupIdHex)).use { owner ->
-        val delivery = decodeOk(owner.call("""{"op":"group_setup"}""".toByteArray())).getString("delivery").hexToBytes()
+    return CoppiceOwner.open(config, keyStoreFor(namespace), strictOwnerPolicy(meta.groupIdHex)).use { use(it) }
+}
+
+/** Who can write in a chat, for anything that delivers it. */
+internal fun AndroidHaydnBetaController.deliverySetup(owner: CoppiceOwner): ByteArray =
+    decodeOk(owner.call("""{"op":"group_setup"}""".toByteArray())).getString("delivery").hexToBytes()
+
+private suspend fun AndroidHaydnBetaController.registerOnServer(meta: ConversationCryptoMeta, server: String) {
+    withChatOwner(meta) { owner ->
+        val delivery = deliverySetup(owner)
         val digest = PlatformCrypto.sha256(delivery)
         val binding = bindOwnerAnchor(meta.groupIdHex, meta.ownerPublicKeyHex, digest, PlatformCrypto.nowEpochMillis() / 1000L + 300L)
         relayClientForChat(server).registerDeliveryGroup(

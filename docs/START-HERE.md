@@ -44,7 +44,15 @@ These tests have to pass before anybody gets the app. The rest of [UNTESTED.md](
 - calls through TURN from outside, with UDP blocked too
 - TalkBack, and the largest text size
 
-Quilibrium as the way messages travel comes after that. What it needs first is in `docs/private-chat-quil-client-spec.md` and `docs/QUILIBRIUM-INBOX-TEST.md` in `haydn-nodes`.
+## Messages over Quilibrium
+
+Private chats can go over Quilibrium instead of Haydn's servers, which then only do what it can't: accounts, usernames, files, calls, waking a phone, Spaces, and messages that no node takes. There is no second copy on our servers.
+
+- **It only runs on private nodes so far.** The app knows no nodes, so the setting **Send messages over Quilibrium** isn't shown. A test build reads them from `files/quilibrium-nodes`, with `address id operator` in each line. The public network needs the owner's yes first, and then nodes in the signed list of servers.
+- Both people have to turn it on. They agree inside the chat (`Quilibrium.kt`), and its owner chooses the nodes: one of Haydn's for one copy, somebody else's for the other.
+- `core/haydn-quil-client` speaks the nodes' protocol, and `core/haydn-quil-delivery` keeps the records of each chat and answers the SDK in place of a server. `core/scripts/build_android_quil.sh` builds both for Android.
+- Limits of today's nodes: 7 days, 256 MB each, and 120 messages an hour from one sender to one node. What doesn't fit goes over the servers. The numbers are in `docs/QUILIBRIUM-INBOX-TEST.md` in `haydn-nodes`, and the protocol in `docs/private-chat-quil-client-spec.md`.
+- Tests: `cargo test` in `core`, with `HAYDN_QUIL_NODES` for real private nodes, and `mobile-tests/tests/5-quilibrium.test.ts` on two phones.
 
 ## Local Quilibrium Test Network Reference
 - The local Quilibrium test-network launcher scripts remain in `C:\Users\clq\Documents\GitHub\filestoragequil\tools\quil-node\` (run in WSL with `.wslconfig` memory capped to `16GB`).

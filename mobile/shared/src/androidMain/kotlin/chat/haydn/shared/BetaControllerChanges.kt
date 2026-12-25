@@ -59,7 +59,8 @@ internal suspend fun AndroidHaydnBetaController.askWhatChanged(): News? {
         val down = silent.map { it.server }.toSet()
         // The second servers of its chats know the same.
         val instead = questions.filter { it.server !in down }.mapNotNull { other ->
-            val chats = silent.flatMap { it.chats }.filter { bundle.conversationMeta[it]?.secondOperatorUrl == other.server }
+            val chats = silent.flatMap { it.chats }
+                .filter { name -> bundle.conversationMeta[quilibriumMemory.channels[name] ?: name]?.secondOperatorUrl == other.server }
             if (chats.isEmpty()) null else Question(other.server, other.relay, changeMemory.names["${bundle.appState.meAccountIdHex}|${other.server}"], chats)
         }
         val second = askAll(instead).values
@@ -82,8 +83,10 @@ private fun AndroidHaydnBetaController.changeQuestions(): List<Question>? {
     val servers = app.relayUrls.map { it.trim().trimEnd('/') } + bundle.chatServers(includeArchived = false)
     val now = PlatformCrypto.nowEpochMillis()
     if (chats.keys.any { it !in servers } || servers.any { now - (changeMemory.cannotTell[it] ?: 0L) in 0 until ASK_AGAIN_MS }) return null
+    quilibriumMemory.channels = quilibriumChannels(chats.values.flatten())
     return servers.distinct().map { server ->
-        Question(server, relayClientForChat(server), changeMemory.names["${app.meAccountIdHex}|$server"], chats[server].orEmpty().map { it.groupIdHex })
+        val names = chats[server].orEmpty().map { it.groupIdHex }
+        Question(server, relayClientForChat(server), changeMemory.names["${app.meAccountIdHex}|$server"], names + quilibriumMemory.channels.filterValues { it in names }.keys)
     }
 }
 
@@ -136,10 +139,10 @@ private fun AndroidHaydnBetaController.chatsWithNews(news: News, now: Long): Lis
     if (news.account.any { (name, mark) -> changeMemory.watch.hasNews(name, mark) }) return null
     return watchedChats().map { it.groupIdHex }.filter { chat ->
         val mark = news.chats[chat]
-        mark == null || changeMemory.watch.hasNews(chat, mark) || bundle.canStillSend(chat, ::isConversationFenced) ||
+        mark == null || changeMemory.watch.hasNews(chat, mark) || quilibriumHasNews(chat, news) || bundle.canStillSend(chat, ::isConversationFenced) ||
             // A sync does nothing in a stopped chat.
             !isConversationFenced(chat) &&
-            (chat in bundle.chatsWithOldName || chat in bundle.chatsToTellRead || bundle.conversationMeta[chat]?.let { serversNeedWork(it) } == true)
+            (chat in bundle.chatsWithOldName || chat in bundle.chatsToTellRead || bundle.conversationMeta[chat]?.let { serversNeedWork(it) || quilibriumNeedsWork(it) } == true)
     }
 }
 

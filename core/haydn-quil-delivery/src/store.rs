@@ -1,0 +1,556 @@
+use crate::packet::{item_id, ItemId, Lane, Packet, Part};
+use crate::{Error, Result};
+use coppice::{
+    DeliveryConfig, DeliveryRegistration, Id, Outbound, Publication, QuotaAdmission, ReplicaLimits, ReplicaServer,
+    SqliteReplicaStore, Transport as _,
+};
+use haydn_quil_client::identity::FalconPeerIdentity;
+use haydn_quil_client::node::Node;
+use rusqlite::{params, Connection, OptionalExtension as _};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+/// The kinds of requests that an endpoint makes, see `handle_delivery_rpc` in the SDK.
+const REGISTER: u8 = 0;
+const PUT: u8 = 1;
+const FETCH: u8 = 2;
+const FETCH_BATCH: u8 = 4;
+const HEAD: u8 = 9;
+
+pub(crate) const MINUTE: u64 = 60_000;
+pub(crate) const DAY: u64 = 24 * 60 * MINUTE;
+/// Before a node throws it away after 7 days.
+pub(crate) const SEND_AGAIN: u64 = 6 * DAY;
+/// Records this old are gone from Haydn servers too.
+const FORGET_RECORDS: u64 = 90 * DAY;
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct NodeName {
+    /// `host:port`
+    pub address: String,
+    /// `Qm…`, so nobody else can answer for it.
+    pub id: Option<String>,
+}
+
+/// Both phones have the same, except for `owner`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Chat {
+    /// All of these are hex.
+    pub group: String,
+    /// `DeliveryConfig`, which every delivery server of this chat gets too.
+    pub config: String,
+    /// 32 random bytes that the inboxes and their keys come from.
+    pub secret: String,
+    /// Whether this phone's user owns the chat.
+    pub owner: bool,
+    pub nodes: Vec<NodeName>,
+    /// How many nodes should have each message.
+    pub copies: usize,
+}
+
+impl Chat {
+    pub(crate) fn id(&self) -> Result<Id> {
+        id(&self.group)
+    }
+
+    pub(crate) fn lanes(&self) -> Result<(Lane, Lane)> {
+        let secret = id(&self.secret)?;
+        Ok((Lane::new(&secret, self.owner), Lane::new(&secret, !self.owner)))
+    }
+}
+
+pub(crate) fn id(hex: &str) -> Result<Id> {
+    let mut id = [0; 32];
+    hex::decode_to_slice(hex, &mut id).map_err(|_| Error::Other("not 32 bytes of hex"))?;
+    Ok(id)
+}
+
+/// What the phone's own store said to an endpoint.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Reply {
+    Done(Vec<u8>),
+    /// Something is missing here. A Haydn server may have it from before the chat moved. If not, this is the answer.
+    Incomplete(Vec<u8>),
+    /// Not answered here at all.
+    AskServer,
+}
+
+pub(crate) struct Item {
+    pub id: ItemId,
+    pub kind: u8,
+    pub body: Vec<u8>,
+    pub nodes: Vec<String>,
+}
+
+pub(crate) struct Inner {
+    pub db: Connection,
+    replica: ReplicaServer<SqliteReplicaStore>,
+}
+
+pub struct Delivery {
+    inner: Mutex<Inner>,
+    pub(crate) identity: FalconPeerIdentity,
+    pub(crate) connections: Mutex<HashMap<NodeName, Arc<Node>>>,
+    pub(crate) away_until: Mutex<HashMap<NodeName, Instant>>,
+    pub(crate) proxy: Mutex<Option<String>>,
+    /// Counts the phone's networks. Whatever waits for an answer over an earlier one gives up.
+    pub(crate) network: tokio::sync::watch::Sender<u64>,
+    /// One of each at a time, so that a slow node doesn't hold up what is sent.
+    pub(crate) reading: tokio::sync::Mutex<()>,
+    pub(crate) sending: tokio::sync::Mutex<()>,
+    clock: fn() -> u64,
+}
+
+fn system_clock() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |time| time.as_millis() as u64)
+}
+
+impl Delivery {
+    /// Keeps its files in `folder`, which has to exist.
+    pub fn open(folder: &Path) -> Result<Self> {
+        Self::open_with_clock(folder, system_clock)
+    }
+
+    pub fn open_with_clock(folder: &Path, clock: fn() -> u64) -> Result<Self> {
+        let db = Connection::open(folder.join("quilibrium.sqlite"))?;
+        db.pragma_update(None, "journal_mode", "WAL")?;
+        db.pragma_update(None, "synchronous", "FULL")?;
+        db.pragma_update(None, "secure_delete", true)?;
+        db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS chats(grp BLOB PRIMARY KEY, body TEXT NOT NULL, last_time INTEGER NOT NULL DEFAULT 0);
+             CREATE TABLE IF NOT EXISTS outgoing(sequence INTEGER PRIMARY KEY, grp BLOB NOT NULL, item BLOB NOT NULL, kind INTEGER NOT NULL,
+                 body BLOB NOT NULL, sent INTEGER NOT NULL DEFAULT 0, nodes TEXT NOT NULL DEFAULT '[]', UNIQUE(grp, item));
+             CREATE TABLE IF NOT EXISTS pieces(grp BLOB NOT NULL, item BLOB NOT NULL, position INTEGER NOT NULL, total INTEGER NOT NULL,
+                 body BLOB NOT NULL, at INTEGER NOT NULL, PRIMARY KEY(grp, item, position));
+             CREATE TABLE IF NOT EXISTS got(grp BLOB NOT NULL, item BLOB NOT NULL, at INTEGER NOT NULL, told INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(grp, item));
+             CREATE TABLE IF NOT EXISTS places(grp BLOB NOT NULL, node TEXT NOT NULL, inbox BLOB NOT NULL, next INTEGER NOT NULL, PRIMARY KEY(grp, node, inbox));",
+        )?;
+        let store = SqliteReplicaStore::open(folder.join("records.sqlite"))?;
+        Ok(Self {
+            inner: Mutex::new(Inner { db, replica: ReplicaServer::new(store, QuotaAdmission, ReplicaLimits::default()) }),
+            identity: FalconPeerIdentity::generate(),
+            connections: Default::default(),
+            away_until: Default::default(),
+            proxy: Default::default(),
+            network: Default::default(),
+            reading: Default::default(),
+            sending: Default::default(),
+            clock,
+        })
+    }
+
+    pub(crate) fn now(&self) -> u64 {
+        (self.clock)()
+    }
+
+    pub(crate) fn inner(&self) -> MutexGuard<'_, Inner> {
+        // Every change is one transaction, so there is nothing half done after a panic.
+        self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// From now on, `chat` goes over these nodes. Calling it again changes them, and what only lies on others is sent again.
+    pub fn set_chat(&self, chat: &Chat) -> Result<()> {
+        let group = chat.id()?;
+        id(&chat.secret)?;
+        if chat.nodes.is_empty() || chat.copies == 0 {
+            return Err(Error::Other("a chat needs a node"));
+        }
+        let config = hex::decode(&chat.config).map_err(|_| Error::Other("not hex"))?;
+        let config = DeliveryConfig::from_service_bytes(&config)?;
+        if config.group != group {
+            return Err(Error::Other("the settings of another chat"));
+        }
+        let mut inner = self.inner();
+        inner.replica.configure(&config)?;
+        let body = serde_json::to_string(chat).map_err(|_| Error::Other("can't be written"))?;
+        let waiting = inner.outgoing(group)?;
+        let work = inner.db.transaction()?;
+        work.execute(
+            "INSERT INTO chats(grp, body) VALUES(?1, ?2) ON CONFLICT(grp) DO UPDATE SET body = excluded.body",
+            params![group, body],
+        )?;
+        for item in waiting {
+            let still: Vec<&String> = item.nodes.iter().filter(|on| chat.nodes.iter().any(|node| node.address == **on)).collect();
+            if still.len() < item.nodes.len() {
+                work.execute(
+                    "UPDATE outgoing SET nodes = ?3 WHERE grp = ?1 AND item = ?2",
+                    params![group, item.id, serde_json::to_string(&still).unwrap_or_default()],
+                )?;
+            }
+        }
+        work.commit()?;
+        Ok(())
+    }
+
+    /// Also deletes its records. Nodes throw theirs away after a week.
+    pub fn forget_chat(&self, group: &str) -> Result<()> {
+        let group = id(group)?;
+        let mut inner = self.inner();
+        let work = inner.db.transaction()?;
+        for table in ["chats", "outgoing", "pieces", "got", "places"] {
+            work.execute(&format!("DELETE FROM {table} WHERE grp = ?1"), [group])?;
+        }
+        work.commit()?;
+        inner.replica.collect(group, &[], 0)?;
+        Ok(())
+    }
+
+    pub fn chats(&self) -> Result<Vec<Chat>> {
+        self.inner().chats()
+    }
+
+    /// Answers a request of the chat's endpoint, without a network. What it adds is sent by the next [`Self::sync`].
+    pub fn exchange(&self, group: &str, request: &[u8]) -> Result<Reply> {
+        let group = id(group)?;
+        let now = self.now();
+        let mut inner = self.inner();
+        inner.tick(now)?;
+        let (kind, body) = open_request(request).ok_or(Error::Other("not a request"))?;
+        match kind {
+            PUT => {
+                // From this phone's own endpoint, so there is nobody to check.
+                let record = Publication::from_outbound(&Outbound::from_bytes(body)?)?;
+                if record.group != group {
+                    return Err(Error::Other("a record of another chat"));
+                }
+                inner.queue(group, kind, body)?;
+                match inner.replica.ingest(record) {
+                    Ok(_) | Err(coppice::Error::Replay) => Ok(Reply::Done(done())),
+                    Err(error) => Err(error.into()),
+                }
+            }
+            REGISTER => {
+                let registration = DeliveryRegistration::from_bytes(body)?;
+                match inner.replica.register(&registration) {
+                    Ok(()) | Err(coppice::Error::Conflict) => (),
+                    Err(error) => return Err(error.into()),
+                }
+                inner.queue(group, kind, body)?;
+                Ok(Reply::Done(done()))
+            }
+            _ => match inner.replica.handle(request) {
+                Ok(reply) if is_complete(kind, &reply) => Ok(Reply::Done(reply)),
+                Ok(reply) => Ok(Reply::Incomplete(reply)),
+                Err(coppice::Error::Storage(why)) => Err(coppice::Error::Storage(why).into()),
+                Err(_) => Ok(Reply::AskServer),
+            },
+        }
+    }
+
+    /// Requests that bring a Haydn server what no node took, oldest first. Tell [`Self::handed_over`] when it has them.
+    pub fn for_server(&self, group: &str) -> Result<Vec<Vec<u8>>> {
+        use coppice::ReplicaStore as _;
+        let group = id(group)?;
+        let inner = self.inner();
+        let left: Vec<Item> = inner.outgoing(group)?.into_iter().filter(|item| item.nodes.is_empty() && item.kind == PUT).collect();
+        if left.is_empty() {
+            return Ok(Vec::new());
+        }
+        // The server may not know yet who can write in this chat now.
+        let registration = inner.replica.storage().registration(group)?;
+        let first = registration.map(|registration| make_request(REGISTER, &registration.to_bytes()));
+        Ok(first.into_iter().chain(left.into_iter().map(|item| make_request(PUT, &item.body))).collect())
+    }
+
+    /// Whether something waits that no node took yet.
+    pub fn is_waiting(&self, group: &str) -> Result<bool> {
+        Ok(self.inner().outgoing(id(group)?)?.iter().any(|item| item.nodes.is_empty()))
+    }
+
+    pub fn handed_over(&self, group: &str, request: &[u8]) -> Result<()> {
+        let (kind, body) = open_request(request).ok_or(Error::Other("not a request"))?;
+        self.inner().db.execute("DELETE FROM outgoing WHERE grp = ?1 AND item = ?2", params![id(group)?, item_id(kind, body)])?;
+        Ok(())
+    }
+}
+
+impl Inner {
+    pub fn chats(&self) -> Result<Vec<Chat>> {
+        let mut find = self.db.prepare_cached("SELECT body FROM chats ORDER BY grp")?;
+        let rows = find.query_map([], |row| row.get::<_, String>(0))?;
+        rows.map(|row| serde_json::from_str(&row?).map_err(|_| Error::Other("a chat can't be read"))).collect()
+    }
+
+    /// The store only goes forward. A clock that was set back must not stop the chat.
+    fn tick(&mut self, now: u64) -> Result<()> {
+        use coppice::ReplicaStore as _;
+        let known = self.replica.storage().retention_clock()?;
+        Ok(self.replica.tick(known.max(now / 1000))?)
+    }
+
+    fn queue(&mut self, group: Id, kind: u8, body: &[u8]) -> Result<()> {
+        self.db.execute(
+            "INSERT OR IGNORE INTO outgoing(grp, item, kind, body) VALUES(?1, ?2, ?3, ?4)",
+            params![group, item_id(kind, body), kind, body],
+        )?;
+        Ok(())
+    }
+
+    /// Everything that the other phone hasn't confirmed, oldest first.
+    pub fn outgoing(&self, group: Id) -> Result<Vec<Item>> {
+        let mut find = self.db.prepare_cached("SELECT item, kind, body, nodes FROM outgoing WHERE grp = ?1 ORDER BY sequence")?;
+        let rows = find.query_map([group], |row| {
+            Ok(Item {
+                id: row.get(0)?,
+                kind: row.get(1)?,
+                body: row.get(2)?,
+                nodes: serde_json::from_str(&row.get::<_, String>(3)?).unwrap_or_default(),
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// What has been on nodes for so long that they are about to throw it away goes there again.
+    pub fn send_old_again(&self, now: u64) -> Result<()> {
+        self.db.execute("UPDATE outgoing SET nodes = '[]' WHERE nodes != '[]' AND sent < ?1", [now.saturating_sub(SEND_AGAIN)])?;
+        Ok(())
+    }
+
+    pub fn stored(&mut self, group: Id, node: &str, items: &[ItemId], told: &[ItemId], now: u64) -> Result<()> {
+        let work = self.db.transaction()?;
+        for item in items {
+            let nodes: Option<String> = work
+                .query_row("SELECT nodes FROM outgoing WHERE grp = ?1 AND item = ?2", params![group, item], |row| row.get(0))
+                .optional()?;
+            let Some(nodes) = nodes else { continue };
+            let mut nodes: Vec<String> = serde_json::from_str(&nodes).unwrap_or_default();
+            nodes.push(node.to_string());
+            work.execute(
+                "UPDATE outgoing SET nodes = ?3, sent = ?4 WHERE grp = ?1 AND item = ?2",
+                params![group, item, serde_json::to_string(&nodes).unwrap_or_default(), now],
+            )?;
+        }
+        for item in told {
+            work.execute("UPDATE got SET told = ?3 WHERE grp = ?1 AND item = ?2", params![group, item, now])?;
+        }
+        Ok(work.commit()?)
+    }
+
+    /// Items to confirm to the other phone, and since when the first of them waits.
+    pub fn to_confirm(&self, group: Id) -> Result<(Vec<ItemId>, Option<u64>)> {
+        let mut find = self.db.prepare_cached("SELECT item, at FROM got WHERE grp = ?1 AND told = 0 ORDER BY at LIMIT 200")?;
+        let rows = find.query_map([group], |row| Ok((row.get(0)?, row.get(1)?)))?.collect::<rusqlite::Result<Vec<(ItemId, u64)>>>()?;
+        Ok((rows.iter().map(|(item, _)| *item).collect(), rows.first().map(|(_, at)| *at)))
+    }
+
+    /// Never the same twice, and never back, because the other phone goes on from the last one it saw.
+    pub fn next_time(&self, group: Id, now: u64) -> Result<u64> {
+        Ok(self.db.query_row(
+            "UPDATE chats SET last_time = max(last_time + 1, ?2) WHERE grp = ?1 RETURNING last_time",
+            params![group, now],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub fn place(&self, group: Id, node: &str, inbox: &[u8; 32]) -> Result<u64> {
+        let next = self
+            .db
+            .prepare_cached("SELECT next FROM places WHERE grp = ?1 AND node = ?2 AND inbox = ?3")?
+            .query_row(params![group, node, inbox], |row| row.get(0))
+            .optional()?;
+        Ok(next.unwrap_or(0))
+    }
+
+    pub fn set_place(&self, group: Id, node: &str, inbox: &[u8; 32], next: u64) -> Result<()> {
+        self.db.execute("INSERT OR REPLACE INTO places(grp, node, inbox, next) VALUES(?1, ?2, ?3, ?4)", params![group, node, inbox, next])?;
+        Ok(())
+    }
+
+    /// True when the chat has something new.
+    pub fn take_in(&mut self, group: Id, packet: Packet, now: u64) -> Result<bool> {
+        self.tick(now)?;
+        for item in packet.got {
+            self.db.execute("DELETE FROM outgoing WHERE grp = ?1 AND item = ?2", params![group, item])?;
+        }
+        let mut news = false;
+        for part in packet.parts {
+            let had: Option<u64> = self
+                .db
+                .query_row("SELECT told FROM got WHERE grp = ?1 AND item = ?2", params![group, part.item], |row| row.get(0))
+                .optional()?;
+            if let Some(told) = had {
+                // The other phone sends it again, so it never heard that this one has it. Right after the first time, it
+                // is only the copy from another node.
+                if told != 0 && told + DAY < now {
+                    self.db.execute("UPDATE got SET told = 0, at = ?3 WHERE grp = ?1 AND item = ?2", params![group, part.item, now])?;
+                }
+                continue;
+            }
+            let (item, kind) = (part.item, part.kind);
+            let Some(body) = self.complete(group, part, now)? else { continue };
+            if item_id(kind, &body) == item {
+                news |= self.add(group, kind, &body)?;
+            }
+            self.db.execute("DELETE FROM pieces WHERE grp = ?1 AND item = ?2", params![group, item])?;
+            self.db.execute("INSERT OR IGNORE INTO got(grp, item, at) VALUES(?1, ?2, ?3)", params![group, item, now])?;
+        }
+        Ok(news)
+    }
+
+    fn complete(&mut self, group: Id, part: Part, now: u64) -> Result<Option<Vec<u8>>> {
+        if part.total == 1 {
+            return Ok(Some(part.bytes));
+        }
+        self.db.execute(
+            "INSERT OR IGNORE INTO pieces(grp, item, position, total, body, at) VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+            params![group, part.item, part.index, part.total, part.bytes, now],
+        )?;
+        let mut find = self.db.prepare_cached("SELECT body FROM pieces WHERE grp = ?1 AND item = ?2 AND total = ?3 ORDER BY position")?;
+        let pieces = find
+            .query_map(params![group, part.item, part.total], |row| row.get::<_, Vec<u8>>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok((pieces.len() == part.total as usize).then(|| pieces.concat()))
+    }
+
+    /// A record that makes no sense changes nothing. The endpoint checks who wrote it.
+    fn add(&mut self, group: Id, kind: u8, body: &[u8]) -> Result<bool> {
+        let added = match kind {
+            PUT => match Outbound::from_bytes(body).and_then(|record| Publication::from_outbound(&record)) {
+                Ok(record) if record.group == group => self.replica.ingest(record),
+                _ => return Ok(false),
+            },
+            REGISTER => match DeliveryRegistration::from_bytes(body) {
+                Ok(registration) => self.replica.register(&registration).map(|()| true),
+                Err(_) => return Ok(false),
+            },
+            _ => return Ok(false),
+        };
+        match added {
+            Ok(new) => Ok(new),
+            Err(error @ (coppice::Error::Storage(_) | coppice::Error::Limit)) => Err(error.into()),
+            Err(_) => Ok(false),
+        }
+    }
+
+    pub fn clean_up(&mut self, now: u64) -> Result<()> {
+        self.db.execute("DELETE FROM got WHERE told != 0 AND told < ?1", [now.saturating_sub(30 * DAY)])?;
+        self.db.execute("DELETE FROM pieces WHERE at < ?1", [now.saturating_sub(30 * DAY)])?;
+        for chat in self.chats()? {
+            self.replica.collect(chat.id()?, &[], FORGET_RECORDS / 1000)?;
+        }
+        Ok(())
+    }
+}
+
+/// `length (4) | kind (1) | length (4) | body | zeros up to a multiple of 128`, the SDK's format.
+fn open_request(request: &[u8]) -> Option<(u8, &[u8])> {
+    let number = |at: usize| Some(u32::from_be_bytes(request.get(at..at + 4)?.try_into().ok()?) as usize);
+    let body = request.get(9..number(5)?.checked_add(9)?)?;
+    (number(0)? == body.len() + 5).then_some((request[4], body))
+}
+
+fn make_request(kind: u8, body: &[u8]) -> Vec<u8> {
+    let mut request = ((body.len() + 5) as u32).to_be_bytes().to_vec();
+    request.push(kind);
+    request.extend((body.len() as u32).to_be_bytes());
+    request.extend(body);
+    request.resize(request.len().next_multiple_of(128), 0);
+    request
+}
+
+/// Fills the gaps in this phone's `own` answer with what a server found.
+pub fn merge(request: &[u8], own: &[u8], server: &[u8]) -> Vec<u8> {
+    let lists = |reply: &[u8]| -> Option<Vec<Vec<u8>>> {
+        let number = |at: usize| Some(u32::from_be_bytes(reply.get(at..at + 4)?.try_into().ok()?) as usize);
+        let (mut at, mut lists) = (8, Vec::new());
+        for _ in 0..number(4)? {
+            let start = at;
+            let found = number(at)?;
+            at += 4;
+            for _ in 0..found {
+                at += 4 + number(at)?;
+            }
+            lists.push(reply.get(start..at)?.to_vec());
+        }
+        Some(lists)
+    };
+    if request.get(4) == Some(&FETCH_BATCH) {
+        if let (Some(own), Some(server)) = (lists(own), lists(server)) {
+            if own.len() == server.len() {
+                let mut all = (own.len() as u32).to_be_bytes().to_vec();
+                own.into_iter().zip(server).for_each(|(own, server)| all.extend(if own == [0; 4] { server } else { own }));
+                let mut reply = (all.len() as u32).to_be_bytes().to_vec();
+                reply.extend(all);
+                reply.resize(reply.len().next_multiple_of(128), 0);
+                return reply;
+            }
+        }
+    }
+    server.to_vec()
+}
+
+/// "Yes", which is an empty answer.
+fn done() -> Vec<u8> {
+    vec![0; 128]
+}
+
+/// Whether nothing that was asked for is missing.
+fn is_complete(kind: u8, reply: &[u8]) -> bool {
+    let number = |at: usize| reply.get(at..at + 4).map_or(0, |bytes| u32::from_be_bytes(bytes.try_into().unwrap()) as usize);
+    match kind {
+        FETCH => number(4) != 0,
+        FETCH_BATCH => {
+            let mut at = 8;
+            for _ in 0..number(4) {
+                let found = number(at);
+                if found == 0 {
+                    return false;
+                }
+                at += 4;
+                for _ in 0..found {
+                    at += 4 + number(at);
+                }
+            }
+            true
+        }
+        HEAD => reply.get(4) == Some(&1),
+        _ => true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_server_only_fills_the_gaps() {
+        let batch = |lists: &[&[&[u8]]]| {
+            let mut all = (lists.len() as u32).to_be_bytes().to_vec();
+            for list in lists {
+                all.extend((list.len() as u32).to_be_bytes());
+                for record in *list {
+                    all.extend((record.len() as u32).to_be_bytes());
+                    all.extend(*record);
+                }
+            }
+            let mut reply = (all.len() as u32).to_be_bytes().to_vec();
+            reply.extend(all);
+            reply.resize(reply.len().next_multiple_of(128), 0);
+            reply
+        };
+        let request = [0, 0, 0, 5, FETCH_BATCH, 0, 0, 0, 0];
+        let own = batch(&[&[b"mine"], &[], &[b"a", b"b"], &[]]);
+        assert!(!is_complete(FETCH_BATCH, &own));
+        assert!(is_complete(FETCH_BATCH, &batch(&[&[b"mine"], &[b"a"]])));
+        let server = batch(&[&[], &[b"theirs"], &[], &[]]);
+        assert_eq!(merge(&request, &own, &server), batch(&[&[b"mine"], &[b"theirs"], &[b"a", b"b"], &[]]));
+        // Rubbish from a server is passed on as it is. The endpoint checks it.
+        assert_eq!(merge(&request, &own, b"rubbish"), b"rubbish");
+        assert_eq!(merge(&[0, 0, 0, 5, FETCH, 0, 0, 0, 0], &own, &server), server);
+    }
+
+    #[test]
+    fn requests_are_written_as_the_sdk_does() {
+        for length in [0, 1, 118, 119, 120, 5_000] {
+            let body = vec![7; length];
+            let request = make_request(PUT, &body);
+            assert_eq!(request.len() % 128, 0);
+            assert_eq!(open_request(&request), Some((PUT, &body[..])));
+        }
+        assert_eq!(open_request(&[0; 128]), None);
+        assert_eq!(open_request(&[]), None);
+    }
+}

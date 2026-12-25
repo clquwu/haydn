@@ -23,7 +23,7 @@ import sys, zipfile
 with zipfile.ZipFile("androidApp/build/outputs/apk/release/app.apk", "w") as apk:
     apk.writestr("arguments", sys.argv[1] + "\n")
     apk.writestr("signer", sys.argv[3])
-    for library in {"libcoppice_mobile.so", "libcoppice_mobile_jni.so"} - {sys.argv[2]}:
+    for library in {"libcoppice_mobile.so", "libcoppice_mobile_jni.so", "libhaydn_quil_delivery.so"} - {sys.argv[2]}:
         apk.writestr("lib/arm64-v8a/" + library, "")
 P
   ;;
@@ -49,6 +49,7 @@ case "$*" in
 esac
 S
 echo 'import os, sys; sys.exit(os.path.exists(os.environ["WORK"] + "/other-pin"))' > "$work/core/scripts/verify_coppice_pin.py"
+echo 'echo c0ffee; cat "$1"' > "$work/core/scripts/quil_built_from.sh"
 cat > "$work/sdk/build-tools/1/zipalign" <<'S'
 #!/bin/sh
 exec cp "$5" "$6"
@@ -97,6 +98,8 @@ S
 build_libraries() { # commit
   echo engine > "$libraries/libcoppice_mobile.so"
   echo jni > "$libraries/libcoppice_mobile_jni.so"
+  echo quil > "$libraries/libhaydn_quil_delivery.so"
+  printf 'c0ffee\nquil\n' > "$libraries/quil-built-from"
   { echo "$1"; for l in libcoppice_mobile.so libcoppice_mobile_jni.so; do openssl dgst -sha256 -r "$libraries/$l" | cut -d' ' -f1; done; } > "$libraries/built-from"
 }
 build_libraries c0ffee
@@ -137,7 +140,7 @@ rm "$work/no-build"
 release || fail "after a failed build"
 is "$(seen fi)" 4 "the number after a failed copy and a failed build"
 
-for library in libcoppice_mobile.so libcoppice_mobile_jni.so; do
+for library in libcoppice_mobile.so libcoppice_mobile_jni.so libhaydn_quil_delivery.so; do
   echo "$library" > "$work/no-library"
   ! release || fail "released without $library"
   grep -q "$library is missing" "$work/said" || fail "nothing said about $library"
@@ -149,13 +152,19 @@ rm "$work/no-library"
 refused() { # reason, what is said
   ! release || fail "released $1"
   grep -q "$2" "$work/said" || fail "nothing said $1"
-  is "$(cat "$work/out/last-version-code")" 6 "the number $1"
+  is "$(cat "$work/out/last-version-code")" 7 "the number $1"
 }
 echo other > "$libraries/libcoppice_mobile.so"
 refused "with another library" "wasn't built from"
 for commit in decade c0ffee-changed; do build_libraries $commit; refused "with a library from $commit" "wasn't built from"; done
 rm "$libraries/built-from"
 refused "with a library from nowhere" "wasn't built from"
+build_libraries c0ffee
+echo other > "$libraries/libhaydn_quil_delivery.so"
+refused "with another library for Quilibrium" "library for Quilibrium wasn't built from"
+build_libraries c0ffee
+rm "$libraries/quil-built-from"
+refused "with a library for Quilibrium from nowhere" "library for Quilibrium wasn't built from"
 build_libraries c0ffee
 : > "$work/other-pin"
 refused "with another source of the library" "isn't what this app was checked with"

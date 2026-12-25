@@ -19,6 +19,12 @@ class ServerOutages {
     /** True while [server] doesn't answer and others do. */
     fun isDown(server: String): Boolean = known(server) != null
 
+    /** True since the last request to [server] failed. Perhaps no other answers either, or the phone has no connection. */
+    fun isSilent(server: String): Boolean = state.value.outages[server] != null
+
+    /** The same, and it isn't time yet for the next try. */
+    fun isSilentNow(server: String, nowMs: Long): Boolean = state.value.outages[server]?.let { nowMs in it.failedAtMs..<it.retryAtMs } == true
+
     /** True when a request to [server] would only wait in vain. */
     fun skip(server: String, nowMs: Long): Boolean {
         val outage = known(server) ?: return false
