@@ -17,6 +17,7 @@ import android.media.AudioAttributes
 import android.media.Ringtone
 import android.media.RingtoneManager
 import android.os.Build
+import android.os.Bundle
 import android.os.IBinder
 import android.os.PowerManager
 import android.os.SystemClock
@@ -454,7 +455,7 @@ class HaydnConnectionService : Service() {
 
     private fun ringing(call: ActiveCallState, name: String, locked: Boolean): Notification {
         val builder = callBuilder(HaydnAlerts.CALL_CHANNEL)
-            .setContentText(when {
+            .callText(when {
                 call.callIdHex.isEmpty() -> "Incoming call"
                 call.videoEnabled -> "Incoming video call"
                 else -> "Incoming audio call"
@@ -468,9 +469,13 @@ class HaydnConnectionService : Service() {
     private fun inCall(call: ActiveCallState, name: String, deviceLocked: Boolean): Notification =
         callBuilder(HaydnAlerts.CONNECTED_CHANNEL)
             // Until both phones are connected, this one has to read messages, and it can't while it is locked.
-            .setContentText(if (deviceLocked && call.phase != CallPhase.ACTIVE) "Unlock your phone to connect the call" else "Call in progress")
+            .callText(if (deviceLocked && call.phase != CallPhase.ACTIVE) "Unlock your phone to connect the call" else "Call in progress")
             .setStyle(NotificationCompat.CallStyle.forOngoingCall(person(name), hangUp(call)))
             .build()
+
+    /** Before Android 12 the call style only shows a text of its own, unless it is also among the extras. */
+    private fun NotificationCompat.Builder.callText(text: String) = setContentText(text)
+        .addExtras(Bundle().apply { putCharSequence(NotificationCompat.EXTRA_TEXT, text) })
 
     private fun callBuilder(channel: String) = NotificationCompat.Builder(this, channel)
         .setSmallIcon(android.R.drawable.stat_sys_phone_call)
