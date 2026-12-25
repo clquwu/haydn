@@ -14,6 +14,9 @@ test('a GIF can be searched, kept as a favorite and sent', async ({ phones: { al
   await expect(screen.getByLabel('Favorite GIF').nth(1)).toBeVisible();
 
   await fill(screen.getByRole('textfield').last(), 'party');
+  // Until the search ends, the GIFs from before stay, and one of those would become the favorite.
+  await new Promise((done) => setTimeout(done, 600));
+  await expect(screen.getByLabel('Loading GIFs')).toBeHidden({ timeout: 20_000 });
   await expect(screen.getByLabel('party', { exact: false }).first()).toBeVisible();
   await screen.keyboard.hide();
   if (!(await screen.getByLabel('Remove favorite').first().isVisible())) await screen.getByLabel('Favorite GIF').first().tap();

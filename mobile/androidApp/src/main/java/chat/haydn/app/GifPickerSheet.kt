@@ -226,8 +226,10 @@ internal fun GifPickerSheet(
                 }
             }
             Box(Modifier.fillMaxWidth().height(4.dp)) {
-                if (loading || sending) LinearProgressIndicator(Modifier.fillMaxSize().semantics {
+                // Its own area for screen readers is 24 dp high, and would cover the lower part of the search field.
+                if (loading || sending) LinearProgressIndicator(Modifier.fillMaxSize().clearAndSetSemantics {
                     contentDescription = if (sending) "Sending GIF" else "Loading GIFs"
+                    progressBarRangeInfo = ProgressBarRangeInfo.Indeterminate
                 })
             }
             if (query.isBlank()) {
@@ -273,7 +275,11 @@ internal fun GifPickerSheet(
                 }
                 if (failed) {
                     item(span = { GridItemSpan(maxLineSpan) }) {
-                        TextButton(::searchNow, SheetControl, enabled = !sending) { Text("Retry") }
+                        Column {
+                            Text("Couldn’t load GIFs", Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                                color = colors.error, style = MaterialTheme.typography.bodyMedium)
+                            TextButton(::searchNow, SheetControl, enabled = !sending) { Text("Retry") }
+                        }
                     }
                 } else if (!loading && matches.isEmpty()) {
                     item(span = { GridItemSpan(maxLineSpan) }) {

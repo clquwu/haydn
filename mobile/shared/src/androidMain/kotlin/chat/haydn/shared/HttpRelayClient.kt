@@ -878,7 +878,7 @@ class HttpRelayClient(
                 }
             }
 
-            val byRevision = sortedMapOf<Long, String>()
+            val byRevision = java.util.TreeMap<Long, String>() // A SortedMap has no lastEntry() before Android 15.
             val opMaxRev = mutableMapOf<String, Long>()
             var healthyOperators = 0
             var failedOperators = 0
@@ -2103,7 +2103,8 @@ class HttpRelayClient(
     /** A large file on a slow connection takes a while, and the server may have to fetch it from elsewhere first. */
     private fun readTimeoutFor(url: String, usual: Int) = if (isFile(url)) maxOf(usual, 75_000) else usual
 
-    private fun isFile(url: String) = "/v1/blobs/" in url || "/v1/releases/" in url
+    /** A GIF comes from far away. One that takes long says nothing about the server. */
+    private fun isFile(url: String) = "/v1/blobs/" in url || "/v1/releases/" in url || "/v1/gifs/media" in url
 
     private fun requireNoOutage(server: String) {
         if (outages.skip(server, System.currentTimeMillis())) throw IOException("${safeHostLabel(server)} didn't answer a moment ago")

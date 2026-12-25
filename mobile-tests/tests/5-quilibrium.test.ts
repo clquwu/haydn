@@ -16,7 +16,11 @@ const wait = (seconds: number) => new Promise((done) => setTimeout(done, seconds
 const open = (phone: Phone) => adb(phone, 'shell', `am start -n ${APP}/.MainActivity`);
 /** What the app's test build says about it. */
 const log = (phone: Phone) => adb(phone, 'logcat', '-d', '-s', 'HaydnQuilibrium:*').toString();
-const forgetLog = (phone: Phone) => adb(phone, 'logcat', '-c');
+/** Android 10 sometimes says "failed to clear the 'main' log", and does it the next time. */
+const forgetLog = (phone: Phone) => {
+  for (let i = 0; i < 4; i++) try { return adb(phone, 'logcat', '-c'); } catch { /* Again. */ }
+  return adb(phone, 'logcat', '-c');
+};
 
 /** The first one plays Haydn's own node, the others belong to other people. */
 const operators = ['Haydn', 'Anna', 'Ben'];
