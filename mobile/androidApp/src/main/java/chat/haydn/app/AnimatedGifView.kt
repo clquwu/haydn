@@ -264,8 +264,8 @@ internal fun AnimatedGifBytesView(
                             if (pixels > MAX_ANIMATED_PIXELS || Build.VERSION.SDK_INT < 29 && imageTypeOf(bytes) == "image/jpeg") {
                                 return@withContext BitmapDrawable(context.resources, requireNotNull(decodePhoto(bytes, side = 768)))
                             }
-                            // Android 9 reads the next frames on a thread that may not touch Java memory, and the app dies.
-                            val data = if (Build.VERSION.SDK_INT >= 29) ByteBuffer.wrap(bytes)
+                            // Android 9 and 10 read the next frames on a thread that may not touch Java memory, and the app dies.
+                            val data = if (Build.VERSION.SDK_INT >= 31) ByteBuffer.wrap(bytes)
                                 else ByteBuffer.allocateDirect(bytes.size).also { it.put(bytes); it.flip(); direct = it }
                             val source = ImageDecoder.createSource(data)
                             ImageDecoder.decodeDrawable(source) { decoder, info, _ ->
