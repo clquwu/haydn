@@ -22,7 +22,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.ChatBubble
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Edit
-import androidx.compose.material.icons.rounded.Forum
 import androidx.compose.material.icons.rounded.People
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.Search
@@ -73,6 +72,8 @@ fun HaydnInboxScreen(
     colorSchemeOverride: ColorScheme? = null,
     onOpenConversation: ((String) -> Unit)? = null,
     onOpenRequests: (() -> Unit)? = null,
+    /** Only while the recovery words still have to be saved. */
+    onSaveWords: (() -> Unit)? = null,
     onNewChat: (() -> Unit)? = null,
     onSelectContacts: (() -> Unit)? = null,
     onSelectYou: (() -> Unit)? = null,
@@ -112,7 +113,7 @@ fun HaydnInboxScreen(
                     verticalArrangement = if (filtered.isEmpty()) EmptyInboxArrangement else Arrangement.Top,
                 ) {
                     item(key = "header") {
-                        InboxStatus(fixture, onOpenRequests ?: actions?.devices)
+                        InboxStatus(fixture, onOpenRequests ?: actions?.devices, onSaveWords)
                         FlowRow(
                             Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -228,7 +229,7 @@ fun HaydnInboxScreen(
 }
 
 @Composable
-private fun InboxStatus(fixture: HaydnFixture, onOpenRequests: (() -> Unit)?) {
+private fun InboxStatus(fixture: HaydnFixture, onOpenRequests: (() -> Unit)?, onSaveWords: (() -> Unit)?) {
     val count = fixture.contactRequestsCount
     val largeText = LocalDensity.current.fontScale > 1.3f
     FlowRow(
@@ -237,24 +238,33 @@ private fun InboxStatus(fixture: HaydnFixture, onOpenRequests: (() -> Unit)?) {
         verticalArrangement = Arrangement.spacedBy(8.dp),
         itemVerticalAlignment = Alignment.CenterVertically,
     ) {
-        Text(
-            fixture.syncStatus,
-            modifier = if (largeText) Modifier.fillMaxWidth() else Modifier.weight(1f),
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            style = MaterialTheme.typography.bodySmall,
-        )
-        if (count > 0) {
-            FilledTonalButton(
-                onClick = { onOpenRequests?.invoke() },
-                modifier = Modifier.heightIn(min = 48.dp),
-                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
-            ) {
-                Text(
-                    if (count == 1) "1 contact request" else "$count contact requests",
-                    style = MaterialTheme.typography.labelLarge,
-                )
-            }
+        Row(
+            if (largeText) Modifier.fillMaxWidth() else Modifier.weight(1f),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(haydnMark, contentDescription = null, Modifier.size(24.dp))
+            Text(
+                fixture.syncStatus,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                style = MaterialTheme.typography.bodySmall,
+            )
         }
+        if (onSaveWords != null) StatusButton("Save recovery words", onSaveWords)
+        if (count > 0) {
+            StatusButton(if (count == 1) "1 contact request" else "$count contact requests") { onOpenRequests?.invoke() }
+        }
+    }
+}
+
+@Composable
+private fun StatusButton(text: String, onClick: () -> Unit) {
+    FilledTonalButton(
+        onClick = onClick,
+        modifier = Modifier.heightIn(min = 48.dp),
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+    ) {
+        Text(text, style = MaterialTheme.typography.labelLarge)
     }
 }
 
@@ -280,9 +290,9 @@ internal fun InboxEmptyState(
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         Icon(
-            if (firstChat) Icons.Rounded.Forum else Icons.Rounded.Search,
+            if (firstChat) haydnMark else Icons.Rounded.Search,
             contentDescription = null,
-            modifier = Modifier.size(64.dp).background(colors.secondaryContainer, CircleShape).padding(16.dp),
+            modifier = Modifier.size(64.dp).background(colors.secondaryContainer, CircleShape).padding(if (firstChat) 12.dp else 16.dp),
             tint = colors.onSecondaryContainer,
         )
         Text(

@@ -5,14 +5,10 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material3.Button
-import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
@@ -34,6 +30,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.withResumed
 import chat.haydn.shared.HaydnAppState
 import chat.haydn.shared.HaydnBetaController
+import chat.haydn.ui.haydn.HaydnLogo
 import chat.haydn.ui.haydn.HaydnTheme
 
 /** Activity memory only. Neither saved instance state nor a deep link can grant access. */
@@ -96,9 +93,7 @@ internal fun HaydnAuthLockScreen(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(20.dp, Alignment.CenterVertically),
             ) {
-                Surface(shape = MaterialTheme.shapes.extraLarge, color = MaterialTheme.colorScheme.primaryContainer) {
-                    Icon(Icons.Rounded.Lock, null, Modifier.padding(20.dp).size(48.dp))
-                }
+                HaydnLogo()
                 Text(
                     "Haydn is locked", Modifier.semantics { heading() },
                     style = MaterialTheme.typography.headlineMedium, textAlign = TextAlign.Center,

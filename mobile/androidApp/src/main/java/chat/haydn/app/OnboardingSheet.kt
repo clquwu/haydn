@@ -5,6 +5,7 @@ package chat.haydn.app
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -29,6 +30,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
@@ -41,6 +43,7 @@ import chat.haydn.shared.ChatInput
 import chat.haydn.shared.DisplayNamePolicy
 import chat.haydn.shared.HandlePolicy
 import chat.haydn.shared.InvitePreview
+import chat.haydn.ui.haydn.HaydnLogo
 import chat.haydn.ui.haydn.HaydnReveal
 import chat.haydn.ui.haydn.HaydnTheme
 import chat.haydn.ui.haydn.haydnFadeScale
@@ -141,7 +144,10 @@ fun HaydnOnboardingScreen(
                 } else {
                     "Chat without a phone number."
                 }
-                Text(heading, Modifier.semantics { heading() }, style = MaterialTheme.typography.headlineLarge)
+                Row(horizontalArrangement = Arrangement.spacedBy(16.dp), verticalAlignment = Alignment.CenterVertically) {
+                    HaydnLogo(64.dp)
+                    Text(heading, Modifier.weight(1f).semantics { heading() }, style = MaterialTheme.typography.headlineLarge)
+                }
                 Text(
                     if (activePreview != null) {
                         "A name alone doesn’t prove who sent the invite. Check with your friend before sharing anything sensitive. Until you save your recovery words, you’ll need this phone to get back in."

@@ -26,6 +26,7 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.Person
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
+import androidx.core.graphics.drawable.IconCompat
 import chat.haydn.shared.ActiveCallState
 import chat.haydn.shared.ActiveSpaceVoiceState
 import chat.haydn.shared.AndroidHaydnBetaController
@@ -421,11 +422,11 @@ class HaydnConnectionService : Service() {
         val locked = keyguard.isKeyguardLocked
         val screenOff = !getSystemService(PowerManager::class.java).isInteractive
         val hide = (locked || screenOff) && HaydnAppControllerHolder.get(this).state.value.genericLockscreenAlerts
-        val name = if (hide) "Haydn" else call.peerName.ifBlank { "Haydn" }
+        val name = if (hide) null else call.peerName.ifBlank { null }
         val notification = when {
             HaydnAppControllerHolder.get(this).state.value.storageInitState != StorageInitState.READY ->
                 quiet(if (keyguard.isDeviceLocked) "Unlock your phone to connect" else "Starting")
-            lockedCall && !call.phase.ongoing && !appInFront -> ringing(ActiveCallState(), "Haydn", locked = true)
+            lockedCall && !call.phase.ongoing && !appInFront -> ringing(ActiveCallState(), null, locked = true)
             // The app shows its own call screen.
             !ongoing || appInFront -> quiet(if (ongoing) "Call in progress" else if (inVoiceChannel && !hide) "In a voice channel" else "Connected")
             call.phase == CallPhase.INCOMING_RINGING -> ringing(call, name, locked)
@@ -445,7 +446,7 @@ class HaydnConnectionService : Service() {
 
     private fun quiet(text: String): Notification =
         NotificationCompat.Builder(this, HaydnAlerts.CONNECTED_CHANNEL)
-            .setSmallIcon(android.R.drawable.stat_notify_sync_noanim)
+            .setSmallIcon(chat.haydn.ui.R.drawable.haydn_mark)
             .setContentTitle("Haydn")
             .setContentText(text)
             .setContentIntent(HaydnAlerts.openApp(this))
@@ -453,7 +454,7 @@ class HaydnConnectionService : Service() {
             .setSilent(true)
             .build()
 
-    private fun ringing(call: ActiveCallState, name: String, locked: Boolean): Notification {
+    private fun ringing(call: ActiveCallState, name: String?, locked: Boolean): Notification {
         val builder = callBuilder(HaydnAlerts.CALL_CHANNEL)
             .callText(when {
                 call.callIdHex.isEmpty() -> "Incoming call"
@@ -466,7 +467,7 @@ class HaydnConnectionService : Service() {
         return builder.build()
     }
 
-    private fun inCall(call: ActiveCallState, name: String, deviceLocked: Boolean): Notification =
+    private fun inCall(call: ActiveCallState, name: String?, deviceLocked: Boolean): Notification =
         callBuilder(HaydnAlerts.CONNECTED_CHANNEL)
             // Until both phones are connected, this one has to read messages, and it can't while it is locked.
             .callText(if (deviceLocked && call.phase != CallPhase.ACTIVE) "Unlock your phone to connect the call" else "Call in progress")
@@ -484,7 +485,10 @@ class HaydnConnectionService : Service() {
         .setContentIntent(HaydnAlerts.openApp(this))
         .setOngoing(true)
 
-    private fun person(name: String) = Person.Builder().setName(name).setImportant(true).build()
+    /** Without a [name], because it is unknown or hidden, the logo stands for the caller. */
+    private fun person(name: String?) = Person.Builder().setName(name ?: "Haydn").setImportant(true)
+        .apply { if (name == null) setIcon(IconCompat.createWithResource(this@HaydnConnectionService, R.mipmap.ic_launcher)) }
+        .build()
 
     private fun hangUp(call: ActiveCallState): PendingIntent = PendingIntent.getService(
         this, 1,
@@ -628,7 +632,7 @@ internal object HaydnAlerts {
         // The person may have turned off this kind of notification only.
         if (manager.getNotificationChannel(MESSAGE_CHANNEL)?.importance == NotificationManager.IMPORTANCE_NONE) return false
         manager.notify(MESSAGE_NOTIFICATION, NotificationCompat.Builder(context, MESSAGE_CHANNEL)
-            .setSmallIcon(android.R.drawable.ic_dialog_email)
+            .setSmallIcon(chat.haydn.ui.R.drawable.haydn_mark)
             .setContentTitle("Haydn")
             .setContentText("You may have new messages")
             .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)

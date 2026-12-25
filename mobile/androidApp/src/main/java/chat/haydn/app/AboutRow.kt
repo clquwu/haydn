@@ -2,8 +2,6 @@ package chat.haydn.app
 
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.MaterialTheme
@@ -16,6 +14,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
+import chat.haydn.ui.haydn.haydnMark
 
 private val PAGES = listOf(
     "Privacy notice" to "https://github.com/clquwu/haydn/blob/main/docs/PRIVACY.md",
@@ -29,7 +28,7 @@ internal fun AboutRow() {
     val browser = LocalUriHandler.current
     var licences by remember { mutableStateOf(false) }
     var failed by remember { mutableStateOf<String?>(null) }
-    ExpandableRow("About Haydn", Icons.Rounded.Info, "Version ${BuildConfig.VERSION_NAME}") {
+    ExpandableRow("About Haydn", haydnMark, "Version ${BuildConfig.VERSION_NAME}") {
         SheetHint("Haydn is free software under the GNU AGPL 3.0. It comes without any warranty. The pages below open in your browser.")
         for ((title, address) in PAGES) {
             FilledTonalButton(

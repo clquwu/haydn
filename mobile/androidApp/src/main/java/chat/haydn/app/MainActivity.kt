@@ -36,7 +36,6 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
@@ -51,7 +50,6 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -73,7 +71,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
@@ -1521,32 +1518,8 @@ private fun HaydnBetaApp(
                 modifier = Modifier
                     .fillMaxSize()
                     .background(MaterialTheme.colorScheme.background)
-                    // The recovery nudge sits above PixelFrame. It consumes only remaining insets.
                     .windowInsetsPadding(WindowInsets.statusBars),
             ) {
-                HaydnReveal(state.showProgressiveRecoveryNudge && !state.wordsSaved && screen == BetaScreen.Inbox) {
-                    Surface(
-                        color = MaterialTheme.colorScheme.secondaryContainer,
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        FlowRow(
-                            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
-                            itemVerticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            Text(
-                                "Save words to keep your account",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSecondaryContainer,
-                                modifier = if (LocalDensity.current.fontScale > 1.3f) Modifier.fillMaxWidth() else Modifier.weight(1f),
-                            )
-                            Button(onClick = ::openRecovery, modifier = Modifier.heightIn(min = 48.dp)) {
-                                Text("Save words")
-                            }
-                        }
-                    }
-                }
-
                 AnimatedContent(
                     targetState = screen,
                     modifier = Modifier.weight(1f).fillMaxWidth(),
@@ -1596,6 +1569,7 @@ private fun HaydnBetaApp(
                             },
                             onOpenMessageHit = ::openChat,
                             onOpenRequests = { inviteSheet = InviteTab.Requests },
+                            onSaveWords = if (state.showProgressiveRecoveryNudge && !state.wordsSaved) ::openRecovery else null,
                             onNewChat = { inviteSheet = InviteTab.Invite },
                             onOpenSpaces = { screen = BetaScreen.Spaces },
                             spacesUnreadCount = state.unreadInSpaces(),
