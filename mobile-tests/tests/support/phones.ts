@@ -11,7 +11,13 @@ export type Phone = Awaited<ReturnType<typeof android.launch>>;
 const launch = (deviceId: string) =>
   android.launch({ deviceId, bundleId: APP, animations: 'off', actionTimeout: 15_000, expectTimeout: 30_000 });
 
-const serials: Record<string, string> = { haydn_a: 'emulator-5570', haydn_b: 'emulator-5572', haydn_c: 'emulator-5574' };
+/** The first phone can be another one, for example with an older Android, which Mobilewright names after its serial. */
+const FIRST = process.env.HAYDN_PHONE_A ? firstName(process.env.HAYDN_PHONE_A) : 'haydn_a';
+function firstName(avd: string) {
+  const name = execFileSync('adb', ['-s', 'emulator-5570', 'shell', 'getprop ro.boot.qemu.avd_name'], { encoding: 'utf8', timeout: 20_000 }).trim();
+  return name === avd ? avd : 'emulator-5570';
+}
+const serials: Record<string, string> = { [FIRST]: 'emulator-5570', haydn_b: 'emulator-5572', haydn_c: 'emulator-5574' };
 export const serial = (phone: Phone) => serials[phone.id] ?? phone.id;
 
 function closeApp(phone: Phone) {
@@ -37,11 +43,12 @@ export function textsOn(phone: Phone) {
 export const test = base.extend<{ failureShots: void }, { phones: { alice: Phone; bob: Phone } }>({
   phones: [async ({}, use) => {
     // Alice's connection starts the mobilecli server, so it has to close last.
-    const alice = await launch('haydn_a');
+    const alice = await launch(FIRST);
     try {
       const bob = await launch('haydn_b');
       try {
-        await use({ alice, bob });
+        // Some things are only tested on Bob's phone. Swapped, they are tested on the first one too.
+        await use(process.env.HAYDN_SWAP ? { alice: bob, bob: alice } : { alice, bob });
       } finally {
         await bob.close();
       }

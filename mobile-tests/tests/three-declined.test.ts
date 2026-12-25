@@ -1,5 +1,5 @@
 import { APP, expect } from './support/phones';
-import { adb, createAccount, lock, notifications, openChat, openTab, text, unlock } from './support/haydn';
+import { adb, createAccount, lock, lockedCallButton, notifications, openChat, openTab, text, unlock } from './support/haydn';
 import { befriend, startOver, test } from './support/three';
 
 startOver();
@@ -17,8 +17,7 @@ test('declining on the lock screen does not decline who calls right after', asyn
   try {
     await bob.screen.getByLabel('Audio call').tap();
     await expect.poll(() => notifications(alice), { timeout: 30_000 }).toContain('Incoming call');
-    if (!(await text(alice, /Decline/).first().isVisible())) await alice.screen.getByLabel('Expand').first().tap();
-    await text(alice, /Decline/).first().tap();
+    await lockedCallButton(alice, /Decline/i);
     await expect.poll(() => notifications(alice), { timeout: 20_000 }).not.toContain('Incoming call');
     await carol.screen.getByLabel('Audio call').tap();
     // The locked phone doesn't know who it is, only that it is another call.

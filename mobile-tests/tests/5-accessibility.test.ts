@@ -23,6 +23,8 @@ const wordsIn = (node: Node): string =>
 function problems(phone: Phone, name: string): string[] {
   const density = Number(/(\d+)\s*$/.exec(adb(phone, 'shell', 'wm density').trim())![1]) / 160;
   const found: string[] = [];
+  const all: Node[] = [];
+  const add = (node: Node) => { all.push(node); node.children?.forEach(add); };
   const look = (node: Node, around: Node[]) => {
     const { x, y, width, height } = node.rect;
     if (node.clickable && node.visible && width > 0 && height > 0) {
@@ -33,11 +35,15 @@ function problems(phone: Phone, name: string): string[] {
       if (!words) found.push(`${name}: nothing to read for ${node.class} at ${x},${y} ${width}x${height}`);
       if (!cut && (width / density < 47.5 || height / density < 47.5)) {
         found.push(`${name}: "${words.slice(0, 40)}" is ${Math.round(width / density)} x ${Math.round(height / density)} dp at ${x},${y}`);
+        const below = all.filter((n) => n.clickable && Math.abs(n.rect.y - y - height) <= 2 && n.rect.x < x + width && n.rect.x + n.rect.width > x);
+        for (const n of below) console.log(`Below "${words.slice(0, 40)}": "${wordsIn(n).slice(0, 40)}" ${JSON.stringify(n.rect)}`);
       }
     }
     for (const child of node.children ?? []) look(child, [...around, node]);
   };
-  for (const node of screen(phone)) look(node, []);
+  const nodes = screen(phone);
+  nodes.forEach(add);
+  for (const node of nodes) look(node, []);
   return found;
 }
 

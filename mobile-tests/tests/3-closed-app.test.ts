@@ -1,5 +1,5 @@
 import { expect, test, type Phone } from './support/phones';
-import { adb, lock, notifications, openChat, openTab, send, text, unlock } from './support/haydn';
+import { adb, lock, lockedCallButton, notifications, openChat, openTab, send, text, unlock } from './support/haydn';
 
 // Needs the chat between Alice and Bob from 1-chat.test.ts, and `turnserver` (brew install coturn).
 // Bob's app is closed or his phone locked, and Alice writes and calls.
@@ -40,7 +40,7 @@ test('a call rings while the app is closed and can be answered from the notifica
   await alice.screen.getByLabel('Audio call').tap();
   await expect.poll(() => notifications(bob), { timeout: 20_000 }).toContain('Incoming audio call');
   adb(bob, 'shell', 'cmd statusbar expand-notifications');
-  await text(bob, /Answer/).first().tap();
+  await text(bob, /answer/i).first().tap();
   await expect(text(alice, timer)).toBeVisible();
   await expect(text(bob, timer)).toBeVisible();
 
@@ -60,9 +60,7 @@ test('a locked phone rings without showing who calls, and answers once unlocked'
     await expect.poll(() => notifications(bob), { timeout: 20_000 }).toContain('Incoming call');
     expect(notifications(bob)).not.toContain('Alice');
     expect(adb(bob, 'shell', 'dumpsys power | grep mWakefulness=')).toContain('Awake');
-    // The lock screen folds the buttons away when there are other notifications.
-    if (!(await text(bob, /Answer/).first().isVisible())) await bob.screen.getByLabel('Expand').first().tap();
-    await text(bob, /Answer/).first().tap();
+    await lockedCallButton(bob, /answer/i);
     adb(bob, 'shell', 'sleep 2; input text 1234; sleep 1; input keyevent KEYCODE_ENTER');
     await expect(text(alice, timer)).toBeVisible();
     await expect(text(bob, timer)).toBeVisible();

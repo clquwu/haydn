@@ -1,5 +1,5 @@
 import { APP, expect, test } from './support/phones';
-import { adb, lock, notifications, openChat, openTab, send, text, unlock } from './support/haydn';
+import { adb, lock, lockedCallButton, notifications, openChat, openTab, send, text, unlock } from './support/haydn';
 
 // Needs the chat between Alice and Bob from 1-chat.test.ts.
 
@@ -17,8 +17,7 @@ for (const [when, seconds] of [['right after', 8], ['a minute after', 70]] as co
   try {
     await alice.screen.getByLabel('Audio call').tap();
     await expect.poll(() => notifications(bob), { timeout: 20_000 }).toContain('Incoming call');
-    if (!(await text(bob, /Decline/).first().isVisible())) await bob.screen.getByLabel('Expand').first().tap();
-    await text(bob, /Decline/).first().tap();
+    await lockedCallButton(bob, /Decline/i);
     await expect.poll(() => notifications(bob), { timeout: 20_000 }).not.toContain('Incoming call');
     // A locked phone can't sign anything, so Alice only hears of it once it is unlocked. She gives up before that.
     await alice.screen.getByLabel('End call').tap();

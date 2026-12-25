@@ -3,7 +3,8 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { APP, expect, test, type Phone } from './support/phones';
-import { adb, fill, openActions, openChat, openTab, pushFile, pushFixture, send, setOffline, text } from './support/haydn';
+import { adb, fill, openActions, openChat, openFiles, openTab, pushFile, pushFixture, send, setOffline, tapNewestPhoto,
+  text } from './support/haydn';
 
 // Needs the chat between Alice and Bob from 1-chat.test.ts.
 const tag = Date.now().toString(36).slice(-4);
@@ -41,7 +42,7 @@ test('a message can be hidden on one phone only', async ({ phones: { alice, bob 
 });
 
 test('searching opens an old message in a long chat', async ({ phones: { alice, bob } }) => {
-  test.setTimeout(150_000);
+  test.setTimeout(process.env.HAYDN_PHONE_A ? 400_000 : 150_000);
   await send(alice, `Needle ${tag}`);
   for (let i = 1; i <= 30; i++) await send(alice, `Line ${i} ${tag}`);
   await expect(text(bob, `Line 30 ${tag}`)).toBeVisible();
@@ -88,7 +89,7 @@ test('messages and a photo get through a very slow network', async ({ phones: { 
   const before = await photos.count();
   await alice.screen.getByLabel('Attach photo or file').tap();
   await text(alice, 'Photo').tap();
-  await text(alice, /^Photo taken on/).first().tap();
+  await tapNewestPhoto(alice);
   await text(alice, 'Send').tap();
   await expect(photos).toHaveCount(before + 1, { timeout: 120_000 });
   setNetwork(alice, 'full', 'none');
@@ -117,7 +118,7 @@ test('a file just under the 7 MB limit arrives, and a larger one is refused', as
       pushFile(alice, join(folder, name), `/sdcard/Download/${name}`);
       await alice.screen.keyboard.hide();
       await alice.screen.getByLabel('Attach photo or file').tap();
-      await text(alice, 'File').tap();
+      await openFiles(alice);
       await text(alice, name).first().tap();
       if (name.startsWith('toobig')) {
         // The reason appears in a short Android message, which the tests can't read.

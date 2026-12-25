@@ -109,7 +109,11 @@ test('the message backup can be made, turned off and turned on again', async ({ 
 test('a message that ran out of time while its phone was off never shows up', async ({ phones: { alice, bob } }) => {
   test.setTimeout(240_000);
   const autoTime = adb(bob, 'shell', 'settings get global auto_time').trim();
-  const setClock = (minutes: number) => adb(bob, 'shell', `cmd alarm set-time ${Date.now() + minutes * 60_000}`);
+  const setClock = (minutes: number) => {
+    const at = Date.now() + minutes * 60_000;
+    // The second one is for emulators with an older Android.
+    adb(bob, 'shell', `cmd alarm set-time ${at} 2>/dev/null || su 0 env TZ=UTC date @${Math.round(at / 1000)}`);
+  };
   const setTimer = async (label: string) => {
     await alice.screen.keyboard.hide();
     await alice.screen.getByLabel('Chat info').tap();
@@ -132,9 +136,9 @@ test('a message that ran out of time while its phone was off never shows up', as
     await wait(15);
     await expect(text(bob, `Never seen ${tag}`)).not.toBeVisible();
   } finally {
+    setOffline(bob, false);
     setClock(0);
     adb(bob, 'shell', `settings put global auto_time ${autoTime}`);
-    setOffline(bob, false);
     await setTimer('Off');
   }
   await send(alice, `Still talking ${tag}`);

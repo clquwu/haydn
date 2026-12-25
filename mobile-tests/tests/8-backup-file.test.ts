@@ -1,5 +1,5 @@
 import { APP, expect, test, type Phone } from './support/phones';
-import { adb, enterPin, field, fill, openTab, text } from './support/haydn';
+import { adb, allow, enterPin, field, fill, openTab, text } from './support/haydn';
 
 // Needs the chat from 1-chat.test.ts. Runs after 7-account.test.ts: it replaces Bob's phone.
 const RELAY = process.env.HAYDN_RELAY_URL ?? 'http://10.0.2.2:8787';
@@ -40,7 +40,7 @@ test('an account can be moved with a backup file, and its messages come back', a
   expect(adb(bob, 'shell', `cat ${file}`)).not.toMatch(/Bob|Alice/);
 
   adb(bob, 'shell', 'pm', 'clear', APP);
-  for (const p of ['POST_NOTIFICATIONS', 'RECORD_AUDIO', 'CAMERA']) adb(bob, 'shell', 'pm', 'grant', APP, `android.permission.${p}`);
+  allow(bob);
   await bob.launchApp(APP);
   await fill(field(bob, 0), 'Bob');
   await bob.screen.keyboard.hide();

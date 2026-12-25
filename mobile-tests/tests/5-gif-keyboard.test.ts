@@ -20,7 +20,9 @@ function screen(phone: Phone): Node[] {
 function keyboardTop(phone: Phone) {
   const shown = /mInputShown=true/.test(adb(phone, 'shell', 'dumpsys input_method | grep mInputShown'));
   const height = Number(/(\d+)\s*$/.exec(adb(phone, 'shell', 'wm size').trim())![1]);
-  const frame = /type=ime frame=\[\d+,(\d+)\]/.exec(adb(phone, 'shell', 'dumpsys window | grep "type=ime frame"'));
+  const frame = /type=ime frame=\[\d+,(\d+)\]/.exec(adb(phone, 'shell', 'dumpsys window | grep "type=ime frame" || true')) ??
+    // Before Android 11.
+    /SkRegion\(\(\d+,(\d+)/.exec(adb(phone, 'shell', 'dumpsys window InputMethod | grep "touchable region" || true'));
   return shown && frame ? Number(frame[1]) : height;
 }
 

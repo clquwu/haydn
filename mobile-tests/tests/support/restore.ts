@@ -1,5 +1,5 @@
 import { APP, expect, type Phone } from './phones';
-import { adb, enterPin, field, fill, openTab, text } from './haydn';
+import { adb, allow, enterPin, field, fill, openTab, text } from './haydn';
 
 /** Reads the 24 words in the settings, as their owner would. */
 export async function readWords(phone: Phone) {
@@ -30,7 +30,7 @@ export async function readWords(phone: Phone) {
 /** What a lost phone leaves: Haydn is empty and nothing of the account is on it. */
 export function emptyPhone(phone: Phone) {
   adb(phone, 'shell', 'pm', 'clear', APP);
-  for (const p of ['POST_NOTIFICATIONS', 'RECORD_AUDIO', 'CAMERA']) adb(phone, 'shell', 'pm', 'grant', APP, `android.permission.${p}`);
+  allow(phone);
 }
 
 export async function restoreFrom(phone: Phone, name: string, words: string, relays: string, cutOff = false, removeOthers = true,

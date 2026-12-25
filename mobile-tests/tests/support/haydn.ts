@@ -15,7 +15,7 @@ export async function fill(target: Locator, value: string) {
   await expect.poll(async () => {
     if (!(await target.isFocused())) await target.tap();
     return target.isFocused();
-  }, { timeout: 20_000 }).toBe(true);
+  }, { timeout: process.env.HAYDN_PHONE_A ? 60_000 : 20_000 }).toBe(true);
   await target.fill(value);
 }
 
@@ -23,7 +23,11 @@ export async function fill(target: Locator, value: string) {
 export async function createAccount(phone: Phone, name: string, invite?: { hello: string }, relays = RELAY) {
   // Top to bottom: a tap that misses types into whichever field still has focus.
   await fill(field(phone, 0), name);
-  if (invite) await fill(field(phone, 3), invite.hello);
+  if (invite) {
+    // On a small or slow screen the keyboard still covers it.
+    await phone.screen.keyboard.hide();
+    await fill(field(phone, 3), invite.hello);
+  }
   await phone.screen.keyboard.hide();
   // Until the section has opened, the last field is a different one. A tap right after scrolling can get lost.
   await expect.poll(async () => {
@@ -75,7 +79,11 @@ export async function send(phone: Phone, message: string) {
 /** Empties the app on both phones and opens it. The tests before may have used the same phones. */
 export async function startOver(...phones: Phone[]) {
   servers('apps');
-  for (const phone of phones) await phone.launchApp(APP);
+  for (const phone of phones) {
+    // A test that failed can have left it without a network.
+    setOffline(phone, false);
+    await phone.launchApp(APP);
+  }
 }
 
 /** Opens the chat with `name`, from the chat list or if it is already open. */
@@ -196,7 +204,40 @@ export function pushFile(phone: Phone, path: string, target: string) {
   adb(phone, 'push', path, target);
   // It keeps the date it has here, and the pickers show the newest first.
   adb(phone, 'shell', 'touch', target);
-  adb(phone, 'shell', 'content call --uri content://media --method scan_volume --arg external_primary');
+  // Before Android 11, one file at a time.
+  if (Number(adb(phone, 'shell', 'getprop ro.build.version.sdk')) < 30) {
+    adb(phone, 'shell', `am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d 'file://${target}'`);
+  } else {
+    adb(phone, 'shell', 'content call --uri content://media --method scan_volume --arg external_primary');
+  }
+}
+
+/** From the sheet for attachments to the files in Downloads. An older Android starts with a list that leaves most of them out. */
+export async function openFiles(phone: Phone) {
+  await text(phone, 'File').tap();
+  if (Number(adb(phone, 'shell', 'getprop ro.build.version.sdk')) >= 30) return;
+  await phone.screen.getByLabel('Show roots').tap();
+  await text(phone, 'Downloads').last().tap();
+}
+
+/** Taps the newest photo in the picker. Without a photo picker, Android shows its files, with their names. */
+export async function tapNewestPhoto(phone: Phone) {
+  await showRecent(phone);
+  await text(phone, /^(Photo taken on|haydn-.*\.(png|jpg|heic)$)/).first().tap();
+}
+
+/** The files of an older Android open where they were left. */
+export async function showRecent(phone: Phone) {
+  if (Number(adb(phone, 'shell', 'getprop ro.build.version.sdk')) >= 30) return;
+  await phone.screen.getByLabel('Show roots').tap();
+  await text(phone, 'Recent').last().tap();
+}
+
+/** Everything Haydn asks for. Before Android 13 nobody has to allow notifications. */
+export function allow(phone: Phone) {
+  const permissions = ['RECORD_AUDIO', 'CAMERA'];
+  if (Number(adb(phone, 'shell', 'getprop ro.build.version.sdk')) >= 33) permissions.push('POST_NOTIFICATIONS');
+  for (const p of permissions) adb(phone, 'shell', 'pm', 'grant', APP, `android.permission.${p}`);
 }
 
 /** Unlocks with the PIN set by scripts/two-phones.sh, once the system's lock screen is in front. */
@@ -211,6 +252,19 @@ export async function enterPin(phone: Phone, done: () => Promise<boolean>) {
   }, { timeout: 40_000 }).toBe(true);
 }
 
+/** A button of a call on the lock screen, which folds them away when there are other notifications. */
+export async function lockedCallButton(phone: Phone, name: RegExp) {
+  const button = text(phone, name).first();
+  if (!(await button.isVisible())) {
+    const arrow = phone.screen.getByLabel('Expand').first();
+    await expect(arrow).toBeVisible();
+    // Android 9 always folds them, and there the lock screen wants two quick taps.
+    if (Number(adb(phone, 'shell', 'getprop ro.build.version.sdk')) < 29) await arrow.doubleTap();
+    else await arrow.tap();
+  }
+  await button.tap();
+}
+
 export function lock(phone: Phone) {
   adb(phone, 'shell', 'svc power stayon false; input keyevent KEYCODE_SLEEP');
 }
@@ -218,7 +272,8 @@ export function lock(phone: Phone) {
 export async function unlock(phone: Phone) {
   adb(phone, 'shell', 'svc power stayon true; input keyevent KEYCODE_WAKEUP');
   await expect.poll(() => {
-    if (adb(phone, 'shell', 'dumpsys window | grep isKeyguardShowing').includes('false')) return true;
+    // Android 9 only has the second one.
+    if (adb(phone, 'shell', 'dumpsys window | grep isKeyguardShowing || dumpsys window | grep mIsShowing').includes('false')) return true;
     adb(phone, 'shell', 'wm dismiss-keyguard; sleep 2; input text 1234; sleep 1; input keyevent KEYCODE_ENTER; sleep 1');
     return false;
   }, { timeout: 30_000 }).toBe(true);

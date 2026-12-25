@@ -1,5 +1,5 @@
 import { APP, expect, test } from './support/phones';
-import { adb, arrivesBelow, lock, notifications, openChat, openTab, send, text, unlock } from './support/haydn';
+import { adb, arrivesBelow, lock, lockedCallButton, notifications, openChat, openTab, send, text, unlock } from './support/haydn';
 
 // Needs the chat from 1-chat.test.ts, and `turnserver` (brew install coturn).
 const tag = Date.now().toString(36).slice(-4);
@@ -62,8 +62,7 @@ test('a call answered on the lock screen connects when the phone is turned befor
     await new Promise((done) => setTimeout(done, 3_000));
     await bob.screen.getByLabel('Audio call').tap();
     await expect.poll(() => notifications(alice), { timeout: 25_000 }).toContain('Incoming call');
-    if (!(await text(alice, /Answer/).first().isVisible())) await alice.screen.getByLabel('Expand').first().tap();
-    await text(alice, /Answer/).first().tap();
+    await lockedCallButton(alice, /Answer/i);
     adb(alice, 'shell', 'sleep 2; settings put system accelerometer_rotation 0; settings put system user_rotation 1; sleep 3; input text 1234; sleep 1; input keyevent KEYCODE_ENTER');
     for (const phone of [alice, bob]) await expect(text(phone, /^\d\d:\d\d$/)).toBeVisible({ timeout: 45_000 });
     adb(alice, 'shell', 'settings put system user_rotation 0');

@@ -1,5 +1,5 @@
 import { APP, expect, test, type Phone } from './support/phones';
-import { adb, enterPin, lock, openChat, openTab, pushFixture, send, text, unlock } from './support/haydn';
+import { adb, enterPin, lock, openChat, openFiles, openTab, pushFixture, send, text, unlock } from './support/haydn';
 
 // Needs the chat from 1-chat.test.ts.
 const tag = Date.now().toString(36).slice(-4);
@@ -28,7 +28,7 @@ test('a file chosen while Haydn got locked is not sent', async ({ phones: { alic
     await openChat(alice, 'Bob');
     await alice.screen.keyboard.hide();
     await alice.screen.getByLabel('Attach photo or file').tap();
-    await text(alice, 'File').tap();
+    await openFiles(alice);
     await expect(text(alice, name).first()).toBeVisible();
     await wait(35);
     await text(alice, name).first().tap();
@@ -70,7 +70,8 @@ for (const on of [true, false]) test(`a voice channel goes on with "Stay connect
     // Still speaking, and Android has not taken the microphone away.
     await expect(text(alice, 'Muted')).toHaveCount(1);
     const recording = adb(bob, 'shell', 'dumpsys audio').split('\n').filter((line) => line.includes('pack:chat.haydn.app')).pop() ?? '';
-    expect(recording).toContain('not silenced');
+    // Android 9 doesn't say.
+    if (Number(adb(bob, 'shell', 'getprop ro.build.version.sdk')) >= 29) expect(recording).toContain('not silenced');
     expect(recording).not.toContain('rec stop');
   } finally {
     await unlock(bob);

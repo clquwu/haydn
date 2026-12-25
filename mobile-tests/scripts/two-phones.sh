@@ -25,7 +25,9 @@ bin="${HAYDN_BIN:-$repo/../haydn-nodes/target/release}"
 app=chat.haydn.app
 pin=1234
 run="$here/.run"
-names=(haydn_a haydn_b)
+# Another first phone, for example one with an older Android:
+#   HAYDN_PHONE_A=haydn_28 HAYDN_AVD_IMAGE='system-images;android-28;default;arm64-v8a'
+names=("${HAYDN_PHONE_A:-haydn_a}" haydn_b)
 # Not the default 5554, so an emulator you already have open keeps its port.
 ports=(5570 5572)
 third=haydn_c
@@ -127,12 +129,14 @@ prepare() { # port
     local s="emulator-$1"
     is_ours "$1" || return 1
     # Haydn needs a screen lock for unlock, restore and device linking.
-    if ! "$adb" -s "$s" shell locksettings verify --old "$pin" >/dev/null 2>&1; then
+    # An older Android without a PIN says yes to every one.
+    if ! "$adb" -s "$s" shell locksettings verify --old "$pin" >/dev/null 2>&1 ||
+        "$adb" -s "$s" shell locksettings verify --old 9999 2>/dev/null | grep -q successfully; then
         "$adb" -s "$s" shell locksettings set-pin "$pin" >/dev/null
     fi
     "$adb" -s "$s" shell svc power stayon true
     # Background app updates compete with the tests for the emulator's CPU and memory.
-    "$adb" -s "$s" shell pm disable-user --user 0 com.android.vending >/dev/null
+    "$adb" -s "$s" shell pm disable-user --user 0 com.android.vending >/dev/null 2>&1 || true # not on every image
     "$adb" -s "$s" install -r "$apk" >/dev/null
     reset_app "$1"
 }
@@ -143,8 +147,11 @@ reset_app() { # port
 
     "$adb" -s "$s" shell pm clear "$app" >/dev/null
     for p in POST_NOTIFICATIONS RECORD_AUDIO CAMERA; do
-        "$adb" -s "$s" shell pm grant "$app" "android.permission.$p"
+        # Before Android 13 nobody has to allow notifications.
+        "$adb" -s "$s" shell pm grant "$app" "android.permission.$p" 2>/dev/null || [ "$p" = POST_NOTIFICATIONS ]
     done
+    # The keyboard of older images asks for the contacts, on top of Haydn.
+    "$adb" -s "$s" shell pm grant com.android.inputmethod.latin android.permission.READ_CONTACTS >/dev/null 2>&1 || true
     "$adb" -s "$s" shell input keyevent KEYCODE_WAKEUP
     unlock "$s"
 }

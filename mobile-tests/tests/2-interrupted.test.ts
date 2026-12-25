@@ -1,5 +1,6 @@
 import { APP, expect, test, type Phone } from './support/phones';
-import { adb, arrivesBelow, lock, notifications, openActions, openChat, openTab, pushFixture, send, servers, setOffline, text, unlock } from './support/haydn';
+import { adb, arrivesBelow, lock, lockedCallButton, notifications, openActions, openChat, openFiles, openTab, pushFixture, send, servers,
+  setOffline, text, unlock } from './support/haydn';
 
 // Needs the chat from 1-chat.test.ts, and `turnserver` (brew install coturn).
 const tag = Date.now().toString(36).slice(-4);
@@ -49,9 +50,7 @@ test('answering from the lock screen keeps a recording for later', async ({ phon
     await wait(3);
     await bob.screen.getByLabel('Audio call').tap();
     await expect.poll(() => notifications(alice), { timeout: 25_000 }).toContain('Incoming call');
-    // The lock screen folds the buttons away when there are other notifications.
-    if (!(await text(alice, /Answer/).first().isVisible())) await alice.screen.getByLabel('Expand').first().tap();
-    await text(alice, /Answer/).first().tap();
+    await lockedCallButton(alice, /answer/i);
     adb(alice, 'shell', 'sleep 2; input text 1234; sleep 1; input keyevent KEYCODE_ENTER');
     for (const phone of [alice, bob]) await expect(text(phone, timer)).toBeVisible();
     await wait(3);
@@ -71,7 +70,7 @@ test('a download that fails leaves the file that was there', async ({ phones: { 
   const name = `kept-${tag}.txt`;
   pushFixture(alice, 'notes.txt', `/sdcard/Download/${name}`);
   await alice.screen.getByLabel('Attach photo or file').tap();
-  await text(alice, 'File').tap();
+  await openFiles(alice);
   await text(alice, name).first().tap();
   await text(alice, 'Send').last().tap();
   await expect(text(bob, name).last()).toBeVisible();

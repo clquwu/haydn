@@ -1,5 +1,5 @@
 import { expect, test, type Phone } from './support/phones';
-import { adb, openActions, openChat, pushFixture, send, text } from './support/haydn';
+import { adb, openActions, openChat, openFiles, pushFixture, send, tapNewestPhoto, text } from './support/haydn';
 
 // A new name each time, because the file picker puts new files first.
 const notes = `haydn-notes-${Date.now().toString(36).slice(-4)}.txt`;
@@ -41,13 +41,13 @@ test('a photo and a file can be sent and saved', async ({ phones: { alice, bob }
 
   await alice.screen.getByLabel('Attach photo or file').tap();
   await text(alice, 'Photo').tap();
-  await text(alice, /^Photo taken on/).first().tap();
+  await tapNewestPhoto(alice);
   await expect(text(alice, 'Send photo?')).toBeVisible();
   await text(alice, 'Send').tap();
   await expect(bob.screen.getByLabel('Photo', { exact: true }).last()).toBeVisible();
 
   await alice.screen.getByLabel('Attach photo or file').tap();
-  await text(alice, 'File').tap();
+  await openFiles(alice);
   await text(alice, notes).first().tap();
   await expect(text(alice, 'Send file?')).toBeVisible();
   await text(alice, 'Send').tap();
@@ -70,13 +70,15 @@ for (const from of ['camera.jpg', 'camera.heic']) {
     await alice.screen.keyboard.hide();
     await alice.screen.getByLabel('Attach photo or file').tap();
     await text(alice, 'Photo').tap();
-    await text(alice, /^Photo taken on/).first().tap();
+    await tapNewestPhoto(alice);
     await expect(text(alice, 'Send photo?')).toBeVisible();
     await text(alice, 'Send').tap();
     await expect.poll(async () => {
       const [photo, before] = [await photos.first().boundingBox(), await text(bob, `Now ${from}`).last().boundingBox()];
       return Boolean(photo && before && photo.y > before.y);
     }, { timeout: 20_000 }).toBe(true);
+    await expect(alice.screen.getByLabel('Photo', { exact: true }).first()).toBeVisible();
+    await expect(text(alice, 'Retry photo')).toHaveCount(0);
 
     await expect.poll(async () => {
       const save = bob.screen.getByLabel('Save file');
@@ -102,7 +104,9 @@ for (const from of ['camera.jpg', 'camera.heic']) {
 
 test('a voice note can be recorded, played and sped up', async ({ phones: { alice, bob } }) => {
   await alice.screen.getByLabel('Record a voice note').tap();
-  await expect(text(alice, /^Recording · ([89]|\d\d)s/)).toBeVisible({ timeout: 20_000 });
+  // Reading the screen of an older phone takes so long that a short one would be over.
+  const long = process.env.HAYDN_PHONE_A ? /^Recording · [34]\ds/ : /^Recording · ([89]|\d\d)s/;
+  await expect(text(alice, long)).toBeVisible({ timeout: 60_000 });
   await alice.screen.getByLabel('Send voice note').tap();
   await expect(bob.screen.getByLabel('Play voice note').last()).toBeVisible();
   await bob.screen.getByLabel('Play voice note').last().tap();

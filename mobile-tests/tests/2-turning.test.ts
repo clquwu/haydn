@@ -1,5 +1,5 @@
 import { expect, test, type Phone } from './support/phones';
-import { adb, arrivesBelow, openChat, openTab, pushFixture, send, text } from './support/haydn';
+import { adb, arrivesBelow, openChat, openFiles, openTab, pushFixture, send, showRecent, text } from './support/haydn';
 
 // Needs the chat between Alice and Bob from 1-chat.test.ts, and `turnserver` (brew install coturn).
 const tag = Date.now().toString(36).slice(-4);
@@ -29,7 +29,7 @@ test('a file chosen while the phone is turned is offered in the same chat', asyn
   const name = `turned-${tag}.txt`;
   pushFixture(alice, 'notes.txt', `/sdcard/Download/${name}`);
   await alice.screen.getByLabel('Attach photo or file').tap();
-  await text(alice, 'File').tap();
+  await openFiles(alice);
   await expect(text(alice, name).first()).toBeVisible();
   await turn(alice, true);
   await turn(alice, false);
@@ -50,7 +50,8 @@ test('a GIF from the phone is sent once while the phone is turned', async ({ pho
   await alice.screen.keyboard.hide();
   await alice.screen.getByLabel('Attach photo or file').tap();
   await text(alice, 'Photo').tap();
-  await text(alice, /^(Photo|GIF|Animated).* taken on/i).first().tap();
+  await showRecent(alice);
+  await text(alice, /^((Photo|GIF|Animated).* taken on|turning-)/i).first().tap();
   await expect(text(alice, 'Send GIF?')).toBeVisible();
   await text(alice, 'Send').last().tap();
   await turn(alice, true);

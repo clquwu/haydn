@@ -14,7 +14,8 @@ const touch = async (phone: Phone, finger: number) => {
 test.beforeAll(({ phones: { alice, bob } }) => startOver(alice, bob));
 test.afterAll(({ phones: { alice, bob } }) => {
   adb(bob, 'shell', 'locksettings clear --old 1234; locksettings set-pin 1234');
-  expect(fingers(bob)).toBe(0);
+  // Android 9 only removes the finger in its settings.
+  if (Number(adb(bob, 'shell', 'getprop ro.build.version.sdk')) >= 29) expect(fingers(bob)).toBe(0);
   return startOver(alice, bob);
 });
 

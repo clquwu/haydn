@@ -28,7 +28,8 @@ test('a call takes the microphone from a voice channel', async ({ phones: { alic
   await expect(text(bob, timer)).toBeVisible();
   // Leaving the channel must not take the call's sound with it.
   await wait(8);
-  expect(adb(alice, 'shell', 'dumpsys audio | grep "Actual mode"')).toMatch(/COMMUNICATION|3/);
+  // Android 9 only says it in its list of changes.
+  expect(adb(alice, 'shell', 'dumpsys audio | grep "Actual mode" || dumpsys audio | grep "setMode(" | tail -1')).toMatch(/COMMUNICATION|mode *= *3/i);
   await bob.screen.getByLabel('End call').tap();
   await expect(alice.screen.getByLabel('End call')).not.toBeVisible();
   await expect(alice.screen.getByLabel('Leave voice channel')).not.toBeVisible();

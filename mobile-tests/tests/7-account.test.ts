@@ -1,5 +1,5 @@
 import { APP, expect, test, type Phone } from './support/phones';
-import { adb, enterPin, field, fill, openTab, send, text } from './support/haydn';
+import { adb, allow, enterPin, field, fill, openTab, send, text } from './support/haydn';
 
 // Needs the chat from 1-chat.test.ts and the Space from 4-groups-spaces.test.ts.
 // Runs last: it replaces Alice’s phone, which archives her old chats.
@@ -53,9 +53,7 @@ test('a request sent while the phone is lost survives a restore from 24 words', 
   // Without them the account would be gone for good.
   expect(words.split(' ')).toHaveLength(24);
   adb(alice, 'shell', 'pm', 'clear', APP);
-  for (const p of ['POST_NOTIFICATIONS', 'RECORD_AUDIO', 'CAMERA']) {
-    adb(alice, 'shell', 'pm', 'grant', APP, `android.permission.${p}`);
-  }
+  allow(alice);
 
   await openTab(bob, 'Chats');
   await bob.screen.getByLabel('New chat').tap();

@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import { join } from 'node:path';
 import { APP, expect, test } from './support/phones';
-import { adb, inviteLink, openActions, openChat, openTab, pushFixture, send, text } from './support/haydn';
+import { adb, inviteLink, openActions, openChat, openFiles, openTab, pushFixture, send, text } from './support/haydn';
 
 // Needs the chat from 1-chat.test.ts and the local server, whose database it changes.
 const tag = Date.now().toString(36).slice(-4);
@@ -35,7 +35,7 @@ test('a file that the server no longer has is not saved, and the chat goes on', 
   const name = `gone-${tag}.txt`;
   pushFixture(alice, 'notes.txt', `/sdcard/Download/${name}`);
   await alice.screen.getByLabel('Attach photo or file').tap();
-  await text(alice, 'File').tap();
+  await openFiles(alice);
   await text(alice, name).first().tap();
   await text(alice, 'Send').last().tap();
   await expect(text(bob, name).last()).toBeVisible();
