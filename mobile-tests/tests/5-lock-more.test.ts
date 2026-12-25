@@ -69,9 +69,12 @@ for (const on of [true, false]) test(`a voice channel goes on with "Stay connect
     await expect(text(alice, /1 peer/)).toBeVisible();
     // Still speaking, and Android has not taken the microphone away.
     await expect(text(alice, 'Muted')).toHaveCount(1);
-    const recording = adb(bob, 'shell', 'dumpsys audio').split('\n').filter((line) => line.includes('pack:chat.haydn.app')).pop() ?? '';
-    // Android 9 and 10 don't say.
-    if (Number(adb(bob, 'shell', 'getprop ro.build.version.sdk')) >= 30) expect(recording).toContain('not silenced');
+    const about = adb(bob, 'shell', 'dumpsys audio').split('\n').filter((line) => line.includes('pack:chat.haydn.app'));
+    const recording = about.pop() ?? '';
+    // Android 9 and 10 don't say, and Android 11 says it in the list of what records now.
+    const sdk = Number(adb(bob, 'shell', 'getprop ro.build.version.sdk'));
+    if (sdk > 30) expect(recording).toContain('not silenced');
+    else if (sdk === 30) expect(about.filter((line) => /silenced:/.test(line)).join()).toMatch(/^[^,]*VOICE_COMMUNICATION.*silenced:false/);
     expect(recording).not.toContain('rec stop');
   } finally {
     await unlock(bob);

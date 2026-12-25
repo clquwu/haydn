@@ -225,9 +225,9 @@ On three private nodes on one Mac, with the real node software.
 - [x] "Do not disturb": messages and calls arrive without a sound
 - [x] TalkBack on an emulator, only with its swipes and what it says: setup, chats, a group, a call, sheets, message options, a channel and settings. It says who wrote a message and reads new ones out
 - [x] Android 9 (the oldest that Haydn supports) on an emulator: everything that depends on the version, also with Haydn closed and the phone locked
-- [x] Android 10 on an emulator, the same tests and chats over Quilibrium. Found there: after a restore from the 24 words, no phone before Android 15 could renew the username
+- [x] Android 10 and 11 on an emulator, the same tests and chats over Quilibrium. Found there: after a restore from the 24 words, no phone before Android 15 could renew the username
 - [x] GIFs while GifCities doesn't answer: the built-in ones are shown after 6 seconds
-- [ ] Android 11 to 15 on an emulator, one after the other
+- [ ] Android 12 to 15 on an emulator, one after the other
 - [ ] A real foldable phone (N)
 - [ ] 64-bit Intel Android (N; only arm64 is built)
 - [ ] iPhone: not started

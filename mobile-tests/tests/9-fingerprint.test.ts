@@ -20,7 +20,8 @@ test.afterAll(({ phones: { alice, bob } }) => {
 });
 
 async function addFinger(phone: Phone) {
-  adb(phone, 'shell', 'am start -a android.settings.FINGERPRINT_ENROLL');
+  // Not where the settings were left.
+  adb(phone, 'shell', 'am force-stop com.android.settings; am start -a android.settings.FINGERPRINT_ENROLL');
   await wait(3);
   for (let i = 0; i < 45 && fingers(phone) === 0; i++) {
     if (/ConfirmLock|Credential/.test(adb(phone, 'shell', 'dumpsys window | grep mCurrentFocus'))) {

@@ -3,6 +3,7 @@ import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test as base, expect } from '@mobilewright/test';
 import { android } from 'mobilewright';
+import { unlock } from './haydn';
 
 export const APP = 'chat.haydn.app';
 export type Phone = Awaited<ReturnType<typeof android.launch>>;
@@ -68,6 +69,8 @@ export const test = base.extend<{ failureShots: void }, { phones: { alice: Phone
     }
     // A call that a failed test leaves open keeps both emulators so busy that they stop answering.
     for (const phone of Object.values(phones)) closeApp(phone);
+    // And a phone that stays locked would fail everything after it.
+    for (const phone of Object.values(phones)) await unlock(phone).catch(() => {});
   }, { auto: true }],
 });
 

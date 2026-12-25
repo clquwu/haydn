@@ -275,8 +275,8 @@ export async function lockedCallButton(phone: Phone, name: RegExp) {
   if (!(await button.isVisible())) {
     const arrow = phone.screen.getByLabel('Expand').first();
     await expect(arrow).toBeVisible();
-    // Android 9 and 10 always fold them, and there the lock screen wants two quick taps.
-    if (Number(adb(phone, 'shell', 'getprop ro.build.version.sdk')) < 30) await arrow.doubleTap();
+    // Android 9 to 11 always fold them, and there the lock screen wants two quick taps.
+    if (Number(adb(phone, 'shell', 'getprop ro.build.version.sdk')) < 31) await arrow.doubleTap();
     else await arrow.tap();
   }
   await button.tap();
@@ -289,8 +289,9 @@ export function lock(phone: Phone) {
 export async function unlock(phone: Phone) {
   adb(phone, 'shell', 'svc power stayon true; input keyevent KEYCODE_WAKEUP');
   await expect.poll(() => {
-    // Android 9 only has the second one.
-    if (adb(phone, 'shell', 'dumpsys window | grep isKeyguardShowing || dumpsys window | grep mIsShowing').includes('false')) return true;
+    // Android 9 only has the second one. Android 11 says other things on the same line.
+    const windows = adb(phone, 'shell', 'dumpsys window | grep -E "isKeyguardShowing=|mIsShowing="');
+    if ((/isKeyguardShowing=(\w+)/.exec(windows) ?? /mIsShowing=(\w+)/.exec(windows))?.[1] === 'false') return true;
     adb(phone, 'shell', 'wm dismiss-keyguard; sleep 2; input text 1234; sleep 1; input keyevent KEYCODE_ENTER; sleep 1');
     return false;
   }, { timeout: 30_000 }).toBe(true);

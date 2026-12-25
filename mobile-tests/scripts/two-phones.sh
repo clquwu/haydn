@@ -136,10 +136,15 @@ prepare() { # port
     if [ "$sdk" -lt 31 ] || ! "$adb" -s "$s" shell locksettings verify --old "$pin" >/dev/null 2>&1; then
         "$adb" -s "$s" shell locksettings set-pin "$pin" >/dev/null 2>&1 || true
     fi
-    if [ "$sdk" = 29 ]; then
+    if [ "$sdk" = 29 ] || [ "$sdk" = 30 ]; then
         # Its file picker shows no pictures until it has started again after the first one.
         "$adb" -s "$s" push "$here/tests/fixtures/camera.jpg" /sdcard/Pictures/first.jpg >/dev/null
-        "$adb" -s "$s" shell 'am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d file:///sdcard/Pictures/first.jpg >/dev/null; sleep 3; am force-stop com.android.providers.media; am force-stop com.android.documentsui'
+        if [ "$sdk" = 29 ]; then
+            "$adb" -s "$s" shell 'am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d file:///sdcard/Pictures/first.jpg >/dev/null; sleep 3; am force-stop com.android.providers.media'
+        else
+            "$adb" -s "$s" shell 'content call --uri content://media --method scan_volume --arg external_primary >/dev/null; sleep 3; am force-stop com.android.providers.media.module'
+        fi
+        "$adb" -s "$s" shell am force-stop com.android.documentsui
     fi
     "$adb" -s "$s" shell svc power stayon true
     # Background app updates compete with the tests for the emulator's CPU and memory.
