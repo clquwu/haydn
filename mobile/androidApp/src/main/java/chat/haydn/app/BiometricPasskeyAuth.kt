@@ -1,5 +1,6 @@
 package chat.haydn.app
 
+import android.app.Activity
 import android.app.KeyguardManager
 import android.content.Intent
 import android.os.Build
@@ -8,6 +9,8 @@ import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyInfo
 import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
+import androidx.activity.result.ActivityResultLauncher
+import androidx.activity.result.contract.ActivityResultContracts.StartActivityForResult
 import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricManager.Authenticators.BIOMETRIC_STRONG
 import androidx.biometric.BiometricManager.Authenticators.DEVICE_CREDENTIAL
@@ -34,6 +37,7 @@ import java.security.Signature
 import java.security.UnrecoverableKeyException
 import java.security.spec.ECGenParameterSpec
 import java.security.spec.X509EncodedKeySpec
+import java.util.UUID
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
@@ -111,6 +115,10 @@ private suspend fun prompt(
     activity.lifecycle.withResumed { }
     if (!promptInUse.tryLock()) throw AuthError("Finish the current check and try again.")
     try {
+        if (signature == null && Build.VERSION.SDK_INT == Build.VERSION_CODES.Q) {
+            confirmInSettings(activity, title, subtitle)
+            return@withContext
+        }
         val info = BiometricPrompt.PromptInfo.Builder()
             .setTitle(title)
             .setSubtitle(subtitle)
@@ -119,7 +127,7 @@ private suspend fun prompt(
                     signature != null -> setAllowedAuthenticators(BIOMETRIC_STRONG).setNegativeButtonText("Cancel")
                     Build.VERSION.SDK_INT >= 30 -> setAllowedAuthenticators(SCREEN_LOCK)
                     else -> {
-                        // API 28–29 cannot combine BIOMETRIC_STRONG and DEVICE_CREDENTIAL.
+                        // API 28 cannot combine BIOMETRIC_STRONG and DEVICE_CREDENTIAL.
                         @Suppress("DEPRECATION")
                         setDeviceCredentialAllowed(true)
                     }
@@ -149,6 +157,30 @@ private suspend fun prompt(
         }
     } finally {
         promptInUse.unlock()
+    }
+}
+
+/**
+ * Android 10 cancels a prompt with a fingerprint as soon as somebody chooses the PIN instead, and then forgets that the
+ * PIN was right. The screen of its settings offers the same two ways, and gives its answer to Haydn itself.
+ */
+private suspend fun confirmInSettings(activity: FragmentActivity, title: String, subtitle: String) {
+    @Suppress("DEPRECATION")
+    val intent = activity.getSystemService(KeyguardManager::class.java)?.createConfirmDeviceCredentialIntent(title, subtitle)
+        ?: throw AuthError(SETUP, offerSettings = true)
+    var launcher: ActivityResultLauncher<Intent>? = null
+    try {
+        suspendCancellableCoroutine { continuation ->
+            // Never the same key twice. An answer nobody waited for would otherwise count for the next check.
+            launcher = activity.activityResultRegistry.register(UUID.randomUUID().toString(), StartActivityForResult()) {
+                if (!continuation.isActive) return@register
+                if (it.resultCode == Activity.RESULT_OK) continuation.resume(Unit)
+                else continuation.resumeWithException(AuthRequirementPolicy.promptError(BiometricPrompt.ERROR_CANCELED))
+            }
+            launcher?.launch(intent)
+        }
+    } finally {
+        launcher?.unregister()
     }
 }
 
