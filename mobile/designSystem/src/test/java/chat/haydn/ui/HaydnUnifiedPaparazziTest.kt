@@ -113,7 +113,7 @@ class HaydnUnifiedPaparazziTest {
     fun haydn_07_empty_inbox_live_frame() = paparazzi.snapshot {
         CompositionLocalProvider(LocalSimulatedDeviceFrame provides false) {
             HaydnInboxScreen(
-                fixture.copy(conversations = emptyList(), contactRequestsCount = 0, syncStatus = "Connected"),
+                fixture.copy(conversations = emptyList(), contactRequestsCount = 0, syncStatus = "Offline"),
                 colorSchemeOverride = HaydnFallbackDarkColorScheme,
                 onNewChat = {},
             )

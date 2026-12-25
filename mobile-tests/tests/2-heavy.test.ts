@@ -36,8 +36,6 @@ test('GIFs of 4000 by 4000 pixels do not close the app', async ({ phones: { alic
     await alice.screen.getByLabel('Attach photo or file').tap();
     await text(alice, 'Photo').tap();
     await text(alice, /^(Photo|GIF|Animated).* taken on/i).first().tap();
-    await expect(text(alice, 'Send GIF?')).toBeVisible();
-    await text(alice, 'Send').last().tap();
     await arrivesBelow(bob, bob.screen.getByLabel('Animated GIF', { exact: true }), `Before GIF ${i} ${tag}`, 60_000);
   }
   await wait(5);

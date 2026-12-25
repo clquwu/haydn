@@ -16,6 +16,7 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteForever
 import androidx.compose.material.icons.rounded.Devices
 import androidx.compose.material.icons.rounded.Key
+import androidx.compose.material.icons.rounded.Restore
 import androidx.compose.material.icons.rounded.Badge
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.Visibility
@@ -27,6 +28,7 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.ModalBottomSheetProperties
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.SheetValue
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.runtime.Composable
@@ -93,6 +95,7 @@ internal fun SettingsSheet(
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
             ProfileHeader(state, initials, onDismiss)
+            if (!state.wordsSaved) SaveWordsCard(onOpenRecovery)
             SheetGroup("Account") {
                 DisplayNameRow(state, onUpdateDisplayName)
                 SheetDivider()
@@ -141,12 +144,17 @@ internal fun SettingsSheet(
                 SheetDivider()
                 SettingSwitchRow(
                     title = "Read receipts",
-                    subtitle = "Off during the beta. Others can’t see when you’ve read a message.",
-                    checked = false,
-                    enabled = false,
+                    subtitle = "In chats with one person, you both see when messages are read. Turned off, neither of you does.",
+                    checked = state.readReceiptsEnabled,
                     modifier = inset,
                     onCheckedChange = onToggleReadReceipts,
                 )
+                if (!state.tellAboutPhotoPlaces || !state.askBeforeFiles) {
+                    SheetDivider()
+                    SheetRow("Ask again before sending files", Icons.Rounded.Restore) {
+                        scope.launch { saveOrSay(context) { controller.updatePrivacySettings(tellAboutPhotoPlaces = true, askBeforeFiles = true) } }
+                    }
+                }
                 SheetDivider()
                 ExpandableRow("Who can see what?", Icons.Rounded.Visibility) {
                     state.privacyTransparencyRows(serverList).forEach { row ->
@@ -169,11 +177,10 @@ internal fun SettingsSheet(
             }
 
             SheetGroup("Backup & recovery") {
-                SheetRow(
-                    if (state.wordsSaved) "Recovery words saved" else "Save 24 recovery words",
-                    Icons.Rounded.Key, onClick = onOpenRecovery,
-                )
-                SheetDivider()
+                if (state.wordsSaved) {
+                    SheetRow("Recovery words saved", Icons.Rounded.Key, onClick = onOpenRecovery)
+                    SheetDivider()
+                }
                 KeyBackupRow(state, controller)
                 SheetDivider()
                 MessageBackupRow(state, controller)
@@ -218,9 +225,31 @@ internal fun SettingsSheet(
     if (deleteAccount) DeleteAccountSheet(state, controller) { deleteAccount = false }
 }
 
+/** At the top until it is done, because without the words a lost phone is a lost account. */
+@Composable
+private fun SaveWordsCard(onClick: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    Surface(onClick, shape = SheetShape, color = colors.primaryContainer, contentColor = colors.onPrimaryContainer) {
+        Row(
+            Modifier.fillMaxWidth().padding(16.dp),
+            horizontalArrangement = Arrangement.spacedBy(16.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(Icons.Rounded.Key, null)
+            Column(Modifier.weight(1f)) {
+                Text("Save your 24 recovery words", style = MaterialTheme.typography.titleMedium)
+                Text("Without them, you lose your account if you lose this phone.", style = MaterialTheme.typography.bodyMedium)
+            }
+        }
+    }
+}
+
 @Composable
 private fun ProfileHeader(state: HaydnAppState, initials: String, onDismiss: () -> Unit) {
-    val connection = if (state.relayConnected) "Connected" else "Offline"
+    val below = listOfNotNull(
+        "@${state.meHandle}".takeIf { state.publicHandlePublished && state.meHandle.isNotBlank() },
+        "Offline".takeUnless { state.relayConnected },
+    ).joinToString(" · ")
     Row(
         Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -228,10 +257,7 @@ private fun ProfileHeader(state: HaydnAppState, initials: String, onDismiss: () 
         Monogram(initials, modifier = Modifier.clearAndSetSemantics {})
         Column(Modifier.weight(1f)) {
             Text(state.meName.ifBlank { "You" }, Modifier.semantics { heading() }, style = MaterialTheme.typography.titleLarge)
-            SheetHint(
-                if (state.publicHandlePublished && state.meHandle.isNotBlank()) "@${state.meHandle} · $connection"
-                else connection,
-            )
+            if (below.isNotEmpty()) SheetHint(below)
         }
         IconButton(onClick = onDismiss) { Icon(Icons.Rounded.Close, "Close settings") }
     }

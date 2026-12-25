@@ -1,7 +1,6 @@
 package chat.haydn.ui.haydn.spaces
 
 import androidx.compose.foundation.background
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -10,10 +9,6 @@ import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.drawscope.rotate
-import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.*
@@ -29,33 +24,12 @@ internal fun SpaceAvatar(space: Space, active: Boolean, modifier: Modifier) {
     val c = MaterialTheme.colorScheme
     val (fill, ink) = when {
         active -> c.primary to c.onPrimary
-        space.shortName == "Research" -> c.tertiaryContainer to c.onTertiaryContainer
-        space.shortName == "Team" -> c.primaryContainer to c.onPrimaryContainer
         else -> c.secondaryContainer to c.onSecondaryContainer
     }
     Box(modifier.background(fill, if (active) RoundedCornerShape(32) else CircleShape),
         contentAlignment = Alignment.Center) {
-        if (space.shortName == "Quilibrium") {
-            Canvas(Modifier.fillMaxSize(.74f)) {
-                val d = size.minDimension
-                repeat(3) { i ->
-                    rotate(i * 60f) {
-                        drawOval(ink, center - Offset(d * .47f, d * .24f),
-                            Size(d * .94f, d * .48f), style = Stroke(d * .065f))
-                    }
-                }
-            }
-        } else if (space.shortName !in listOf("Research", "Team", "Family")) {
-            Text(firstLetter(space.shortName), style = MaterialTheme.typography.titleLarge,
-                color = ink, modifier = Modifier.clearAndSetSemantics {})
-        } else {
-            val icon = when (space.shortName) {
-                "Research" -> Icons.Rounded.Science
-                "Team" -> Icons.Rounded.Layers
-                else -> Icons.Rounded.Favorite
-            }
-            Icon(icon, null, Modifier.fillMaxSize(.56f), tint = ink)
-        }
+        Text(firstLetter(space.shortName), style = MaterialTheme.typography.titleLarge,
+            color = ink, modifier = Modifier.clearAndSetSemantics {})
     }
 }
 

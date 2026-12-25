@@ -22,7 +22,6 @@ test('chats, groups and Spaces of an older version go on', async ({ phones: { al
   await bob.screen.getByLabel('Attach photo or file').tap();
   await text(bob, 'Photo').tap();
   await text(bob, /^(Photo|GIF|Animated).* taken on/i).first().tap();
-  await text(bob, 'Send').last().tap();
   await arrivesBelow(alice, alice.screen.getByLabel('Photo', { exact: true }), `New version ${tag}`, 60_000);
 
   await alice.screen.keyboard.hide();

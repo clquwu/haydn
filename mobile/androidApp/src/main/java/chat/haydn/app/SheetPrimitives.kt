@@ -2,6 +2,9 @@
 
 package chat.haydn.app
 
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.foundation.text.input.KeyboardActionHandler
 import kotlinx.coroutines.delay
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.foundation.relocation.bringIntoViewRequester
@@ -198,6 +201,8 @@ internal fun SheetTextField(
     minLines: Int = 1,
     isError: Boolean = false,
     keyboardOptions: KeyboardOptions = KeyboardOptions.Default,
+    /** What the last key of the keyboard does. */
+    onNext: (() -> Unit)? = null,
     trailingIcon: (@Composable () -> Unit)? = null,
     placeholder: (@Composable () -> Unit)? = null,
     supportingText: (@Composable () -> Unit)? = null,
@@ -215,7 +220,8 @@ internal fun SheetTextField(
             textStyle = MaterialTheme.typography.bodyLarge.copy(color = colors.onSurface),
             cursorBrush = SolidColor(if (isError) colors.error else colors.primary),
             interactionSource = interactions,
-            keyboardOptions = keyboardOptions,
+            keyboardOptions = if (onNext == null) keyboardOptions else keyboardOptions.copy(imeAction = ImeAction.Next),
+            onKeyboardAction = onNext?.let { next -> KeyboardActionHandler { next() } },
             enabled = enabled,
             lineLimits = lines,
             decorator = OutlinedTextFieldDefaults.decorator(
@@ -239,7 +245,7 @@ internal val IntroLimit = InputTransformation {
 }
 
 @Composable
-internal fun DisplayNameField(state: TextFieldState, enabled: Boolean) {
+internal fun DisplayNameField(state: TextFieldState, enabled: Boolean, onNext: (() -> Unit)? = null) {
     var overLimit by remember(state, enabled) { mutableStateOf(false) }
     SheetTextField(
         state = state,
@@ -256,6 +262,7 @@ internal fun DisplayNameField(state: TextFieldState, enabled: Boolean) {
         },
         enabled = enabled,
         singleLine = true,
+        onNext = onNext,
     )
 }
 
@@ -268,7 +275,7 @@ internal fun <T> rememberExitFrame(visible: Boolean, value: T): T {
 }
 
 @Composable
-internal fun InlineFeedback(message: String?, isError: Boolean = false, loading: Boolean = false) {
+internal fun InlineFeedback(message: String?, isError: Boolean = false, loading: Boolean = false, centered: Boolean = false) {
     val motion = MaterialTheme.motionScheme
     val colors = MaterialTheme.colorScheme
     HaydnReveal(message != null) {
@@ -288,13 +295,14 @@ internal fun InlineFeedback(message: String?, isError: Boolean = false, loading:
         ) { (text, error, progress) ->
             Row(
                 Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp, if (centered) Alignment.CenterHorizontally else Alignment.Start),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 if (progress) CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
                 Text(
                     text, style = MaterialTheme.typography.bodyMedium,
                     color = if (error) colors.error else colors.onSurfaceVariant,
+                    textAlign = if (centered) TextAlign.Center else null,
                 )
             }
         }

@@ -116,7 +116,7 @@ test('a hub that does not answer is named, and trying again finishes it', async 
   servers('resume', 'space');
   await text(bob, 'Try again').tap();
   // The start screen of a new phone.
-  await expect(text(bob, 'Continue')).toBeVisible({ timeout: 120_000 });
+  await expect(text(bob, 'Create account')).toBeVisible({ timeout: 120_000 });
   expect(onHub(`Tomatoes ${tag}`)).toBe(false);
   expect(onHub(his)).toBe(false);
 });
@@ -148,7 +148,7 @@ test('Alice sees that Bob is gone', async ({ phones: { alice } }) => {
 test('a new account starts empty, and is kept when no server answers', async ({ phones: { alice, bob } }) => {
   test.setTimeout(300_000);
   await bob.openUrl(await invite(alice));
-  await expect(text(bob, 'Continue & send hello')).toBeVisible();
+  await expect(text(bob, /^(Chat with |You’re invited)/)).toBeVisible();
   await createAccount(bob, 'Bob', { hello: 'A new start' }, RELAY);
   await accept(alice);
   await openChat(bob, 'Alice');

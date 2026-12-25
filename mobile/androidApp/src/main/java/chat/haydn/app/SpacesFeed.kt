@@ -4,8 +4,10 @@ import androidx.compose.runtime.*
 import chat.haydn.shared.*
 import chat.haydn.ui.haydn.rememberZone
 import chat.haydn.ui.haydn.spaces.*
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
 internal class SpacesFeed(
@@ -39,6 +41,8 @@ internal fun rememberSpacesFeed(
     var replyNumber by remember { mutableIntStateOf(0) }
     var feedback by remember { mutableStateOf<String?>(null) }
     var loading by remember { mutableStateOf(false) }
+    /** On the way to a found message. */
+    var seeking by remember { mutableStateOf(false) }
     /** The oldest message when the hub had none before it. Older ones can leave the phone again, and then this isn't true any more. */
     var firstOfAll by remember { mutableStateOf<HubPosition?>(null) }
     var changes by remember { mutableIntStateOf(0) }
@@ -96,7 +100,7 @@ internal fun rememberSpacesFeed(
             "This channel replaced a private vault, so it stays closed here. An admin can make it again with another name."
         vault?.isLocked == true -> "Unlock this chat to view its messages."
         vault?.isReadOnlyArchive == true -> "This chat is read-only."
-        loading -> "Loading older messages…"
+        seeking -> "Loading older messages…"
         searchingVault && hasOlder(vault, null, null) -> feedback ?: "Only the messages loaded so far were searched."
         query.isBlank() || !hosted -> feedback
         query.trim().length < 2 -> "Enter at least two characters."
@@ -107,36 +111,45 @@ internal fun rememberSpacesFeed(
     }
     val before = events.minOfOrNull { it.seq }
     val oldest = if (hosted && before != null) HubPosition(space?.activeHubUrl.orEmpty(), before) else null
-    val canPage = !loading && (query.isBlank() || searchingVault) && hasOlder(vault, oldest, firstOfAll)
-    val loadOlder: () -> Unit = {
-        if (browsing && !loading) {
-            loading = true
-            scope.launch {
-                val asked = query
-                fun now() = controller.state.value.conversations.firstOrNull { chat -> chat.id == vault?.id }
-                val result = if (vault != null) loadOlderUntilShown(asked, ::now, { query == asked }) { controller.loadOlderMessages(vault.id) }
-                    else controller.loadOlderSpaceMessages(sid, cid, requireNotNull(before), 50)
-                result.onSuccess {
-                    if (it == 0) firstOfAll = oldest
-                    feedback = if (asked.isBlank()) olderMessagesNote(it, more = hasOlder(now(), null, null)) else null
-                }.onFailure {
-                    // It wouldn't work the next time either.
-                    if (it is NotDoneException) firstOfAll = oldest
-                    feedback = (it as? NotDoneException)?.userMessage ?: "Could not load older messages."
+    val canPage = (query.isBlank() || searchingVault) && hasOlder(vault, oldest, firstOfAll)
+    val loadOlder: suspend () -> Boolean = older@{
+        if (!browsing) return@older false
+        if (loading) {
+            snapshotFlow { loading }.first { !it }
+            return@older true
+        }
+        loading = true
+        try {
+            val asked = query
+            fun now() = controller.state.value.conversations.firstOrNull { chat -> chat.id == vault?.id }
+            val result = if (vault != null) loadOlderUntilShown(asked, ::now, { query == asked }) { controller.loadOlderMessages(vault.id) }
+                else controller.loadOlderSpaceMessages(sid, cid, requireNotNull(before), 50)
+            currentCoroutineContext().ensureActive()
+            result.onSuccess {
+                if (it == 0) firstOfAll = oldest
+                feedback = null
+            }.onFailure {
+                // It wouldn't work the next time either.
+                if (it is NotDoneException) {
+                    firstOfAll = oldest
+                    feedback = it.userMessage
                 }
-                loading = false
-            }
+            }.isSuccess
+        } finally {
+            loading = false
         }
     }
     LaunchedEffect(goTo, browsing, hosted, recent.isEmpty()) {
         if (goTo == null || !browsing || !hosted || recent.isEmpty() || held().any { it.eventId == goTo }) return@LaunchedEffect
         loading = true
+        seeking = true
         try {
             if (!loadUntilFound(goTo, ::held) { before -> controller.loadOlderSpaceMessages(sid, cid, before, 200) }) {
                 feedback = "Couldn’t go to that message. It may be too far back."
                 notShown()
             }
         } finally {
+            seeking = false
             loading = false
         }
     }

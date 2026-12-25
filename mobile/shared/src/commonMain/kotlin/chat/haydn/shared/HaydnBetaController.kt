@@ -53,6 +53,8 @@ interface HaydnBetaController {
         showChatPrivacyBanner: Boolean? = null,
         stayConnected: Boolean? = null,
         keepChatsOnTwoServers: Boolean? = null,
+        tellAboutPhotoPlaces: Boolean? = null,
+        askBeforeFiles: Boolean? = null,
     )
     suspend fun setAppLockEnabled(enabled: Boolean): Result<Unit> = Result.success(Unit)
     /** For a passkey that the phone destroyed. Only works with the words of this account. */

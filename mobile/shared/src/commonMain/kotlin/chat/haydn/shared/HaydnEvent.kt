@@ -56,6 +56,7 @@ data class HaydnEvent(
                 require(isNonZeroHex32(kind.targetIdHex))
                 kind.emoji?.let { require(it.isNotEmpty() && it.encodeToByteArray().size <= 32) }
             }
+            is EventKind.ReadReceipt -> require(isNonZeroHex32(kind.upToIdHex)) { "invalid read receipt" }
             is EventKind.VoiceNote -> {
                 require(kind.durationMs in 1..MAX_VOICE_NOTE_MS) { "voice note duration out of bounds" }
                 require(kind.waveform.size <= 256 && kind.waveform.all { it in 0..255 }) {
@@ -310,6 +311,14 @@ sealed class EventKind {
     @Serializable
     @SerialName("profile")
     data class Profile(@SerialName("display_name") val displayName: String) : EventKind()
+
+    /**
+     * The sender has read everything up to this message of the other person. Only in chats between two people, and only while
+     * they have read receipts on. Older apps skip it.
+     */
+    @Serializable
+    @SerialName("read_receipt")
+    data class ReadReceipt(@SerialName("up_to_id") val upToIdHex: String) : EventKind()
 
     /**
      * From the chat's owner: the first server and, if there is one, the second. Both can change, for example when a

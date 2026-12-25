@@ -1,5 +1,5 @@
 import { APP, expect, type Phone } from './phones';
-import { adb, allow, enterPin, field, fill, openTab, text } from './haydn';
+import { adb, allow, enterPin, field, fill, openTab, setupStep, text, useServers } from './haydn';
 
 /** Reads the 24 words in the settings, as their owner would. */
 export async function readWords(phone: Phone) {
@@ -36,32 +36,17 @@ export function emptyPhone(phone: Phone) {
 export async function restoreFrom(phone: Phone, name: string, words: string, relays: string, cutOff = false, removeOthers = true,
   { open = true, until }: { open?: boolean; until?: RegExp } = {}) {
   if (open) await phone.launchApp(APP);
+  await useServers(phone, relays);
+  await setupStep(phone, 'I already have an account', 'Welcome back');
+  await fill(phone.screen.getByRole('textfield').last(), words);
+  await setupStep(phone, 'Continue', 'Almost there');
   await fill(field(phone, 0), name);
-  // On an emulator that has just started, the keyboard can come only after it was hidden, and then it covers the button.
-  await expect.poll(async () => {
-    await phone.screen.keyboard.hide();
-    return text(phone, 'Restore with 24 words or a backup file').isVisible();
-  }, { timeout: 30_000 }).toBe(true);
-  await text(phone, 'Restore with 24 words or a backup file').tap();
-  await fill(field(phone, 1), words);
   await phone.screen.keyboard.hide();
   if (!removeOthers) {
     await text(phone, 'Remove all other devices').scrollIntoViewIfNeeded();
     await text(phone, 'Remove all other devices').tap();
     await expect(text(phone, /^Your contacts keep writing to your old phone/)).toBeVisible();
   }
-  // Until the section has opened, the last field is the one with the words. A tap right after scrolling can get lost.
-  await expect.poll(async () => {
-    const opened = () => text(phone, 'Server addresses (comma-separated)').count();
-    if (await opened()) return true;
-    await text(phone, 'Advanced network settings').scrollIntoViewIfNeeded();
-    await text(phone, 'Advanced network settings').tap();
-    for (let i = 0; i < 6 && !(await opened()); i++) await new Promise((next) => setTimeout(next, 500));
-    return await opened() > 0;
-  }, { timeout: 30_000 }).toBe(true);
-  await phone.screen.getByRole('textfield').last().scrollIntoViewIfNeeded();
-  await fill(phone.screen.getByRole('textfield').last(), relays);
-  await phone.screen.keyboard.hide();
   await text(phone, 'Restore Haydn account').scrollIntoViewIfNeeded();
   await text(phone, 'Restore Haydn account').tap();
   if (cutOff) {

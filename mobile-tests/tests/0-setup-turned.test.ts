@@ -1,5 +1,5 @@
 import { APP, expect, test, type Phone } from './support/phones';
-import { adb, createAccount, field, fill, inviteLink, openTab, send, startOver, text } from './support/haydn';
+import { adb, createAccount, field, fill, inviteLink, openTab, send, setupStep, startOver, text } from './support/haydn';
 
 // Empties the app on both phones and leaves a chat between Alice and Bob.
 const turn = async (phone: Phone, sideways: boolean) => {
@@ -17,13 +17,15 @@ test('turning the phone during setup makes one account and sends one request', a
   await alice.screen.getByLabel('New chat').tap();
   await text(alice, 'Create one-time invite').tap();
   await bob.openUrl(await inviteLink(alice));
-  await expect(text(bob, 'Continue & send hello')).toBeVisible();
+  await expect(text(bob, /^(Chat with |You’re invited)/)).toBeVisible();
   // What was typed is still there after turning.
+  await setupStep(bob, 'Create account', 'What’s your name?');
   await fill(field(bob, 0), 'Turning Bob');
   await bob.screen.keyboard.hide();
   await turn(bob, true);
   await turn(bob, false);
   await expect.poll(() => field(bob, 0).getText()).toContain('Turning Bob');
+  await bob.screen.getByLabel('Back').tap();
 
   const made = createAccount(bob, 'Bob', { hello: 'Hello while turning' });
   // Its last step waits for the new account, which takes a few seconds.

@@ -158,7 +158,8 @@ test('a new invite code, removing, banning and leaving work', async ({ phones: {
   await removeBob(alice, 'Ban member', 'Member banned.', false);
   await join(bob, id, code);
   await expect(text(bob, 'Check the hub address and Space details.')).toBeVisible();
-  await tap(alice, 'Unban member');
+  await alice.screen.getByLabel('Unban Bob').scrollIntoViewIfNeeded();
+  await alice.screen.getByLabel('Unban Bob').tap();
   await expect(text(alice, 'Ban removed.')).toBeVisible();
   await closeSheet(alice);
   await text(bob, 'Join Space').last().tap();

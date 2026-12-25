@@ -102,7 +102,7 @@ internal fun HaydnAuthLockScreen(
                     description, Modifier.widthIn(max = 400.dp), textAlign = TextAlign.Center,
                     style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
-                InlineFeedback(failure?.userMessage, isError = true)
+                InlineFeedback(failure?.userMessage, isError = true, centered = true)
                 val control = Modifier.widthIn(max = 400.dp).then(SheetControl)
                 Button(
                     onClick = {

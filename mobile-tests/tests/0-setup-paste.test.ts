@@ -1,5 +1,5 @@
 import { APP, expect, test } from './support/phones';
-import { createAccount, field, fill, inviteLink, openTab, send, startOver, text } from './support/haydn';
+import { createAccount, field, fill, inviteLink, openTab, send, setupStep, startOver, text } from './support/haydn';
 import { emptyPhone, readWords, restoreFrom } from './support/restore';
 
 // Empties the app on both phones and leaves a chat between Alice and Bob.
@@ -20,10 +20,14 @@ test('an invite typed before a restore sends nothing, and an opened one comes up
 
   emptyPhone(bob);
   await bob.launchApp(APP);
+  await setupStep(bob, 'Create account', 'What’s your name?');
   await fill(field(bob, 0), 'Bob');
-  await fill(field(bob, 2), link);
-  await fill(field(bob, 3), 'Never sent');
+  await setupStep(bob, 'Continue', 'Choose a username');
+  await setupStep(bob, 'Skip', 'Got an invite?');
+  await fill(field(bob, 0), link);
+  await fill(field(bob, 1), 'Never sent');
   await bob.screen.keyboard.hide();
+  for (let i = 0; i < 3; i++) { await bob.screen.getByLabel('Back').tap(); await wait(1); }
   await restoreFrom(bob, 'Bob', words, RELAY, false, true, { open: false });
   await wait(20);
   await openTab(alice, 'Chats');
@@ -32,7 +36,7 @@ test('an invite typed before a restore sends nothing, and an opened one comes up
   // The same invite is still good, now opened as a link before another restore.
   emptyPhone(bob);
   await bob.openUrl(link);
-  await expect(text(bob, 'Continue & send hello')).toBeVisible();
+  await expect(text(bob, /^(Chat with |You’re invited)/)).toBeVisible();
   await restoreFrom(bob, 'Bob', words, RELAY, false, true, { open: false, until: /^Send (private )?request$/ });
   await expect(text(alice, '1 contact request')).not.toBeVisible();
   await text(bob, /^Send (private )?request$/).tap();

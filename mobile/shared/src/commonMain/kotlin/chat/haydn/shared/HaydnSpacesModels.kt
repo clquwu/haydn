@@ -132,6 +132,8 @@ data class SpaceMembersPage(
     @SerialName("next_cursor") val nextCursor: Int? = null,
     /** This account, on every page. Null from a hub from before December 2026. */
     val me: SpaceMemberInfo? = null,
+    /** On the first page, for those who can lift a ban. Null from a hub from before 25 December 2026. */
+    val banned: List<SpaceMemberInfo>? = null,
 )
 
 @Serializable

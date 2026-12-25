@@ -57,14 +57,14 @@ class SpacesProposalsPaparazziTest {
     @Test fun spaces_discord_channels_list() = record(0)
     @Test fun spaces_discord_channel_chat() = record(1)
 
-    @Test fun olderMessagesCanBeLoadedWhenNoneAreShown() {
+    @Test fun olderMessagesAreLoadedWhenNoneAreShown() {
         val shown = mutableSetOf<String>()
         paparazzi.snapshot {
             val view = LocalView.current as RootForTest
             Box(Modifier.drawWithContent {
                 drawContent()
                 fun read(node: SemanticsNode) {
-                    node.config.getOrNull(SemanticsProperties.Text)?.forEach { shown += it.text }
+                    node.config.getOrNull(SemanticsProperties.ContentDescription)?.let { shown += it }
                     node.children.forEach(::read)
                 }
                 read(view.semanticsOwner.unmergedRootSemanticsNode)
@@ -72,13 +72,13 @@ class SpacesProposalsPaparazziTest {
                 HaydnSpacesScreen(
                     SpacesSample.spaces, "Quilibrium", "core-vault", emptyList(), voice = null,
                     actions = SpacesActions({}, {}, {}, {}, {}, {}, {}, { _, _ -> }, {}, canManageChannels = true,
-                        channel = ChannelActions({}, { _, _ -> }, loadOlder = {}, replyingTo = null, cancelReply = {})),
+                        channel = ChannelActions({}, { _, _ -> }, loadOlder = { true }, replyingTo = null, cancelReply = {})),
                     hub = "", onHubChange = {}, initialPage = 1,
                     colorSchemeOverride = HaydnFallbackDarkColorScheme,
                 )
             }
         }
-        assertTrue("$shown", "Load older messages" in shown)
+        assertTrue("$shown", "Loading older messages" in shown)
     }
 
     private fun record(page: Int) {

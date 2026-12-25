@@ -34,7 +34,7 @@ export async function befriend(alice: Phone, guest: Phone, name: string) {
   // On an emulator that has just started, the first field is selected and the keyboard covers the button.
   await guest.screen.keyboard.hide();
   // The third phone may just have been started.
-  await expect(text(guest, 'Continue & send hello')).toBeVisible({ timeout: 60_000 });
+  await expect(text(guest, /^(Chat with |You’re invited)/)).toBeVisible({ timeout: 60_000 });
   await createAccount(guest, name, { hello: `Hi, it is ${name}` });
   await text(alice, 'Requests (1)').tap({ timeout: 45_000 });
   await text(alice, 'Accept').tap();

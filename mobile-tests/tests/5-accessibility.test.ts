@@ -63,7 +63,7 @@ test('everything that can be tapped has words and is large enough', async ({ pho
     if (wrong.length) {
       // A message that is nearly scrolled away still gets 48 dp, taken from the button above it. Only what is wrong in two places counts.
       const what = (line: string) => line.replace(/ (is|at) [^"]*$/, '');
-      adb(alice, 'shell', 'input swipe 540 1500 540 1400 600');
+      adb(alice, 'shell', 'input swipe 540 1500 540 1230 600');
       await wait(1.5);
       const again = problems(alice, name).map(what);
       wrong = wrong.filter((line) => again.includes(what(line)));

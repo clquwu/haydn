@@ -560,7 +560,9 @@ class AndroidHaydnBetaController(
 
     private fun markReadLocked(conversationId: String) {
         val read = bundle.withChatRead(conversationId)
+            .withReceiptDue(conversationId)
         if (read != bundle) commitBundle(read)
+        if (conversationId in bundle.chatsToTellRead) tellReadSoon(conversationId)
     }
 
     internal fun isConversationFenced(groupId: String): Boolean =
@@ -1301,6 +1303,8 @@ class AndroidHaydnBetaController(
         showChatPrivacyBanner: Boolean?,
         stayConnected: Boolean?,
         keepChatsOnTwoServers: Boolean?,
+        tellAboutPhotoPlaces: Boolean?,
+        askBeforeFiles: Boolean?,
     ) {
         val mustDropDirectVoice = serializedTx {
             val cur = bundle.appState
@@ -1316,8 +1320,10 @@ class AndroidHaydnBetaController(
                         showChatPrivacyBanner = showChatPrivacyBanner ?: cur.showChatPrivacyBanner,
                         stayConnected = stayConnected ?: cur.stayConnected,
                         keepChatsOnTwoServers = keepChatsOnTwoServers ?: cur.keepChatsOnTwoServers,
+                        tellAboutPhotoPlaces = tellAboutPhotoPlaces ?: cur.tellAboutPhotoPlaces,
+                        askBeforeFiles = askBeforeFiles ?: cur.askBeforeFiles,
                     ),
-                ),
+                ).let { if (readReceiptsEnabled == false) it.withoutReadReceipts() else it },
             )
             // Audit H02: if user enables IP hiding during a direct voice call, disconnect voice immediately!
             nextHideIp && spaceVoiceController.activeVoice.value?.relayOnlyEnforced == false

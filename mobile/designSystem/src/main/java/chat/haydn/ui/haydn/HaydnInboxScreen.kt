@@ -2,6 +2,8 @@
 
 package chat.haydn.ui.haydn
 
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
@@ -20,6 +22,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.ChatBubble
+import androidx.compose.material.icons.rounded.CloudOff
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.People
@@ -72,8 +75,8 @@ fun HaydnInboxScreen(
     colorSchemeOverride: ColorScheme? = null,
     onOpenConversation: ((String) -> Unit)? = null,
     onOpenRequests: (() -> Unit)? = null,
-    /** Only while the recovery words still have to be saved. */
-    onSaveWords: (() -> Unit)? = null,
+    /** The recovery words still have to be saved, which is done in "You". */
+    wordsToSave: Boolean = false,
     onNewChat: (() -> Unit)? = null,
     onSelectContacts: (() -> Unit)? = null,
     onSelectYou: (() -> Unit)? = null,
@@ -113,7 +116,7 @@ fun HaydnInboxScreen(
                     verticalArrangement = if (filtered.isEmpty()) EmptyInboxArrangement else Arrangement.Top,
                 ) {
                     item(key = "header") {
-                        InboxStatus(fixture, onOpenRequests ?: actions?.devices, onSaveWords)
+                        InboxStatus(fixture, onOpenRequests ?: actions?.devices)
                         FlowRow(
                             Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -222,37 +225,35 @@ fun HaydnInboxScreen(
                     onOpenSpaces = onOpenSpaces,
                     spacesUnreadCount = spacesUnreadCount,
                     onSelectYou = onSelectYou,
+                    dotOnYou = if (wordsToSave) "Save your recovery words" else null,
                 )
             }
         }
     }
 }
 
+/** Only takes space when there is something to say. */
 @Composable
-private fun InboxStatus(fixture: HaydnFixture, onOpenRequests: (() -> Unit)?, onSaveWords: (() -> Unit)?) {
+private fun InboxStatus(fixture: HaydnFixture, onOpenRequests: (() -> Unit)?) {
     val count = fixture.contactRequestsCount
-    val largeText = LocalDensity.current.fontScale > 1.3f
+    val status = fixture.syncStatus
+    if (status == null && count == 0) return
     FlowRow(
         Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
         itemVerticalAlignment = Alignment.CenterVertically,
     ) {
-        Row(
-            if (largeText) Modifier.fillMaxWidth() else Modifier.weight(1f),
+        if (count > 0) {
+            StatusButton(if (count == 1) "1 contact request" else "$count contact requests") { onOpenRequests?.invoke() }
+        }
+        if (status != null) Row(
+            Modifier.semantics(mergeDescendants = true) { liveRegion = LiveRegionMode.Polite },
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Icon(haydnMark, contentDescription = null, Modifier.size(24.dp))
-            Text(
-                fixture.syncStatus,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                style = MaterialTheme.typography.bodySmall,
-            )
-        }
-        if (onSaveWords != null) StatusButton("Save recovery words", onSaveWords)
-        if (count > 0) {
-            StatusButton(if (count == 1) "1 contact request" else "$count contact requests") { onOpenRequests?.invoke() }
+            Icon(Icons.Rounded.CloudOff, contentDescription = null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text(status, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
         }
     }
 }
@@ -449,6 +450,8 @@ internal fun HaydnFloatingToolbar(
     onNewChat: (() -> Unit)? = null,
     onSelectContacts: (() -> Unit)? = null,
     onSelectYou: (() -> Unit)? = null,
+    /** What a dot on "You" is about, for a screen reader. */
+    dotOnYou: String? = null,
 ) {
     val actions = LocalShowcase.current
     val colors = MaterialTheme.colorScheme
@@ -497,6 +500,10 @@ internal fun HaydnFloatingToolbar(
                                 Text(if (spacesUnreadCount > 99) "99+" else spacesUnreadCount.toString())
                             }
                         }) { Icon(icon, if (compact) label else null, Modifier.size(20.dp), tint = ink) }
+                    } else if (index == 2 && dotOnYou != null) {
+                        BadgedBox(badge = { Badge(Modifier.clearAndSetSemantics { contentDescription = dotOnYou }) }) {
+                            Icon(icon, if (compact) label else null, Modifier.size(20.dp), tint = ink)
+                        }
                     } else Icon(icon, if (compact) label else null, Modifier.size(20.dp), tint = ink)
                     if (!compact) Text(label, color = ink, style = MaterialTheme.typography.labelMedium)
                 }

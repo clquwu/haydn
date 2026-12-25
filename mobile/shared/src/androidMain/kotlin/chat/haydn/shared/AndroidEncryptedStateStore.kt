@@ -280,6 +280,8 @@ data class PersistedBetaBundle(
     val conversationMeta: Map<String, ConversationCryptoMeta> = emptyMap(),
     /** Chats where the other person hasn't got this account's new display name yet. */
     val chatsWithOldName: Set<String> = emptySet(),
+    /** Something was read there, and the other person hasn't been told yet. */
+    val chatsToTellRead: Set<String> = emptySet(),
     /** Creations of a Space that nobody confirmed, see [makeOnce]. */
     val unsureSpaces: Map<String, Set<String>> = emptyMap(),
     /** Servers that haven't answered since then, while others did. */

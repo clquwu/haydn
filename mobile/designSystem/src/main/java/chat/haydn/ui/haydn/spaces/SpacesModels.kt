@@ -115,7 +115,8 @@ enum class SpaceSheet { Add, Create, Join, Channel, Invite, Info, Vault, Pinned,
 class ChannelActions(
     val openMessage: (SpaceMessage) -> Unit,
     val react: (SpaceMessage, String) -> Unit,
-    val loadOlder: (() -> Unit)?,
+    /** Null when there are none. False if it didn't work. */
+    val loadOlder: (suspend () -> Boolean)?,
     val replyingTo: String?,
     val cancelReply: () -> Unit,
     val reply: ((SpaceMessage) -> Unit)? = null,

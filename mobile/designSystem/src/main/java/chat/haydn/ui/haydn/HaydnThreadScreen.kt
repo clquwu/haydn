@@ -136,7 +136,8 @@ fun HaydnThreadScreen(
     onStartVoiceCall: (() -> Unit)? = null,
     onStartVideoCall: (() -> Unit)? = null,
     initialMessageId: String? = null,
-    onLoadOlder: (() -> Unit)? = null,
+    /** Called by itself near the oldest message or a gap. False if it didn't work. */
+    onLoadOlder: (suspend () -> Boolean)? = null,
     playingVoiceMessageId: String? = null,
     voicePlaybackLoading: Boolean = false,
     voicePlaybackPaused: Boolean = false,
@@ -257,6 +258,7 @@ fun HaydnThreadScreen(
             }
             val today = rememberToday()
             val lastOutgoing = messages.lastOrNull { it.fromMe && !it.isNotice }
+            val older = rememberOlderMessages(draftKey, onLoadOlder) { list.wantsOlder(fixture.messageAfterGap) }
             LazyColumn(
                 Modifier.fillMaxWidth().weight(1f),
                 state = list,
@@ -268,7 +270,7 @@ fun HaydnThreadScreen(
                     val day = message.day(today)
                     val newDay = day != messages.getOrNull(messages.lastIndex - index - 1)?.day(today)
                     Column {
-                        if (onLoadOlder != null && message.id == fixture.messageAfterGap) LoadOlderButton(onLoadOlder)
+                        if (onLoadOlder != null && message.id == fixture.messageAfterGap) OlderMessagesRow(older)
                         if (newDay) DayHeader(dayLabel(day, today))
                         if (message.isNotice) {
                             Text(
@@ -387,7 +389,7 @@ fun HaydnThreadScreen(
                     }
                 }
                 if (messages.isEmpty()) item { DayHeader("Today") }
-                if (onLoadOlder != null) item { LoadOlderButton(onLoadOlder) }
+                if (onLoadOlder != null) item { OlderMessagesRow(older) }
                 item {
                     HaydnReveal(showPrivacyBanner && !paused) {
                         val privateChat = fixture.privacyClaims && !fixture.hasPreEnrollmentPlaintextIntro
@@ -484,7 +486,7 @@ private fun DeliveryReceipt(delivery: DeliveryState, time: String, keyChanged: B
     }
     val check = delivery.receiptIcon
     val statusText = when (delivery) {
-        is DeliveryState.Read -> delivery.time
+        is DeliveryState.Read -> delivery.label()
         is DeliveryState.Held -> "Held · $time"
         is DeliveryState.SentToSome -> "${delivery.label()} · $time"
         else -> time
@@ -926,9 +928,4 @@ internal fun HaydnFloatingComposer(
             }
         }
     }
-}
-
-@Composable
-private fun LoadOlderButton(load: () -> Unit) {
-    TextButton(load, Modifier.fillMaxWidth().wrapContentWidth().heightIn(min = 48.dp)) { Text("Load older messages") }
 }

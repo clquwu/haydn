@@ -2,6 +2,15 @@
 
 package chat.haydn.app
 
+import androidx.compose.foundation.layout.size
+import android.media.ExifInterface
+import chat.haydn.shared.ExifStripper
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.Role
+import androidx.compose.material3.Checkbox
+import androidx.compose.foundation.selection.toggleable
 import android.Manifest
 import android.content.ActivityNotFoundException
 import android.content.Context
@@ -255,7 +264,7 @@ class MainActivity : FragmentActivity() {
         if (!data.scheme.equals("haydn", ignoreCase = true)) return
         intent.data = null
         if (data.host.equals("space", ignoreCase = true)) {
-            val invite = SpaceInviteLink.parse(data.toString()) ?: return
+            val invite = SpaceInviteLink.parse(data.toString()) ?: return brokenLink()
             waiting.open(invite)
         } else if (data.host.equals("invite", ignoreCase = true)) {
             val token = data.lastPathSegment?.trim()?.lowercase()
@@ -263,9 +272,11 @@ class MainActivity : FragmentActivity() {
             // and #a=&o= pins verbatim, AND clear intent.data so activity recreation never replays an invite!
             if (token != null && Regex("^[0-9a-f]{32}$").matches(token)) {
                 waiting.open(data.toString())
-            }
-        }
+            } else brokenLink()
+        } else brokenLink()
     }
+
+    private fun brokenLink() = Toast.makeText(this, "This link isn’t complete. Ask for it again.", Toast.LENGTH_LONG).show()
 }
 
 /**
@@ -411,6 +422,8 @@ private data class PendingAttachmentConfirm(
     val mimeType: String,
     val bytes: ByteArray,
     val preview: Bitmap?,
+    /** The photo said where it was taken. Sending takes that out. */
+    val hadPlace: Boolean = false,
 )
 
 private const val MAX_ATTACHMENT_BYTES = 7 * 1024 * 1024
@@ -442,17 +455,20 @@ private suspend fun loadAttachment(
         val smaller = runCatching { if (bytes == null) photoThatFits(resolver, uri, MAX_ATTACHMENT_BYTES) else heifToJpeg(bytes, MAX_ATTACHMENT_BYTES) }
             .getOrNull() ?: throw AttachmentReadError("Couldn’t read that photo.")
         val preview = decodePhoto(smaller, side = 512) ?: throw AttachmentReadError("Couldn’t read that photo.")
-        return PendingAttachmentConfirm(conversationId, conversationTitle, "${name.substringBeforeLast('.')}.jpg", "image/jpeg", smaller, preview)
+        val hadPlace = if (bytes != null) ExifStripper.hasPlace(bytes) else runCatching {
+            resolver.openInputStream(uri)?.use { ExifInterface(it).getLatLong(FloatArray(2)) }
+        }.getOrNull() == true
+        return PendingAttachmentConfirm(conversationId, conversationTitle, "${name.substringBeforeLast('.')}.jpg", "image/jpeg", smaller, preview, hadPlace)
     }
     if (bytes.isEmpty()) throw AttachmentReadError("That file is empty. Choose another file.")
     val preview = if (!keyboardGif && mime.startsWith("image/")) {
         decodePhoto(bytes, side = 512) ?: run {
             bytes.fill(0)
             // Sending would refuse it too, because Haydn can't remove what may be hidden in it.
-            throw AttachmentReadError(if (isInlinePhotoType(mime)) "Couldn’t read that photo." else "Haydn can’t send this kind of picture. Choose a JPEG, PNG or GIF.")
+            throw AttachmentReadError(if (isInlinePhotoType(mime)) "Couldn’t read that photo." else "Haydn can’t send this kind of picture. Choose a JPEG, PNG, WebP or GIF.")
         }
     } else null
-    return PendingAttachmentConfirm(conversationId, conversationTitle, name, mime, bytes, preview)
+    return PendingAttachmentConfirm(conversationId, conversationTitle, name, mime, bytes, preview, preview != null && ExifStripper.hasPlace(bytes))
 }
 
 private data class PendingFileSave(
@@ -1079,6 +1095,22 @@ private fun HaydnBetaApp(
         }
     }
 
+    /** Goes on when the phone is turned. Takes over the bytes of [file]. */
+    fun sendInBackground(file: PendingAttachmentConfirm) {
+        attachmentSendBusy = true
+        // Enter the cleanup block before leaving the app can cancel it.
+        activity.drafts.viewModelScope.launch(start = CoroutineStart.UNDISPATCHED) {
+            try {
+                controller.sendFileAndCheck(activity.drafts, file.conversationId, file.fileName, file.mimeType, file.bytes)
+                    ?.let { Toast.makeText(context.applicationContext, it, Toast.LENGTH_LONG).show() }
+            } finally {
+                file.bytes.fill(0)
+                clearAttachment()
+                attachmentSendBusy = false
+            }
+        }
+    }
+
     fun onAttachmentPicked(uri: Uri?, threadId: String?, scope: CoroutineScope) {
         val targetId = pickingFor
         pickingFor = null
@@ -1104,8 +1136,11 @@ private fun HaydnBetaApp(
                 }
                 if (screen != BetaScreen.Thread || state.activeConversation?.id != targetId) return@launch
                 clearAttachment()
-                pendingAttachmentConfirm = loaded
+                val file = requireNotNull(loaded)
                 loaded = null
+                // Choosing a photo is enough to send it. Only what somebody may not expect is asked about.
+                val ask = if (file.preview != null) file.hadPlace && state.tellAboutPhotoPlaces else state.askBeforeFiles
+                if (ask || attachmentSendBusy) pendingAttachmentConfirm = file else sendInBackground(file)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
@@ -1138,22 +1173,6 @@ private fun HaydnBetaApp(
             pickingFor = null
             pendingAttachmentConvoId = null
             Toast.makeText(context, "Couldn’t open the picker.", Toast.LENGTH_SHORT).show()
-        }
-    }
-
-    /** Goes on when the phone is turned. Takes over the bytes of [file]. */
-    fun sendInBackground(file: PendingAttachmentConfirm) {
-        attachmentSendBusy = true
-        // Enter the cleanup block before leaving the app can cancel it.
-        activity.drafts.viewModelScope.launch(start = CoroutineStart.UNDISPATCHED) {
-            try {
-                controller.sendFileAndCheck(activity.drafts, file.conversationId, file.fileName, file.mimeType, file.bytes)
-                    ?.let { Toast.makeText(context.applicationContext, it, Toast.LENGTH_LONG).show() }
-            } finally {
-                file.bytes.fill(0)
-                clearAttachment()
-                attachmentSendBusy = false
-            }
         }
     }
 
@@ -1569,7 +1588,7 @@ private fun HaydnBetaApp(
                             },
                             onOpenMessageHit = ::openChat,
                             onOpenRequests = { inviteSheet = InviteTab.Requests },
-                            onSaveWords = if (state.showProgressiveRecoveryNudge && !state.wordsSaved) ::openRecovery else null,
+                            wordsToSave = state.showProgressiveRecoveryNudge && !state.wordsSaved,
                             onNewChat = { inviteSheet = InviteTab.Invite },
                             onOpenSpaces = { screen = BetaScreen.Spaces },
                             spacesUnreadCount = state.unreadInSpaces(),
@@ -1596,7 +1615,7 @@ private fun HaydnBetaApp(
 
                         BetaScreen.Thread -> {
                             val activeThreadConvo = state.activeConversation
-                            val thread = remember(activeThreadConvo?.messages, activeThreadConvo?.olderUpToMs, zone) {
+                            val thread = remember(activeThreadConvo?.messages, activeThreadConvo?.olderUpToMs, activeThreadConvo?.readByPeerUpToMs, activeThreadConvo?.readByPeerAtMs, zone) {
                                 HaydnFixtureMapper.thread(activeThreadConvo)
                             }
                             val fixture = remember(chatState, pendingRecoveryWords, chats, thread) {
@@ -1662,15 +1681,8 @@ private fun HaydnBetaApp(
                             HaydnThreadScreen(
                                 fixture = fixture,
                                 modifier = Modifier.fillMaxSize(),
-                                onLoadOlder = if (canLoadOlder) {
-                                    {
-                                        val id = activeThreadConvo?.id ?: return@HaydnThreadScreen
-                                        scope.launch {
-                                            controller.loadOlderMessages(id, pageLimit = 32).onFailure {
-                                                Toast.makeText(context, "Some older messages can’t be read right now.", Toast.LENGTH_SHORT).show()
-                                            }
-                                        }
-                                    }
+                                onLoadOlder = if (canLoadOlder && activeThreadConvo != null) {
+                                    { controller.loadOlderMessages(activeThreadConvo.id, pageLimit = 32).isSuccess }
                                 } else null,
                                 draftKey = state.activeConversation?.id ?: "none",
                                 draftState = draft,
@@ -1794,6 +1806,17 @@ private fun HaydnBetaApp(
                                     if (activeThreadConvo != null) toggleVoicePlayback(activeThreadConvo, msgId)
                                 },
                                 composerFooter = {
+                                    HaydnReveal(attachmentSendBusy && pendingAttachmentConfirm == null) {
+                                        Row(
+                                            Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 8.dp)
+                                                .semantics(mergeDescendants = true) { liveRegion = LiveRegionMode.Polite },
+                                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                        ) {
+                                            CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                                            Text("Sending…", style = MaterialTheme.typography.labelLarge)
+                                        }
+                                    }
                                     HaydnReveal(replyTargetMessageId != null) {
                                         val replyId = rememberExitFrame(replyTargetMessageId != null, replyTargetMessageId)
                                         val targetText = state.activeConversation?.messages
@@ -2046,12 +2069,14 @@ private fun HaydnBetaApp(
         // Audit M-14: confirm picked attachment filename & destination chat before encrypting/sending!
         pendingAttachmentConfirm?.let { pending ->
             val sizeKb = (pending.bytes.size + 1023) / 1024
+            val isPhoto = pending.preview != null
+            var notAgain by remember(pending) { mutableStateOf(false) }
             AlertDialog(
                 onDismissRequest = { if (!attachmentSendBusy) clearAttachment() },
                 title = {
                     Text(when {
-                        pending.mimeType == "image/gif" -> "Send GIF?"
-                        pending.preview != null -> "Send photo?"
+                        pending.hadPlace -> "Send without its location?"
+                        isPhoto -> "Send photo?"
                         else -> "Send file?"
                     })
                 },
@@ -2069,18 +2094,32 @@ private fun HaydnBetaApp(
                                     .heightIn(max = 192.dp).clip(MaterialTheme.shapes.large),
                             )
                         }
-                        Text("${pending.fileName} · $sizeKb KB")
-                        if (pending.mimeType.startsWith("image/")) {
-                            Text("Haydn removes location details from JPEG, PNG, WebP and GIF images.")
-                        } else {
+                        if (!isPhoto) Text("${pending.fileName} · $sizeKb KB")
+                        if (pending.hadPlace) {
+                            Text("This photo says where it was taken. Haydn removes that before sending it.")
+                        } else if (!isPhoto) {
                             Text("Haydn sends this file as it is. Videos and documents can contain the place where they were made.")
+                        }
+                        if (pending.hadPlace || !isPhoto) Row(
+                            SheetControl.toggleable(notAgain, !attachmentSendBusy, Role.Checkbox) { notAgain = it },
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Checkbox(notAgain, onCheckedChange = null, enabled = !attachmentSendBusy)
+                            Text("Don’t show this again")
                         }
                     }
                 },
                 confirmButton = {
                     Button(
                         enabled = !attachmentSendBusy,
-                        onClick = { sendAttachment(pending) },
+                        onClick = {
+                            if (notAgain) saving {
+                                if (isPhoto) controller.updatePrivacySettings(tellAboutPhotoPlaces = false)
+                                else controller.updatePrivacySettings(askBeforeFiles = false)
+                            }
+                            sendAttachment(pending)
+                        },
                     ) {
                         Text(if (attachmentSendBusy) "Sending…" else "Send")
                     }

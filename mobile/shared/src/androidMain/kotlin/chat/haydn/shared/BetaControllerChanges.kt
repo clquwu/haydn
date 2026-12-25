@@ -139,7 +139,7 @@ private fun AndroidHaydnBetaController.chatsWithNews(news: News, now: Long): Lis
         mark == null || changeMemory.watch.hasNews(chat, mark) || bundle.canStillSend(chat, ::isConversationFenced) ||
             // A sync does nothing in a stopped chat.
             !isConversationFenced(chat) &&
-            (chat in bundle.chatsWithOldName || bundle.conversationMeta[chat]?.let { serversNeedWork(it) } == true)
+            (chat in bundle.chatsWithOldName || chat in bundle.chatsToTellRead || bundle.conversationMeta[chat]?.let { serversNeedWork(it) } == true)
     }
 }
 

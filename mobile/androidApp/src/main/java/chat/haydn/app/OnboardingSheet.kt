@@ -2,40 +2,64 @@
 
 package chat.haydn.app
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.foundation.text.input.clearText
 import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.Dns
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearWavyProgressIndicator
+import androidx.compose.material3.MaterialShapes
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.toShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
@@ -46,7 +70,8 @@ import chat.haydn.shared.InvitePreview
 import chat.haydn.ui.haydn.HaydnLogo
 import chat.haydn.ui.haydn.HaydnReveal
 import chat.haydn.ui.haydn.HaydnTheme
-import chat.haydn.ui.haydn.haydnFadeScale
+import chat.haydn.ui.haydn.haydnHorizontalSlide
+import java.util.concurrent.atomic.AtomicInteger
 
 /** A field that an imported backup fills in, unless the user wrote something else there. */
 internal class ImportedField(private val initial: String = "") {
@@ -62,8 +87,24 @@ internal class ImportedField(private val initial: String = "") {
     }
 }
 
+/** One question at a time. [progress] is how much of its way is done. */
+internal enum class SetupStep(val progress: Float, val restoring: Boolean = false) {
+    Welcome(0f),
+    Name(1 / 3f), Username(2 / 3f), Invite(1f),
+    Words(1 / 2f, restoring = true), Finish(1f, restoring = true);
+
+    val before: SetupStep?
+        get() = when (this) {
+            Welcome -> null
+            Name, Words -> Welcome
+            Username -> Name
+            Invite -> Username
+            Finish -> Words
+        }
+}
+
 /**
- * Invitation-first Android Beta onboarding (`plan-stepup-codex.md` §2).
+ * Setting up an account, or getting one back (`plan-stepup-codex.md` §2).
  * Audit M-03 hardened:
  * - Never saves 24-word restore input in `rememberSaveable` / SavedInstanceState.
  * - Triggers `FLAG_SECURE` whenever restore input is visible.
@@ -103,14 +144,15 @@ fun HaydnOnboardingScreen(
     val importedServers = remember(defaultRelayUrl) { ImportedField(defaultRelayUrl) }
     val relayUrl = importedServers.state
     val relayEdited = relayUrl.text.toString().trim() != defaultRelayUrl.trim()
-    var showRestore by remember { mutableStateOf(false) }
-    val usernameInvalid = !showRestore && !HandlePolicy.isValidOptional(username.text.toString())
+    var step by remember { mutableStateOf(SetupStep.Welcome) }
+    val restoring = step.restoring
+    val usernameInvalid = !HandlePolicy.isValidOptional(username.text.toString())
     // Audit M-03 & H-06: use remember (RAM-only), NEVER rememberSaveable for 24-word seed!
     val restoreWordsInput = remember { TextFieldState() }
     var importedWords by remember { mutableStateOf(false) }
     var importPending by remember { mutableStateOf(false) }
     var revokeOtherDevices by remember { mutableStateOf(true) }
-    var showRelayAdvanced by rememberSaveable { mutableStateOf(false) }
+    var showNetwork by remember { mutableStateOf(false) }
 
     fun forgetBackup() {
         restoreWordsInput.clearText()
@@ -122,209 +164,287 @@ fun HaydnOnboardingScreen(
     LifecycleEventEffect(Lifecycle.Event.ON_STOP) { if (importedWords) forgetBackup() }
     ClearSecrets { restoreWordsInput.clearText() }
 
+    // The words were forgotten meanwhile, and without them there is nothing to finish.
+    LaunchedEffect(step, restoreWordsInput.text.isEmpty(), busy) {
+        if (step == SetupStep.Finish && !busy && restoreWordsInput.text.isEmpty()) step = SetupStep.Words
+    }
+    // Audit R8-M19: bind invite preview strictly to the exact unmodified initial invite input!
+    val activePreview = invitePreview?.takeIf {
+        !initialInviteToken.isNullOrBlank() && inviteCode.text.toString().trim() == initialInviteToken.trim()
+    }
+    // Audit R8-H04: refuse unrelated fresh Continue while a pending restore transaction is unresolved!
+    val blocked = storageLockedOrCorrupted || hasPendingRestore
+    val wordCount = RecoveryWord.findAll(restoreWordsInput.text).count()
+    val ready = when (step) {
+        SetupStep.Welcome -> !blocked
+        SetupStep.Name -> displayName.text.isNotBlank()
+        SetupStep.Username -> !usernameInvalid
+        SetupStep.Invite -> !blocked && !usernameInvalid && displayName.text.isNotBlank()
+        SetupStep.Words -> !importPending && wordCount == 24
+        SetupStep.Finish -> displayName.text.isNotBlank() && restoreWordsInput.text.isNotBlank()
+    } && !busy
+
+    fun finish() {
+        // They stay in the form until the account is there. Nobody wants to write them twice.
+        onComplete(
+            displayName.text.toString().trim(),
+            if (restoring) RecoveryWord.findAll(restoreWordsInput.text).map { it.value }.toList() else null,
+            if (relayEdited) relayUrl.text.toString() else null,
+            // A restore sends nothing from the other form. An opened invite comes up again afterwards.
+            if (restoring) null else inviteCode.text.toString().ifBlank { null },
+            if (restoring) null else introText.text.toString().ifBlank { null },
+            restoring && revokeOtherDevices,
+            if (restoring) null else username.text.toString().trim().ifBlank { null },
+        )
+    }
+
+    fun goOn() {
+        if (!ready) return
+        when (step) {
+            SetupStep.Welcome -> step = SetupStep.Name
+            SetupStep.Name -> step = SetupStep.Username
+            SetupStep.Username -> step = SetupStep.Invite
+            SetupStep.Words -> step = SetupStep.Finish
+            SetupStep.Invite, SetupStep.Finish -> finish()
+        }
+    }
+
+    fun goBack() {
+        val before = step.before ?: return
+        if (busy) return
+        if (step == SetupStep.Words) forgetBackup()
+        step = before
+    }
+    BackHandler(enabled = step != SetupStep.Welcome) { goBack() }
+
+    // Keep FLAG_SECURE through the final frame of the outgoing restore form.
+    val restoreSteps = remember { AtomicInteger() }
+
     HaydnTheme {
-        Surface(
-            modifier = Modifier.fillMaxSize(),
-            color = MaterialTheme.colorScheme.background,
-        ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .safeDrawingPadding()
-                    .verticalScroll(rememberScrollState())
-                    .padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(16.dp),
-            ) {
-                // Audit R8-M19: bind invite preview strictly to the exact unmodified initial invite input!
-                val activePreview = invitePreview?.takeIf {
-                    !initialInviteToken.isNullOrBlank() && inviteCode.text.toString().trim() == initialInviteToken.trim()
-                }
-                val heading = if (activePreview != null) {
-                    "Chat with ${activePreview.creatorDisplayName}"
-                } else {
-                    "Chat without a phone number."
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(16.dp), verticalAlignment = Alignment.CenterVertically) {
-                    HaydnLogo(64.dp)
-                    Text(heading, Modifier.weight(1f).semantics { heading() }, style = MaterialTheme.typography.headlineLarge)
-                }
-                Text(
-                    if (activePreview != null) {
-                        "A name alone doesn’t prove who sent the invite. Check with your friend before sharing anything sensitive. Until you save your recovery words, you’ll need this phone to get back in."
-                    } else {
-                        "Use an invite from a friend or create your own account. You can save your recovery words later."
-                    },
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-
-                DisplayNameField(displayName, enabled = !busy)
-
-                val motion = MaterialTheme.motionScheme
-                AnimatedContent(
-                    targetState = showRestore,
-                    transitionSpec = { motion.haydnFadeScale() },
-                    label = "Account setup",
-                ) { restoring ->
-                    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(16.dp)) {
-                        if (restoring) {
-                            // Keep FLAG_SECURE through the final frame of the outgoing restore form.
-                            DisposableEffect(Unit) {
-                                onRestoreVisibleChanged(true)
-                                onDispose { onRestoreVisibleChanged(false) }
+        val motion = MaterialTheme.motionScheme
+        val muted = MaterialTheme.colorScheme.onSurfaceVariant
+        Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+            BoxWithConstraints(Modifier.fillMaxSize().safeDrawingPadding()) {
+                // The buttons are at the bottom, or below the rest when the keyboard or large text needs the space.
+                Column(
+                    Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).heightIn(min = maxHeight).padding(horizontal = 24.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    SetupTopBar(step, enabled = !busy, onBack = ::goBack, onNetwork = { showNetwork = true })
+                    Column(
+                        Modifier.widthIn(max = 440.dp).fillMaxWidth().padding(vertical = 16.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                    ) {
+                        SetupLogo(step, busy)
+                        AnimatedContent(
+                            targetState = step,
+                            transitionSpec = {
+                                motion.haydnHorizontalSlide(if (targetState.before == initialState) 1 else -1)
+                            },
+                            label = "Account setup",
+                        ) { shown ->
+                            val current = shown == step && !busy
+                            if (shown.restoring) DisposableEffect(Unit) {
+                                if (restoreSteps.incrementAndGet() == 1) onRestoreVisibleChanged(true)
+                                onDispose { if (restoreSteps.decrementAndGet() == 0) onRestoreVisibleChanged(false) }
                             }
-                            BackupRestoreEditor(
-                                enabled = showRestore && !busy,
-                                onImportBackup = onImportBackup,
-                                onPendingChanged = { importPending = it },
-                            ) { backup ->
-                                restoreWordsInput.setTextAndPlaceCursorAtEnd(backup.words.joinToString(" "))
-                                importedWords = true
-                                importedServers.fill(backup.servers.joinToString(", ").ifEmpty { null })
-                                importedName.fill(backup.displayName.trim().takeIf(DisplayNamePolicy::fits))
-                            }
-                            if (!importPending) {
-                                SheetTextField(
-                                    state = restoreWordsInput,
-                                    enabled = showRestore && !busy,
-                                    label = "24 recovery words, separated by spaces",
-                                    minLines = 3,
-                                    keyboardOptions = BackupKeyboard,
-                                )
-                            }
-                            // Audit H-02: explicit lost-device revocation option during restore
-                            SettingSwitchRow(
-                                title = "Remove all other devices",
-                                subtitle = if (revokeOtherDevices) {
-                                    (if (BuildConfig.LINKED_BROWSER) "Your old phone and linked browsers lose access." else "Your old phone loses access.") +
-                                        " Your contacts start a new chat with this phone."
-                                } else {
-                                    "Your contacts keep writing to your old phone. Those messages won’t arrive here. Only choose this if you still use it."
-                                },
-                                checked = revokeOtherDevices,
-                                onCheckedChange = { revokeOtherDevices = it },
-                                enabled = showRestore && !busy,
-                            )
-                        } else {
-                            SheetTextField(
-                                state = username,
-                                label = "Username (optional)",
-                                supportingText = {
-                                    Text(
-                                        if (usernameInvalid) HandlePolicy.FORMAT_ERROR
-                                        else "This will be public. Anyone who types your exact username can request a chat.",
-                                    )
-                                },
-                                isError = usernameInvalid,
-                                enabled = !busy,
-                                singleLine = true,
-                                keyboardOptions = KeyboardOptions(autoCorrectEnabled = false),
-                            )
-                            // Audit R7-M23: allow pasting a full pinned invite link directly during onboarding!
-                            SheetTextField(
-                                state = inviteCode,
-                                label = "Invite link (optional)",
-                                keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, keyboardType = KeyboardType.Uri),
-                                supportingText = { Text("Paste a link from a friend, or leave blank to start fresh") },
-                                singleLine = true,
-                            )
-                            if (inviteCode.text.isNotBlank() || activePreview != null) {
-                                SheetTextField(
-                                    state = introText,
-                                    inputTransformation = IntroLimit,
-                                    label = "Say hello",
-                                    keyboardOptions = KeyboardOptions(autoCorrectEnabled = false),
-                                )
+                            Column(
+                                Modifier.fillMaxWidth().padding(top = 24.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(16.dp),
+                            ) {
+                                val who = activePreview?.creatorDisplayName
+                                when (shown) {
+                                    SetupStep.Welcome -> when {
+                                        who != null -> SetupTitle("Chat with $who", "$who invited you to Haydn. All you need is a name.", large = true)
+                                        // Its server isn't known yet, so neither is who made it.
+                                        inviteCode.text.isNotBlank() ->
+                                            SetupTitle("You’re invited", "Create an account to say hello. All you need is a name.", large = true)
+                                        else -> SetupTitle("Chat without a phone number.", "No number, no email. All you need is a name.", large = true)
+                                    }
+                                    SetupStep.Name -> {
+                                        SetupTitle("What’s your name?", "A first name or nickname is enough.")
+                                        DisplayNameField(displayName, enabled = current, onNext = ::goOn)
+                                    }
+                                    SetupStep.Username -> {
+                                        SetupTitle("Choose a username", "It’s optional and public. Anyone who types it exactly can ask to chat with you.")
+                                        SheetTextField(
+                                            state = username,
+                                            label = "Username (optional)",
+                                            supportingText = if (usernameInvalid) ({ Text(HandlePolicy.FORMAT_ERROR) }) else null,
+                                            isError = usernameInvalid,
+                                            enabled = current,
+                                            singleLine = true,
+                                            keyboardOptions = KeyboardOptions(autoCorrectEnabled = false),
+                                            onNext = ::goOn,
+                                        )
+                                    }
+                                    SetupStep.Invite -> {
+                                        if (who != null) {
+                                            SetupTitle(
+                                                "Say hello to $who",
+                                                "A name alone doesn’t prove who sent the invite. Check with your friend before sharing anything sensitive.",
+                                            )
+                                        } else {
+                                            SetupTitle("Got an invite?", "Paste a friend’s link to say hello. Without one, you can invite people later.")
+                                            // Audit R7-M23: allow pasting a full pinned invite link directly during onboarding!
+                                            SheetTextField(
+                                                state = inviteCode,
+                                                label = "Invite link (optional)",
+                                                enabled = current,
+                                                keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, keyboardType = KeyboardType.Uri),
+                                                singleLine = true,
+                                            )
+                                        }
+                                        HaydnReveal(inviteCode.text.isNotBlank()) {
+                                            SheetTextField(
+                                                state = introText,
+                                                inputTransformation = IntroLimit,
+                                                label = "Say hello",
+                                                enabled = current,
+                                                keyboardOptions = KeyboardOptions(autoCorrectEnabled = false),
+                                            )
+                                        }
+                                        if (who != null) TextButton({ inviteCode.clearText() }, Modifier.heightIn(min = 48.dp), enabled = current) {
+                                            Text("Don’t use this invite")
+                                        }
+                                    }
+                                    SetupStep.Words -> {
+                                        SetupTitle("Welcome back", "Import your backup file, or type your 24 recovery words.")
+                                        BackupRestoreEditor(
+                                            enabled = current,
+                                            onImportBackup = onImportBackup,
+                                            onPendingChanged = { importPending = it },
+                                        ) { backup ->
+                                            restoreWordsInput.setTextAndPlaceCursorAtEnd(backup.words.joinToString(" "))
+                                            importedWords = true
+                                            importedServers.fill(backup.servers.joinToString(", ").ifEmpty { null })
+                                            importedName.fill(backup.displayName.trim().takeIf(DisplayNamePolicy::fits))
+                                        }
+                                        if (!importPending) {
+                                            SheetTextField(
+                                                state = restoreWordsInput,
+                                                enabled = current,
+                                                label = "24 recovery words, separated by spaces",
+                                                minLines = 3,
+                                                keyboardOptions = BackupKeyboard,
+                                                supportingText = { Text("$wordCount of 24 words") },
+                                            )
+                                        }
+                                    }
+                                    SetupStep.Finish -> {
+                                        SetupTitle("Almost there", "Your account comes back to this phone. Your messages follow if they were backed up.")
+                                        DisplayNameField(displayName, enabled = current)
+                                        // Audit H-02: explicit lost-device revocation option during restore
+                                        SettingSwitchRow(
+                                            title = "Remove all other devices",
+                                            subtitle = if (revokeOtherDevices) {
+                                                (if (BuildConfig.LINKED_BROWSER) "Your old phone and linked browsers lose access." else "Your old phone loses access.") +
+                                                    " Your contacts start a new chat with this phone."
+                                            } else {
+                                                "Your contacts keep writing to your old phone. Those messages won’t arrive here. Only choose this if you still use it."
+                                            },
+                                            checked = revokeOtherDevices,
+                                            onCheckedChange = { revokeOtherDevices = it },
+                                            enabled = current,
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
-                }
-
-                // Audit H-07 / Neon R7 Info #3: protect existing storage & resume pending restore cleanly!
-                if ((storageLockedOrCorrupted || hasPendingRestore) && !showRestore) {
-                    Button(
-                        onClick = onRetryUnlockStorage,
-                        enabled = !busy,
-                        modifier = SheetControl,
+                    Column(
+                        Modifier.widthIn(max = 440.dp).fillMaxWidth().padding(bottom = 16.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        Text(
-                            if (hasPendingRestore && !storageLockedOrCorrupted) {
-                                "Resume account setup"
-                            } else {
-                                "Try opening my account again"
-                            },
+                        InlineFeedback(
+                            errorText.takeIf { step != SetupStep.Name && step != SetupStep.Username }, isError = true, centered = true,
                         )
+                        if (step == SetupStep.Invite) Text(
+                            "Next, save your recovery words in “You”. Until then, this phone is the only way into your account.",
+                            Modifier.padding(bottom = 8.dp), color = muted, style = MaterialTheme.typography.bodySmall, textAlign = TextAlign.Center,
+                        )
+                        // Audit H-07 / Neon R7 Info #3: protect existing storage & resume pending restore cleanly!
+                        if (blocked && !restoring) Button(onRetryUnlockStorage, SetupControl, enabled = !busy) {
+                            Text(if (hasPendingRestore && !storageLockedOrCorrupted) "Resume account setup" else "Try opening my account again")
+                        } else Button(::goOn, SetupControl, enabled = ready) {
+                            Text(
+                                when {
+                                    busy -> if (restoring) "Restoring your account…" else "Setting up your account…"
+                                    step == SetupStep.Welcome -> "Create account"
+                                    step == SetupStep.Username && username.text.isBlank() -> "Skip"
+                                    step == SetupStep.Invite -> if (inviteCode.text.isNotBlank()) "Finish & send hello" else "Finish"
+                                    step == SetupStep.Finish -> "Restore Haydn account"
+                                    else -> "Continue"
+                                },
+                            )
+                        }
+                        if (step == SetupStep.Welcome) TextButton({ step = SetupStep.Words }, SetupControl, enabled = !busy) {
+                            Text("I already have an account")
+                        }
                     }
-                }
-
-                if (errorText != null) {
-                    Text(
-                        errorText,
-                        color = MaterialTheme.colorScheme.error,
-                        style = MaterialTheme.typography.bodyMedium,
-                    )
-                }
-
-                Button(
-                    onClick = {
-                        val words = if (showRestore) {
-                            RecoveryWord.findAll(restoreWordsInput.text).map { it.value }.toList()
-                        } else null
-                        // They stay in the form until the account is there. Nobody wants to write them twice.
-                        onComplete(
-                            displayName.text.toString().trim(),
-                            words,
-                            if (relayEdited) relayUrl.text.toString() else null,
-                            // A restore sends nothing from the other form. An opened invite comes up again afterwards.
-                            if (showRestore) null else inviteCode.text.toString().ifBlank { null },
-                            if (showRestore) null else introText.text.toString().ifBlank { null },
-                            showRestore && revokeOtherDevices,
-                            if (showRestore) null else username.text.toString().trim().ifBlank { null },
-                        )
-                    },
-                    // Audit R8-H04: refuse unrelated fresh Continue while a pending restore transaction is unresolved!
-                    enabled = !busy && displayName.text.isNotBlank() && !usernameInvalid &&
-                        (!showRestore || (!importPending && restoreWordsInput.text.isNotBlank())) &&
-                        ((!storageLockedOrCorrupted && !hasPendingRestore) || showRestore),
-                    modifier = SheetControl,
-                ) {
-                    Text(
-                        when {
-                            busy -> if (showRestore) "Restoring your account…" else "Setting up your account…"
-                            showRestore -> "Restore Haydn account"
-                            inviteCode.text.isNotBlank() -> "Continue & send hello"
-                            else -> "Continue"
-                        },
-                    )
-                }
-
-                OutlinedButton(
-                    onClick = {
-                        if (showRestore) forgetBackup()
-                        showRestore = !showRestore
-                    },
-                    enabled = !busy && !importPending,
-                    modifier = SheetControl,
-                ) {
-                    Text(if (showRestore) "Create account" else "Restore with 24 words or a backup file")
-                }
-                TextButton(
-                    onClick = { showRelayAdvanced = !showRelayAdvanced },
-                    modifier = SheetControl
-                        .semantics { stateDescription = if (showRelayAdvanced) "Expanded" else "Collapsed" },
-                ) {
-                    val muted = MaterialTheme.colorScheme.onSurfaceVariant
-                    Text("Advanced network settings", color = muted, modifier = Modifier.weight(1f, fill = false))
-                    ExpandChevron(showRelayAdvanced)
-                }
-                HaydnReveal(showRelayAdvanced) {
-                    SheetTextField(
-                        state = relayUrl,
-                        label = "Server addresses (comma-separated)",
-                        singleLine = true,
-                    )
                 }
             }
         }
+        if (showNetwork) EditorSheet("Network settings", busy = false, onDismiss = { showNetwork = false }) {
+            Text("Haydn uses these servers for your account. Only change them if somebody gave you their own.", color = muted, style = MaterialTheme.typography.bodyMedium)
+            SheetTextField(
+                state = relayUrl,
+                label = "Server addresses (comma-separated)",
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, keyboardType = KeyboardType.Uri),
+            )
+            Button({ showNetwork = false }, SheetControl) { Text("Done") }
+        }
     }
+}
+
+private val SetupControl = Modifier.fillMaxWidth().heightIn(min = 56.dp)
+
+@Composable
+private fun SetupTopBar(step: SetupStep, enabled: Boolean, onBack: () -> Unit, onNetwork: () -> Unit) {
+    val progress by animateFloatAsState(step.progress, MaterialTheme.motionScheme.slowSpatialSpec(), label = "Setup progress")
+    Row(
+        Modifier.fillMaxWidth().heightIn(min = 64.dp), horizontalArrangement = Arrangement.spacedBy(12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        val first = step == SetupStep.Welcome
+        if (first) Spacer(Modifier.size(48.dp))
+        else IconButton(onBack, Modifier.size(48.dp), enabled = enabled) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, "Back") }
+        Box(Modifier.weight(1f)) {
+            if (!first) LinearWavyProgressIndicator(progress = { progress.coerceIn(0f, 1f) }, modifier = Modifier.fillMaxWidth())
+        }
+        IconButton(onNetwork, Modifier.size(48.dp), enabled = enabled) {
+            Icon(Icons.Rounded.Dns, "Network settings", tint = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+    }
+}
+
+/** Large on the first screen. Each step turns what is behind it a little further, and it keeps turning while the account is made. */
+@Composable
+private fun SetupLogo(step: SetupStep, busy: Boolean) {
+    val motion = MaterialTheme.motionScheme
+    val size by animateDpAsState(if (step == SetupStep.Welcome) 136.dp else 76.dp, motion.defaultSpatialSpec(), label = "Logo size")
+    val turned by animateFloatAsState(step.progress * 180f, motion.slowSpatialSpec(), label = "Logo turn")
+    val arrival = remember { Animatable(0.6f) }
+    LaunchedEffect(Unit) { arrival.animateTo(1f, motion.slowSpatialSpec()) }
+    val working = if (!busy) 0f else rememberInfiniteTransition(label = "Setting up").animateFloat(
+        0f, 360f, infiniteRepeatable(tween(8_000, easing = LinearEasing)), label = "Logo turning",
+    ).value
+    Box(Modifier.graphicsLayer { scaleX = arrival.value; scaleY = arrival.value }, contentAlignment = Alignment.Center) {
+        Box(
+            Modifier.size(size * 1.5f).graphicsLayer { rotationZ = turned + working }
+                .background(MaterialTheme.colorScheme.tertiaryContainer, MaterialShapes.Cookie9Sided.toShape()),
+        )
+        HaydnLogo(size)
+    }
+}
+
+@Composable
+private fun SetupTitle(title: String, text: String, large: Boolean = false) {
+    val type = MaterialTheme.typography
+    Text(title, Modifier.semantics { heading() }, style = if (large) type.headlineLarge else type.headlineMedium, textAlign = TextAlign.Center)
+    Text(text, color = MaterialTheme.colorScheme.onSurfaceVariant, style = type.bodyLarge, textAlign = TextAlign.Center)
 }

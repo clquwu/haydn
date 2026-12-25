@@ -1043,6 +1043,9 @@ internal suspend fun AndroidHaydnBetaController.pollConversationMessages(meta: C
             }
             is EventKind.Unknown -> if (decoded.important) addNotice(updateNeededNotice(decoded.eventIdHex, peerName, safeTs))
             is EventKind.ChatServers -> servers = servers.withServersFrom(k, testBuild, ::mayContact)
+            is EventKind.ReadReceipt -> if (bundle.appState.readReceiptsEnabled) {
+                timed = timed.withReadByPeer(k.upToIdHex, safeTs, mutableMsgs, hydratedOlderMessages[convo.id].orEmpty())
+            }
             is EventKind.Profile -> DisplayNamePolicy.clean(k.displayName)?.takeIf { it != peerName }?.let { name ->
                 if (!convo.groupOnly && peerName != NEW_CONTACT) mutableMsgs.add(newNameNotice(peerName, name, safeTs, formatTime(safeTs)))
                 peerName = name
@@ -1090,6 +1093,8 @@ internal suspend fun AndroidHaydnBetaController.pollConversationMessages(meta: C
             disappearingSeconds = timed.disappearingSeconds,
             disappearingSetAtMs = timed.disappearingSetAtMs,
             disappearingSetBy = timed.disappearingSetBy,
+            readByPeerUpToMs = timed.readByPeerUpToMs,
+            readByPeerAtMs = timed.readByPeerAtMs,
             offeredServer = servers.offeredServers.firstOrNull { server -> !mayContact(server) }.orEmpty(),
         )
     }
@@ -1118,9 +1123,11 @@ internal suspend fun AndroidHaydnBetaController.pollConversationMessages(meta: C
         ).let {
             val at = newNameAtMs ?: return@let it
             it.withNameInGroups(meta.peerAccountIdHex, peerName) { before, now -> newNameNotice(before, now, at, formatTime(at)) }
-        }.let { if (ringing == null) it else settled(it).copy(ringing = ringing) }.let(::settled),
+        }.let { if (ringing == null) it else settled(it).copy(ringing = ringing) }.let(::settled)
+            .let { if (receivedUserMessage && foregroundThreadConversationId == convo.id) it.withReceiptDue(convo.id) else it },
     )
     stoppedBy?.let { throw it }
+    if (convo.id in bundle.chatsToTellRead) tellReadSoon(convo.id)
     return allRead && msgs.length() < 32
 }
 

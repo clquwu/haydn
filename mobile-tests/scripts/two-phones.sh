@@ -129,10 +129,15 @@ prepare() { # port
     local s="emulator-$1"
     is_ours "$1" || return 1
     # Haydn needs a screen lock for unlock, restore and device linking.
-    # An older Android without a PIN says yes to every one.
-    if ! "$adb" -s "$s" shell locksettings verify --old "$pin" >/dev/null 2>&1 ||
-        "$adb" -s "$s" shell locksettings verify --old 9999 2>/dev/null | grep -q successfully; then
-        "$adb" -s "$s" shell locksettings set-pin "$pin" >/dev/null
+    # An older Android says that any PIN is right when there is none, and changes nothing when there is one.
+    local sdk; sdk="$("$adb" -s "$s" shell getprop ro.build.version.sdk | tr -d '\r')"
+    if [ "$sdk" -lt 31 ] || ! "$adb" -s "$s" shell locksettings verify --old "$pin" >/dev/null 2>&1; then
+        "$adb" -s "$s" shell locksettings set-pin "$pin" >/dev/null 2>&1 || true
+    fi
+    if [ "$sdk" = 29 ]; then
+        # Its file picker shows no pictures until it has started again after the first one.
+        "$adb" -s "$s" push "$here/tests/fixtures/camera.jpg" /sdcard/Pictures/first.jpg >/dev/null
+        "$adb" -s "$s" shell 'am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d file:///sdcard/Pictures/first.jpg >/dev/null; sleep 3; am force-stop com.android.providers.media; am force-stop com.android.documentsui'
     fi
     "$adb" -s "$s" shell svc power stayon true
     # Background app updates compete with the tests for the emulator's CPU and memory.
@@ -165,6 +170,8 @@ locked() { # serial; also when the phone doesn't answer
 
 unlock() { # serial
     for _ in 1 2 3 4 5; do
+        # An open panel of the status bar looks like a lock screen.
+        "$adb" -s "$1" shell cmd statusbar collapse
         locked "$1" || return 0
         "$adb" -s "$1" shell input keyevent KEYCODE_WAKEUP
         "$adb" -s "$1" shell wm dismiss-keyguard; sleep 2

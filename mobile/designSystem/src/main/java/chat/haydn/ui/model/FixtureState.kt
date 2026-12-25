@@ -20,7 +20,7 @@ object FixtureState {
             meName = "Maya Okafor",
             meHandle = "@maya_o",
             meInitials = "MO",
-            syncStatus = "Up to date · checked 09:41",
+            syncStatus = null,
             contactRequestsCount = 2,
             wordsSaved = true,
             conversations = conversations(heldExplanation),

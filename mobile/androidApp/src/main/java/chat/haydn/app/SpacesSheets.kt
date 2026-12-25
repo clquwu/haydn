@@ -217,6 +217,7 @@ private fun CreateChannel(spaceId: String, controller: HaydnBetaController, acti
     when {
         tier == SpaceChannelPrivacyTier.PRIVATE_VAULT -> SheetHint("Open the vault after creating it to choose contacts.")
         kind == SpaceChannelKind.AUDIO_STAGE -> SheetHint("Audio only. People can join with their microphone.")
+        tier == SpaceChannelPrivacyTier.PUBLIC_SIGNED -> SheetHint("The hosting server can read messages. Each one is signed by whoever wrote it.")
         else -> SheetHint("The hosting server can read messages. You also rely on it for who wrote them.")
     }
     Button({

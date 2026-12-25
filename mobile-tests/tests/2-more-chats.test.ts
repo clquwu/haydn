@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { APP, expect, test, type Phone } from './support/phones';
-import { adb, arrivesBelow, fill, openChat, openTab, pushFixture, pushFile, send, text } from './support/haydn';
+import { adb, arrivesBelow, fill, openChat, openTab, pushFixture, pushFile, send, tapNewestPhoto, text } from './support/haydn';
 
 // Needs the chat between Alice and Bob from 1-chat.test.ts.
 const tag = Date.now().toString(36).slice(-4);
@@ -18,7 +18,7 @@ async function pickNewest(phone: Phone) {
   await phone.screen.keyboard.hide();
   await phone.screen.getByLabel('Attach photo or file').tap();
   await text(phone, 'Photo').tap();
-  await text(phone, /^(Photo|GIF|Animated).* taken on/i).first().tap();
+  await tapNewestPhoto(phone);
 }
 
 test('a GIF from the phone moves, and a photo that is only called .gif is a photo', async ({ phones: { alice, bob } }) => {
@@ -28,8 +28,6 @@ test('a GIF from the phone moves, and a photo that is only called .gif is a phot
     await expect(text(bob, `Then ${target} ${tag}`)).toBeVisible();
     pushFixture(alice, name, `/sdcard/Pictures/${target}-${tag}.gif`);
     await pickNewest(alice);
-    await expect(text(alice, /^Send (GIF|photo)\?$/)).toBeVisible();
-    await text(alice, 'Send').last().tap();
     await arrivesBelow(bob, bob.screen.getByLabel(label, { exact: true }), `Then ${target} ${tag}`);
   }
 });
@@ -51,7 +49,8 @@ test('an app that Android ended opens the same chat or the list, and nothing is 
   const process = () => adb(bob, 'shell', `pidof ${APP} || true`).trim();
   const old = process();
   // As Android does when it needs memory: the screen's state stays, the process goes.
-  adb(bob, 'shell', `run-as ${APP} kill -9 ${old}`);
+  // Android 10 only lets the owner of the phone do it, as emulators do.
+  adb(bob, 'shell', `run-as ${APP} kill -9 ${old} 2>/dev/null || su 0 kill -9 ${old}`);
   await expect.poll(process).not.toBe(old);
   adb(bob, 'shell', `am start -n ${APP}/.MainActivity`);
   await expect(bob.screen.getByLabel('Attach photo or file').or(bob.screen.getByLabel('New chat')).first()).toBeVisible();
@@ -73,8 +72,6 @@ test('a photo over 7 MB still arrives, made smaller', async ({ phones: { alice, 
     rmSync(folder, { recursive: true });
   }
   await pickNewest(alice);
-  await expect(text(alice, 'Send photo?')).toBeVisible();
-  await text(alice, 'Send').last().tap();
   await arrivesBelow(bob, bob.screen.getByLabel('Photo', { exact: true }), `Large one ${tag}`, 60_000);
 });
 

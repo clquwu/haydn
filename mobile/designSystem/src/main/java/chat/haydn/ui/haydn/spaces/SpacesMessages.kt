@@ -18,15 +18,20 @@ import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import chat.haydn.ui.haydn.DayHeader
 import chat.haydn.ui.haydn.HaydnFloatingComposer
 import chat.haydn.ui.haydn.MessageBar
+import chat.haydn.ui.haydn.OlderMessagesRow
 import chat.haydn.ui.haydn.SwipeReplyRow
 import chat.haydn.ui.haydn.dayLabel
 import chat.haydn.ui.haydn.rememberToday
 import chat.haydn.ui.haydn.dayOf
 import chat.haydn.ui.haydn.messageActions
+import chat.haydn.ui.haydn.rememberOlderMessages
+import chat.haydn.ui.haydn.wantsOlder
+import kotlinx.coroutines.launch
 import java.time.LocalDate
 
 @Composable
@@ -115,7 +120,8 @@ internal fun ColumnScope.ChannelChat(
                 }
             } else if (loadOlder != null) {
                 // What is loaded can all be hidden.
-                LoadOlderButton(loadOlder)
+                if (searching) SearchOlderButton(loadOlder)
+                else OlderMessagesRow(rememberOlderMessages(channel.id, loadOlder) { true })
             } else if (channel.canBrowse && status == null) {
                 Text(if (query.isBlank()) "No messages yet" else "No matches", color = c.onSurfaceVariant)
             }
@@ -145,6 +151,7 @@ internal fun ColumnScope.ChannelChat(
             actions.wentTo()
         }
         val today = rememberToday()
+        val older = rememberOlderMessages(channel.id, loadOlder.takeUnless { searching }) { list.wantsOlder(actions.channel?.messageAfterGap) }
         LazyColumn(Modifier.weight(1f).fillMaxWidth(), state = list, reverseLayout = true,
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.Top) {
@@ -155,7 +162,7 @@ internal fun ColumnScope.ChannelChat(
                 val grouped = query.isBlank() && !newDay && previous?.authorId == message.authorId &&
                     previous.role == message.role && message.timestamp - previous.timestamp in 0L..300_000L
                 Column {
-                    if (loadOlder != null && message.id == actions.channel?.messageAfterGap) LoadOlderButton(loadOlder)
+                    if (loadOlder != null && !searching && message.id == actions.channel?.messageAfterGap) OlderMessagesRow(older)
                     if (newDay && day != null) DayHeader(dayLabel(day, today), Modifier.padding(top = 12.dp))
                     val found = message.foundIn
                     MessageRow(
@@ -171,7 +178,7 @@ internal fun ColumnScope.ChannelChat(
                     )
                 }
             }
-            if (loadOlder != null) item { LoadOlderButton(loadOlder) }
+            if (loadOlder != null) item { if (searching) SearchOlderButton(loadOlder) else OlderMessagesRow(older) }
         }
     }
     if (voice != null) VoiceBar(voice, actions)
@@ -183,6 +190,9 @@ internal fun ColumnScope.ChannelChat(
             placeholder = "Message #${channel.name}", draftKey = channel.id, textOnly = true, draftState = draft,
             sendEnabled = !sending, onSendMessageConfirmed = actions.send,
         )
+    } else if (channel.canReadHosted && channel.readOnly && !searching) {
+        Text("You can’t post in this channel", Modifier.fillMaxWidth().padding(16.dp), style = type.bodyMedium,
+            color = c.onSurfaceVariant, textAlign = TextAlign.Center)
     }
 }
 
@@ -199,8 +209,9 @@ internal fun postsAfter(messages: List<SpaceMessage>, followed: String): List<Sp
 }
 
 @Composable
-private fun LoadOlderButton(load: () -> Unit) {
-    TextButton(load, Modifier.fillMaxWidth().heightIn(min = 48.dp)) { Text("Load older messages") }
+private fun SearchOlderButton(load: suspend () -> Boolean) {
+    val scope = rememberCoroutineScope()
+    TextButton({ scope.launch { load() } }, Modifier.fillMaxWidth().heightIn(min = 48.dp)) { Text("Search older messages") }
 }
 
 @Composable

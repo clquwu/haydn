@@ -19,37 +19,48 @@ export async function fill(target: Locator, value: string) {
   await target.fill(value);
 }
 
-/** Fills the first setup screen. Pass `invite` when the phone already opened an invite link. */
-export async function createAccount(phone: Phone, name: string, invite?: { hello: string }, relays = RELAY) {
-  // Top to bottom: a tap that misses types into whichever field still has focus.
-  await fill(field(phone, 0), name);
-  if (invite) {
-    // On a small or slow screen the keyboard still covers it.
-    await phone.screen.keyboard.hide();
-    await fill(field(phone, 3), invite.hello);
-  }
-  await phone.screen.keyboard.hide();
-  // Until the section has opened, the last field is a different one. A tap right after scrolling can get lost.
+/** On the first setup screen: another server than the usual one. */
+export async function useServers(phone: Phone, relays: string) {
+  const open = text(phone, 'Server addresses (comma-separated)');
+  // A tap while the screen still moves can get lost.
   await expect.poll(async () => {
-    const opened = () => text(phone, 'Server addresses (comma-separated)').count();
-    if (await opened()) return 1;
-    // On a slow phone the keyboard can come only after it was hidden, and then it covers the section.
-    await phone.screen.keyboard.hide();
-    if (await opened()) return 1;
-    await tapAfterScroll(phone, 'Advanced network settings');
-    for (let i = 0; i < 6 && !(await opened()); i++) await new Promise((next) => setTimeout(next, 500));
-    return opened();
-  }, { timeout: 30_000 }).toBe(1);
-  await phone.screen.getByRole('textfield').last().scrollIntoViewIfNeeded();
+    if (!(await open.isVisible())) await phone.screen.getByLabel('Network settings').tap({ timeout: 2_000 }).catch(() => {});
+    await new Promise((next) => setTimeout(next, 700));
+    return open.isVisible();
+  }, { timeout: 30_000 }).toBe(true);
   await fill(phone.screen.getByRole('textfield').last(), relays);
   await phone.screen.keyboard.hide();
-  await text(phone, invite ? 'Continue & send hello' : 'Continue').tap();
-  await expect(phone.screen.getByLabel('New chat')).toBeVisible();
+  await expect.poll(async () => {
+    await text(phone, 'Done').tap({ timeout: 2_000 }).catch(() => {});
+    await new Promise((next) => setTimeout(next, 700));
+    return open.isVisible();
+  }, { timeout: 30_000 }).toBe(false);
 }
 
-async function tapAfterScroll(phone: Phone, label: string) {
-  await text(phone, label).scrollIntoViewIfNeeded();
-  await text(phone, label).tap();
+/** Goes from one setup screen to the next one, which has [title]. */
+export async function setupStep(phone: Phone, button: string, title: string | RegExp) {
+  await expect.poll(async () => {
+    if (await text(phone, title).isVisible()) return true;
+    await phone.screen.keyboard.hide();
+    await text(phone, button).tap({ timeout: 2_000 }).catch(() => {});
+    await new Promise((next) => setTimeout(next, 700));
+    return text(phone, title).isVisible();
+  }, { timeout: 45_000 }).toBe(true);
+}
+
+/** Goes through the setup from its first screen. Pass `invite` when the phone already opened an invite link. */
+export async function createAccount(phone: Phone, name: string, invite?: { hello: string }, relays = RELAY) {
+  await useServers(phone, relays);
+  await setupStep(phone, 'Create account', 'What’s your name?');
+  await fill(field(phone, 0), name);
+  await setupStep(phone, 'Continue', 'Choose a username');
+  await setupStep(phone, 'Skip', invite ? /^(Say hello to|Got an invite)/ : 'Got an invite?');
+  if (invite) {
+    await fill(phone.screen.getByRole('textfield').last(), invite.hello);
+    await phone.screen.keyboard.hide();
+  }
+  await text(phone, invite ? 'Finish & send hello' : 'Finish').tap();
+  await expect(phone.screen.getByLabel('New chat')).toBeVisible();
 }
 
 /** Reads the invite that a phone shows. Haydn blocks screenshots there, so copy the link and paste it in the next tab. */
@@ -127,7 +138,8 @@ export async function arrivesBelow(phone: Phone, what: Locator, before: string, 
 /** Long-presses a message until its bar opens. A press misses while a new message is still sliding in. */
 export async function openActions(phone: Phone, message: string) {
   await expect.poll(async () => {
-    const bar = phone.screen.getByLabel('Reply to message');
+    // Where somebody can only react, there is no button to reply.
+    const bar = text(phone, '🙏');
     if (!(await bar.isVisible())) await text(phone, message).last().longPress();
     return bar.isVisible();
   }, { timeout: 15_000 }).toBe(true);
@@ -195,7 +207,7 @@ export const servers = (...command: string[]) =>
 
 /** Gives up after a minute: while it waits for an emulator that is gone, not even the time limit of the test counts. */
 export const adb = (phone: Phone, ...args: string[]) =>
-  execFileSync('adb', ['-s', serial(phone), ...args], { encoding: 'utf8', timeout: 60_000 });
+  execFileSync('adb', ['-s', serial(phone), ...args], { encoding: 'utf8', timeout: 60_000, maxBuffer: 64 * 1024 * 1024 });
 
 /** Puts a file from tests/fixtures on a phone, where the photo and file pickers can find it. */
 export const pushFixture = (phone: Phone, name: string, target: string) => pushFile(phone, join(__dirname, '../fixtures', name), target);
@@ -223,11 +235,11 @@ export async function openFiles(phone: Phone) {
 /** Taps the newest photo in the picker. Without a photo picker, Android shows its files, with their names. */
 export async function tapNewestPhoto(phone: Phone) {
   await showRecent(phone);
-  await text(phone, /^(Photo taken on|haydn-.*\.(png|jpg|heic)$)/).first().tap();
+  await text(phone, /^((Photo|GIF|Animated).* taken on|[\w-]+\.(png|jpg|heic|gif)($|,))/i).first().tap();
 }
 
 /** The files of an older Android open where they were left. */
-export async function showRecent(phone: Phone) {
+async function showRecent(phone: Phone) {
   if (Number(adb(phone, 'shell', 'getprop ro.build.version.sdk')) >= 30) return;
   await phone.screen.getByLabel('Show roots').tap();
   await text(phone, 'Recent').last().tap();
@@ -258,8 +270,8 @@ export async function lockedCallButton(phone: Phone, name: RegExp) {
   if (!(await button.isVisible())) {
     const arrow = phone.screen.getByLabel('Expand').first();
     await expect(arrow).toBeVisible();
-    // Android 9 always folds them, and there the lock screen wants two quick taps.
-    if (Number(adb(phone, 'shell', 'getprop ro.build.version.sdk')) < 29) await arrow.doubleTap();
+    // Android 9 and 10 always fold them, and there the lock screen wants two quick taps.
+    if (Number(adb(phone, 'shell', 'getprop ro.build.version.sdk')) < 30) await arrow.doubleTap();
     else await arrow.tap();
   }
   await button.tap();

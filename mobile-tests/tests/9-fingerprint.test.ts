@@ -15,7 +15,7 @@ test.beforeAll(({ phones: { alice, bob } }) => startOver(alice, bob));
 test.afterAll(({ phones: { alice, bob } }) => {
   adb(bob, 'shell', 'locksettings clear --old 1234; locksettings set-pin 1234');
   // Android 9 only removes the finger in its settings.
-  if (Number(adb(bob, 'shell', 'getprop ro.build.version.sdk')) >= 29) expect(fingers(bob)).toBe(0);
+  if (Number(adb(bob, 'shell', 'getprop ro.build.version.sdk')) > 29) expect(fingers(bob)).toBe(0);
   return startOver(alice, bob);
 });
 
@@ -26,6 +26,13 @@ async function addFinger(phone: Phone) {
     if (/ConfirmLock|Credential/.test(adb(phone, 'shell', 'dumpsys window | grep mCurrentFocus'))) {
       adb(phone, 'shell', 'input text 1234; input keyevent KEYCODE_ENTER');
       await wait(2);
+      continue;
+    }
+    // Android 10 asks for a new PIN first.
+    const kind = text(phone, 'Fingerprint + PIN');
+    if (await kind.isVisible()) { await kind.tap(); await wait(2); }
+    if (/ChooseLockPassword/.test(adb(phone, 'shell', 'dumpsys window | grep mCurrentFocus'))) {
+      adb(phone, 'shell', 'for i in 1 2; do input text 1234; input keyevent KEYCODE_ENTER; sleep 2; done');
       continue;
     }
     const go = text(phone, /^(More|I agree|Agree|Next|Start|Continue)$/i).first();

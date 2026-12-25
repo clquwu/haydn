@@ -47,7 +47,7 @@ object HaydnFixtureMapper {
     fun thread(chat: BetaConversation?): Thread {
         val (hidden, visible) = chat?.messages.orEmpty().partition { it.hiddenLocally }
         return Thread(
-            messages = mapMessagesWithRuns(visible, hidden.map { it.eventIdHex }.toSet()),
+            messages = mapMessagesWithRuns(visible, hidden.map { it.eventIdHex }.toSet(), chat),
             messageAfterGap = visible.firstAfterGap(chat?.olderUpToMs) { it.createdAtMs }?.eventIdHex,
             // Chats from before the app kept it only have the message.
             hasPreEnrollmentPlaintextIntro = chat?.firstHelloWasReadable == true || visible.any { it.isPreEnrollmentPlaintextIntro },
@@ -86,7 +86,7 @@ object HaydnFixtureMapper {
             meName = meName,
             meHandle = state.usernameStatus(),
             meInitials = meInitials,
-            syncStatus = if (state.relayConnected) "Connected" else "Offline",
+            syncStatus = if (state.relayConnected) null else "Offline",
             contactRequestsCount = state.pendingRequests.size + state.pendingHandleRequests.size,
             wordsSaved = state.wordsSaved,
             conversations = chats,
@@ -152,7 +152,7 @@ object HaydnFixtureMapper {
             previewSender = if (isReadOnlyArchive || last?.isNotice == true) null else if (last?.fromMe == true) "You" else if (isGroup) last?.senderName else null,
             timeLabel = last?.let { clockTimeOf(it.createdAtMs) }.orEmpty(),
             unreadCount = unreadCount,
-            tailState = last?.takeUnless { isReadOnlyArchive || it.isNotice }?.toDeliveryState(),
+            tailState = last?.takeUnless { isReadOnlyArchive || it.isNotice }?.toDeliveryState(this),
             hasKeyChangeWarning = trustStatus == BetaTrustStatus.KEY_CHANGED,
         )
     }
@@ -165,8 +165,12 @@ object HaydnFixtureMapper {
         )
     }
 
-    internal fun BetaMessage.toDeliveryState(): DeliveryState? = when (delivery) {
+    private val sent = setOf(BetaDeliveryStatus.SENT_TO_RELAY, BetaDeliveryStatus.DELIVERED_TO_DEVICE)
+
+    /** [chat] knows up to where the other person has read. */
+    internal fun BetaMessage.toDeliveryState(chat: BetaConversation? = null): DeliveryState? = when (delivery) {
         null -> null
+        in sent if chat != null && createdAtMs <= chat.readByPeerUpToMs -> DeliveryState.Read(clockTimeOf(chat.readByPeerAtMs))
         BetaDeliveryStatus.QUEUED_OFFLINE -> DeliveryState.WaitingForConnection
         BetaDeliveryStatus.SENDING -> DeliveryState.Sending
         BetaDeliveryStatus.SENT_TO_RELAY -> DeliveryState.Sent
@@ -179,7 +183,7 @@ object HaydnFixtureMapper {
     private fun BetaMessage.isBySameAs(other: BetaMessage) =
         fromMe == other.fromMe && senderName == other.senderName && senderAccount == other.senderAccount
 
-    private fun mapMessagesWithRuns(messages: List<BetaMessage>, hiddenIds: Set<String>): List<ChatMessage> {
+    private fun mapMessagesWithRuns(messages: List<BetaMessage>, hiddenIds: Set<String>, chat: BetaConversation?): List<ChatMessage> {
         val zone = ZoneId.systemDefault()
         val days = messages.map { dayOf(it.createdAtMs, zone) }
         return messages.mapIndexed { idx, msg ->
@@ -219,7 +223,7 @@ object HaydnFixtureMapper {
                 replyPreview = msg.replyPreviewText?.takeIf { it.isNotBlank() && msg.replyToEventIdHex !in hiddenIds },
                 file = file,
                 timeLabel = clockTimeOf(msg.createdAtMs),
-                delivery = msg.toDeliveryState(),
+                delivery = msg.toDeliveryState(chat),
                 isFirstInRun = isFirst,
                 isLastInRun = isLast,
                 reactions = msg.reactions.values.groupingBy { it }.eachCount().toList(),

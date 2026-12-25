@@ -5,6 +5,8 @@ import androidx.compose.foundation.text.input.clearText
 import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import chat.haydn.shared.AppUpdateState
 import chat.haydn.shared.BetaConversation
+import chat.haydn.shared.BetaDeliveryStatus
+import chat.haydn.shared.BetaMessage
 import chat.haydn.shared.CompanionLinkRequest
 import chat.haydn.shared.DeviceLinkSession
 import chat.haydn.shared.HaydnAppState
@@ -12,6 +14,7 @@ import chat.haydn.shared.LinkedDeviceInfo
 import chat.haydn.shared.HandlePolicy
 import chat.haydn.shared.RelayAttestationStatus
 import chat.haydn.shared.VoiceDraftState
+import chat.haydn.ui.model.DeliveryState
 import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.FilterInputStream
@@ -319,5 +322,24 @@ class DeviceAndNetworkTest {
         assertEquals(1, said.size)
         assertTrue(runCatching { saveOrSay(said::add) { throw kotlinx.coroutines.CancellationException() } }.isFailure)
         assertEquals(1, said.size)
+    }
+
+    @Test
+    fun whatWasReadShowsThatAndWhatCameAfterDoesNot() {
+        val mine = BetaMessage("a", fromMe = true, senderName = null, text = "Hi", createdAtMs = 10, timeLabel = "", delivery = BetaDeliveryStatus.SENT_TO_RELAY)
+        val chat = BetaConversation("c", "c", "Ada", "ada", messages = listOf(mine, mine.copy(eventIdHex = "b", createdAtMs = 20)), readByPeerUpToMs = 10, readByPeerAtMs = 15)
+        fun shown(chat: BetaConversation) = HaydnFixtureMapper.thread(chat).messages.map { it.delivery }
+        assertTrue(shown(chat).first() is DeliveryState.Read)
+        assertEquals(DeliveryState.Sent, shown(chat).last())
+        assertEquals(listOf<DeliveryState?>(DeliveryState.Sent, DeliveryState.Sent), shown(chat.copy(readByPeerUpToMs = 0)))
+    }
+
+    @Test
+    fun everyStepOfTheSetupLeadsBackToTheFirst() {
+        for (step in SetupStep.entries) {
+            val way = generateSequence(step) { it.before }.toList()
+            assertEquals(SetupStep.Welcome, way.last())
+            assertEquals(way.size, way.toSet().size)
+        }
     }
 }

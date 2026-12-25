@@ -1,5 +1,6 @@
 import { APP, expect, test, type Phone } from './support/phones';
 import { adb, allow, enterPin, field, fill, openTab, send, text } from './support/haydn';
+import { restoreFrom } from './support/restore';
 
 // Needs the chat from 1-chat.test.ts and the Space from 4-groups-spaces.test.ts.
 // Runs last: it replaces Alice’s phone, which archives her old chats.
@@ -63,20 +64,7 @@ test('a request sent while the phone is lost survives a restore from 24 words', 
   await text(bob, `Send request to @${username}`).tap();
   await expect(bob.screen.getByLabel('New chat')).toBeVisible();
 
-  await alice.launchApp(APP);
-  await fill(field(alice, 0), 'Alice');
-  await alice.screen.keyboard.hide();
-  await text(alice, 'Restore with 24 words or a backup file').tap();
-  await fill(field(alice, 1), words);
-  await alice.screen.keyboard.hide();
-  await text(alice, 'Advanced network settings').scrollIntoViewIfNeeded();
-  await text(alice, 'Advanced network settings').tap();
-  await alice.screen.getByRole('textfield').last().scrollIntoViewIfNeeded();
-  await fill(alice.screen.getByRole('textfield').last(), RELAY);
-  await alice.screen.keyboard.hide();
-  await text(alice, 'Restore Haydn account').scrollIntoViewIfNeeded();
-  await text(alice, 'Restore Haydn account').tap();
-  await enterPin(alice, () => alice.screen.getByLabel('New chat').isVisible());
+  await restoreFrom(alice, 'Alice', words, RELAY);
 
   // Old chats come back as history only. Haydn never recreates a chat silently.
   await expect(text(alice, /Archived · Read only/).first()).toBeVisible();

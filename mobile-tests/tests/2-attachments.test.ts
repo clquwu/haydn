@@ -1,8 +1,12 @@
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { expect, test, type Phone } from './support/phones';
-import { adb, openActions, openChat, openFiles, pushFixture, send, tapNewestPhoto, text } from './support/haydn';
+import { adb, arrivesBelow, openActions, openChat, openFiles, openTab, pushFile, pushFixture, send, tapNewestPhoto, text } from './support/haydn';
 
 // A new name each time, because the file picker puts new files first.
-const notes = `haydn-notes-${Date.now().toString(36).slice(-4)}.txt`;
+const tag = Date.now().toString(36).slice(-4);
+const notes = `haydn-notes-${tag}.txt`;
 
 // Needs the chat between Alice and Bob from 1-chat.test.ts.
 test.beforeEach(async ({ phones: { alice, bob } }) => {
@@ -42,8 +46,7 @@ test('a photo and a file can be sent and saved', async ({ phones: { alice, bob }
   await alice.screen.getByLabel('Attach photo or file').tap();
   await text(alice, 'Photo').tap();
   await tapNewestPhoto(alice);
-  await expect(text(alice, 'Send photo?')).toBeVisible();
-  await text(alice, 'Send').tap();
+  // It doesn't say where it was taken, so nothing is asked.
   await expect(bob.screen.getByLabel('Photo', { exact: true }).last()).toBeVisible();
 
   await alice.screen.getByLabel('Attach photo or file').tap();
@@ -71,8 +74,6 @@ for (const from of ['camera.jpg', 'camera.heic']) {
     await alice.screen.getByLabel('Attach photo or file').tap();
     await text(alice, 'Photo').tap();
     await tapNewestPhoto(alice);
-    await expect(text(alice, 'Send photo?')).toBeVisible();
-    await text(alice, 'Send').tap();
     await expect.poll(async () => {
       const [photo, before] = [await photos.first().boundingBox(), await text(bob, `Now ${from}`).last().boundingBox()];
       return Boolean(photo && before && photo.y > before.y);
@@ -102,6 +103,42 @@ for (const from of ['camera.jpg', 'camera.heic']) {
   });
 }
 
+test('a photo that says where it was taken is asked about, until that is turned off', async ({ phones: { alice, bob } }) => {
+  test.setTimeout(240_000);
+  const folder = mkdtempSync(join(tmpdir(), 'haydn-'));
+  const photos = bob.screen.getByLabel('Photo', { exact: true });
+  const asked = text(alice, 'Send without its location?');
+  /** From the files, because the photo picker already hands photos over without their place. */
+  const pick = async (n: number) => {
+    const name = `place${n}-${tag}.jpg`;
+    writeFileSync(join(folder, name), withPlace(readFileSync(join(__dirname, 'fixtures/camera.jpg'))));
+    pushFile(alice, join(folder, name), `/sdcard/Download/${name}`);
+    await send(alice, `Place ${n} ${tag}`);
+    await expect(text(bob, `Place ${n} ${tag}`)).toBeVisible();
+    await alice.screen.keyboard.hide();
+    await alice.screen.getByLabel('Attach photo or file').tap();
+    await openFiles(alice);
+    await text(alice, name).first().tap();
+  };
+  await pick(1);
+  await expect(asked).toBeVisible();
+  await text(alice, 'Don’t show this again').tap();
+  await text(alice, 'Send').last().tap();
+  await arrivesBelow(bob, photos, `Place 1 ${tag}`);
+  await pick(2);
+  await arrivesBelow(bob, photos, `Place 2 ${tag}`);
+  await openTab(alice, 'You');
+  const again = text(alice, 'Ask again before sending files');
+  for (let i = 0; i < 5 && !(await again.isVisible()); i++) await alice.screen.swipe('up');
+  await again.tap();
+  await expect(again).not.toBeVisible();
+  adb(alice, 'shell', 'input keyevent KEYCODE_BACK');
+  await openChat(alice, 'Bob');
+  await pick(3);
+  await expect(asked).toBeVisible();
+  await text(alice, 'Cancel').tap();
+});
+
 test('a voice note can be recorded, played and sped up', async ({ phones: { alice, bob } }) => {
   await alice.screen.getByLabel('Record a voice note').tap();
   // Reading the screen of an older phone takes so long that a short one would be over.
@@ -118,3 +155,22 @@ test('a voice note can be recorded, played and sped up', async ({ phones: { alic
 });
 
 const savedText = (phone: Phone) => adb(phone, 'shell', `cat /sdcard/Download/${notes} 2>/dev/null || true`);
+
+/** The photo with 48.85° N, 2.35° E in its hidden details. */
+function withPlace(photo: Buffer): Buffer {
+  const tiff = Buffer.alloc(140);
+  tiff.write('II*\0', 0, 'latin1');
+  tiff.writeUInt32LE(8, 4);
+  const entry = (at: number, tag: number, type: number, count: number, value: number) => {
+    tiff.writeUInt16LE(tag, at); tiff.writeUInt16LE(type, at + 2); tiff.writeUInt32LE(count, at + 4); tiff.writeUInt32LE(value, at + 8);
+  };
+  tiff.writeUInt16LE(1, 8);
+  entry(10, 0x8825, 4, 1, 26);
+  tiff.writeUInt16LE(4, 26);
+  entry(28, 1, 2, 2, 0x4e); entry(40, 2, 5, 3, 80); entry(52, 3, 2, 2, 0x45); entry(64, 4, 5, 3, 104);
+  [48, 1, 51, 1, 0, 1, 2, 1, 21, 1, 0, 1].forEach((n, i) => tiff.writeUInt32LE(n, 80 + i * 4));
+  const exif = Buffer.concat([Buffer.from('Exif\0\0', 'latin1'), tiff]);
+  const head = Buffer.from([0xff, 0xe1, 0, 0]);
+  head.writeUInt16BE(exif.length + 2, 2);
+  return Buffer.concat([photo.subarray(0, 2), head, exif, photo.subarray(2)]);
+}

@@ -175,7 +175,8 @@ data class HaydnFixture(
     val meName: String,
     val meHandle: String,
     val meInitials: String,
-    val syncStatus: String,
+    /** Null while everything works. */
+    val syncStatus: String?,
     val contactRequestsCount: Int,
     val wordsSaved: Boolean,
     val conversations: List<ConversationItem>,

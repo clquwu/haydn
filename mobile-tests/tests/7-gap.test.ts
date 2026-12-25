@@ -3,6 +3,7 @@ import { adb, openChat, openTab, send, text } from './support/haydn';
 
 // Needs the chat from 1-chat.test.ts. Two pieces of older messages are stored from 1,000 messages on. Takes about 15 minutes.
 const MANY = 1_004;
+const FAILED = 'Couldn’t load older messages. Try again';
 const tag = Date.now().toString(36).slice(-4);
 const wait = (seconds: number) => new Promise((done) => setTimeout(done, seconds * 1_000));
 const shell = (phone: Phone, command: string) => adb(phone, 'shell', `run-as ${APP} sh -c "${command}"`).trim();
@@ -29,12 +30,9 @@ test('older messages that could not be read for a while fill the gap later', asy
     await bob.launchApp(APP);
     await openTab(bob, 'Chats');
     await openChat(bob, 'Alice');
-    const older = text(bob, 'Load older messages').first();
+    // The rest loads by itself, up to what can't be read.
+    const older = text(bob, FAILED).first();
     for (let i = 0; i < 150 && !(await older.isVisible()); i++) await bob.screen.swipe('down');
-    await expect(older).toBeVisible();
-    await older.tap();
-    await wait(3);
-    // The button is still there, now between what is far apart.
     await expect(older).toBeVisible();
     const around = await lines(bob);
     await bob.screen.swipe('down');
@@ -48,7 +46,7 @@ test('older messages that could not be read for a while fill the gap later', asy
   }
   // The one at the gap, coming from below.
   for (let i = 0; i < 3; i++) await bob.screen.swipe('up');
-  const button = text(bob, 'Load older messages').last();
+  const button = text(bob, FAILED).last();
   for (let i = 0; i < 10 && !(await button.isVisible()); i++) await bob.screen.swipe('down');
   await button.tap();
   await wait(3);

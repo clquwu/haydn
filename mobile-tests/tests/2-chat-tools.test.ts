@@ -90,7 +90,6 @@ test('messages and a photo get through a very slow network', async ({ phones: { 
   await alice.screen.getByLabel('Attach photo or file').tap();
   await text(alice, 'Photo').tap();
   await tapNewestPhoto(alice);
-  await text(alice, 'Send').tap();
   await expect(photos).toHaveCount(before + 1, { timeout: 120_000 });
   setNetwork(alice, 'full', 'none');
 });

@@ -1,5 +1,5 @@
 import { expect, test, type Phone } from './support/phones';
-import { adb, arrivesBelow, openChat, openFiles, openTab, pushFixture, send, showRecent, text } from './support/haydn';
+import { adb, arrivesBelow, openChat, openFiles, openTab, pushFixture, send, tapNewestPhoto, text } from './support/haydn';
 
 // Needs the chat between Alice and Bob from 1-chat.test.ts, and `turnserver` (brew install coturn).
 const tag = Date.now().toString(36).slice(-4);
@@ -50,10 +50,7 @@ test('a GIF from the phone is sent once while the phone is turned', async ({ pho
   await alice.screen.keyboard.hide();
   await alice.screen.getByLabel('Attach photo or file').tap();
   await text(alice, 'Photo').tap();
-  await showRecent(alice);
-  await text(alice, /^((Photo|GIF|Animated).* taken on|turning-)/i).first().tap();
-  await expect(text(alice, 'Send GIF?')).toBeVisible();
-  await text(alice, 'Send').last().tap();
+  await tapNewestPhoto(alice);
   await turn(alice, true);
   await turn(alice, false);
   await arrivesBelow(bob, bob.screen.getByLabel('Animated GIF', { exact: true }), `Before the GIF ${tag}`);

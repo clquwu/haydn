@@ -28,7 +28,7 @@ test('a username changed while a server is down is the same on both later', asyn
   await alice.screen.getByLabel('New chat').tap();
   await text(alice, 'Create one-time invite').tap();
   await bob.openUrl(await inviteLink(alice));
-  await expect(text(bob, 'Continue & send hello')).toBeVisible();
+  await expect(text(bob, /^(Chat with |You’re invited)/)).toBeVisible();
   await createAccount(bob, 'Bob', { hello: 'Hi Alice' }, both);
   await text(alice, 'Requests (1)').tap();
   await text(alice, 'Accept').tap();
@@ -63,7 +63,7 @@ test('a restore that is cut off while a server is down can be started again', as
   await restoreFrom(bob, 'Bob', words, both, true);
   await bob.launchApp(APP);
   const chats = bob.screen.getByLabel('New chat');
-  const form = text(bob, 'Restore with 24 words or a backup file');
+  const form = text(bob, 'I already have an account');
   await expect(chats.or(form).first()).toBeVisible({ timeout: 60_000 });
   if (!(await chats.isVisible())) await restoreFrom(bob, 'Bob', words, both);
   await expect(text(bob, 'Alice').first()).toBeVisible({ timeout: 60_000 });

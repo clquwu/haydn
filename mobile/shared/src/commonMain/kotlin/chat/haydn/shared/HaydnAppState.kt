@@ -3,6 +3,7 @@ package chat.haydn.shared
 import kotlinx.serialization.EncodeDefault
 import kotlinx.serialization.EncodeDefault.Mode.NEVER
 import kotlinx.serialization.ExperimentalSerializationApi
+import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
 const val WAITING_FOR_USERNAME = "Waiting for username to be set"
@@ -74,7 +75,12 @@ data class HaydnAppState(
     val chatsNotInBackup: Int = 0,
     /** The same for Spaces. */
     val spacesNotInBackup: Int = 0,
-    val readReceiptsEnabled: Boolean = false,
+    /** Until December 2026 this was saved as off, without a way to turn it on. Its new name leaves that behind. */
+    @SerialName("readReceipts") val readReceiptsEnabled: Boolean = true,
+    /** Says so before it sends a photo whose place it took out. */
+    val tellAboutPhotoPlaces: Boolean = true,
+    /** Asks before it sends a file, which can say where it was made. */
+    val askBeforeFiles: Boolean = true,
     val appLockEnabled: Boolean = false,
     val passkeyEnabled: Boolean = false,
     val passkeyLabel: String = "",
@@ -172,6 +178,14 @@ data class HaydnAppState(
             },
         ),
         PrivacyObserverRow(
+            observer = "When you read a message",
+            visibility = if (readReceiptsEnabled) {
+                "In chats with one person, they see when you’ve read their messages and you see when they’ve read yours. Read receipts are encrypted, but the servers see that your phone sent something and may guess what it was."
+            } else {
+                "Off. Others can’t see when you’ve read a message, and you can’t see when they have."
+            },
+        ),
+        PrivacyObserverRow(
             observer = "Finding you by username",
             visibility = buildList {
                 if (pendingHandlePublishOrigins.isNotEmpty()) {
@@ -245,6 +259,11 @@ data class BetaConversation(
     val groupOnly: Boolean = false,
     /** The other person also uses this server for the chat. Contacting it shows it this phone, so the user decides. */
     val offeredServer: String = "",
+    /** The newest message from the other person that they were told is read. */
+    val toldReadUpTo: String = "",
+    /** My messages up to this time (by this phone's clock) were read, as the other person said at [readByPeerAtMs]. */
+    val readByPeerUpToMs: Long = 0L,
+    val readByPeerAtMs: Long = 0L,
     /** The username service could read the first hello. Kept here because older messages aren't always loaded. */
     val firstHelloWasReadable: Boolean = false,
 )

@@ -368,4 +368,28 @@ class HaydnComprehensiveUnitTest {
         val userRow = liveRows.first { it.observer == "Finding you by username" }
         assertTrue(userRow.visibility.contains("@alex", ignoreCase = true))
     }
+
+    @Test
+    fun aPhotoOnlyCountsAsHavingAPlaceWhenItSaysOne() {
+        /** EXIF data with a list of three fractions each for latitude and longitude, whose first number is [degrees]. */
+        fun exif(degrees: Int, big: Boolean, tag: Int = 0x8825): ByteArray {
+            val out = ArrayList<Byte>()
+            fun number(value: Int, length: Int) = (0 until length).map { (value ushr 8 * if (big) length - 1 - it else it).toByte() }.forEach(out::add)
+            fun entry(tag: Int, type: Int, count: Int, value: Int) { number(tag, 2); number(type, 2); number(count, 4); number(value, 4) }
+            (if (big) "MM\u0000*" else "II*\u0000").forEach { out += it.code.toByte() }
+            number(8, 4); number(1, 2); entry(tag, 4, 1, 26); number(0, 4)
+            number(2, 2); entry(2, 5, 3, 56); entry(4, 5, 3, 80); number(0, 4)
+            repeat(2) { number(degrees, 4); number(1, 4); repeat(2) { number(0, 4); number(1, 4) } }
+            return out.toByteArray()
+        }
+        val jpeg = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xE1.toByte(), 0, 0) + "Exif\u0000\u0000".encodeToByteArray()
+        for (big in listOf(true, false)) {
+            assertTrue(ExifStripper.hasPlace(jpeg + exif(48, big)))
+            assertFalse(ExifStripper.hasPlace(jpeg + exif(0, big)), "Android's photo picker leaves zeros")
+            assertFalse(ExifStripper.hasPlace(jpeg + exif(48, big, tag = 0x010F)), "the maker of the camera")
+            for (cut in 0 until 100) ExifStripper.hasPlace(jpeg + exif(48, big).copyOf(cut))
+        }
+        assertTrue(ExifStripper.hasPlace("<x exif:GPSLatitude=\"48,51N\"/>".encodeToByteArray()))
+        assertFalse(ExifStripper.hasPlace(ByteArray(0)))
+    }
 }

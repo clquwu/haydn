@@ -8,7 +8,11 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import chat.haydn.shared.*
 
@@ -54,8 +58,26 @@ internal fun SpaceMembers(
                 enabled = !action.busy) { Text("More members") }
         }
     }
-    // The hub omits banned accounts from its member pages.
-    if (access.members) {
+    val banned = roster.firstPage?.getOrNull()?.banned
+    if (access.members && !banned.isNullOrEmpty()) {
+        Text("Banned", Modifier.semantics { heading() }, style = MaterialTheme.typography.titleSmall)
+        banned.forEach { member ->
+            key(member.accountIdHex) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(member.displayName, Modifier.weight(1f))
+                    TextButton({
+                        action.run("Removing ban…", "Could not remove the ban.") {
+                            controller.unbanSpaceMember(space.id, member.accountIdHex).getOrThrow()
+                            "Ban removed."
+                        }
+                    }, Modifier.heightIn(min = 48.dp).semantics { contentDescription = "Unban ${member.displayName}" },
+                        enabled = !action.busy) { Text("Unban") }
+                }
+            }
+        }
+    }
+    // An older hub doesn't say who is banned.
+    if (access.members && page != null && banned == null) {
         val account = bannedAccount.text.toString().trim().lowercase()
         SheetTextField(bannedAccount, "Banned account ID", singleLine = true, enabled = !action.busy)
         OutlinedButton({

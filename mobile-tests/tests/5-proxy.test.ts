@@ -81,7 +81,6 @@ test('messages and files go through a proxy, and nothing goes around it', async 
     await alice.screen.getByLabel('Attach photo or file').tap();
     await text(alice, 'Photo').tap();
     await text(alice, /^(Photo|GIF|Animated).* taken on/i).first().tap();
-    await text(alice, 'Send').last().tap();
     await arrivesBelow(bob, bob.screen.getByLabel('Photo', { exact: true }), `Back by proxy ${tag}`, 60_000);
 
     // The proxy stops: nothing gets out, until it is back.

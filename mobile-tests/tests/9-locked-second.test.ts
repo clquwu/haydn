@@ -22,7 +22,7 @@ test('a locked phone hears about a message while one of the two servers is down'
   await alice.screen.getByLabel('New chat').tap();
   await text(alice, 'Create one-time invite').tap();
   await bob.openUrl(await inviteLink(alice));
-  await expect(text(bob, 'Continue & send hello')).toBeVisible();
+  await expect(text(bob, /^(Chat with |You’re invited)/)).toBeVisible();
   await createAccount(bob, 'Bob', { hello: 'Hi Alice' }, both);
   await text(alice, 'Requests (1)').tap();
   await text(alice, 'Accept').tap();

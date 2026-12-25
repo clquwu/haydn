@@ -52,6 +52,41 @@ object ExifStripper {
         "mif1", "msf1", "avif", "avis",
     )
 
+    /**
+     * Whether the photo says where it was taken. Android itself empties that in photos from its photo picker. Looks everywhere
+     * in the file: a wrong yes only shows a notice.
+     */
+    fun hasPlace(bytes: ByteArray): Boolean {
+        fun has(text: String, at: Int) = at + text.length <= bytes.size && text.indices.all { bytes[at + it].toInt() == text[it].code }
+        for (at in bytes.indices) when (bytes[at].toInt().toChar()) {
+            'G' -> if (has("GPSLatitude", at)) return true
+            'I' -> if (has("II*\u0000", at) && hasPlaceInExif(bytes, at)) return true
+            'M' -> if (has("MM\u0000*", at) && hasPlaceInExif(bytes, at)) return true
+        }
+        return false
+    }
+
+    private fun hasPlaceInExif(bytes: ByteArray, start: Int): Boolean {
+        val little = bytes[start].toInt() == 'I'.code
+        fun number(at: Long, length: Int): Long {
+            if (at < 0 || at + length > bytes.size - start) return -1
+            var value = 0L
+            for (i in 0 until length) value = (value shl 8) or (bytes[start + at.toInt() + if (little) length - 1 - i else i].toLong() and 0xFF)
+            return value
+        }
+        /** Where the entry with this [tag] is in the directory at [directory], or null. */
+        fun entry(directory: Long, tag: Long): Long? {
+            val count = number(directory, 2)
+            return (0 until count.coerceIn(0, 512)).map { directory + 2 + it * 12 }.firstOrNull { number(it, 2) == tag }
+        }
+        val places = entry(number(4, 4), 0x8825) ?: return false
+        // Three fractions. All zero is what is left when somebody took the place out.
+        return listOf(2L, 4L).any { tag ->
+            val value = entry(number(places + 8, 4), tag)?.let { number(it + 8, 4) } ?: return@any false
+            (0 until 3).any { number(value + it * 8, 4) > 0 }
+        }
+    }
+
     fun stripIfJpeg(bytes: ByteArray): ByteArray = stripImageMetadata(bytes)
 
     fun stripImageMetadata(

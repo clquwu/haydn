@@ -203,13 +203,6 @@ internal data class HubPosition(val hub: String, val seq: Long)
 internal fun hasOlder(vault: BetaConversation?, oldest: HubPosition?, firstOfAll: HubPosition?): Boolean =
     if (vault != null) vault.hasOlderMessages && !vault.isLocked else oldest != null && oldest != firstOfAll
 
-/** Said after looking for older messages. A long part of a vault can hold nothing to show. */
-internal fun olderMessagesNote(added: Int, more: Boolean): String? = when {
-    added > 0 -> null
-    more -> "Nothing to show from that time. There may be more before it."
-    else -> "No older messages."
-}
-
 /** Loads older messages of a vault until there are some to show, which in a search are those that match. */
 internal suspend fun loadOlderUntilShown(
     query: String, vault: () -> BetaConversation?, goOn: () -> Boolean = { true }, load: suspend () -> Result<Int>,

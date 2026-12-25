@@ -238,8 +238,6 @@ class SpacesIntegrationTest {
         val vault = group.copy(hasOlderMessages = true)
         // A page of a vault can add nothing to show, although more follows.
         assertTrue(hasOlder(vault, null, null))
-        assertFalse(olderMessagesNote(0, more = true) == olderMessagesNote(0, more = false))
-        assertNull(olderMessagesNote(3, more = true))
         assertFalse(hasOlder(vault.copy(hasOlderMessages = false), null, null))
         assertFalse(hasOlder(vault.copy(isLocked = true), null, null))
 
@@ -256,7 +254,7 @@ class SpacesIntegrationTest {
             group.copy(messages = messages.toList()).vaultMessages("").firstAfterGap(250) { it.timestamp }?.id
         assertEquals("m900", gap(message(5), message(900), message(901)))
         assertNull(gap(message(5).copy(hiddenLocally = true), message(900)))
-        val actions = ChannelActions({}, { _, _ -> }, loadOlder = {}, replyingTo = null, cancelReply = {}, messageAfterGap = "m900")
+        val actions = ChannelActions({}, { _, _ -> }, loadOlder = { true }, replyingTo = null, cancelReply = {}, messageAfterGap = "m900")
         assertEquals("m900", actions.withBar(null).messageAfterGap)
     }
 

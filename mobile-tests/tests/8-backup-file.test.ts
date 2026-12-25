@@ -1,5 +1,5 @@
 import { APP, expect, test, type Phone } from './support/phones';
-import { adb, allow, enterPin, field, fill, openTab, text } from './support/haydn';
+import { adb, allow, enterPin, field, fill, openTab, setupStep, text, useServers } from './support/haydn';
 
 // Needs the chat from 1-chat.test.ts. Runs after 7-account.test.ts: it replaces Bob's phone.
 const RELAY = process.env.HAYDN_RELAY_URL ?? 'http://10.0.2.2:8787';
@@ -42,9 +42,8 @@ test('an account can be moved with a backup file, and its messages come back', a
   adb(bob, 'shell', 'pm', 'clear', APP);
   allow(bob);
   await bob.launchApp(APP);
-  await fill(field(bob, 0), 'Bob');
-  await bob.screen.keyboard.hide();
-  await text(bob, 'Restore with 24 words or a backup file').tap();
+  await useServers(bob, RELAY);
+  await setupStep(bob, 'I already have an account', 'Welcome back');
   // Typed words stay for a look into another app, but not for whoever finds the phone later.
   const words = 'abandon ability able';
   await scrollTo(bob, /^24 recovery words/);
@@ -80,11 +79,8 @@ test('an account can be moved with a backup file, and its messages come back', a
   await enterPin(bob, () => text(bob, 'Backup unlocked.').isVisible());
   adb(bob, 'shell', `rm ${file}`);
 
-  await (await scrollTo(bob, 'Advanced network settings')).tap();
-  await scrollTo(bob, 'Server addresses (comma-separated)');
-  await bob.screen.getByRole('textfield').last().scrollIntoViewIfNeeded();
-  await fill(bob.screen.getByRole('textfield').last(), RELAY);
-  await bob.screen.keyboard.hide();
+  await setupStep(bob, 'Continue', 'Almost there');
+  await expect.poll(() => field(bob, 0).getText()).toContain('Bob');
   await (await scrollTo(bob, 'Restore Haydn account')).tap();
   await enterPin(bob, () => bob.screen.getByLabel('New chat').isVisible());
   await text(bob, 'Alice').last().tap();

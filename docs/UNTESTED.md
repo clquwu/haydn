@@ -17,7 +17,10 @@ Already covered on two phones: setup, invites, text, reply, reaction, offline se
 - [x] The "Device changed" screen through to a replacement chat
 - [x] Archive a chat, and start a new one with the same person
 - [x] Hide a message on this phone
-- [x] Load older messages in a long chat, and jump to a search result
+- [x] Older messages load by themselves in a long chat, and jumping to a search result
+- [x] Read receipts: “Read” appears once the other person has the message on the screen, and for neither of the two when one turns them off
+- [x] The question before a photo goes out without its location: only when it has one, and not any more after **Don’t show this again**
+- [x] Setting up an account step by step, and going back
 - [x] Change your display name, also for people who already have you
 - [x] Ask somebody on another server by username (`@name@server`)
 - [x] Change a username, and pick one that is taken
@@ -125,6 +128,8 @@ Already covered on two phones: setup, invites, text, reply, reaction, offline se
 - [x] Edit, delete, pin, reply and react
 - [x] Create, rename and delete channels, and slow mode
 - [x] Roles, kick, ban, unban, leave, new invite code
+- [x] What a member without a role, a moderator and somebody with only “Manage channels” can and can’t do, and that permissions that are taken away are gone at once, also in an open sheet
+- [x] Three people: a moderator deletes a post, kicks, bans and moves somebody off the stage, but can do nothing to the owner or with roles
 - [x] Older posts, and transferring a Space to another owner
 - [x] Transferring a Space with two hubs (S)
 - [x] Stage channels: moved on and off the stage by a moderator
@@ -184,6 +189,8 @@ Not in the first version, so none of this holds up the launch.
 - [x] Large text, a small phone and a tablet both ways, set on an emulator
 - [x] A phone that is folded and unfolded (the screen changes on an emulator): unsent text, a video call, a voice note, a Space and an open sheet stay
 - [x] TalkBack on an emulator, only with its swipes and what it says: setup, chats, a group, a call, sheets, message options, a channel and settings. It says who wrote a message and reads new ones out
-- [ ] Older Android versions, a real foldable phone (N)
+- [x] Android 9 (the oldest that Haydn supports) on an emulator: everything that depends on the version, also with Haydn closed and the phone locked
+- [ ] Android 10 to 15 on an emulator, one after the other
+- [ ] A real foldable phone (N)
 - [ ] 64-bit Intel Android (N; only arm64 is built)
 - [ ] iPhone: not started

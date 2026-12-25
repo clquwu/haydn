@@ -1,6 +1,6 @@
 # What Haydn knows about you
 
-**Updated:** 23 December 2026. Written by the people who build Haydn. No lawyer has reviewed it, and no independent expert has checked the app or its encryption yet.
+**Updated:** 25 December 2026. Written by the people who build Haydn. No lawyer has reviewed it, and no independent expert has checked the app or its encryption yet.
 
 ## In short
 
@@ -8,6 +8,7 @@
 - **When you find somebody by username, the servers say whose account it is.** A dishonest server could name its own account and sit between you. To be sure, compare the security code in the chat's info with the one on the other phone when you meet. An invite link that reaches you unchanged doesn't have this weakness.
 - There is no phone number, email address, advertising or tracking in Haydn. The app sends us no statistics and no crash reports.
 - Servers do learn **who chats with whom, and when**. We don't hide that today.
+- **Read receipts are on** until you turn them off. In a chat with one person, you both see when messages are read. They are encrypted, but a server sees that your phone sent something and may guess what it was.
 - **Your IP address and your account can still be linked** as long as the same people run all the servers. Today we run all of Haydn's own servers.
 
 ## What a server stores

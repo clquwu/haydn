@@ -21,7 +21,7 @@ test('two people with two relays can chat', async ({ phones: { alice, bob } }) =
   const link = await inviteLink(alice);
   if (new URL(link).searchParams.get('r')!.endsWith(':8791')) [own, other] = [other, own];
   await bob.openUrl(link);
-  await expect(text(bob, 'Continue & send hello')).toBeVisible();
+  await expect(text(bob, /^(Chat with |You’re invited)/)).toBeVisible();
   await createAccount(bob, 'Bob', { hello: 'Hi Alice' }, relays);
   await text(alice, 'Requests (1)').tap();
   await text(alice, 'Accept').tap();

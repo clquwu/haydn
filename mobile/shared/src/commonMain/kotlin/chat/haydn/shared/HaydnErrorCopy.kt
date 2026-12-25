@@ -17,8 +17,8 @@ object HaydnErrorCopy {
     internal const val OTHER_ACCOUNT = "Another account is still being restored. Enter that account’s 24 recovery words."
     internal const val CONFLICTING_RECORDS = "The servers disagree about your account. Haydn stopped setup to protect your account."
     internal const val CHECK_CONNECTION = "Couldn’t verify your account. Check your connection and try again."
-    internal const val ACCOUNT_NOT_ON_SERVERS = "These servers don’t know this account. Enter the servers you used before under Advanced network settings."
-    internal const val ACCOUNT_NOT_FOUND_YET = "Some servers didn’t answer, and the others don’t know this account. Try again later, or enter the servers you used before under Advanced network settings."
+    internal const val ACCOUNT_NOT_ON_SERVERS = "These servers don’t know this account. Enter the servers you used before under Network settings."
+    internal const val ACCOUNT_NOT_FOUND_YET = "Some servers didn’t answer, and the others don’t know this account. Try again later, or enter the servers you used before under Network settings."
 
     internal const val ACCOUNT_DELETED = "This account was deleted. It can’t be restored."
     const val CONTACT_DELETED = "This person deleted their account."

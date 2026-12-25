@@ -16,12 +16,11 @@ test.beforeAll(({ phones: { alice, bob } }) => startOver(alice, bob));
 /** Scrolls back to the first message, loading what is asked for on the way, and returns the numbers of the lines it saw. */
 async function readBack(phone: Phone) {
   const seen = new Set<number>();
-  let loads = 0;
   for (let i = 0; i < 400; i++) {
     for (const [, n] of JSON.stringify(await phone.screen.viewTree()).matchAll(new RegExp(`Line (\\d+) ${tag}`, 'g'))) seen.add(Number(n));
-    if (await text(phone, line(1)).isVisible()) return { seen, loads };
-    const older = text(phone, 'Load older messages').first();
-    if (await older.isVisible()) { await older.tap(); loads++; await wait(1.5); } else await phone.screen.swipe('down');
+    if (await text(phone, line(1)).isVisible()) return seen;
+    // Older ones load by themselves.
+    await phone.screen.swipe('down');
   }
   throw new Error(`The first message was not found, only ${seen.size} others, the oldest is ${Math.min(...seen)}`);
 }
@@ -33,7 +32,7 @@ test('a chat of 800 messages can be read back to the first one', async ({ phones
   await text(alice, 'Create one-time invite').tap();
   await bob.openUrl(await inviteLink(alice));
   await bob.screen.keyboard.hide();
-  await expect(text(bob, 'Continue & send hello')).toBeVisible();
+  await expect(text(bob, /^(Chat with |You’re invited)/)).toBeVisible();
   await createAccount(bob, 'Bob', { hello: 'Hi Alice' });
   await text(alice, 'Requests (1)').tap();
   await text(alice, 'Accept').tap();
@@ -50,8 +49,8 @@ test('a chat of 800 messages can be read back to the first one', async ({ phones
   await bob.launchApp(APP);
   await openChat(bob, 'Alice');
   await expect(text(bob, line(MANY))).toBeVisible();
-  const { seen, loads } = await readBack(bob);
-  console.log(`${seen.size} seen, older ones loaded ${loads} times`);
+  const seen = await readBack(bob);
+  console.log(`${seen.size} seen`);
   // A quick swipe can skip some.
   for (let n = 50; n < MANY; n += 50) expect([...seen].some((s) => Math.abs(s - n) < 25), `lines around ${n}`).toBe(true);
 });
@@ -80,7 +79,7 @@ test('all 800 messages come back after a restore', async ({ phones: { bob } }) =
   // The old chat can be read and nothing else, because this is a new phone.
   await text(bob, 'Alice').first().tap({ timeout: 90_000 });
   await expect(text(bob, line(MANY))).toBeVisible({ timeout: 90_000 });
-  const { seen, loads } = await readBack(bob);
-  console.log(`${seen.size} seen after the restore, older ones loaded ${loads} times`);
+  const seen = await readBack(bob);
+  console.log(`${seen.size} seen after the restore`);
   for (let n = 50; n < MANY; n += 50) expect([...seen].some((s) => Math.abs(s - n) < 25), `lines around ${n}`).toBe(true);
 });

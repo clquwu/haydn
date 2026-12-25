@@ -4,6 +4,8 @@ import { adb, lock, lockedCallButton, notifications, openChat, openTab, send, te
 // Needs the chat between Alice and Bob from 1-chat.test.ts, and `turnserver` (brew install coturn).
 // Bob's app is closed or his phone locked, and Alice writes and calls.
 const timer = /^\d\d:\d\d$/;
+// With a lock that only wants a swipe (HAYDN_NO_PIN), Haydn can tell what kind of call it is.
+const ringing = /Incoming (audio )?call/;
 const open = (phone: Phone) => adb(phone, 'shell', 'am start -n chat.haydn.app/.MainActivity');
 
 /** Swipes the app away from the recent apps list. */
@@ -57,11 +59,11 @@ test('a locked phone rings without showing who calls, and answers once unlocked'
   lock(bob);
   try {
     await alice.screen.getByLabel('Audio call').tap();
-    await expect.poll(() => notifications(bob), { timeout: 20_000 }).toContain('Incoming call');
+    await expect.poll(() => notifications(bob), { timeout: 20_000 }).toMatch(ringing);
     expect(notifications(bob)).not.toContain('Alice');
     expect(adb(bob, 'shell', 'dumpsys power | grep mWakefulness=')).toContain('Awake');
     await lockedCallButton(bob, /answer/i);
-    adb(bob, 'shell', 'sleep 2; input text 1234; sleep 1; input keyevent KEYCODE_ENTER');
+    if (!process.env.HAYDN_NO_PIN) adb(bob, 'shell', 'sleep 2; input text 1234; sleep 1; input keyevent KEYCODE_ENTER');
     await expect(text(alice, timer)).toBeVisible();
     await expect(text(bob, timer)).toBeVisible();
     await alice.screen.getByLabel('End call').tap();
@@ -80,9 +82,9 @@ test('a locked phone alerts for a message, and lists a call nobody answered as m
     await alice.screen.keyboard.hide();
     await expect.poll(() => notifications(bob), { timeout: 20_000 }).toContain('You may have new messages');
     await alice.screen.getByLabel('Audio call').tap();
-    await expect.poll(() => notifications(bob), { timeout: 20_000 }).toContain('Incoming call');
+    await expect.poll(() => notifications(bob), { timeout: 20_000 }).toMatch(ringing);
     await alice.screen.getByLabel('End call').tap();
-    await expect.poll(() => notifications(bob), { timeout: 20_000 }).not.toContain('Incoming call');
+    await expect.poll(() => notifications(bob), { timeout: 20_000 }).not.toMatch(ringing);
   } finally {
     await unlock(bob);
   }

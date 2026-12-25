@@ -28,7 +28,7 @@ test('a phone asks before it uses a server that somebody else chose', async ({ p
   const link = await inviteLink(alice);
   if (new URL(link).searchParams.get('r')!.endsWith(`:${TWO}`)) [shared, hers] = [TWO, ONE];
   await bob.openUrl(link);
-  await expect(text(bob, 'Continue & send hello')).toBeVisible();
+  await expect(text(bob, /^(Chat with |You’re invited)/)).toBeVisible();
   await createAccount(bob, 'Bob', { hello: 'Hi Alice' }, address(shared));
   await text(alice, 'Requests (1)').tap();
   await text(alice, 'Accept').tap();

@@ -57,7 +57,6 @@ test('older posts load in a long channel', async ({ phones: { alice, bob } }) =>
   await expect(text(bob, `Post 55 ${tag}`)).toBeVisible({ timeout: 30_000 });
   const older = text(bob, `Post 1 ${tag}`);
   for (let i = 0; i < 25 && !(await older.isVisible()); i++) {
-    if (await text(bob, 'Load older messages').first().isVisible()) await text(bob, 'Load older messages').first().tap();
     await bob.screen.swipe('down');
   }
   await expect(older).toBeVisible();
