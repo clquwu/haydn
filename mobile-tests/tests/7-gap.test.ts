@@ -51,12 +51,16 @@ test('older messages that could not be read for a while fill the gap later', asy
   await button.tap();
   await wait(3);
   const seen = new Set<number>();
-  for (let i = 0; i < 300 && !seen.has(1); i++) {
+  // What fills the gap can be below or above what is on the screen, and one phone may write faster. So from the newest up.
+  for (let i = 0; i < 300 && !(await lines(bob)).some((n) => n > MANY - 4); i++) await bob.screen.swipe('up');
+  expect((await lines(bob)).some((n) => n > MANY - 4)).toBe(true);
+  for (let i = 0; i < 3; i++) await bob.screen.swipe('up');
+  for (let i = 0; i < 600 && !(seen.has(1) && seen.has(2)); i++) {
     for (const n of await lines(bob)) seen.add(n);
     // Everything is loaded, unless there are messages from before this test in another piece.
     await bob.screen.swipe('down');
   }
-  const missing = Array.from({ length: 500 }, (_, i) => i + 1).filter((n) => !seen.has(n));
-  console.log(`${seen.size} seen, ${missing.length} of the first 500 not: ${missing.slice(0, 20).join(' ')}`);
+  const missing = Array.from({ length: MANY }, (_, i) => i + 1).filter((n) => !seen.has(n));
+  console.log(`${seen.size} seen, ${missing.length} of ${MANY} not: ${missing.slice(0, 40).join(' ')}`);
   expect(missing.length).toBeLessThan(15);
 });

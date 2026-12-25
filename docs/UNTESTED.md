@@ -49,6 +49,7 @@ Already covered on two phones: setup, invites, text, reply, reaction, offline se
 - [x] Slow networks, and networks that drop again and again
 - [x] Changing between Wi-Fi and mobile data
 - [x] A disappearing timer reaching a phone that was offline past the deadline
+- [x] Disappearing messages: text, a photo, a reply and a reaction, also in a group, are gone from both phones and stay gone
 - [x] A chat left open without a connection past a message's deadline: the message goes from the screen
 - [x] Many long messages waiting for somebody who then restores on a new phone: messages to others still go out (U)
 - [x] Saving a file over an existing one while Haydn is closed: the existing file stays (U)
@@ -93,6 +94,9 @@ Already covered on two phones: setup, invites, text, reply, reaction, offline se
 - [x] Message backup on, off, and "erase from server"
 - [x] Screen lock on open, with the fingerprint and with the PIN, a wrong finger, and the 30 second rule
 - [x] The screen lock with a passkey: one fingerprint opens Haydn, turns the passkey on and turns it off, tried on a real phone
+- [x] Messages that come in while Haydn is locked aren't marked as read, a call can still be answered, and a file chosen meanwhile isn't sent
+- [x] A wrong password or a password typed differently for a key backup, and wrong network addresses, are refused and explained
+- [x] A phone without a screen lock: Haydn works, says what needs one, and keeps the account when it gets one
 - [ ] With the passkey and the app lock on, add a fingerprint to the phone: Haydn says why it stays locked, and the 24 words turn the passkey off
 - [x] Restore an account with a username, then another person sends a request to that username
 - [x] With the app lock on, choose a file for longer than 30 seconds: it is not sent (the test can’t see the short message that says so)
@@ -183,6 +187,8 @@ Not in the first version, so none of this holds up the launch.
 - [x] In a voice channel, the microphone button of a chat only says to leave the channel first
 - [x] A raised hand is up again after the network was gone for a moment
 - [x] A post sent while the phone goes back to the main hub arrives there once (U for each step)
+- [x] A post written without a network is sent once, also after Haydn was closed
+- [x] Several Spaces keep their names, channels, unread counts and drafts apart
 - [x] A vault deleted and made again with the same name and other people: the earlier member can't write to the new one's group, and the new one is offered its own (U)
 - [x] A vault renamed while an invited phone is offline: that phone is still offered its group (U)
 - [x] A call declined on the lock screen, unlocked at once or minutes later: no missed call
@@ -215,6 +221,8 @@ On three private nodes on one Mac, with the real node software.
 - [ ] Phones of other makers (N)
 - [x] Large text, a small phone and a tablet both ways, set on an emulator
 - [x] A phone that is folded and unfolded (the screen changes on an emulator): unsent text, a video call, a voice note, a Space and an open sheet stay
+- [x] A phone set to Arabic: the screens are mirrored
+- [x] "Do not disturb": messages and calls arrive without a sound
 - [x] TalkBack on an emulator, only with its swipes and what it says: setup, chats, a group, a call, sheets, message options, a channel and settings. It says who wrote a message and reads new ones out
 - [x] Android 9 (the oldest that Haydn supports) on an emulator: everything that depends on the version, also with Haydn closed and the phone locked
 - [ ] Android 10 to 15 on an emulator, one after the other

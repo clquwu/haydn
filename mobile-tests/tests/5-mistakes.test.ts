@@ -28,7 +28,7 @@ test('the settings explain who sees what, check the encryption and show the lice
   await (await find(alice, 'Run device encryption self-test')).tap();
   await wait(5);
   await alice.screen.swipe('up');
-  await expect(text(alice, /passed|working|works|OK\b/i).first()).toBeVisible();
+  await expect(text(alice, /^PASS/).first()).toBeVisible();
 });
 
 test('wrong network addresses can’t be saved, and the sheet says what is wrong', async ({ phones: { alice } }) => {
@@ -45,10 +45,14 @@ test('wrong network addresses can’t be saved, and the sheet says what is wrong
     [1, 'https://gateway.example/path?x=1', 'Enter an HTTPS address without a path, query or login.'],
     [2, 'xyz', 'Each line needs 64 to 128 characters using only 0–9 and A–F.'],
   ] as const) {
+    // The ones further down can be below the edge again.
+    for (let i = 0; i < 4 && (await boxes.count()) <= index; i++) await alice.screen.swipe('up');
     await fill(boxes.nth(index), wrong);
     await alice.screen.keyboard.hide();
     await expect(text(alice, message)).toBeVisible();
-    await (await find(alice, 'Save network settings', 3)).tap();
+    // A swipe while the keyboard still closes does nothing.
+    await wait(1);
+    await (await find(alice, 'Save network settings', 4)).tap();
     await wait(1);
     // Still open: nothing was saved.
     await expect(text(alice, message)).toBeVisible();

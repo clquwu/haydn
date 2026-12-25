@@ -1,7 +1,7 @@
 import { APP, expect, test, type Phone } from './support/phones';
 import { adb, allow, enterPin, field, fill, openTab, setupStep, text, useServers } from './support/haydn';
 
-// Needs the chat from 1-chat.test.ts. Runs after 7-account.test.ts: it replaces Bob's phone.
+// Needs the chat from 1-chat.test.ts. Bob's words must not be marked as saved yet, or the file asks for them. It replaces Bob's phone.
 const RELAY = process.env.HAYDN_RELAY_URL ?? 'http://10.0.2.2:8787';
 const password = 'correct horse battery';
 
