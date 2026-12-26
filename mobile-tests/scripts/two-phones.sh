@@ -116,6 +116,8 @@ boot() { # name port
     if [ "$("$adb" -s "emulator-$2" get-state 2>/dev/null || true)" != device ]; then
         if [ ! -d "$HOME/.android/avd/$1.avd" ]; then
             echo no | "$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager" create avd -n "$1" -d medium_phone -k "$image"
+            # The emulator wants the whole partition free on this disk, and the tests need little of it.
+            sed -i.bak 's/^disk.dataPartition.size=.*/disk.dataPartition.size=6G/' "${ANDROID_AVD_HOME:-$HOME/.android/avd}/$1.avd/config.ini"
         fi
         nohup "$emulator" -avd "$1" -port "$2" -memory "${3:-2048}" -cores 2 -no-boot-anim -no-audio \
             -no-snapshot ${HAYDN_EMULATOR_ARGS:--no-window} >"$run/$1.log" 2>&1 & echo $! >"$run/$1.pid"

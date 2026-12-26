@@ -20,8 +20,10 @@ test.afterAll(({ phones: { alice, bob } }) => {
 });
 
 async function addFinger(phone: Phone) {
+  // The settings of Android 13 crash on the way in that the others have.
+  const way = adb(phone, 'shell', 'getprop ro.build.version.sdk').trim() === '33' ? 'BIOMETRIC' : 'FINGERPRINT';
   // Not where the settings were left.
-  adb(phone, 'shell', 'am force-stop com.android.settings; am start -a android.settings.FINGERPRINT_ENROLL');
+  adb(phone, 'shell', `am force-stop com.android.settings; am start -a android.settings.${way}_ENROLL`);
   await wait(3);
   for (let i = 0; i < 45 && fingers(phone) === 0; i++) {
     if (/ConfirmLock|Credential/.test(adb(phone, 'shell', 'dumpsys window | grep mCurrentFocus'))) {
