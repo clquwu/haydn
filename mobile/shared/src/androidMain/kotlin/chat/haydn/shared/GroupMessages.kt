@@ -24,11 +24,14 @@ internal class GroupMessages(private val group: SmallGroupMeta, private val myAc
 
     /** The message that somebody replies or reacts to. Null if it could be another one. Older apps don't say the [sender]. */
     fun meant(sentId: String, sender: String?): String? {
-        if (sender == null) return sentId.takeIf { group.memberAccountIds.none { "$sentId$SENDER_MARK$it" in byId } }
+        if (sender == null) return sentId.takeIf { group.memberAccountIds.none { isReused("$sentId$SENDER_MARK$it") } }
         val withSender = "$sentId$SENDER_MARK$sender"
-        if (withSender in byId) return withSender
+        if (isReused(withSender)) return withSender
         return sentId.takeIf { it !in byId || senderOf(it) == sender }
     }
+
+    /** Also when the message isn't loaded any more. */
+    private fun isReused(withSender: String) = withSender in byId || withSender in group.reusedIds
 
     /** Null if the message isn't loaded, or if an older version saved it. That only kept the name, which others can take. */
     fun senderOf(eventIdHex: String): String? {
@@ -39,6 +42,16 @@ internal class GroupMessages(private val group: SmallGroupMeta, private val myAc
             else -> message.senderAccount
         }
     }
+}
+
+private const val MOST_REUSED_IDS = 200
+
+/** Remembers a message whose ID was taken already. Does nothing for the ID of any other message. */
+internal fun PersistedBetaBundle.withReusedId(groupId: String, eventIdHex: String?): PersistedBetaBundle {
+    val group = smallGroups[groupId]
+    if (group == null || eventIdHex == null || SENDER_MARK !in eventIdHex) return this
+    val ids = (group.reusedIds - eventIdHex + eventIdHex).takeLast(MOST_REUSED_IDS)
+    return copy(smallGroups = smallGroups + (groupId to group.copy(reusedIds = ids)))
 }
 
 /** Null if [conversationId] isn't a group. */
@@ -59,3 +72,7 @@ internal fun PersistedBetaBundle.withGroupReadTo(conversationId: String, cursor:
 }
 
 internal fun ConversationCryptoMeta.hasSavedForGroup(cursor: Long?): Boolean = cursor != null && cursor <= groupReadTo
+
+/** Without its owner, or with somebody in it twice, a group could be opened but not used. */
+internal fun canBeGroupOf(members: List<String>, owner: String, me: String) =
+    members.size in 2..8 && members.distinct().size == members.size && owner in members && me in members

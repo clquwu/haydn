@@ -12,7 +12,15 @@ import kotlin.test.assertTrue
 
 class UploadGivesWayTest {
     @Test
-    fun aSlowUploadStopsWhenSomebodyWaits() {
+    fun aSlowUploadStopsWhenSomebodyWaits() = stops { putBackupChunk("ab".repeat(32), ByteArray(64 * 1024)) { "proof" } }
+
+    @Test
+    fun aSlowDownloadStopsToo() {
+        stops { getBackupChunk("ab".repeat(32), { "proof" }) }
+        stops { getBackupSlotCandidates("ab".repeat(32), { "proof" }) }
+    }
+
+    private fun stops(ask: suspend HttpRelayClient.() -> Unit) {
         ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { server ->
             val someoneWaits = AtomicBoolean()
             // Takes the connection and never answers.
@@ -29,10 +37,10 @@ class UploadGivesWayTest {
             val relay = HttpRelayClient(
                 operatorUrls = listOf("http://127.0.0.1:${server.localPort}"),
                 autoTwoHopOhttp = false,
-                uploadsGiveWay = someoneWaits::get,
+                givesWay = someoneWaits::get,
             )
             val startedAt = System.nanoTime()
-            assertFailsWith<GaveWayException> { runBlocking { relay.putBackupChunk("ab".repeat(32), ByteArray(64 * 1024)) { "proof" } } }
+            assertFailsWith<GaveWayException> { runBlocking { relay.ask() } }
             assertTrue(System.nanoTime() - startedAt < 8_000_000_000L)
         }
     }

@@ -645,7 +645,7 @@ object MediaBlobPadding {
     }
 
     fun unpad(bytes: ByteArray): ByteArray {
-        if (bytes.size >= 8 &&
+        if (bytes.size in BUCKETS &&
             bytes[0] == MAGIC[0] &&
             bytes[1] == MAGIC[1] &&
             bytes[2] == MAGIC[2] &&

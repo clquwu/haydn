@@ -73,6 +73,8 @@ data class HaydnAppState(
     val restoringMessages: Boolean = false,
     /** Servers that still have the message backup after it was turned off. */
     val oldBackupsToDelete: Int = 0,
+    /** No server has the contact list as it is now. */
+    val contactListNotSaved: Boolean = false,
     /** Chats that didn't fit into the contact backup. */
     val chatsNotInBackup: Int = 0,
     /** The same for Spaces. */

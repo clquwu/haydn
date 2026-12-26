@@ -106,7 +106,7 @@ internal fun KeyBackupRow(state: HaydnAppState, controller: HaydnBetaController)
     ) {
         KeyBackupEditor(state, controller, document, export)
         SheetDivider()
-        ContactSync(state.relayConnected, privacyClaims, state.chatsNotInBackup, state.spacesNotInBackup, controller)
+        ContactSync(state, controller)
     }
 }
 
@@ -199,10 +199,13 @@ private fun KeyBackupForm(
 }
 
 @Composable
-private fun ContactSync(connected: Boolean, privacyClaims: Boolean, chatsLeftOut: Int, spacesLeftOut: Int, controller: HaydnBetaController) {
+private fun ContactSync(state: HaydnAppState, controller: HaydnBetaController) {
+    val connected = state.relayConnected
+    val chatsLeftOut = state.chatsNotInBackup
+    val spacesLeftOut = state.spacesNotInBackup
     val sync = rememberEditorAction()
     SheetHint(
-        if (privacyClaims) "Your encrypted contact list syncs automatically with a key made from your 24 words."
+        if (state.realCoppiceEncryptionActive) "Your encrypted contact list syncs automatically with a key made from your 24 words."
         else "Your contact list syncs automatically when connected.",
     )
     OutlinedButton(
@@ -216,6 +219,7 @@ private fun ContactSync(connected: Boolean, privacyClaims: Boolean, chatsLeftOut
         modifier = SheetControl,
     ) { Text("Sync contact list now") }
     if (!connected) SheetHint("Connect to your server to sync contacts.")
+    else if (state.contactListNotSaved) SheetHint("Your newest contacts aren’t saved on a server yet. Haydn tries again later.")
     if (chatsLeftOut > 0) {
         SheetHint(
             if (chatsLeftOut == 1) "Your contact list is full. 1 chat isn’t in it and would be missing after a restore."

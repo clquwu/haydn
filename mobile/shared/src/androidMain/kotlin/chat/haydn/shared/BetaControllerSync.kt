@@ -62,6 +62,8 @@ internal suspend fun AndroidHaydnBetaController.syncNowInternal(): Result<Unit> 
     if (state.value.accountDeletion != null) return@withLock Result.success(Unit)
     val startedAtMs = android.os.SystemClock.elapsedRealtime()
     checkIfOtherHungUp()
+    // First, because nothing is asked or read before. If it fails, [beginSync] says why.
+    if (stateStore.needsReload) serializedTx { if (stateStore.needsReload) runCatching { reloadState() } }
     val (news, mail) = coroutineScope {
         val mail = async { runCatching { readLinkedBrowsers() }.getOrDefault(emptyMap()) }
         askWhatChanged() to mail.await()

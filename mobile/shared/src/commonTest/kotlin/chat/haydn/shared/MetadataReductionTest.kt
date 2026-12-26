@@ -117,6 +117,9 @@ class MetadataReductionTest {
         assertContentEquals(med, MediaBlobPadding.unpad(paddedMed))
         // Legacy unpadded blob passes through unchanged
         assertContentEquals(small, MediaBlobPadding.unpad(small))
+        // An old file that only looks like it.
+        val looksPadded = "HMB1".encodeToByteArray() + byteArrayOf(0, 0, 0, 1, 65, 0, 0, 0)
+        assertContentEquals(looksPadded, MediaBlobPadding.unpad(looksPadded))
         // Also one that looks as if it were padded.
         for (next in listOf("", "abc", "\u0000\u0000\u0000\u0002hi and more", "\u007f\u007f\u007f\u007f and more", "\u0000\u0000\u0000\u0063 too short")) {
             val file = "HMB1$next".encodeToByteArray()

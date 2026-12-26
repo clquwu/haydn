@@ -164,7 +164,10 @@ data class SpaceManifestInfo(
     @SerialName("revocation_root_hex") val revocationRootHex: String = "",
     @SerialName("member_count") val memberCount: Long = 1L,
     @SerialName("updated_at_ms") val updatedAtMs: Long = 0L,
-)
+) {
+    /** Hubs leave both out for anybody who isn't in the Space. */
+    val isForMember get() = inviteCode.isNotEmpty() || adminAccounts.isNotEmpty()
+}
 
 /** A Space its owner deleted, until the user has seen that and every hub has done it. */
 @Serializable

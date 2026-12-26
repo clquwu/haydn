@@ -115,6 +115,21 @@ suspend fun AndroidHaydnBetaController.awaitWake(relayUrl: String, channels: Lis
     checkWake(relayUrl, channels)
 }
 
+/**
+ * What the second servers of [channels] know. A server only remembers wake-ups until it restarts, so the first one can
+ * answer without knowing of any.
+ */
+suspend fun AndroidHaydnBetaController.checkSecondWake(channels: List<String>): List<WakeAnswer> =
+    askSecondForWake(channels, secondWakeServers) { server, those -> relayClient().checkWake(those, server) }
+
+internal suspend fun askSecondForWake(
+    channels: List<String>, second: Map<String, String>, ask: suspend (String, List<String>) -> WakeReport,
+): List<WakeAnswer> = coroutineScope {
+    channels.filter { it in second }.groupBy { second.getValue(it) }.map { (server, those) ->
+        async { runCatching { askForWake(server, those, emptyMap(), ask) }.getOrDefault(emptyList()) }
+    }.awaitAll().flatten()
+}
+
 /** The end of an earlier call can reach a server just after the next one began. */
 private const val EARLIER_END_MS = 2_000L
 /** This phone hears of a call a little later than the server. */

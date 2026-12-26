@@ -92,6 +92,25 @@ class DirectorySyncTest {
     }
 
     @Test
+    fun aListThatNoServerTakesIsNotCalledSaved() {
+        val phone = Phone(A, B)
+        phone.knows(listOf(chat(1)))
+        phone.sync(force = false)
+        assertFalse(phone.bundle.appState.contactListNotSaved)
+        a.takesMore = 0
+        b.takesMore = 0
+        phone.knows(listOf(chat(1), chat(2)))
+        assertFailsWith<IOException> { phone.sync(force = false) }
+        assertTrue(phone.bundle.appState.contactListNotSaved)
+        // It isn't asked again right away, and that doesn't make it true.
+        runCatching { phone.sync(force = false) }
+        assertTrue(phone.bundle.appState.contactListNotSaved)
+        b.takesMore = 100
+        phone.sync()
+        assertFalse(phone.bundle.appState.contactListNotSaved, "one server is enough")
+    }
+
+    @Test
     fun moreThan32SpacesAreRestored() {
         fun spaces(count: Int) = List(count) { RecoverySpaceEntry("sp-${it.toString().padStart(32, '0')}", "https://hub${it % 3}.example.org") }
         val phone = Phone(A)

@@ -96,6 +96,27 @@ class QuilibriumTest {
     }
 
     @Test
+    fun whileAChatMovesItIsStillRead() {
+        val (owner, joiner) = Phone(isOwner = true, wants = true) to Phone(isOwner = false, wants = true)
+        settle(owner, joiner)
+        val new = QuilibriumNode("new.example:8340", "Qm" + "n".repeat(44))
+        owner.known = setOf(nodes[2], new)
+        // The new route was heard, and then the phone is off for a week before it can answer.
+        owner.talkTo(joiner)
+        assertEquals(2, joiner.use.route!!.revision)
+        assertFalse(joiner.sends)
+        assertTrue(joiner.use.reads(joiner.now + 30 * 86_400_000L), "or its delivery store would be deleted")
+        // It doesn't know that node, so for now the chat goes back to its servers.
+        settle(owner, joiner)
+        assertEquals(0, joiner.use.saidHas)
+        assertTrue(joiner.use.reads(joiner.now + 7 * 86_400_000L))
+        assertFalse(joiner.use.reads(joiner.now + 9 * 86_400_000L))
+        joiner.known = owner.known
+        settle(owner, joiner)
+        assertTrue(owner.sends && joiner.sends && joiner.use.reads(joiner.now + 90 * 86_400_000L))
+    }
+
+    @Test
     fun afterItIsTurnedOffWhatIsUnderWayStillArrives() {
         val (owner, joiner) = Phone(isOwner = true, wants = true) to Phone(isOwner = false, wants = true)
         settle(owner, joiner)

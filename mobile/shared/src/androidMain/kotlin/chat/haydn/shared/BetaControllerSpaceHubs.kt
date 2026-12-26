@@ -122,15 +122,18 @@ private suspend fun AndroidHaydnBetaController.askHubsOfRestoredSpaces(only: Str
     }
 }
 
-/** Null if the account isn't in the Space any more. Fails if the hub may only have left it out of [listed] because this app can't read it. */
+/**
+ * Null if the account isn't in the Space any more. Fails if the hub may only have left it out of [listed] because this app
+ * can't read it. A hub that forgot it there still answers as to a member.
+ */
 internal suspend fun HttpSpaceClient.findIn(listed: List<SpaceManifestInfo>, hub: String, me: String, spaceId: String): SpaceManifestInfo? {
     listed.firstOrNull { it.spaceId == spaceId }?.let { return it }
-    try {
-        hasSpace(hub, me, spaceId)
+    return try {
+        manifest(hub, me, spaceId).takeIf { it.spaceId == spaceId && it.isForMember }
     } catch (e: SpaceHttpStatusException) {
         if (e.statusCode != 404 && e.statusCode != 410) throw e
+        null
     }
-    return null
 }
 
 /**

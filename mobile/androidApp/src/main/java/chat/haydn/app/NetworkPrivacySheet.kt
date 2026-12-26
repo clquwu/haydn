@@ -29,7 +29,8 @@ internal class NetworkPrivacyInput(proxy: String, gateway: String, measurements:
     val pins = measurements.lines().map { it.trim().lowercase() }.filter { it.isNotEmpty() }.distinct()
 
     val invalidProxy = socks.isNotEmpty() && RelayAttestationVerifier.parseSocks5Address(socks)?.let { (host, port) ->
-        val parsed = runCatching { URI("socks5://$socks") }.getOrNull()
+        // Without the prefix that somebody may have typed.
+        val parsed = runCatching { URI("socks5://${socks.substringAfter("://")}") }.getOrNull()
         parsed?.host == host && parsed.port == port
     } != true
     val invalidUrl = url.isNotEmpty() && canonicalizeOperatorOriginUrl(url, allowLanHttp = debug) == null

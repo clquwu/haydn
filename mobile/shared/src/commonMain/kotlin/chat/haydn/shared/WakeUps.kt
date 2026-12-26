@@ -64,8 +64,28 @@ class WakeWatch(private val ringMs: Long) {
     private class Seen(var messages: Long, var calls: Long, var ringing: Long = 0)
 
     private val seen = HashMap<Pair<String, String>, Seen>()
-    /** When a channel was last asked about, on any server. */
-    private val asked = HashMap<String, Long>()
+    /** What a [server] told about, and when that was by its clock and by the phone's. */
+    private class Told(val server: String, val serverMs: Long, val atMs: Long) {
+        /**
+         * By the clock of the server that [answer]s, which is [aheadMs] ahead of the phone's. That is measured anew each
+         * time and never quite the same. Another server may hear of the same a little later.
+         */
+        fun on(answer: WakeAnswer, aheadMs: Long) = when {
+            answer.server != server -> atMs + aheadMs + LATER_ELSEWHERE_MS
+            serverMs <= answer.report.now -> serverMs
+            // Its clock was set back.
+            else -> atMs + aheadMs
+        }
+    }
+
+    private fun HashMap<String, Told>.note(channel: String, server: String, serverMs: Long, atMs: Long) {
+        if (atMs > (this[channel]?.atMs ?: Long.MIN_VALUE)) this[channel] = Told(server, serverMs, atMs)
+    }
+
+    /** By channel, the last message and the last call that any server told about, and the last end of a call. */
+    private val heard = HashMap<String, Told>()
+    private val called = HashMap<String, Told>()
+    private val ended = HashMap<String, Long>()
     /** When the open app itself rang for a call on a channel. A phone that locks right after doesn't ring for it again. */
     private val rangInApp = HashMap<String, Long>()
     /** Channels with a call, and until when it rings. A server that doesn't answer for a moment doesn't end it. */
@@ -135,21 +155,28 @@ class WakeWatch(private val ringMs: Long) {
      * of the call it is on, which doesn't ring again.
      */
     @Synchronized
-    fun take(answers: List<WakeAnswer>, readUpTo: (String) -> Long, askedAtMs: Long, nowMs: Long, onCall: Set<String> = emptySet()): WakeSignal {
+    fun take(answers: List<WakeAnswer>, readUpTo: (String) -> Long, nowMs: Long, onCall: Set<String> = emptySet()): WakeSignal {
         var message = false
         for (answer in answers) for (channel in answer.channels) {
             val now = answer.report.now
             // The server's clock was set back, so its earlier times say nothing any more.
             if (seen[answer.server to channel].let { it != null && now < it.messages }) seen -= answer.server to channel
             val before = seen.getOrPut(answer.server to channel) {
-                val known = maxOf(asked[channel] ?: 0L, readUpTo(channel))
-                fun onServer(atMs: Long) = (now - (nowMs - atMs)).coerceAtLeast(0L)
-                Seen(messages = onServer(known), calls = onServer(maxOf(known, rangInApp[channel] ?: 0L)))
+                // Another server may have told about the same already. What none of them knew is still new.
+                val ahead = now - nowMs
+                fun onServer(vararg atMs: Long?) = (atMs.maxOf { it ?: 0L } + ahead).coerceAtLeast(0L)
+                Seen(
+                    messages = maxOf(onServer(readUpTo(channel)), heard[channel]?.on(answer, ahead) ?: 0L),
+                    calls = maxOf(onServer(readUpTo(channel), rangInApp[channel], ended[channel]), called[channel]?.on(answer, ahead) ?: 0L),
+                )
             }
             val times = answer.report.channels[channel] ?: WakeTimes()
             if (times.message > before.messages) message = true
             before.messages = now
             fun onPhone(serverMs: Long) = nowMs - (now - serverMs)
+            if (times.message > 0) heard.note(channel, answer.server, times.message, onPhone(times.message))
+            if (times.call > 0) called.note(channel, answer.server, times.call, onPhone(times.call))
+            if (times.callEnd > 0) ended[channel] = maxOf(ended[channel] ?: 0L, onPhone(times.callEnd))
             if (declined[channel]?.covers(onPhone(times.call), onPhone(times.callEnd)) == true) before.calls = maxOf(before.calls, times.call)
             if (channel !in onCall && times.call > before.calls && times.call > times.callEnd && now - times.call < ringMs) {
                 // It counts as new until it stops ringing.
@@ -164,7 +191,6 @@ class WakeWatch(private val ringMs: Long) {
                 before.calls = now
             }
         }
-        for (answer in answers) for (channel in answer.channels) asked[channel] = askedAtMs
         ringing.values.removeAll { it <= nowMs }
         return WakeSignal(message, ringing.isNotEmpty())
     }
@@ -173,9 +199,9 @@ class WakeWatch(private val ringMs: Long) {
      * Whether nothing came since the last alert, as far as the servers that answer know. From one that is down, the phone
      * can't have got anything new either. False without any answer.
      */
-    fun nothingSince(answers: List<WakeAnswer>, readUpTo: (String) -> Long, askedAtMs: Long, nowMs: Long): Boolean =
+    fun nothingSince(answers: List<WakeAnswer>, readUpTo: (String) -> Long, nowMs: Long): Boolean =
         answers.isNotEmpty() &&
-            take(answers, readUpTo, askedAtMs, nowMs).let { !it.message && !it.ringing }
+            take(answers, readUpTo, nowMs).let { !it.message && !it.ringing }
 
     companion object {
         /** A server only takes this many in one question. */

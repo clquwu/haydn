@@ -236,6 +236,8 @@ export class PhoneChannel {
 
   async post(type, fields = {}, ms = 20_000) {
     const body = await seal(this.link.toPhone, TO_PHONE, { v: 1, epoch: this.epoch ?? randomHex(16), type, at: this.now(), ...fields });
+    // Somebody may have unlinked this browser while a message was still being saved.
+    if (this.stopped && type !== 'bye') throw new Error('stopped');
     const response = await request(`${this.link.relay}/v1/companion/phone`, ms, { method: 'POST', headers: this.headers(), body });
     // Trying again helps when the server is busy or gone, but not when it refuses this very message.
     if (!response.ok) throw Object.assign(new Error('unavailable'), { refused: response.status === 400 || response.status === 413 });

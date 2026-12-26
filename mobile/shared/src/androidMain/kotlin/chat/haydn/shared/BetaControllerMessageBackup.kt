@@ -121,7 +121,7 @@ private class ControllerPhone(private val app: AndroidHaydnBetaController, priva
         app.bundle.conversationMeta.getValue(conversationId), app.bundle.appState.conversations.first { it.id == conversationId }, after, limit,
     )
     override fun timeLabel(ms: Long) = app.formatTime(ms)
-    /** In the background, slow uploads are cut off instead. */
+    /** In the background, slow requests are cut off instead. */
     override fun someoneWaits() = !givesWay && othersWait()
     override fun othersWait() = app.waitingTurns.get() > 0
 }

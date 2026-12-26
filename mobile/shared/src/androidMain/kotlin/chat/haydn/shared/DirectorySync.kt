@@ -230,7 +230,18 @@ internal class DirectorySync(private val app: DirectoryPhone, private val dirKey
     }
 
     /** True if something was uploaded. Fails if no server has the list as it is now, or with [force] if none took it. */
-    suspend fun run(force: Boolean): Boolean {
+    suspend fun run(force: Boolean): Boolean = try {
+        bringUpToDate(force)
+    } finally {
+        // Also while a server that failed isn't asked again yet.
+        val hash = hashNow()
+        val missing = own.none { app.bundle.directoryOn[it] == hash }
+        if (missing != app.bundle.appState.contactListNotSaved) {
+            app.commitBundle(app.bundle.copy(appState = app.bundle.appState.copy(contactListNotSaved = missing)))
+        }
+    }
+
+    private suspend fun bringUpToDate(force: Boolean): Boolean {
         val hash = hashNow()
         val current = own.filter { app.bundle.directoryOn[it] == hash }
         val due = own.filter {

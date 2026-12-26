@@ -252,6 +252,21 @@ class SpaceRetriesTest {
     }
 
     @Test
+    fun aSpaceThatIsOnlyMissingInTheListIsKept() = runBlocking {
+        val club = SpaceManifestInfo("s", "Club", founderAccountHex = "me", inviteCode = "code", adminAccounts = listOf("me"))
+        var there = club
+        localServer().onRequest { socket, head, _ ->
+            socket.reply("200 OK", (if ("/manifest" in head) Json.encodeToString(there) else "[]").toByteArray())
+        }.use { hub ->
+            val client = hubs(hub)
+            assertEquals(club, client.findIn(emptyList(), hub.url, "me", "s"))
+            // What a hub tells everybody.
+            there = club.copy(inviteCode = "", adminAccounts = emptyList())
+            assertNull(client.findIn(emptyList(), hub.url, "me", "s"))
+        }
+    }
+
+    @Test
     fun aLongListOfSpacesIsReadWhole() = runBlocking {
         val channels = List(20) { SpaceChannelInfo("channel$it", "Channel $it", "t".repeat(160)) }
         val list = Json.encodeToString(List(500) { SpaceManifestInfo("s$it", "Club", channels = channels) }).toByteArray()

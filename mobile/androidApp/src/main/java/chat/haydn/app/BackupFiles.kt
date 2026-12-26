@@ -84,10 +84,9 @@ internal suspend fun saveBackupDocument(context: Context, uri: Uri, json: String
 internal suspend fun removeUnfinishedBackup(read: suspend () -> Unit, delete: () -> Boolean): Boolean = try {
     read()
     true
-} catch (_: IllegalArgumentException) {
-    runCatching(delete).getOrDefault(false)
-} catch (_: Exception) {
-    false
+} catch (e: Exception) {
+    // It was read, but isn't a backup. Half a letter at the end says the same.
+    if (e is IllegalArgumentException || e is CharacterCodingException) runCatching(delete).getOrDefault(false) else false
 }
 
 /** A file on its way to the place the user chose. */

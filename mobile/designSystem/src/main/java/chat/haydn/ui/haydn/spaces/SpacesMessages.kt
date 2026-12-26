@@ -144,7 +144,7 @@ internal fun ColumnScope.ChannelChat(
         }
         val target = actions.goTo?.let { id -> messages.lastIndex - messages.indexOfFirst { it.id == id } } ?: -1
         val targetFound = target in messages.indices
-        LaunchedEffect(targetFound) {
+        LaunchedEffect(actions.goTo, targetFound) {
             if (!targetFound) return@LaunchedEffect
             withFrameNanos { }
             list.scrollToItem(target, -list.layoutInfo.viewportSize.height / 3)

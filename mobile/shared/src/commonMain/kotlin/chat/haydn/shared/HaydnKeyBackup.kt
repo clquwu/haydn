@@ -132,8 +132,8 @@ object HaydnKeyBackup {
         }
         val salt = PlatformCrypto.randomBytes(32)
         val prfSecret = prfDeriver.evaluatePrf(salt)
-        require(prfSecret.size >= 32) { "Passkey PRF output must be at least 32 bytes." }
         val kek = try {
+            require(prfSecret.size >= 32) { "Passkey PRF output must be at least 32 bytes." }
             RecoveryBackupCrypto.hkdfSha256(
                 ikm = prfSecret,
                 salt = salt,
@@ -226,8 +226,8 @@ object HaydnKeyBackup {
         val salt = env.saltHex.hexToBytes()
         require(salt.size in 16..64) { "Invalid passkey backup salt." }
         val prfSecret = prfDeriver.evaluatePrf(salt)
-        require(prfSecret.size >= 32) { "Passkey PRF output invalid." }
         val kek = try {
+            require(prfSecret.size >= 32) { "Passkey PRF output invalid." }
             RecoveryBackupCrypto.hkdfSha256(
                 ikm = prfSecret,
                 salt = salt,

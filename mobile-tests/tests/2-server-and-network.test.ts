@@ -21,7 +21,8 @@ test.beforeEach(async ({ phones: { alice, bob } }) => {
 test('an invite that expired is refused and named', async ({ phones: { alice, bob } }) => {
   await openTab(alice, 'Chats');
   await alice.screen.getByLabel('New chat').tap();
-  await text(alice, 'Create one-time invite').tap();
+  // An invite that nobody used yet is still shown.
+  await text(alice, /^(Create one-time|New) invite$/).first().tap();
   const link = await inviteLink(alice);
   expect(Number(relay("UPDATE invites SET expires_at_ms = 1 WHERE updated_at_ms = (SELECT MAX(updated_at_ms) FROM invites); SELECT changes();"))).toBe(1);
   await bob.openUrl(link);
@@ -57,6 +58,8 @@ test('messages go on when the phone changes between Wi-Fi and mobile data', asyn
   try {
     for (const [round, wifi] of [false, true, false, true].entries()) {
       adb(bob, 'shell', `svc wifi ${wifi ? 'enable' : 'disable'}`);
+      // Mobile data can take long to start on an emulator, which isn't what is tested here.
+      await expect.poll(() => adb(bob, 'shell', 'echo | nc -w 1 10.0.2.2 8787 > /dev/null 2>&1 && echo yes || true').toString().trim(), { timeout: 60_000 }).toBe('yes');
       await send(alice, `To Bob ${round} ${tag}`);
       await expect(text(bob, `To Bob ${round} ${tag}`)).toHaveCount(1);
       await send(bob, `From Bob ${round} ${tag}`);

@@ -9,6 +9,7 @@ use crate::proto::{
     grpc_frame_decode, grpc_frame_encode, InboxMessage, InboxMessagePut, InboxMessageRequest, InboxMessageResponse,
     PATH_PUT_INBOX_MESSAGE,
 };
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 const PAGE: usize = 1024;
@@ -26,6 +27,7 @@ pub struct StandIn {
     pub address: String,
     pub id: String,
     state: Arc<Mutex<State>>,
+    connections: Arc<AtomicUsize>,
     serving: tokio::task::JoinHandle<()>,
 }
 
@@ -37,20 +39,39 @@ impl Drop for StandIn {
 
 impl StandIn {
     pub async fn start() -> Self {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        Self::start_at("127.0.0.1:0").await
+    }
+
+    /// Switched off and set up anew at the same address: another ID, and nothing in it.
+    pub async fn replace(&mut self) {
+        self.serving.abort();
+        let _ = (&mut self.serving).await;
+        *self = Self::start_at(&self.address.clone()).await;
+    }
+
+    async fn start_at(address: &str) -> Self {
+        let listener = tokio::net::TcpListener::bind(address).await.unwrap();
         let address = listener.local_addr().unwrap().to_string();
         let identity = Arc::new(FalconPeerIdentity::generate());
         let id = identity.peer_id_base58();
         let state = Arc::new(Mutex::new(State::default()));
         let shared = state.clone();
+        let connections = Arc::<AtomicUsize>::default();
+        let count = connections.clone();
         let serving = tokio::spawn(async move {
             // Ends with this task, like the connections of a node that is switched off.
             let mut open = tokio::task::JoinSet::new();
             while let Ok((stream, _)) = listener.accept().await {
+                count.fetch_add(1, Ordering::SeqCst);
                 open.spawn(serve(stream, identity.clone(), shared.clone()));
             }
         });
-        Self { address, id, state, serving }
+        Self { address, id, state, connections, serving }
+    }
+
+    /// How many were opened so far.
+    pub fn connections(&self) -> usize {
+        self.connections.load(Ordering::SeqCst)
     }
 
     pub fn set_full(&self, full: bool) {

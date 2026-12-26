@@ -151,6 +151,14 @@ impl Node {
     /// inboxes and not for this one.
     pub async fn read(&self, inbox: &[u8; 32], from: u64) -> Result<Vec<InboxMessage>, NodeError> {
         let mut found = Vec::new();
+        self.read_pages(inbox, from, |page| found.extend(page)).await?;
+        Ok(found)
+    }
+
+    /// The same, page by page, so that a node that sends a lot doesn't fill the phone's memory.
+    pub async fn read_pages(&self, inbox: &[u8; 32], from: u64, mut each: impl FnMut(Vec<InboxMessage>)) -> Result<(), NodeError> {
+        let mut any = false;
+        // Of the page before, because only its end can come again. All of them would fill the phone's memory.
         let mut seen = HashSet::new();
         let mut from = from;
         let mut size = 0;
@@ -158,27 +166,34 @@ impl Node {
         loop {
             if began.elapsed() > READING {
                 // It may only have rubbish for us, and no end of it.
-                return if found.is_empty() { Err(away("it took too long")) } else { Ok(found) };
+                return if any { Ok(()) } else { Err(away("it took too long")) };
             }
             let request =
                 InboxMessageRequest { filter: filter_for_address(inbox).to_vec(), from_timestamp: from, ..Default::default() };
             let answer = self.call(PATH_GET_INBOX_MESSAGES, &request.encode()).await?;
             size += answer.len();
             if size > MOST_AT_ONCE {
-                return Ok(found);
+                return Ok(());
             }
             let page = InboxMessageResponse::decode(&answer).map_err(away)?.messages;
-            let Some(last) = page.iter().map(|message| message.timestamp).max() else { return Ok(found) };
+            drop(answer);
+            let Some(last) = page.iter().map(|message| message.timestamp).max() else { return Ok(()) };
             let mut new = false;
+            let before = std::mem::take(&mut seen);
+            let mut found = Vec::new();
             let in_page = page.len();
             for message in page {
                 let hash: [u8; 32] = sha2::Sha256::digest(message.encode()).into();
-                if seen.insert(hash) {
+                if seen.insert(hash) && !before.contains(&hash) {
                     new = true;
                     if message.address == inbox {
                         found.push(message);
                     }
                 }
+            }
+            if !found.is_empty() {
+                any = true;
+                each(found);
             }
             // The next page starts with the messages of the last millisecond again. When it has nothing else, either
             // that was all, or more of them share one millisecond than a page holds. Those can't be reached, but later ones can.
@@ -189,7 +204,7 @@ impl Node {
             } else if let (2.., Some(next)) = (in_page, last.checked_add(1)) {
                 from = next;
             } else {
-                return Ok(found);
+                return Ok(());
             }
         }
     }

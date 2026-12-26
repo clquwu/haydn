@@ -114,6 +114,11 @@ class LeavingServersTest {
             assertEquals(listOf("a" to names + "only a"), ask("a", "b", "c"), "the others aren't needed")
             assertFailsWith<IOException> { ask() }
         }
+        val fromSecond = askSecondForWake(listOf("only a", "with b", "with c"), mapOf("with b" to "b", "with c" to "c")) { server, channels ->
+            if (server == "c") throw IOException("down")
+            WakeReport(5, channels.associateWith { WakeTimes(message = 4) })
+        }
+        assertEquals(listOf("b" to listOf("with b")), fromSecond.map { it.server to it.channels })
         // More chats than fit into one question, and only one of the questions is answered.
         val many = (1..200).map { "$it" }
         val answers = askForWake("a", many, many.associateWith { "b" }) { server, channels ->

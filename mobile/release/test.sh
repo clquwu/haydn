@@ -17,6 +17,8 @@ case "$*" in
 *:shared:testAndroidHostTest*) [ ! -e "$WORK/refuse" ] || exit 1; echo ok > "$HAYDN_CHECK_LIST.accepted" ;;
 *) [ ! -e "$WORK/no-build" ] || exit 1
   [ ! -e "$WORK/change-list" ] || echo other > "$WORK/servers.json"
+  [ ! -e "$WORK/change-source" ] || echo " M app.kt" > "$WORK/changes"
+  [ ! -e "$WORK/change-commit" ] || echo second > "$WORK/commit"
   mkdir -p androidApp/build/outputs/apk/release
   python3 -I - "$*" "$(cat "$WORK/no-library" 2>/dev/null)" "$(cat "$WORK/other-signer" 2>/dev/null || echo ours)" <<'P'
 import sys, zipfile
@@ -45,6 +47,7 @@ cat > "$work/bin/git" <<'S'
 case "$*" in
 *"status --porcelain") [ ! -e "$WORK/no-status" ] || exit 128; cat "$WORK/changes" 2>/dev/null || : ;;
 *"coppice-client rev-parse HEAD") echo c0ffee ;;
+*"rev-parse HEAD") cat "$WORK/commit" 2>/dev/null || echo first ;;
 *) exit 1 ;;
 esac
 S
@@ -172,6 +175,23 @@ rm "$work/other-pin"
 echo " M app.kt" > "$work/changes"
 refused "with changes" "Commit your changes"
 rm "$work/changes"
+# The number of an app that was built is used up.
+while_built() { # what changes, what is said
+  : > "$work/change-$1"
+  ! release || fail "released although the $1 changed while it was built"
+  grep -q "$2" "$work/said" || fail "nothing said about the changed $1"
+  is "$(seen fi)" 4 "announced although the $1 changed"
+  rm "$work/change-$1"
+  echo 7 > "$work/out/last-version-code"
+}
+while_built source "Commit your changes"
+rm "$work/changes"
+while_built commit "Another commit was checked out"
+rm "$work/commit"
+for version in . 1..2 .1 1. 1a; do
+  ! sh "$work/mobile/release/release.sh" "$work/settings" "$version" "New" > "$work/said" 2>&1 || fail "took the version $version"
+  grep -q "must look like" "$work/said" || fail "another reason for the version $version"
+done
 : > "$work/no-status"
 refused "without knowing the changes" "Git can't say"
 rm "$work/no-status"

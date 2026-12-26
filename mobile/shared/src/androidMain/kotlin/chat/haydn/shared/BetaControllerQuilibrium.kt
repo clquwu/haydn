@@ -9,7 +9,9 @@ import kotlinx.coroutines.withContext
 /* Which chats go over Quilibrium, see `Quilibrium.kt`, and when their nodes are read. */
 
 /** How long an open app leaves a chat alone that nobody woke it for. */
-private const val READ_ALL_AFTER_MS = 15_000L
+private const val READ_ALL_AFTER_MS = 120_000L
+/** The same while a server can't say what came in. */
+private const val READ_ALL_WITHOUT_NEWS_MS = 15_000L
 private const val CLEAN_UP_AFTER_MS = 6 * 3_600_000L
 private const val COPIES = 2
 private const val TRY_ROUTE_AGAIN_MS = 10 * 60_000L
@@ -26,6 +28,8 @@ internal class QuilibriumMemory {
     var reading = emptySet<String>()
     var networkReturns = 0
     val routeRetryAtMs = mutableMapOf<String, Long>()
+    /** By chat, the revision of its saved route that the delivery store has too. */
+    val routes = mutableMapOf<String, Long>()
 }
 
 /** Set by a test, `address id operator` in each line. The signed list of servers will name nodes once Haydn may use the public network. */
@@ -62,7 +66,10 @@ internal suspend fun AndroidHaydnBetaController.settleQuilibrium(group: String) 
         val known = quilibriumNodes().toSet()
         val word = use.nextWord(meta.isOwner, wants) { it in known } ?: return
         // Before the other phone hears that this one can read there.
-        if (word.has > 0) quilibrium.setChat(group, use.route!!, meta.isOwner)
+        if (word.has > 0) {
+            quilibriumMemory.routes.remove(group)
+            quilibrium.setChat(group, use.route!!, meta.isOwner)
+        }
         val now = PlatformCrypto.nowEpochMillis()
         val servers = listOf(meta.originOperatorUrl, meta.secondOperatorUrl).filter { it.isNotEmpty() }
         // Older apps only read the servers in this, which are the ones they know.
@@ -83,6 +90,18 @@ internal suspend fun AndroidHaydnBetaController.settleQuilibrium(group: String) 
         if (testBuild) android.util.Log.w("HaydnQuilibrium", "a chat stays on its servers for now: ${e.javaClass.simpleName}: ${e.message}")
         quilibriumMemory.routeRetryAtMs[group] = PlatformCrypto.nowEpochMillis() + TRY_ROUTE_AGAIN_MS
     }
+}
+
+/**
+ * Makes the delivery store use the route that is saved here. It can be ahead, when a new one could not be saved, and would
+ * then send where the other phone doesn't look. False if that doesn't work now.
+ */
+private fun AndroidHaydnBetaController.usesSavedRoute(meta: ConversationCryptoMeta): Boolean {
+    val route = meta.quilibrium.route ?: return false
+    // This phone hasn't said yet that it can use the new one, so it goes on with the one before.
+    if (meta.quilibrium.saidHas != route.revision || quilibriumMemory.routes[meta.groupIdHex] == route.revision) return true
+    return runCatching { quilibrium.setChat(meta.groupIdHex, route, meta.isOwner) }
+        .onSuccess { quilibriumMemory.routes[meta.groupIdHex] = route.revision }.isSuccess
 }
 
 private suspend fun AndroidHaydnBetaController.newRoute(meta: ConversationCryptoMeta): QuilibriumRoute {
@@ -136,9 +155,11 @@ internal suspend fun AndroidHaydnBetaController.syncQuilibrium(news: News?) {
         val returned = NetworkWatch.returns.value != memory.networkReturns
         memory.networkReturns = NetworkWatch.returns.value
         if (returned) quilibrium.networkChanged()
-        val all = returned || now - memory.readAllAtMs !in 0 until READ_ALL_AFTER_MS
+        val readAllAfterMs = if (news != null && news.silent.isEmpty()) READ_ALL_AFTER_MS else READ_ALL_WITHOUT_NEWS_MS
+        val all = returned || now - memory.readAllAtMs !in 0 until readAllAfterMs
         if (all) memory.readAllAtMs = now
         val chats = reading.filter { !isConversationFenced(it) && (all || it == foregroundThreadConversationId || (news != null && quilibriumHasNews(it, news))) }
+            .filter { usesSavedRoute(bundle.conversationMeta.getValue(it)) }
         Due(chats, all, app.socks5ProxyAddress, cleanUp).takeIf { chats.isNotEmpty() }
     } ?: return
     val round = try {
@@ -163,6 +184,7 @@ internal suspend fun AndroidHaydnBetaController.syncQuilibrium(news: News?) {
 
 /** Brings what the endpoint of [meta] just sent to the nodes, or to the chat's servers if no node takes it. */
 internal suspend fun AndroidHaydnBetaController.sendOverQuilibrium(meta: ConversationCryptoMeta): Boolean {
+    if (!usesSavedRoute(meta)) return false
     val relay = relayClient()
     val proxy = bundle.appState.socks5ProxyAddress
     return withContext(Dispatchers.IO) {

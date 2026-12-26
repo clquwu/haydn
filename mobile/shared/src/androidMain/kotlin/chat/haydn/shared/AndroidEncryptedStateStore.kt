@@ -502,6 +502,8 @@ data class SmallGroupMeta(
     val vault: String = "",
     /** Members whose phone was replaced since. Their new one doesn't have this group, so it would drop every message for it. */
     val lostMembers: Set<String> = emptySet(),
+    /** Messages whose sender used the ID of somebody else's message again, as [GroupMessages] names them. The newest ones. */
+    val reusedIds: List<String> = emptyList(),
 )
 
 @Serializable

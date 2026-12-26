@@ -43,6 +43,7 @@ import chat.haydn.shared.WakeChannels
 import chat.haydn.shared.WakeWatch
 import chat.haydn.shared.awaitNews
 import chat.haydn.shared.awaitWake
+import chat.haydn.shared.checkSecondWake
 import chat.haydn.shared.checkWake
 import chat.haydn.shared.wakeChannels
 import chat.haydn.shared.wakeChannelsOf
@@ -157,10 +158,11 @@ class HaydnConnectionService : Service() {
             controller.turnedAway = { channel, createdAtMs ->
                 watch.wasDeclined(channel, createdAtMs, System.currentTimeMillis() - createdAtMs, SystemClock.elapsedRealtime())
             }
+            // The lock screen is an app of its own, so only an exported receiver hears of unlocking. No other app may send these.
             ContextCompat.registerReceiver(this, lockReceiver, IntentFilter().apply {
                 addAction(Intent.ACTION_USER_PRESENT)
                 addAction(Intent.ACTION_SCREEN_OFF)
-            }, ContextCompat.RECEIVER_NOT_EXPORTED)
+            }, ContextCompat.RECEIVER_EXPORTED)
             scope.launch { run(controller) }
         }
         return START_STICKY
@@ -303,11 +305,11 @@ class HaydnConnectionService : Service() {
                 } else {
                     lockedCall.value = false
                     val watched = channels
-                    try {
-                        controller.syncNow()
-                        channels = controller.wakeChannels()
-                        HaydnAlerts.postUnread(this, controller) { alertedWhileLocked && nothingSince(controller, watched, readUpTo) }
-                    } finally {
+                    val synced = controller.syncNow().isSuccess && controller.state.value.relayConnected
+                    channels = controller.wakeChannels()
+                    HaydnAlerts.postUnread(this, controller) { alertedWhileLocked && nothingSince(controller, watched, readUpTo) }
+                    // Until then, what the locked phone alerted about is still to be read.
+                    if (synced) {
                         watch.clear()
                         alertedWhileLocked = false
                     }
@@ -350,9 +352,12 @@ class HaydnConnectionService : Service() {
                 } catch (_: Exception) {
                     emptyList()
                 }
+                val isBack = last == null
                 last = answers.singleOrNull()?.takeIf { it.server == relay }
                 offline = if (answers.isEmpty()) offline + 1 else 0
-                if (answers.isNotEmpty()) alertAbout(controller, answers, readUpTo, askedAtMs)
+                if (answers.isNotEmpty()) alertAbout(controller, answers, readUpTo)
+                // After what this one knows, so that a call that is over doesn't ring.
+                if (isBack && last != null) launch { alertAbout(controller, controller.checkSecondWake(some), readUpTo) }
                 if (last?.report?.waits != true || hurried.isTooOften(askedAtMs)) {
                     // Not all phones at once, for example after the server was restarted.
                     delay(SyncPollingPolicy.backgroundDelayMs(hasActiveCall = false, offline) + Random.nextLong(1_000L))
@@ -377,17 +382,15 @@ class HaydnConnectionService : Service() {
     private suspend fun checkWhileLocked(
         controller: AndroidHaydnBetaController, channels: WakeChannels, readUpTo: (String) -> Long,
     ): Boolean {
-        val askedAtMs = SystemClock.elapsedRealtime()
         val answers = askAll(controller, channels)
         if (answers.isEmpty()) return channels.isEmpty()
-        alertAbout(controller, answers, readUpTo, askedAtMs)
+        alertAbout(controller, answers, readUpTo)
         return true
     }
 
     /** Whether the locked phone already alerted about all that is on the servers. If none answers, nobody knows. */
     private suspend fun nothingSince(controller: AndroidHaydnBetaController, channels: WakeChannels, readUpTo: (String) -> Long): Boolean {
-        val askedAtMs = SystemClock.elapsedRealtime()
-        return watch.nothingSince(askAll(controller, channels), readUpTo, askedAtMs, SystemClock.elapsedRealtime())
+        return watch.nothingSince(askAll(controller, channels), readUpTo, SystemClock.elapsedRealtime())
     }
 
     /** At once, so that a server that is down doesn't hold up hearing that a call is over. */
@@ -407,9 +410,9 @@ class HaydnConnectionService : Service() {
         }
 
     @Synchronized
-    private fun alertAbout(controller: AndroidHaydnBetaController, answers: List<WakeAnswer>, readUpTo: (String) -> Long, askedAtMs: Long) {
+    private fun alertAbout(controller: AndroidHaydnBetaController, answers: List<WakeAnswer>, readUpTo: (String) -> Long) {
         val onCall = controller.wakeChannelsOf(controller.activeCall.value)
-        val signal = watch.take(answers, readUpTo, askedAtMs, SystemClock.elapsedRealtime(), onCall)
+        val signal = watch.take(answers, readUpTo, SystemClock.elapsedRealtime(), onCall)
         // Also for a call that rang and wasn't answered.
         if (signal.message || (lockedCall.value && !signal.ringing)) alertedWhileLocked = HaydnAlerts.post(this)
         lockedCall.value = signal.ringing
@@ -421,10 +424,12 @@ class HaydnConnectionService : Service() {
         val ongoing = call.phase.ongoing || lockedCall
         val locked = keyguard.isKeyguardLocked
         val screenOff = !getSystemService(PowerManager::class.java).isInteractive
-        val hide = (locked || screenOff) && HaydnAppControllerHolder.get(this).state.value.genericLockscreenAlerts
-        val name = if (hide) null else call.peerName.ifBlank { null }
+        val app = HaydnAppControllerHolder.get(this).state.value
+        val hide = (locked || screenOff) && app.genericLockscreenAlerts
+        // Whoever has the unlocked phone may still not be allowed to open Haydn.
+        val name = if (hide || AuthRequirementPolicy.requiresAppLock(app)) null else call.peerName.ifBlank { null }
         val notification = when {
-            HaydnAppControllerHolder.get(this).state.value.storageInitState != StorageInitState.READY ->
+            app.storageInitState != StorageInitState.READY ->
                 quiet(if (keyguard.isDeviceLocked) "Unlock your phone to connect" else "Starting")
             lockedCall && !call.phase.ongoing && !appInFront -> ringing(ActiveCallState(), null, locked = true)
             // The app shows its own call screen.

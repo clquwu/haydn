@@ -97,6 +97,9 @@ class DeviceAndNetworkTest {
         for (proxy in listOf("localhost", "localhost:0", "host:65536", "user@host:80", "host/path:80")) {
             assertTrue(proxy, NetworkPrivacyInput(proxy, "", "", false).invalidProxy)
         }
+        for (proxy in listOf("socks5://127.0.0.1:9050", "socks5h://127.0.0.1:9050", "[::1]:9050")) {
+            assertFalse(proxy, NetworkPrivacyInput(proxy, "", "", false).invalidProxy)
+        }
         assertTrue(NetworkPrivacyInput("", "https://gateway.example/path", "", false).invalidUrl)
         assertTrue(NetworkPrivacyInput("", "http://gateway.example", "", false).invalidUrl)
         for (pin in listOf("a".repeat(63), "b".repeat(129), "z".repeat(96))) {

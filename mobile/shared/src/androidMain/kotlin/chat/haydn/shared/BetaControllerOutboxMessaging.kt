@@ -1025,8 +1025,9 @@ internal suspend fun AndroidHaydnBetaController.pollConversationMessages(meta: C
                 }
                 // Turns the camera and microphone off and tells the other phone, once this chat has been read.
                 if (nextCall.phase == CallPhase.ENDED) controllerScope.launch { endActiveCall(nextCall.endReason ?: "hangup", nextCall.callIdHex) }
-                if (nextCall.phase == CallPhase.CONNECTING && k.sdp.startsWith("v=")) {
+                if (nextCall.phase == CallPhase.CONNECTING) {
                     runCatching {
+                        check(k.sdp.startsWith("v=")) { "no connection details" }
                         webRtcEngine.applyRemoteAnswerSdp(k.callIdHex, meta.peerAccountIdHex, k.sdp)
                     }.onFailure { controllerScope.launch { endActiveCall("connection failed", k.callIdHex) } }
                 }

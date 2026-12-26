@@ -32,10 +32,10 @@ internal suspend fun AndroidHaydnBetaController.memberAnsweredCall(account: Stri
     // They hide their IP address, and no server can carry the call.
     if (answer.relayOnly && call.turnServers.isEmpty()) return groupCallPeerLeft(answer.callIdHex, account)
     synchronized(callSm) { _activeCall.value = callSm.onRemoteAnswerConnecting(answer.callIdHex) }
-    if (answer.sdp.startsWith("v=")) {
-        runCatching { webRtcEngine.applyRemoteAnswerSdp(answer.callIdHex, account, answer.sdp) }
-            .onFailure { groupCallPeerLeft(answer.callIdHex, account) }
-    }
+    runCatching {
+        check(answer.sdp.startsWith("v=")) { "no connection details" }
+        webRtcEngine.applyRemoteAnswerSdp(answer.callIdHex, account, answer.sdp)
+    }.onFailure { groupCallPeerLeft(answer.callIdHex, account) }
 }
 
 /** [account] hung up, declined or lost the connection. The call goes on for as long as anyone else is in it. */

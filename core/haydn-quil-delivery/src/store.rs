@@ -24,6 +24,8 @@ pub(crate) const MINUTE: u64 = 60_000;
 pub(crate) const DAY: u64 = 24 * 60 * MINUTE;
 /// Before a node throws it away after 7 days.
 pub(crate) const SEND_AGAIN: u64 = 6 * DAY;
+/// For this long, nodes that a chat left are still read. The other phone may have written there and be off since.
+pub(crate) const READ_LEFT: u64 = 8 * DAY;
 /// Records this old are gone from Haydn servers too.
 const FORGET_RECORDS: u64 = 90 * DAY;
 /// Of one chat, in bytes. More than a whole record needs.
@@ -35,6 +37,13 @@ pub struct NodeName {
     pub address: String,
     /// `Qm…`, so nobody else can answer for it.
     pub id: Option<String>,
+}
+
+impl NodeName {
+    /// For what is remembered about it. A node that was set up anew at the same address has nothing of what the old one had.
+    pub(crate) fn key(&self) -> String {
+        format!("{} {}", self.address, self.id.as_deref().unwrap_or_default())
+    }
 }
 
 /// Both phones have the same, except for `owner`.
@@ -99,7 +108,12 @@ pub struct Delivery {
     inner: Mutex<Inner>,
     pub(crate) identity: FalconPeerIdentity,
     pub(crate) connections: Mutex<HashMap<NodeName, Arc<Node>>>,
+    pub(crate) connecting: Mutex<HashMap<NodeName, Arc<tokio::sync::Mutex<()>>>>,
     pub(crate) away_until: Mutex<HashMap<NodeName, Instant>>,
+    /// When nodes that a chat left are read again.
+    pub(crate) left_again: Mutex<HashMap<(Id, NodeName), Instant>>,
+    /// When the last day on a node is read again.
+    pub(crate) day_again: Mutex<HashMap<(Id, NodeName), Instant>>,
     pub(crate) proxy: Mutex<Option<String>>,
     /// Counts the phone's networks. Whatever waits for an answer over an earlier one gives up.
     pub(crate) network: tokio::sync::watch::Sender<u64>,
@@ -132,7 +146,8 @@ impl Delivery {
              CREATE TABLE IF NOT EXISTS pieces(grp BLOB NOT NULL, item BLOB NOT NULL, position INTEGER NOT NULL, total INTEGER NOT NULL,
                  body BLOB NOT NULL, at INTEGER NOT NULL, PRIMARY KEY(grp, item, position));
              CREATE TABLE IF NOT EXISTS got(grp BLOB NOT NULL, item BLOB NOT NULL, at INTEGER NOT NULL, told INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(grp, item));
-             CREATE TABLE IF NOT EXISTS places(grp BLOB NOT NULL, node TEXT NOT NULL, inbox BLOB NOT NULL, next INTEGER NOT NULL, PRIMARY KEY(grp, node, inbox));",
+             CREATE TABLE IF NOT EXISTS places(grp BLOB NOT NULL, node TEXT NOT NULL, inbox BLOB NOT NULL, next INTEGER NOT NULL, PRIMARY KEY(grp, node, inbox));
+             CREATE TABLE IF NOT EXISTS left_nodes(grp BLOB NOT NULL, address TEXT NOT NULL, id TEXT NOT NULL, since INTEGER NOT NULL, PRIMARY KEY(grp, address, id));",
         )?;
         // The first test versions wrote them there.
         db.execute("UPDATE chats SET body = json_set(body, '$.secret', '') WHERE json_extract(body, '$.secret') != ''", [])?;
@@ -142,7 +157,10 @@ impl Delivery {
             inner: Mutex::new(Inner { db, secrets, replica: ReplicaServer::new(store, QuotaAdmission, ReplicaLimits::default()) }),
             identity: FalconPeerIdentity::generate(),
             connections: Default::default(),
+            connecting: Default::default(),
             away_until: Default::default(),
+            left_again: Default::default(),
+            day_again: Default::default(),
             proxy: Default::default(),
             network: Default::default(),
             reading: Default::default(),
@@ -173,16 +191,30 @@ impl Delivery {
             return Err(Error::Other("the settings of another chat"));
         }
         let mut inner = self.inner();
+        let known = inner.chats()?.into_iter().find(|known| known.group == chat.group);
+        if known.as_ref() == Some(chat) {
+            return Ok(());
+        }
         inner.replica.configure(&config)?;
         let body = serde_json::to_string(&Chat { secret: String::new(), ..chat.clone() }).map_err(|_| Error::Other("can't be written"))?;
         let waiting = inner.outgoing(group)?;
+        let before = known.map_or(Vec::new(), |known| known.nodes);
+        let now = self.now();
         let work = inner.db.transaction()?;
+        for node in before.iter().filter(|node| !chat.nodes.contains(node)) {
+            let id = node.id.as_deref().unwrap_or_default();
+            work.execute("INSERT OR REPLACE INTO left_nodes(grp, address, id, since) VALUES(?1, ?2, ?3, ?4)", params![group, node.address, id, now])?;
+        }
+        for node in &chat.nodes {
+            let id = node.id.as_deref().unwrap_or_default();
+            work.execute("DELETE FROM left_nodes WHERE grp = ?1 AND address = ?2 AND id = ?3", params![group, node.address, id])?;
+        }
         work.execute(
             "INSERT INTO chats(grp, body) VALUES(?1, ?2) ON CONFLICT(grp) DO UPDATE SET body = excluded.body",
             params![group, body],
         )?;
         for item in waiting {
-            only_on(&work, group, item, |on, _| chat.nodes.iter().any(|node| node.address == on))?;
+            only_on(&work, group, item, |on, _| chat.nodes.iter().any(|node| node.key() == on))?;
         }
         work.commit()?;
         inner.secrets.insert(group, chat.secret.clone());
@@ -196,7 +228,7 @@ impl Delivery {
         // First, so that a chat whose records can't be deleted now is still known and gets another try.
         inner.replica.collect(group, &[], 0)?;
         let work = inner.db.transaction()?;
-        for table in ["chats", "outgoing", "pieces", "got", "places"] {
+        for table in ["chats", "outgoing", "pieces", "got", "places", "left_nodes"] {
             work.execute(&format!("DELETE FROM {table} WHERE grp = ?1"), [group])?;
         }
         work.commit()?;
@@ -283,6 +315,15 @@ impl Inner {
             Ok(chat)
         })
         .collect()
+    }
+
+    /// Nodes that a chat used until a few days ago.
+    pub fn left_nodes(&self, group: Id, now: u64) -> Result<Vec<NodeName>> {
+        let mut find = self.db.prepare_cached("SELECT address, id FROM left_nodes WHERE grp = ?1 AND since > ?2")?;
+        let rows = find.query_map(params![group, now.saturating_sub(READ_LEFT)], |row| {
+            Ok(NodeName { address: row.get(0)?, id: Some(row.get(1)?).filter(|id: &String| !id.is_empty()) })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// The store only goes forward. A clock that was set back must not stop the chat.
@@ -459,6 +500,9 @@ impl Inner {
     pub fn clean_up(&mut self, now: u64) -> Result<()> {
         self.db.execute("DELETE FROM got WHERE told != 0 AND told < ?1", [now.saturating_sub(30 * DAY)])?;
         self.db.execute("DELETE FROM pieces WHERE at < ?1", [now.saturating_sub(30 * DAY)])?;
+        let left = [now.saturating_sub(READ_LEFT)];
+        self.db.execute("DELETE FROM places WHERE (grp, node) IN (SELECT grp, address || ' ' || id FROM left_nodes WHERE since <= ?1)", left)?;
+        self.db.execute("DELETE FROM left_nodes WHERE since <= ?1", left)?;
         self.tick(now)?;
         for chat in self.chats()? {
             self.replica.collect(chat.id()?, &[], FORGET_RECORDS / 1000)?;
@@ -609,7 +653,7 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let delivery = Delivery::open(folder.path(), &HashMap::new()).unwrap();
         let group = [1; 32];
-        let mut take_in = |part: Part| delivery.inner().take_in(group, Packet { got: vec![], parts: vec![part] }, 1_000).unwrap();
+        let take_in = |part: Part| delivery.inner().take_in(group, Packet { got: vec![], parts: vec![part] }, 1_000).unwrap();
         for n in 0..50u8 {
             // One with the wrong name, and one with the right name that is no record.
             take_in(Part { item: [n; 16], index: 0, total: 1, kind: PUT, bytes: vec![n] });

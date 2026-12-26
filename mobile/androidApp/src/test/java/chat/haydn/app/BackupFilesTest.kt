@@ -81,6 +81,9 @@ class BackupFilesTest {
         assertEquals(2, deleted)
         assertTrue(leftover(header))
         assertEquals("the older backup that it should have replaced", 2, deleted)
+        val cut = header.dropLast(10).toByteArray() + "é".toByteArray().first()
+        assertTrue(removeUnfinishedBackup({ readPasswordBackup(cut.inputStream()) }) { deleted++; true })
+        assertEquals(3, deleted--)
         // Nobody knows what is in it, so the user is told.
         assertFalse(removeUnfinishedBackup({ throw IOException() }) { deleted++; true })
         assertEquals(2, deleted)

@@ -50,7 +50,7 @@ class WakeUpsTest {
     private fun answer(server: String, channel: String, now: Long, times: WakeTimes? = null) =
         WakeAnswer(server, listOf(channel), WakeReport(now, if (times == null) emptyMap() else mapOf(channel to times)))
     /** The phone's clock starts at 0 here, when everything was read. */
-    private fun take(atMs: Long, vararg answers: WakeAnswer) = watch.take(answers.toList(), readUpTo = { 0 }, askedAtMs = atMs, nowMs = atMs)
+    private fun take(atMs: Long, vararg answers: WakeAnswer) = watch.take(answers.toList(), readUpTo = { 0 }, nowMs = atMs)
     private val nothing = WakeSignal(message = false, ringing = false)
     private val ringing = WakeSignal(message = false, ringing = true)
 
@@ -151,18 +151,44 @@ class WakeUpsTest {
         val both = WakeTimes(message = 100_800, call = 100_500)
         assertEquals(WakeSignal(message = true, ringing = true), take(1_000, answer("s", "a", 101_000, both)))
         assertEquals(ringing, take(2_000, answer("s", "a", 102_000, both)))
-        assertEquals(nothing, WakeWatch(45_000).take(listOf(answer("s", "a", 101_000, WakeTimes(message = 99_000, call = 99_500))), { 0 }, 1_000, 1_000))
+        assertEquals(nothing, WakeWatch(45_000).take(listOf(answer("s", "a", 101_000, WakeTimes(message = 99_000, call = 99_500))), { 0 }, 1_000))
     }
 
     @Test
     fun whatTheLockedPhoneAlertedIsKnownWhenItIsUnlocked() {
         val first = WakeTimes(message = 100_800)
         take(1_000, answer("s", "a", 101_000, first), answer("s", "b", 101_000))
-        fun known(nowMs: Long, vararg answers: WakeAnswer) = watch.nothingSince(answers.toList(), { 0 }, nowMs, nowMs)
+        fun known(nowMs: Long, vararg answers: WakeAnswer) = watch.nothingSince(answers.toList(), { 0 }, nowMs)
         assertTrue(known(2_000, answer("s", "a", 102_000, first), answer("s", "b", 102_000)))
         assertTrue(known(3_000, answer("s", "a", 103_000, first)), "the server of b is down, so nothing came from there")
         assertFalse(known(3_500), "nobody answers")
         assertFalse(known(4_000, answer("s", "a", 104_000, first), answer("s", "b", 104_000, WakeTimes(message = 103_500))))
+    }
+
+    @Test
+    fun anAnswerThatTookLongerIsNoNews() {
+        assertEquals(nothing, take(1_000, answer("s", "a", 101_000)))
+        val both = WakeTimes(message = 104_000, call = 104_000)
+        assertEquals(WakeSignal(message = true, ringing = true), take(5_000, answer("s", "a", 105_000, both)))
+        // Unlocked. The same server now seems to be 40 ms further behind, and later 40 ms further ahead.
+        watch.clear()
+        assertEquals(nothing, take(60_040, answer("s", "a", 160_000, both)))
+        watch.clear()
+        assertEquals(nothing, take(61_000, answer("s", "a", 161_040, both)))
+        assertEquals(WakeSignal(message = true, ringing = false), take(62_000, answer("s", "a", 162_000, both.copy(message = 161_500))))
+    }
+
+    @Test
+    fun whatOnlyTheSecondServerKnowsIsStillAlerted() {
+        assertEquals(nothing, take(1_000, answer("s", "a", 101_000)))
+        val both = WakeTimes(message = 7_900, call = 7_950)
+        assertEquals(WakeSignal(message = true, ringing = true), take(2_000, answer("t", "a", 9_000, both)), "from before the first question")
+        // Both know this one, but the second server heard of it a moment later.
+        assertEquals(WakeSignal(message = true, ringing = false), take(60_000, answer("s", "b", 160_000, WakeTimes(message = 159_000))))
+        assertEquals(nothing, take(63_000, answer("t", "b", 70_000, WakeTimes(message = 67_000))))
+        // One server missed that a call was over.
+        take(100_000, answer("s", "c", 200_000, WakeTimes(call = 190_000, callEnd = 198_000)))
+        assertEquals(nothing, take(101_000, answer("t", "c", 108_000, WakeTimes(call = 97_100))))
     }
 
     @Test
@@ -208,7 +234,7 @@ class WakeUpsTest {
         assertEquals(listOf(9_000L, 1_000L), listOf("a", "b").map(partly::of))
         fun answers(now: Long) = listOf("a", "b").map { answer("s", it, now, WakeTimes(call = 105_000)) }
         fun rings(channel: String, readUpTo: ReadUpTo) =
-            WakeWatch(45_000).take(answers(110_000).filter { channel in it.channels }, readUpTo::of, 10_000, 10_000).ringing
+            WakeWatch(45_000).take(answers(110_000).filter { channel in it.channels }, readUpTo::of, 10_000).ringing
         assertFalse(rings("a", partly))
         assertTrue(rings("b", partly), "nobody has read that call")
         assertFalse(rings("b", partly.after(10_000, emptyList())))
@@ -231,7 +257,7 @@ class WakeUpsTest {
     @Test
     fun theCallThisPhoneIsOnDoesNotRingAgain() {
         val calls = arrayOf(answer("s", "alice", 101_000, WakeTimes(call = 100_500)), answer("s", "bob", 101_000, WakeTimes(call = 100_600)))
-        fun during(atMs: Long, vararg answers: WakeAnswer) = watch.take(answers.toList(), { 0 }, atMs, atMs, onCall = setOf("alice"))
+        fun during(atMs: Long, vararg answers: WakeAnswer) = watch.take(answers.toList(), { 0 }, atMs, onCall = setOf("alice"))
         assertEquals(nothing, during(1_000, calls[0]))
         assertEquals(ringing, during(1_100, *calls), "someone else")
         assertEquals(nothing, take(2_000, answer("s", "alice", 102_000, WakeTimes(call = 100_500)), answer("s", "bob", 102_000, WakeTimes(call = 100_600, callEnd = 101_500))))

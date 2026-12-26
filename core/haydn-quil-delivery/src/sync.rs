@@ -6,7 +6,7 @@ use haydn_quil_client::node::{Node, NodeError};
 use haydn_quil_client::proto::InboxMessage;
 use serde::Serialize;
 use std::collections::BTreeSet;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// A node that didn't answer isn't asked again for this long.
@@ -17,6 +17,10 @@ const CONFIRM_FROM: usize = 100;
 const NETWORK_CHANGED: &str = "the phone's network changed";
 /// Read again each time: the other person may have two phones, and the clock of one can be behind.
 const OVERLAP: u64 = 5 * 60 * 1000;
+/// Or far behind. So the whole last day is read again too, but only this often.
+const DAY_AGAIN: Duration = Duration::from_secs(60 * 60);
+/// Nodes that a chat left are only read this often. Many of them will be gone.
+const LEFT_AGAIN: Duration = Duration::from_secs(10 * 60);
 /// Requests to one node at the same time.
 const AT_ONCE: usize = 16;
 
@@ -33,6 +37,12 @@ pub struct Synced {
     pub thin: BTreeSet<String>,
     /// Nodes that didn't answer.
     pub away: BTreeSet<String>,
+}
+
+#[derive(Default)]
+struct Found {
+    news: bool,
+    answered: bool,
 }
 
 struct Work {
@@ -88,35 +98,27 @@ impl Delivery {
         let room = Arc::new(tokio::sync::Semaphore::new(AT_ONCE));
         let mut running = tokio::task::JoinSet::new();
         for (index, work) in work.iter().enumerate() {
-            for node in work.chat.nodes.clone() {
-                let place = self.inner().place(work.group, &node.address, &work.theirs.inbox)?;
-                let from = place.min(self.now()).saturating_sub(OVERLAP);
-                let (this, inbox, room) = (self.clone(), work.theirs.inbox, room.clone());
+            let left = self.inner().left_nodes(work.group, self.now())?;
+            let left = left.into_iter().filter(|node| self.is_due(work.group, node)).map(|node| (node, false)).collect::<Vec<_>>();
+            for (node, current) in work.chat.nodes.iter().map(|node| (node.clone(), true)).chain(left) {
+                let place = self.inner().place(work.group, &node.key(), &work.theirs.inbox)?;
+                let (this, work, room) = (self.clone(), work.clone(), room.clone());
                 running.spawn(async move {
                     let _turn = room.acquire_owned().await;
-                    let found = this.ask(&node, |open| async move { open.read(&inbox, from).await }).await;
-                    (index, node, place, found)
+                    let found = this.read_node(&work, &node, place).await;
+                    (index, current, found)
                 });
             }
         }
         let mut read = BTreeSet::new();
         while let Some(done) = running.join_next().await {
-            let (index, node, place, found) = done.map_err(|_| Error::Other("reading was cut off"))?;
-            let Ok(found) = found else { continue };
-            let work = &work[index];
-            read.insert(index);
-            let mut next = place.min(self.now());
-            for message in found {
-                // Anybody can put something into an inbox that they know. Only the other phone moves the place.
-                let Some(packet) = work.theirs.open(&message.message) else { continue };
-                if self.inner().take_in(work.group, packet, self.now())? {
-                    synced.news.insert(work.chat.group.clone());
-                }
-                // Only the node says when it was, and a wrong time must not hide what comes later.
-                next = next.max(message.timestamp.min(self.now()) + 1);
+            let (index, current, found) = done.map_err(|_| Error::Other("reading was cut off"))?;
+            let found = found?;
+            if found.news {
+                synced.news.insert(work[index].chat.group.clone());
             }
-            if next != place {
-                self.inner().set_place(work.group, &node.address, &work.theirs.inbox, next)?;
+            if found.answered && current {
+                read.insert(index);
             }
         }
         for (index, work) in work.iter().enumerate() {
@@ -125,6 +127,59 @@ impl Delivery {
             }
         }
         Ok(())
+    }
+
+    /// Whether it is time to read a node that this chat left.
+    fn is_due(&self, group: Id, node: &NodeName) -> bool {
+        let mut again = self.left_again.lock().unwrap();
+        let now = Instant::now();
+        again.retain(|_, at| *at > now);
+        match again.entry((group, node.clone())) {
+            std::collections::hash_map::Entry::Occupied(_) => false,
+            std::collections::hash_map::Entry::Vacant(free) => {
+                free.insert(now + LEFT_AGAIN);
+                true
+            }
+        }
+    }
+
+    /// Takes in what a node has for a chat since `place`, one page after the other.
+    async fn read_node(&self, work: &Work, node: &NodeName, place: u64) -> Result<Found> {
+        let spot = (work.group, node.clone());
+        let whole_day = self.day_again.lock().unwrap().get(&spot).is_none_or(|at| *at <= Instant::now());
+        let from = place.min(self.now()).saturating_sub(if whole_day { DAY } else { OVERLAP });
+        let found = Mutex::new((Found::default(), place.min(self.now()), None));
+        let take_in = |page: Vec<InboxMessage>| {
+            let mut found = found.lock().unwrap();
+            for message in page {
+                // Anybody can put something into an inbox that they know. Only the other phone moves the place.
+                let Some(packet) = work.theirs.open(&message.message) else { continue };
+                match self.inner().take_in(work.group, packet, self.now()) {
+                    Ok(news) => found.0.news |= news,
+                    Err(why) => {
+                        found.2.get_or_insert(why);
+                        return;
+                    }
+                }
+                // Only the node says when it was, and a wrong time must not hide what comes later.
+                found.1 = found.1.max(message.timestamp.min(self.now()) + 1);
+            }
+        };
+        let take_in = &take_in;
+        let answer = self.ask(node, |open| async move { open.read_pages(&work.theirs.inbox, from, take_in).await }).await;
+        let (mut found, next, problem) = found.into_inner().unwrap();
+        if let Some(why) = problem {
+            return Err(why);
+        }
+        found.answered = answer.is_ok();
+        if found.answered && whole_day {
+            self.day_again.lock().unwrap().insert(spot, Instant::now() + DAY_AGAIN);
+        }
+        // Otherwise it is all read again, which does no harm.
+        if found.answered && next != place {
+            self.inner().set_place(work.group, &node.key(), &work.theirs.inbox, next)?;
+        }
+        Ok(found)
     }
 
     async fn write(self: &Arc<Self>, work: &[Arc<Work>], synced: &mut Synced) -> Result<()> {
@@ -155,7 +210,7 @@ impl Delivery {
         for node in &work.chat.nodes {
             let missing: Vec<(ItemId, u8, Vec<u8>)> = {
                 let items = self.inner().outgoing(work.group)?;
-                let wanted = |item: &Item| item.nodes.len() < work.chat.copies && !item.nodes.contains_key(&node.address);
+                let wanted = |item: &Item| item.nodes.len() < work.chat.copies && !item.nodes.contains_key(&node.key());
                 items.into_iter().filter(wanted).map(|item| (item.id, item.kind, item.body)).collect()
             };
             if missing.is_empty() && !confirm {
@@ -172,7 +227,7 @@ impl Delivery {
                 if self.ask(node, |open| { let message = message.clone(); async move { open.put(message).await } }).await.is_err() {
                     break;
                 }
-                self.inner().stored(work.group, &node.address, &complete, &packet.got, self.now())?;
+                self.inner().stored(work.group, &node.key(), &complete, &packet.got, self.now())?;
                 if !packet.got.is_empty() {
                     // Told once, not on every node. Should it get lost, the other phone sends its messages again.
                     to_confirm.clear();
@@ -193,42 +248,82 @@ impl Delivery {
         F: Send,
     {
         let mut network = self.network.subscribe();
-        if self.away_until.lock().unwrap().get(node).is_some_and(|until| *until > Instant::now()) {
+        if self.is_away(node) {
             return Err(NodeError::Away("it didn't answer a moment ago".to_string()));
         }
         let known = self.connections.lock().unwrap().get(node).cloned();
         if let Some(known) = known {
             let answer = tokio::select! {
-                answer = what(known) => answer,
+                answer = what(known.clone()) => answer,
                 _ = network.changed() => Err(NodeError::Away(NETWORK_CHANGED.to_string())),
             };
             match answer {
-                Err(NodeError::Away(_)) => {
-                    self.connections.lock().unwrap().remove(node);
-                }
+                Err(NodeError::Away(_)) => self.forget_connection(node, &known),
                 answer => return answer,
-            }
+            };
         }
         network.borrow_and_update();
-        let proxy = self.proxy.lock().unwrap().clone();
-        let anew = async {
-            let open = Arc::new(Node::connect_through(proxy.as_deref(), &node.address, node.id.as_deref(), &self.identity).await?);
-            self.connections.lock().unwrap().insert(node.clone(), open.clone());
-            what(open).await
+        let open = tokio::select! {
+            open = self.connect(node) => open?,
+            // Says nothing about the node.
+            _ = network.changed() => return Err(NodeError::Away(NETWORK_CHANGED.to_string())),
         };
         let answer = tokio::select! {
-            answer = anew => answer,
+            answer = what(open.clone()) => answer,
             _ = network.changed() => {
-                // Says nothing about the node.
-                self.connections.lock().unwrap().remove(node);
+                self.forget_connection(node, &open);
                 return Err(NodeError::Away(NETWORK_CHANGED.to_string()));
             }
         };
-        if let Err(NodeError::Away(_)) = answer {
-            self.connections.lock().unwrap().remove(node);
-            self.away_until.lock().unwrap().insert(node.clone(), Instant::now() + PAUSE);
+        // Unless somebody has a newer connection by now.
+        if matches!(answer, Err(NodeError::Away(_))) && self.forget_connection(node, &open) {
+            self.pause(node);
         }
         answer
+    }
+
+    /// Everybody who needs a node at the same time shares one connection.
+    async fn connect(&self, node: &NodeName) -> std::result::Result<Arc<Node>, NodeError> {
+        let turn = self.connecting.lock().unwrap().entry(node.clone()).or_default().clone();
+        let _turn = turn.lock().await;
+        if let Some(open) = self.connections.lock().unwrap().get(node) {
+            return Ok(open.clone());
+        }
+        if self.is_away(node) {
+            return Err(NodeError::Away("it didn't answer a moment ago".to_string()));
+        }
+        let proxy = self.proxy.lock().unwrap().clone();
+        match Node::connect_through(proxy.as_deref(), &node.address, node.id.as_deref(), &self.identity).await {
+            Ok(open) => {
+                let open = Arc::new(open);
+                self.connections.lock().unwrap().insert(node.clone(), open.clone());
+                Ok(open)
+            }
+            Err(why) => {
+                if let NodeError::Away(_) = why {
+                    self.pause(node);
+                }
+                Err(why)
+            }
+        }
+    }
+
+    fn is_away(&self, node: &NodeName) -> bool {
+        self.away_until.lock().unwrap().get(node).is_some_and(|until| *until > Instant::now())
+    }
+
+    fn pause(&self, node: &NodeName) {
+        self.away_until.lock().unwrap().insert(node.clone(), Instant::now() + PAUSE);
+    }
+
+    /// Only this one, and whether it was still in use.
+    fn forget_connection(&self, node: &NodeName, ended: &Arc<Node>) -> bool {
+        let mut connections = self.connections.lock().unwrap();
+        let same = connections.get(node).is_some_and(|open| Arc::ptr_eq(open, ended));
+        if same {
+            connections.remove(node);
+        }
+        same
     }
 
     /// `host:port` of a SOCKS5 proxy that everything goes through from now on.

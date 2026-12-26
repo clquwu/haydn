@@ -27,8 +27,8 @@ const operators = ['Haydn', 'Anna', 'Ben'];
 
 test.skip(!nodes.length || nodes.some((node) => !node.startsWith('10.0.2.2:')), 'no private nodes');
 
-function setNodes(phone: Phone) {
-  const known = nodes.map((node, i) => `${node} ${operators[i] ?? 'Cleo'}`);
+function setNodes(phone: Phone, only = nodes) {
+  const known = only.map((node, i) => `${node} ${operators[i] ?? 'Cleo'}`);
   adb(phone, 'shell', `run-as ${APP} sh -c 'echo "${known.join('\\n')}" > files/quilibrium-nodes'`);
 }
 
@@ -211,6 +211,41 @@ test('any node can stop answering, and all of them', async ({ phones: { alice, b
   }
   // One that didn't answer gets a pause.
   await goesOverNodes(alice, bob, 120_000);
+});
+
+test('a chat that moves to other nodes still gets what lies on the old ones', async ({ phones: { alice, bob } }) => {
+  test.setTimeout(480_000);
+  try {
+    // Each of them once, because only the one who owns the chat chooses the nodes.
+    for (const [reader, writer, name, back] of [[alice, bob, 'Bob', 'Alice'], [bob, alice, 'Alice', 'Bob']] as const) {
+      for (const phone of [alice, bob]) {
+        adb(phone, 'shell', `am force-stop ${APP}`);
+        setNodes(phone, nodes.slice(0, 2));
+        open(phone);
+      }
+      await openChat(alice, 'Bob');
+      await openChat(bob, 'Alice');
+      await goesOverNodes(alice, bob, 90_000);
+      adb(reader, 'shell', `am force-stop ${APP}`);
+      const message = `Before the move ${tag} for ${back}`;
+      await send(writer, message);
+      await expect.poll(() => takenBy(writer).filter((by) => by.length > 1).length, { timeout: 90_000 }).toBeGreaterThan(0);
+      adb(writer, 'shell', `am force-stop ${APP}`);
+      setNodes(reader, nodes.slice(2));
+      open(reader);
+      await openChat(reader, name);
+      await expect(text(reader, message)).toHaveCount(1, { timeout: 30_000 });
+    }
+  } finally {
+    for (const phone of [alice, bob]) {
+      adb(phone, 'shell', `am force-stop ${APP}`);
+      setNodes(phone);
+      open(phone);
+    }
+  }
+  await openChat(alice, 'Bob');
+  await openChat(bob, 'Alice');
+  await goesOverNodes(alice, bob, 90_000);
 });
 
 test('calls ring, connect and end', async ({ phones: { alice, bob } }) => {

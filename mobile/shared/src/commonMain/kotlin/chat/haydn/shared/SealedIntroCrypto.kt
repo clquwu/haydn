@@ -45,6 +45,7 @@ object X25519 {
         val d = LongArray(16).also { it[0] = 1L }
         val e = LongArray(16)
         val f = LongArray(16)
+        val wide = LongArray(31)
         val c121665 = LongArray(16).also {
             it[0] = 0xdb41L
             it[1] = 1L
@@ -63,31 +64,32 @@ object X25519 {
                 sub(a, a, c)
                 add(c, b, d)
                 sub(b, b, d)
-                sq(d, e)
-                sq(f, a)
-                mul(a, c, a)
-                mul(c, b, e)
+                sq(d, e, wide)
+                sq(f, a, wide)
+                mul(a, c, a, wide)
+                mul(c, b, e, wide)
                 add(e, a, c)
                 sub(a, a, c)
-                sq(b, a)
+                sq(b, a, wide)
                 sub(c, d, f)
-                mul(a, c, c121665)
+                mul(a, c, c121665, wide)
                 add(a, a, d)
-                mul(c, c, a)
-                mul(a, d, f)
-                mul(d, b, x)
-                sq(b, e)
+                mul(c, c, a, wide)
+                mul(a, d, f, wide)
+                mul(d, b, x, wide)
+                sq(b, e, wide)
             }
             sel25519(a, b, swap)
             sel25519(c, d, swap)
 
-            inv25519(c, c)
-            mul(a, a, c)
+            inv25519(c, c, wide)
+            mul(a, a, c, wide)
             val out = ByteArray(32)
             pack25519(out, a)
             return out
         } finally {
             z.fill(0)
+            wide.fill(0L)
         }
     }
 
@@ -160,8 +162,9 @@ object X25519 {
         for (i in 0 until 16) o[i] = a[i] - b[i]
     }
 
-    private fun mul(o: LongArray, a: LongArray, b: LongArray) {
-        val t = LongArray(31)
+    /** [t] is only there so that it isn't allocated thousands of times. */
+    private fun mul(o: LongArray, a: LongArray, b: LongArray, t: LongArray) {
+        t.fill(0L)
         for (i in 0 until 16) {
             for (j in 0 until 16) {
                 t[i + j] += a[i] * b[j]
@@ -175,13 +178,13 @@ object X25519 {
         car25519(o)
     }
 
-    private fun sq(o: LongArray, a: LongArray) = mul(o, a, a)
+    private fun sq(o: LongArray, a: LongArray, t: LongArray) = mul(o, a, a, t)
 
-    private fun inv25519(o: LongArray, i: LongArray) {
+    private fun inv25519(o: LongArray, i: LongArray, wide: LongArray) {
         val c = i.copyOf()
         for (a in 253 downTo 0) {
-            sq(c, c)
-            if (a != 2 && a != 4) mul(c, c, i)
+            sq(c, c, wide)
+            if (a != 2 && a != 4) mul(c, c, i, wide)
         }
         for (k in 0 until 16) o[k] = c[k]
     }

@@ -81,6 +81,8 @@ data class QuilibriumUse(
     val otherHas: Long = 0,
     /** Since when one of them no longer wants it. */
     val stoppedAtMs: Long = 0,
+    /** This phone could use a route once, maybe another one than now. */
+    val everRead: Boolean = false,
 ) {
     private val bothWant get() = said && otherSaid
 
@@ -88,9 +90,12 @@ data class QuilibriumUse(
     fun sends(isOwner: Boolean): Boolean =
         bothWant && route != null && saidHas == route.revision && (!isOwner || otherHas == route.revision)
 
-    /** The other phone's may. After it stopped, some can still be under way for as long as nodes keep them. */
+    /**
+     * The other phone's may. After it stopped, some can still be under way for as long as nodes keep them. While the chat
+     * moves to another route, this phone goes on with the one before.
+     */
     fun reads(nowMs: Long): Boolean =
-        route != null && saidHas == route.revision && (stoppedAtMs == 0L || nowMs - stoppedAtMs < READ_ON_MS)
+        route != null && (everRead || saidHas > 0) && (stoppedAtMs == 0L || nowMs - stoppedAtMs < READ_ON_MS)
 
     /** Whether the owner has to choose a route before it says anything: the first, or one over other nodes than before. */
     fun needsRoute(isOwner: Boolean, wants: Boolean, known: List<KnownNode>): Boolean {
@@ -110,14 +115,14 @@ data class QuilibriumUse(
     }
 
     fun afterSaying(word: QuilibriumWord, nowMs: Long): QuilibriumUse =
-        copy(said = word.on, saidHas = if (word.on) word.has else saidHas).stopped(nowMs)
+        copy(said = word.on, saidHas = if (word.on) word.has else saidHas, everRead = everRead || saidHas > 0 || word.has > 0).stopped(nowMs)
 
     fun afterHearing(word: QuilibriumWord, isOwner: Boolean, nowMs: Long): QuilibriumUse {
         val newer = word.route?.takeIf { !isOwner && it.isValid && it.revision > (route?.revision ?: 0L) }
         return copy(otherSaid = word.on, otherHas = if (isOwner) word.has else 0L, route = newer ?: route).stopped(nowMs)
     }
 
-    private fun stopped(nowMs: Long) = copy(stoppedAtMs = if (bothWant) 0L else if (stoppedAtMs == 0L) nowMs else stoppedAtMs)
+    private fun stopped(nowMs: Long) = copy(stoppedAtMs = if (bothWant && saidHas > 0) 0L else if (stoppedAtMs == 0L) nowMs else stoppedAtMs)
 
     private companion object {
         /** Nodes keep a message for 7 days. */

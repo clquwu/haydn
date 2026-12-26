@@ -294,6 +294,57 @@ async fn a_chat_can_move_to_other_nodes() {
     talk(&mut phones, 2).await;
 }
 
+/// The other phone wrote to the old nodes and is off since, so only they have it.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_lies_on_nodes_that_a_chat_left_is_still_read() {
+    let _clock = clock_is_mine().await;
+    let (old, new) = (three_nodes().await, three_nodes().await);
+    let mut phones = two_phones(names(&old), 2);
+    talk(&mut phones, 1).await;
+    phones[0].send("before it was off");
+    assert!(phones[0].sync().await.thin.is_empty());
+    let phone = &mut phones[1];
+    phone.chat.nodes = names(&new);
+    phone.quil.set_chat(&phone.chat).unwrap();
+    phone.quil.set_chat(&phone.chat).unwrap();
+    phone.restart();
+    let synced = phone.sync().await;
+    assert_eq!((synced.news.len(), synced.unread.len()), (1, 0));
+    assert_eq!(phone.read, ["before it was off"]);
+    assert_eq!(phone.sync().await.news.len(), 0);
+    // Old nodes don't count when the new ones don't answer.
+    phone.restart();
+    new.iter().for_each(|node| node.set_full(true));
+    drop(new);
+    assert_eq!(phone.sync().await.unread.len(), 1);
+    // After more than a week, nobody asks them any more.
+    phone.quil.clean_up().unwrap();
+    assert_eq!(phone.read.len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_that_was_set_up_anew_gets_everything_again() {
+    let mut nodes = three_nodes().await;
+    let mut phones = two_phones(names(&nodes), 3);
+    talk(&mut phones, 1).await;
+    phones[0].send("it had this");
+    assert!(phones[0].sync().await.thin.is_empty());
+    for node in &mut nodes {
+        node.replace().await;
+    }
+    for phone in &mut phones {
+        phone.chat.nodes = names(&nodes);
+        phone.quil.set_chat(&phone.chat).unwrap();
+        phone.quil.network_changed();
+    }
+    assert!(phones[0].sync().await.thin.is_empty());
+    assert!(nodes.iter().all(|node| !node.messages().is_empty()));
+    phones[1].sync().await;
+    assert_eq!(phones[1].read, ["it had this"]);
+    phones[1].read.clear();
+    talk(&mut phones, 1).await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn nothing_waits_for_an_answer_over_a_network_that_is_gone() {
     let nodes = three_nodes().await;
@@ -428,8 +479,9 @@ async fn a_node_with_a_wrong_time_hides_nothing() {
     let _mine = clock_is_mine().await;
     let nodes = three_nodes().await;
     let mut phones = two_phones(names(&nodes[..1]), 1);
-    // The last one is from another phone of the same person, whose clock is a minute behind.
-    for (text, time) in [("first", u64::MAX), ("second", i64::MAX as u64 - 1), ("third", clock() - 60_000)] {
+    // The last ones are from another phone of the same person, whose clock is a minute behind, and then hours.
+    let (minute, hours) = (clock() - 60_000, clock() - DAY / 2);
+    for (text, time) in [("first", u64::MAX), ("second", i64::MAX as u64 - 1), ("third", minute), ("fourth", hours)] {
         phones[0].send(text);
         phones[0].sync().await;
         nodes[0].set_last_time(time);
@@ -575,4 +627,16 @@ async fn with_a_proxy_nothing_goes_around_it() {
     let synced = phones[0].sync().await;
     assert_eq!((synced.away.len(), synced.refused.len()), (3, 1));
     assert_eq!(nodes.iter().map(|node| node.messages().len()).sum::<usize>(), before);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn whoever_needs_a_node_at_the_same_time_shares_one_connection() {
+    let nodes = three_nodes().await;
+    let mut phones = two_phones(names(&nodes), 3);
+    phones[0].send("one");
+    let group = phones[0].chat.group.clone();
+    // Reading and sending wait for each other only among themselves.
+    let (read, sent) = tokio::join!(phones[0].quil.sync(None), phones[0].quil.send(&group));
+    assert!(read.unwrap().away.is_empty() && sent.unwrap().away.is_empty());
+    assert_eq!(nodes.iter().map(StandIn::connections).collect::<Vec<_>>(), [1, 1, 1]);
 }

@@ -78,6 +78,21 @@ test('saying goodbye gives up quickly', async () => {
   await assert.rejects(new PhoneChannel(await newLink(), {}).post('bye', {}, 50));
 });
 
+test('after unlinking only the goodbye still goes out', async (t) => {
+  const before = globalThis.fetch;
+  t.after(() => { globalThis.fetch = before; });
+  let sent = 0;
+  globalThis.fetch = async () => { sent += 1; return new Response('', { status: 200 }); };
+  const channel = new PhoneChannel(await newLink(), {});
+  const underWay = channel.post('send', { id: '1' });
+  channel.stop();
+  await assert.rejects(underWay);
+  await assert.rejects(channel.post('send', { id: '2' }));
+  assert.equal(sent, 0);
+  await channel.post('bye');
+  assert.equal(sent, 1);
+});
+
 test('a message the server refuses is not tried forever', async () => {
   const channel = new PhoneChannel(await newLink(), {});
   globalThis.fetch = async () => new Response(null, { status: 400 });

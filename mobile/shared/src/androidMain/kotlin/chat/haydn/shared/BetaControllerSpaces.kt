@@ -517,9 +517,10 @@ internal suspend fun AndroidHaydnBetaController.refreshSpacesNow() {
             val mainMisses = main == hub ||
                 listings.of(main).getOrNull()?.none { it.spaceId == space.id } == true
             if (!mainMisses) return@filter false
-            val has = runCatching { client.hasSpace(main, app.meAccountIdHex, space.id) }
-            if (has.saysDeleted()) refresh.deleted += space.id
-            space.id in refresh.deleted || has.getOrDefault(false)
+            val there = runCatching { client.manifest(main, app.meAccountIdHex, space.id) }
+            if (there.saysDeleted()) refresh.deleted += space.id
+            // A hub that still answers as to a member only forgot it in the list.
+            space.id in refresh.deleted || there.getOrNull()?.let { it.spaceId == space.id && !it.isForMember } == true
         }.map { it.id }.toSet()
         refresh.removed += gone
         val cursors = hubSpaces.filterNot { it.id in gone }.flatMap { sp ->

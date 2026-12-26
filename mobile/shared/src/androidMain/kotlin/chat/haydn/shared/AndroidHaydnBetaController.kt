@@ -603,7 +603,7 @@ class AndroidHaydnBetaController(
         otherChatServers = bundle.chatServers(),
         keyring = serverKeyring,
         outages = serverOutages,
-        uploadsGiveWay = if (givesWay) ({ waitingTurns.get() > 0 }) else null,
+        givesWay = if (givesWay) ({ waitingTurns.get() > 0 }) else null,
         // Only for servers on the signed list. Nobody else learns that somebody uses a server of their own.
         spareForwarders = { target -> serverList?.takeIf { it.identityOf(target) != null }?.let { list -> spareServers + list.servers.map { it.address } }.orEmpty() },
     )

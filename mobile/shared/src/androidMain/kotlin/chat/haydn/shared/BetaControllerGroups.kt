@@ -334,8 +334,7 @@ internal suspend fun AndroidHaydnBetaController.handleIncomingGroupSync(
             // Only the authenticated sender may declare themselves owner of a new group!
             val ownerAcct = syncEvent.ownerAccount ?: return
             if (ownerAcct != senderAccountIdHex) return
-            if (meAcct !in syncEvent.memberAccounts) return
-            if (syncEvent.memberAccounts.size !in 2..8) return
+            if (!canBeGroupOf(syncEvent.memberAccounts, owner = ownerAcct, me = meAcct)) return
             val title = DisplayNamePolicy.clean(syncEvent.title.orEmpty()) ?: return
             // The sender picks the ID, so it must never take the place of a chat that is already here.
             if (gid in bundle.smallGroups || gid in bundle.conversationMeta || bundle.appState.conversations.any { it.id == gid }) return
@@ -385,10 +384,11 @@ internal suspend fun AndroidHaydnBetaController.handleIncomingGroupSync(
             if (expiresAt != null && expiresAt <= nowMs) return
             // Goes through every loaded message, and most of what a call sends doesn't need it.
             val known by lazy { GroupMessages(group, meAcct, hydratedOlderMessages[gid].orEmpty() + groupConvo.messages) }
+            var newId: String? = null
             /** Null if this message is here already. */
-            fun newId() = known.newId(innerEvent.eventIdHex, senderAccountIdHex)
+            fun newId() = known.newId(innerEvent.eventIdHex, senderAccountIdHex).also { newId = it }
             // If the app ends before the caller saves, the disk doesn't know that this was read either, so it is read again.
-            fun keep(next: PersistedBetaBundle) = keepOutcome(alongside(next), savedLater = true)
+            fun keep(next: PersistedBetaBundle) = keepOutcome(alongside(next.withReusedId(gid, newId)), savedLater = true)
             fun show(message: BetaMessage) =
                 keep(bundle.withIncomingMessage(gid, message.copy(senderAccount = senderAccountIdHex), open = foregroundThreadConversationId == gid))
 

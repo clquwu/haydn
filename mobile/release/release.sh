@@ -15,7 +15,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 mobile=$(dirname "$here")
 tools=$(ls -d "${ANDROID_HOME:?}"/build-tools/* | sort -V | tail -1)
 fail() { echo "$*" >&2; exit 1; }
-case $version in *[!0-9.]* | '') fail "The version must look like 0.3.0" ;; esac
+case $version in *[!0-9.]* | '' | .* | *. | *..*) fail "The version must look like 0.3.0" ;; esac
 
 # A test build can be opened up by anybody who holds the phone, and with HAYDN_ALLOW_CHANGES nobody checks what the app
 # is made from. Neither ever goes to a server.
@@ -27,7 +27,9 @@ case $version in *[!0-9.]* | '') fail "The version must look like 0.3.0" ;; esac
 mkdir -p "$OUT"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-if [ -z "${HAYDN_ALLOW_CHANGES:-}" ]; then
+# What the app is made from. Asked again after it was built, because that takes minutes.
+check_source() {
+  [ -z "${HAYDN_ALLOW_CHANGES:-}" ] || return 0
   changes=$(git -C "$mobile" status --porcelain) || fail "Git can't say whether everything is committed. Look at the message above"
   [ -z "$changes" ] || fail "Commit your changes first, so the release can be traced to its source"
   # The libraries aren't in the repository, so nobody would notice old or foreign ones.
@@ -43,7 +45,10 @@ if [ -z "${HAYDN_ALLOW_CHANGES:-}" ]; then
   sh "$core/scripts/quil_built_from.sh" "$libraries/libhaydn_quil_delivery.so" > "$work/quil-built-from" &&
     cmp -s "$work/quil-built-from" "$libraries/quil-built-from" ||
     fail "The library for Quilibrium wasn't built from core as it is now. Build it with core/scripts/build_android_quil.sh arm64-v8a, then run this script again"
-fi
+  commit=$(git -C "$mobile" rev-parse HEAD) || fail "Git can't say which commit this is. Look at the message above"
+}
+check_source
+started_from=${commit:-}
 # Two releases at once would get the same number, and phones would ignore one of them.
 mkdir "$OUT/.running" || fail "Another release is being made. If that isn't so, one was cut off: delete the folder $OUT/.running and try again"
 trap 'rm -rf "$work" "$OUT/.running"' EXIT
@@ -177,6 +182,8 @@ rm -f "$mobile/androidApp/build/outputs/apk/$type/"*.apk
 set -- "$mobile/androidApp/build/outputs/apk/$type/"*.apk
 [ $# = 1 ] && [ -e "$1" ] || fail "Gradle made no app, or more than one: $*"
 built=$1
+check_source
+[ "${commit:-}" = "$started_from" ] || fail "Another commit was checked out while the app was built. Nothing was published. Run this script again"
 "$tools/aapt2" dump badging "$built" > "$work/badging"
 [ "$type" != release ] || ! grep -q '^application-debuggable' "$work/badging" || fail "Gradle made a test build"
 inside=$(sed -n 1p "$work/badging")

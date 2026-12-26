@@ -24,15 +24,28 @@ import java.net.URL
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicBoolean
 
-/** An upload stopped because somebody was waiting for it. */
+/** A request stopped because somebody was waiting for it. */
 internal class GaveWayException : IOException("Something more important came up")
 
-private const val UNDISTURBED_UPLOAD_MS = 2_000L
+private const val UNDISTURBED_MS = 2_000L
 
-private val uploadWatch by lazy {
-    Executors.newSingleThreadScheduledExecutor { Thread(it, "upload-watch").apply { isDaemon = true } }
+private val turnWatch by lazy {
+    Executors.newSingleThreadScheduledExecutor { Thread(it, "turn-watch").apply { isDaemon = true } }
+}
+
+/** Cuts off [conn] once it takes long and [someoneWaits]. */
+private class Turn(conn: HttpURLConnection, someoneWaits: () -> Boolean) {
+    @Volatile var wasCutOff = false
+        private set
+    private val watch = turnWatch.scheduleWithFixedDelay({
+        if (someoneWaits()) {
+            wasCutOff = true
+            conn.disconnect()
+        }
+    }, UNDISTURBED_MS, 250L, TimeUnit.MILLISECONDS)
+
+    fun end() = watch.cancel(false)
 }
 
 /**
@@ -56,8 +69,8 @@ class HttpRelayClient(
     private val otherChatServers: Set<String> = emptySet(),
     private val keyring: ServerKeyring = ServerKeyring(),
     private val outages: ServerOutages = ServerOutages(),
-    /** Asked during an upload that takes long. True cuts it off with a [GaveWayException]. */
-    private val uploadsGiveWay: (() -> Boolean)? = null,
+    /** Asked during a request that takes long. True cuts it off with a [GaveWayException]. */
+    private val givesWay: (() -> Boolean)? = null,
     /** Other servers that can pass a request on to this one when none of the user's own answers. */
     private val spareForwarders: (String) -> List<String> = { emptyList() },
 ) : HaydnRelayApi {
@@ -1922,6 +1935,8 @@ class HttpRelayClient(
                         onUnreachable(base)
                     }
                 }
+            } catch (e: GaveWayException) {
+                throw e
             } catch (_: Throwable) {
                 failoverPool.recordFailure(base, OperatorCapability.SIA, now)
                 onUnreachable(base)
@@ -1951,7 +1966,7 @@ class HttpRelayClient(
                 if (code == 204 || code == 200 || code == 404) {
                     anyOk = true
                 }
-            }
+            }.onFailure { if (it is GaveWayException) throw it }
         }
         anyOk
     }
@@ -2034,6 +2049,8 @@ class HttpRelayClient(
                         onUnreachable(base)
                     }
                 }
+            } catch (e: GaveWayException) {
+                throw e
             } catch (_: Throwable) {
                 failoverPool.recordFailure(base, OperatorCapability.SIA, now)
                 onUnreachable(base)
@@ -2063,7 +2080,7 @@ class HttpRelayClient(
                 if (code == 204 || code == 200 || code == 404) {
                     anyOk = true
                 }
-            }
+            }.onFailure { if (it is GaveWayException) throw it }
         }
         anyOk
     }
@@ -2156,6 +2173,7 @@ class HttpRelayClient(
             extraHeaders.forEach { (k, v) -> setRequestProperty(k, v) }
         }
         val sentAtMs = System.currentTimeMillis()
+        val turn = givesWay?.let { Turn(conn, it) }
         return try {
             val code = conn.responseCode
             outages.answered(server, System.currentTimeMillis())
@@ -2165,8 +2183,11 @@ class HttpRelayClient(
             code to body
         } catch (t: Throwable) {
             runCatching { conn.disconnect() }
+            if (turn?.wasCutOff == true) throw GaveWayException()
             if (t is IOException && !isFile(url)) outages.failed(server, sentAtMs, System.currentTimeMillis())
             throw t
+        } finally {
+            turn?.end()
         }
     }
 
@@ -2234,15 +2255,7 @@ class HttpRelayClient(
             }
         }
         val sentAtMs = System.currentTimeMillis()
-        val gaveWay = AtomicBoolean()
-        val watch = uploadsGiveWay?.takeIf { body != null }?.let { someoneWaits ->
-            uploadWatch.scheduleWithFixedDelay({
-                if (someoneWaits()) {
-                    gaveWay.set(true)
-                    conn.disconnect()
-                }
-            }, UNDISTURBED_UPLOAD_MS, 250L, TimeUnit.MILLISECONDS)
-        }
+        val turn = givesWay?.let { Turn(conn, it) }
         return try {
             held?.started(conn)
             if (body != null) {
@@ -2257,12 +2270,12 @@ class HttpRelayClient(
             code to resp
         } catch (t: Throwable) {
             runCatching { conn.disconnect() }
-            if (gaveWay.get()) throw GaveWayException()
+            if (turn?.wasCutOff == true) throw GaveWayException()
             if (held?.arrived == true && t is SocketTimeoutException) throw NoAnswerException()
             if (t is IOException && (quick || held?.arrived == false)) outages.failed(server, sentAtMs, System.currentTimeMillis())
             throw t
         } finally {
-            watch?.cancel(false)
+            turn?.end()
         }
     }
 

@@ -3,7 +3,9 @@ package chat.haydn.shared
 import kotlinx.serialization.json.Json
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNull
+import kotlin.test.assertTrue
 
 class GroupMessagesTest {
     private val group = SmallGroupMeta(
@@ -43,6 +45,20 @@ class GroupMessagesTest {
         // An older app only names the ID.
         assertNull(one.meant("x" to null))
         assertEquals("from vera", three.meant("x" to null))
+    }
+
+    @Test
+    fun aReusedIdStaysKnownWhenItsMessageIsNoLongerLoaded() {
+        val before = PersistedBetaBundle(smallGroups = mapOf("g" to group))
+        assertEquals(before, before.withReusedId("g", "x"))
+        assertEquals(before, before.withReusedId("g", null))
+        val after = before.withReusedId("g", "x:mallory").smallGroups.getValue("g")
+        val known = GroupMessages(after, "me", emptyList())
+        assertEquals("x:mallory", known.meant("x", "mallory"))
+        assertEquals("x", known.meant("x", "vera"))
+        assertNull(known.meant("x", null), "it could be either")
+        val many = (1..300).fold(before) { bundle, n -> bundle.withReusedId("g", "$n:ada") }.smallGroups.getValue("g").reusedIds
+        assertEquals("101:ada" to "300:ada", many.first() to many.last())
     }
 
     /** Ana became Bea, and then somebody else took the name Ana. */
@@ -110,5 +126,14 @@ class GroupMessagesTest {
         assertEquals(new, HaydnEvent.decode(new.encode()))
         val reaction = event(EventKind.Reaction(target, "👍", "ef".repeat(32)))
         assertEquals(reaction, HaydnEvent.decode(reaction.encode()))
+    }
+
+    @Test
+    fun aGroupHasEverybodyOnceAndItsOwner() {
+        assertTrue(canBeGroupOf(listOf("me", "ann"), owner = "ann", me = "me"))
+        assertTrue(canBeGroupOf(List(6) { "m$it" } + listOf("ann", "me"), owner = "ann", me = "me"))
+        for (bad in listOf(listOf("me", "me"), listOf("me", "bob"), listOf("ann", "bob"), listOf("me", "ann", "ann"), listOf("ann"), List(7) { "m$it" } + listOf("ann", "me"))) {
+            assertFalse(canBeGroupOf(bad, owner = "ann", me = "me"), "$bad")
+        }
     }
 }

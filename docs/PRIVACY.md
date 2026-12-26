@@ -50,6 +50,7 @@ Servers keep encrypted backups of all this for about 8 days, and of message back
 [Quilibrium](https://quilibrium.com) is a network of nodes that many people run. In a chat where both people turned this on, messages go over its nodes instead of Haydn's servers.
 
 - **A node sees** your IP address, when you look for messages, and the time and size of each encrypted message in an inbox with a random address. One phone writes there and the other one reads, so a node can tell **which two IP addresses chat with each other**. The app contacts nodes directly. With a proxy they see the proxy's address.
+- **A node can also tell which inboxes belong to the same phone**, because one connection asks for all of them. That is true with a proxy too.
 - **A node doesn't see** your accounts, your usernames, or anything you write.
 - Each message goes to two nodes. Once Haydn runs some of its own, one copy is on one of ours, and the other on somebody else's. **We could then put together** the times and IP addresses that our nodes see with what our servers know about accounts. As long as we run all of Haydn's own servers we could do that without Quilibrium too. Once somebody independent runs one of them, a node of ours is the weaker spot.
 - Nodes delete messages after 7 days. The sender's phone sends one again if the other phone didn't get it by then.

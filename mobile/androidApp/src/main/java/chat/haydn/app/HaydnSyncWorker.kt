@@ -25,6 +25,8 @@ class HaydnSyncWorker(
 ) : CoroutineWorker(appContext, params) {
 
     override suspend fun doWork(): Result {
+        // The open app checks all the time.
+        if (HaydnConnectionService.appInFront.value) return Result.success()
         // The keys stay closed while the phone is locked. The next turn comes soon enough, and trying again would only make it later.
         if (applicationContext.getSystemService(KeyguardManager::class.java).isDeviceLocked) return Result.success()
         return try {

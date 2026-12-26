@@ -1630,7 +1630,10 @@ private fun HaydnBetaApp(
 
                         BetaScreen.Thread -> {
                             val activeThreadConvo = state.activeConversation
-                            val thread = remember(activeThreadConvo?.messages, activeThreadConvo?.olderUpToMs, activeThreadConvo?.readByPeerUpToMs, activeThreadConvo?.readByPeerAtMs, zone) {
+                            val thread = remember(
+                                activeThreadConvo?.id, activeThreadConvo?.messages, activeThreadConvo?.olderUpToMs, activeThreadConvo?.readByPeerUpToMs,
+                                activeThreadConvo?.readByPeerAtMs, activeThreadConvo?.firstHelloWasReadable, zone,
+                            ) {
                                 HaydnFixtureMapper.thread(activeThreadConvo)
                             }
                             val fixture = remember(chatState, pendingRecoveryWords, chats, thread) {
