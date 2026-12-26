@@ -191,7 +191,7 @@ class SpaceRetriesTest {
         assertTrue(space.isNewSpace("me", "Club", emptySet()))
         assertFalse(space.isNewSpace("me", "Club", setOf("s")))
         assertFalse(space.isNewSpace("other", "Club", emptySet()))
-        assertFalse(space.copy(manifestRevision = 2).isNewSpace("me", "Club", emptySet()))
+        assertTrue(space.copy(manifestRevision = 2).isNewSpace("me", "Club", emptySet()))
     }
 
     private fun hubs(vararg servers: ServerSocket) = HttpSpaceClient(
@@ -227,6 +227,26 @@ class SpaceRetriesTest {
             // Saved now, so the next one is made on the first hub again.
             noted.clear()
             assertEquals(first.server.url, create().first)
+        } }
+    }
+
+    @Test
+    fun aSpaceThatWasHandedOverAlreadyIsNoFailure() = runBlocking {
+        val (me, new) = "a".repeat(64) to "b".repeat(64)
+        var owner = me
+        // The first one does it, but its answer gets lost. The other one has heard of the new owner.
+        val first = localServer().onRequest { socket, _, _ -> owner = new; socket.reply("503 Service Unavailable") }
+        val second = localServer().onRequest { socket, head, _ ->
+            if (head.startsWith("POST")) socket.reply("403 Forbidden")
+            else socket.reply("200 OK", Json.encodeToString(SpaceManifestInfo("s", "Club", founderAccountHex = owner)).toByteArray())
+        }
+        val client = HttpSpaceClient(
+            proofSigner = { _, _, _, _ -> "proof" },
+            tokensByHub = ConcurrentHashMap(listOf(first, second).associate { "${it.url}|$me" to ("token" to Long.MAX_VALUE) }),
+        )
+        first.use { second.use {
+            assertEquals(403, assertFailsWith<SpaceHttpStatusException> { client.transferOwner(listOf(second.url), me, "s", new) }.statusCode)
+            assertEquals(second.url to new, client.transferOwner(listOf(first.url, second.url), me, "s", new).let { it.first to it.second.founderAccountHex })
         } }
     }
 

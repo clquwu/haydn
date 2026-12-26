@@ -5,17 +5,18 @@ import json
 import subprocess
 from pathlib import Path
 
-EXPECTED_COMMIT = "d26be6f1afd5a7af7481944aa139d56d29eb9b80"
+EXPECTED_COMMIT = "3a588983b8bf3a0e184d8c1f94c5efe1e9d85f77"
 EXPECTED_CHANGES = {
     "build.rs", "src/archive.rs", "src/archive/objects_sqlite.rs", "src/client.rs",
     "src/client/pages.rs", "src/driver.rs", "src/lib.rs", "src/storage.rs",
     "src/storage/keys.rs", "src/storage/keys/apple.rs", "src/storage/sqlite.rs",
     "src/storage/sqlite/sections.rs", "tests/sqlite.rs", "src/history.rs",
-    "src/network.rs", "src/concealed/proxy.rs", "tests/network.rs", "src/transport.rs",
+    "src/network.rs", "src/concealed/proxy.rs", "tests/network.rs", "src/transport.rs", "tests/flows.rs", "tests/bootstrap.rs",
+    "src/authority/approvals.rs", "docs/lifecycle.md", "docs/deployment.md",
     "src/replication.rs", "tests/driver.rs", "src/replication/sqlite.rs", "src/crypto.rs",
     "src/crypto/oqs.rs", "src/governance.rs", "src/authority.rs", "src/inventory.rs",
     "src/inventory/durable.rs", "src/client/tests.rs", "src/bootstrap.rs",
-    "src/directory.rs", "src/ratchet.rs", "native/bridge.c", "native/keychain.m",
+    "src/directory.rs", "src/ratchet.rs", "src/shared.rs", "native/bridge.c", "native/keychain.m",
 }
 EXPECTED_ADDITIONS = {
     "src/client/send_operations.rs", "tests/send_recovery.rs", "native/seeded_falcon.c",

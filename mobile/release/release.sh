@@ -70,6 +70,9 @@ for built in "$OUT"/haydn-*.apk; do
   [ "$number" -le "$highest" ] || highest=$number
 done
 [ "$highest" -le "$last" ] || fail "$OUT/last-version-code says $last, but haydn-$highest.apk is there. Write $highest into it"
+# Somebody who lost this folder would start again at 1. Phones ignore such an update, and nothing would compare the keys.
+[ -n "${FIRST_VERSION_CODE:-}" ] || [ -e "$OUT/last-version-code" ] || [ -e "$OUT/latest.json" ] || [ "$highest" != 0 ] ||
+  fail "There is no earlier release in $OUT. If Haydn was never released, set FIRST_VERSION_CODE=1. Otherwise bring that folder back from a backup, or put latest.json from one of your servers and its version_code as last-version-code into it"
 case ${FIRST_VERSION_CODE:-1} in *[!0-9]* | 0*) fail "FIRST_VERSION_CODE must be a number from 1" ;; esac
 code=$((last > ${FIRST_VERSION_CODE:-1} - 1 ? last + 1 : ${FIRST_VERSION_CODE:-1}))
 # Phones refuse a release that breaks these rules, see AppRelease.kt. Nobody would get the update.

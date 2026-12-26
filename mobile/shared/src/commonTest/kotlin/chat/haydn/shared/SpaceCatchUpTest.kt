@@ -61,6 +61,14 @@ class SpaceCatchUpTest {
     }
 
     @Test
+    fun messagesTheHubCannotReadDoNotHideNewerOnes() {
+        val phone = SpaceCatchUp((1L..10L).map(::message), 10, 0)
+        assertFalse(phone.add(SpaceEventsPage(emptyList(), latestSeq = 70)))
+        // The last message comes again, and nothing after it.
+        assertFalse(SpaceCatchUp((1L..10L).map(::message), 10, 0).add(SpaceEventsPage(listOf(message(10)), latestSeq = 70)))
+    }
+
+    @Test
     fun aChannelThatWasMadeAnewDoesNotMixWithTheOldOne() {
         val new = (1L..20L).map { message(it).copy(eventId = "new$it") }
         assertFalse(SpaceCatchUp((1L..10L).map(::message), 10, 0).run(Hub(new, emptyList())))

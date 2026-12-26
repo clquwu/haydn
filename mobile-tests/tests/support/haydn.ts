@@ -1,7 +1,7 @@
 import { expect } from '@mobilewright/test';
 import { execFileSync } from 'node:child_process';
 import { join } from 'node:path';
-import { APP, serial, type Phone } from './phones';
+import { APP, serial, textsOn, type Phone } from './phones';
 
 export const RELAY = process.env.HAYDN_RELAY_URL ?? 'http://10.0.2.2:8787';
 
@@ -119,8 +119,14 @@ export async function openTab(phone: Phone, tab: 'Chats' | 'Spaces' | 'You') {
   }
   // A page that is scrolled down has no close button in sight.
   for (let i = 0; i < 3 && !(await phone.screen.getByLabel('New chat').or(text(phone, 'Spaces')).first().isVisible()); i++) {
-    adb(phone, 'shell', 'input keyevent KEYCODE_BACK');
-    await new Promise((done) => setTimeout(done, 700));
+    // While the app starts there is only what Android shows itself, and going back would close the app.
+    const isStarting = () => textsOn(phone).split('\n').every((line) =>
+      /^$|^(Back|Home|Recents)$|^\d\d?:\d\d|signal|^Battery|notification: |^Error/.test(line));
+    if (isStarting()) await expect.poll(isStarting, { timeout: 30_000 }).toBe(false);
+    else {
+      adb(phone, 'shell', 'input keyevent KEYCODE_BACK');
+      await new Promise((done) => setTimeout(done, 700));
+    }
   }
   await text(phone, tab).last().tap();
 }

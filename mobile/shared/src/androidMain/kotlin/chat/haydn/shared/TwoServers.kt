@@ -28,6 +28,26 @@ internal fun chooseSecondServer(groupIdHex: String, first: String, own: List<Str
     return (list?.othersFirst(clean(first), others) ?: others).firstOrNull()
 }
 
+/** Requests of the SDK for the name of a server's list of messages, and for what is new in it. */
+private val INBOX_REQUESTS = setOf<Byte>(5, 6)
+
+internal fun asksForInbox(request: ByteArray): Boolean = request.getOrNull(4) in INBOX_REQUESTS
+
+/**
+ * The servers whose lists of messages a chat reads, the one to ask first at the start. The SDK notes how far it read each
+ * list, under the name of the server that its endpoint was opened for. So one server may never answer for the other:
+ * it could say that the other's list was read to the end, and then nobody would see what comes in there.
+ */
+internal fun ConversationCryptoMeta.inboxServers(isDown: (String) -> Boolean): List<String> {
+    val both = listOf(originOperatorUrl, secondOperatorUrl).filter { it.isNotEmpty() }
+    return if (both.size == 2 && isDown(both[0])) both.reversed() else both
+}
+
+internal fun AndroidHaydnBetaController.inboxServers(meta: ConversationCryptoMeta): List<String> {
+    val now = System.currentTimeMillis()
+    return meta.inboxServers { serverOutages.skip(OhttpRoutingPolicy.normalizeOrigin(it), now) }
+}
+
 /** Where a new invite can go, and with it the chat. The order differs from invite to invite, with servers that are down last. */
 internal fun serversForInvite(token: String, own: List<String>, isDown: (String) -> Boolean): List<String> =
     own.map(::clean).filter { it.isNotEmpty() }.distinct()

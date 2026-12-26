@@ -104,6 +104,33 @@ class LeavingServersTest {
     }
 
     @Test
+    fun noServerAnswersForTheMessageListOfAnother() {
+        serving(500).use { down -> serving(404).use { forgot -> serving(200).use { up ->
+            val relay = HttpRelayClient(listOf(down.url, forgot.url, up.url), autoTwoHopOhttp = false)
+            for (kind in listOf<Byte>(5, 6)) {
+                val refused = mutableListOf<Boolean>()
+                fun ask(first: java.net.ServerSocket, second: java.net.ServerSocket, on: java.net.ServerSocket) = runCatching {
+                    relay.exchangeDeliveryBlocking(byteArrayOf(0, 0, 0, 1, kind), first.url, second.url, inboxOn = on.url, onNoInbox = { refused += it })
+                }.isSuccess
+                assertFalse(ask(down, up, on = down))
+                assertFalse(ask(up, forgot, on = forgot))
+                assertEquals(listOf(false, true), refused)
+                assertTrue(ask(down, up, on = up))
+                assertEquals(2, refused.size)
+            }
+            // Everything else has the same answer on both.
+            assertTrue(runCatching { relay.exchangeDeliveryBlocking(byteArrayOf(0, 0, 0, 1, 2), down.url, up.url, inboxOn = down.url) }.isSuccess)
+        } } }
+        val chat = ConversationCryptoMeta(
+            groupIdHex = "g", isOwner = true, ownerContactHex = "", ownerPublicKeyHex = "", peerAccountIdHex = "",
+            originOperatorUrl = "a", secondOperatorUrl = "b",
+        )
+        assertEquals(listOf("a", "b"), chat.inboxServers { false })
+        assertEquals(listOf("b", "a"), chat.inboxServers { it == "a" })
+        assertEquals(listOf("a"), chat.copy(secondOperatorUrl = "").inboxServers { true })
+    }
+
+    @Test
     fun aSecondServerThatIsDownDoesNotCostTheWakeUpsOfAnother() = runTest {
         for (names in listOf(listOf("with b", "with c"), listOf("with c", "with b"))) {
             suspend fun ask(vararg up: String) = askForWake("a", names + "only a", mapOf("with b" to "b", "with c" to "c")) { server, channels ->

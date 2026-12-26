@@ -166,8 +166,10 @@ internal class SpaceFormFields(private val hub: String, private var invite: Pars
     val detail = TextFieldState(invite?.inviteCode.orEmpty())
     val address = TextFieldState(invite?.hubUrl ?: hub)
 
-    /** The backup hubs in the link. They don't belong to an address that was typed in. */
-    fun backupsOf(origin: String?): List<String> = invite?.takeIf { it.hubUrl != null && it.hubUrl == origin }?.backupHubs.orEmpty()
+    /** The backup hubs in the link. Nobody there may hear of another Space, or the code for one, that was typed in. */
+    fun backupsOf(origin: String?): List<String> = invite
+        ?.takeIf { it.hubUrl != null && it.hubUrl == origin && it.spaceId == name.value() && it.inviteCode == detail.value() }
+        ?.backupHubs.orEmpty()
 
     fun fill(invite: ParsedSpaceInvite) {
         this.invite = invite

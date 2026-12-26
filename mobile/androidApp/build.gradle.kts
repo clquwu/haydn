@@ -53,8 +53,9 @@ android {
         "../../core/vendor/coppice-client/mobile/android/consumer-rules.pro",
     )
     buildTypes {
-        // For emulators on other computers, once scripts/build_android_coppice.sh has built Coppice for them.
-        if (file("../shared/src/androidMain/jniLibs/x86_64").isDirectory) debug { ndk { abiFilters += "x86_64" } }
+        // For emulators on other computers, once core/scripts has built all libraries for them.
+        val forX86 = listOf("libcoppice_mobile.so", "libcoppice_mobile_jni.so", "libhaydn_quil_delivery.so")
+        if (forX86.all { file("../shared/src/androidMain/jniLibs/x86_64/$it").isFile }) debug { ndk { abiFilters += "x86_64" } }
         release {
             isMinifyEnabled = true
             isShrinkResources = true

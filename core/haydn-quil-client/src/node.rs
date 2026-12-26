@@ -151,12 +151,16 @@ impl Node {
     /// inboxes and not for this one.
     pub async fn read(&self, inbox: &[u8; 32], from: u64) -> Result<Vec<InboxMessage>, NodeError> {
         let mut found = Vec::new();
-        self.read_pages(inbox, from, |page| found.extend(page)).await?;
+        self.read_pages(inbox, from, |page| {
+            found.extend(page);
+            true
+        })
+        .await?;
         Ok(found)
     }
 
-    /// The same, page by page, so that a node that sends a lot doesn't fill the phone's memory.
-    pub async fn read_pages(&self, inbox: &[u8; 32], from: u64, mut each: impl FnMut(Vec<InboxMessage>)) -> Result<(), NodeError> {
+    /// The same, page by page, so that a node that sends a lot doesn't fill the phone's memory. Ends when `each` says no.
+    pub async fn read_pages(&self, inbox: &[u8; 32], from: u64, mut each: impl FnMut(Vec<InboxMessage>) -> bool) -> Result<(), NodeError> {
         let mut any = false;
         // Of the page before, because only its end can come again. All of them would fill the phone's memory.
         let mut seen = HashSet::new();
@@ -193,7 +197,9 @@ impl Node {
             }
             if !found.is_empty() {
                 any = true;
-                each(found);
+                if !each(found) {
+                    return Ok(());
+                }
             }
             // The next page starts with the messages of the last millisecond again. When it has nothing else, either
             // that was all, or more of them share one millisecond than a page holds. Those can't be reached, but later ones can.

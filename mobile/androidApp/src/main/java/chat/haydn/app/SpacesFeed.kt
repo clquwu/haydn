@@ -82,16 +82,15 @@ internal fun rememberSpacesFeed(
             vault != null -> vault.vaultMessages(query)
             !hosted -> emptyList()
             else -> {
-                val rows = if (query.isBlank()) events else space.searchHits(page?.events.orEmpty())
                 val here = events.associateBy { it.eventId }
-                val byId = if (query.isBlank()) here else here + rows.associate { it.eventId to newerOf(it, here[it.eventId], heldThen[it.eventId]) }
-                rows.map { row ->
-                    (byId[row.eventId] ?: row).toMessage(space.manifest, byId).copy(
+                val rows = if (query.isBlank()) events.map { it to here } else quotable(space.searchHits(page?.events.orEmpty()), cid, here, heldThen)
+                rows.map { (row, byId) ->
+                    row.toMessage(space.manifest, byId).copy(
                         fromMe = row.authorAccountHex == me,
                         foundIn = if (row.channelId == cid) null
                             else space.manifest.channels.first { it.channelId == row.channelId }.let { SpaceChannelRef(it.channelId, it.name) },
                     )
-                } + if (query.isBlank()) space.waitingMessages(cid, me, myName, byId) else emptyList()
+                } + if (query.isBlank()) space.waitingMessages(cid, me, myName, here) else emptyList()
             }
         }
     }
@@ -133,7 +132,7 @@ internal fun rememberSpacesFeed(
                 if (it is NotDoneException) {
                     firstOfAll = oldest
                     feedback = it.userMessage
-                }
+                } else if (query.isNotBlank()) feedback = "Couldn’t search older messages. Try again."
             }.isSuccess
         } finally {
             loading = false
@@ -153,7 +152,7 @@ internal fun rememberSpacesFeed(
             loading = false
         }
     }
-    fun found(message: SpaceMessage) = page?.events?.firstOrNull { it.eventId == message.id }
+    fun found(message: SpaceMessage) = page?.events?.firstOrNull { it.eventId == message.id && it.channelId == cid }
         ?.let { found -> newerOf(found, held().firstOrNull { it.eventId == found.eventId }, heldThen[found.eventId]) }
     val react: suspend (SpaceMessage, String) -> Unit = { message, emoji ->
         check(browsing && channel?.canReact == true && !message.deleted)
@@ -163,7 +162,7 @@ internal fun rememberSpacesFeed(
         } else {
             check(hosted)
             val now = controller.toggleSpaceMessageReaction(sid, cid, message.id, emoji, found(message)).getOrThrow()
-            page = page?.run { copy(events = events.map { if (it.eventId == now.eventId) now else it }) }
+            page = page?.run { copy(events = events.map { if (it.eventId == now.eventId && it.channelId == cid) now else it }) }
         }
     }
     val startReply: (SpaceMessage) -> Unit = { message ->

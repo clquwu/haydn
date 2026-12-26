@@ -236,6 +236,11 @@ data class PersistedOutboxDraft(
     /** From then on the event isn't kept here any longer than it has to be. */
     val expiresAtMs: Long? = null,
 ) {
+    /** The group and the message in it that this is a copy of. Every sync asks this while a group message is on its way. */
+    internal val groupMessage: Pair<String, String>? by lazy {
+        runCatching { java.util.Base64.getDecoder().decode(eventBytesB64) }.getOrNull()?.let(::groupMessageIn)
+    }
+
     /** The group this brings a message or an invite of, or an introduction for. Every send asks this of all that waits, and it takes a while to read. */
     internal val bringsGroup: String? by lazy {
         val copy = runCatching { HaydnEvent.decode(java.util.Base64.getDecoder().decode(eventBytesB64)).kind }.getOrNull() as? EventKind.GroupSync
@@ -284,6 +289,8 @@ data class PersistedBetaBundle(
     val chatsWithOldName: Set<String> = emptySet(),
     /** Something was read there, and the other person hasn't been told yet. */
     val chatsToTellRead: Set<String> = emptySet(),
+    /** Chats where so many messages are missing that later ones wait, see [readMailboxPage]. */
+    val chatsWithGap: Set<String> = emptySet(),
     /** Creations of a Space that nobody confirmed, see [makeOnce]. */
     val unsureSpaces: Map<String, Set<String>> = emptyMap(),
     /** Servers that haven't answered since then, while others did. */

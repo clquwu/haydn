@@ -74,8 +74,9 @@ test('what is written on the second and third hub is there once the first is bac
   for (const message of ['On the second', 'On the third']) {
     await expect.poll(() => stored(join(run, 'space-data'), `${message} ${tag}`), { timeout: 150_000 }).toBe(true);
   }
+  // Whoever brought the others' posts looks again after a minute, and only then goes back to the first hub.
   await wait(20);
   for (const phone of [alice, bob]) for (const message of ['On the first', 'On the second', 'On the third']) {
-    await expect(text(phone, `${message} ${tag}`)).toHaveCount(1, { timeout: 30_000 });
+    await expect(text(phone, `${message} ${tag}`)).toHaveCount(1, { timeout: 120_000 });
   }
 });

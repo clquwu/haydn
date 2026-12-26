@@ -351,7 +351,8 @@ internal class SpaceCatchUp(held: List<SpaceMessageInfo>, private val heldSeq: L
 
     /**
      * Adds an answer. False means that the newest page is needed instead: the hub lost something, too much is
-     * missing, this phone doesn't know yet which changes it has seen, or somebody made the channel anew.
+     * missing or can't be read there, this phone doesn't know yet which changes it has seen, or somebody made the
+     * channel anew.
      */
     fun add(page: SpaceEventsPage): Boolean {
         if (page.events.any { new -> bySeq[new.seq].let { it != null && it.eventId != new.eventId } }) return false
@@ -368,7 +369,11 @@ internal class SpaceCatchUp(held: List<SpaceMessageInfo>, private val heldSeq: L
         for (message in page.changes) if (message.eventId in messages) messages[message.eventId] = message
         change = maxOf(change, page.changesUntil)
         val isLast = if (latestSeq == null) page.events.size < PAGE else seq >= latestSeq && change >= page.latestChange
-        isDone = isLast || before == seq to change
+        if (!isLast && before == seq to change) {
+            // The hub may not be able to read the messages in between. The newest page goes past them.
+            if (latestSeq != null && seq < latestSeq) return false
+            isDone = true
+        } else isDone = isLast
         return isDone || ++pages < MOST_PAGES
     }
 

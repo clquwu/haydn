@@ -34,6 +34,74 @@ class UsernameRequestTest {
     }
 }
 
+class LostMessagesTest {
+    private val asked = mutableListOf<String>()
+
+    private fun read(vararg failures: Exception): String {
+        val left = failures.toMutableList()
+        return readMailboxPage { op ->
+            asked += op
+            if (op == "poll_delivery") left.removeFirstOrNull()?.let { throw it }
+            op
+        }
+    }
+
+    @Test
+    fun aFullQueueGivesUpOnWhatIsLostAndReadsAgain() {
+        assertEquals("poll_delivery", read(CoppiceCommandError("limit")))
+        assertEquals(listOf("poll_delivery", "skip_missing", "poll_delivery"), asked)
+    }
+
+    @Test
+    fun whatIsMissingIsOnlyGivenUpOnceTheOtherServerWasRead() {
+        fun read(problem: Exception?, forgot: Boolean) = readOther("first", { problem?.let { throw it } ?: "both" }, { "given up" }) { forgot }
+        assertEquals("both", read(null, forgot = false))
+        assertEquals("first", read(CoppiceCommandError("transport_unavailable"), forgot = false), "it may still have them")
+        assertEquals("given up", read(CoppiceCommandError("transport_unavailable"), forgot = true))
+        assertFailsWith<CoppiceCommandError> { read(CoppiceCommandError("unauthorized"), forgot = true) }
+    }
+
+    @Test
+    fun workThatTheSdkPutOffIsFinished() {
+        fun retries(vararg unfinished: Boolean, problem: String? = null): Int {
+            var n = 0
+            finishWork(unfinished[0], { it }) { op ->
+                assertEquals("retry", op)
+                problem?.let { throw CoppiceCommandError(it) }
+                unfinished.getOrElse(++n) { false }
+            }
+            return n
+        }
+        assertEquals(0, retries(false))
+        assertEquals(2, retries(true, true, false))
+        assertEquals(4, retries(true, true, true, true, true, true), "not for ever")
+        assertEquals(0, retries(true, problem = "transport_unavailable"))
+        assertFailsWith<CoppiceCommandError> { retries(true, problem = "conflict") }
+    }
+
+    @Test
+    fun nothingIsGivenUpOtherwise() {
+        read()
+        assertFailsWith<CoppiceCommandError> { read(CoppiceCommandError("transport_unavailable")) }
+        assertEquals(listOf("poll_delivery", "poll_delivery"), asked)
+    }
+
+    @Test
+    fun itTriesOnlyOnce() {
+        assertFailsWith<CoppiceCommandError> { read(CoppiceCommandError("limit"), CoppiceCommandError("limit")) }
+        assertEquals(3, asked.size)
+    }
+
+    @Test
+    fun largeMessagesCanEndAPageEarly() {
+        assertFalse(isFullPage(emptyList()))
+        assertFalse(isFullPage(List(31) { 1000 }))
+        assertTrue(isFullPage(List(32) { 1 }))
+        assertFalse(isFullPage(List(2) { 500_000 }))
+        assertTrue(isFullPage(List(2) { 600_000 }))
+    }
+}
+
 class InviteServersTest {
     private val own = listOf("https://a.example/", "https://b.example", "https://c.example", "https://a.example")
 

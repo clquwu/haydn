@@ -159,7 +159,7 @@ internal fun ColumnScope.ChannelChat(
         LazyColumn(Modifier.weight(1f).fillMaxWidth(), state = list, reverseLayout = true,
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.Top) {
-            itemsIndexed(messages.asReversed(), key = { _, m -> m.id }) { index, message ->
+            itemsIndexed(messages.asReversed(), key = { _, m -> listOfNotNull(m.foundIn?.id, m.id).joinToString(":") }) { index, message ->
                 val previous = messages.getOrNull(messages.lastIndex - index - 1)
                 val day = message.timestamp.takeIf { it > 0 }?.let(::dayOf)
                 val newDay = query.isBlank() && day != null && day != previous?.let { dayOf(it.timestamp) }

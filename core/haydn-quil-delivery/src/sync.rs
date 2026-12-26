@@ -173,11 +173,12 @@ impl Delivery {
                 let Some(packet) = work.theirs.open(&message.message) else { continue };
                 if let Err(why) = self.inner().take_in(work.group, packet, self.now()) {
                     found.2.get_or_insert(why);
-                    return;
+                    return false;
                 }
                 // Only the node says when it was, and a wrong time must not hide what comes later.
                 found.1 = found.1.max(message.timestamp.min(self.now()) + 1);
             }
+            true
         };
         let take_in = &take_in;
         let answer = self.ask(node, |open| async move { open.read_pages(&work.theirs.inbox, from, take_in).await }).await;
@@ -242,9 +243,10 @@ impl Delivery {
         let mut confirm = is_time_to_confirm(&to_confirm, since, now);
         for node in &work.chat.nodes {
             let missing: Vec<(ItemId, u8, Vec<u8>)> = {
-                let items = self.inner().outgoing(work.group)?;
+                let inner = self.inner();
                 let wanted = |item: &Item| item.nodes.len() < work.chat.copies && !item.nodes.contains_key(&node.key());
-                items.into_iter().filter(wanted).map(|item| (item.id, item.kind, item.body)).collect()
+                let items = inner.outgoing(work.group)?.into_iter().filter(wanted);
+                items.map(|item| Ok((item.id, item.kind, inner.body(work.group, &item)?))).collect::<Result<_>>()?
             };
             if missing.is_empty() && !confirm {
                 continue;

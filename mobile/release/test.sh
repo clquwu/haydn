@@ -113,7 +113,11 @@ seen() { sed 's/.*"release":"\([^"]*\)".*/\1/' "$work/$1/latest.json" | openssl 
 # One field of the announcement on a server
 announced() { python3 -I -c 'import base64, json, sys; print(json.loads(base64.b64decode(json.load(open(sys.argv[1]))["release"]))[sys.argv[2]])' "$work/$1/latest.json" "$2"; }
 
+! release || fail "started at 1 without being told that nothing was released before"
+grep -q "set FIRST_VERSION_CODE=1" "$work/said" || fail "nothing said about the first release"
+echo "FIRST_VERSION_CODE=1" >> "$work/settings"
 release || fail "a release"
+sed -i.old '/^FIRST_VERSION_CODE/d' "$work/settings"
 is "$(seen fi) $(seen pl)" "1 1" "the first release"
 grep -q "haydn.versionCode=1 " "$work/fi/haydn-1.apk" || fail "the app has another number"
 unzip -p "$work/fi/haydn-1.apk" arguments | grep -q "haydn.releaseServers=https://fi.example,https://spare.example " || fail "the app has other spare servers"

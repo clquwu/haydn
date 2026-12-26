@@ -94,7 +94,6 @@ pub enum Reply {
 pub(crate) struct Item {
     pub id: ItemId,
     pub kind: u8,
-    pub body: Vec<u8>,
     /// Which nodes have it, and since when.
     pub nodes: BTreeMap<String, u64>,
 }
@@ -272,7 +271,9 @@ impl Delivery {
             REGISTER => {
                 let registration = DeliveryRegistration::from_bytes(body)?;
                 match inner.replica.register(&registration) {
-                    Ok(()) | Err(coppice::Error::Conflict) => (),
+                    Ok(()) => (),
+                    // A newer one came from the other phone, which would never confirm this one.
+                    Err(coppice::Error::Conflict) => return Ok(Reply::Done(done())),
                     Err(error) => return Err(error.into()),
                 }
                 inner.queue(group, kind, body)?;
@@ -300,7 +301,8 @@ impl Delivery {
         // The server may not know yet who can write in this chat now.
         let registration = inner.replica.storage().registration(group)?;
         let first = registration.map(|registration| make_request(REGISTER, &registration.to_bytes()));
-        Ok(first.into_iter().chain(left.into_iter().map(|item| make_request(PUT, &item.body))).collect())
+        let left = left.iter().map(|item| Ok(make_request(PUT, &inner.body(group, item)?)));
+        first.into_iter().map(Ok).chain(left).collect()
     }
 
     /// Whether something waits that no node took yet.
@@ -364,18 +366,22 @@ impl Inner {
         Ok(())
     }
 
-    /// Everything that the other phone hasn't confirmed, oldest first.
+    /// Everything that the other phone hasn't confirmed, oldest first. [`Self::body`] has what is in it.
     pub fn outgoing(&self, group: Id) -> Result<Vec<Item>> {
-        let mut find = self.db.prepare_cached("SELECT item, kind, body, nodes FROM outgoing WHERE grp = ?1 ORDER BY sequence")?;
+        let mut find = self.db.prepare_cached("SELECT item, kind, nodes FROM outgoing WHERE grp = ?1 ORDER BY sequence")?;
         let rows = find.query_map([group], |row| {
             Ok(Item {
                 id: row.get(0)?,
                 kind: row.get(1)?,
-                body: row.get(2)?,
-                nodes: serde_json::from_str(&row.get::<_, String>(3)?).unwrap_or_default(),
+                nodes: serde_json::from_str(&row.get::<_, String>(2)?).unwrap_or_default(),
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn body(&self, group: Id, item: &Item) -> Result<Vec<u8>> {
+        let mut find = self.db.prepare_cached("SELECT body FROM outgoing WHERE grp = ?1 AND item = ?2")?;
+        Ok(find.query_row(params![group, item.id], |row| row.get(0))?)
     }
 
     /// What has been on a node for so long that it is about to throw it away goes there again. So does what is there
@@ -464,6 +470,8 @@ impl Inner {
         for item in packet.got {
             self.db.execute("DELETE FROM outgoing WHERE grp = ?1 AND item = ?2", params![group, item])?;
         }
+        // Added up once: a packet can have thousands of small parts, and there can be as many of them here.
+        let mut stored = None;
         for part in packet.parts {
             let had: Option<u64> = self
                 .db
@@ -478,9 +486,11 @@ impl Inner {
                 continue;
             }
             let (item, kind) = (part.item, part.kind);
-            let Some(body) = self.complete(group, part, now)? else { continue };
+            let Some(body) = self.complete(group, part, now, &mut stored)? else { continue };
             let added = item_id(kind, &body) == item && self.add(group, kind, &body)?;
-            self.db.execute("DELETE FROM pieces WHERE grp = ?1 AND item = ?2", params![group, item])?;
+            if self.db.execute("DELETE FROM pieces WHERE grp = ?1 AND item = ?2", params![group, item])? > 0 {
+                stored = None;
+            }
             // Rubbish leaves nothing behind, or there would be no end to it.
             if !added {
                 continue;
@@ -490,29 +500,44 @@ impl Inner {
         Ok(())
     }
 
-    fn complete(&mut self, group: Id, part: Part, now: u64) -> Result<Option<Vec<u8>>> {
+    fn complete(&mut self, group: Id, part: Part, now: u64, stored: &mut Option<u64>) -> Result<Option<Vec<u8>>> {
         if part.total == 1 {
             return Ok(Some(part.bytes));
         }
         if part.total > MOST_PARTS {
             return Ok(None);
         }
-        self.db.execute(
-            "INSERT OR IGNORE INTO pieces(grp, item, position, total, body, at) VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+        const SIZE: &str = "coalesce(sum(length(body) + 4096), 0)";
+        let before = match *stored {
+            Some(size) => size,
+            None => self.db.prepare_cached(&format!("SELECT {SIZE} FROM pieces WHERE grp = ?1"))?.query_row([group], |row| row.get(0))?,
+        };
+        let new = self.db.prepare_cached("INSERT OR IGNORE INTO pieces(grp, item, position, total, body, at) VALUES(?1, ?2, ?3, ?4, ?5, ?6)")?.execute(
             params![group, part.item, part.index, part.total, part.bytes, now],
         )?;
-        // The chat's own quota only counts whole records. The oldest unfinished ones go first.
-        loop {
-            let size: u64 = self.db.query_row("SELECT coalesce(sum(length(body) + 4096), 0) FROM pieces WHERE grp = ?1", [group], |row| row.get(0))?;
-            if size <= MOST_PIECES {
-                break;
+        let mut size = before + if new > 0 { part.bytes.len() as u64 + 4096 } else { 0 };
+        // The chat's own quota only counts whole records. The oldest unfinished ones go first, and some more of them than
+        // needed, so that not every part has to look for them.
+        if size > MOST_PIECES {
+            let others: Vec<(ItemId, u64)> = self
+                .db
+                .prepare(&format!("SELECT item, {SIZE} FROM pieces WHERE grp = ?1 AND item != ?2 GROUP BY item ORDER BY min(at), min(rowid)"))?
+                .query_map(params![group, part.item], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            for (item, bytes) in others {
+                if size <= MOST_PIECES / 4 * 3 {
+                    break;
+                }
+                self.db.execute("DELETE FROM pieces WHERE grp = ?1 AND item = ?2", params![group, item])?;
+                size -= bytes;
             }
-            let oldest = "SELECT item FROM pieces WHERE grp = ?1 AND item != ?2 ORDER BY at, rowid LIMIT 1";
-            if self.db.execute(&format!("DELETE FROM pieces WHERE grp = ?1 AND item = ({oldest})"), params![group, part.item])? == 0 {
+            if size > MOST_PIECES {
                 self.db.execute("DELETE FROM pieces WHERE grp = ?1", [group])?;
+                *stored = Some(0);
                 return Ok(None);
             }
         }
+        *stored = Some(size);
         let of_item = params![group, part.item, part.total];
         let have: u64 = self.db.query_row("SELECT count(*) FROM pieces WHERE grp = ?1 AND item = ?2 AND total = ?3", of_item, |row| row.get(0))?;
         if have < part.total.into() {
@@ -724,7 +749,9 @@ mod tests {
         for n in 0..40u8 {
             take_in(Part { item: [n; 16], index: 0, total: 2, kind: PUT, bytes: vec![n; 1024 * 1024] });
         }
-        assert_eq!(count(&delivery, "pieces"), 31);
+        // At most 31 have room. When one more comes, a quarter goes.
+        let kept = count(&delivery, "pieces");
+        assert!((23..=31).contains(&kept), "{kept}");
         let left: Vec<u8> = delivery.inner().db.query_row("SELECT item FROM pieces ORDER BY rowid DESC LIMIT 1", [], |row| row.get(0)).unwrap();
         assert_eq!(left, [39; 16], "the newest stays");
 
@@ -733,11 +760,19 @@ mod tests {
             Part { item: item_id(9, &item.to_be_bytes()), index, total, kind: PUT, bytes: vec![0] }
         };
         take_in(part(0, 0, MOST_PARTS + 1));
-        assert_eq!(count(&delivery, "pieces"), 31);
+        assert_eq!(count(&delivery, "pieces"), kept);
         for item in 0..9 {
             (0..MOST_PARTS - 1).for_each(|index| take_in(part(item, index, MOST_PARTS)));
         }
         assert!(count(&delivery, "pieces") <= MOST_PIECES / 4096);
+        // Many in one packet, which also comes again, and a whole record between them.
+        delivery.inner().db.execute("DELETE FROM pieces", []).unwrap();
+        let many = || (100..112).flat_map(|item| (0..900).map(move |index| part(item, index, MOST_PARTS))).collect::<Vec<_>>();
+        for _ in 0..3 {
+            delivery.inner().take_in(group, Packet { got: vec![], parts: many() }, 1_000).unwrap();
+            let bytes: u64 = delivery.inner().db.query_row("SELECT sum(length(body) + 4096) FROM pieces", [], |row| row.get(0)).unwrap();
+            assert!((MOST_PIECES / 2..=MOST_PIECES).contains(&bytes), "{bytes}");
+        }
     }
 
     #[test]

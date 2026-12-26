@@ -44,6 +44,10 @@ for abi in "$@"; do
     clang="$toolchain_bin/${target}28-clang"
     [ -x "$clang" ] || { echo "Missing compiler wrapper: $clang" >&2; exit 1; }
 
+    # What they are built from, for mobile/release/release.sh. On lines of their own, because only there a failure of Git
+    # ends the script.
+    commit="$(git -C "$coppice_root" rev-parse HEAD)"
+    changes="$(git -C "$coppice_root" status --porcelain)"
     echo "=== Building coppice-mobile for $abi ($target) ==="
     env COPPICE_ANDROID_ABI="$abi" \
         "CC_$suffix=$clang" "CXX_$suffix=$clang++" "AR_$suffix=$toolchain_bin/llvm-ar" \
@@ -68,10 +72,8 @@ for abi in "$@"; do
         "$coppice_root/mobile/android/jni/coppice_android_keystore.c" \
         -L "$new" -lcoppice_mobile \
         -o "$new/libcoppice_mobile_jni.so"
-    # What they were built from and their hashes, for mobile/release/release.sh.
-    # On lines of their own, because only there a failure of Git ends the script.
-    commit="$(git -C "$coppice_root" rev-parse HEAD)"
-    changes="$(git -C "$coppice_root" status --porcelain)"
+    now="$(git -C "$coppice_root" rev-parse HEAD)"
+    [ "$now" = "$commit" ] || { echo "The source was changed during the build. Build it again" >&2; exit 1; }
     {
         echo "$commit${changes:+-changed}"
         for library in libcoppice_mobile.so libcoppice_mobile_jni.so; do

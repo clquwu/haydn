@@ -277,8 +277,9 @@ internal suspend fun HttpSpaceClient.bringPostsTo(main: String, space: BetaSpace
                         tooSoon = true
                         break
                     }
-                    // Otherwise it won't take this one later either.
                     if (status !in 400..499 || status in setOf(401, 408)) return null
+                    // This account may not post there any more, but an admin's phone can still bring it.
+                    if (status == 403) hasAll = false
                 }
             }
         }
@@ -312,8 +313,11 @@ private suspend fun HttpSpaceClient.missingPosts(here: String, main: String, me:
             isWhole = older.isStart()
             there = older + there
         }
-        // Nobody knows what the main hub has before that.
-        if (!isWhole && there.first().createdAtMs > oldest.createdAtMs) return MissingPosts(own, hasOthers = true)
+        // Nobody knows what the main hub has before that. A post that it has already doesn't get there twice.
+        if (!isWhole && there.first().createdAtMs > oldest.createdAtMs) {
+            val known = there.mapTo(HashSet()) { it.eventId }
+            return MissingPosts(posts.filter { !it.deleted && it.authorAccountHex == me && it.eventId !in known } + own, hasOthers = true)
+        }
         val new = posts.missingIn(there, isWhole)
         own = new.filter { it.authorAccountHex == me } + own
         if (new.any { it.authorAccountHex != me }) hasOthers = true

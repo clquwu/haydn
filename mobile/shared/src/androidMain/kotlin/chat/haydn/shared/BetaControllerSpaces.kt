@@ -56,6 +56,7 @@ internal suspend fun AndroidHaydnBetaController.createSpaceNow(
         unsure = { serializedTx { bundle.unsureSpaces[it] } },
         note = { attempt, had ->
             serializedTx {
+                requireStill(app.meAccountIdHex)
                 val others = bundle.unsureSpaces - attempt
                 commitBundle(bundle.copy(unsureSpaces = if (had == null) others else others + (attempt to had)))
             }
@@ -69,6 +70,7 @@ internal suspend fun AndroidHaydnBetaController.createSpaceNow(
         membershipVerified = true,
     )
     serializedTx {
+        requireStill(app.meAccountIdHex)
         val now = bundle.appState
         require(now.spaces.none { it.id == space.id }) { "The server returned a Space you already have." }
         commitBundle(bundle.copy(
@@ -98,8 +100,17 @@ internal class JoinedSpace(val held: BetaSpace?, val asked: List<String>, val hu
 internal suspend fun AndroidHaydnBetaController.joinSpaceNow(
     spaceId: String, inviteCode: String, hubUrl: String?, backupHubUrls: List<String>,
 ): BetaSpace = spaceHubUpkeep.inTurn(spaceId.trim()) {
-    val joined = askToJoin(serializedTx { bundle.appState }, spaceId, inviteCode, hubUrl, backupHubUrls)
-    serializedTx { saveJoinedLocked(joined) }
+    val app = serializedTx { bundle.appState }
+    val joined = askToJoin(app, spaceId, inviteCode, hubUrl, backupHubUrls)
+    serializedTx {
+        requireStill(app.meAccountIdHex)
+        saveJoinedLocked(joined)
+    }
+}
+
+/** Somebody may have erased the account and started another one while a hub was asked. */
+private fun AndroidHaydnBetaController.requireStill(account: String) {
+    if (bundle.appState.meAccountIdHex != account) throw CancellationException("The account isn't on this phone any more.")
 }
 
 /** [listed] is what the hub says about a restored Space, or null if this account isn't in it any more. */

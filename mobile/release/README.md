@@ -19,6 +19,8 @@
 
        mobile/release/release.sh ~/haydn-keys/settings 0.3.0 "What is new, in a sentence or two."
 
+   The very first release needs `FIRST_VERSION_CODE=1` in front of that line. Later ones take their number from the folder `OUT`, so keep a copy of it: without it, the script stops instead of starting again at 1.
+
 It builds the shrunk app, signs it, writes the signed file `latest.json` and the download page, and copies them with the signed list of servers to the servers in `PUBLISH_TO`. The spare one belongs there too. The app itself goes first and `latest.json` last, so a phone never hears about a release that isn't there yet.
 
 Before it builds, it lets the app's own code check the list of servers. Every try takes a new number, so numbers can be missing. If something goes wrong, correct what the message says and run it again.

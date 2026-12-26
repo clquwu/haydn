@@ -269,10 +269,12 @@ class SpaceCopiesTest {
             var closed = false
             var down = false
             var slow = ""
+            var readOnly = false
             val url = localServer().onRequest { socket, head, body ->
                 when {
                     closed -> socket.reply("403 Forbidden")
                     down -> socket.reply("503 Service Unavailable")
+                    readOnly && head.startsWith("POST") && "/digests" !in head -> socket.reply("403 Forbidden")
                     slow.isNotEmpty() && head.startsWith("POST") && slow in head -> socket.reply("429 Too Many Requests")
                     "/digests" in head -> socket.reply("200 OK", Json.encodeToString(listOf("general", "other").filter { "\"$it\"" in body }.map { SpaceDigestInfo("s", it, 9, 9, latestAtMs = now) }).toByteArray())
                     head.startsWith("GET") -> {
@@ -359,10 +361,19 @@ class SpaceCopiesTest {
 
         // So much was written on the main hub since that nobody gets to the time of a post that is only on the other one.
         backup.posts.clear()
-        backup.posts += post("hers", "ann", 1)
+        backup.posts += listOf(post("hers", "ann", 1), post("old own", "bob", 2))
         main.posts.clear()
-        main.posts += List(10_400) { post("new$it", "ann", 2L + it) }
+        main.posts += List(10_400) { post("new$it", "ann", 3L + it) }
         assertFalse(mayGoBack())
+        assertEquals("old own", main.posts.last().eventId, "his own one is brought all the same")
+        assertEquals(10_401, main.posts.size)
+
+        // Bob may only read there now, so his post waits for an admin.
+        main.posts.clear()
+        backup.posts -= backup.posts.first()
+        main.readOnly = true
+        assertFalse(mayGoBack())
+        main.readOnly = false
         backup.posts.clear()
         backup.posts += post("own", "bob", 1)
 

@@ -315,6 +315,8 @@ class AndroidHaydnBetaController(
         val isOwner: Boolean,
         val myMemberIdHex: String,
         val peerMemberIdHex: String,
+        /** Also says for which server it is. */
+        val config: String,
     )
 
     internal var cachedEndpointKey: CachedEndpointKey? = null
@@ -4063,12 +4065,17 @@ class AndroidHaydnBetaController(
         else spaceHubUpkeep.lock.withLock { copyBetweenHubs(space, space.activeHubUrl.ifBlank { space.hubs.first() }) }
     }
 
-    internal fun existingEndpointConfig(meta: ConversationCryptoMeta, epNs: String): ByteArray =
+    /** Opens the endpoint for reading the messages on [server]. */
+    internal fun existingEndpointConfig(
+        meta: ConversationCryptoMeta,
+        epNs: String,
+        server: String? = inboxServers(meta).firstOrNull(),
+    ): ByteArray =
         JSONObject()
             .put("version", 1)
             .put("path", endpointPath(meta.groupIdHex, meta.endpointAttempt).absolutePath)
             .put("namespace", epNs)
-            .put("server", meta.serverIdHex.ifEmpty { serverIdForOperator(meta.originOperatorUrl) })
+            .put("server", if (server == null) meta.serverIdHex.ifEmpty { serverIdForOperator(null) } else serverIdForOperator(server))
             .put("owner_contact", meta.ownerContactHex)
             .put("mode", JSONObject().put("kind", "existing"))
             .toString()
@@ -4079,17 +4086,22 @@ class AndroidHaydnBetaController(
         relay: HttpRelayClient,
         allowEgress: Boolean,
         ownerSession: Pair<String, String>?,
+        /** The server that the endpoint is for didn't give its list of messages. */
+        onNoInbox: (refused: Boolean) -> Unit = {},
         /** For a chat over Quilibrium: ask its servers now, instead of what came from the nodes. */
         atServer: () -> Boolean = { false },
-    ): CoppiceByteTransport = CoppiceByteTransport { kind, _, req ->
+    ): CoppiceByteTransport = CoppiceByteTransport { kind, route, req ->
         // Audit H-04, R2-C02, R4-H01: fence delivery egress whenever live OR persisted quarantine is active!
         if (!allowEgress || meta.egressFenced || isConversationFenced(meta.groupIdHex)) {
             throw IOException("Transport egress fenced pending device revocation reconciliation")
         }
         val strictOp = meta.originOperatorUrl.ifEmpty { null }
         if (kind == 0) {
+            val second = meta.secondOperatorUrl.ifEmpty { null }
             fun askServer(request: ByteArray) = relay.exchangeDeliveryBlocking(
-                request, strictOp, meta.secondOperatorUrl.ifEmpty { null },
+                request, strictOp, second,
+                inboxOn = second?.takeIf { route.toHexLower() == serverIdForOperator(it) } ?: strictOp,
+                onNoInbox = onNoInbox,
                 onLostChat = { chatsLostByServer += meta.groupIdHex },
                 onRefused = { refusedChats += meta.groupIdHex },
             )
@@ -4169,6 +4181,7 @@ class AndroidHaydnBetaController(
             isOwner = meta.isOwner,
             myMemberIdHex = meta.myMemberIdHex,
             peerMemberIdHex = meta.peerMemberIdHex,
+            config = epCfg.toString(Charsets.UTF_8),
         )
         val canReuse = meta.enrollmentComplete && !isConversationFenced(meta.groupIdHex)
         if (!canReuse) {

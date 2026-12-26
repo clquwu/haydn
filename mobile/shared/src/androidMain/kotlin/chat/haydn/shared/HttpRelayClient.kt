@@ -414,6 +414,10 @@ class HttpRelayClient(
         onLostChat: () -> Unit = {},
         /** No server of this chat knows it any more. */
         onRefused: () -> Unit = {},
+        /** Which of its two servers has to answer when [requestBytes] asks for a server's list of messages, see [inboxServers]. */
+        inboxOn: String? = null,
+        /** That one didn't. Says whether it doesn't know the chat any more. */
+        onNoInbox: (refused: Boolean) -> Unit = {},
     ): ByteArray {
         fun on(server: String?) = executePinnedOrFailoverBlocking(OperatorCapability.EDGE, server) { base ->
             val (code, reply) = sendRaw("POST", "$base/v1/delivery", requestBytes, "application/octet-stream", 12_000, MAX_RPC_BYTES)
@@ -429,10 +433,17 @@ class HttpRelayClient(
                 throw e
             }
         }
+        if (inboxOn != null && asksForInbox(requestBytes)) {
+            return try {
+                on(inboxOn)
+            } catch (e: IOException) {
+                onNoInbox(e is RefusedException)
+                throw e
+            }
+        }
         return try {
             on(strictOperatorUrl)
         } catch (first: IOException) {
-            // The SDK keeps its place in each server's list of messages, so it can go back and forth.
             try {
                 on(secondUrl).also { if (first is RefusedException) onLostChat() }
             } catch (second: IOException) {

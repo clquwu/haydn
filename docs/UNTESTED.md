@@ -131,6 +131,7 @@ Already covered on two phones: setup, invites, text, reply, reaction, offline se
 - [x] A Space link whose first server is down: the app asks the two others in the link (U)
 - [x] A locked phone in deep sleep gets a message and a call at once
 - [ ] A locked phone uses little mobile data and battery overnight (N)
+- [x] A chat goes on after a server lost several hundred of its messages, more than the SDK looks for by itself
 - [x] A chat on two servers: each of them going down and coming back, and turning it off and on
 - [x] A locked phone hearing about a message while the chat's first server is down (N)
 - [x] A server restored from a backup, with the phones going on

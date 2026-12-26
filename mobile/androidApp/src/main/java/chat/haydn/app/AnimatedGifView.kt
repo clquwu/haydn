@@ -290,7 +290,9 @@ internal fun AnimatedGifBytesView(
                         view.setImageDrawable(null)
                         direct?.let { copy ->
                             copy.clear()
-                            copy.put(ByteArray(copy.capacity()))
+                            // In small steps: this is the main thread, and a GIF can have several megabytes.
+                            val zeros = ByteArray(8192)
+                            while (copy.hasRemaining()) copy.put(zeros, 0, minOf(zeros.size, copy.remaining()))
                             // Android doesn't hold on to it, and may still be reading the frame it had begun.
                             Handler(Looper.getMainLooper()).postDelayed({ copy.clear() }, 10_000)
                         }

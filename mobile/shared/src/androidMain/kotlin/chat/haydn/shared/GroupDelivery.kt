@@ -1,6 +1,5 @@
 package chat.haydn.shared
 
-import java.util.Base64
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.yield
 
@@ -135,7 +134,7 @@ internal fun PersistedBetaBundle.withCopySent(eventBytes: ByteArray, account: St
 }
 
 /** The IDs of the group and of its message that these bytes are a copy of. */
-private fun groupMessageIn(eventBytes: ByteArray): Pair<String, String>? {
+internal fun groupMessageIn(eventBytes: ByteArray): Pair<String, String>? {
     val copy = runCatching { HaydnEvent.decode(eventBytes).kind }.getOrNull() as? EventKind.GroupSync
     if (copy?.action != "message") return null
     val message = runCatching { copy.payloadJson?.let { HaydnEvent.decode(it.hexToBytes()) } }.getOrNull() ?: return null
@@ -147,8 +146,7 @@ private data class GroupCopy(val account: String, val groupIdHex: String, val ev
 /** Which copies the outbox still has for whom. Something else that waits there says nothing about a group message. */
 private fun PersistedBetaBundle.copiesInOutbox(): Set<GroupCopy> = conversationMeta.values.flatMapTo(HashSet()) { meta ->
     outboxDrafts[meta.groupIdHex].orEmpty().filter { it.isWaiting }.mapNotNull { draft ->
-        runCatching { Base64.getDecoder().decode(draft.eventBytesB64) }.getOrNull()?.let(::groupMessageIn)
-            ?.let { (group, message) -> GroupCopy(meta.peerAccountIdHex, group, message) }
+        draft.groupMessage?.let { (group, message) -> GroupCopy(meta.peerAccountIdHex, group, message) }
     }
 }
 

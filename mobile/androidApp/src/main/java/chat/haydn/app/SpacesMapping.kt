@@ -160,7 +160,19 @@ internal fun BetaSpace.hostedEvents(channelId: String, events: List<SpaceMessage
 internal fun BetaSpace.searchHits(events: List<SpaceMessageInfo>): List<SpaceMessageInfo> {
     val readable = manifest.channels.map { it.channelId }.filter(::supportsHostedText).toSet()
     return events.filter { it.spaceId == id && it.channelId in readable && it.privacyTier != SpaceChannelPrivacyTier.PRIVATE_VAULT }
-        .distinctBy { it.eventId }.sortedWith(compareBy({ it.createdAtMs }, { it.seq }))
+        // Whoever writes a post chooses its ID, so two channels can have the same.
+        .distinctBy { it.channelId to it.eventId }.sortedWith(compareBy({ it.createdAtMs }, { it.seq }))
+}
+
+/** The [hits] of a search as they are now, each with what a reply can quote: only posts of its own channel. [here] is what this phone has of [channelId]. */
+internal fun quotable(
+    hits: List<SpaceMessageInfo>, channelId: String, here: Map<String, SpaceMessageInfo>, asked: Map<String, SpaceMessageInfo>,
+): List<Pair<SpaceMessageInfo, Map<String, SpaceMessageInfo>>> {
+    val now = hits.map { if (it.channelId == channelId) newerOf(it, here[it.eventId], asked[it.eventId]) else it }
+    val byChannel = now.groupBy { it.channelId }.mapValues { (channel, posts) ->
+        (if (channel == channelId) here else emptyMap()) + posts.associateBy { it.eventId }
+    }
+    return now.map { it to byChannel.getValue(it.channelId) }
 }
 
 /**

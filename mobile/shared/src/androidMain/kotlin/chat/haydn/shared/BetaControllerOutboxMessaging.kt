@@ -775,6 +775,62 @@ internal suspend fun skipUnless(failedSaves: () -> Int, handle: suspend () -> Un
     }
 }
 
+private const val SKIP_MISSING = "skip_missing"
+
+/**
+ * Reads one page of a chat's messages. The SDK keeps 256 messages that wait for earlier ones. If the earlier ones are
+ * lost, that queue stays full and nothing can be read any more. Then it gives up on them and reads again.
+ */
+internal fun <T> readMailboxPage(endpoint: (String) -> T): T {
+    val poll = "poll_delivery"
+    return try {
+        endpoint(poll)
+    } catch (e: Exception) {
+        if (((e as? CoppiceFailure)?.code ?: (e as? CoppiceCommandError)?.code) != "limit") throw e
+        endpoint(SKIP_MISSING)
+        endpoint(poll)
+    }
+}
+
+/**
+ * Goes on with what the SDK put off, because it does only so much at once. Otherwise a message that needs something else
+ * first would wait for the next one in this chat. If that fails, the message only comes later.
+ */
+internal fun <T> finishWork(report: T, isUnfinished: (T) -> Boolean, endpoint: (String) -> T) {
+    var last = report
+    repeat(4) {
+        if (!isUnfinished(last)) return
+        last = try { endpoint("retry") } catch (e: Exception) { if (e.isPinProblem()) throw e else return }
+    }
+}
+
+private fun Throwable.isPinProblem(): Boolean =
+    ((this as? CoppiceFailure)?.code ?: (this as? CoppiceCommandError)?.code) in setOf("unauthorized", "conflict")
+
+/**
+ * After [first], the messages of a chat's first server, asks the other server for the missing ones before they are given
+ * up. [again] gives them up at the first one, because the other server [forgotIt]: it doesn't know the chat any more.
+ * One that doesn't answer may still have them, so they are looked for again later.
+ */
+internal fun <T> readOther(first: T, other: () -> T, again: () -> T, forgotIt: () -> Boolean): T = try {
+    other()
+} catch (e: Exception) {
+    if (e.isPinProblem()) throw e
+    if (forgotIt()) again() else first
+}
+
+/** Whether messages came for which more than 256 earlier ones from the same person are missing. */
+internal fun JSONObject.waitsForLostMessages(): Boolean = says("budget_limited")
+
+/** Whether the SDK's report has an event of this [kind]. */
+private fun JSONObject.says(kind: String): Boolean {
+    val events = optJSONArray("events") ?: return false
+    return (0 until events.length()).any { events.optJSONObject(it)?.optString("kind") == kind }
+}
+
+/** The SDK gives at most 32 messages or 2 MiB at once, and none is larger than 1 MiB. */
+internal fun isFullPage(sizes: List<Int>): Boolean = sizes.size >= 32 || sizes.sum() > 1024 * 1024
+
 /** True when everything on the server was read. */
 internal suspend fun AndroidHaydnBetaController.pollConversationMessages(meta: ConversationCryptoMeta): Boolean {
     if (isConversationFenced(meta.groupIdHex)) return true // Audit H-04 / R4-H01: never invoke delivery transport while fenced!
@@ -785,32 +841,44 @@ internal suspend fun AndroidHaydnBetaController.pollConversationMessages(meta: C
     val ownerSession = ownerSessionFor(meta)
     val epNs = endpointNs(meta.groupIdHex, meta.endpointAttempt)
     val epKs = keyStoreFor(epNs)
-    val epCfg = existingEndpointConfig(meta, epNs)
-    var atServer = false
-    val transport = makeEndpointTransport(meta, relay, allowEgress = true, ownerSession = ownerSession) { atServer }
-
     var shouldClearPending = false
     var allRead = false
-    val page = try {
-        withEndpoint(meta, epCfg, epKs, transport) { ep ->
+    var hasGap = meta.groupIdHex in bundle.chatsWithGap
+    /** Of the servers that didn't answer, whether they don't know the chat any more. */
+    val without = mutableListOf<Boolean>()
+    /** With [others], every other server has been read, so what is missing now is lost. */
+    fun readFrom(server: String?, isLast: Boolean, others: Boolean): JSONObject {
+        var atServer = false
+        val epCfg = existingEndpointConfig(meta, epNs, server)
+        val transport = makeEndpointTransport(meta, relay, allowEgress = true, ownerSession, onNoInbox = { without += it }) { atServer }
+        return withEndpoint(meta, epCfg, epKs, transport) { ep ->
             // Audit R5-H09: verify & reconcile exact endpoint account pins BEFORE poll_delivery!
-            shouldClearPending = reconcileEndpointAccountPins(ep, meta, myStmt, peerStmt)
+            if (reconcileEndpointAccountPins(ep, meta, myStmt, peerStmt)) shouldClearPending = true
+            val endpoint = { op: String -> decodeOk(ep.call(JSONObject().put("op", op).toString().toByteArray())) }
             fun readAll(): Boolean {
-                val report = decodeOk(ep.call("""{"op":"poll_delivery"}""".toByteArray()))
+                val report = readMailboxPage(endpoint)
+                if (report.waitsForLostMessages()) hasGap = true
+                finishWork(report, { it.says("work_remaining") }, endpoint)
                 return !report.optBoolean("mailbox_more") && report.optInt("unavailable") == 0
             }
             allRead = readAll()
+            var everyoneAnswered = true
             if (meta.readsQuilibrium() && serverMayHaveMore(meta)) {
                 atServer = true
                 try {
                     allRead = readAll() && allRead
                 } catch (e: CoppiceFailure) {
-                    if (e.code == "unauthorized" || e.code == "conflict") throw e
+                    if (!isLast || e.code == "unauthorized" || e.code == "conflict") throw e
+                    everyoneAnswered = false
                     // Once it is back, it says whether it has anything.
-                    allRead = allRead && serverOutages.isSilent(OhttpRoutingPolicy.normalizeOrigin(meta.originOperatorUrl))
+                    allRead = allRead && serverOutages.isSilent(OhttpRoutingPolicy.normalizeOrigin(server ?: meta.originOperatorUrl))
                 } finally {
                     atServer = false
                 }
+            }
+            if (allRead && everyoneAnswered && others && hasGap) {
+                endpoint(SKIP_MISSING)
+                hasGap = false
             }
             decodeOk(
                 ep.call(
@@ -818,6 +886,24 @@ internal suspend fun AndroidHaydnBetaController.pollConversationMessages(meta: C
                         .toString().toByteArray(),
                 ),
             )
+        }
+    }
+    val inboxes = inboxServers(meta)
+    val page = try {
+        try {
+            val other = inboxes.getOrNull(1)?.takeUnless { isGivenUp(it.trim().trimEnd('/')) }
+            val page = readFrom(inboxes.firstOrNull(), isLast = inboxes.size < 2, others = other == null)
+            if (other == null || !hasGap || !allRead) page else readOther(
+                page, { readFrom(other, isLast = true, others = true) }, { readFrom(inboxes[0], isLast = false, others = true) },
+            ) { without.lastOrNull() == true }
+        } catch (e: Exception) {
+            if (inboxes.size < 2 || without.isEmpty() || e.isPinProblem()) throw e
+            val page = runCatching { readFrom(inboxes[1], isLast = true, others = without.last() || isGivenUp(inboxes[0].trim().trimEnd('/'))) }
+            when {
+                without == listOf(true, true) -> refusedChats += meta.groupIdHex
+                without == listOf(false, true) || (without == listOf(true) && page.isSuccess) -> chatsLostByServer += meta.groupIdHex
+            }
+            page.getOrThrow()
         }
     } catch (cf: CoppiceFailure) {
         if (cf.code == "unauthorized" || cf.code == "conflict") {
@@ -830,6 +916,11 @@ internal suspend fun AndroidHaydnBetaController.pollConversationMessages(meta: C
         }
         throw ce
     } finally {
+        // Saved, because the SDK only says it once.
+        if (hasGap != (meta.groupIdHex in bundle.chatsWithGap)) runCatching {
+            val known = bundle.chatsWithGap.filterTo(mutableSetOf()) { it in bundle.conversationMeta }
+            commitBundle(bundle.copy(chatsWithGap = if (hasGap) known + meta.groupIdHex else known - meta.groupIdHex))
+        }
         if (shouldClearPending) {
             val latestMeta = bundle.conversationMeta[meta.groupIdHex] ?: meta
             runCatching {
@@ -1139,7 +1230,7 @@ internal suspend fun AndroidHaydnBetaController.pollConversationMessages(meta: C
     )
     stoppedBy?.let { throw it }
     if (convo.id in bundle.chatsToTellRead) tellReadSoon(convo.id)
-    return allRead && msgs.length() < 32
+    return allRead && !isFullPage((0 until msgs.length()).map { msgs.getJSONObject(it).optString("bytes").length / 2 })
 }
 
 

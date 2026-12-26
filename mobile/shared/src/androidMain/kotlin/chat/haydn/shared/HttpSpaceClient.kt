@@ -50,9 +50,9 @@ internal class SpaceHttpStatusException(
     val work: Int? = null,
 ) : IOException(message)
 
-/** Made by this account and never changed, but this phone didn't hear of it. */
+/** Made by this account, but this phone didn't hear of it. Another phone may have changed it already. */
 internal fun SpaceManifestInfo.isNewSpace(me: String, name: String, known: Set<String>): Boolean =
-    founderAccountHex == me && this.name == name && manifestRevision == 1L && spaceId !in known
+    founderAccountHex == me && this.name == name && spaceId !in known
 
 /** How a try to make a Space is saved. */
 internal fun creationOf(name: String, hub: String): String = "$hub $name"
@@ -832,11 +832,18 @@ class HttpSpaceClient(
         val safeOwner = requireHexAccount(newOwnerAccountHex, "newOwnerAccountHex")
         return withHubFailover(hubs) { hub ->
             val tok = sessionTokenFor(hub, accountIdHex)
-            val req = JSONObject().put("new_owner_account_hex", safeOwner).toString().toByteArray(Charsets.UTF_8)
+            val req = buildJsonObject { put("new_owner_account_hex", safeOwner) }.toString().toByteArray(Charsets.UTF_8)
             // Signed, so the Space's other hubs can check who the new owner is.
             val route = "/v1/spaces/$safeSpaceId/transfer-owner"
-            val raw = requestJsonBytes("POST", "$hub$route", req, tok, proofSigner("POST", originAuthority(hub), route, req))
-            json.decodeFromString<SpaceManifestInfo>(raw)
+            try {
+                val raw = requestJsonBytes("POST", "$hub$route", req, tok, proofSigner("POST", originAuthority(hub), route, req))
+                json.decodeFromString<SpaceManifestInfo>(raw)
+            } catch (e: SpaceHttpStatusException) {
+                // An earlier try may have worked although its answer got lost. Then only the new owner could do it again.
+                if (e.statusCode != 403) throw e
+                val now = try { manifest(hub, accountIdHex, safeSpaceId) } catch (_: IOException) { throw e }
+                now.takeIf { it.founderAccountHex == safeOwner } ?: throw e
+            }
         }
     }
 

@@ -441,6 +441,18 @@ class SpacesIntegrationTest {
     }
 
     @Test
+    fun aSearchKeepsPostsWithTheSameIdInTwoChannelsApart() {
+        val general = event.copy(channelId = "general", eventId = "same", body = "Here")
+        val other = general.copy(channelId = "other", body = "There")
+        val answer = other.copy(eventId = "answer", replyToEventId = "same")
+        val edited = general.copy(body = "Here, edited", editedAtMs = 5)
+        val hits = quotable(listOf(general, other, answer), "general", mapOf("same" to edited), mapOf("same" to general))
+        assertEquals(listOf(edited, other, answer), hits.map { it.first })
+        assertEquals(other, hits[2].second[answer.replyToEventId])
+        assertEquals(edited, hits[0].second["same"])
+    }
+
+    @Test
     fun aFoundMessageIsLoadedFromFurtherBack() = runBlocking {
         fun at(seq: Long) = event.copy(seq = seq, eventId = "e$seq")
         var held = listOf(at(900))
