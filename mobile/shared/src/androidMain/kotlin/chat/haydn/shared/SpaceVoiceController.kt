@@ -1,6 +1,7 @@
 package chat.haydn.shared
 
 import android.content.Context
+import android.os.SystemClock
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -61,7 +62,7 @@ internal class VoiceOffers(
  * What a new connection in a room needs. The room can stay open for longer than the credentials are good, so they are asked
  * for again when they get old. [fetch] gives some that are good for at least half of their time.
  */
-internal class RoomTurnServers(private val nowMs: () -> Long = System::currentTimeMillis, private val fetch: suspend () -> List<TurnCredentials>) {
+internal class RoomTurnServers(private val nowMs: () -> Long, private val fetch: suspend () -> List<TurnCredentials>) {
     private val lock = Mutex()
     private var held = emptyList<TurnCredentials>()
     private var askAgainAtMs = 0L
@@ -143,6 +144,7 @@ internal class SpaceVoiceController(
     private val sfuGrantProvider: suspend (hubUrl: String, spaceId: String, channelId: String) -> SpaceSfuGrantInfo? = { _, _, _ -> null },
     private val onAuthRejected: suspend (hubUrl: String) -> Unit = {},
     private val onVoiceSnapshot: suspend (SpaceVoiceSnapshot) -> Unit,
+    private val sinceStartMs: () -> Long = SystemClock::elapsedRealtime,
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val lifecycleMutex = Mutex()
@@ -163,7 +165,7 @@ internal class SpaceVoiceController(
     private var outgoingCmds: Channel<String>? = null
     private val connectedPeers = ConcurrentHashMap.newKeySet<String>()
     /** Speakers this phone offers a connection to. */
-    private val offers = VoiceOffers(scope) { it in connectedPeers }
+    private val offers = VoiceOffers(scope) { it in connectedPeers || _activeVoice.value?.transportLive != true }
     /** Speakers whose offer this phone answered. */
     private val answeredPeers = ConcurrentHashMap.newKeySet<String>()
     /** Those whose offer it is answering right now, each with a mark for this one offer. */
@@ -294,7 +296,7 @@ internal class SpaceVoiceController(
         val me = meAccountProvider()
         require(me.isNotBlank()) { "Finish account setup before joining voice." }
 
-        val turnServers = RoomTurnServers(fetch = turnCredsProvider)
+        val turnServers = RoomTurnServers(sinceStartMs, turnCredsProvider)
         // With the IP address hidden, no connection can come about without them. It is tried again later.
         suspend fun serversFor(mode: IceTransportMode) = turnServers.current().also {
             check(it.isNotEmpty() || mode != IceTransportMode.RELAY_ONLY) { "No call server can be used right now." }
@@ -317,7 +319,8 @@ internal class SpaceVoiceController(
         activeCallId = callId
         sawSelfInRoom = false
         latestRoomSpeakers = emptySet()
-        val cmds = Channel<String>(capacity = 64)
+        // None may get lost while the connection is slow, or the hub and this phone disagree about who is muted.
+        val cmds = Channel<String>(Channel.UNLIMITED)
         outgoingCmds = cmds
         offers.clear()
         answeredPeers.clear()

@@ -38,6 +38,14 @@ $env:ANDROID_HOME = "$env:LOCALAPPDATA\Android\Sdk"
 .\gradlew.bat :designSystem:verifyPaparazziDebug --no-daemon
 ```
 
+## Check your download
+
+Every version of the app is signed with the same certificate. This is its SHA-256, so that you don't have to believe the website that you got the app from:
+
+> Not released yet.
+
+Compare it with what `apksigner verify --print-certs` (part of Android's build tools) says about your file.
+
 ## Privacy
 
 [What Haydn knows about you](docs/PRIVACY.md), including what servers can still see.

@@ -96,10 +96,14 @@ internal fun AndroidHaydnBetaController.eraseKeysOfOldChats(groups: Collection<S
     fun folder(name: String) = File(state, PlatformCrypto.sha256(name.toByteArray()).toHexLower()).takeIf { it.isDirectory }
     fun erase(name: String) {
         val folder = folder(name) ?: return
-        runCatching {
-            invalidateCachedKeyStore(name)
-            CoppiceKeyStore.eraseNamespace(appContext, name)
-            folder.deleteRecursively()
+        // Android's keystore sometimes fails for a moment, and nothing comes back here later.
+        repeat(3) {
+            val erased = runCatching {
+                invalidateCachedKeyStore(name)
+                CoppiceKeyStore.eraseNamespace(appContext, name)
+                folder.deleteRecursively()
+            }
+            if (erased.getOrDefault(false)) return
         }
     }
     for (group in groups.filter { GROUP_ID.matches(it) && it !in inUse }) {

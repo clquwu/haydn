@@ -122,6 +122,14 @@ class GroupDeliveryTest {
         assertEquals(listOf("hers"), after.appState.conversations.filter { it.isReadOnlyArchive }.map { it.id })
         assertEquals(mapOf("hers" to setOf("ada"), "mine" to setOf("ada"), "other" to emptySet()), after.smallGroups.mapValues { it.value.lostMembers })
         assertEquals(setOf("bob"), after.waitingGroupEvents.keys)
+
+        // Nor does the server of their new chat get the group's files.
+        fun recipients(bundle: PersistedBetaBundle) = bundle.copy(
+            appState = bundle.appState.copy(meAccountIdHex = "me", conversations = bundle.appState.conversations.map { it.copy(peerAccountIdHex = "ada") }),
+            conversationMeta = mapOf("dm" to meta("dm", fenced = false).copy(originOperatorUrl = "https://new.example")),
+        ).mediaRecipients("mine")
+        assertEquals(mapOf("ada" to setOf("https://new.example")), recipients(before))
+        assertEquals(emptyMap(), recipients(after))
     }
 
     @Test

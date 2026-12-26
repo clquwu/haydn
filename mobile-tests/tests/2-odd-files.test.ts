@@ -1,4 +1,4 @@
-import { mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { APP, expect, test, type Phone } from './support/phones';
@@ -8,6 +8,7 @@ import { adb, openChat, openFiles, openTab, pushFile, send, text } from './suppo
 const tag = Date.now().toString(36).slice(-5);
 const wait = (seconds: number) => new Promise((done) => setTimeout(done, seconds * 1_000));
 const folder = mkdtempSync(join(tmpdir(), 'haydn-'));
+test.afterAll(() => rmSync(folder, { recursive: true, force: true }));
 
 test.beforeEach(async ({ phones: { alice, bob } }) => {
   await openChat(alice, 'Bob');

@@ -294,6 +294,8 @@ P
 release || fail "a release after one that doesn't name its signer"
 grep -q "Nobody checked that KEYSTORE" "$work/said" || fail "nothing said about the unknown signer"
 is "$(announced fi signer)" ours "the signer"
+grep -q "<code>ours</code>" "$work/out/index.html" || fail "the download page doesn't name the signer"
+grep -q "Check your download.*ours" "$work/said" || fail "nothing said about the certificate in README.md"
 rm "$work/out/"haydn-*.apk
 mv "$work/kept/"* "$work/out/"
 

@@ -14,7 +14,7 @@ internal object QuilibriumNative {
         System.loadLibrary("haydn_quil_delivery")
     }
 
-    external fun open(folder: String): Long
+    external fun open(folder: String, secrets: String): Long
     external fun close(handle: Long)
     external fun setChat(handle: Long, chat: String)
     external fun forgetChat(handle: Long, group: String)
@@ -48,8 +48,8 @@ private data class NativeChat(
     val group: String, val config: String, val secret: String, val owner: Boolean, val nodes: List<NativeNode>, val copies: Int,
 )
 
-/** The one open delivery store of this phone, in [folder]. */
-internal class QuilibriumDelivery(private val folder: File) {
+/** The one open delivery store of this phone, in [folder]. Its files aren't encrypted, so it gets the chats' [secrets] from here. */
+internal class QuilibriumDelivery(private val folder: File, private val secrets: () -> Map<String, String>) {
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
     /** Taken for writing only where nothing else may run. */
     private val lock = ReentrantReadWriteLock()
@@ -61,7 +61,7 @@ internal class QuilibriumDelivery(private val folder: File) {
             lock.write {
                 if (handle == 0L) {
                     if (!folder.isDirectory && !folder.mkdirs()) throw IOException("No space for Quilibrium")
-                    handle = QuilibriumNative.open(folder.absolutePath)
+                    handle = QuilibriumNative.open(folder.absolutePath, json.encodeToString(secrets()))
                 }
             }
         }

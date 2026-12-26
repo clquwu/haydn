@@ -23,15 +23,22 @@ import chat.haydn.shared.VoiceStageRole
 import chat.haydn.ui.haydn.spaces.VoiceSession
 import kotlinx.coroutines.launch
 
-internal fun SpaceManifestInfo.canModerateStageTarget(me: String, access: SpaceAccess, id: String): Boolean =
+internal fun SpaceManifestInfo.canModerateStageTarget(
+    me: String, access: SpaceAccess, id: String, isAdmin: Boolean = id in adminAccounts,
+): Boolean =
     access.messages && id != me &&
         (id != founderAccountHex || me == founderAccountHex) &&
-        (id !in adminAccounts || access.admin)
+        (!isAdmin || access.admin)
 
 @Composable
 internal fun AudioStage(
-    space: BetaSpace, me: String, controller: HaydnBetaController, access: SpaceAccess, action: EditorAction,
+    space: BetaSpace, me: String, controller: HaydnBetaController, access: SpaceAccess, action: EditorAction, roster: SpaceRoster,
 ) {
+    // Somebody can also be an admin through a role. The hub refuses the rest.
+    val known = roster.firstPage?.getOrNull()?.members.orEmpty()
+    val admins = remember(known, space.manifest) {
+        space.manifest.adminAccounts + known.filter { space.manifest.accessOf(it).admin }.map { it.accountIdHex }
+    }
     val voice = controller.activeSpaceVoice.collectAsState().value
     for (channel in space.manifest.channels.filter { it.kind == SpaceChannelKind.AUDIO_STAGE }) {
         val cid = channel.channelId
@@ -55,7 +62,7 @@ internal fun AudioStage(
                 val label = if (role == VoiceStageRole.SPEAKER) "Speakers" else "Listeners"
                 key(role) {
                     StageGroup(label, group) { person ->
-                        if (space.manifest.canModerateStageTarget(me, access, person.accountIdHex)) {
+                        if (space.manifest.canModerateStageTarget(me, access, person.accountIdHex, person.accountIdHex in admins)) {
                             StageActions(space.id, cid, person, controller, action)
                         }
                     }

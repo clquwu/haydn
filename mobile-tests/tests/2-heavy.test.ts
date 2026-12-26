@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { APP, expect, test, type Phone } from './support/phones';
@@ -10,6 +10,7 @@ const tag = Date.now().toString(36).slice(-4);
 const wait = (seconds: number) => new Promise((done) => setTimeout(done, seconds * 1_000));
 const pid = (phone: Phone) => adb(phone, 'shell', `pidof ${APP}`).trim();
 const folder = mkdtempSync(join(tmpdir(), 'haydn-heavy-'));
+test.afterAll(() => rmSync(folder, { recursive: true, force: true }));
 
 async function sendFile(phone: Phone, name: string) {
   await phone.screen.keyboard.hide();

@@ -279,7 +279,9 @@ class AndroidHaydnBetaController(
     internal var lastFullHousekeepingAtMs: Long = 0L
     internal val changeMemory = ChangeMemory()
     internal val holdTimes = HoldTimes()
-    internal val quilibrium = QuilibriumDelivery(File(appContext.noBackupFilesDir, "haydn-quilibrium")).also { NetworkWatch.endOthers = it::networkChanged }
+    internal val quilibrium = QuilibriumDelivery(File(appContext.noBackupFilesDir, "haydn-quilibrium")) {
+        bundle.conversationMeta.mapNotNull { (group, meta) -> meta.quilibrium.route?.let { group to it.secret } }.toMap()
+    }.also { NetworkWatch.endOthers = it::networkChanged }
     internal val quilibriumMemory = QuilibriumMemory()
     internal var nextHistoryAtMs = 0L
 

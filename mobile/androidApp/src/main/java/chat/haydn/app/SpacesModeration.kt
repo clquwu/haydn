@@ -37,12 +37,13 @@ internal fun SpaceMembers(
         val roles = member.roleIds.joinToString(" · ") { rid ->
             space.manifest.roles.find { it.roleId == rid }?.name ?: rid
         }
-        if (id != me && id != space.manifest.founderAccountHex && (access.members || access.roles || access.owner)) {
+        val them = space.manifest.accessOf(member)
+        if (id != me && !them.owner && (access.canRemove(them) || access.canChangeRolesOf(them) || access.owner)) {
             key(id) {
                 ExpandableRow(member.displayName, Icons.Rounded.Person, roles) {
                     SelectionContainer { SheetHint(id) }
-                    if (access.roles) AssignRoles(space, member, controller, action)
-                    MemberActions(space, member, access, controller, action, bannedAccount)
+                    if (access.canChangeRolesOf(them)) AssignRoles(space, member, access, controller, action)
+                    MemberActions(space, member, access, access.canRemove(them), controller, action, bannedAccount)
                 }
             }
         } else {
@@ -92,7 +93,7 @@ internal fun SpaceMembers(
 
 @Composable
 private fun AssignRoles(
-    space: BetaSpace, member: SpaceMemberInfo, controller: HaydnBetaController, action: EditorAction,
+    space: BetaSpace, member: SpaceMemberInfo, access: SpaceAccess, controller: HaydnBetaController, action: EditorAction,
 ) {
     val assigned = member.roleIds.toSet()
     var selected by remember(assigned) { mutableStateOf(assigned) }
@@ -101,9 +102,10 @@ private fun AssignRoles(
             val id = role.roleId
             FilterChip(id in selected, {
                 selected = if (id in selected) selected - id else selected + id
-            }, { Text(role.name) }, Modifier.sizeIn(48.dp, 48.dp), enabled = !action.busy)
+            }, { Text(role.name) }, Modifier.sizeIn(48.dp, 48.dp), enabled = !action.busy && access.canGive(role))
         }
     }
+    if (space.manifest.roles.any { it.roleId != "owner" && !access.canGive(it) }) SheetHint("You can only give or take roles that can do no more than you.")
     Button({
         action.run("Saving…", "Could not assign roles.") {
             controller.assignSpaceMemberRoles(space.id, member.accountIdHex, selected.toList()).getOrThrow()
@@ -114,12 +116,12 @@ private fun AssignRoles(
 
 @Composable
 private fun MemberActions(
-    space: BetaSpace, member: SpaceMemberInfo, access: SpaceAccess,
+    space: BetaSpace, member: SpaceMemberInfo, access: SpaceAccess, canRemove: Boolean,
     controller: HaydnBetaController, action: EditorAction, bannedAccount: TextFieldState,
 ) {
     val id = member.accountIdHex
     val who = "${member.displayName} at ${space.name}\n$id"
-    if (access.members) {
+    if (canRemove) {
         val vaultNote = if (space.vaultConversationIdByChannel.isNotEmpty()) {
             "\n\nNote: Removing this member from the Space does not automatically remove them from linked " +
                 "Private Vault chats. Remove them in those vault chats too if needed."

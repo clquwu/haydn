@@ -19,6 +19,8 @@ pub const MAX_MESSAGE: usize = 64 * 1024;
 pub const RETENTION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 const CONNECTING: Duration = Duration::from_secs(6);
 const REQUEST: Duration = Duration::from_secs(10);
+/// All pages of one inbox together. What is left comes with the next reading.
+const READING: Duration = Duration::from_secs(30);
 /// What one look at an inbox may bring. A node could go on forever otherwise.
 const MOST_AT_ONCE: usize = 64 * 1024 * 1024;
 
@@ -152,7 +154,12 @@ impl Node {
         let mut seen = HashSet::new();
         let mut from = from;
         let mut size = 0;
+        let began = tokio::time::Instant::now();
         loop {
+            if began.elapsed() > READING {
+                // It may only have rubbish for us, and no end of it.
+                return if found.is_empty() { Err(away("it took too long")) } else { Ok(found) };
+            }
             let request =
                 InboxMessageRequest { filter: filter_for_address(inbox).to_vec(), from_timestamp: from, ..Default::default() };
             let answer = self.call(PATH_GET_INBOX_MESSAGES, &request.encode()).await?;
@@ -163,6 +170,7 @@ impl Node {
             let page = InboxMessageResponse::decode(&answer).map_err(away)?.messages;
             let Some(last) = page.iter().map(|message| message.timestamp).max() else { return Ok(found) };
             let mut new = false;
+            let in_page = page.len();
             for message in page {
                 let hash: [u8; 32] = sha2::Sha256::digest(message.encode()).into();
                 if seen.insert(hash) {
@@ -173,11 +181,13 @@ impl Node {
                 }
             }
             // The next page starts with the messages of the last millisecond again. When it has nothing else, either
-            // that was all, or more of them share one millisecond than a page holds. Those can't be reached.
+            // that was all, or more of them share one millisecond than a page holds. Those can't be reached, but later ones can.
             if new {
                 from = from.max(last);
             } else if last > from {
                 from = last;
+            } else if let (2.., Some(next)) = (in_page, last.checked_add(1)) {
+                from = next;
             } else {
                 return Ok(found);
             }

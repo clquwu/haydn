@@ -136,7 +136,8 @@ class LeavingServersTest {
         val servers = (1..20).toList()
         assertEquals(false, servers.anyAtOnce { delay(12_000); false })
         assertEquals(12_000, currentTime)
-        assertEquals(true, servers.anyAtOnce { it == 20 })
+        assertEquals(true, servers.anyAtOnce { if (it == 20) delay(100) else delay(12_000); it == 20 })
+        assertEquals(12_100, currentTime, "one that answers is enough")
     }
 
     @Test

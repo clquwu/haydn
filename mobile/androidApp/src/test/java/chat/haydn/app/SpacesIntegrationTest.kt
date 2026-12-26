@@ -447,4 +447,35 @@ class SpacesIntegrationTest {
         assertFalse(loadUntilFound("e1", { emptyList() }, load))
         assertFalse(loadUntilFound("gone", { held }) { Result.failure(java.io.IOException()) })
     }
+
+    @Test
+    fun nobodyIsOfferedRolesThatTheHubWouldRefuse() {
+        val roles = listOf(3L, 7L, 32L, 64L).map { SpaceRoleInfo("r$it", "Role $it", it) }
+        fun given(access: SpaceAccess) = roles.filter(access::canGive).map { it.permissions }
+        assertEquals(listOf(3L, 7L, 32L, 64L), given(SpaceAccess(-1, owner = true)))
+        assertEquals(listOf(3L, 7L, 32L), given(SpaceAccess(-1)))
+        assertEquals(listOf(3L, 32L), given(SpaceAccess(3L or 32L)))
+        assertEquals(listOf(32L), given(SpaceAccess(1L or 32L)))
+        assertEquals(1L, SpaceAccess(1L or 32L).only(DEFAULT_MEMBER_PERMS))
+    }
+
+    @Test
+    fun nobodyIsOfferedChangesToMembersThatTheHubWouldRefuse() {
+        val space = manifest.copy(roles = manifest.roles + SpaceRoleInfo("boss", "Boss", 127) + SpaceRoleInfo("helper", "Helper", 3L or 8L or 32L))
+        fun access(id: String, vararg roles: String) = space.accessOf(SpaceMemberInfo(id, id, roles.toList()))
+        val (owner, admin, boss) = listOf(access("owner"), access("admin"), access("x", "boss"))
+        val helper = access("y", "helper")
+        val moderator = access("mod", "moderator")
+        val member = access("user", "member")
+        assertTrue(boss.admin && !boss.owner)
+        for (them in listOf(admin, boss)) {
+            assertTrue(owner.canRemove(them) && owner.canChangeRolesOf(them))
+            for (by in listOf(admin, boss, helper, moderator)) assertFalse(by.canRemove(them) || by.canChangeRolesOf(them))
+        }
+        assertTrue(helper.canRemove(member) && helper.canChangeRolesOf(member))
+        assertTrue("they can remove a moderator, but not change roles that can do more", helper.canRemove(moderator) && !helper.canChangeRolesOf(moderator))
+        assertTrue(admin.canChangeRolesOf(moderator))
+        assertFalse(member.canRemove(member) || owner.canRemove(owner))
+        assertFalse(space.canModerateStageTarget("mod", moderator, "x", isAdmin = boss.admin))
+    }
 }

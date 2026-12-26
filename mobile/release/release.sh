@@ -233,7 +233,7 @@ P
 openssl dgst -sha256 -verify "$work/public" -signature "$work/signature" "$work/text" > /dev/null || fail "The signature is wrong. Nothing was published."
 printf '{"release":"%s","signature":"%s"}\n' "$(openssl base64 -A -in "$work/release.json")" "$(openssl base64 -A -in "$work/signature")" > "$work/latest.json"
 megabytes=$((($(wc -c < "$work/$apk") + 999999) / 1000000))
-sed -e "s/@APK@/$apk/g" -e "s/@VERSION@/$version/g" -e "s/@SHA256@/$hash/g" -e "s/@SIZE@/$megabytes MB/g" "$here/download.html" > "$work/index.html"
+sed -e "s/@APK@/$apk/g" -e "s/@VERSION@/$version/g" -e "s/@SHA256@/$hash/g" -e "s/@SIGNER@/$signer/g" -e "s/@SIZE@/$megabytes MB/g" "$here/download.html" > "$work/index.html"
 
 for file in "$apk" index.html servers.json latest.json; do
   # On lines of their own: in `a && b`, sh goes on when a fails.
@@ -242,6 +242,8 @@ for file in "$apk" index.html servers.json latest.json; do
   mv "$OUT/$file.part" "$OUT/$file"
 done
 echo "Version $version ($code) is in $OUT"
+grep -qi "$signer" "$here/../../README.md" ||
+  echo "People can't check their first download yet: put this certificate under \"Check your download\" in README.md and push it: $signer" >&2
 
 # The file that announces the release goes last, when every server already has the app itself.
 for step in "$apk index.html servers.json" latest.json; do

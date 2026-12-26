@@ -81,7 +81,8 @@ internal fun PersistedBetaBundle.mediaRecipients(conversationId: String): Map<St
         listOf(chat.originOperatorUrl, chat.secondOperatorUrl).map(::clean).filter { it.isNotEmpty() }.toSet()
     val group = smallGroups[conversationId]
         ?: return conversationMeta[conversationId]?.let { mapOf(it.peerAccountIdHex to servers(it)) }.orEmpty()
-    val people = (group.memberAccountIds - appState.meAccountIdHex).associateWith { account ->
+    // Who lost their phone gets nothing from the group, so their new server doesn't either.
+    val people = (group.memberAccountIds - appState.meAccountIdHex - group.lostMembers).associateWith { account ->
         appState.conversations.filter { !it.isGroup && it.peerAccountIdHex == account }
     }
     val owner = people[group.ownerAccountIdHex].orEmpty().firstNotNullOfOrNull { conversationMeta[it.id] }?.let(::servers)

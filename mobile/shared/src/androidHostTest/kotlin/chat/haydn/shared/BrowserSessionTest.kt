@@ -97,6 +97,9 @@ class BrowserPollsTest {
         assertTrue(first.getValue("c").requests.isFailure)
         assertEquals(setOf("a", "c"), round().keys)
         assertEquals(1, asked.get(), "still the same request")
+        val again = polls.collect(mapOf("b" to link("new")), waitMs = 5_000) { _, _ -> mail }
+        assertEquals("new", again.getValue("b").tokenHex, "linked again")
+        round()
         silent.complete(Unit)
         // The browser was removed meanwhile. The sync sees by the token which link this was for.
         assertEquals("b", polls.collect(emptyMap()) { _, _ -> mail }.getValue("b").tokenHex)

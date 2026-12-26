@@ -9,7 +9,7 @@ import chat.haydn.ui.haydn.spaces.SpaceSheet
 import kotlinx.coroutines.delay
 
 // Permission bits mirror haydn-space-node/src/model.rs. The hub checks each operation again.
-private const val DEFAULT_MEMBER_PERMS = 3L // Read and send
+internal const val DEFAULT_MEMBER_PERMS = 3L // Read and send
 internal const val MANAGE_MESSAGES = 1L shl 2
 internal const val BAN_MEMBERS = 1L shl 3
 internal const val MANAGE_CHANNELS = 1L shl 4
@@ -26,6 +26,12 @@ internal class SpaceAccess(private val mask: Long = 0, val owner: Boolean = fals
 
     /** Without exceptions, like the hub: an admin's role can lack a permission too. */
     fun has(permissions: Long) = mask and permissions == permissions
+    fun only(permissions: Long) = mask and permissions
+    /** The hub lets nobody give away what they don't have, and only the owner makes admins. */
+    fun canGive(role: SpaceRoleInfo) = has(role.permissions) && (owner || role.permissions and ADMIN == 0L)
+    /** The hub refuses changes to the owner, to admins unless the owner makes them, and to roles that can do more. */
+    fun canRemove(them: SpaceAccess) = members && !them.owner && (owner || !them.admin)
+    fun canChangeRolesOf(them: SpaceAccess) = roles && !them.owner && (owner || !them.admin) && (admin || has(them.mask))
     fun canRead(channel: SpaceChannelInfo) = has(channel.minReadPerm)
     fun canSend(channel: SpaceChannelInfo) = has(channel.minSendPerm)
     /** Change its settings or delete it. */
@@ -33,6 +39,13 @@ internal class SpaceAccess(private val mask: Long = 0, val owner: Boolean = fals
 }
 
 internal val defaultMemberAccess = SpaceAccess(DEFAULT_MEMBER_PERMS)
+
+internal fun SpaceManifestInfo.accessOf(member: SpaceMemberInfo): SpaceAccess {
+    val id = member.accountIdHex
+    if (founderAccountHex == id || id in adminAccounts) return SpaceAccess(EVERYTHING, owner = founderAccountHex == id)
+    if (member.banned) return SpaceAccess()
+    return SpaceAccess(roles.filter { it.roleId in member.roleIds }.map { it.permissions }.reduceOrNull(Long::or) ?: DEFAULT_MEMBER_PERMS)
+}
 
 internal suspend fun SpaceManifestInfo.accessFor(
     me: String, loadPage: suspend (Int) -> SpaceMembersPage?,
@@ -43,11 +56,7 @@ internal suspend fun SpaceManifestInfo.accessFor(
     while (true) {
         val page = loadPage(cursor) ?: return defaultMemberAccess
         val member = (listOfNotNull(page.me) + page.members).firstOrNull { it.accountIdHex == me }
-        if (member != null) {
-            if (member.banned) return SpaceAccess()
-            val permissions = roles.filter { it.roleId in member.roleIds }.map { it.permissions }
-            return SpaceAccess(permissions.reduceOrNull(Long::or) ?: DEFAULT_MEMBER_PERMS)
-        }
+        if (member != null) return accessOf(member)
         cursor = page.nextCursor?.takeIf { it > cursor && page.members.isNotEmpty() } ?: return SpaceAccess()
     }
 }

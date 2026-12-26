@@ -22,6 +22,8 @@ internal class QuilibriumMemory {
     var channels = emptyMap<String, String>()
     var readAllAtMs = 0L
     var cleanedUpAtMs = 0L
+    /** Chats that may have something on this phone. */
+    var reading = emptySet<String>()
     var networkReturns = 0
     val routeRetryAtMs = mutableMapOf<String, Long>()
 }
@@ -123,11 +125,13 @@ internal suspend fun AndroidHaydnBetaController.syncQuilibrium(news: News?) {
         val now = PlatformCrypto.nowEpochMillis()
         val memory = quilibriumMemory
         // Also when the last chat was deleted, so that nothing of it stays.
-        val cleanUp = now - memory.cleanedUpAtMs !in 0 until CLEAN_UP_AFTER_MS
+        val cleanUp = now - memory.cleanedUpAtMs !in 0 until CLEAN_UP_AFTER_MS || !reading.containsAll(memory.reading)
         if (cleanUp) {
-            memory.cleanedUpAtMs = now
-            runCatching { quilibrium.forgetAllBut(reading.toSet()) }
-        }
+            runCatching { quilibrium.forgetAllBut(reading.toSet()) }.onSuccess {
+                memory.cleanedUpAtMs = now
+                memory.reading = reading.toSet()
+            }
+        } else memory.reading += reading
         if (reading.isEmpty()) return@serializedTx null
         val returned = NetworkWatch.returns.value != memory.networkReturns
         memory.networkReturns = NetworkWatch.returns.value

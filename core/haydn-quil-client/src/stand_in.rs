@@ -65,6 +65,11 @@ impl StandIn {
         self.state.lock().unwrap().messages.clone()
     }
 
+    /// The time is outside of what the phones encrypt, so a node can say anything.
+    pub fn set_last_time(&self, time: u64) {
+        self.state.lock().unwrap().messages.last_mut().unwrap().timestamp = time;
+    }
+
     /// As a node does after 7 days, or when its disk is lost.
     pub fn forget_all(&self) {
         self.state.lock().unwrap().messages.clear();

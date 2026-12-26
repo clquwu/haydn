@@ -229,8 +229,7 @@ On three private nodes on one Mac, with the real node software.
 - [x] GIFs while GifCities doesn't answer: the built-in ones are shown after 6 seconds
 - [x] Android 12 on an emulator. Before Android 15 it makes no protected keys without a screen lock, and erases them when the lock is removed: Haydn asks for a lock first, says what happened, and the 24 words bring the account back
 - [x] A call declined on the lock screen while the two phones' clocks differ by some seconds
-- [x] Android 13 on an emulator, the same tests
-- [ ] Android 14 and 15 on an emulator, one after the other
+- [x] Android 13, 14 and 15 on an emulator, the same tests
 - [ ] A real foldable phone (N)
 - [ ] 64-bit Intel Android (N; only arm64 is built)
 - [ ] iPhone: not started

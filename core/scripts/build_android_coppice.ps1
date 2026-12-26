@@ -113,6 +113,12 @@ foreach ($abi in $Abis) {
     $lines = @($builtFrom) + @($destEngineSo, $destJniSo | ForEach-Object { (Get-FileHash -Algorithm SHA256 $_).Hash.ToLower() })
     [IO.File]::WriteAllText((Join-Path $newDir "built-from"), ($lines -join "`n") + "`n")
 
+    # Built by build_android_quil.sh.
+    foreach ($other in "libhaydn_quil_delivery.so", "quil-built-from") {
+        $built = Join-Path $abiOutDir $other
+        if (Test-Path $built) { Copy-Item $built $newDir }
+    }
+
     if (Test-Path $oldDir) { Remove-Item -Recurse -Force $oldDir }
     if (Test-Path $abiOutDir) { Move-Item $abiOutDir $oldDir }
     try { Move-Item $newDir $abiOutDir }

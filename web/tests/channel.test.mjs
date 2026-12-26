@@ -43,9 +43,9 @@ test('broken links are explained', () => {
 
 test('waiting for the phone ends on time, even if the server never answers', async () => {
   globalThis.fetch = hang;
-  const start = Date.now();
+  const start = performance.now();
   await assert.rejects(waitForReply('https://relay.example', start + 150, 1), /expired/);
-  assert.ok(Date.now() - start < 2_000);
+  assert.ok(performance.now() - start < 2_000);
 });
 
 test('the answer is asked for again when the connection drops halfway', async () => {
@@ -55,13 +55,21 @@ test('the answer is asked for again when the connection drops halfway', async ()
     if (tries === 2) return new Response(new ReadableStream({ start(answer) { answer.error(new TypeError('network error')); } }));
     return new Response(new Uint8Array([1, 2]));
   };
-  assert.deepEqual([...await waitForReply('https://relay.example', Date.now() + 5_000, 1)], [1, 2]);
+  assert.deepEqual([...await waitForReply('https://relay.example', performance.now() + 5_000, 1)], [1, 2]);
+});
+
+test('setting the clock back does not make the wait longer', async (t) => {
+  const set = mockClock(t, 10_000_000);
+  const deadline = performance.now() + 60_000;
+  set(-3_600_000);
+  globalThis.fetch = async () => { t.mock.timers.tick(30_000); return new Response(null, { status: 404 }); };
+  await assert.rejects(waitForReply('https://relay.example', deadline, 1), /expired/);
 });
 
 test('an endless answer to a link is cut off', async () => {
   let sent = 0;
   globalThis.fetch = async () => new Response(new ReadableStream({ pull(answer) { sent++; answer.enqueue(new Uint8Array(64 * 1024)); } }));
-  await assert.rejects(waitForReply('https://relay.example', Date.now() + 20, 10), /expired/);
+  await assert.rejects(waitForReply('https://relay.example', performance.now() + 20, 10), /expired/);
   assert.ok(sent < 100, `${sent} pieces were read`);
 });
 

@@ -14,6 +14,8 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.channelFlow
+import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -320,9 +322,9 @@ internal fun AndroidHaydnBetaController.engageEgressFenceAndKeyChanged(conversat
     )
 }
 
-/** Checks all at the same time, so that several that don't answer take no longer than one. */
+/** Checks all at the same time, and doesn't wait for the others once one is fine. */
 internal suspend fun <T> Collection<T>.anyAtOnce(check: suspend (T) -> Boolean): Boolean =
-    coroutineScope { map { async { check(it) } }.awaitAll().any { it } }
+    channelFlow { forEach { launch { send(check(it)) } } }.firstOrNull { it } != null
 
 internal suspend fun AndroidHaydnBetaController.checkRelayHealthInternal() {
     val relay = relayClient()

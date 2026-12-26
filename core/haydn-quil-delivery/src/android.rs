@@ -49,10 +49,11 @@ fn text(env: &mut JNIEnv, from: &JString) -> Result<String> {
 }
 
 #[no_mangle]
-extern "system" fn Java_chat_haydn_shared_QuilibriumNative_open(mut env: JNIEnv, _: JClass, folder: JString) -> jlong {
+extern "system" fn Java_chat_haydn_shared_QuilibriumNative_open(mut env: JNIEnv, _: JClass, folder: JString, secrets: JString) -> jlong {
     run(&mut env, 0, |env| {
         let folder = text(env, &folder)?;
-        let delivery = Arc::new(Delivery::open(std::path::Path::new(&folder))?);
+        let secrets = serde_json::from_str(&text(env, &secrets)?).map_err(|_| Error::Other("not a list of secrets"))?;
+        let delivery = Arc::new(Delivery::open(std::path::Path::new(&folder), &secrets)?);
         Ok(Box::into_raw(Box::new(delivery)) as jlong)
     })
 }

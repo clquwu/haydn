@@ -6,6 +6,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 /** Where to look for wake-ups, by relay. Read while the phone is unlocked and kept in memory only. */
@@ -23,9 +24,17 @@ internal fun AndroidHaydnBetaController.wakePeer(meta: ConversationCryptoMeta, e
     val channel = wakeChannel(meta.groupIdHex, meta.peerAccountIdHex)
     // Both know, because the other phone asks the second one when the first is down.
     val servers = listOf(meta.originOperatorUrl, meta.secondOperatorUrl).filter { it.isNotEmpty() }
-    controllerScope.launch {
-        val kind = WakeUps.kindOf(event, PlatformCrypto.nowEpochMillis(), callWith(meta)) ?: return@launch
-        for (server in servers) launch { runCatching { relay.postWake(channel, kind, server) } }
+    for (server in servers) controllerScope.launch {
+        tellUntilHeard({ WakeUps.kindOf(event, PlatformCrypto.nowEpochMillis(), callWith(meta)) }) { relay.postWake(channel, it, server) }
+    }
+}
+
+/** A few times, because a locked phone may hear of the message in no other way. What to say can change: a call may be over. */
+internal suspend fun tellUntilHeard(kind: () -> WakeKind?, tell: suspend (WakeKind) -> Unit) {
+    for (pauseMs in listOf(0L, 3_000L, 15_000L, 60_000L)) {
+        delay(pauseMs)
+        val now = kind() ?: return
+        if (runCatching { tell(now) }.isSuccess) return
     }
 }
 

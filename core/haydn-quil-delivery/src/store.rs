@@ -8,7 +8,7 @@ use haydn_quil_client::identity::FalconPeerIdentity;
 use haydn_quil_client::node::Node;
 use rusqlite::{params, Connection, OptionalExtension as _};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -26,6 +26,8 @@ pub(crate) const DAY: u64 = 24 * 60 * MINUTE;
 pub(crate) const SEND_AGAIN: u64 = 6 * DAY;
 /// Records this old are gone from Haydn servers too.
 const FORGET_RECORDS: u64 = 90 * DAY;
+/// Of one chat, in bytes. More than a whole record needs.
+const MOST_PIECES: u64 = 32 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct NodeName {
@@ -82,11 +84,14 @@ pub(crate) struct Item {
     pub id: ItemId,
     pub kind: u8,
     pub body: Vec<u8>,
-    pub nodes: Vec<String>,
+    /// Which nodes have it, and since when.
+    pub nodes: BTreeMap<String, u64>,
 }
 
 pub(crate) struct Inner {
     pub db: Connection,
+    /// By chat, only in memory.
+    secrets: HashMap<Id, String>,
     replica: ReplicaServer<SqliteReplicaStore>,
 }
 
@@ -109,12 +114,13 @@ fn system_clock() -> u64 {
 }
 
 impl Delivery {
-    /// Keeps its files in `folder`, which has to exist.
-    pub fn open(folder: &Path) -> Result<Self> {
-        Self::open_with_clock(folder, system_clock)
+    /// Keeps its files in `folder`, which has to exist. The secrets of its chats aren't in there, because the files
+    /// aren't encrypted: `secrets` has them by chat. A chat without one waits for [`Self::set_chat`].
+    pub fn open(folder: &Path, secrets: &HashMap<String, String>) -> Result<Self> {
+        Self::open_with_clock(folder, secrets, system_clock)
     }
 
-    pub fn open_with_clock(folder: &Path, clock: fn() -> u64) -> Result<Self> {
+    pub fn open_with_clock(folder: &Path, secrets: &HashMap<String, String>, clock: fn() -> u64) -> Result<Self> {
         let db = Connection::open(folder.join("quilibrium.sqlite"))?;
         db.pragma_update(None, "journal_mode", "WAL")?;
         db.pragma_update(None, "synchronous", "FULL")?;
@@ -122,15 +128,18 @@ impl Delivery {
         db.execute_batch(
             "CREATE TABLE IF NOT EXISTS chats(grp BLOB PRIMARY KEY, body TEXT NOT NULL, last_time INTEGER NOT NULL DEFAULT 0);
              CREATE TABLE IF NOT EXISTS outgoing(sequence INTEGER PRIMARY KEY, grp BLOB NOT NULL, item BLOB NOT NULL, kind INTEGER NOT NULL,
-                 body BLOB NOT NULL, sent INTEGER NOT NULL DEFAULT 0, nodes TEXT NOT NULL DEFAULT '[]', UNIQUE(grp, item));
+                 body BLOB NOT NULL, nodes TEXT NOT NULL DEFAULT '{}', UNIQUE(grp, item));
              CREATE TABLE IF NOT EXISTS pieces(grp BLOB NOT NULL, item BLOB NOT NULL, position INTEGER NOT NULL, total INTEGER NOT NULL,
                  body BLOB NOT NULL, at INTEGER NOT NULL, PRIMARY KEY(grp, item, position));
              CREATE TABLE IF NOT EXISTS got(grp BLOB NOT NULL, item BLOB NOT NULL, at INTEGER NOT NULL, told INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(grp, item));
              CREATE TABLE IF NOT EXISTS places(grp BLOB NOT NULL, node TEXT NOT NULL, inbox BLOB NOT NULL, next INTEGER NOT NULL, PRIMARY KEY(grp, node, inbox));",
         )?;
+        // The first test versions wrote them there.
+        db.execute("UPDATE chats SET body = json_set(body, '$.secret', '') WHERE json_extract(body, '$.secret') != ''", [])?;
+        let secrets = secrets.iter().map(|(group, secret)| Ok((id(group)?, secret.clone()))).collect::<Result<_>>()?;
         let store = SqliteReplicaStore::open(folder.join("records.sqlite"))?;
         Ok(Self {
-            inner: Mutex::new(Inner { db, replica: ReplicaServer::new(store, QuotaAdmission, ReplicaLimits::default()) }),
+            inner: Mutex::new(Inner { db, secrets, replica: ReplicaServer::new(store, QuotaAdmission, ReplicaLimits::default()) }),
             identity: FalconPeerIdentity::generate(),
             connections: Default::default(),
             away_until: Default::default(),
@@ -165,7 +174,7 @@ impl Delivery {
         }
         let mut inner = self.inner();
         inner.replica.configure(&config)?;
-        let body = serde_json::to_string(chat).map_err(|_| Error::Other("can't be written"))?;
+        let body = serde_json::to_string(&Chat { secret: String::new(), ..chat.clone() }).map_err(|_| Error::Other("can't be written"))?;
         let waiting = inner.outgoing(group)?;
         let work = inner.db.transaction()?;
         work.execute(
@@ -173,15 +182,10 @@ impl Delivery {
             params![group, body],
         )?;
         for item in waiting {
-            let still: Vec<&String> = item.nodes.iter().filter(|on| chat.nodes.iter().any(|node| node.address == **on)).collect();
-            if still.len() < item.nodes.len() {
-                work.execute(
-                    "UPDATE outgoing SET nodes = ?3 WHERE grp = ?1 AND item = ?2",
-                    params![group, item.id, serde_json::to_string(&still).unwrap_or_default()],
-                )?;
-            }
+            only_on(&work, group, item, |on, _| chat.nodes.iter().any(|node| node.address == on))?;
         }
         work.commit()?;
+        inner.secrets.insert(group, chat.secret.clone());
         Ok(())
     }
 
@@ -189,12 +193,14 @@ impl Delivery {
     pub fn forget_chat(&self, group: &str) -> Result<()> {
         let group = id(group)?;
         let mut inner = self.inner();
+        // First, so that a chat whose records can't be deleted now is still known and gets another try.
+        inner.replica.collect(group, &[], 0)?;
         let work = inner.db.transaction()?;
         for table in ["chats", "outgoing", "pieces", "got", "places"] {
             work.execute(&format!("DELETE FROM {table} WHERE grp = ?1"), [group])?;
         }
         work.commit()?;
-        inner.replica.collect(group, &[], 0)?;
+        inner.secrets.remove(&group);
         Ok(())
     }
 
@@ -271,7 +277,12 @@ impl Inner {
     pub fn chats(&self) -> Result<Vec<Chat>> {
         let mut find = self.db.prepare_cached("SELECT body FROM chats ORDER BY grp")?;
         let rows = find.query_map([], |row| row.get::<_, String>(0))?;
-        rows.map(|row| serde_json::from_str(&row?).map_err(|_| Error::Other("a chat can't be read"))).collect()
+        rows.map(|row| {
+            let mut chat: Chat = serde_json::from_str(&row?).map_err(|_| Error::Other("a chat can't be read"))?;
+            chat.secret = self.secrets.get(&chat.id()?).cloned().unwrap_or_default();
+            Ok(chat)
+        })
+        .collect()
     }
 
     /// The store only goes forward. A clock that was set back must not stop the chat.
@@ -303,10 +314,15 @@ impl Inner {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// What has been on nodes for so long that they are about to throw it away goes there again.
-    pub fn send_old_again(&self, now: u64) -> Result<()> {
-        self.db.execute("UPDATE outgoing SET nodes = '[]' WHERE nodes != '[]' AND sent < ?1", [now.saturating_sub(SEND_AGAIN)])?;
-        Ok(())
+    /// What has been on a node for so long that it is about to throw it away goes there again. So does what is there
+    /// since a time that is still to come: the phone's clock was set back, and nobody knows for how long it really was.
+    pub fn send_old_again(&mut self, group: Id, now: u64) -> Result<()> {
+        let waiting = self.outgoing(group)?;
+        let work = self.db.transaction()?;
+        for item in waiting {
+            only_on(&work, group, item, |_, since| (now.saturating_sub(SEND_AGAIN)..=now).contains(&since))?;
+        }
+        Ok(work.commit()?)
     }
 
     pub fn stored(&mut self, group: Id, node: &str, items: &[ItemId], told: &[ItemId], now: u64) -> Result<()> {
@@ -316,11 +332,11 @@ impl Inner {
                 .query_row("SELECT nodes FROM outgoing WHERE grp = ?1 AND item = ?2", params![group, item], |row| row.get(0))
                 .optional()?;
             let Some(nodes) = nodes else { continue };
-            let mut nodes: Vec<String> = serde_json::from_str(&nodes).unwrap_or_default();
-            nodes.push(node.to_string());
+            let mut nodes: BTreeMap<String, u64> = serde_json::from_str(&nodes).unwrap_or_default();
+            nodes.insert(node.to_string(), now);
             work.execute(
-                "UPDATE outgoing SET nodes = ?3, sent = ?4 WHERE grp = ?1 AND item = ?2",
-                params![group, item, serde_json::to_string(&nodes).unwrap_or_default(), now],
+                "UPDATE outgoing SET nodes = ?3 WHERE grp = ?1 AND item = ?2",
+                params![group, item, serde_json::to_string(&nodes).unwrap_or_default()],
             )?;
         }
         for item in told {
@@ -381,10 +397,11 @@ impl Inner {
             }
             let (item, kind) = (part.item, part.kind);
             let Some(body) = self.complete(group, part, now)? else { continue };
-            if item_id(kind, &body) == item {
-                news |= self.add(group, kind, &body)?;
-            }
+            let added = if item_id(kind, &body) == item { self.add(group, kind, &body)? } else { None };
             self.db.execute("DELETE FROM pieces WHERE grp = ?1 AND item = ?2", params![group, item])?;
+            // Rubbish leaves nothing behind, or there would be no end to it.
+            let Some(new) = added else { continue };
+            news |= new;
             self.db.execute("INSERT OR IGNORE INTO got(grp, item, at) VALUES(?1, ?2, ?3)", params![group, item, now])?;
         }
         Ok(news)
@@ -398,6 +415,18 @@ impl Inner {
             "INSERT OR IGNORE INTO pieces(grp, item, position, total, body, at) VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
             params![group, part.item, part.index, part.total, part.bytes, now],
         )?;
+        // The chat's own quota only counts whole records. The oldest unfinished ones go first.
+        loop {
+            let size: u64 = self.db.query_row("SELECT coalesce(sum(length(body) + 100), 0) FROM pieces WHERE grp = ?1", [group], |row| row.get(0))?;
+            if size <= MOST_PIECES {
+                break;
+            }
+            let oldest = "SELECT item FROM pieces WHERE grp = ?1 AND item != ?2 ORDER BY at, rowid LIMIT 1";
+            if self.db.execute(&format!("DELETE FROM pieces WHERE grp = ?1 AND item = ({oldest})"), params![group, part.item])? == 0 {
+                self.db.execute("DELETE FROM pieces WHERE grp = ?1", [group])?;
+                return Ok(None);
+            }
+        }
         let mut find = self.db.prepare_cached("SELECT body FROM pieces WHERE grp = ?1 AND item = ?2 AND total = ?3 ORDER BY position")?;
         let pieces = find
             .query_map(params![group, part.item, part.total], |row| row.get::<_, Vec<u8>>(0))?
@@ -405,34 +434,51 @@ impl Inner {
         Ok((pieces.len() == part.total as usize).then(|| pieces.concat()))
     }
 
-    /// A record that makes no sense changes nothing. The endpoint checks who wrote it.
-    fn add(&mut self, group: Id, kind: u8, body: &[u8]) -> Result<bool> {
+    /// Whether it is new, or `None` for a record that makes no sense. The endpoint checks who wrote it.
+    fn add(&mut self, group: Id, kind: u8, body: &[u8]) -> Result<Option<bool>> {
         let added = match kind {
             PUT => match Outbound::from_bytes(body).and_then(|record| Publication::from_outbound(&record)) {
                 Ok(record) if record.group == group => self.replica.ingest(record),
-                _ => return Ok(false),
+                _ => return Ok(None),
             },
             REGISTER => match DeliveryRegistration::from_bytes(body) {
                 Ok(registration) => self.replica.register(&registration).map(|()| true),
-                Err(_) => return Ok(false),
+                Err(_) => return Ok(None),
             },
-            _ => return Ok(false),
+            _ => return Ok(None),
         };
         match added {
-            Ok(new) => Ok(new),
+            Ok(new) => Ok(Some(new)),
+            // This phone has it already.
+            Err(coppice::Error::Replay) => Ok(Some(false)),
             Err(error @ (coppice::Error::Storage(_) | coppice::Error::Limit)) => Err(error.into()),
-            Err(_) => Ok(false),
+            Err(_) => Ok(None),
         }
     }
 
     pub fn clean_up(&mut self, now: u64) -> Result<()> {
         self.db.execute("DELETE FROM got WHERE told != 0 AND told < ?1", [now.saturating_sub(30 * DAY)])?;
         self.db.execute("DELETE FROM pieces WHERE at < ?1", [now.saturating_sub(30 * DAY)])?;
+        self.tick(now)?;
         for chat in self.chats()? {
             self.replica.collect(chat.id()?, &[], FORGET_RECORDS / 1000)?;
         }
         Ok(())
     }
+}
+
+/// Forgets the other nodes that have `item`, so that it is sent again.
+fn only_on(db: &Connection, group: Id, item: Item, stays: impl Fn(&str, u64) -> bool) -> Result<()> {
+    let mut nodes = item.nodes;
+    let had = nodes.len();
+    nodes.retain(|node, since| stays(node, *since));
+    if nodes.len() < had {
+        db.execute(
+            "UPDATE outgoing SET nodes = ?3 WHERE grp = ?1 AND item = ?2",
+            params![group, item.id, serde_json::to_string(&nodes).unwrap_or_default()],
+        )?;
+    }
+    Ok(())
 }
 
 /// `length (4) | kind (1) | length (4) | body | zeros up to a multiple of 128`, the SDK's format.
@@ -552,5 +598,44 @@ mod tests {
         }
         assert_eq!(open_request(&[0; 128]), None);
         assert_eq!(open_request(&[]), None);
+    }
+
+    fn count(delivery: &Delivery, table: &str) -> u64 {
+        delivery.inner().db.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| row.get(0)).unwrap()
+    }
+
+    #[test]
+    fn rubbish_from_the_other_phone_does_not_pile_up() {
+        let folder = tempfile::tempdir().unwrap();
+        let delivery = Delivery::open(folder.path(), &HashMap::new()).unwrap();
+        let group = [1; 32];
+        let mut take_in = |part: Part| delivery.inner().take_in(group, Packet { got: vec![], parts: vec![part] }, 1_000).unwrap();
+        for n in 0..50u8 {
+            // One with the wrong name, and one with the right name that is no record.
+            take_in(Part { item: [n; 16], index: 0, total: 1, kind: PUT, bytes: vec![n] });
+            take_in(Part { item: item_id(9, &[n]), index: 0, total: 1, kind: 9, bytes: vec![n] });
+        }
+        assert_eq!(count(&delivery, "got"), 0);
+        for n in 0..40u8 {
+            take_in(Part { item: [n; 16], index: 0, total: 2, kind: PUT, bytes: vec![n; 1024 * 1024] });
+        }
+        assert_eq!(count(&delivery, "pieces"), 31);
+        let left: Vec<u8> = delivery.inner().db.query_row("SELECT item FROM pieces ORDER BY rowid DESC LIMIT 1", [], |row| row.get(0)).unwrap();
+        assert_eq!(left, [39; 16], "the newest stays");
+    }
+
+    #[test]
+    fn secrets_from_the_first_test_versions_are_taken_out_of_the_file() {
+        let folder = tempfile::tempdir().unwrap();
+        let (group, secret) = ("01".repeat(32), "02".repeat(32));
+        let chat = Chat { group: group.clone(), config: String::new(), secret: secret.clone(), owner: true, nodes: vec![], copies: 2 };
+        let delivery = Delivery::open(folder.path(), &HashMap::new()).unwrap();
+        let old = serde_json::to_string(&chat).unwrap();
+        delivery.inner().db.execute("INSERT INTO chats(grp, body) VALUES(?1, ?2)", params![[1u8; 32], old]).unwrap();
+        drop(delivery);
+        let delivery = Delivery::open(folder.path(), &[(group, secret)].into()).unwrap();
+        assert_eq!(delivery.chats().unwrap(), [chat]);
+        let held: String = delivery.inner().db.query_row("SELECT body FROM chats", [], |row| row.get(0)).unwrap();
+        assert!(held.contains(r#""secret":"""#));
     }
 }

@@ -15,6 +15,8 @@ const PAUSE: Duration = Duration::from_secs(60);
 const CONFIRM_AFTER: u64 = DAY / 2;
 const CONFIRM_FROM: usize = 100;
 const NETWORK_CHANGED: &str = "the phone's network changed";
+/// Read again each time: the other person may have two phones, and the clock of one can be behind.
+const OVERLAP: u64 = 5 * 60 * 1000;
 /// Requests to one node at the same time.
 const AT_ONCE: usize = 16;
 
@@ -63,7 +65,7 @@ impl Delivery {
     fn work(&self, only: Option<&[String]>) -> Result<Vec<Arc<Work>>> {
         let mut work = Vec::new();
         for chat in self.chats()? {
-            if only.is_none_or(|only| only.contains(&chat.group)) {
+            if !chat.secret.is_empty() && only.is_none_or(|only| only.contains(&chat.group)) {
                 let (mine, theirs) = chat.lanes()?;
                 work.push(Arc::new(Work { group: chat.id()?, mine, theirs, chat }));
             }
@@ -87,31 +89,33 @@ impl Delivery {
         let mut running = tokio::task::JoinSet::new();
         for (index, work) in work.iter().enumerate() {
             for node in work.chat.nodes.clone() {
-                let from = self.inner().place(work.group, &node.address, &work.theirs.inbox)?;
+                let place = self.inner().place(work.group, &node.address, &work.theirs.inbox)?;
+                let from = place.min(self.now()).saturating_sub(OVERLAP);
                 let (this, inbox, room) = (self.clone(), work.theirs.inbox, room.clone());
                 running.spawn(async move {
                     let _turn = room.acquire_owned().await;
                     let found = this.ask(&node, |open| async move { open.read(&inbox, from).await }).await;
-                    (index, node, from, found)
+                    (index, node, place, found)
                 });
             }
         }
         let mut read = BTreeSet::new();
         while let Some(done) = running.join_next().await {
-            let (index, node, from, found) = done.map_err(|_| Error::Other("reading was cut off"))?;
+            let (index, node, place, found) = done.map_err(|_| Error::Other("reading was cut off"))?;
             let Ok(found) = found else { continue };
             let work = &work[index];
             read.insert(index);
-            let mut next = from;
+            let mut next = place.min(self.now());
             for message in found {
                 // Anybody can put something into an inbox that they know. Only the other phone moves the place.
                 let Some(packet) = work.theirs.open(&message.message) else { continue };
                 if self.inner().take_in(work.group, packet, self.now())? {
                     synced.news.insert(work.chat.group.clone());
                 }
-                next = next.max(message.timestamp + 1);
+                // Only the node says when it was, and a wrong time must not hide what comes later.
+                next = next.max(message.timestamp.min(self.now()) + 1);
             }
-            if next != from {
+            if next != place {
                 self.inner().set_place(work.group, &node.address, &work.theirs.inbox, next)?;
             }
         }
@@ -125,9 +129,9 @@ impl Delivery {
 
     async fn write(self: &Arc<Self>, work: &[Arc<Work>], synced: &mut Synced) -> Result<()> {
         let _alone = self.sending.lock().await;
-        self.inner().send_old_again(self.now())?;
         let mut running = tokio::task::JoinSet::new();
         for work in work {
+            self.inner().send_old_again(work.group, self.now())?;
             let (this, work) = (self.clone(), work.clone());
             running.spawn(async move { this.write_chat(&work).await.map(|left| (work, left)) });
         }
@@ -151,7 +155,7 @@ impl Delivery {
         for node in &work.chat.nodes {
             let missing: Vec<(ItemId, u8, Vec<u8>)> = {
                 let items = self.inner().outgoing(work.group)?;
-                let wanted = |item: &Item| item.nodes.len() < work.chat.copies && !item.nodes.contains(&node.address);
+                let wanted = |item: &Item| item.nodes.len() < work.chat.copies && !item.nodes.contains_key(&node.address);
                 items.into_iter().filter(wanted).map(|item| (item.id, item.kind, item.body)).collect()
             };
             if missing.is_empty() && !confirm {

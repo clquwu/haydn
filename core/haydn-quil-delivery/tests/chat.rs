@@ -106,8 +106,9 @@ impl Phone {
         *self.route.quil.lock().unwrap() = None;
         // Only one at a time may have the files open.
         let elsewhere = tempfile::tempdir().unwrap();
-        self.quil = Arc::new(Delivery::open(elsewhere.path()).unwrap());
-        self.quil = Arc::new(Delivery::open_with_clock(self.folder.path(), clock).unwrap());
+        self.quil = Arc::new(Delivery::open(elsewhere.path(), &Default::default()).unwrap());
+        let secrets = [(self.chat.group.clone(), self.chat.secret.clone())].into();
+        self.quil = Arc::new(Delivery::open_with_clock(self.folder.path(), &secrets, clock).unwrap());
         *self.route.quil.lock().unwrap() = Some((self.chat.group.clone(), self.quil.clone()));
     }
 }
@@ -130,7 +131,7 @@ fn two_phones(nodes: Vec<NodeName>, copies: usize) -> [Phone; 2] {
         let device =
             Driver::new(client, ReplicatedDelivery::new(route.clone()), authority.clone(), DriverOptions::default()).unwrap();
         let folder = tempfile::tempdir().unwrap();
-        let quil = Arc::new(Delivery::open_with_clock(folder.path(), clock).unwrap());
+        let quil = Arc::new(Delivery::open_with_clock(folder.path(), &Default::default(), clock).unwrap());
         let chat = Chat {
             group: hex::encode(config.group_id()),
             config: hex::encode(config.delivery_config().to_service_bytes()),
@@ -396,6 +397,51 @@ async fn a_phone_that_was_off_for_weeks_still_gets_everything() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn each_copy_is_renewed_before_its_node_throws_it_away() {
+    let _mine = clock_is_mine().await;
+    let nodes = three_nodes().await;
+    let mut phones = two_phones(names(&nodes[..2]), 2);
+    nodes[1].set_full(true);
+    phones[0].send("hello");
+    phones[0].sync().await;
+    AHEAD.store(5 * DAY, Ordering::SeqCst);
+    nodes[1].set_full(false);
+    phones[0].sync().await;
+    let copies = || nodes[..2].iter().map(|node| node.messages().len()).collect::<Vec<_>>();
+    assert_eq!(copies(), [1, 1]);
+    AHEAD.store(6 * DAY + DAY / 2, Ordering::SeqCst);
+    phones[0].sync().await;
+    phones[0].sync().await;
+    assert_eq!(copies(), [2, 1], "the first one is over six days old");
+    // Set back, so nobody knows how old they are.
+    AHEAD.store(DAY, Ordering::SeqCst);
+    phones[0].sync().await;
+    phones[0].sync().await;
+    assert_eq!(copies(), [3, 2]);
+    phones[1].sync().await;
+    assert_eq!(phones[1].read, ["hello"]);
+    AHEAD.store(0, Ordering::SeqCst);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_with_a_wrong_time_hides_nothing() {
+    let _mine = clock_is_mine().await;
+    let nodes = three_nodes().await;
+    let mut phones = two_phones(names(&nodes[..1]), 1);
+    // The last one is from another phone of the same person, whose clock is a minute behind.
+    for (text, time) in [("first", u64::MAX), ("second", i64::MAX as u64 - 1), ("third", clock() - 60_000)] {
+        phones[0].send(text);
+        phones[0].sync().await;
+        nodes[0].set_last_time(time);
+        phones[1].sync().await;
+        assert_eq!(phones[1].read.pop().as_deref(), Some(text));
+        phones[1].restart();
+        nodes[0].forget_all();
+    }
+    talk(&mut phones, 1).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn rubbish_in_an_inbox_changes_nothing() {
     let nodes = three_nodes().await;
     let mut phones = two_phones(names(&nodes), 2);
@@ -418,6 +464,18 @@ async fn rubbish_in_an_inbox_changes_nothing() {
         node.put(message).await.unwrap();
     }
     talk(&mut phones, 3).await;
+    // More at one moment than fit into one answer.
+    let moment = clock() - 1;
+    for n in 0..1_100u32 {
+        let message = haydn_quil_client::proto::InboxMessage {
+            address: real.address.clone(),
+            timestamp: moment,
+            message: n.to_be_bytes().to_vec(),
+            ..Default::default()
+        };
+        node.put(message).await.unwrap();
+    }
+    talk(&mut phones, 1).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -425,6 +483,11 @@ async fn a_deleted_chat_leaves_nothing_behind() {
     let nodes = three_nodes().await;
     let mut phones = two_phones(names(&nodes), 2);
     talk(&mut phones, 1).await;
+    // Not even before that is its secret in the files.
+    for file in std::fs::read_dir(phones[0].folder.path()).unwrap() {
+        let held = std::fs::read(file.unwrap().path()).unwrap();
+        assert!(!held.windows(64).any(|part| part == phones[0].chat.secret.as_bytes()));
+    }
     let group = phones[0].chat.group.clone();
     phones[0].quil.forget_chat(&group).unwrap();
     assert!(phones[0].quil.chats().unwrap().is_empty());

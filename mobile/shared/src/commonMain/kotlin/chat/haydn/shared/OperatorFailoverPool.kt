@@ -36,7 +36,8 @@ class OperatorFailoverPool(
         val advertisedHealthy: Boolean = true,
         val failedAtMs: Long? = null,
     ) {
-        fun coolingDown(nowMs: Long, cooldownMs: Long) = failedAtMs != null && nowMs - failedAtMs < cooldownMs
+        /** Not when the failure is far in the future: the phone's clock was set back. */
+        fun coolingDown(nowMs: Long, cooldownMs: Long) = failedAtMs != null && nowMs - failedAtMs in -cooldownMs..<cooldownMs
         fun isHealthy(nowMs: Long, cooldownMs: Long) = advertisedHealthy && !coolingDown(nowMs, cooldownMs)
     }
 

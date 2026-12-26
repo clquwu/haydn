@@ -3,6 +3,7 @@ package chat.haydn.shared
 import android.content.Context
 import android.os.Build
 import android.util.Base64
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -910,6 +911,24 @@ private suspend fun AndroidHaydnBetaController.checkHandleRequests(
             val orig = hreq.originOperatorUrl.ifEmpty { relay.operatorUrls.firstOrNull().orEmpty() }
             orig !in handleSucceededOrigins
         }
+        // All of them at once: nothing can be sent while this waits.
+        val statements = coroutineScope {
+            handleFetchRes?.items.orEmpty().map { it.senderAccount }.distinct().filter { it !in bundle.blockedAccounts }.associateWith { sender ->
+                async {
+                    try {
+                        Result.success(
+                            relay.fetchLatestAccountStatementChecked(
+                                sender, statementVerifier(), requireAllOperators = (relay.operatorUrls.size >= 2), allowOutage = true,
+                            ),
+                        )
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Throwable) {
+                        Result.failure(e)
+                    }
+                }
+            }.mapValues { it.value.await() }
+        }
         val freshlyVerified = mutableListOf<PendingHandleRequest>()
         for (hreq in handleFetchRes?.items.orEmpty()) {
             if (hreq.senderAccount in bundle.blockedAccounts) {
@@ -926,12 +945,7 @@ private suspend fun AndroidHaydnBetaController.checkHandleRequests(
             var resolvedHreq = hreq
             val verifyOutcome: Boolean? = try {
                 when (
-                    val r = relay.fetchLatestAccountStatementChecked(
-                        hreq.senderAccount,
-                        statementVerifier(),
-                        requireAllOperators = (relay.operatorUrls.size >= 2),
-                        allowOutage = true,
-                    )
+                    val r = statements.getValue(hreq.senderAccount).getOrThrow()
                 ) {
                     is StatementFetchResult.Found -> {
                         verifyStatementJsonAndMeta(hreq.senderAccount, r.statementJson, null)

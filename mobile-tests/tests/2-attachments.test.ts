@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, test, type Phone } from './support/phones';
@@ -113,6 +113,7 @@ test('a photo that says where it was taken is asked about, until that is turned 
     const name = `place${n}-${tag}.jpg`;
     writeFileSync(join(folder, name), withPlace(readFileSync(join(__dirname, 'fixtures/camera.jpg'))));
     pushFile(alice, join(folder, name), `/sdcard/Download/${name}`);
+    rmSync(join(folder, name));
     await send(alice, `Place ${n} ${tag}`);
     await expect(text(bob, `Place ${n} ${tag}`)).toBeVisible();
     await alice.screen.keyboard.hide();

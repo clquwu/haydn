@@ -88,7 +88,9 @@ internal class BrowserMail(val tokenHex: String, val requests: Result<List<Pair<
 
 /** Reads the browsers' requests outside the lock. A server that doesn't answer holds up neither messages nor calls. */
 internal class BrowserPolls(private val scope: CoroutineScope) {
-    private val running = mutableMapOf<String, Deferred<BrowserMail>>()
+    private class Poll(val tokenHex: String, val mail: Deferred<BrowserMail>)
+
+    private val running = mutableMapOf<String, Poll>()
 
     /** What has arrived after at most [waitMs]. The next round gets the rest. One call at a time. */
     suspend fun collect(
@@ -97,12 +99,16 @@ internal class BrowserPolls(private val scope: CoroutineScope) {
         poll: suspend (deviceId: String, link: BrowserLink) -> List<Pair<Long, ByteArray>>,
     ): Map<String, BrowserMail> {
         for ((deviceId, link) in links) {
-            if (deviceId !in running) running[deviceId] = scope.async { BrowserMail(link.tokenHex, runCatching { poll(deviceId, link) }) }
+            val earlier = running[deviceId]
+            if (earlier?.tokenHex == link.tokenHex) continue
+            // It was linked again meanwhile, and nothing more comes over the old link.
+            earlier?.mail?.cancel()
+            running[deviceId] = Poll(link.tokenHex, scope.async { BrowserMail(link.tokenHex, runCatching { poll(deviceId, link) }) })
         }
-        withTimeoutOrNull(waitMs) { running.values.toList().joinAll() }
-        val done = running.filterValues { it.isCompleted }
+        withTimeoutOrNull(waitMs) { running.values.map { it.mail }.joinAll() }
+        val done = running.filterValues { it.mail.isCompleted }
         running -= done.keys
-        return done.mapValues { it.value.await() }
+        return done.mapValues { it.value.mail.await() }
     }
 }
 

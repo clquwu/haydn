@@ -1,5 +1,6 @@
 package chat.haydn.shared
 
+import android.os.SystemClock
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -1544,11 +1545,12 @@ class HttpRelayClient(
     override suspend fun fetchAllTurnCredentials(accountIdHex: String, proofForOp: OperatorProofSigner): List<TurnCredentials> =
         withContext(Dispatchers.IO) {
             val now = System.currentTimeMillis()
+            val sinceStart = SystemClock.elapsedRealtime()
             val signing = Any()
             val results = firstAnswers(callServers(accountIdHex, failoverPool, now), SERVERS_PER_CALL) { base ->
                 // The relay issues only a few credentials per account in each lifetime, so reuse one
                 // across calls while at least half of its lifetime is left.
-                val held = cachedTurn[base]?.takeIf { now < it.goodUntilMs - it.ttlSeconds * 1000 / 2 }
+                val held = cachedTurn[base]?.takeIf { sinceStart < it.goodUntilMs - it.ttlSeconds * 1000 / 2 }
                 if (held != null) return@firstAnswers held
                 runCatching {
                     // Signing uses the account, which only one thread at a time may.
@@ -1557,7 +1559,7 @@ class HttpRelayClient(
                     when (code) {
                         200 -> {
                             val creds = json.decodeFromString<TurnCredentials>(body.toString(Charsets.UTF_8))
-                                .let { it.copy(goodUntilMs = now + it.ttlSeconds * 1000) }
+                                .let { it.copy(goodUntilMs = sinceStart + it.ttlSeconds * 1000) }
                             if (creds.urls.isNotEmpty()) {
                                 failoverPool.recordSuccess(base, OperatorCapability.TURN)
                                 cachedTurn[base] = creds

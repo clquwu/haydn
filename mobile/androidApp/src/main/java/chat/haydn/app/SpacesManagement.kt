@@ -36,7 +36,7 @@ internal fun SpaceManagement(
     }
     if (manifest.channels.any { it.kind == SpaceChannelKind.AUDIO_STAGE }) {
         ExpandableRow("Audio stage", Icons.Rounded.Mic) {
-            AudioStage(space, me, controller, access, action)
+            AudioStage(space, me, controller, access, action, roster)
         }
     }
     ExpandableRow("Quilibrium anchor", Icons.Rounded.Verified) {
@@ -199,10 +199,12 @@ private fun CreateRole(space: BetaSpace, access: SpaceAccess, controller: HaydnB
     val title = name.text.toString().trim()
     val id = title.lowercase().replace(Regex("\\s+"), "-")
     val valid = id.matches(Regex("[a-z0-9_-]+")) && title.isShortName && space.manifest.roles.none { it.roleId == id }
-    var permissions by remember { mutableLongStateOf(3L) }
+    var permissions by remember { mutableLongStateOf(0L) }
     SheetTextField(name, "New role name", enabled = !action.busy, singleLine = true,
         supportingText = { Text("Choose a unique name of up to 48 letters, numbers, spaces, hyphens or underscores.") })
-    SheetHint("This role can read and post messages. Choose any extra permissions.")
+    val basics = access.only(DEFAULT_MEMBER_PERMS)
+    SheetHint(if (basics == DEFAULT_MEMBER_PERMS) "This role can read and post messages. Choose any extra permissions."
+        else "You can only give this role what you can do yourself.")
     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         for ((bit, label) in listOf(MANAGE_MESSAGES to "Manage messages", BAN_MEMBERS to "Moderate members",
             MANAGE_CHANNELS to "Manage channels")) {
@@ -213,7 +215,7 @@ private fun CreateRole(space: BetaSpace, access: SpaceAccess, controller: HaydnB
     }
     Button({
         action.run("Creating…", "Could not create the role.") {
-            controller.upsertSpaceRole(space.id, SpaceRoleInfo(id, title, permissions, position = 20)).getOrThrow()
+            controller.upsertSpaceRole(space.id, SpaceRoleInfo(id, title, basics or permissions, position = 20)).getOrThrow()
             "Role created. Open Members to assign it."
         }
     }, SheetControl, enabled = valid && !action.busy) { Text("Create role") }

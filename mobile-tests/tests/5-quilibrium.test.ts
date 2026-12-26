@@ -37,11 +37,12 @@ function takenBy(phone: Phone): string[][] {
   const folder = mkdtempSync(join(tmpdir(), 'haydn-quil-'));
   try {
     for (const end of ['', '-wal']) {
-      const file = execFileSync('adb', ['-s', serial(phone), 'exec-out', 'run-as', APP, 'cat', `no_backup/haydn-quilibrium/quilibrium.sqlite${end}`]);
+      const file = execFileSync('adb', ['-s', serial(phone), 'exec-out', 'run-as', APP, 'cat', `no_backup/haydn-quilibrium/quilibrium.sqlite${end}`],
+        { maxBuffer: 64 * 1024 * 1024 });
       writeFileSync(join(folder, `q.sqlite${end}`), file);
     }
-    const rows = execFileSync('sqlite3', [join(folder, 'q.sqlite'), "SELECT nodes FROM outgoing WHERE nodes != '[]' ORDER BY sequence DESC LIMIT 4"], { encoding: 'utf8' });
-    return rows.split('\n').filter(Boolean).map((row) => JSON.parse(row));
+    const rows = execFileSync('sqlite3', [join(folder, 'q.sqlite'), "SELECT nodes FROM outgoing WHERE nodes != '{}' ORDER BY sequence DESC LIMIT 4"], { encoding: 'utf8' });
+    return rows.split('\n').filter(Boolean).map((row) => Object.keys(JSON.parse(row)));
   } finally {
     rmSync(folder, { recursive: true });
   }
@@ -106,13 +107,19 @@ test('one alone changes nothing, both together move the chat', async ({ phones: 
 
 test('one copy goes to a node of Haydn, the other to somebody else', async ({ phones: { alice, bob } }) => {
   const ours = nodes[0].split(' ')[0];
-  for (const phone of [alice, bob]) {
-    const taken = takenBy(phone);
-    expect(taken.length).toBeGreaterThan(0);
-    for (const by of taken) {
+  for (const [phone, other, name, back] of [[alice, bob, 'Alice', 'Bob'], [bob, alice, 'Bob', 'Alice']] as const) {
+    // While the other app is closed it can't confirm anything, so the message stays in the list.
+    adb(other, 'shell', `am force-stop ${APP}`);
+    await send(phone, `Kept ${tag} by ${name}`);
+    await expect.poll(() => takenBy(phone).filter((by) => by.length > 1).length, { timeout: 30_000 }).toBeGreaterThan(0);
+    for (const by of takenBy(phone)) {
       expect(by).toHaveLength(2);
       expect(by.filter((node) => node.includes(ours))).toHaveLength(1);
     }
+    open(other);
+    await openChat(other, name);
+    await expect(text(other, `Kept ${tag} by ${name}`).last()).toBeVisible({ timeout: 30_000 });
+    await openChat(phone, back);
   }
 });
 

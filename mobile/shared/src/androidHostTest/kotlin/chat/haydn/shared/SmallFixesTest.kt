@@ -466,4 +466,25 @@ class SentDraftsTest {
         assertEquals(4L + many.size, drafts(*many, "queued").retirableThrough(4L, false))
         assertEquals(6L, drafts("uploaded", "uploaded", "queued", bytes = 256 * 1024).retirableThrough(4L, false))
     }
+
+    @Test
+    fun aLockedPhoneHearsOfAMessageOnceItsServerAnswersAgain() = kotlinx.coroutines.test.runTest {
+        val told = mutableListOf<Pair<Long, WakeKind>>()
+        var kind: WakeKind? = WakeKind.CALL
+        tellUntilHeard({ kind }) {
+            told += testScheduler.currentTime to it
+            kind = WakeKind.MESSAGE
+            if (told.size < 3) throw java.io.IOException()
+        }
+        assertEquals(listOf(0L to WakeKind.CALL, 3_000L to WakeKind.MESSAGE, 18_000L to WakeKind.MESSAGE), told)
+        tellUntilHeard({ null }) { error("It says nothing about this") }
+    }
+
+    @Test
+    fun aClockThatWasSetBackKeepsNoServerOut() {
+        val pool = OperatorFailoverPool(listOf("https://a.example"))
+        pool.recordFailure("https://a.example", OperatorCapability.WAKE, 10_000_000)
+        assertEquals(emptyList(), pool.withoutRecentFailure(OperatorCapability.WAKE, 10_010_000))
+        assertEquals(listOf("https://a.example"), pool.withoutRecentFailure(OperatorCapability.WAKE, 1_000_000))
+    }
 }

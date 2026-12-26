@@ -411,7 +411,7 @@ class SpaceRetriesTest {
         val voice = SpaceVoiceController(
             appContext = ContextWrapper(null), meAccountProvider = { "me" }, hideIpProvider = { false }, socks5Provider = { "" },
             turnCredsProvider = { fetching.complete(Unit); awaitCancellation() },
-            tokenProvider = { _, _ -> awaitCancellation() }, onVoiceSnapshot = {},
+            tokenProvider = { _, _ -> awaitCancellation() }, onVoiceSnapshot = {}, sinceStartMs = { 0 },
         )
         val joining = launch { voice.join("https://hub.example", "s", "stage", "Stage") }
         fetching.await()

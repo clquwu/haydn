@@ -1036,7 +1036,8 @@ private fun HaydnBetaApp(
                     runCatching { document.write(decrypted) { app.contentResolver.openOutputStream(uri, "wt") } }
                     decrypted.fill(0)
                     if (document.whole) {
-                        Toast.makeText(app, "Saved \"$fileName\"", Toast.LENGTH_SHORT).show()
+                        // Without its name: this also shows over other apps.
+                        Toast.makeText(app, "File saved", Toast.LENGTH_SHORT).show()
                     } else {
                         val cleaned = removeUnfinishedDocument(app, uri, document.began)
                         cleanedAlready = true
@@ -2228,8 +2229,7 @@ private fun HaydnBetaApp(
             HaydnCallOverlay(
                 call = activeCall,
                 controller = controller,
-                privacyClaims = state.realCoppiceEncryptionActive &&
-                    state.conversations.any { it.id == activeCall.conversationId && it.isLocalCoppiceBacked },
+                privacyClaims = state.conversations.any { it.id == activeCall.conversationId && it.isLocalCoppiceBacked },
                 onAnswer = { video -> requestCall(CallAction.Answer(callId, video)) },
                 onResumeVideo = { requestCall(CallAction.ResumeVideo(callId)) },
                 onHangup = { scope.launch { withContext(NonCancellable) { controller.endActiveCall("hangup", callId) } } },

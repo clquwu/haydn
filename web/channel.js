@@ -157,7 +157,7 @@ export async function pair(rawLink, label, onWaiting) {
     ]);
     const bind = (name) => `${name}|${link.session}|${link.account}`;
     const url = `${link.relay}/v1/pairing/${link.session}`;
-    const deadline = Date.now() + PAIRING_MS;
+    const deadline = performance.now() + PAIRING_MS;
     const sent = await request(url, 20_000, {
       method: 'POST', headers: { 'content-type': 'application/octet-stream' },
       body: await seal(requestKey, bind('haydn.pairing.req.v1'), {
@@ -195,7 +195,7 @@ export async function pair(rawLink, label, onWaiting) {
 export async function waitForReply(url, deadline, pause = 1_500) {
   for (;;) {
     await new Promise((resolve) => setTimeout(resolve, pause));
-    const left = deadline - Date.now();
+    const left = Math.ceil(deadline - performance.now());
     if (left <= 0) throw new LinkError('The link expired. Make a new one on your phone.');
     try {
       const response = await request(url, Math.min(left, 20_000));

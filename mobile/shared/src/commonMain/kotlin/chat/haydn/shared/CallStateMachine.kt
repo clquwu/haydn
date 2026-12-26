@@ -16,7 +16,7 @@ data class TurnCredentials(
     val username: String,
     val credential: String,
     @SerialName("ttl_seconds") val ttlSeconds: Long,
-    /** By this phone's clock. Set when the server gives them out. */
+    /** Counted from when this phone started, so that setting its clock changes nothing. Set when the server gives them out. */
     @Transient val goodUntilMs: Long = 0L,
 )
 

@@ -1,11 +1,12 @@
 # What Haydn knows about you
 
-**Updated:** 25 December 2026. Written by the people who build Haydn. No lawyer has reviewed it, and no independent expert has checked the app or its encryption yet.
+**Updated:** 26 December 2026. Written by the people who build Haydn. No lawyer has reviewed it, and no independent expert has checked the app or its encryption yet.
 
 ## In short
 
 - Nobody but the people in a private chat can read it: not us, and not the servers. That goes for messages, photos, files, voice notes and calls.
 - **When you find somebody by username, the servers say whose account it is.** A dishonest server could name its own account and sit between you. To be sure, compare the security code in the chat's info with the one on the other phone when you meet. An invite link that reaches you unchanged doesn't have this weakness.
+- **The first time, you trust the website that you get the app from.** Whoever breaks into it could offer another app. To be sure, [check your download](../README.md#check-your-download). After that, Android only accepts updates signed by us.
 - There is no phone number, email address, advertising or tracking in Haydn. The app sends us no statistics and no crash reports.
 - Servers do learn **who chats with whom, and when**. We don't hide that today.
 - **Read receipts are on** until you turn them off. In a chat with one person, you both see when messages are read. They are encrypted, but a server sees that your phone sent something and may guess what it was.

@@ -6,7 +6,7 @@ import { adb, openChannel, openChat, openTab, text } from './support/haydn';
 // Needs the chat from 1-chat.test.ts and the Space from 4-groups-spaces.test.ts. Android tells what a screen reader is given:
 // everything that can be tapped needs words, and has to be 48 dp high and wide.
 const wait = (seconds: number) => new Promise((done) => setTimeout(done, seconds * 1_000));
-type Node = { class: string; text: string; hint: string; 'content-desc': string; clickable: boolean; visible: boolean;
+type Node = { class: string; 'resource-id'?: string; text: string; hint: string; 'content-desc': string; clickable: boolean; visible: boolean;
   rect: { x: number; y: number; width: number; height: number }; children?: Node[] };
 
 function screen(phone: Phone): Node[] {
@@ -26,6 +26,8 @@ function problems(phone: Phone, name: string): string[] {
   const all: Node[] = [];
   const add = (node: Node) => { all.push(node); node.children?.forEach(add); };
   const look = (node: Node, around: Node[]) => {
+    // Android 15 also lists its own buttons at the bottom.
+    if (node['resource-id']?.startsWith('com.android.')) return;
     const { x, y, width, height } = node.rect;
     if (node.clickable && node.visible && width > 0 && height > 0) {
       const words = wordsIn(node);
