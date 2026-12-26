@@ -402,6 +402,8 @@ data class SpaceVoiceParticipant(
     val role: VoiceStageRole = VoiceStageRole.SPEAKER,
     @SerialName("hand_raised") val handRaised: Boolean = false,
     @SerialName("muted_by_mod") val mutedByMod: Boolean = false,
+    /** Also by a role. Older hubs don't say it. */
+    val admin: Boolean = false,
 )
 
 @Serializable

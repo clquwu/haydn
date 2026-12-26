@@ -792,11 +792,14 @@ internal suspend fun loadOlder(
     throw IOException("Another hub answers each time, or the messages change")
 }
 
-internal suspend fun AndroidHaydnBetaController.editSpaceMessageNow(spaceId: String, channelId: String, eventId: String, newBody: String): SpaceMessageInfo =
+internal suspend fun AndroidHaydnBetaController.editSpaceMessageNow(
+    spaceId: String, channelId: String, eventId: String, newBody: String, found: SpaceMessageInfo?,
+): SpaceMessageInfo =
     changeMessage(spaceId, channelId) { (space, hubs, me) ->
         if (!newBody.fitsIntoPost()) throw NotDoneException(HaydnErrorCopy.LONG_EDIT)
         val channel = space.manifest.channels.firstOrNull { it.channelId == channelId } ?: error("Channel not found.")
-        editMessage(hubs, me, spaceId, channelId, eventId, newBody, channel.privacyTier)
+        val shown = found ?: space.messagesByChannel[channelId]?.firstOrNull { it.eventId == eventId }
+        editMessage(hubs, me, spaceId, channelId, eventId, newBody, channel.privacyTier, shown)
     }
 
 internal suspend fun AndroidHaydnBetaController.deleteSpaceMessageNow(spaceId: String, channelId: String, eventId: String): SpaceMessageInfo =
@@ -832,6 +835,14 @@ internal suspend fun AndroidHaydnBetaController.updateSpaceChannelNow(
     minSendPerm: Long?,
 ): SpaceManifestInfo =
     changeSettings(spaceId) { (_, hubs, me) -> updateChannel(hubs, me, spaceId, channelId, name, topic, slowModeSecs, minSendPerm) }
+        .also { if (minSendPerm != null && !it.lets(minSendPerm, channelId)) throw NotDoneException(HaydnErrorCopy.OLD_HUB) }
+
+/** A hub that is older than this setting saves the others and says nothing. */
+internal fun SpaceManifestInfo.lets(minSendPerm: Long, channelId: String): Boolean {
+    // Every channel needs this one, and a hub adds it.
+    val send = 1L shl 1
+    return channels.any { it.channelId == channelId && it.minSendPerm or send == minSendPerm or send }
+}
 
 internal suspend fun AndroidHaydnBetaController.deleteSpaceChannelNow(spaceId: String, channelId: String): SpaceManifestInfo =
     changeSettings(spaceId) { (_, hubs, me) -> deleteChannel(hubs, me, spaceId, channelId) }

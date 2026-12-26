@@ -180,22 +180,35 @@ internal suspend fun AndroidHaydnBetaController.syncQuilibrium(news: News?) {
         }
     }
     // It may have been written long ago, so a device that was removed since must not get it.
-    for (group in round.toSend) serializedTx {
+    for (group in round.toSend + round.unconfirmed) serializedTx {
         val meta = bundle.conversationMeta[group] ?: return@serializedTx
+        val stops = !meta.isOnQuilibrium() && group in round.unconfirmed
+        if (!stops && group !in round.toSend) return@serializedTx
         if (isConversationFenced(group) || !areAccountsChecked(meta) || isConversationFenced(group)) return@serializedTx
-        runCatching { sendOverQuilibrium(bundle.conversationMeta[group] ?: meta) }
+        val now = bundle.conversationMeta[group] ?: meta
+        // Until a server took it, each round tries again. Then the other phone gets it however long it is away.
+        if (stops) runCatching { withContext(Dispatchers.IO) { quilibrium.handOver(group, overServers(now)) } }
+            .onSuccess { if (testBuild) android.util.Log.i("HaydnQuilibrium", "handed over") }
+        if (group in round.toSend) runCatching { sendOverQuilibrium(now) }
+    }
+}
+
+private fun AndroidHaydnBetaController.overServers(meta: ConversationCryptoMeta): (ByteArray) -> Unit {
+    val relay = relayClient()
+    return { request ->
+        if (isConversationFenced(meta.groupIdHex)) throw IOException("This chat is paused")
+        relay.exchangeDeliveryBlocking(request, meta.originOperatorUrl.ifEmpty { null }, meta.secondOperatorUrl.ifEmpty { null })
     }
 }
 
 /** Brings what the endpoint of [meta] just sent to the nodes, or to the chat's servers if no node takes it. */
 internal suspend fun AndroidHaydnBetaController.sendOverQuilibrium(meta: ConversationCryptoMeta): Boolean {
     if (!usesSavedRoute(meta)) return false
-    val relay = relayClient()
+    val server = overServers(meta)
     return withContext(Dispatchers.IO) {
         var byServer = 0
         quilibrium.send(meta.groupIdHex) { request ->
-            if (isConversationFenced(meta.groupIdHex)) throw IOException("This chat is paused")
-            relay.exchangeDeliveryBlocking(request, meta.originOperatorUrl.ifEmpty { null }, meta.secondOperatorUrl.ifEmpty { null })
+            server(request)
             byServer++
         }.also { if (testBuild) android.util.Log.i("HaydnQuilibrium", if (!it) "not sent" else if (byServer == 0) "sent to nodes" else "sent by server") }
     }

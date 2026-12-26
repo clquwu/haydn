@@ -215,7 +215,7 @@ private fun <T> rememberDraft(saved: T): MutableState<T> {
 }
 
 @Composable
-private fun rememberTextDraft(saved: String): TextFieldState {
+internal fun rememberTextDraft(saved: String): TextFieldState {
     val draft = remember { TextFieldState(saved) }
     FollowSaved(saved, { draft.text.toString() }, draft::setTextAndPlaceCursorAtEnd)
     return draft

@@ -384,7 +384,7 @@ async fn what_no_node_takes_goes_over_the_server() {
     let synced = phones[0].sync().await;
     let group = synced.refused.first().unwrap().clone();
     *phones[0].route.server_is_up.lock().unwrap() = true;
-    for request in phones[0].quil.for_server(&group).unwrap() {
+    for request in phones[0].quil.for_server(&group, false).unwrap() {
         phones[0].route.ask_server(&request).unwrap();
         phones[0].quil.handed_over(&group, &request).unwrap();
     }
@@ -400,7 +400,7 @@ async fn what_no_node_takes_goes_over_the_server() {
     phones[1].read.clear();
     phones[0].send("first, on the server");
     phones[0].sync().await;
-    for request in phones[0].quil.for_server(&group).unwrap() {
+    for request in phones[0].quil.for_server(&group, false).unwrap() {
         phones[0].route.ask_server(&request).unwrap();
         phones[0].quil.handed_over(&group, &request).unwrap();
     }
@@ -419,6 +419,35 @@ async fn what_no_node_takes_goes_over_the_server() {
     nodes.iter().for_each(|node| node.set_full(false));
     phones.iter().for_each(|phone| *phone.route.server_is_up.lock().unwrap() = false);
     talk(&mut phones, 2).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chat_that_stops_leaves_nothing_behind_on_nodes() {
+    let nodes = three_nodes().await;
+    let mut phones = two_phones(names(&nodes), 2);
+    let group = phones[0].chat.group.clone();
+    talk(&mut phones, 1).await;
+    phones[1].read.clear();
+    phones[0].send("read from a node, not confirmed");
+    phones[0].sync().await;
+    phones[1].sync().await;
+    phones[0].send("still on the nodes");
+    let synced = phones[0].sync().await;
+    assert!(synced.unconfirmed.contains(&group) && synced.refused.is_empty());
+    assert!(phones[0].quil.for_server(&group, false).unwrap().is_empty());
+
+    // The user turns it off while the other phone is away for more than a week.
+    phones.iter().for_each(|phone| *phone.route.server_is_up.lock().unwrap() = true);
+    for request in phones[0].quil.for_server(&group, true).unwrap() {
+        phones[0].route.ask_server(&request).unwrap();
+        phones[0].quil.handed_over(&group, &request).unwrap();
+    }
+    assert!(phones[0].quil.for_server(&group, true).unwrap().is_empty());
+    assert!(!phones[0].sync().await.unconfirmed.contains(&group));
+    nodes.iter().for_each(StandIn::forget_all);
+    phones[1].sync().await;
+    phones[1].read(true);
+    assert_eq!(phones[1].read, ["read from a node, not confirmed", "still on the nodes"]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -524,7 +553,7 @@ fn what_the_own_store_refuses_is_never_sent() {
     let mut phones = two_phones(vec![node], 1);
     phones[0].send("hello");
     let group = phones[0].chat.group.clone();
-    let message = phones[0].quil.for_server(&group).unwrap().pop().unwrap();
+    let message = phones[0].quil.for_server(&group, false).unwrap().pop().unwrap();
     let folder = tempfile::tempdir().unwrap();
     let other = Delivery::open(folder.path(), &Default::default()).unwrap();
     other.set_chat(&phones[0].chat).unwrap();

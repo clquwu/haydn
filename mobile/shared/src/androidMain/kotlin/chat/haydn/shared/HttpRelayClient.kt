@@ -1910,15 +1910,24 @@ class HttpRelayClient(
         val operators = failoverPool.orderedFor(OperatorCapability.SIA, System.currentTimeMillis())
         val candidates = mutableListOf<Pair<Long, ByteArray>>()
         val now = System.currentTimeMillis()
-        for (base in operators) {
-            ensureActive()
+        // Signed one after the other, then all servers are asked at once.
+        val proofs = operators.associateWith { runCatching { proofForOp(originAuthority(it)) } }
+        ensureActive()
+        val answers = operators.map { base ->
+            async(Dispatchers.IO) {
+                runCatching {
+                    var revision = 0L
+                    val (code, body) = getRaw(
+                        "$base/v1/backup/slots/$slotIdHex", 64 * 1024, mapOf("X-Haydn-Proof" to proofs.getValue(base).getOrThrow()),
+                        onBackupRevision = { revision = it },
+                    )
+                    Triple(code, body, revision)
+                }
+            }
+        }.awaitAll()
+        for ((base, answer) in operators.zip(answers)) {
             try {
-                val proof = proofForOp(originAuthority(base))
-                var revision = 0L
-                val (code, body) = getRaw(
-                    "$base/v1/backup/slots/$slotIdHex", 64 * 1024, mapOf("X-Haydn-Proof" to proof),
-                    onBackupRevision = { revision = it },
-                )
+                val (code, body, revision) = answer.getOrThrow()
                 when (code) {
                     200 -> {
                         failoverPool.recordSuccess(base, OperatorCapability.SIA)
@@ -2176,10 +2185,11 @@ class HttpRelayClient(
         val turn = givesWay?.let { Turn(conn, it) }
         return try {
             val code = conn.responseCode
-            outages.answered(server, System.currentTimeMillis())
             conn.getHeaderField("X-Haydn-Backup-Revision")?.trim()?.toLongOrNull()?.let(onBackupRevision)
             val stream = if (code in 200..299) conn.inputStream else conn.errorStream
             val body = stream?.use { readBounded(it, maxResp) } ?: ByteArray(0)
+            // Not before, or a server that stops in the middle each time would always count as working.
+            outages.answered(server, System.currentTimeMillis())
             code to body
         } catch (t: Throwable) {
             runCatching { conn.disconnect() }
@@ -2263,9 +2273,9 @@ class HttpRelayClient(
             }
             held?.sent()
             val code = conn.responseCode
-            outages.answered(server, System.currentTimeMillis())
             val stream = if (code in 200..299) conn.inputStream else conn.errorStream
             val resp = stream?.use { readBounded(it, maxResp) } ?: ByteArray(0)
+            outages.answered(server, System.currentTimeMillis())
             held?.answered()
             code to resp
         } catch (t: Throwable) {

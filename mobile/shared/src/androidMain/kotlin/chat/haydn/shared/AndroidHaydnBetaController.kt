@@ -3824,8 +3824,9 @@ class AndroidHaydnBetaController(
         channelId: String,
         eventId: String,
         newBody: String,
+        found: SpaceMessageInfo?,
     ): Result<SpaceMessageInfo> =
-        runCatching { editSpaceMessageNow(spaceId, channelId, eventId, newBody) }.onFailure { if (it is CancellationException) throw it }
+        runCatching { editSpaceMessageNow(spaceId, channelId, eventId, newBody, found) }.onFailure { if (it is CancellationException) throw it }
 
     override suspend fun deleteSpaceMessage(
         spaceId: String,

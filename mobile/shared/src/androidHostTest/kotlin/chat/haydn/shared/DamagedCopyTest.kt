@@ -8,6 +8,7 @@ import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertNull
+import kotlin.test.assertTrue
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -88,6 +89,34 @@ class DamagedCopyTest {
                 runBlocking { relay.fetchAccountStatementsFromChecked("ab".repeat(32), 2, { _, _ -> "digest" }, true, 1, "digest", false) }
                 assertEquals(0, both.count)
             }
+        }
+    }
+
+    @Test
+    fun allServersAreAskedForTheBackupListAtTheSameTime() {
+        val both = CountDownLatch(2)
+        fun list(revision: Int) = localServer().onRequest { socket, _, _ ->
+            both.countDown()
+            val status = if (both.await(5, TimeUnit.SECONDS)) "200 OK" else "500 X"
+            socket.reply("$status\r\nX-Haydn-Backup-Revision: $revision", byteArrayOf(1))
+        }
+        list(3).use { one ->
+            list(4).use { two ->
+                val lists = runBlocking { HttpRelayClient(listOf(one, two).map { it.url }, autoTwoHopOhttp = false).getBackupSlotCandidates("ab".repeat(32), { "proof" }) }
+                assertEquals(listOf(4L, 3L), lists.map { it.first })
+            }
+        }
+    }
+
+    @Test
+    fun aServerThatStopsInTheMiddleOfItsAnswerDoesNotCountAsWorking() {
+        localServer().onRequest { socket, _, _ ->
+            socket.use { it.getOutputStream().write("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n64\r\n{".toByteArray()) }
+        }.use { server ->
+            val outages = ServerOutages()
+            val relay = HttpRelayClient(listOf(server.url), autoTwoHopOhttp = false, outages = outages)
+            runBlocking { relay.getBackupSlotCandidates("ab".repeat(32), { "proof" }) }
+            assertTrue(outages.isSilent(server.url))
         }
     }
 }

@@ -267,6 +267,28 @@ class SpaceRetriesTest {
     }
 
     @Test
+    fun anOlderHubDoesNotSilentlyLetEverybodyPost() {
+        fun space(needs: Long) = SpaceManifestInfo("s", "Club", channels = listOf(SpaceChannelInfo("news", "News", minSendPerm = needs)))
+        val (everyone, admins) = 2L to 128L
+        assertTrue(space(admins or everyone).lets(admins, "news") && space(everyone).lets(everyone, "news"))
+        assertFalse(space(everyone).lets(admins, "news"))
+        assertFalse(space(admins or everyone).lets(everyone, "news"))
+    }
+
+    @Test
+    fun anEditAlsoSignsWhenThePostWasWrittenAndWhatItAnswers() = runBlocking {
+        val post = SpaceMessageInfo(1, "s", "general", "event", "me", "Me", createdAtMs = 5, body = "a", replyToEventId = "first")
+        val bodies = ConcurrentLinkedQueue<String>()
+        localServer().onRequest { socket, _, body ->
+            bodies += body
+            socket.reply("200 OK", Json.encodeToString(post).toByteArray())
+        }.use { hub ->
+            for (shown in listOf(post, null)) hubs(hub).editMessage(listOf(hub.url), "me", "s", "general", "event", "b", SpaceChannelPrivacyTier.MEMBERS_ONLY, shown)
+        }
+        assertEquals(listOf("""{"body":"b","created_at_ms":5,"reply_to_event_id":"first"}""", """{"body":"b"}"""), bodies.toList())
+    }
+
+    @Test
     fun aLongListOfSpacesIsReadWhole() = runBlocking {
         val channels = List(20) { SpaceChannelInfo("channel$it", "Channel $it", "t".repeat(160)) }
         val list = Json.encodeToString(List(500) { SpaceManifestInfo("s$it", "Club", channels = channels) }).toByteArray()

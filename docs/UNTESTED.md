@@ -206,6 +206,7 @@ On three private nodes on one Mac, with the real node software.
 - [x] Any one node stops answering, or all of them: then the servers carry the messages
 - [x] A phone that was offline, and one that is locked
 - [x] A chat moves to other nodes when its own are no longer known (U)
+- [x] One person turns it off while the other phone is away: what lies on the nodes goes to the servers too, before the nodes forget it
 - [x] With a SOCKS5 proxy, no connection goes around it (U)
 - [ ] A chat with a phone that has an older version of the app (U for what it is told)
 - [ ] A phone that was away for more than 7 days (U, with a moved clock)

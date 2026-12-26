@@ -24,8 +24,7 @@ internal fun EditSpaceMessage(
     SheetTextField(field, "Edit message", enabled = !action.busy)
     Button({
         action.run("Saving…", "Could not update this message. Check your connection and permissions.") {
-            controller.editSpaceMessage(space.id, cid, message.id, text).getOrThrow()
-            feed.refresh()
+            feed.edit(message, text)
             close()
             null
         }

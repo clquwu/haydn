@@ -1,5 +1,5 @@
 use crate::packet::{pack, ItemId, Lane};
-use crate::store::{Chat, Delivery, Item, NodeName, DAY};
+use crate::store::{Chat, Delivery, Item, NodeName, DAY, PUT};
 use crate::{Error, Result};
 use coppice::Id;
 use haydn_quil_client::node::{Node, NodeError};
@@ -35,6 +35,8 @@ pub struct Synced {
     pub unread: BTreeSet<String>,
     /// Chats with something for [`Delivery::send`].
     pub to_send: BTreeSet<String>,
+    /// Chats with messages that the other phone didn't confirm yet.
+    pub unconfirmed: BTreeSet<String>,
     /// Chats with something that no node took, see [`Delivery::for_server`].
     pub refused: BTreeSet<String>,
     /// Chats with something that fewer nodes have than wanted. The next round tries again.
@@ -68,6 +70,9 @@ impl Delivery {
         for work in &work {
             if self.has_to_send(work)? {
                 synced.to_send.insert(work.chat.group.clone());
+            }
+            if self.inner().outgoing(work.group)?.iter().any(|item| item.kind == PUT) {
+                synced.unconfirmed.insert(work.chat.group.clone());
             }
         }
         Ok(self.with_away(synced))

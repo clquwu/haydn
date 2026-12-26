@@ -24,7 +24,7 @@ internal object QuilibriumNative {
     external fun merge(request: ByteArray, own: ByteArray, server: ByteArray): ByteArray
     external fun receive(handle: Long, groups: String): String
     external fun send(handle: Long, group: String): Boolean
-    external fun forServer(handle: Long, group: String): Array<ByteArray>
+    external fun forServer(handle: Long, group: String, all: Boolean): Array<ByteArray>
     external fun handedOver(handle: Long, group: String, request: ByteArray)
     external fun setProxy(handle: Long, proxy: String)
     external fun networkChanged(handle: Long)
@@ -40,6 +40,8 @@ internal data class QuilibriumRound(
     val unread: Set<String> = emptySet(),
     /** Something waits to be sent. */
     @SerialName("to_send") val toSend: Set<String> = emptySet(),
+    /** The other phone may not have some messages yet. */
+    val unconfirmed: Set<String> = emptySet(),
 )
 
 @Serializable
@@ -114,13 +116,20 @@ internal class QuilibriumDelivery(private val folder: File, private val proxy: (
     fun send(group: String, server: (ByteArray) -> Unit): Boolean = use { open ->
         if (QuilibriumNative.send(open, group)) return@use true
         try {
-            for (request in QuilibriumNative.forServer(open, group)) {
-                server(request)
-                QuilibriumNative.handedOver(open, group, request)
-            }
+            open.bringTo(server, group, all = false)
             true
         } catch (_: IOException) {
             false
+        }
+    }
+
+    /** For a chat that stops: brings a [server] everything that the other phone may not have, because nodes forget it. */
+    fun handOver(group: String, server: (ByteArray) -> Unit) = use { it.bringTo(server, group, all = true) }
+
+    private fun Long.bringTo(server: (ByteArray) -> Unit, group: String, all: Boolean) {
+        for (request in QuilibriumNative.forServer(this, group, all)) {
+            server(request)
+            QuilibriumNative.handedOver(this, group, request)
         }
     }
 

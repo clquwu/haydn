@@ -278,6 +278,32 @@ test('turned off, it goes over the servers again', async ({ phones: { alice, bob
   await goesOverNodes(alice, bob);
 });
 
+test('turned off while the other phone is away, nothing stays behind on the nodes', async ({ phones: { alice, bob } }) => {
+  test.skip(processes.length !== nodes.length, 'no processes to freeze');
+  test.setTimeout(300_000);
+  await openChat(alice, 'Bob');
+  await openChat(bob, 'Alice');
+  setOffline(bob, true);
+  try {
+    forgetLog(alice);
+    await send(alice, `Left behind ${tag}`);
+    await expect.poll(() => log(alice), { timeout: 60_000 }).toContain('sent to nodes');
+    await turn(alice, false);
+    await openChat(alice, 'Bob');
+    await expect.poll(() => log(alice), { timeout: 90_000 }).toContain('handed over');
+    // As if they had forgotten it.
+    processes.forEach((node) => process.kill(node, 'SIGSTOP'));
+    setOffline(bob, false);
+    await expect(text(bob, `Left behind ${tag}`)).toHaveCount(1, { timeout: 90_000 });
+  } finally {
+    setOffline(bob, false);
+    processes.forEach((node) => process.kill(node, 'SIGCONT'));
+  }
+  await turn(alice, true);
+  await openChat(alice, 'Bob');
+  await goesOverNodes(alice, bob, 120_000);
+});
+
 test('a group goes over it too, and a locked phone still hears of a message', async ({ phones: { alice, bob } }) => {
   test.setTimeout(240_000);
   await openTab(alice, 'Chats');

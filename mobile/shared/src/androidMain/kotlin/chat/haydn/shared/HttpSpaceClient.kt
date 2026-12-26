@@ -231,9 +231,9 @@ class HttpSpaceClient(
                 conn.outputStream.use { it.write(bodyBytes) }
             }
             val code = conn.responseCode
-            outages.answered(hub, System.currentTimeMillis())
             val stream = if (code in 200..299) conn.inputStream else conn.errorStream
             val resp = stream?.use { readBounded(it, maxBytes) } ?: ByteArray(0)
+            outages.answered(hub, System.currentTimeMillis())
             if (code == 401 && token != null) {
                 // Evict stale session token so the next attempt re-authenticates via Falcon-512.
                 val hubPrefix = url.substringBefore("/v1/") + "|"
@@ -584,13 +584,21 @@ class HttpSpaceClient(
         eventId: String,
         newBody: String,
         privacyTier: SpaceChannelPrivacyTier,
+        shown: SpaceMessageInfo?,
     ): Pair<String, SpaceMessageInfo> {
         val safeSpaceId = requireSafeId(spaceId, "spaceId")
         val safeChannelId = requireSafeId(channelId, "channelId")
         val safeEventId = requireSafeId(eventId, "eventId")
         return withHubFailover(hubs) { hub ->
             val tok = sessionTokenFor(hub, accountIdHex)
-            val req = buildJsonObject { put("body", newBody) }.toString().toByteArray(Charsets.UTF_8)
+            val req = buildJsonObject {
+                put("body", newBody)
+                // The first text goes, and its signature with it. So this one has to cover these too.
+                if (shown != null) {
+                    put("created_at_ms", shown.createdAtMs)
+                    shown.replyToEventId?.let { put("reply_to_event_id", it) }
+                }
+            }.toString().toByteArray(Charsets.UTF_8)
             val routeTarget = "/v1/spaces/$safeSpaceId/channels/$safeChannelId/events/$safeEventId/edit"
             val proof = if (privacyTier == SpaceChannelPrivacyTier.PUBLIC_SIGNED) proofSigner("POST", originAuthority(hub), routeTarget, req) else null
             val raw = requestJsonBytes("POST", "$hub$routeTarget", req, tok, proof)

@@ -62,7 +62,7 @@ internal fun AudioStage(
                 val label = if (role == VoiceStageRole.SPEAKER) "Speakers" else "Listeners"
                 key(role) {
                     StageGroup(label, group) { person ->
-                        if (space.manifest.canModerateStageTarget(me, access, person.accountIdHex, person.accountIdHex in admins)) {
+                        if (space.manifest.canModerateStageTarget(me, access, person.accountIdHex, person.admin || person.accountIdHex in admins)) {
                             StageActions(space.id, cid, person, controller, action)
                         }
                     }

@@ -22,6 +22,7 @@ internal class SpacesFeed(
     val actions: ChannelActions?,
     val reply: (SpaceMessage) -> Unit,
     val react: suspend (SpaceMessage, String) -> Unit,
+    val edit: suspend (SpaceMessage, String) -> Unit,
     /** Runs a change to a message and shows the given text in the channel if it fails. */
     val change: (String, suspend () -> Unit) -> Unit,
     /** Searches again after a change. Found messages are only here as long as the search is. */
@@ -152,6 +153,8 @@ internal fun rememberSpacesFeed(
             loading = false
         }
     }
+    fun found(message: SpaceMessage) = page?.events?.firstOrNull { it.eventId == message.id }
+        ?.let { found -> newerOf(found, held().firstOrNull { it.eventId == found.eventId }, heldThen[found.eventId]) }
     val react: suspend (SpaceMessage, String) -> Unit = { message, emoji ->
         check(browsing && channel?.canReact == true && !message.deleted)
         if (vault != null) {
@@ -159,9 +162,7 @@ internal fun rememberSpacesFeed(
             controller.sendReaction(vault.id, message.id, emoji.takeUnless { current == emoji }).getOrThrow()
         } else {
             check(hosted)
-            val found = page?.events?.firstOrNull { it.eventId == message.id }
-                ?.let { found -> newerOf(found, held().firstOrNull { it.eventId == found.eventId }, heldThen[found.eventId]) }
-            val now = controller.toggleSpaceMessageReaction(sid, cid, message.id, emoji, found).getOrThrow()
+            val now = controller.toggleSpaceMessageReaction(sid, cid, message.id, emoji, found(message)).getOrThrow()
             page = page?.run { copy(events = events.map { if (it.eventId == now.eventId) now else it }) }
         }
     }
@@ -211,6 +212,11 @@ internal fun rememberSpacesFeed(
             replyNumber = replyNumber,
             messageAfterGap = messages.firstAfterGap(vault?.olderUpToMs) { it.timestamp }?.id,
         ),
-        reply = startReply, react = react, change = change, refresh = refresh,
+        reply = startReply, react = react,
+        edit = { message, text ->
+            controller.editSpaceMessage(sid, cid, message.id, text, found(message)).getOrThrow()
+            refresh()
+        },
+        change = change, refresh = refresh,
     )
 }

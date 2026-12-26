@@ -269,7 +269,10 @@ interface HaydnBetaController {
     suspend fun discardSpacePost(spaceId: String, eventId: String): Result<Unit> = Result.success(Unit)
     suspend fun loadOlderSpaceMessages(spaceId: String, channelId: String, beforeSeq: Long, limit: Int = 50): Result<Int> =
         Result.success(0)
-    suspend fun editSpaceMessage(spaceId: String, channelId: String, eventId: String, newBody: String): Result<SpaceMessageInfo> =
+    /** [found] is the message as a search shows it, which may not be loaded. */
+    suspend fun editSpaceMessage(
+        spaceId: String, channelId: String, eventId: String, newBody: String, found: SpaceMessageInfo? = null,
+    ): Result<SpaceMessageInfo> =
         Result.failure(UnsupportedOperationException("Not supported on this platform"))
     suspend fun deleteSpaceMessage(spaceId: String, channelId: String, eventId: String): Result<SpaceMessageInfo> =
         Result.failure(UnsupportedOperationException("Not supported on this platform"))

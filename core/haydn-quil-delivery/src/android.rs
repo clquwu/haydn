@@ -149,10 +149,16 @@ unsafe extern "system" fn Java_chat_haydn_shared_QuilibriumNative_send(
 /// # Safety
 /// See [`delivery`].
 #[no_mangle]
-unsafe extern "system" fn Java_chat_haydn_shared_QuilibriumNative_forServer(mut env: JNIEnv, _: JClass, handle: jlong, group: JString) -> jobjectArray {
+unsafe extern "system" fn Java_chat_haydn_shared_QuilibriumNative_forServer(
+    mut env: JNIEnv,
+    _: JClass,
+    handle: jlong,
+    group: JString,
+    all: jboolean,
+) -> jobjectArray {
     let delivery = unsafe { delivery(handle) };
     run(&mut env, std::ptr::null_mut(), |env| {
-        let requests = delivery.for_server(&text(env, &group)?)?;
+        let requests = delivery.for_server(&text(env, &group)?, all != 0)?;
         let list = env.new_object_array(requests.len() as i32, "[B", JObject::null())?;
         for (index, request) in requests.iter().enumerate() {
             let request = env.byte_array_from_slice(request)?;

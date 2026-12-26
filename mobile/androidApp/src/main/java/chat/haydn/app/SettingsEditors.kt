@@ -8,7 +8,6 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AlternateEmail
@@ -105,7 +104,7 @@ internal fun DisplayNameRow(
 ) {
     val scope = rememberCoroutineScope()
     val focus = LocalFocusManager.current
-    val name = remember(state.meName) { TextFieldState(state.meName) }
+    val name = rememberTextDraft(state.meName)
     var saving by remember { mutableStateOf(false) }
     var saved by remember { mutableStateOf<Boolean?>(null) }
     val trimmed = name.text.toString().trim()
@@ -147,7 +146,7 @@ internal fun UsernameRow(
     onPublish: (String) -> Unit,
     onUnpublish: () -> Unit,
 ) {
-    val field = remember(state.meHandle) { TextFieldState(state.meHandle) }
+    val field = rememberTextDraft(state.meHandle)
     val input = field.text.toString()
     val busy = progress != null
     val invalid = !HandlePolicy.isValidOptional(input)
@@ -210,7 +209,7 @@ internal fun ServerRow(state: HaydnAppState, list: ServerList?, onSave: suspend 
     val focus = LocalFocusManager.current
     var saving by remember { mutableStateOf(false) }
     var outcome by remember { mutableStateOf<Result<Unit>?>(null) }
-    val field = remember(state.relayUrls) { TextFieldState(state.relayUrls.joinToString(", ")) }
+    val field = rememberTextDraft(state.relayUrls.joinToString(", "))
     ExpandableRow("Server addresses", Icons.Rounded.Dns, state.lastSyncLabel) {
         SheetHint(state.relayOperatorLabel)
         if (state.relayAttestationSummary.isNotBlank()) SheetHint(state.relayAttestationSummary)

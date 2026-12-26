@@ -15,7 +15,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 /// The kinds of requests that an endpoint makes, see `handle_delivery_rpc` in the SDK.
 const REGISTER: u8 = 0;
-const PUT: u8 = 1;
+pub(crate) const PUT: u8 = 1;
 const FETCH: u8 = 2;
 const FETCH_BATCH: u8 = 4;
 const HEAD: u8 = 9;
@@ -285,11 +285,12 @@ impl Delivery {
     }
 
     /// Requests that bring a Haydn server what no node took, oldest first. Tell [`Self::handed_over`] when it has them.
-    pub fn for_server(&self, group: &str) -> Result<Vec<Vec<u8>>> {
+    /// With `all`, also what the other phone hasn't confirmed: for a chat that stops, because its nodes forget it after a week.
+    pub fn for_server(&self, group: &str, all: bool) -> Result<Vec<Vec<u8>>> {
         use coppice::ReplicaStore as _;
         let group = id(group)?;
         let inner = self.inner();
-        let left: Vec<Item> = inner.outgoing(group)?.into_iter().filter(|item| item.nodes.is_empty() && item.kind == PUT).collect();
+        let left: Vec<Item> = inner.outgoing(group)?.into_iter().filter(|item| (all || item.nodes.is_empty()) && item.kind == PUT).collect();
         if left.is_empty() {
             return Ok(Vec::new());
         }
