@@ -3,7 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { join } from 'node:path';
 import { APP, serial, type Phone } from './phones';
 
-const RELAY = process.env.HAYDN_RELAY_URL ?? 'http://10.0.2.2:8787';
+export const RELAY = process.env.HAYDN_RELAY_URL ?? 'http://10.0.2.2:8787';
 
 export const field = (phone: Phone, index = 0) => phone.screen.getByRole('textfield').nth(index);
 export const text = (phone: Phone, value: string | RegExp) => phone.screen.getByText(value);
@@ -235,14 +235,16 @@ export async function openFiles(phone: Phone) {
 }
 
 /** Taps the newest photo in the picker. Without a photo picker, Android shows its files, with their names. */
-export async function tapNewestPhoto(phone: Phone) {
+export async function tapNewestPhoto(phone: Phone, name?: string) {
   await showRecent(phone);
-  await text(phone, /^((Photo|GIF|Animated).* taken on|[\w-]+\.(png|jpg|heic|gif)($|,))/i).first().tap();
+  const byName = name && Number(adb(phone, 'shell', 'getprop ro.build.version.sdk')) < 33;
+  const photo = byName ? new RegExp(`^${name.replace('.', '\\.')}($|,)`) : /^((Photo|GIF|Animated).* taken on|[\w-]+\.(png|jpg|heic|gif)($|,))/i;
+  await text(phone, photo).first().tap();
 }
 
 /** The files of an older Android open where they were left. */
 async function showRecent(phone: Phone) {
-  if (Number(adb(phone, 'shell', 'getprop ro.build.version.sdk')) >= 30) return;
+  if (Number(adb(phone, 'shell', 'getprop ro.build.version.sdk')) >= 33) return;
   await phone.screen.getByLabel('Show roots').tap();
   await text(phone, 'Recent').last().tap();
 }

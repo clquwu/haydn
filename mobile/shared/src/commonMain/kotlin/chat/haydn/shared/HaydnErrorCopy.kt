@@ -8,6 +8,8 @@ object HaydnErrorCopy {
     internal const val SERVER_ADDRESS = "Enter a server address starting with https://"
     internal const val SETUP_PENDING = "Waiting for the servers to confirm your account. Connect to the internet and try again."
     internal const val ACCOUNT_UNAVAILABLE = "Couldn’t open your saved account. Unlock your phone and try again, or restore with your 24 recovery words."
+    const val NEEDS_SCREEN_LOCK = "Set up a screen lock on this phone first. Without one, this version of Android can’t protect your account."
+    const val KEY_ERASED = "Android erased Haydn’s key when this phone’s screen lock was removed. Set up a screen lock again, then restore with your 24 recovery words."
     internal const val RESTORED_ELSEWHERE = "Another device restored this account. Enter your 24 recovery words again to continue on this phone."
     internal const val DEVICE_REMOVED = "This phone lost access to your account. Restore it again with your 24 recovery words."
     internal const val ALREADY_OPEN = "A Haydn account is already open on this phone."
@@ -25,7 +27,7 @@ object HaydnErrorCopy {
     const val GROUP_OWNER_LOST = "Group owner is no longer active. Haydn never silently recreates groups. Start a new group if needed."
 
     fun account(error: Throwable, restoring: Boolean): String = when (val message = error.message) {
-        SERVER_ADDRESS, SETUP_PENDING, ACCOUNT_UNAVAILABLE, ACCOUNT_NOT_ON_SERVERS, ACCOUNT_NOT_FOUND_YET, RESTORED_ELSEWHERE, DEVICE_REMOVED,
+        SERVER_ADDRESS, SETUP_PENDING, NEEDS_SCREEN_LOCK, ACCOUNT_UNAVAILABLE, ACCOUNT_NOT_ON_SERVERS, ACCOUNT_NOT_FOUND_YET, RESTORED_ELSEWHERE, DEVICE_REMOVED,
         ALREADY_OPEN, STILL_OPENING, STILL_ERASING, CHECK_WORDS, ACCOUNT_DELETED, OTHER_ACCOUNT, CONFLICTING_RECORDS, CHECK_CONNECTION,
         HandlePolicy.FORMAT_ERROR, "Enter a display name", "Enter a shorter display name" -> message
         else -> if (restoring) {

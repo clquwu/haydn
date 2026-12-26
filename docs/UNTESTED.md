@@ -227,7 +227,9 @@ On three private nodes on one Mac, with the real node software.
 - [x] Android 9 (the oldest that Haydn supports) on an emulator: everything that depends on the version, also with Haydn closed and the phone locked
 - [x] Android 10 and 11 on an emulator, the same tests and chats over Quilibrium. Found there: after a restore from the 24 words, no phone before Android 15 could renew the username
 - [x] GIFs while GifCities doesn't answer: the built-in ones are shown after 6 seconds
-- [ ] Android 12 to 15 on an emulator, one after the other
+- [x] Android 12 on an emulator. Before Android 15 it makes no protected keys without a screen lock, and erases them when the lock is removed: Haydn asks for a lock first, says what happened, and the 24 words bring the account back
+- [x] A call declined on the lock screen while the two phones' clocks differ by some seconds
+- [ ] Android 13 to 15 on an emulator, one after the other
 - [ ] A real foldable phone (N)
 - [ ] 64-bit Intel Android (N; only arm64 is built)
 - [ ] iPhone: not started

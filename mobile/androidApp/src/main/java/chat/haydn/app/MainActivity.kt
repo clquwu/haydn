@@ -99,6 +99,7 @@ import chat.haydn.shared.KnownServers
 import chat.haydn.shared.BetaConversation
 import chat.haydn.shared.BetaTrustStatus
 import chat.haydn.shared.PlatformCrypto
+import chat.haydn.shared.screenLockMissing
 import chat.haydn.shared.CallPhase
 import chat.haydn.shared.ChatInput
 import chat.haydn.shared.HandlePolicy
@@ -1415,6 +1416,11 @@ private fun HaydnBetaApp(
         val matchedInvitePreview = invitePreviewEntry?.takeIf {
             it.first == deepLinkIntentId && it.second == deepLinkToken
         }?.third
+        var lockMissing by remember { mutableStateOf(screenLockMissing(context)) }
+        LifecycleResumeEffect(Unit) {
+            lockMissing = screenLockMissing(context)
+            onPauseOrDispose {}
+        }
         HaydnOnboardingScreen(
             initialInviteToken = deepLinkToken,
             invitePreview = matchedInvitePreview,
@@ -1424,6 +1430,12 @@ private fun HaydnBetaApp(
             hasPendingRestore = state.hasPendingRestore,
             busy = onboardingBusy,
             errorText = onboardingError ?: state.lastError,
+            screenLockMissing = lockMissing,
+            onSetUpScreenLock = {
+                if (!openSecuritySettings(activity)) {
+                    Toast.makeText(context, "Open your phone’s Security settings to set up a lock.", Toast.LENGTH_SHORT).show()
+                }
+            },
             onRetryUnlockStorage = {
                 scope.launch {
                     onboardingError = null

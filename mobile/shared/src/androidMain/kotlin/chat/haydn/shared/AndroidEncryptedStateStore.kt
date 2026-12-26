@@ -1114,6 +1114,19 @@ class AndroidEncryptedStateStore(context: Context) {
     }
 
     /**
+     * Android 12 to 14 erase Haydn's keys when the phone's screen lock is removed. What they sealed can never be opened
+     * again, and a new restore can't be written over it. Only for a restore with the words, and never while the phone is
+     * merely locked.
+     */
+    fun forgetRestoreWithoutKey() = withFileLock {
+        val problem = runCatching { restoreTxKeyStore.read(restoreTxKeySlot)?.fill(0) }.exceptionOrNull()
+        if (problem?.message != "Independent key is missing") return@withFileLock
+        CoppiceKeyStore.eraseNamespace(appContext, restoreTxNamespace)
+        _restoreTxKeyStore = CoppiceKeyStore(appContext, restoreTxNamespace)
+        restoreTxDir.deleteInside { it.startsWith("restore_tx.") }
+    }
+
+    /**
      * Audit Codex R11-M01 / Neon R11-L03: explicit one-time migration assigning a stable non-blank `txId`
      * to any legacy pre-R8 restore transaction so all normal save/clear paths enforce exact `txId` ownership!
      */

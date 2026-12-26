@@ -73,7 +73,7 @@ for (const from of ['camera.jpg', 'camera.heic']) {
     await alice.screen.keyboard.hide();
     await alice.screen.getByLabel('Attach photo or file').tap();
     await text(alice, 'Photo').tap();
-    await tapNewestPhoto(alice);
+    await tapNewestPhoto(alice, `haydn-${from}`);
     await expect.poll(async () => {
       const [photo, before] = [await photos.first().boundingBox(), await text(bob, `Now ${from}`).last().boundingBox()];
       return Boolean(photo && before && photo.y > before.y);
@@ -120,7 +120,15 @@ test('a photo that says where it was taken is asked about, until that is turned 
     await openFiles(alice);
     await text(alice, name).first().tap();
   };
+  // Left from an earlier run, they would be the newest photos of another test.
+  adb(alice, 'shell', 'rm -f /sdcard/Download/place*.jpg');
   await pick(1);
+  // Android 12 sometimes empties the place in what its files hand over. Then there is nothing to ask.
+  if (/^3[12]$/.test(adb(alice, 'shell', 'getprop ro.build.version.sdk').trim())) {
+    await expect.poll(async () => await asked.isVisible() || await text(alice, /^(Read|Sent)/).last().isVisible()).toBe(true);
+    await new Promise((done) => setTimeout(done, 3_000));
+    if (!(await asked.isVisible())) return arrivesBelow(bob, photos, `Place 1 ${tag}`);
+  }
   await expect(asked).toBeVisible();
   await text(alice, 'Don’t show this again').tap();
   await text(alice, 'Send').last().tap();

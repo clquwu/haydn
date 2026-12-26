@@ -81,8 +81,11 @@ class WakeWatch(private val ringMs: Long) {
 
     /** By channel. Outlives unlocking, because only then the caller can be told. */
     private val declined = HashMap<String, Declined>()
-    /** Every call that was declined, also after its end, by channel and when it can have begun. They are only read after unlocking. */
-    private val turnedAway = ArrayDeque<Pair<String, LongRange>>()
+    /** A call that was declined on [channel], and when it can have begun. It is the one made at [createdAtMs], once that was read. */
+    private class TurnedAway(val channel: String, val began: LongRange, var createdAtMs: Long? = null)
+
+    /** Every call that was declined, also after its end. They are only read after unlocking. */
+    private val turnedAway = ArrayDeque<TurnedAway>()
 
     /** Stops the calls that ring now. Another call rings again, also on the same channel. */
     @Synchronized
@@ -90,8 +93,8 @@ class WakeWatch(private val ringMs: Long) {
         for ((place, before) in seen) if (place.second in ringing) before.calls = maxOf(before.calls, before.ringing)
         for ((channel, until) in ringing) {
             declined[channel] = Declined(beganMs = until - ringMs, atMs = nowMs)
-            // The phones' clocks differ a little.
-            turnedAway += channel to until - ringMs - 15_000L..nowMs
+            // The phones' clocks differ a little, either way.
+            turnedAway += TurnedAway(channel, until - ringMs - CLOCKS_DIFFER_MS..nowMs + CLOCKS_DIFFER_MS)
         }
         while (turnedAway.size > 100) turnedAway.removeFirst()
         ringing.clear()
@@ -102,10 +105,18 @@ class WakeWatch(private val ringMs: Long) {
     fun takeDeclined(channels: Set<String>, nowMs: Long): Boolean =
         channels.mapNotNull { declined.remove(it) }.any { nowMs - it.atMs < 60_000L }
 
-    /** Whether a call that began [agoMs] ago on [channel] was declined. */
+    /**
+     * Whether the call made at [createdAtMs] on [channel], by the caller's clock and [agoMs] ago, was declined. Each one
+     * that was declined stands for one call, so another right after it can still be a missed one.
+     */
     @Synchronized
-    fun wasDeclined(channel: String, agoMs: Long, nowMs: Long): Boolean =
-        turnedAway.any { (where, began) -> where == channel && nowMs - agoMs in began }
+    fun wasDeclined(channel: String, createdAtMs: Long, agoMs: Long, nowMs: Long): Boolean {
+        val here = turnedAway.filter { it.channel == channel }
+        if (here.any { it.createdAtMs == createdAtMs }) return true
+        val call = here.firstOrNull { it.createdAtMs == null && nowMs - agoMs in it.began } ?: return false
+        call.createdAtMs = createdAtMs
+        return true
+    }
 
     @Synchronized
     fun rangInApp(channels: Set<String>, nowMs: Long) {
@@ -170,5 +181,6 @@ class WakeWatch(private val ringMs: Long) {
         /** A server only takes this many in one question. */
         const val MOST_CHANNELS = 128
         private const val LATER_ELSEWHERE_MS = 5_000L
+        private const val CLOCKS_DIFFER_MS = 15_000L
     }
 }

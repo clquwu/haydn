@@ -47,7 +47,7 @@ internal fun PersistedBetaBundle.withRingingSettled(
 ): PersistedBetaBundle {
     val call = ringing?.takeIf { it.callIdHex != current } ?: return this
     val settled = copy(ringing = null)
-    val declined = over != null && over.callIdHex == call.callIdHex && !over.missed || turnedAway(call)
+    val declined = turnedAway(call) || over != null && over.callIdHex == call.callIdHex && !over.missed
     val chat = appState.conversations.firstOrNull { it.id == call.conversationId }
     return if (declined || chat == null || chat.messages.any { it.eventIdHex == call.notice.eventIdHex }) settled
     else settled.withIncomingMessage(call.conversationId, call.notice, isOpen(call.conversationId))

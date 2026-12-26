@@ -94,13 +94,24 @@ class WakeUpsTest {
         take(100_000, answer("s", "a", 200_000, WakeTimes(call = 189_000, callEnd = 199_000)))
         watch.clear()
         val unlockedAt = 600_000L
-        fun wasDeclined(channel: String, beganAt: Long) = watch.wasDeclined(channel, unlockedAt - beganAt, unlockedAt)
+        fun wasDeclined(channel: String, beganAt: Long) = watch.wasDeclined(channel, beganAt, unlockedAt - beganAt, unlockedAt)
         assertTrue(wasDeclined("a", 400))
         assertTrue(wasDeclined("a", 400), "it can be read again")
         assertTrue(wasDeclined("a", 89_000), "the second call")
         assertFalse(wasDeclined("a", 30_000), "one in between")
         assertFalse(wasDeclined("a", 120_000), "a later one")
         assertFalse(wasDeclined("b", 400))
+    }
+
+    @Test
+    fun aDeclinedCallIsFoundWhenTheClocksDifferAndOnlyOnce() {
+        take(1_000, answer("s", "a", 101_000, WakeTimes(call = 100_500)))
+        watch.decline(nowMs = 3_000)
+        watch.clear()
+        fun wasDeclined(beganAt: Long) = watch.wasDeclined("a", beganAt, 600_000L - beganAt, 600_000L)
+        assertTrue(wasDeclined(5_800), "the caller's clock is ahead, so the call seems to begin after it was declined")
+        assertFalse(wasDeclined(12_000), "called again right away, and nobody was there")
+        assertTrue(wasDeclined(5_800))
     }
 
     @Test

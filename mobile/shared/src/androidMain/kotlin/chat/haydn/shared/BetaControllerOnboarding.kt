@@ -83,6 +83,7 @@ internal suspend fun AndroidHaydnBetaController.completeOnboardingInternal(
         if (_state.value.storageInitState == StorageInitState.INITIALIZING) {
             error(HaydnErrorCopy.STILL_OPENING)
         }
+        if (screenLockMissing(appContext)) error(HaydnErrorCopy.NEEDS_SCREEN_LOCK)
         // The next start would erase the new account too.
         if (erasure.unfinished) error(HaydnErrorCopy.STILL_ERASING)
         val wasLockedOrCorrupted = _state.value.storageInitState == StorageInitState.LOCKED_OR_CORRUPTED
@@ -101,6 +102,7 @@ internal suspend fun AndroidHaydnBetaController.completeOnboardingInternal(
         // Read & migrate any existing PendingRestoreTransaction BEFORE validating/mutating relay URLs!
         // That guarantees untouched pending HTTPS restores NEVER fail release validation against the default
         // HTTP emulator URL, AND ensures `forceResetCorruptedStorage=true` NEVER overwrites another tx!
+        if (wasLockedOrCorrupted && restoreWords != null && Bip39.validate24Words(restoreWords)) stateStore.forgetRestoreWithoutKey()
         val existingPendingTxRaw = stateStore.migrateLegacyRestoreTransactionIdIfNeeded()
         // Audit Codex R13-H02: if an interrupted REVOKED_CLEANUP transaction is present, complete its
         // verified namespace erasure & clear BEFORE onboarding proceeds!

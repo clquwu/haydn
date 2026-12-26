@@ -66,6 +66,7 @@ import androidx.lifecycle.compose.LifecycleEventEffect
 import chat.haydn.shared.ChatInput
 import chat.haydn.shared.DisplayNamePolicy
 import chat.haydn.shared.HandlePolicy
+import chat.haydn.shared.HaydnErrorCopy
 import chat.haydn.shared.InvitePreview
 import chat.haydn.ui.haydn.HaydnLogo
 import chat.haydn.ui.haydn.HaydnReveal
@@ -119,6 +120,8 @@ fun HaydnOnboardingScreen(
     hasPendingRestore: Boolean = false,
     busy: Boolean,
     errorText: String?,
+    screenLockMissing: Boolean,
+    onSetUpScreenLock: () -> Unit,
     onRetryUnlockStorage: () -> Unit,
     onRestoreVisibleChanged: (Boolean) -> Unit,
     onImportBackup: ImportBackup,
@@ -360,14 +363,21 @@ fun HaydnOnboardingScreen(
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         InlineFeedback(
-                            errorText.takeIf { step != SetupStep.Name && step != SetupStep.Username }, isError = true, centered = true,
+                            when {
+                                screenLockMissing -> if (storageLockedOrCorrupted) HaydnErrorCopy.KEY_ERASED else HaydnErrorCopy.NEEDS_SCREEN_LOCK
+                                step == SetupStep.Name || step == SetupStep.Username -> null
+                                else -> errorText
+                            },
+                            isError = !screenLockMissing || storageLockedOrCorrupted, centered = true,
                         )
                         if (step == SetupStep.Invite) Text(
                             "Next, save your recovery words in “You”. Until then, this phone is the only way into your account.",
                             Modifier.padding(bottom = 8.dp), color = muted, style = MaterialTheme.typography.bodySmall, textAlign = TextAlign.Center,
                         )
                         // Audit H-07 / Neon R7 Info #3: protect existing storage & resume pending restore cleanly!
-                        if (blocked && !restoring) Button(onRetryUnlockStorage, SetupControl, enabled = !busy) {
+                        if (screenLockMissing) Button(onSetUpScreenLock, SetupControl, enabled = !busy) {
+                            Text("Set up screen lock")
+                        } else if (blocked && !restoring) Button(onRetryUnlockStorage, SetupControl, enabled = !busy) {
                             Text(if (hasPendingRestore && !storageLockedOrCorrupted) "Resume account setup" else "Try opening my account again")
                         } else Button(::goOn, SetupControl, enabled = ready) {
                             Text(

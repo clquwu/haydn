@@ -14,6 +14,11 @@ import kotlin.test.assertTrue
 
 /** What this version makes of things that a later one may send, and of what a hub or server may send to hurt it. */
 class NewerAppsTest {
+    @Test
+    fun only_android_12_to_14_need_a_screen_lock() {
+        assertEquals((31..34).toList(), (28..40).filter(::keysNeedScreenLock))
+    }
+
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
 
     private fun event(kind: EventKind) = HaydnEvent(eventIdHex = "aa".repeat(16), createdAtMs = 1_000L, kind = kind).encode()

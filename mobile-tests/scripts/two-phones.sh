@@ -133,10 +133,11 @@ prepare() { # port
     # Haydn needs a screen lock for unlock, restore and device linking.
     # An older Android says that any PIN is right when there is none, and changes nothing when there is one.
     local sdk; sdk="$("$adb" -s "$s" shell getprop ro.build.version.sdk | tr -d '\r')"
-    if [ "$sdk" -lt 31 ] || ! "$adb" -s "$s" shell locksettings verify --old "$pin" >/dev/null 2>&1; then
+    # Android 12 says that there is none, but not with its exit code.
+    if [ "$sdk" -lt 31 ] || ! "$adb" -s "$s" shell locksettings verify --old "$pin" 2>&1 | grep -q success; then
         "$adb" -s "$s" shell locksettings set-pin "$pin" >/dev/null 2>&1 || true
     fi
-    if [ "$sdk" = 29 ] || [ "$sdk" = 30 ]; then
+    if [ "$sdk" -ge 29 ] && [ "$sdk" -le 32 ]; then
         # Its file picker shows no pictures until it has started again after the first one.
         "$adb" -s "$s" push "$here/tests/fixtures/camera.jpg" /sdcard/Pictures/first.jpg >/dev/null
         if [ "$sdk" = 29 ]; then
