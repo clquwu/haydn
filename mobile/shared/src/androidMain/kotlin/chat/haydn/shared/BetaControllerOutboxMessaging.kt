@@ -71,7 +71,7 @@ internal fun AndroidHaydnBetaController.ensureConversationLocallySendable(
 /**
  * Audit R8-H02: retire contiguous resolved (`uploaded`/`abandoned`) draft prefixes during normal reconciliation
  * AND proactively before rejecting new sends for capacity!
- * Uses threshold 32 (strictly below the 256 per-chat ceiling!) or [forceIfAny] when near capacity,
+ * Uses threshold 32 (strictly below [ANDROID_MAX_DRAFTS_PER_CHAT]!) or [forceIfAny] when near capacity,
  * and propagates retirement errors explicitly instead of swallowing them.
  */
 internal suspend fun AndroidHaydnBetaController.retireResolvedPrefixIfNeeded(

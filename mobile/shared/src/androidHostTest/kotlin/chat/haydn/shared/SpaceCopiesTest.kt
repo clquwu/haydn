@@ -357,6 +357,15 @@ class SpaceCopiesTest {
         backup.posts.clear()
         backup.posts += post("own", "bob", 1)
 
+        // So much was written on the main hub since that nobody gets to the time of a post that is only on the other one.
+        backup.posts.clear()
+        backup.posts += post("hers", "ann", 1)
+        main.posts.clear()
+        main.posts += List(10_400) { post("new$it", "ann", 2L + it) }
+        assertFalse(mayGoBack())
+        backup.posts.clear()
+        backup.posts += post("own", "bob", 1)
+
         // Slow mode in one channel doesn't keep the others waiting.
         val both = away.copy(manifest = away.manifest.copy(channels = channels + channels.single().copy(channelId = "other", name = "Other")))
         main.posts.clear()

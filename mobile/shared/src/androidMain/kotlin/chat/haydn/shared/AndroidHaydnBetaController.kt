@@ -61,7 +61,8 @@ import java.util.TimeZone
  * - Independent Keystore rollback witness + dir `fsync`, per-operator `serverId`, mandatory media SHA-256
  *   verification, pre-upload auth checks, and durable verified-root records (M-03, M-05, M-06, M-07).
  */
-internal const val ANDROID_MAX_DRAFTS_PER_CHAT = 256
+/** With room for what the SDK adds itself: once it has more than 256 unsent records in a chat, it sends none of them. */
+internal const val ANDROID_MAX_DRAFTS_PER_CHAT = 200
 internal const val ANDROID_OUTBOX_RETIRE_THRESHOLD = 32
 internal const val MAX_CLOCK_DIFFERENCE_SECS = 300L
 /** Later than any message, see [AndroidHaydnBetaController.searchLocalHistoryPaged]. */

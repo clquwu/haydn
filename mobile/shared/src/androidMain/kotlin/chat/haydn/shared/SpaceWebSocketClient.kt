@@ -11,7 +11,12 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
-import org.json.JSONObject
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
 import java.io.EOFException
@@ -119,11 +124,11 @@ internal class SpaceWebSocketClient(
             sendTextFrame(
                 output,
                 writeLock,
-                JSONObject().put("op", "auth").put("token", sessionToken).toString(),
+                command("op" to "auth", "token" to sessionToken),
             )
             val authReply = awaitNextTextFrame(input, output, writeLock)
                 ?: throw IOException("Space stream closed during auth")
-            if (!JSONObject(authReply).optBoolean("ok", false)) {
+            if (!saysOk(authReply)) {
                 onAuthRejected()
                 throw IOException("Space stream auth rejected")
             }
@@ -132,22 +137,18 @@ internal class SpaceWebSocketClient(
                 sendTextFrame(
                     output,
                     writeLock,
-                    JSONObject()
-                        .put("op", "subscribe_foreground")
-                        .put("space_id", spaceId)
-                        .put("channel_id", channelId)
-                        .toString(),
+                    command("op" to "subscribe_foreground", "space_id" to spaceId, "channel_id" to channelId),
                 )
                 val subReply = awaitNextTextFrame(input, output, writeLock)
                     ?: throw IOException("Space stream closed during subscribe")
-                if (!JSONObject(subReply).optBoolean("ok", false)) {
+                if (!saysOk(subReply)) {
                     throw IOException("Space stream subscribe rejected")
                 }
             } else {
                 sendTextFrame(
                     output,
                     writeLock,
-                    JSONObject().put("op", "subscribe_space").put("space_id", spaceId).toString(),
+                    command("op" to "subscribe_space", "space_id" to spaceId),
                 )
             }
             onConnected()
@@ -161,8 +162,7 @@ internal class SpaceWebSocketClient(
                     }
                 }
                 try {
-                    // Audit H-11: reassemble RFC 6455 fragmented text messages (FIN=0 / OPCODE_CONTINUATION).
-                    var fragBuf: ByteArrayOutputStream? = null
+                    val texts = Texts()
                     var heardAtMs = android.os.SystemClock.elapsedRealtime()
                     var pinged = false
                     while (currentCoroutineContext().isActive) {
@@ -182,48 +182,8 @@ internal class SpaceWebSocketClient(
                         pinged = false
 
                         when (frame.opcode) {
-                            SpaceWsFrameCodec.OPCODE_TEXT -> {
-                                if (fragBuf != null) {
-                                    throw IOException("Unexpected new TEXT frame while fragmented message in progress")
-                                }
-                                if (frame.fin) {
-                                    val text = frame.payload.toString(Charsets.UTF_8)
-                                    dispatchIncomingText(
-                                        text,
-                                        spaceId,
-                                        channelId,
-                                        onEvent,
-                                        onVoiceState,
-                                        onVoiceSignal,
-                                        onResyncRequired,
-                                        onRefused,
-                                    )
-                                } else {
-                                    fragBuf = ByteArrayOutputStream(frame.payload.size.coerceAtLeast(256)).apply {
-                                        write(frame.payload)
-                                    }
-                                }
-                            }
-                            SpaceWsFrameCodec.OPCODE_CONTINUATION -> {
-                                val buf = fragBuf ?: throw IOException("Unexpected WebSocket continuation frame")
-                                if (buf.size() + frame.payload.size > SpaceWsFrameCodec.MAX_RECEIVED_BYTES) {
-                                    throw IOException("Fragmented WebSocket message exceeds bounded limit")
-                                }
-                                buf.write(frame.payload)
-                                if (frame.fin) {
-                                    val text = buf.toByteArray().toString(Charsets.UTF_8)
-                                    fragBuf = null
-                                    dispatchIncomingText(
-                                        text,
-                                        spaceId,
-                                        channelId,
-                                        onEvent,
-                                        onVoiceState,
-                                        onVoiceSignal,
-                                        onResyncRequired,
-                                        onRefused,
-                                    )
-                                }
+                            SpaceWsFrameCodec.OPCODE_TEXT, SpaceWsFrameCodec.OPCODE_CONTINUATION -> texts.add(frame)?.let { text ->
+                                dispatchIncomingText(text, spaceId, channelId, onEvent, onVoiceState, onVoiceSignal, onResyncRequired, onRefused)
                             }
                             SpaceWsFrameCodec.OPCODE_PING -> {
                                 sendRawFrame(output, writeLock, SpaceWsFrameCodec.OPCODE_PONG, frame.payload)
@@ -250,6 +210,11 @@ internal class SpaceWebSocketClient(
         }
     }
 
+    private fun command(vararg fields: Pair<String, String>) =
+        JsonObject(fields.associate { (name, value) -> name to JsonPrimitive(value) }).toString()
+
+    private fun saysOk(reply: String) = json.parseToJsonElement(reply).jsonObject["ok"]?.jsonPrimitive?.booleanOrNull == true
+
     private suspend fun dispatchIncomingText(
         text: String,
         spaceId: String,
@@ -260,9 +225,10 @@ internal class SpaceWebSocketClient(
         onResyncRequired: suspend () -> Unit,
         onRefused: suspend (error: String) -> Unit,
     ) {
-        val obj = runCatching { JSONObject(text) }.getOrNull() ?: return
-        if (obj.has("error")) return onRefused(obj.optString("error"))
-        when (obj.optString("type")) {
+        val obj = runCatching { json.parseToJsonElement(text).jsonObject }.getOrNull() ?: return
+        fun textOf(name: String) = (obj[name] as? JsonPrimitive)?.contentOrNull.orEmpty()
+        if ("error" in obj) return onRefused(textOf("error"))
+        when (textOf("type")) {
             "resync_required" -> {
                 onResyncRequired()
             }
@@ -273,11 +239,11 @@ internal class SpaceWebSocketClient(
                 }
             }
             "voice_signal" -> {
-                val sid = obj.optString("space_id")
-                val cid = obj.optString("channel_id")
-                val from = obj.optString("from_account")
-                val kind = obj.optString("kind")
-                val payload = obj.optString("payload")
+                val sid = textOf("space_id")
+                val cid = textOf("channel_id")
+                val from = textOf("from_account")
+                val kind = textOf("kind")
+                val payload = textOf("payload")
                 if (sid == spaceId && cid.isNotBlank() && from.isNotBlank() && kind.isNotBlank()) {
                     onVoiceSignal(SpaceVoiceSignalFrame(sid, cid, from, kind, payload))
                 }
@@ -408,10 +374,11 @@ internal class SpaceWebSocketClient(
     }
 
     private fun awaitNextTextFrame(input: InputStream, output: OutputStream, lock: Any): String? {
+        val texts = Texts()
         while (true) {
             val frame = readFrame(input) ?: return null
             when (frame.opcode) {
-                SpaceWsFrameCodec.OPCODE_TEXT -> return frame.payload.toString(Charsets.UTF_8)
+                SpaceWsFrameCodec.OPCODE_TEXT, SpaceWsFrameCodec.OPCODE_CONTINUATION -> texts.add(frame)?.let { return it }
                 SpaceWsFrameCodec.OPCODE_PING -> sendRawFrame(output, lock, SpaceWsFrameCodec.OPCODE_PONG, frame.payload)
                 SpaceWsFrameCodec.OPCODE_CLOSE -> return null
             }
@@ -421,6 +388,26 @@ internal class SpaceWebSocketClient(
     private class IdleReadTimeout : IOException("Idle read timeout before frame start")
 
     private data class WsFrame(val fin: Boolean, val opcode: Int, val payload: ByteArray)
+
+    /** Audit H-11: puts messages together that come in several frames (RFC 6455). */
+    private class Texts {
+        private var begun: ByteArrayOutputStream? = null
+
+        /** The whole text, or null if more of it follows. */
+        fun add(frame: WsFrame): String? {
+            if (frame.opcode == SpaceWsFrameCodec.OPCODE_TEXT) {
+                if (begun != null) throw IOException("Unexpected new TEXT frame while fragmented message in progress")
+                if (frame.fin) return frame.payload.toString(Charsets.UTF_8)
+                begun = ByteArrayOutputStream(frame.payload.size.coerceAtLeast(256))
+            }
+            val buf = begun ?: throw IOException("Unexpected WebSocket continuation frame")
+            if (buf.size() + frame.payload.size > SpaceWsFrameCodec.MAX_RECEIVED_BYTES) throw IOException("Fragmented WebSocket message exceeds bounded limit")
+            buf.write(frame.payload)
+            if (!frame.fin) return null
+            begun = null
+            return buf.toByteArray().toString(Charsets.UTF_8)
+        }
+    }
 
     private fun isDnsHostName(host: String): Boolean {
         val clean = host.trim().trimStart('[').trimEnd(']')

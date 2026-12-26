@@ -1382,7 +1382,7 @@ class HttpRelayClient(
                     lastErr = t
                 }
             }
-            if (found.isNotEmpty()) oneAccount(clean, found) else if (sawNotFound) null else throw (lastErr ?: IOException("Handle lookup failed across all operators"))
+            if (found.isNotEmpty()) oneAccount(clean, found, allAnswered = lastErr == null) else if (sawNotFound && lastErr == null) null else throw (lastErr ?: IOException("Handle lookup failed across all operators"))
         }
 
     override suspend fun deleteExactHandle(handle: String, proofForOp: OperatorProofSigner) =

@@ -98,6 +98,7 @@ impl Phone {
     async fn sync(&mut self) -> Synced {
         let received = self.quil.receive(None).await.unwrap();
         self.read(false);
+        received.news.iter().for_each(|(group, count)| self.quil.was_read(group, *count).unwrap());
         if !received.to_send.contains(&self.chat.group) {
             return received;
         }
@@ -423,6 +424,7 @@ async fn what_no_node_takes_goes_over_the_server() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_chat_that_stops_leaves_nothing_behind_on_nodes() {
+    let _mine = clock_is_mine().await;
     let nodes = three_nodes().await;
     let mut phones = two_phones(names(&nodes), 2);
     let group = phones[0].chat.group.clone();
@@ -533,6 +535,7 @@ async fn a_node_with_a_wrong_time_hides_nothing() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn nothing_is_sent_before_somebody_asks_for_it() {
+    let _mine = clock_is_mine().await;
     let nodes = three_nodes().await;
     let mut phones = two_phones(names(&nodes), 2);
     let on_nodes = || nodes.iter().map(|node| node.messages().len()).sum::<usize>();
@@ -614,6 +617,29 @@ async fn a_deleted_chat_leaves_nothing_behind() {
     phones[0].quil.forget_chat(&group).unwrap();
     assert!(phones[0].quil.chats().unwrap().is_empty());
     assert_eq!(phones[0].quil.receive(None).await.unwrap(), Synced::default());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phone_that_is_closed_before_it_reads_still_knows_of_the_message() {
+    let _mine = clock_is_mine().await;
+    let nodes = three_nodes().await;
+    let mut phones = two_phones(names(&nodes), 2);
+    let group = phones[0].chat.group.clone();
+    talk(&mut phones, 1).await;
+    phones[1].read.clear();
+    phones[0].send("one");
+    phones[0].sync().await;
+    assert_eq!(phones[1].quil.receive(None).await.unwrap().news.get(&group), Some(&1));
+    phones[1].restart();
+    assert_eq!(phones[1].quil.receive(None).await.unwrap().news.get(&group), Some(&1));
+    // One more comes in while the first is read.
+    phones[0].send("two");
+    phones[0].sync().await;
+    phones[1].quil.receive(None).await.unwrap();
+    phones[1].quil.was_read(&group, 1).unwrap();
+    phones[1].sync().await;
+    assert_eq!(phones[1].read, ["one", "two"]);
+    assert!(phones[1].sync().await.news.is_empty());
 }
 
 /// `HAYDN_QUIL_NODES="127.0.0.1:8340 127.0.0.1:8350 127.0.0.1:8360"`

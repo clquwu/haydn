@@ -108,12 +108,16 @@ internal suspend fun AndroidHaydnBetaController.retryWaitingSpaceNow(spaceId: St
 
 private suspend fun AndroidHaydnBetaController.askHubsOfRestoredSpaces(only: String? = null) {
     val pauses = spaceHubUpkeep.restorePauses
-    for ((hub, entries) in state.value.waitingSpaces.groupBy { it.hubUrl }) {
-        if (only != null && hub != only || !pauses.isOver(hub, System.currentTimeMillis())) continue
+    val now = System.currentTimeMillis()
+    val waiting = state.value.waitingSpaces.groupBy { it.hubUrl }.filterKeys { (only == null || it == only) && pauses.isOver(it, now) }
+    if (waiting.isEmpty() || state.value.accountDeletion != null) return
+    val listings = SpaceListings { spaceClient().listSpaces(listOf(it), state.value.meAccountIdHex).second }
+    listings.askAll(waiting.keys)
+    for ((hub, entries) in waiting) {
         // Signing in could bring back an account that is just being deleted.
         if (state.value.accountDeletion != null) return
         // The hub's list also carries the current invite code, which may have changed since the backup.
-        val mine = quietly { spaceClient().listSpaces(listOf(hub), state.value.meAccountIdHex).second }
+        val mine = listings.of(hub).getOrNull()
         val left = if (mine == null) entries else entries.filter { entry ->
             quietly { reopenSpace(entry, spaceClient().findIn(mine, hub, state.value.meAccountIdHex, entry.spaceId)) } == null
         }
@@ -308,6 +312,8 @@ private suspend fun HttpSpaceClient.missingPosts(here: String, main: String, me:
             isWhole = older.isStart()
             there = older + there
         }
+        // Nobody knows what the main hub has before that.
+        if (!isWhole && there.first().createdAtMs > oldest.createdAtMs) return MissingPosts(own, hasOthers = true)
         val new = posts.missingIn(there, isWhole)
         own = new.filter { it.authorAccountHex == me } + own
         if (new.any { it.authorAccountHex != me }) hasOthers = true

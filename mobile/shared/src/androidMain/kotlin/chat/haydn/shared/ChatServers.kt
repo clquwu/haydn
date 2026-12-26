@@ -166,10 +166,13 @@ internal suspend fun AndroidHaydnBetaController.sendOwnRecordAgain() {
 }
 
 /** Whoever took a name on one of the user's servers must not get what is meant for somebody else on another. */
-internal fun oneAccount(handle: String, found: List<ExactHandleLookup>): ExactHandleLookup {
+internal fun oneAccount(handle: String, found: List<ExactHandleLookup>, allAnswered: Boolean = true): ExactHandleLookup {
     val people = found.distinctBy { it.accountId.lowercase() }
-    if (people.size == 1) return found.first()
     val choices = people.map { "@$handle@" + it.originOperatorUrl.substringAfter("://").trimEnd('/') }
+    if (people.size == 1) {
+        if (allAnswered) return found.first()
+        throw NotDoneException("One of your servers doesn’t answer, and it may know somebody else as @$handle. Try again later, or enter ${choices.first()} if that is the right one.")
+    }
     throw NotDoneException("Your servers know different people as @$handle. Ask which one is right, then enter ${choices.dropLast(1).joinToString(", ")} or ${choices.last()}.")
 }
 

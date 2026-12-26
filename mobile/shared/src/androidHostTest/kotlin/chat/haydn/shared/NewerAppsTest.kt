@@ -6,6 +6,7 @@ import kotlinx.serialization.json.Json
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFails
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
@@ -190,6 +191,21 @@ class NewerAppsTest {
         assertSame(ada, oneAccount("alice", listOf(ada, at("https://b.example", "AA".repeat(32)))))
         val error = assertFails { oneAccount("alice", listOf(ada, at("https://b.example", "bb".repeat(32)))) }
         assertTrue("@alice@a.example or @alice@b.example" in error.message!!, error.message)
+        val unsure = assertFailsWith<NotDoneException> { oneAccount("alice", listOf(ada), allAnswered = false) }
+        assertTrue("@alice@a.example" in unsure.userMessage, unsure.userMessage)
+    }
+
+    @Test
+    fun aNameIsNotTakenFromOneServerWhileAnotherIsDown() {
+        val ada = """{"handle":"alice","account_id":"${"aa".repeat(32)}","display_name":""}"""
+        fun serving(status: String, body: String = "") = localServer().onRequest { socket, _, _ -> socket.reply(status, body.toByteArray()) }
+        fun look(vararg on: java.net.ServerSocket) = runBlocking { HttpRelayClient(on.map { it.url }, autoTwoHopOhttp = false).lookupExactHandle("alice") }
+        serving("200 OK", ada).use { knows -> serving("404 Not Found").use { none -> serving("503 Down").use { down ->
+            assertEquals("aa".repeat(32), look(knows, none)?.accountId)
+            assertNull(look(none))
+            assertFailsWith<NotDoneException> { look(knows, down) }
+            assertFails { look(none, down) }
+        } } }
     }
 
     /** The hub keeps the name and the posts, so deleting the account has to reach it. */

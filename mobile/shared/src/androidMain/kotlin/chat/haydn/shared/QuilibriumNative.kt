@@ -26,6 +26,7 @@ internal object QuilibriumNative {
     external fun send(handle: Long, group: String): Boolean
     external fun forServer(handle: Long, group: String, all: Boolean): Array<ByteArray>
     external fun handedOver(handle: Long, group: String, request: ByteArray)
+    external fun wasRead(handle: Long, group: String, count: Long)
     external fun setProxy(handle: Long, proxy: String)
     external fun networkChanged(handle: Long)
     external fun cleanUp(handle: Long)
@@ -34,8 +35,8 @@ internal object QuilibriumNative {
 /** What one round did, by chat. */
 @Serializable
 internal data class QuilibriumRound(
-    /** Something new came in. */
-    val news: Set<String> = emptySet(),
+    /** How much came in that the chat may not have read yet. */
+    val news: Map<String, Long> = emptyMap(),
     /** No node could be read. */
     val unread: Set<String> = emptySet(),
     /** Something waits to be sent. */
@@ -89,6 +90,9 @@ internal class QuilibriumDelivery(private val folder: File, private val proxy: (
 
     fun receive(groups: Collection<String>): QuilibriumRound =
         use { json.decodeFromString(QuilibriumNative.receive(it, json.encodeToString(groups.toList()))) }
+
+    /** The chat has read its messages since [receive] said that there are [count] new ones. */
+    fun wasRead(group: String, count: Long) = use { QuilibriumNative.wasRead(it, group, count) }
 
     /** Call it once the new one is saved. Whatever is under way without it ends. */
     fun proxyChanged() = lock.read { if (handle != 0L) QuilibriumNative.setProxy(handle, proxy()) }

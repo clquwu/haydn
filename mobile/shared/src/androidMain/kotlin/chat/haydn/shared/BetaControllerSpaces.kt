@@ -11,7 +11,9 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.serialization.json.JsonPrimitive
 import java.io.IOException
 
@@ -497,6 +499,7 @@ internal suspend fun AndroidHaydnBetaController.refreshSpacesNow() {
     val client = spaceClient()
     val refresh = SpacesRefresh(app.spaces)
     val listings = SpaceListings { client.listSpaces(listOf(it), app.meAccountIdHex).second }
+    listings.askAll(byHub.keys.filter { it.isNotBlank() })
     for ((hub, hubSpaces) in byHub) {
         if (hub.isBlank()) continue
         val listing = listings.of(hub)
@@ -545,7 +548,13 @@ internal suspend fun AndroidHaydnBetaController.refreshSpacesNow() {
 
 /** What each hub lists, for one refresh. Many Spaces can be on the same hub, so it is asked once, also when it doesn't answer. */
 internal class SpaceListings(private val ask: suspend (hub: String) -> List<SpaceManifestInfo>) {
-    private val answers = mutableMapOf<String, Result<List<SpaceManifestInfo>>>()
+    private val answers = java.util.concurrent.ConcurrentHashMap<String, Result<List<SpaceManifestInfo>>>()
+    private val turns = Semaphore(6)
+
+    /** At the same time, so that one that doesn't answer doesn't hold up the others. */
+    suspend fun askAll(hubs: Collection<String>) = coroutineScope {
+        hubs.forEach { hub -> launch { turns.withPermit { of(hub) } } }
+    }
 
     suspend fun of(hub: String): Result<List<SpaceManifestInfo>> = answers.getOrPut(hub) {
         try { Result.success(ask(hub)) } catch (e: CancellationException) { throw e } catch (e: Exception) { Result.failure(e) }

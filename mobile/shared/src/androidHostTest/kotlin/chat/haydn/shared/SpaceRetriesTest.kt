@@ -397,6 +397,38 @@ class SpaceRetriesTest {
     }
 
     @Test
+    fun hubsThatDoNotAnswerDoNotAddUp() = runTest {
+        val listings = SpaceListings { hub -> if (hub != "up") { delay(20_000); throw IOException("no answer") } else emptyList() }
+        listings.askAll(listOf("a", "b", "c", "up"))
+        assertEquals(20_000, currentTime)
+        assertTrue(listings.of("up").isSuccess && listings.of("c").isFailure)
+        assertEquals(20_000, currentTime)
+    }
+
+    @Test
+    fun aHubMayCutItsRepliesIntoFrames() = runBlocking {
+        fun frame(first: Int, text: String) = byteArrayOf(first.toByte(), text.length.toByte()) + text.toByteArray()
+        localServer().onRequest { socket, head, _ ->
+            val key = Regex("(?i)sec-websocket-key: (\\S+)").find(head)!!.groupValues[1]
+            val digest = java.security.MessageDigest.getInstance("SHA-1").digest((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").toByteArray())
+            val accept = java.util.Base64.getEncoder().encodeToString(digest)
+            socket.use {
+                val out = it.getOutputStream()
+                out.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $accept\r\n\r\n".toByteArray())
+                // A text that goes on, a ping, and the rest. Twice.
+                repeat(2) { _ -> out.write(frame(0x01, "{\"ok\"") + frame(0x89, "") + frame(0x80, ":true}")) }
+                out.write(frame(0x88, ""))
+                out.flush()
+                Thread.sleep(300)
+            }
+        }.use { hub ->
+            var connected = false
+            val end = runCatching { SpaceWebSocketClient().streamSession(hub.url, "token", "s", "general", onConnected = { connected = true }) }
+            assertTrue(connected, end.toString())
+        }
+    }
+
+    @Test
     fun aHubThatNeverLetsAnyoneInIsNotWaitedForForever() = runTest {
         val refused = assertFailsWith<VoiceRefused> {
             whileLetIn(isIn = { false }) { asked -> asked(); awaitCancellation() }

@@ -18,8 +18,8 @@ private const val TRY_ROUTE_AGAIN_MS = 10 * 60_000L
 
 /** What is remembered between two rounds. Only touched inside `serializedTx`. */
 internal class QuilibriumMemory {
-    /** Something came in that the chat didn't read yet. */
-    val news = mutableSetOf<String>()
+    /** By chat, how much came in that it didn't read yet. The delivery store keeps it too, for when the app is closed. */
+    val news = mutableMapOf<String, Long>()
     /** By wake channel, the chat that it is for. */
     var channels = emptyMap<String, String>()
     var readAllAtMs = 0L

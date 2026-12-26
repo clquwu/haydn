@@ -5,7 +5,7 @@ use coppice::Id;
 use haydn_quil_client::node::{Node, NodeError};
 use haydn_quil_client::proto::InboxMessage;
 use serde::Serialize;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -29,8 +29,8 @@ const AT_ONCE: usize = 16;
 /// What one round did.
 #[derive(Debug, Default, PartialEq, Eq, Serialize)]
 pub struct Synced {
-    /// Chats with new records from the other phone.
-    pub news: BTreeSet<String>,
+    /// Chats with records that their endpoint may not have read, see [`Delivery::was_read`].
+    pub news: BTreeMap<String, u64>,
     /// Chats that no node could be read for.
     pub unread: BTreeSet<String>,
     /// Chats with something for [`Delivery::send`].
@@ -47,7 +47,6 @@ pub struct Synced {
 
 #[derive(Default)]
 struct Found {
-    news: bool,
     answered: bool,
 }
 
@@ -68,6 +67,9 @@ impl Delivery {
             self.read(&work, &mut synced).await?;
         }
         for work in &work {
+            if let Some(count) = self.inner().news(work.group)? {
+                synced.news.insert(work.chat.group.clone(), count);
+            }
             if self.has_to_send(work)? {
                 synced.to_send.insert(work.chat.group.clone());
             }
@@ -123,19 +125,18 @@ impl Delivery {
                 });
             }
         }
-        let mut read = BTreeSet::new();
+        let (mut read, mut failed) = (BTreeSet::new(), BTreeSet::new());
         while let Some(done) = running.join_next().await {
             let (index, current, found) = done.map_err(|_| Error::Other("reading was cut off"))?;
-            let found = found?;
-            if found.news {
-                synced.news.insert(work[index].chat.group.clone());
-            }
-            if found.answered && current {
-                read.insert(index);
+            // Something that one chat's store refuses must not hold up the others.
+            match found {
+                Ok(found) if found.answered && current => _ = read.insert(index),
+                Ok(_) => (),
+                Err(_) => _ = failed.insert(index),
             }
         }
         for (index, work) in work.iter().enumerate() {
-            if !read.contains(&index) {
+            if !read.contains(&index) || failed.contains(&index) {
                 synced.unread.insert(work.chat.group.clone());
             }
         }
@@ -170,12 +171,9 @@ impl Delivery {
             for message in page {
                 // Anybody can put something into an inbox that they know. Only the other phone moves the place.
                 let Some(packet) = work.theirs.open(&message.message) else { continue };
-                match self.inner().take_in(work.group, packet, self.now()) {
-                    Ok(news) => found.0.news |= news,
-                    Err(why) => {
-                        found.2.get_or_insert(why);
-                        return;
-                    }
+                if let Err(why) = self.inner().take_in(work.group, packet, self.now()) {
+                    found.2.get_or_insert(why);
+                    return;
                 }
                 // Only the node says when it was, and a wrong time must not hide what comes later.
                 found.1 = found.1.max(message.timestamp.min(self.now()) + 1);

@@ -448,8 +448,18 @@ private suspend fun AndroidHaydnBetaController.syncChat(groupId: String, sync: S
         val afterReconcile = bundle.conversationMeta[groupId] ?: latestMeta
         // Audit R4-H01 / R5-H09: NEVER invoke pollConversationMessages if reconcileOutboxDrafts failed or tripped fence!
         if (reconcileOk && !isConversationFenced(groupId)) {
-            runCatching { finished = pollConversationMessages(afterReconcile); if (finished) { sync.unread -= groupId; quilibriumMemory.news -= groupId } }
-                .onFailure { syncIssues += "checking for new messages" }
+            runCatching {
+                // More can come in while this reads.
+                val news = quilibriumMemory.news[groupId]
+                finished = pollConversationMessages(afterReconcile)
+                if (finished) {
+                    sync.unread -= groupId
+                    if (news != null) {
+                        quilibrium.wasRead(groupId, news)
+                        quilibriumMemory.news.remove(groupId, news)
+                    }
+                }
+            }.onFailure { syncIssues += "checking for new messages" }
         }
     }
     if (!latestMeta.isOwner && latestMeta.enrollmentComplete && groupId in refusedChats && !hasUnsent(groupId)) {

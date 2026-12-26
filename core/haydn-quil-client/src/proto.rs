@@ -14,6 +14,8 @@ pub enum ProtoError {
     Truncated,
     #[error("invalid protobuf wire type")]
     InvalidWireType,
+    #[error("too many messages in one answer")]
+    TooMany,
 }
 
 /// `quilibrium.node.channel.pb.InboxMessage`
@@ -117,6 +119,9 @@ impl InboxMessageRequest {
     }
 }
 
+/// A node puts up to 1000 into one answer.
+const MOST_MESSAGES: usize = 20_000;
+
 /// `quilibrium.node.channel.pb.InboxMessageResponse`
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct InboxMessageResponse {
@@ -142,6 +147,10 @@ impl InboxMessageResponse {
             match (field, wire) {
                 (1, 2) => {
                     let b = read_bytes(&mut buf)?;
+                    // Empty ones take two bytes here and a hundred in memory.
+                    if resp.messages.len() >= MOST_MESSAGES {
+                        return Err(ProtoError::TooMany);
+                    }
                     resp.messages.push(InboxMessage::decode(b)?);
                 }
                 (_, w) => skip_field(&mut buf, w)?,
@@ -311,6 +320,9 @@ mod tests {
         let unwrapped = grpc_frame_decode(&framed).unwrap();
         let decoded = InboxMessageResponse::decode(unwrapped).unwrap();
         assert_eq!(decoded.messages, vec![msg]);
+        let empty = |count: usize| InboxMessageResponse::decode(&[0x0a, 0].repeat(count)).map(|resp| resp.messages.len());
+        assert_eq!(empty(MOST_MESSAGES), Ok(MOST_MESSAGES));
+        assert_eq!(empty(MOST_MESSAGES + 1), Err(ProtoError::TooMany));
 
         // incremental decoder handles fragmented, combined, truncated, and oversized frames
         let f1 = grpc_frame_encode(b"alpha");

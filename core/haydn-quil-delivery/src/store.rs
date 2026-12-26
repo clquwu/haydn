@@ -30,6 +30,8 @@ pub(crate) const READ_LEFT: u64 = 8 * DAY;
 const FORGET_RECORDS: u64 = 90 * DAY;
 /// Of one chat, in bytes. More than a whole record needs.
 const MOST_PIECES: u64 = 32 * 1024 * 1024;
+/// Of one record. That many don't fit into [`MOST_PIECES`] when they are as large as [`pack`](crate::packet::pack) makes them.
+const MOST_PARTS: u16 = 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct NodeName {
@@ -150,7 +152,8 @@ impl Delivery {
              CREATE TABLE IF NOT EXISTS got(grp BLOB NOT NULL, item BLOB NOT NULL, at INTEGER NOT NULL, told INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(grp, item));
              CREATE TABLE IF NOT EXISTS places(grp BLOB NOT NULL, node TEXT NOT NULL, inbox BLOB NOT NULL, next INTEGER NOT NULL, PRIMARY KEY(grp, node, inbox));
              CREATE TABLE IF NOT EXISTS left_nodes(grp BLOB NOT NULL, address TEXT NOT NULL, id TEXT NOT NULL, since INTEGER NOT NULL, PRIMARY KEY(grp, address, id));
-             CREATE TABLE IF NOT EXISTS read_everything(grp BLOB NOT NULL, node TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY(grp, node));",
+             CREATE TABLE IF NOT EXISTS read_everything(grp BLOB NOT NULL, node TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY(grp, node));
+             CREATE TABLE IF NOT EXISTS news(grp BLOB PRIMARY KEY, count INTEGER NOT NULL);",
         )?;
         // The first test versions wrote them there.
         db.execute("UPDATE chats SET body = json_set(body, '$.secret', '') WHERE json_extract(body, '$.secret') != ''", [])?;
@@ -231,7 +234,7 @@ impl Delivery {
         // First, so that a chat whose records can't be deleted now is still known and gets another try.
         inner.replica.collect(group, &[], 0)?;
         let work = inner.db.transaction()?;
-        for table in ["chats", "outgoing", "pieces", "got", "places", "left_nodes", "read_everything"] {
+        for table in ["chats", "outgoing", "pieces", "got", "places", "left_nodes", "read_everything", "news"] {
             work.execute(&format!("DELETE FROM {table} WHERE grp = ?1"), [group])?;
         }
         work.commit()?;
@@ -303,6 +306,12 @@ impl Delivery {
     /// Whether something waits that no node took yet.
     pub fn is_waiting(&self, group: &str) -> Result<bool> {
         Ok(self.inner().outgoing(id(group)?)?.iter().any(|item| item.nodes.is_empty()))
+    }
+
+    /// The chat's endpoint has read its messages since a round said that there are `count` new ones.
+    pub fn was_read(&self, group: &str, count: u64) -> Result<()> {
+        self.inner().db.execute("DELETE FROM news WHERE grp = ?1 AND count <= ?2", params![id(group)?, count])?;
+        Ok(())
     }
 
     pub fn handed_over(&self, group: &str, request: &[u8]) -> Result<()> {
@@ -445,13 +454,16 @@ impl Inner {
         Ok(())
     }
 
-    /// True when the chat has something new.
-    pub fn take_in(&mut self, group: Id, packet: Packet, now: u64) -> Result<bool> {
+    /// How much came in that the chat's endpoint may not have read yet. Kept here, because the app can be closed before that.
+    pub fn news(&self, group: Id) -> Result<Option<u64>> {
+        Ok(self.db.query_row("SELECT count FROM news WHERE grp = ?1", [group], |row| row.get(0)).optional()?)
+    }
+
+    pub fn take_in(&mut self, group: Id, packet: Packet, now: u64) -> Result<()> {
         self.tick(now)?;
         for item in packet.got {
             self.db.execute("DELETE FROM outgoing WHERE grp = ?1 AND item = ?2", params![group, item])?;
         }
-        let mut news = false;
         for part in packet.parts {
             let had: Option<u64> = self
                 .db
@@ -467,19 +479,23 @@ impl Inner {
             }
             let (item, kind) = (part.item, part.kind);
             let Some(body) = self.complete(group, part, now)? else { continue };
-            let added = if item_id(kind, &body) == item { self.add(group, kind, &body)? } else { None };
+            let added = item_id(kind, &body) == item && self.add(group, kind, &body)?;
             self.db.execute("DELETE FROM pieces WHERE grp = ?1 AND item = ?2", params![group, item])?;
             // Rubbish leaves nothing behind, or there would be no end to it.
-            let Some(new) = added else { continue };
-            news |= new;
+            if !added {
+                continue;
+            }
             self.db.execute("INSERT OR IGNORE INTO got(grp, item, at) VALUES(?1, ?2, ?3)", params![group, item, now])?;
         }
-        Ok(news)
+        Ok(())
     }
 
     fn complete(&mut self, group: Id, part: Part, now: u64) -> Result<Option<Vec<u8>>> {
         if part.total == 1 {
             return Ok(Some(part.bytes));
+        }
+        if part.total > MOST_PARTS {
+            return Ok(None);
         }
         self.db.execute(
             "INSERT OR IGNORE INTO pieces(grp, item, position, total, body, at) VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
@@ -487,7 +503,7 @@ impl Inner {
         )?;
         // The chat's own quota only counts whole records. The oldest unfinished ones go first.
         loop {
-            let size: u64 = self.db.query_row("SELECT coalesce(sum(length(body) + 100), 0) FROM pieces WHERE grp = ?1", [group], |row| row.get(0))?;
+            let size: u64 = self.db.query_row("SELECT coalesce(sum(length(body) + 4096), 0) FROM pieces WHERE grp = ?1", [group], |row| row.get(0))?;
             if size <= MOST_PIECES {
                 break;
             }
@@ -497,15 +513,30 @@ impl Inner {
                 return Ok(None);
             }
         }
+        let of_item = params![group, part.item, part.total];
+        let have: u64 = self.db.query_row("SELECT count(*) FROM pieces WHERE grp = ?1 AND item = ?2 AND total = ?3", of_item, |row| row.get(0))?;
+        if have < part.total.into() {
+            return Ok(None);
+        }
         let mut find = self.db.prepare_cached("SELECT body FROM pieces WHERE grp = ?1 AND item = ?2 AND total = ?3 ORDER BY position")?;
-        let pieces = find
-            .query_map(params![group, part.item, part.total], |row| row.get::<_, Vec<u8>>(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok((pieces.len() == part.total as usize).then(|| pieces.concat()))
+        let pieces = find.query_map(of_item, |row| row.get::<_, Vec<u8>>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(Some(pieces.concat()))
     }
 
-    /// Whether it is new, or `None` for a record that makes no sense. The endpoint checks who wrote it.
-    fn add(&mut self, group: Id, kind: u8, body: &[u8]) -> Result<Option<bool>> {
+    /// False for a record that makes no sense. The endpoint checks who wrote it.
+    fn add(&mut self, group: Id, kind: u8, body: &[u8]) -> Result<bool> {
+        // Before it is there, so that nothing can come in without it.
+        self.db.execute("INSERT INTO news(grp, count) VALUES(?1, 1) ON CONFLICT(grp) DO UPDATE SET count = count + 1", [group])?;
+        let added = self.ingest(group, kind, body);
+        if !matches!(added, Ok(Some(true))) {
+            self.db.execute("UPDATE news SET count = count - 1 WHERE grp = ?1", [group])?;
+            self.db.execute("DELETE FROM news WHERE grp = ?1 AND count = 0", [group])?;
+        }
+        Ok(added?.is_some())
+    }
+
+    /// Whether it is new, or `None` for a record that makes no sense.
+    fn ingest(&mut self, group: Id, kind: u8, body: &[u8]) -> Result<Option<bool>> {
         let added = match kind {
             PUT => match Outbound::from_bytes(body).and_then(|record| Publication::from_outbound(&record)) {
                 Ok(record) if record.group == group => self.replica.ingest(record),
@@ -696,6 +727,17 @@ mod tests {
         assert_eq!(count(&delivery, "pieces"), 31);
         let left: Vec<u8> = delivery.inner().db.query_row("SELECT item FROM pieces ORDER BY rowid DESC LIMIT 1", [], |row| row.get(0)).unwrap();
         assert_eq!(left, [39; 16], "the newest stays");
+
+        // Tiny pieces neither fill the store nor make each one slower than the one before.
+        let part = |item: u32, index: u16, total: u16| {
+            Part { item: item_id(9, &item.to_be_bytes()), index, total, kind: PUT, bytes: vec![0] }
+        };
+        take_in(part(0, 0, MOST_PARTS + 1));
+        assert_eq!(count(&delivery, "pieces"), 31);
+        for item in 0..9 {
+            (0..MOST_PARTS - 1).for_each(|index| take_in(part(item, index, MOST_PARTS)));
+        }
+        assert!(count(&delivery, "pieces") <= MOST_PIECES / 4096);
     }
 
     #[test]

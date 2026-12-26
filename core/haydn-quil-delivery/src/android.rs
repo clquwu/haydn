@@ -186,6 +186,20 @@ unsafe extern "system" fn Java_chat_haydn_shared_QuilibriumNative_handedOver(
 /// # Safety
 /// See [`delivery`].
 #[no_mangle]
+unsafe extern "system" fn Java_chat_haydn_shared_QuilibriumNative_wasRead(
+    mut env: JNIEnv,
+    _: JClass,
+    handle: jlong,
+    group: JString,
+    count: jlong,
+) {
+    let delivery = unsafe { delivery(handle) };
+    run(&mut env, (), |env| delivery.was_read(&text(env, &group)?, count as u64))
+}
+
+/// # Safety
+/// See [`delivery`].
+#[no_mangle]
 unsafe extern "system" fn Java_chat_haydn_shared_QuilibriumNative_setProxy(mut env: JNIEnv, _: JClass, handle: jlong, proxy: JString) {
     let delivery = unsafe { delivery(handle) };
     run(&mut env, (), |env| {
