@@ -5,6 +5,7 @@ import java.io.IOException
 import java.util.concurrent.locks.ReentrantReadWriteLock
 import kotlin.concurrent.read
 import kotlin.concurrent.write
+import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 
@@ -21,10 +22,11 @@ internal object QuilibriumNative {
     external fun chats(handle: Long): String
     external fun exchange(handle: Long, group: String, request: ByteArray): ByteArray
     external fun merge(request: ByteArray, own: ByteArray, server: ByteArray): ByteArray
-    external fun sync(handle: Long, groups: String, proxy: String): String
-    external fun send(handle: Long, group: String, proxy: String): Boolean
+    external fun receive(handle: Long, groups: String): String
+    external fun send(handle: Long, group: String): Boolean
     external fun forServer(handle: Long, group: String): Array<ByteArray>
     external fun handedOver(handle: Long, group: String, request: ByteArray)
+    external fun setProxy(handle: Long, proxy: String)
     external fun networkChanged(handle: Long)
     external fun cleanUp(handle: Long)
 }
@@ -36,8 +38,8 @@ internal data class QuilibriumRound(
     val news: Set<String> = emptySet(),
     /** No node could be read. */
     val unread: Set<String> = emptySet(),
-    /** Something waits that no node took. */
-    val refused: Set<String> = emptySet(),
+    /** Something waits to be sent. */
+    @SerialName("to_send") val toSend: Set<String> = emptySet(),
 )
 
 @Serializable
@@ -48,8 +50,11 @@ private data class NativeChat(
     val group: String, val config: String, val secret: String, val owner: Boolean, val nodes: List<NativeNode>, val copies: Int,
 )
 
-/** The one open delivery store of this phone, in [folder]. Its files aren't encrypted, so it gets the chats' [secrets] from here. */
-internal class QuilibriumDelivery(private val folder: File, private val secrets: () -> Map<String, String>) {
+/**
+ * The one open delivery store of this phone, in [folder]. Its files aren't encrypted, so it gets the chats' [secrets] from
+ * here. It goes through the [proxy] that was set when it was opened, and then through the one from [proxyChanged].
+ */
+internal class QuilibriumDelivery(private val folder: File, private val proxy: () -> String, private val secrets: () -> Map<String, String>) {
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
     /** Taken for writing only where nothing else may run. */
     private val lock = ReentrantReadWriteLock()
@@ -61,7 +66,9 @@ internal class QuilibriumDelivery(private val folder: File, private val secrets:
             lock.write {
                 if (handle == 0L) {
                     if (!folder.isDirectory && !folder.mkdirs()) throw IOException("No space for Quilibrium")
-                    handle = QuilibriumNative.open(folder.absolutePath, json.encodeToString(secrets()))
+                    val open = QuilibriumNative.open(folder.absolutePath, json.encodeToString(secrets()))
+                    QuilibriumNative.setProxy(open, proxy())
+                    handle = open
                 }
             }
         }
@@ -78,8 +85,11 @@ internal class QuilibriumDelivery(private val folder: File, private val secrets:
         use { open -> json.decodeFromString<Set<String>>(QuilibriumNative.chats(open)).filter { it !in groups }.forEach { QuilibriumNative.forgetChat(open, it) } }
     }
 
-    fun sync(groups: Collection<String>, proxy: String): QuilibriumRound =
-        use { json.decodeFromString(QuilibriumNative.sync(it, json.encodeToString(groups.toList()), proxy)) }
+    fun receive(groups: Collection<String>): QuilibriumRound =
+        use { json.decodeFromString(QuilibriumNative.receive(it, json.encodeToString(groups.toList()))) }
+
+    /** Call it once the new one is saved. Whatever is under way without it ends. */
+    fun proxyChanged() = lock.read { if (handle != 0L) QuilibriumNative.setProxy(handle, proxy()) }
 
     fun networkChanged() = lock.read { if (handle != 0L) QuilibriumNative.networkChanged(handle) }
 
@@ -101,8 +111,8 @@ internal class QuilibriumDelivery(private val folder: File, private val secrets:
     }
 
     /** Sends what waits in a chat. What no node takes goes to a [server]. False if something still waits. */
-    fun send(group: String, proxy: String, server: (ByteArray) -> Unit): Boolean = use { open ->
-        if (QuilibriumNative.send(open, group, proxy)) return@use true
+    fun send(group: String, server: (ByteArray) -> Unit): Boolean = use { open ->
+        if (QuilibriumNative.send(open, group)) return@use true
         try {
             for (request in QuilibriumNative.forServer(open, group)) {
                 server(request)

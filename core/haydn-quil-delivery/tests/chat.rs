@@ -96,9 +96,13 @@ impl Phone {
     }
 
     async fn sync(&mut self) -> Synced {
-        let synced = self.quil.sync(None).await.unwrap();
+        let received = self.quil.receive(None).await.unwrap();
         self.read(false);
-        synced
+        if !received.to_send.contains(&self.chat.group) {
+            return received;
+        }
+        let sent = self.quil.send(&self.chat.group).await.unwrap();
+        Synced { refused: sent.refused, thin: sent.thin, away: sent.away, ..received }
     }
 
     /// The app was closed and opened again.
@@ -480,8 +484,12 @@ async fn a_node_with_a_wrong_time_hides_nothing() {
     let nodes = three_nodes().await;
     let mut phones = two_phones(names(&nodes[..1]), 1);
     // The last ones are from another phone of the same person, whose clock is a minute behind, and then hours.
-    let (minute, hours) = (clock() - 60_000, clock() - DAY / 2);
-    for (text, time) in [("first", u64::MAX), ("second", i64::MAX as u64 - 1), ("third", minute), ("fourth", hours)] {
+    let (minute, hours, days) = (clock() - 60_000, clock() - DAY / 2, clock() - 3 * DAY);
+    for (text, time) in [("first", u64::MAX), ("second", i64::MAX as u64 - 1), ("third", minute), ("fourth", hours), ("fifth", days)] {
+        if time == days {
+            // Everything is only read again once a day.
+            AHEAD.store(DAY + 60_000, Ordering::SeqCst);
+        }
         phones[0].send(text);
         phones[0].sync().await;
         nodes[0].set_last_time(time);
@@ -491,6 +499,39 @@ async fn a_node_with_a_wrong_time_hides_nothing() {
         nodes[0].forget_all();
     }
     talk(&mut phones, 1).await;
+    AHEAD.store(0, Ordering::SeqCst);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_is_sent_before_somebody_asks_for_it() {
+    let nodes = three_nodes().await;
+    let mut phones = two_phones(names(&nodes), 2);
+    let on_nodes = || nodes.iter().map(|node| node.messages().len()).sum::<usize>();
+    let group = phones[0].chat.group.clone();
+    phones[0].send("written before a device was removed");
+    let received = phones[0].quil.receive(None).await.unwrap();
+    assert_eq!((received.to_send.contains(&group), on_nodes()), (true, 0));
+    phones[0].quil.send(&group).await.unwrap();
+    let sent = on_nodes();
+    assert!(sent >= 2);
+    let received = phones[0].quil.receive(None).await.unwrap();
+    assert_eq!((received.to_send.len(), on_nodes()), (0, sent));
+}
+
+#[test]
+fn what_the_own_store_refuses_is_never_sent() {
+    let node = NodeName { address: "127.0.0.1:1".into(), id: None };
+    let mut phones = two_phones(vec![node], 1);
+    phones[0].send("hello");
+    let group = phones[0].chat.group.clone();
+    let message = phones[0].quil.for_server(&group).unwrap().pop().unwrap();
+    let folder = tempfile::tempdir().unwrap();
+    let other = Delivery::open(folder.path(), &Default::default()).unwrap();
+    other.set_chat(&phones[0].chat).unwrap();
+    let records = rusqlite::Connection::open(folder.path().join("records.sqlite")).unwrap();
+    records.execute_batch("CREATE TRIGGER full BEFORE INSERT ON replica_objects BEGIN SELECT RAISE(ABORT, 'full'); END").unwrap();
+    assert!(other.exchange(&group, &message).is_err());
+    assert!(!other.is_waiting(&group).unwrap());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -543,7 +584,7 @@ async fn a_deleted_chat_leaves_nothing_behind() {
     let group = phones[0].chat.group.clone();
     phones[0].quil.forget_chat(&group).unwrap();
     assert!(phones[0].quil.chats().unwrap().is_empty());
-    assert_eq!(phones[0].quil.sync(None).await.unwrap(), Synced::default());
+    assert_eq!(phones[0].quil.receive(None).await.unwrap(), Synced::default());
 }
 
 /// `HAYDN_QUIL_NODES="127.0.0.1:8340 127.0.0.1:8350 127.0.0.1:8360"`
@@ -636,7 +677,7 @@ async fn whoever_needs_a_node_at_the_same_time_shares_one_connection() {
     phones[0].send("one");
     let group = phones[0].chat.group.clone();
     // Reading and sending wait for each other only among themselves.
-    let (read, sent) = tokio::join!(phones[0].quil.sync(None), phones[0].quil.send(&group));
+    let (read, sent) = tokio::join!(phones[0].quil.receive(None), phones[0].quil.send(&group));
     assert!(read.unwrap().away.is_empty() && sent.unwrap().away.is_empty());
     assert_eq!(nodes.iter().map(StandIn::connections).collect::<Vec<_>>(), [1, 1, 1]);
 }

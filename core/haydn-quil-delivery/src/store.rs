@@ -102,6 +102,8 @@ pub(crate) struct Inner {
     /// By chat, only in memory.
     secrets: HashMap<Id, String>,
     replica: ReplicaServer<SqliteReplicaStore>,
+    /// The second that the store was last told, because each time is a write.
+    ticked: Option<u64>,
 }
 
 pub struct Delivery {
@@ -147,14 +149,15 @@ impl Delivery {
                  body BLOB NOT NULL, at INTEGER NOT NULL, PRIMARY KEY(grp, item, position));
              CREATE TABLE IF NOT EXISTS got(grp BLOB NOT NULL, item BLOB NOT NULL, at INTEGER NOT NULL, told INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(grp, item));
              CREATE TABLE IF NOT EXISTS places(grp BLOB NOT NULL, node TEXT NOT NULL, inbox BLOB NOT NULL, next INTEGER NOT NULL, PRIMARY KEY(grp, node, inbox));
-             CREATE TABLE IF NOT EXISTS left_nodes(grp BLOB NOT NULL, address TEXT NOT NULL, id TEXT NOT NULL, since INTEGER NOT NULL, PRIMARY KEY(grp, address, id));",
+             CREATE TABLE IF NOT EXISTS left_nodes(grp BLOB NOT NULL, address TEXT NOT NULL, id TEXT NOT NULL, since INTEGER NOT NULL, PRIMARY KEY(grp, address, id));
+             CREATE TABLE IF NOT EXISTS read_everything(grp BLOB NOT NULL, node TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY(grp, node));",
         )?;
         // The first test versions wrote them there.
         db.execute("UPDATE chats SET body = json_set(body, '$.secret', '') WHERE json_extract(body, '$.secret') != ''", [])?;
         let secrets = secrets.iter().map(|(group, secret)| Ok((id(group)?, secret.clone()))).collect::<Result<_>>()?;
         let store = SqliteReplicaStore::open(folder.join("records.sqlite"))?;
         Ok(Self {
-            inner: Mutex::new(Inner { db, secrets, replica: ReplicaServer::new(store, QuotaAdmission, ReplicaLimits::default()) }),
+            inner: Mutex::new(Inner { db, secrets, replica: ReplicaServer::new(store, QuotaAdmission, ReplicaLimits::default()), ticked: None }),
             identity: FalconPeerIdentity::generate(),
             connections: Default::default(),
             connecting: Default::default(),
@@ -228,7 +231,7 @@ impl Delivery {
         // First, so that a chat whose records can't be deleted now is still known and gets another try.
         inner.replica.collect(group, &[], 0)?;
         let work = inner.db.transaction()?;
-        for table in ["chats", "outgoing", "pieces", "got", "places", "left_nodes"] {
+        for table in ["chats", "outgoing", "pieces", "got", "places", "left_nodes", "read_everything"] {
             work.execute(&format!("DELETE FROM {table} WHERE grp = ?1"), [group])?;
         }
         work.commit()?;
@@ -254,11 +257,14 @@ impl Delivery {
                 if record.group != group {
                     return Err(Error::Other("a record of another chat"));
                 }
-                inner.queue(group, kind, body)?;
+                // First, because what the endpoint hears was refused must not go out. If this is cut off in between, the
+                // endpoint tries again.
                 match inner.replica.ingest(record) {
-                    Ok(_) | Err(coppice::Error::Replay) => Ok(Reply::Done(done())),
-                    Err(error) => Err(error.into()),
+                    Ok(_) | Err(coppice::Error::Replay) => (),
+                    Err(error) => return Err(error.into()),
                 }
+                inner.queue(group, kind, body)?;
+                Ok(Reply::Done(done()))
             }
             REGISTER => {
                 let registration = DeliveryRegistration::from_bytes(body)?;
@@ -329,8 +335,15 @@ impl Inner {
     /// The store only goes forward. A clock that was set back must not stop the chat.
     fn tick(&mut self, now: u64) -> Result<()> {
         use coppice::ReplicaStore as _;
-        let known = self.replica.storage().retention_clock()?;
-        Ok(self.replica.tick(known.max(now / 1000))?)
+        let known = match self.ticked {
+            Some(ticked) if now / 1000 <= ticked => return Ok(()),
+            Some(ticked) => ticked,
+            None => self.replica.storage().retention_clock()?,
+        };
+        let next = known.max(now / 1000);
+        self.replica.tick(next)?;
+        self.ticked = Some(next);
+        Ok(())
     }
 
     fn queue(&mut self, group: Id, kind: u8, body: &[u8]) -> Result<()> {
@@ -413,6 +426,21 @@ impl Inner {
 
     pub fn set_place(&self, group: Id, node: &str, inbox: &[u8; 32], next: u64) -> Result<()> {
         self.db.execute("INSERT OR REPLACE INTO places(grp, node, inbox, next) VALUES(?1, ?2, ?3, ?4)", params![group, node, inbox, next])?;
+        Ok(())
+    }
+
+    pub fn is_time_for_everything(&self, group: Id, node: &str, now: u64) -> Result<bool> {
+        let at: Option<u64> = self
+            .db
+            .prepare_cached("SELECT at FROM read_everything WHERE grp = ?1 AND node = ?2")?
+            .query_row(params![group, node], |row| row.get(0))
+            .optional()?;
+        // Also after the clock was set back.
+        Ok(at.is_none_or(|at| !(at..at + DAY).contains(&now)))
+    }
+
+    pub fn read_everything(&self, group: Id, node: &str, now: u64) -> Result<()> {
+        self.db.execute("INSERT OR REPLACE INTO read_everything(grp, node, at) VALUES(?1, ?2, ?3)", params![group, node, now])?;
         Ok(())
     }
 
@@ -502,6 +530,7 @@ impl Inner {
         self.db.execute("DELETE FROM pieces WHERE at < ?1", [now.saturating_sub(30 * DAY)])?;
         let left = [now.saturating_sub(READ_LEFT)];
         self.db.execute("DELETE FROM places WHERE (grp, node) IN (SELECT grp, address || ' ' || id FROM left_nodes WHERE since <= ?1)", left)?;
+        self.db.execute("DELETE FROM read_everything WHERE (grp, node) IN (SELECT grp, address || ' ' || id FROM left_nodes WHERE since <= ?1)", left)?;
         self.db.execute("DELETE FROM left_nodes WHERE since <= ?1", left)?;
         self.tick(now)?;
         for chat in self.chats()? {

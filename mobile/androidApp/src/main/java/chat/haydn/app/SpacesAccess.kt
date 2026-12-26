@@ -10,11 +10,12 @@ import kotlinx.coroutines.delay
 
 // Permission bits mirror haydn-space-node/src/model.rs. The hub checks each operation again.
 internal const val DEFAULT_MEMBER_PERMS = 3L // Read and send
+internal const val SEND = 1L shl 1
 internal const val MANAGE_MESSAGES = 1L shl 2
 internal const val BAN_MEMBERS = 1L shl 3
 internal const val MANAGE_CHANNELS = 1L shl 4
 private const val MANAGE_ROLES = 1L shl 5
-private const val ADMIN = 1L shl 6
+internal const val ADMIN = 1L shl 6
 private const val EVERYTHING = DEFAULT_MEMBER_PERMS or MANAGE_MESSAGES or BAN_MEMBERS or MANAGE_CHANNELS or MANAGE_ROLES or ADMIN
 
 internal class SpaceAccess(private val mask: Long = 0, val owner: Boolean = false) {

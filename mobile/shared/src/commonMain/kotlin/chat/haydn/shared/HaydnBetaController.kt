@@ -237,6 +237,9 @@ interface HaydnBetaController {
      */
     suspend fun deleteAccount(agreedSpaces: Set<String>?): Result<Unit> =
         Result.failure(UnsupportedOperationException("Not supported on this platform"))
+    /** Erases an account on this phone that can't be opened any more, for somebody who has no recovery words. */
+    suspend fun startOver(): Result<Unit> =
+        Result.failure(UnsupportedOperationException("Not supported on this platform"))
     /** True while [deleteAccount] asks the servers. */
     val deletingAccount: StateFlow<Boolean> get() = MutableStateFlow(false)
     /** Erases this phone although some servers didn't confirm the deletion. */
@@ -293,6 +296,8 @@ interface HaydnBetaController {
         name: String? = null,
         topic: String? = null,
         slowModeSecs: Int? = null,
+        /** What somebody needs to post there. */
+        minSendPerm: Long? = null,
     ): Result<SpaceManifestInfo> = Result.failure(UnsupportedOperationException("Not supported on this platform"))
     suspend fun deleteSpaceChannel(spaceId: String, channelId: String): Result<SpaceManifestInfo> =
         Result.failure(UnsupportedOperationException("Not supported on this platform"))
@@ -306,6 +311,9 @@ interface HaydnBetaController {
     suspend fun spaceMembers(spaceId: String, cursor: Int): Result<SpaceMembersPage> =
         Result.failure(UnsupportedOperationException("Not supported on this platform"))
     suspend fun upsertSpaceRole(spaceId: String, role: SpaceRoleInfo): Result<SpaceManifestInfo> =
+        Result.failure(UnsupportedOperationException("Not supported on this platform"))
+    /** Also takes it from everybody who has it. */
+    suspend fun deleteSpaceRole(spaceId: String, roleId: String): Result<SpaceManifestInfo> =
         Result.failure(UnsupportedOperationException("Not supported on this platform"))
     suspend fun assignSpaceMemberRoles(spaceId: String, targetAccountIdHex: String, roleIds: List<String>): Result<SpaceManifestInfo> =
         Result.failure(UnsupportedOperationException("Not supported on this platform"))

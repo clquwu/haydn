@@ -279,7 +279,7 @@ class AndroidHaydnBetaController(
     internal var lastFullHousekeepingAtMs: Long = 0L
     internal val changeMemory = ChangeMemory()
     internal val holdTimes = HoldTimes()
-    internal val quilibrium = QuilibriumDelivery(File(appContext.noBackupFilesDir, "haydn-quilibrium")) {
+    internal val quilibrium = QuilibriumDelivery(File(appContext.noBackupFilesDir, "haydn-quilibrium"), { bundle.appState.socks5ProxyAddress }) {
         bundle.conversationMeta.mapNotNull { (group, meta) -> meta.quilibrium.route?.let { group to it.secret } }.toMap()
     }.also { NetworkWatch.endOthers = it::networkChanged }
     internal val quilibriumMemory = QuilibriumMemory()
@@ -1250,7 +1250,10 @@ class AndroidHaydnBetaController(
                 ),
             )
             // Requests that still run without the new proxy.
-            if (cleanSocks != cur.socks5ProxyAddress) NetworkWatch.endAll()
+            if (cleanSocks != cur.socks5ProxyAddress) {
+                quilibrium.proxyChanged()
+                NetworkWatch.endAll()
+            }
             runCatching { checkRelayHealthInternal() }
             Unit
         }
@@ -3870,8 +3873,9 @@ class AndroidHaydnBetaController(
         name: String?,
         topic: String?,
         slowModeSecs: Int?,
+        minSendPerm: Long?,
     ): Result<SpaceManifestInfo> =
-        runCatching { updateSpaceChannelNow(spaceId, channelId, name, topic, slowModeSecs) }.onFailure { if (it is CancellationException) throw it }
+        runCatching { updateSpaceChannelNow(spaceId, channelId, name, topic, slowModeSecs, minSendPerm) }.onFailure { if (it is CancellationException) throw it }
 
     override suspend fun deleteSpaceChannel(
         spaceId: String,
@@ -3901,6 +3905,9 @@ class AndroidHaydnBetaController(
 
     override suspend fun upsertSpaceRole(spaceId: String, role: SpaceRoleInfo): Result<SpaceManifestInfo> =
         runCatching { upsertSpaceRoleNow(spaceId, role) }.onFailure { if (it is CancellationException) throw it }
+
+    override suspend fun deleteSpaceRole(spaceId: String, roleId: String): Result<SpaceManifestInfo> =
+        runCatching { deleteSpaceRoleNow(spaceId, roleId) }.onFailure { if (it is CancellationException) throw it }
 
     override suspend fun assignSpaceMemberRoles(
         spaceId: String,
@@ -3940,6 +3947,8 @@ class AndroidHaydnBetaController(
 
     internal val _deletingAccount = MutableStateFlow(false)
     override val deletingAccount: StateFlow<Boolean> = _deletingAccount.asStateFlow()
+
+    override suspend fun startOver(): Result<Unit> = notInterrupted { startOverNow() }
 
     override suspend fun deleteAccount(agreedSpaces: Set<String>?): Result<Unit> = notInterrupted { deleteAccountNow(agreedSpaces) }
 

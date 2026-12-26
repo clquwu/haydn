@@ -1,5 +1,6 @@
 package chat.haydn.shared
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.runBlocking
@@ -407,11 +408,21 @@ class HttpSpaceClient(
     ): Pair<String, SpaceManifestInfo> {
         val safeSpaceId = requireSafeId(spaceId, "spaceId")
         // If the answer gets lost, a second hub must not make another code: only one of the two would stay.
-        val answering = listSpaces(hubs, accountIdHex).first
-        return withHubFailover(listOf(answering)) { hub ->
-            val tok = sessionTokenFor(hub, accountIdHex)
-            val raw = requestJson("POST", "$hub/v1/spaces/$safeSpaceId/invite/rotate", "{}", tok)
-            json.decodeFromString<SpaceManifestInfo>(raw)
+        val (answering, before) = withHubFailover(hubs) { hub ->
+            spacesOn(hub, accountIdHex).firstOrNull { it.spaceId == safeSpaceId } ?: throw IOException("This hub doesn't have the Space")
+        }
+        return try {
+            withHubFailover(listOf(answering)) { hub ->
+                val tok = sessionTokenFor(hub, accountIdHex)
+                val raw = requestJson("POST", "$hub/v1/spaces/$safeSpaceId/invite/rotate", "{}", tok)
+                json.decodeFromString<SpaceManifestInfo>(raw)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            val now = runCatching { manifest(answering, accountIdHex, safeSpaceId) }.getOrNull()
+            if (now == null || now.inviteCode.isEmpty() || now.inviteCode == before.inviteCode) throw e
+            answering to now
         }
     }
 
@@ -829,6 +840,7 @@ class HttpSpaceClient(
         name: String? = null,
         topic: String? = null,
         slowModeSecs: Int? = null,
+        minSendPerm: Long? = null,
     ): Pair<String, SpaceManifestInfo> {
         val safeSpaceId = requireSafeId(spaceId, "spaceId")
         val safeChannelId = requireSafeId(channelId, "channelId")
@@ -838,6 +850,7 @@ class HttpSpaceClient(
                 if (name != null) put("name", name)
                 if (topic != null) put("topic", topic)
                 if (slowModeSecs != null) put("slow_mode_secs", slowModeSecs)
+                if (minSendPerm != null) put("min_send_perm", minSendPerm)
             }.toString()
             val raw = requestJson("POST", "$hub/v1/spaces/$safeSpaceId/channels/$safeChannelId/update", req, tok)
             json.decodeFromString<SpaceManifestInfo>(raw)
@@ -876,6 +889,13 @@ class HttpSpaceClient(
                 .toString()
             val raw = requestJson("POST", "$hub/v1/spaces/$safeSpaceId/roles", req, tok)
             json.decodeFromString<SpaceManifestInfo>(raw)
+        }
+    }
+
+    suspend fun deleteRole(hubs: List<String>, accountIdHex: String, spaceId: String, roleId: String): Pair<String, SpaceManifestInfo> {
+        val path = "/v1/spaces/${requireSafeId(spaceId, "spaceId")}/roles/${requireSafeId(roleId, "roleId")}/delete"
+        return withHubFailover(hubs) { hub ->
+            json.decodeFromString<SpaceManifestInfo>(requestJson("POST", "$hub$path", "{}", sessionTokenFor(hub, accountIdHex)))
         }
     }
 

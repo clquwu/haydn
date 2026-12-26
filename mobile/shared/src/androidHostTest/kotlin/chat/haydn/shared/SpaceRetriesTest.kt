@@ -308,9 +308,21 @@ class SpaceRetriesTest {
     @Test
     fun anInviteCodeIsNotReplacedTwiceWhenTheAnswerGetsLost() = runBlocking {
         val changedOn = ConcurrentLinkedQueue<String>()
-        fun hub(name: String) = localServer().onRequest { socket, head, _ ->
-            if (head.startsWith("GET")) socket.reply("200 OK", "[]".toByteArray()) else { changedOn += name; socket.close() }
+        val codes = ConcurrentHashMap<String, String>()
+        fun hub(name: String, hasIt: Boolean = true, saves: Boolean = false) = localServer().onRequest { socket, head, _ ->
+            val space = Json.encodeToString(SpaceManifestInfo(spaceId = "s", name = "S", inviteCode = codes[name] ?: "old"))
+            when {
+                "/manifest" in head -> socket.reply("200 OK", space.toByteArray())
+                head.startsWith("GET") -> socket.reply("200 OK", (if (hasIt) "[$space]" else "[]").toByteArray())
+                else -> { changedOn += name; if (saves) codes[name] = "new"; socket.close() }
+            }
         }
+        hub("empty", hasIt = false).use { empty -> hub("saves", saves = true).use { saves ->
+            val (on, space) = hubs(empty, saves).rotateInviteCode(listOf(empty.url, saves.url), "me", "s")
+            assertEquals(saves.url to "new", on to space.inviteCode)
+            assertEquals(listOf("saves"), changedOn.toList())
+        } }
+        changedOn.clear()
         hub("first").use { first -> hub("second").use { second ->
             assertFailsWith<IOException> { hubs(first, second).rotateInviteCode(listOf(first.url, second.url), "me", "s") }
             assertEquals(listOf("first"), changedOn.toList())

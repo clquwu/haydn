@@ -350,13 +350,8 @@ internal suspend fun AndroidHaydnBetaController.revokeLinkedDeviceInternal(
         commitBundle(bundle.copy(browserLinks = bundle.browserLinks - targetId))
         browserSessions.remove(targetId)?.stop()
         val relay = relayClient()
-        // Clears the chats from its screen, if it is open or opens in the next minutes. Later it finds out from the account.
-        if (removedLink != null) runCatching {
-            val bye = BrowserUpdate(
-                epoch = removedSession?.epoch.orEmpty(), n = (removedSession?.sent ?: 0L) + 1, type = "bye", now = PlatformCrypto.nowEpochMillis(),
-            )
-            relay.postCompanion("browser", removedLink.tokenHex, BrowserCompanion.sealUpdate(removedLink, bye), removedLink.relayUrl)
-        }
+        // Later it finds out from the account.
+        if (removedLink != null) sayGoodbye(relay, removedLink, removedSession)
         relay.publishAccountStatement(
             accountIdHex = meAcct,
             statementJson = newStmtJson,

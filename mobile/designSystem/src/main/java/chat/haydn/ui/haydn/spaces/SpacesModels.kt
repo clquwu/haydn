@@ -63,6 +63,7 @@ data class SpaceChannel(
     val offeredGroup: String? = null,
     val readOnly: Boolean = false,
     val canReadHosted: Boolean = kind == ChannelKind.Public || kind == ChannelKind.Members,
+    val topic: String = "",
 ) {
     val section get() = when (kind) {
         ChannelKind.Stage -> ChannelSection.Voice

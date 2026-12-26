@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import { join } from 'node:path';
 import { expect, test, type Phone } from './support/phones';
-import { adb, openChannel, openChat, openTab, text } from './support/haydn';
+import { adb, openChannel, openChat, openTab, send, text } from './support/haydn';
 
 // Needs the chat from 1-chat.test.ts and the Space from 4-groups-spaces.test.ts. Android tells what a screen reader is given:
 // everything that can be tapped needs words, and has to be 48 dp high and wide.
@@ -114,4 +114,28 @@ test('everything that can be tapped has words and is large enough', async ({ pho
   await check('voice channel');
   await alice.screen.getByLabel('Leave voice channel').tap();
   expect([...new Set(found)]).toEqual([]);
+});
+
+test('posts in a row are read out with their text and who wrote them', async ({ phones: { alice } }) => {
+  test.setTimeout(120_000);
+  await openTab(alice, 'Spaces');
+  await openChannel(alice, 'general');
+  const posts = ['first', 'second', 'third'].map((post) => `The ${post} of three ${Date.now().toString(36).slice(-4)}`);
+  for (const post of posts) await send(alice, post);
+  await expect(text(alice, posts[2])).toBeVisible();
+  await wait(2);
+  const rowOf = (nodes: Node[], post: string, row?: Node): Node | undefined => {
+    for (const node of nodes) {
+      const around = node.clickable ? node : row;
+      const found = node.text === post ? around : rowOf(node.children ?? [], post, around);
+      if (found) return found;
+    }
+  };
+  const nodes = screen(alice);
+  for (const post of posts) {
+    const row = rowOf(nodes, post)!;
+    // Words on the row itself take the place of everything in it.
+    expect(row['content-desc'] ?? '').toBe('');
+    expect(wordsIn(row).replace(post, '').trim()).toContain('Alice');
+  }
 });

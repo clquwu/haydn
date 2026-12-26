@@ -112,19 +112,16 @@ unsafe extern "system" fn Java_chat_haydn_shared_QuilibriumNative_exchange(
 /// # Safety
 /// See [`delivery`].
 #[no_mangle]
-unsafe extern "system" fn Java_chat_haydn_shared_QuilibriumNative_sync(
+unsafe extern "system" fn Java_chat_haydn_shared_QuilibriumNative_receive(
     mut env: JNIEnv,
     _: JClass,
     handle: jlong,
     groups: JString,
-    proxy: JString,
 ) -> jstring {
     let delivery = unsafe { delivery(handle) };
     run(&mut env, std::ptr::null_mut(), |env| {
         let groups: Option<Vec<String>> = serde_json::from_str(&text(env, &groups)?).map_err(|_| Error::Other("not a list of chats"))?;
-        let proxy = text(env, &proxy)?;
-        delivery.set_proxy((!proxy.is_empty()).then_some(proxy));
-        let synced = runtime().block_on(delivery.sync(groups.as_deref()))?;
+        let synced = runtime().block_on(delivery.receive(groups.as_deref()))?;
         let answer = serde_json::to_string(&synced).map_err(|_| Error::Other("can't be written"))?;
         Ok(env.new_string(answer)?.into_raw())
     })
@@ -140,12 +137,10 @@ unsafe extern "system" fn Java_chat_haydn_shared_QuilibriumNative_send(
     _: JClass,
     handle: jlong,
     group: JString,
-    proxy: JString,
 ) -> jboolean {
     let delivery = unsafe { delivery(handle) };
     run(&mut env, 0, |env| {
-        let (group, proxy) = (text(env, &group)?, text(env, &proxy)?);
-        delivery.set_proxy((!proxy.is_empty()).then_some(proxy));
+        let group = text(env, &group)?;
         runtime().block_on(delivery.send(&group))?;
         Ok(!delivery.is_waiting(&group)? as jboolean)
     })
@@ -180,6 +175,18 @@ unsafe extern "system" fn Java_chat_haydn_shared_QuilibriumNative_handedOver(
 ) {
     let delivery = unsafe { delivery(handle) };
     run(&mut env, (), |env| delivery.handed_over(&text(env, &group)?, &env.convert_byte_array(&request)?))
+}
+
+/// # Safety
+/// See [`delivery`].
+#[no_mangle]
+unsafe extern "system" fn Java_chat_haydn_shared_QuilibriumNative_setProxy(mut env: JNIEnv, _: JClass, handle: jlong, proxy: JString) {
+    let delivery = unsafe { delivery(handle) };
+    run(&mut env, (), |env| {
+        let proxy = text(env, &proxy)?;
+        delivery.set_proxy((!proxy.is_empty()).then_some(proxy));
+        Ok(())
+    })
 }
 
 /// # Safety

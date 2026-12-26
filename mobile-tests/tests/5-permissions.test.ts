@@ -148,3 +148,54 @@ test('a role for channels only gives nothing else', async ({ phones: { alice, bo
   await openChannel(alice, 'general');
   await changeRoles(alice, `Builder ${tag}`);
 });
+
+test('a role can be changed and deleted, a channel shows its topic, and Alice chooses who can post there', async ({ phones: { alice, bob } }) => {
+  test.setTimeout(300_000);
+  const role = `Helper ${tag}`;
+  await openInfo(alice, 'Roles');
+  await tap(alice, `Builder ${tag}`);
+  await fill(alice.screen.getByRole('textfield').first(), role);
+  await alice.screen.keyboard.hide();
+  await tap(alice, 'Save role');
+  await expect(text(alice, 'Role saved.')).toBeVisible();
+  await closeSheet(alice);
+
+  const topic = `About ${tag}. Everything that has no channel of its own goes here, also questions, links and pictures of cats`;
+  await openInfo(alice, 'Channel settings');
+  await tap(alice, '#general');
+  await fill(alice.screen.getByRole('textfield').nth(1), topic);
+  await alice.screen.keyboard.hide();
+  await tap(alice, 'Moderators');
+  await tap(alice, 'Save channel');
+  await expect(text(alice, 'Channel settings saved.')).toBeVisible();
+  await closeSheet(alice);
+  await expect(text(alice, topic)).toBeVisible();
+  await openChannel(bob, 'general');
+  await expect(text(bob, topic)).toBeVisible({ timeout: 60_000 });
+  await expect(text(bob, 'You can’t post in this channel')).toBeVisible();
+  await send(alice, `Only from Alice ${tag}`);
+  await expect(text(bob, `Only from Alice ${tag}`)).toBeVisible();
+
+  // The role lets Bob manage channels, and so post here. Without it he can't.
+  await changeRoles(alice, role);
+  await expect(text(bob, 'You can’t post in this channel')).not.toBeVisible({ timeout: 60_000 });
+  await send(bob, `Bob as a helper ${tag}`);
+  await expect(text(alice, `Bob as a helper ${tag}`)).toBeVisible();
+  await openInfo(alice, 'Roles');
+  await tap(alice, role);
+  await tap(alice, 'Delete role');
+  await tap(alice, 'Delete role', true);
+  await expect(text(alice, 'Role deleted.')).toBeVisible();
+  await closeSheet(alice);
+  await expect(text(bob, 'You can’t post in this channel')).toBeVisible({ timeout: 60_000 });
+
+  await openInfo(alice, 'Channel settings');
+  await tap(alice, '#general');
+  await tap(alice, 'Everyone');
+  await tap(alice, 'Save channel');
+  await expect(text(alice, 'Channel settings saved.')).toBeVisible();
+  await closeSheet(alice);
+  await expect(text(bob, 'You can’t post in this channel')).not.toBeVisible({ timeout: 60_000 });
+  await send(bob, `Everyone again ${tag}`);
+  await expect(text(alice, `Everyone again ${tag}`)).toBeVisible();
+});

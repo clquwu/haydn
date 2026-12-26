@@ -113,6 +113,12 @@ internal class BrowserPolls(private val scope: CoroutineScope) {
 }
 
 /** Called once per sync, before the lock is taken. */
+/** Clears the chats from a browser's screen, if it is open or opens in the next minutes. */
+internal suspend fun sayGoodbye(relay: HttpRelayClient, link: BrowserLink, session: BrowserSession?) {
+    val bye = BrowserUpdate(epoch = session?.epoch.orEmpty(), n = (session?.sent ?: 0L) + 1, type = "bye", now = PlatformCrypto.nowEpochMillis())
+    runCatching { relay.postCompanion("browser", link.tokenHex, BrowserCompanion.sealUpdate(link, bye), link.relayUrl) }
+}
+
 internal suspend fun AndroidHaydnBetaController.readLinkedBrowsers(): Map<String, BrowserMail> {
     if (bundle.browserLinks.isEmpty()) return emptyMap()
     val links = serializedTx {
@@ -240,9 +246,15 @@ private suspend fun AndroidHaydnBetaController.sendForBrowserLocked(deviceId: St
     val chat = bundle.appState.conversations.firstOrNull { it.id == request.chat }
         ?.takeIf { !it.isLocked && !it.groupOnly && !it.isReadOnlyArchive } ?: return false
     fun isSaved() = bundle.appState.conversations.any { it.id == chat.id && it.messages.any { m -> m.eventIdHex == request.id } }
-    val ok = isSaved() || recent && sendTextLocked(chat.id, request.text, request.replyTo, eventId = request.id)
+    suspend fun send() = sendTextLocked(chat.id, request.text, request.replyTo, eventId = request.id)
         .orSaved { runCatching { reloadState(); isSaved() } }
-        .fold({ true }, { if (it is NotDoneException && it.userMessage == HaydnErrorCopy.SAVE_UNKNOWN) return null else false })
+        .fold({ true }, { if (it is NotDoneException && it.userMessage == HaydnErrorCopy.SAVE_UNKNOWN) null else false })
+    var ok = isSaved() || recent && send() ?: return null
+    if (!ok && recent) {
+        // A phone that is just being unlocked can't save anything yet, which says nothing about the message.
+        if (runCatching { commitBundle(bundle) }.isFailure) return null
+        ok = send() ?: return null
+    }
     if (ok) {
         val done = (link.doneRequestIds + request.id).takeLast(200)
         commitBundle(bundle.copy(browserLinks = bundle.browserLinks + (deviceId to link.copy(doneRequestIds = done))))

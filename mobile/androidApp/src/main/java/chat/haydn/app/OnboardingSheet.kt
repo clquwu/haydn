@@ -35,7 +35,9 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Dns
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -123,6 +125,7 @@ fun HaydnOnboardingScreen(
     screenLockMissing: Boolean,
     onSetUpScreenLock: () -> Unit,
     onRetryUnlockStorage: () -> Unit,
+    onStartOver: () -> Unit,
     onRestoreVisibleChanged: (Boolean) -> Unit,
     onImportBackup: ImportBackup,
     onComplete: (
@@ -394,6 +397,7 @@ fun HaydnOnboardingScreen(
                         if (step == SetupStep.Welcome) TextButton({ step = SetupStep.Words }, SetupControl, enabled = !busy) {
                             Text("I already have an account")
                         }
+                        if (step == SetupStep.Welcome && storageLockedOrCorrupted && !screenLockMissing) StartOver(enabled = !busy, onStartOver)
                     }
                 }
             }
@@ -409,6 +413,28 @@ fun HaydnOnboardingScreen(
             Button({ showNetwork = false }, SheetControl) { Text("Done") }
         }
     }
+}
+
+/** For somebody whose key is gone and who has no recovery words. */
+@Composable
+private fun StartOver(enabled: Boolean, confirmed: () -> Unit) {
+    var asking by remember { mutableStateOf(false) }
+    val danger = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)
+    TextButton({ asking = true }, SetupControl, enabled = enabled, colors = danger) { Text("Start over") }
+    if (asking) AlertDialog(
+        onDismissRequest = { asking = false },
+        title = { Text("Start over with a new account?") },
+        text = {
+            Text(
+                "This erases your old account and its chats from this phone. Without your 24 recovery words you can’t get it back. " +
+                    "Your contacts have to add you again.",
+            )
+        },
+        confirmButton = {
+            TextButton({ asking = false; confirmed() }, Modifier.heightIn(min = 48.dp), colors = danger) { Text("Erase and start over") }
+        },
+        dismissButton = { TextButton({ asking = false }, Modifier.heightIn(min = 48.dp)) { Text("Cancel") } },
+    )
 }
 
 private val SetupControl = Modifier.fillMaxWidth().heightIn(min = 56.dp)

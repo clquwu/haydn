@@ -222,6 +222,14 @@ class SpacesIntegrationTest {
         assertFalse(banned.channel("vault")!!.readOnly)
     }
 
+    @Test fun whoCanPostIsReadFromWhatTheHubAsksFor() {
+        assertEquals(PostingRule.EVERYONE, PostingRule.of(2))
+        // Hubs make the announcements channel like this.
+        assertEquals(PostingRule.MODERATORS, PostingRule.of(MANAGE_CHANNELS))
+        assertEquals(PostingRule.ADMINS, PostingRule.of(ADMIN or SEND))
+        assertNull(PostingRule.of(MANAGE_MESSAGES))
+    }
+
     @Test fun channelManagersOnlyGetWhatTheHubLetsThemDo() = runBlocking {
         val vault = manifest.channels[1].copy(minReadPerm = 64, minSendPerm = 64)
         val roles = manifest.copy(roles = manifest.roles + SpaceRoleInfo("planner", "Planner", MANAGE_CHANNELS or 3L))

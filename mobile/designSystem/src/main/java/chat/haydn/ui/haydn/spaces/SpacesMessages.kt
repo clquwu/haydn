@@ -83,9 +83,13 @@ internal fun ColumnScope.ChannelChat(
         controls()
     }
     val unlinkedVault = channel.kind == ChannelKind.Vault && !channel.privacyClaims && !channel.readOnly
-    if (!unlinkedVault || actions.canActivateVaults) {
-        Text(channel.notice.detail, Modifier.fillMaxWidth().background(c.surfaceContainerLow)
-            .padding(horizontal = 14.dp, vertical = 10.dp), style = type.bodySmall, color = c.onSurfaceVariant)
+    val notice = channel.notice.detail.takeIf { !unlinkedVault || actions.canActivateVaults }
+    if (notice != null || channel.topic.isNotBlank()) {
+        Column(Modifier.fillMaxWidth().background(c.surfaceContainerLow)) {
+            if (channel.topic.isNotBlank()) ChannelTopic(channel.topic)
+            if (notice != null) Text(notice, Modifier.padding(horizontal = 14.dp)
+                .padding(top = if (channel.topic.isBlank()) 10.dp else 0.dp, bottom = 10.dp), style = type.bodySmall, color = c.onSurfaceVariant)
+        }
     }
     if (searching) {
         OutlinedTextField(query, actions.search, Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
@@ -196,6 +200,20 @@ internal fun ColumnScope.ChannelChat(
     }
 }
 
+/** One line of it, until somebody taps it to read the rest. */
+@Composable
+private fun ChannelTopic(topic: String) {
+    var open by remember(topic) { mutableStateOf(false) }
+    var cut by remember(topic) { mutableStateOf(false) }
+    val tap = if (cut || open) Modifier.clickable(onClickLabel = if (open) "Show less" else "Show the whole topic") { open = !open }
+        .heightIn(min = 48.dp) else Modifier
+    Box(Modifier.fillMaxWidth().then(tap), contentAlignment = Alignment.CenterStart) {
+        Text(topic, Modifier.padding(start = 14.dp, end = 14.dp, top = 10.dp, bottom = 4.dp), style = MaterialTheme.typography.bodyMedium,
+            maxLines = if (open) Int.MAX_VALUE else 1, overflow = TextOverflow.Ellipsis,
+            onTextLayout = { if (!open) cut = it.hasVisualOverflow })
+    }
+}
+
 /** Whether the reader was at the bottom, where [followed] was the newest message. It can be gone, and then nothing has moved. */
 internal fun followsNewest(messages: List<SpaceMessage>, followed: String, firstVisible: Int): Boolean {
     val at = messages.indexOfFirst { it.id == followed }
@@ -232,12 +250,13 @@ private fun MessageRow(
     SwipeReplyRow(message.id, reply, left = true) {
         available?.messageBar?.takeIf { it.messageId == message.id }?.let { MessageBar(it, fromMe = false) }
         Row(Modifier.fillMaxWidth().then(interaction).padding(top = if (grouped) 4.dp else 16.dp)
-            .semantics(mergeDescendants = true) { if (grouped) contentDescription = message.author },
+            .semantics(mergeDescendants = true) {},
             horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             if (!largeText) {
-                if (grouped) Spacer(Modifier.width(40.dp)) else MemberAvatar(message.author)
+                if (grouped) SpokenAuthor(message, Modifier.width(40.dp)) else MemberAvatar(message.author)
             }
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                if (grouped && largeText) SpokenAuthor(message, Modifier.width(1.dp))
                 if (!grouped) FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp),
                     itemVerticalAlignment = Alignment.CenterVertically) {
                     Text(message.author, style = type.titleMedium, fontWeight = FontWeight.Bold)
@@ -255,3 +274,8 @@ private fun MessageRow(
         }
     }
 }
+
+/** A screen reader still says who wrote it. On the whole row, this would take the place of the message. */
+@Composable
+private fun SpokenAuthor(message: SpaceMessage, modifier: Modifier) =
+    Spacer(modifier.height(1.dp).semantics { contentDescription = message.author })

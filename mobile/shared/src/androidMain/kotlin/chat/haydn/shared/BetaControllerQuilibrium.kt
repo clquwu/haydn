@@ -36,7 +36,7 @@ internal class QuilibriumMemory {
 private fun AndroidHaydnBetaController.knownNodes(): List<KnownNode> {
     if (!testBuild) return emptyList()
     val lines = runCatching { File(appContext.filesDir, "quilibrium-nodes").readLines() }.getOrDefault(emptyList())
-    return lines.map { it.trim().split(' ') }.filter { it.size >= 2 }.map { KnownNode(QuilibriumNode(it[0], it[1]), it.getOrElse(2) { "" }) }
+    return lines.map { it.trim().split(Regex("\\s+")) }.filter { it.size in 2..3 }.map { KnownNode(QuilibriumNode(it[0], it[1]), it.getOrElse(2) { "" }) }
 }
 
 internal fun AndroidHaydnBetaController.quilibriumNodes(): List<QuilibriumNode> = knownNodes().map { it.node }
@@ -132,9 +132,9 @@ internal fun AndroidHaydnBetaController.quilibriumHasNews(group: String, news: N
     return news.chats[channel]?.let { changeMemory.watch.hasNews(channel, it) } == true
 }
 
-/** Reads and sends for the chats that are due. Not in a turn of the account, so nothing waits for the nodes. */
+/** Reads for the chats that are due, and sends what waits. Reading isn't in a turn of the account, so nothing waits for the nodes. */
 internal suspend fun AndroidHaydnBetaController.syncQuilibrium(news: News?) {
-    class Due(val chats: List<String>, val all: Boolean, val proxy: String, val cleanUp: Boolean)
+    class Due(val chats: List<String>, val cleanUp: Boolean)
 
     val due = serializedTx {
         val app = bundle.appState
@@ -160,12 +160,12 @@ internal suspend fun AndroidHaydnBetaController.syncQuilibrium(news: News?) {
         if (all) memory.readAllAtMs = now
         val chats = reading.filter { !isConversationFenced(it) && (all || it == foregroundThreadConversationId || (news != null && quilibriumHasNews(it, news))) }
             .filter { usesSavedRoute(bundle.conversationMeta.getValue(it)) }
-        Due(chats, all, app.socks5ProxyAddress, cleanUp).takeIf { chats.isNotEmpty() }
+        Due(chats, cleanUp).takeIf { chats.isNotEmpty() }
     } ?: return
     val round = try {
         withContext(Dispatchers.IO) {
             if (due.cleanUp) quilibrium.cleanUp()
-            quilibrium.sync(due.chats, due.proxy)
+            quilibrium.receive(due.chats)
         }
     } catch (e: IOException) {
         if (testBuild) android.util.Log.w("HaydnQuilibrium", "nothing was read: ${e.message}")
@@ -173,23 +173,27 @@ internal suspend fun AndroidHaydnBetaController.syncQuilibrium(news: News?) {
     }
     serializedTx {
         quilibriumMemory.news += round.news
-        if (testBuild && round != QuilibriumRound()) android.util.Log.i("HaydnQuilibrium", "new in ${round.news.size}, unread ${round.unread.size}, refused ${round.refused.size}")
+        if (testBuild && round != QuilibriumRound()) android.util.Log.i("HaydnQuilibrium", "new in ${round.news.size}, unread ${round.unread.size}, to send ${round.toSend.size}")
         for (group in due.chats) {
             val channel = wakeChannel(group, bundle.appState.meAccountIdHex)
             news?.chats?.get(channel)?.let { changeMemory.watch.looked(channel, it, finished = group !in round.unread) }
         }
     }
-    for (group in round.refused) serializedTx { bundle.conversationMeta[group]?.let { runCatching { sendOverQuilibrium(it) } } }
+    // It may have been written long ago, so a device that was removed since must not get it.
+    for (group in round.toSend) serializedTx {
+        val meta = bundle.conversationMeta[group] ?: return@serializedTx
+        if (isConversationFenced(group) || !areAccountsChecked(meta) || isConversationFenced(group)) return@serializedTx
+        runCatching { sendOverQuilibrium(bundle.conversationMeta[group] ?: meta) }
+    }
 }
 
 /** Brings what the endpoint of [meta] just sent to the nodes, or to the chat's servers if no node takes it. */
 internal suspend fun AndroidHaydnBetaController.sendOverQuilibrium(meta: ConversationCryptoMeta): Boolean {
     if (!usesSavedRoute(meta)) return false
     val relay = relayClient()
-    val proxy = bundle.appState.socks5ProxyAddress
     return withContext(Dispatchers.IO) {
         var byServer = 0
-        quilibrium.send(meta.groupIdHex, proxy) { request ->
+        quilibrium.send(meta.groupIdHex) { request ->
             if (isConversationFenced(meta.groupIdHex)) throw IOException("This chat is paused")
             relay.exchangeDeliveryBlocking(request, meta.originOperatorUrl.ifEmpty { null }, meta.secondOperatorUrl.ifEmpty { null })
             byServer++

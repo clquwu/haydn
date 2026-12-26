@@ -829,13 +829,18 @@ internal suspend fun AndroidHaydnBetaController.updateSpaceChannelNow(
     name: String?,
     topic: String?,
     slowModeSecs: Int?,
-): SpaceManifestInfo = changeSettings(spaceId) { (_, hubs, me) -> updateChannel(hubs, me, spaceId, channelId, name, topic, slowModeSecs) }
+    minSendPerm: Long?,
+): SpaceManifestInfo =
+    changeSettings(spaceId) { (_, hubs, me) -> updateChannel(hubs, me, spaceId, channelId, name, topic, slowModeSecs, minSendPerm) }
 
 internal suspend fun AndroidHaydnBetaController.deleteSpaceChannelNow(spaceId: String, channelId: String): SpaceManifestInfo =
     changeSettings(spaceId) { (_, hubs, me) -> deleteChannel(hubs, me, spaceId, channelId) }
 
 internal suspend fun AndroidHaydnBetaController.upsertSpaceRoleNow(spaceId: String, role: SpaceRoleInfo): SpaceManifestInfo =
     changeSettings(spaceId) { (_, hubs, me) -> upsertRole(hubs, me, spaceId, role) }
+
+internal suspend fun AndroidHaydnBetaController.deleteSpaceRoleNow(spaceId: String, roleId: String): SpaceManifestInfo =
+    changeSettings(spaceId) { (_, hubs, me) -> deleteRole(hubs, me, spaceId, roleId) }
 
 internal suspend fun AndroidHaydnBetaController.assignSpaceMemberRolesNow(spaceId: String, targetAccountIdHex: String, roleIds: List<String>): SpaceManifestInfo =
     changeSettings(spaceId) { (_, hubs, me) -> assignMemberRoles(hubs, me, spaceId, targetAccountIdHex, roleIds) }

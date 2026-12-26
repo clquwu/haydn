@@ -19,6 +19,8 @@ const NETWORK_CHANGED: &str = "the phone's network changed";
 const OVERLAP: u64 = 5 * 60 * 1000;
 /// Or far behind. So the whole last day is read again too, but only this often.
 const DAY_AGAIN: Duration = Duration::from_secs(60 * 60);
+/// And once a day everything that a node still has, for a clock that is days behind.
+const EVERYTHING: u64 = 7 * DAY;
 /// Nodes that a chat left are only read this often. Many of them will be gone.
 const LEFT_AGAIN: Duration = Duration::from_secs(10 * 60);
 /// Requests to one node at the same time.
@@ -31,6 +33,8 @@ pub struct Synced {
     pub news: BTreeSet<String>,
     /// Chats that no node could be read for.
     pub unread: BTreeSet<String>,
+    /// Chats with something for [`Delivery::send`].
+    pub to_send: BTreeSet<String>,
     /// Chats with something that no node took, see [`Delivery::for_server`].
     pub refused: BTreeSet<String>,
     /// Chats with something that fewer nodes have than wanted. The next round tries again.
@@ -53,19 +57,23 @@ struct Work {
 }
 
 impl Delivery {
-    /// Reads and sends for these chats, or for all.
-    pub async fn sync(self: &Arc<Self>, only: Option<&[String]>) -> Result<Synced> {
+    /// Reads for these chats, or for all. Sends nothing, because a device may have been removed since it was written.
+    pub async fn receive(self: &Arc<Self>, only: Option<&[String]>) -> Result<Synced> {
         let work = self.work(only)?;
         let mut synced = Synced::default();
         {
             let _alone = self.reading.lock().await;
             self.read(&work, &mut synced).await?;
         }
-        self.write(&work, &mut synced).await?;
+        for work in &work {
+            if self.has_to_send(work)? {
+                synced.to_send.insert(work.chat.group.clone());
+            }
+        }
         Ok(self.with_away(synced))
     }
 
-    /// Only sends, for one chat.
+    /// Sends for one chat. The caller has checked who can read it.
     pub async fn send(self: &Arc<Self>, group: &str) -> Result<Synced> {
         let mut synced = Synced::default();
         self.write(&self.work(Some(&[group.to_string()]))?, &mut synced).await?;
@@ -147,7 +155,10 @@ impl Delivery {
     async fn read_node(&self, work: &Work, node: &NodeName, place: u64) -> Result<Found> {
         let spot = (work.group, node.clone());
         let whole_day = self.day_again.lock().unwrap().get(&spot).is_none_or(|at| *at <= Instant::now());
-        let from = place.min(self.now()).saturating_sub(if whole_day { DAY } else { OVERLAP });
+        let began = self.now();
+        let everything = self.inner().is_time_for_everything(work.group, &node.key(), began)?;
+        let again = if everything { EVERYTHING } else if whole_day { DAY } else { OVERLAP };
+        let from = place.min(began).saturating_sub(again);
         let found = Mutex::new((Found::default(), place.min(self.now()), None));
         let take_in = |page: Vec<InboxMessage>| {
             let mut found = found.lock().unwrap();
@@ -174,6 +185,9 @@ impl Delivery {
         found.answered = answer.is_ok();
         if found.answered && whole_day {
             self.day_again.lock().unwrap().insert(spot, Instant::now() + DAY_AGAIN);
+        }
+        if found.answered && everything {
+            self.inner().read_everything(work.group, &node.key(), began)?;
         }
         // Otherwise it is all read again, which does no harm.
         if found.answered && next != place {
@@ -202,11 +216,27 @@ impl Delivery {
         Ok(())
     }
 
+    fn has_to_send(&self, work: &Work) -> Result<bool> {
+        let now = self.now();
+        let mut inner = self.inner();
+        inner.send_old_again(work.group, now)?;
+        if inner.outgoing(work.group)?.iter().any(|item| {
+            // Another copy can wait until a node for it is back.
+            item.nodes.is_empty()
+                || item.nodes.len() < work.chat.copies
+                    && work.chat.nodes.iter().any(|node| !item.nodes.contains_key(&node.key()) && !self.is_away(node))
+        }) {
+            return Ok(true);
+        }
+        let (to_confirm, since) = inner.to_confirm(work.group)?;
+        Ok(is_time_to_confirm(&to_confirm, since, now))
+    }
+
     /// Returns everything that isn't confirmed yet.
     async fn write_chat(&self, work: &Work) -> Result<Vec<Item>> {
         let (mut to_confirm, since) = self.inner().to_confirm(work.group)?;
         let now = self.now();
-        let mut confirm = to_confirm.len() >= CONFIRM_FROM || since.is_some_and(|since| since + CONFIRM_AFTER <= now);
+        let mut confirm = is_time_to_confirm(&to_confirm, since, now);
         for node in &work.chat.nodes {
             let missing: Vec<(ItemId, u8, Vec<u8>)> = {
                 let items = self.inner().outgoing(work.group)?;
@@ -254,8 +284,9 @@ impl Delivery {
         let known = self.connections.lock().unwrap().get(node).cloned();
         if let Some(known) = known {
             let answer = tokio::select! {
-                answer = what(known.clone()) => answer,
+                biased;
                 _ = network.changed() => Err(NodeError::Away(NETWORK_CHANGED.to_string())),
+                answer = what(known.clone()) => answer,
             };
             match answer {
                 Err(NodeError::Away(_)) => self.forget_connection(node, &known),
@@ -263,17 +294,20 @@ impl Delivery {
             };
         }
         network.borrow_and_update();
+        // The network first in each of these, so that nothing goes out without a proxy that was just set.
         let open = tokio::select! {
-            open = self.connect(node) => open?,
+            biased;
             // Says nothing about the node.
             _ = network.changed() => return Err(NodeError::Away(NETWORK_CHANGED.to_string())),
+            open = self.connect(node) => open?,
         };
         let answer = tokio::select! {
-            answer = what(open.clone()) => answer,
+            biased;
             _ = network.changed() => {
                 self.forget_connection(node, &open);
                 return Err(NodeError::Away(NETWORK_CHANGED.to_string()));
             }
+            answer = what(open.clone()) => answer,
         };
         // Unless somebody has a newer connection by now.
         if matches!(answer, Err(NodeError::Away(_))) && self.forget_connection(node, &open) {
@@ -340,4 +374,8 @@ impl Delivery {
         self.away_until.lock().unwrap().clear();
         self.network.send_modify(|count| *count += 1);
     }
+}
+
+fn is_time_to_confirm(items: &[ItemId], since: Option<u64>, now: u64) -> bool {
+    items.len() >= CONFIRM_FROM || since.is_some_and(|since| since + CONFIRM_AFTER <= now)
 }

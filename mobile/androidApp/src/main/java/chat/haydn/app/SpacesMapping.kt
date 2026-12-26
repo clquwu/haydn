@@ -88,7 +88,7 @@ internal fun BetaSpace.toSpace(
             val vault = if (kind == ChannelKind.Vault) vaultConversation(ch.channelId, conversations) else null
             val participants = voiceParticipantsByChannel[ch.channelId]
             SpaceChannel(
-                name = ch.name, id = ch.channelId, kind = kind, unread = unread(ch, conversations),
+                name = ch.name, topic = ch.topic, id = ch.channelId, kind = kind, unread = unread(ch, conversations),
                 listeners = when {
                     kind != ChannelKind.Stage -> emptyList()
                     participants != null -> {
@@ -119,7 +119,7 @@ internal fun SpaceMessageInfo.toMessage(manifest: SpaceManifestInfo, byId: Map<S
         .maxByOrNull { it.position }
     val tag = when {
         authorAccountHex == manifest.founderAccountHex -> "Owner"
-        role?.roleId == "moderator" -> "Mod"
+        role?.roleId == "moderator" && role.name == "Moderator" -> "Mod"
         role != null -> role.name
         authorAccountHex in manifest.adminAccounts -> "Admin"
         else -> null

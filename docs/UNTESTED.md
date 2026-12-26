@@ -25,6 +25,7 @@ Already covered on two phones: setup, invites, text, reply, reaction, offline se
 - [x] Ask somebody on another server by username (`@name@server`)
 - [x] Change a username, and pick one that is taken
 - [x] Remove a username
+- [x] An account that can't be opened any more, without the recovery words: **Start over**
 - [x] GIFs: search, favorites and sending
 - [x] GIFs from the phone
 - [ ] GIFs from the keyboard (S for media)
@@ -146,6 +147,7 @@ Already covered on two phones: setup, invites, text, reply, reaction, offline se
 - [x] Roles, kick, ban, unban, leave, new invite code
 - [x] What a member without a role, a moderator and somebody with only “Manage channels”, “Moderate members” or “Manage messages” can and can’t do, and that permissions that are taken away are gone at once, also in an open sheet
 - [x] Three people: a moderator deletes a post, kicks, bans and moves somebody off the stage, but can do nothing to the owner or with roles
+- [x] Changing and deleting a role, a channel's topic above its posts, and who may post in a channel
 - [x] Older posts, and transferring a Space to another owner
 - [x] Transferring a Space with two hubs (S)
 - [x] Stage channels: moved on and off the stage by a moderator

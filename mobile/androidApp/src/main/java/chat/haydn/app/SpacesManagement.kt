@@ -2,6 +2,7 @@ package chat.haydn.app
 
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.text.input.TextFieldState
+import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
@@ -11,6 +12,7 @@ import androidx.compose.ui.unit.dp
 import chat.haydn.shared.*
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
+import java.util.UUID
 
 @Composable
 internal fun SpaceManagement(
@@ -28,7 +30,7 @@ internal fun SpaceManagement(
         manifest.roles.sortedByDescending { it.position }.joinToString(" · ") { it.name }) {
         if (access.roles) {
             SheetHint("Assign roles under Members.")
-            CreateRole(space, access, controller, action)
+            Roles(space, access, controller, action)
         } else manifest.roles.forEach { Text(it.name) }
     }
     ExpandableRow("Members", Icons.Rounded.Group, "${manifest.memberCount} in this Space") {
@@ -149,10 +151,11 @@ private fun ChannelSettings(space: BetaSpace, initial: String?, access: SpaceAcc
         return
     }
     val cid = channel.channelId
-    key(cid, channel.name, channel.topic, channel.slowModeSecs) {
-        val name = remember { TextFieldState(channel.name) }
-        val topic = remember { TextFieldState(channel.topic) }
-        var slow by remember { mutableIntStateOf(channel.slowModeSecs) }
+    key(cid) {
+        val name = rememberTextDraft(channel.name)
+        val topic = rememberTextDraft(channel.topic)
+        var slow by rememberDraft(channel.slowModeSecs)
+        var send by rememberDraft(channel.minSendPerm or SEND)
         val title = name.text.toString().trim()
         val detail = topic.text.toString().trim()
         if (channel.needsUpdate) SheetHint(NEWER_CHANNEL) else {
@@ -160,6 +163,15 @@ private fun ChannelSettings(space: BetaSpace, initial: String?, access: SpaceAcc
             LimitedField(topic, "Topic", MAX_TOPIC, enabled = !action.busy)
         }
         if (channel.hostedText) {
+            Text("Who can post", style = MaterialTheme.typography.titleSmall)
+            SheetHint("Moderators are those whose role can manage channels. Everyone in the Space can still read and react.")
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                // Nobody shuts themselves out by mistake.
+                PostingRule.entries.filter { access.has(it.needs) }.forEach { rule ->
+                    FilterChip(PostingRule.of(send) == rule, { send = rule.needs }, { Text(rule.label) },
+                        Modifier.sizeIn(48.dp, 48.dp), enabled = !action.busy)
+                }
+            }
             Text("Slow mode", style = MaterialTheme.typography.titleSmall)
             SheetHint("How long members wait between messages. Set 0s to turn it off.")
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -169,10 +181,11 @@ private fun ChannelSettings(space: BetaSpace, initial: String?, access: SpaceAcc
                 }
             }
         }
-        val changed = title != channel.name || detail != channel.topic || slow != channel.slowModeSecs
+        val changed = title != channel.name || detail != channel.topic || slow != channel.slowModeSecs ||
+            send != channel.minSendPerm or SEND
         if (!channel.needsUpdate) Button({
             action.run("Saving…", "Could not update the channel.") {
-                controller.updateSpaceChannel(space.id, cid, title, detail, slow).getOrThrow()
+                controller.updateSpaceChannel(space.id, cid, title, detail, slow, send.takeIf { it != channel.minSendPerm or SEND }).getOrThrow()
                 "Channel settings saved."
             }
         }, SheetControl, enabled = changed && !action.busy && title.isShortName &&
@@ -193,30 +206,103 @@ private fun ChannelSettings(space: BetaSpace, initial: String?, access: SpaceAcc
     }
 }
 
+/** What somebody is changing. It follows what is [saved], for example by another admin, until they change it themselves. */
 @Composable
-private fun CreateRole(space: BetaSpace, access: SpaceAccess, controller: HaydnBetaController, action: EditorAction) {
-    val name = remember { TextFieldState() }
-    val title = name.text.toString().trim()
-    val id = title.lowercase().replace(Regex("\\s+"), "-")
-    val valid = id.matches(Regex("[a-z0-9_-]+")) && title.isShortName && space.manifest.roles.none { it.roleId == id }
-    var permissions by remember { mutableLongStateOf(0L) }
-    SheetTextField(name, "New role name", enabled = !action.busy, singleLine = true,
-        supportingText = { Text("Choose a unique name of up to 48 letters, numbers, spaces, hyphens or underscores.") })
-    val basics = access.only(DEFAULT_MEMBER_PERMS)
-    SheetHint(if (basics == DEFAULT_MEMBER_PERMS) "This role can read and post messages. Choose any extra permissions."
-        else "You can only give this role what you can do yourself.")
+private fun <T> rememberDraft(saved: T): MutableState<T> {
+    val draft = remember { mutableStateOf(saved) }
+    FollowSaved(saved, { draft.value }) { draft.value = it }
+    return draft
+}
+
+@Composable
+private fun rememberTextDraft(saved: String): TextFieldState {
+    val draft = remember { TextFieldState(saved) }
+    FollowSaved(saved, { draft.text.toString() }, draft::setTextAndPlaceCursorAtEnd)
+    return draft
+}
+
+@Composable
+private fun <T> FollowSaved(saved: T, draft: () -> T, set: (T) -> Unit) {
+    var before by remember { mutableStateOf(saved) }
+    LaunchedEffect(saved) {
+        if (draft() == before) set(saved)
+        before = saved
+    }
+}
+
+/** What a hub asks for before somebody may post in a channel. */
+internal enum class PostingRule(val label: String, val needs: Long) {
+    EVERYONE("Everyone", SEND), MODERATORS("Moderators", SEND or MANAGE_CHANNELS), ADMINS("Admins", SEND or ADMIN);
+
+    companion object {
+        /** Null for a rule that this version doesn't know. */
+        fun of(minSendPerm: Long) = entries.find { it.needs == minSendPerm or SEND }
+    }
+}
+
+/** The ones to choose from for a role. It keeps any other that it has. */
+private val rolePermissions = listOf(MANAGE_MESSAGES to "Manage messages", BAN_MEMBERS to "Moderate members", MANAGE_CHANNELS to "Manage channels")
+
+@Composable
+private fun Roles(space: BetaSpace, access: SpaceAccess, controller: HaydnBetaController, action: EditorAction) {
+    val roles = space.manifest.roles.filter { it.roleId != "owner" }.sortedByDescending { it.position }
+    var selected by remember { mutableStateOf<String?>(null) }
+    val role = roles.find { it.roleId == selected }
     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        for ((bit, label) in listOf(MANAGE_MESSAGES to "Manage messages", BAN_MEMBERS to "Moderate members",
-            MANAGE_CHANNELS to "Manage channels")) {
+        FilterChip(role == null, { selected = null }, { Text("New role") }, Modifier.sizeIn(48.dp, 48.dp), enabled = !action.busy)
+        roles.forEach { option ->
+            FilterChip(role == option, { selected = option.roleId }, { Text(option.name) }, Modifier.sizeIn(48.dp, 48.dp), enabled = !action.busy)
+        }
+    }
+    if (role != null && !access.canGive(role)) SheetHint("You can only change roles that can do no more than you.")
+    else key(role?.roleId) { RoleEditor(space, role, access, controller, action, created = { selected = it }) }
+}
+
+@Composable
+private fun RoleEditor(
+    space: BetaSpace, role: SpaceRoleInfo?, access: SpaceAccess, controller: HaydnBetaController, action: EditorAction, created: (String) -> Unit,
+) {
+    val name = rememberTextDraft(role?.name.orEmpty())
+    val title = name.text.toString().trim()
+    // Not made from the name: whoever had a deleted role must not get a new one that is called the same.
+    val id = remember { role?.roleId ?: UUID.randomUUID().toString() }
+    val taken = space.manifest.roles.any { it.roleId != id && it.name.equals(title, ignoreCase = true) }
+    val basics = access.only(DEFAULT_MEMBER_PERMS)
+    var permissions by rememberDraft(role?.permissions ?: basics)
+    SheetTextField(name, if (role == null) "New role name" else "Role name", enabled = !action.busy, singleLine = true, isError = taken,
+        supportingText = { Text(if (taken) "Another role has this name." else "Up to 48 characters.") })
+    SheetHint(when {
+        role?.roleId == "member" -> "Everyone who joins gets this role."
+        role != null -> "Changes count for everyone who has this role."
+        basics == DEFAULT_MEMBER_PERMS -> "This role can read and post messages. Choose any extra permissions."
+        else -> "You can only give this role what you can do yourself."
+    })
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        for ((bit, label) in rolePermissions) {
             // Nobody can give away what they don't have.
             if (access.has(bit)) FilterChip(permissions and bit != 0L, { permissions = permissions xor bit }, { Text(label) },
                 Modifier.sizeIn(48.dp, 48.dp), enabled = !action.busy)
         }
     }
+    val changed = role == null || title != role.name || permissions != role.permissions
     Button({
-        action.run("Creating…", "Could not create the role.") {
-            controller.upsertSpaceRole(space.id, SpaceRoleInfo(id, title, basics or permissions, position = 20)).getOrThrow()
+        val saved = SpaceRoleInfo(id, title, permissions, role?.position ?: 20)
+        if (role == null) action.run("Creating…", "Could not create the role.") {
+            controller.upsertSpaceRole(space.id, saved).getOrThrow()
+            // Otherwise the next new one would replace it.
+            created(id)
             "Role created. Open Members to assign it."
+        } else action.run("Saving…", "Could not save the role.") {
+            controller.upsertSpaceRole(space.id, saved).getOrThrow()
+            "Role saved."
         }
-    }, SheetControl, enabled = valid && !action.busy) { Text("Create role") }
+    }, SheetControl, enabled = changed && !taken && title.isShortName && !action.busy) { Text(if (role == null) "Create role" else "Save role") }
+    if (role != null && role.roleId != "member") {
+        ConfirmSpaceAction("Delete role", "Everyone who has ${role.name} loses it and what it allows.", action) {
+            action.run("Deleting…", "Could not delete the role.") {
+                controller.deleteSpaceRole(space.id, id).getOrThrow()
+                "Role deleted."
+            }
+        }
+    }
 }

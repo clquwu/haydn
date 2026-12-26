@@ -97,6 +97,15 @@ internal suspend fun AndroidHaydnBetaController.deleteAccountNow(agreed: Set<Str
     }
 }
 
+/** The servers can't be told: without its keys, nobody can prove whose account it was. */
+internal suspend fun AndroidHaydnBetaController.startOverNow() = syncMutex.withLock {
+    serializedTx {
+        check(state.value.storageInitState == StorageInitState.LOCKED_OR_CORRUPTED) { "This account can be opened" }
+        eraseEverythingLocked()
+    }
+    initialize()
+}
+
 /** A server may have deleted the account although its answer got lost. Then there is no way back. */
 internal suspend fun AndroidHaydnBetaController.keepAccountNow() = syncMutex.withLock {
     val (hubs, relays) = serializedTx { bundle.hubsOfAccount() to bundle.relaysOfAccount() }
@@ -234,6 +243,12 @@ internal suspend fun AndroidHaydnBetaController.eraseThisPhoneNow() {
     if (state.value.accountDeletion == null) throw IOException("Nothing to erase")
     runCatching { leaveSpaceVoice() }
     runCatching { endActiveCall() }
+    // They can't find out by themselves, because the servers don't have the account any more.
+    val (relay, browsers) = serializedTx {
+        browserSessions.values.forEach { it.stop() }
+        relayClient() to bundle.browserLinks.map { (id, link) -> link to browserSessions[id] }
+    }
+    for ((link, session) in browsers) sayGoodbye(relay, link, session)
     serializedTx {
         // From here on the next start goes on with it. After a try that failed, there may be nothing left to save it in.
         if (!erasure.unfinished) commitBundle(bundle.copy(appState = bundle.appState.copy(accountDeletion = bundle.appState.accountDeletion?.copy(erasing = true))))

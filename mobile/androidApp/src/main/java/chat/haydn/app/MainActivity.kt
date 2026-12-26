@@ -1443,6 +1443,18 @@ private fun HaydnBetaApp(
                     controller.initialize()
                 }
             },
+            onStartOver = {
+                scope.launch {
+                    if (onboardingBusy) return@launch
+                    onboardingBusy = true
+                    onboardingError = null
+                    try {
+                        controller.startOver().onFailure { onboardingError = "Couldn’t erase everything. Close Haydn, open it and try again." }
+                    } finally {
+                        onboardingBusy = false
+                    }
+                }
+            },
             onRestoreVisibleChanged = onSetSecureScreen,
             onImportBackup = { uri, passphrase ->
                 val generation = session.generation
