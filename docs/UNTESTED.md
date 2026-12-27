@@ -219,7 +219,8 @@ On three private nodes on one Mac, with the real node software.
 - [ ] Battery and data of a phone that uses it all day
 - [x] Around midnight, when each chat gets another inbox, and after days asleep (U). At most 120 messages an hour to a node, the rest over the servers (U)
 - [x] Reactions, and that a message was read, reach a chat that is open on the other phone. No server announces those
-- [ ] Nodes from the signed list of servers, in a released app (U for the list)
+- [x] Nodes from a signed list, in a test app made with the release script (27 December 2026)
+- [ ] The same in a released app, with the list that three people signed
 - [x] The public network, a small test: two phones with throwaway accounts, straight to three public nodes, with the owner's approval (27 December 2026). Texts both ways, a phone that was away, and back to the servers
 - [ ] The public network for days, with many chats and with nodes that come and go. It needs the owner's approval first
 
