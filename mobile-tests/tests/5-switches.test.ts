@@ -52,14 +52,14 @@ test('a call connects with and without the hidden address, and says which', asyn
     await alice.screen.getByLabel('End call').tap();
     await wait(3);
   };
-  await call('Call server required');
+  await call('Direct connections allowed');
   for (const phone of [alice, bob]) await flip(phone, 'Hide my IP address from contacts');
   try {
-    await call('Direct connections allowed');
+    await call('Call server required');
   } finally {
     for (const phone of [alice, bob]) await flip(phone, 'Hide my IP address from contacts');
   }
-  await call('Call server required');
+  await call('Direct connections allowed');
 });
 
 test('during a call, the other person’s name is on the lock screen only when that is turned on', async ({ phones: { alice, bob } }) => {

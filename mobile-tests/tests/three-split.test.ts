@@ -24,6 +24,10 @@ async function backUp(phone: Phone) {
   await openTab(phone, 'You');
   const button = text(phone, 'Back up messages now');
   for (let i = 0; i < 6 && !(await button.isVisible()); i++) await phone.screen.swipe('up');
+  // A tap while the page still scrolls only stops it, and one at the very edge lands on Android's own bar.
+  await wait(1);
+  if (((await button.boundingBox())?.y ?? 0) > 2_000) await phone.screen.swipe('up');
+  await wait(1);
   await button.tap();
   await enterPin(phone, () => text(phone, /^Backed up \d+ new message|^Message backup is up to date/).isVisible());
 }

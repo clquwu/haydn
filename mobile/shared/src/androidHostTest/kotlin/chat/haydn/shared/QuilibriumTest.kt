@@ -48,6 +48,20 @@ class QuilibriumTest {
     }
 
     @Test
+    fun onceAChatStopsTheServerHearsWhoMayWriteAndTheNodesAreOnlyRead() {
+        val (owner, joiner) = Phone(isOwner = true, wants = true) to Phone(isOwner = false, wants = true)
+        val phones = listOf(owner, joiner).onEach { it.now = System.currentTimeMillis() }
+        fun toNodes(phone: Phone) = (0..3).filter { kind ->
+            ConversationCryptoMeta("c", phone.isOwner, "", "", "bb", quilibrium = phone.use).usesQuilibriumFor(ByteArray(8).also { it[4] = kind.toByte() })
+        }
+        settle(owner, joiner)
+        for (phone in phones) assertEquals(listOf(0, 1, 2, 3), toNodes(phone))
+        joiner.wants = false
+        settle(owner, joiner)
+        for (phone in phones) assertEquals(listOf(2, 3), toNodes(phone), "registrations and messages go to the server")
+    }
+
+    @Test
     fun nobodySendsBeforeTheOtherReads() {
         for (ownerFirst in listOf(true, false)) {
             val (owner, joiner) = Phone(isOwner = true, wants = true) to Phone(isOwner = false, wants = true)

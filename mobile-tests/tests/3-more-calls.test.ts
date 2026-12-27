@@ -96,7 +96,7 @@ test('a call stops a recording, which waits to be sent', async ({ phones: { alic
   await expect(text(bob, `Before a call ${tag}`)).toBeVisible();
   await alice.screen.keyboard.hide();
   await alice.screen.getByLabel('Record a voice note').tap();
-  await expect(text(alice, /^Recording · [3-9]s/)).toBeVisible();
+  await expect(text(alice, /^Recording · ([3-9]|\d\d)s/)).toBeVisible();
   await bob.screen.getByLabel('Audio call').tap();
   await alice.screen.getByLabel('Answer with audio').tap();
   for (const phone of [alice, bob]) await expect(text(phone, timer)).toBeVisible();
@@ -120,7 +120,7 @@ test('a recording goes on while the phone is turned', async ({ phones: { alice, 
   await alice.screen.getByLabel('Record a voice note').tap();
   adb(alice, 'shell', 'settings put system accelerometer_rotation 0; settings put system user_rotation 1');
   try {
-    await expect(text(alice, /^Recording · [4-9]s/)).toBeVisible();
+    await expect(text(alice, /^Recording · ([4-9]|\d\d)s/)).toBeVisible();
   } finally {
     adb(alice, 'shell', 'settings put system user_rotation 0');
   }

@@ -27,6 +27,8 @@ internal class QuilibriumMemory {
     /** Chats that may have something on this phone. */
     var reading = emptySet<String>()
     var networkReturns = 0
+    /** Chats that just stopped. The next round brings what waits on the nodes to the servers, and doesn't wait for news. */
+    val stopped = mutableSetOf<String>()
     val routeRetryAtMs = mutableMapOf<String, Long>()
     /** By chat, the revision of its saved route that the delivery store has too. */
     val routes = mutableMapOf<String, Long>()
@@ -84,6 +86,8 @@ internal suspend fun AndroidHaydnBetaController.settleQuilibrium(group: String) 
             it.copy(conversationMeta = it.conversationMeta + (group to told))
         }
         quilibriumMemory.routeRetryAtMs.remove(group)
+        if (!word.on) quilibriumMemory.stopped += group
+        if (testBuild) android.util.Log.i("HaydnQuilibrium", if (word.on) "told: on" else "told: off")
     } catch (e: CancellationException) {
         throw e
     } catch (e: Exception) {
@@ -120,6 +124,13 @@ private suspend fun AndroidHaydnBetaController.newRoute(meta: ConversationCrypto
 internal fun ConversationCryptoMeta.withQuilibriumFrom(event: EventKind.ChatServers, nowMs: Long): ConversationCryptoMeta =
     event.quilibrium?.let { copy(quilibrium = quilibrium.afterHearing(it, isOwner, nowMs)) } ?: this
 
+/** After what was said in [now] is saved. */
+internal fun AndroidHaydnBetaController.noteQuilibriumWord(before: ConversationCryptoMeta, now: ConversationCryptoMeta) {
+    if (before.quilibrium.otherSaid == now.quilibrium.otherSaid) return
+    if (!now.quilibrium.otherSaid) quilibriumMemory.stopped += now.groupIdHex
+    if (testBuild) android.util.Log.i("HaydnQuilibrium", if (now.quilibrium.otherSaid) "heard: on" else "heard: off")
+}
+
 /** The names that an open phone asks its server about, by chat. A chat over Quilibrium only leaves a wake-up there. */
 internal fun AndroidHaydnBetaController.quilibriumChannels(chats: List<ConversationCryptoMeta>): Map<String, String> =
     chats.filter { it.readsQuilibrium() }.associate { wakeChannel(it.groupIdHex, bundle.appState.meAccountIdHex) to it.groupIdHex }
@@ -143,6 +154,9 @@ internal suspend fun AndroidHaydnBetaController.syncQuilibrium(news: News?) {
         val reading = bundle.conversationMeta.values.filter { it.readsQuilibrium() && it.groupIdHex !in archived }.map { it.groupIdHex }
         val now = PlatformCrypto.nowEpochMillis()
         val memory = quilibriumMemory
+        // Only once, because nodes that don't answer would keep the phone busy. After that it is tried when the chat is read.
+        val stopped = memory.stopped.toSet()
+        memory.stopped.clear()
         // Also when the last chat was deleted, so that nothing of it stays.
         val cleanUp = now - memory.cleanedUpAtMs !in 0 until CLEAN_UP_AFTER_MS || !reading.containsAll(memory.reading)
         if (cleanUp) {
@@ -158,7 +172,7 @@ internal suspend fun AndroidHaydnBetaController.syncQuilibrium(news: News?) {
         val readAllAfterMs = if (news != null && news.silent.isEmpty()) READ_ALL_AFTER_MS else READ_ALL_WITHOUT_NEWS_MS
         val all = returned || now - memory.readAllAtMs !in 0 until readAllAfterMs
         if (all) memory.readAllAtMs = now
-        val chats = reading.filter { !isConversationFenced(it) && (all || it == foregroundThreadConversationId || (news != null && quilibriumHasNews(it, news))) }
+        val chats = reading.filter { !isConversationFenced(it) && (all || it == foregroundThreadConversationId || it in stopped || (news != null && quilibriumHasNews(it, news))) }
             .filter { usesSavedRoute(bundle.conversationMeta.getValue(it)) }
         Due(chats, cleanUp).takeIf { chats.isNotEmpty() }
     } ?: return
@@ -189,7 +203,7 @@ internal suspend fun AndroidHaydnBetaController.syncQuilibrium(news: News?) {
         // Until a server took it, each round tries again. Then the other phone gets it however long it is away.
         if (stops) runCatching { withContext(Dispatchers.IO) { quilibrium.handOver(group, overServers(now)) } }
             .onSuccess { if (testBuild) android.util.Log.i("HaydnQuilibrium", "handed over") }
-        if (group in round.toSend) runCatching { sendOverQuilibrium(now) }
+        if (now.isOnQuilibrium() && group in round.toSend) runCatching { sendOverQuilibrium(now) }
     }
 }
 
@@ -219,10 +233,14 @@ internal fun AndroidHaydnBetaController.serverMayHaveMore(meta: ConversationCryp
     changeMemory.last?.chats?.get(meta.groupIdHex)?.let { changeMemory.watch.hasNews(meta.groupIdHex, it) } ?: true
 
 private const val PUT: Byte = 1
+private const val REGISTER: Byte = 0
 
 /** What this phone writes only goes there once both phones read it. */
 internal fun ConversationCryptoMeta.usesQuilibriumFor(request: ByteArray): Boolean =
-    if (request.getOrNull(4) == PUT) isOnQuilibrium() else readsQuilibrium()
+    if (request.getOrNull(4) == PUT || request.isRegistration()) isOnQuilibrium() else readsQuilibrium()
+
+/** Who may write in the chat. The server has to know it for every message that it takes. */
+internal fun ByteArray.isRegistration(): Boolean = getOrNull(4) == REGISTER
 
 /**
  * Only Haydn's servers can say that somebody removed a device. While all of them are down, a chat over Quilibrium goes on

@@ -12,7 +12,7 @@ test('a voice note is sent once when the phone is turned while it is reviewed an
   await expect(text(bob, `Before the review ${tag}`)).toBeVisible();
   for (const phone of [alice, bob]) await phone.screen.keyboard.hide();
   await alice.screen.getByLabel('Record a voice note').tap();
-  await expect(text(alice, /^Recording · [3-9]s/)).toBeVisible();
+  await expect(text(alice, /^Recording · ([3-9]|\d\d)s/)).toBeVisible();
   await alice.screen.getByLabel('Review recording').tap();
   await expect(text(alice, /^Review voice note · /)).toBeVisible();
   try {

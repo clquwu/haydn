@@ -326,7 +326,8 @@ internal suspend fun AndroidHaydnBetaController.serviceOwnerPendingRpcsAndEnroll
         proofSigner("GET", "/v1/owner/${meta.groupIdHex}/pending"),
         strictOperatorUrl = strictOp,
     )
-    val mailboxItems = pollSignedMailbox(
+    // Once the other phone has confirmed that the chat is set up, nothing in there matters any more.
+    val mailboxItems = if (meta.enrollmentComplete && meta.joinerFinalizedAcked) emptyList() else pollSignedMailbox(
         "enroll-${meta.groupIdHex}-to-owner",
         meta.mailboxCursor,
         strictOperatorUrl = strictOp,

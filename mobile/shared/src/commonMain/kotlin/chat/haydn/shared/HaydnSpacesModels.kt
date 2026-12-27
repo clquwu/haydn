@@ -209,6 +209,8 @@ internal class SpacesRefresh(asked: List<BetaSpace>) {
     val removed = mutableSetOf<String>()
     /** Those of them that their owner deleted. */
     val deleted = mutableSetOf<String>()
+    /** Their hub doesn't know them any more, but this one has a copy with this account in it. */
+    val movedTo = mutableMapOf<String, String>()
 
     /** Much can have happened [now]. */
     fun takenInto(now: HaydnAppState): HaydnAppState {
@@ -222,6 +224,7 @@ internal class SpacesRefresh(asked: List<BetaSpace>) {
                 gone += sp.id
                 return@mapNotNull null
             }
+            movedTo[sp.id]?.let { return@mapNotNull sp.onHub(it) }
             val manifest = newer[sp.id]?.takeIf { it.isNewsFor(sp.manifest) } ?: sp.manifest
             // The count of a channel that was read meanwhile is out of date.
             sp.copy(manifest = manifest).withDigests(digests[sp.id].orEmpty().filterKeys { sp.seenSeqByChannel[it] == before.seenSeqByChannel[it] })

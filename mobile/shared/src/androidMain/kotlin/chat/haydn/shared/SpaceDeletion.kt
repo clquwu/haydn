@@ -15,6 +15,8 @@ import kotlinx.serialization.json.putJsonObject
 /** The hub had the Space, and its owner deleted it. */
 internal fun Result<*>.saysDeleted(): Boolean = (exceptionOrNull() as? SpaceHttpStatusException)?.statusCode == 410
 
+internal fun Result<*>.saysUnknown(): Boolean = (exceptionOrNull() as? SpaceHttpStatusException)?.statusCode == 404
+
 /** Deletes a Space of this account on every hub. Hubs that don't answer are asked again later. */
 internal suspend fun AndroidHaydnBetaController.deleteSpaceNow(spaceId: String) = spaceHubUpkeep.lock.withLock {
     val app = state.value

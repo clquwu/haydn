@@ -1349,6 +1349,8 @@ class AndroidHaydnBetaController(
         if (mustDropDirectVoice) {
             spaceVoiceController.leave()
         }
+        // The other phones have to hear it. The round that waits for news would only notice after up to two minutes.
+        if (keepChatsOnTwoServers != null || messagesOverQuilibrium != null) controllerScope.launch { syncNow() }
     }
 
     // --- Single-Use Private Invitations (Coppice NTRU-Sealed + Falcon Proof Authenticated — Audit C-01) ---
@@ -4105,7 +4107,11 @@ class AndroidHaydnBetaController(
                 onLostChat = { chatsLostByServer += meta.groupIdHex },
                 onRefused = { refusedChats += meta.groupIdHex },
             )
-            if (atServer() || !meta.usesQuilibriumFor(req)) askServer(req) else quilibrium.exchange(meta.groupIdHex, req, ::askServer)
+            if (atServer() || !meta.usesQuilibriumFor(req)) {
+                // What still comes from the nodes is only read with it too. It isn't sent there, see [syncQuilibrium].
+                if (!atServer() && req.isRegistration() && meta.readsQuilibrium()) runCatching { quilibrium.exchange(meta.groupIdHex, req) { throw IOException() } }
+                askServer(req)
+            } else quilibrium.exchange(meta.groupIdHex, req, ::askServer)
         } else {
             // Audit M-05: NEVER reenter CoppiceAccount inside a CoppiceEndpoint transport callback!
             val (tok, base) = ownerSession

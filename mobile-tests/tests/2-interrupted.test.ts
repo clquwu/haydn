@@ -18,7 +18,7 @@ test('a voice note that could not be sent is still there to try again', async ({
   await expect(text(bob, `Before the note ${tag}`)).toBeVisible();
   await alice.screen.keyboard.hide();
   await alice.screen.getByLabel('Record a voice note').tap();
-  await expect(text(alice, /^Recording · [3-9]s/)).toBeVisible();
+  await expect(text(alice, /^Recording · ([3-9]|\d\d)s/)).toBeVisible();
   await alice.screen.getByLabel('Review recording').tap();
   setOffline(alice, true);
   try {
@@ -44,7 +44,7 @@ test('answering from the lock screen keeps a recording for later', async ({ phon
   await expect(text(alice, `Before the locked call ${tag}`)).toBeVisible();
   await bob.screen.keyboard.hide();
   await alice.screen.getByLabel('Record a voice note').tap();
-  await expect(text(alice, /^Recording · [3-9]s/)).toBeVisible();
+  await expect(text(alice, /^Recording · ([3-9]|\d\d)s/)).toBeVisible();
   lock(alice);
   try {
     await wait(3);

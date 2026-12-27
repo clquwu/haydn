@@ -1228,6 +1228,7 @@ internal suspend fun AndroidHaydnBetaController.pollConversationMessages(meta: C
         }.let { if (ringing == null) it else settled(it).copy(ringing = ringing) }.let(::settled)
             .let { if (receivedUserMessage && foregroundThreadConversationId == convo.id) it.withReceiptDue(convo.id) else it },
     )
+    noteQuilibriumWord(liveMeta, servers)
     stoppedBy?.let { throw it }
     if (convo.id in bundle.chatsToTellRead) tellReadSoon(convo.id)
     return allRead && !isFullPage((0 until msgs.length()).map { msgs.getJSONObject(it).optString("bytes").length / 2 })

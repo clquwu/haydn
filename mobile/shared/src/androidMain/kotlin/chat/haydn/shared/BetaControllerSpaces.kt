@@ -533,6 +533,12 @@ internal suspend fun AndroidHaydnBetaController.refreshSpacesNow() {
             if (!mainMisses) return@filter false
             val there = runCatching { client.manifest(main, app.meAccountIdHex, space.id) }
             if (there.saysDeleted()) refresh.deleted += space.id
+            // The hub lost it, so this phone goes on where a copy is. An admin's phone brings it back to the main hub first.
+            if (main == hub && there.saysUnknown() && !space.isAdmin(app.meAccountIdHex)) {
+                space.hubs.drop(1).firstOrNull { other ->
+                    runCatching { client.manifest(other, app.meAccountIdHex, space.id) }.getOrNull()?.let { it.spaceId == space.id && it.isForMember } == true
+                }?.let { refresh.movedTo[space.id] = it }
+            }
             // A hub that still answers as to a member only forgot it in the list.
             space.id in refresh.deleted || there.getOrNull()?.let { it.spaceId == space.id && !it.isForMember } == true
         }.map { it.id }.toSet()

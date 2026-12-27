@@ -25,6 +25,16 @@ class SpaceHubsTest {
     }
 
     @Test
+    fun aSpaceThatItsHubLostGoesOnWhereACopyIs() {
+        val app = HaydnAppState(spaces = listOf(space))
+        val refresh = SpacesRefresh(app.spaces).apply { movedTo["s"] = second }
+        assertEquals(second, refresh.takenInto(app).spaces.single().activeHubUrl)
+        // It moved by itself while the hubs were asked.
+        val moved = app.copy(spaces = listOf(space.onHub("https://three.example")))
+        assertEquals("https://three.example", refresh.takenInto(moved).spaces.single().activeHubUrl)
+    }
+
+    @Test
     fun aSpaceWaitsForItsMainHubForADayAtMost() {
         val hour = 3_600_000L
         val away = space.onHub(second)

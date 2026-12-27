@@ -24,9 +24,9 @@ test.beforeEach(async ({ phones: { alice, bob } }) => {
   await openChat(bob, 'Alice');
 });
 
-test('a video call connects with IP addresses hidden', async ({ phones: { alice, bob } }) => {
+test('a video call connects', async ({ phones: { alice, bob } }) => {
   await call(bob, alice, 'Video');
-  await expect(text(alice, /Call server required/)).toBeVisible();
+  await expect(text(alice, /Direct connections allowed/)).toBeVisible();
   await alice.screen.getByLabel('Mute microphone').tap();
   await expect(alice.screen.getByLabel('Unmute microphone')).toBeVisible();
   await hangUp(alice, bob);

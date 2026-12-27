@@ -49,6 +49,26 @@ private class Turn(conn: HttpURLConnection, someoneWaits: () -> Boolean) {
 }
 
 /**
+ * Ends a request that takes longer than any honest server needs. The timeouts of a connection start again with each byte,
+ * and there is none for sending.
+ */
+private class Deadline(conn: HttpURLConnection, ms: Long) {
+    private val endsAt = System.nanoTime() + ms * 1_000_000L
+    // More than once, because a connection that is just being made can miss it.
+    private val watch = turnWatch.scheduleWithFixedDelay({ conn.disconnect() }, ms, 1_000L, TimeUnit.MILLISECONDS)
+
+    fun check() {
+        if (System.nanoTime() - endsAt > 0) throw IOException("The server takes too long.")
+    }
+
+    fun end() = watch.cancel(false)
+}
+
+/** Enough for 1 MB at 5 KB a second. */
+private const val LONGEST_REQUEST_MS = 4 * 60_000L
+private const val LONGEST_FILE_MS = 30 * 60_000L
+
+/**
  * Multi-operator Android HTTP client for `services/haydn-relay` with:
  * - Independent per-component partial failover across `[op1, op2]` (`haydn-nodes: docs/QUILIBRIUM-BETA-INFRA.md`).
  * - Origin-bound Falcon `RequestProof` signing derived strictly from TLS-authenticated URLs (Audit R3-H01 / R4-M04).
@@ -71,6 +91,8 @@ class HttpRelayClient(
     private val outages: ServerOutages = ServerOutages(),
     /** Asked during a request that takes long. True cuts it off with a [GaveWayException]. */
     private val givesWay: (() -> Boolean)? = null,
+    /** How long a request may take in all, except for a file. */
+    private val longestMs: Long = LONGEST_REQUEST_MS,
     /** Other servers that can pass a request on to this one when none of the user's own answers. */
     private val spareForwarders: (String) -> List<String> = { emptyList() },
 ) : HaydnRelayApi {
@@ -1806,7 +1828,9 @@ class HttpRelayClient(
         val normalizedMirrors = mirrorOperators.mapNotNull { canonicalizeOperatorOriginUrl(it, allowLanHttp = true) }
         val safeMirrors = normalizedMirrors.filter { it in configuredSet }
         val unconfiguredMirrors = normalizedMirrors.filterNot { it in configuredSet }
-        val candidates = (safeMirrors + failoverPool.orderedFor(OperatorCapability.SIA, now)).distinct()
+        // One that just failed comes last, or every picture of a chat would wait for it again.
+        val (failing, others) = safeMirrors.partition { failoverPool.justFailed(it, OperatorCapability.SIA, now) }
+        val candidates = (others + failoverPool.orderedFor(OperatorCapability.SIA, now).filterNot { it in failing } + failing).distinct()
         var lastError: Throwable? = null
         var sawNotFound = false
         var hadUnavailable = false
@@ -2194,11 +2218,12 @@ class HttpRelayClient(
         }
         val sentAtMs = System.currentTimeMillis()
         val turn = givesWay?.let { Turn(conn, it) }
+        val deadline = Deadline(conn, if (isFile(url)) LONGEST_FILE_MS else longestMs)
         return try {
             val code = conn.responseCode
             conn.getHeaderField("X-Haydn-Backup-Revision")?.trim()?.toLongOrNull()?.let(onBackupRevision)
             val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-            val body = stream?.use { readBounded(it, maxResp) } ?: ByteArray(0)
+            val body = stream?.use { readBounded(it, maxResp, deadline) } ?: ByteArray(0)
             // Not before, or a server that stops in the middle each time would always count as working.
             outages.answered(server, System.currentTimeMillis())
             code to body
@@ -2209,6 +2234,7 @@ class HttpRelayClient(
             throw t
         } finally {
             turn?.end()
+            deadline.end()
         }
     }
 
@@ -2277,6 +2303,7 @@ class HttpRelayClient(
         }
         val sentAtMs = System.currentTimeMillis()
         val turn = givesWay?.let { Turn(conn, it) }
+        val deadline = Deadline(conn, if (isFile) LONGEST_FILE_MS else longestMs + (held?.readTimeoutMs ?: 0))
         return try {
             held?.started(conn)
             if (body != null) {
@@ -2285,7 +2312,7 @@ class HttpRelayClient(
             held?.sent()
             val code = conn.responseCode
             val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-            val resp = stream?.use { readBounded(it, maxResp) } ?: ByteArray(0)
+            val resp = stream?.use { readBounded(it, maxResp, deadline) } ?: ByteArray(0)
             outages.answered(server, System.currentTimeMillis())
             held?.answered()
             code to resp
@@ -2297,6 +2324,7 @@ class HttpRelayClient(
             throw t
         } finally {
             turn?.end()
+            deadline.end()
         }
     }
 
@@ -2404,13 +2432,14 @@ class HttpRelayClient(
         }
     }
 
-    private fun readBounded(stream: InputStream, maxBytes: Int): ByteArray {
+    private fun readBounded(stream: InputStream, maxBytes: Int, deadline: Deadline): ByteArray {
         val out = ByteArrayOutputStream()
         val buf = ByteArray(8192)
         var total = 0
         while (true) {
             val n = stream.read(buf)
             if (n <= 0) break
+            deadline.check()
             total += n
             if (total > maxBytes) throw IOException("Relay response exceeded $maxBytes byte ceiling")
             out.write(buf, 0, n)

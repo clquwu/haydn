@@ -62,7 +62,7 @@ Already covered on two phones: setup, invites, text, reply, reaction, offline se
 ## App: calls
 - [x] Mute, speaker, and a short loss of network during a call
 - [x] Camera off and on, switch camera
-- [x] Calls with and without **Hide my IP address from contacts**. The two emulators can’t reach each other directly, so without it the call falls back to the call server
+- [x] Calls with and without **Hide my IP address from contacts** (off from the start since 27 December 2026). The two emulators can’t reach each other directly, so without it the call falls back to the call server
 - [x] The microphone, the camera or notifications refused, and allowed again
 - [x] The caller’s side of a call that nobody answers
 - [x] The call screens at 200% font size, on a small phone and on a tablet
@@ -117,7 +117,7 @@ Already covered on two phones: setup, invites, text, reply, reaction, offline se
 - [x] The same after the phone was restarted, without opening Haydn
 - [x] What a locked phone shows: never who wrote or what, and the other person’s name in a call only when **Hide details when locked** is off
 - [x] Confirming the 24 words, and entering them for a backup file afterwards, also with a wrong word
-- [ ] Battery use of "Stay connected" on a real phone (N)
+- [x] Battery use on a real phone: left on it in daily use, Haydn wasn’t in Android’s list of apps that use battery (seen by the owner, not measured)
 - [x] Upgrading from the first version with existing chats, groups, a Space and a vault, first the servers and then the app
 - [x] The security code in a chat's info is the same on both phones, and **The codes are the same** marks the person as checked
 - [x] A Space handed over while **Delete account** is open: the phone asks again and deletes nothing before that (U)
@@ -130,7 +130,7 @@ Already covered on two phones: setup, invites, text, reply, reaction, offline se
 - [ ] All servers of a phone gone: **App updates** offers to ask the spare server directly (U). Needs real HTTPS servers: with local addresses the app always asks directly
 - [x] A Space link whose first server is down: the app asks the two others in the link (U)
 - [x] A locked phone in deep sleep gets a message and a call at once
-- [ ] A locked phone uses little mobile data and battery overnight (N)
+- [ ] A locked phone uses little mobile data overnight (N)
 - [x] A chat goes on after a server lost several hundred of its messages, more than the SDK looks for by itself
 - [x] A chat on two servers: each of them going down and coming back, and turning it off and on
 - [x] A locked phone hearing about a message while the chat's first server is down (N)
@@ -173,15 +173,16 @@ Not in the first version, so none of this holds up the launch.
 
 ## Relay (`haydn-relay`)
 - [ ] Running for days with real use: cleanup, storage limits, memory (N)
+- [x] A busy evening on two rented servers, with the people played by the other one over TLS (27 December 2026). 5,000 people get answers in 20 ms once Caddy keeps its connections. The numbers are in STORAGE-AND-COSTS.md of haydn-nodes
 - [ ] Real HTTPS behind a proxy, with real phones over mobile data (N)
-- [ ] TURN server reached from outside this computer (N)
+- [x] TURN server reached from outside this computer: calls on two emulators through the rented server's TURN (27 December 2026)
 - [ ] Attestation on real protected hardware: Nitro, SEV-SNP or TDX (N; only a sample document is tested)
 - [ ] GIF search with a real provider key (N)
 
 ## Space hub (`haydn-space-node`)
 - [x] Search among 400,000 messages of one channel: 2 to 29 milliseconds in the index on this computer
 - [x] Search in a Space with four channels of 100,000 messages: results after about a second, also for the newest messages when the memory for words is full
-- [ ] The same on a small rented server
+- [x] The same on a rented server, only the index: 5 to 96 milliseconds (27 December 2026)
 - [x] Two running hubs copying a Space, and phones switching when one goes down and back when it returns
 - [x] Members or settings changed on both hubs while they were apart (N)
 - [x] Copied messages stay the same, and a new owner takes over on every hub (S)
@@ -212,10 +213,14 @@ On three private nodes on one Mac, with the real node software.
 - [ ] A chat with a phone that has an older version of the app (U for what it is told)
 - [ ] A phone that was away for more than 7 days (U, with a moved clock)
 - [ ] Battery and data of a phone that uses it all day
-- [ ] The public network. It needs the owner's approval first
+- [x] Around midnight, when each chat gets another inbox, and after days asleep (U). At most 120 messages an hour to a node, the rest over the servers (U)
+- [x] The public network, a small test: two phones with throwaway accounts, straight to three public nodes, with the owner's approval (27 December 2026). Texts both ways, a phone that was away, and back to the servers
+- [ ] The public network for days, with many chats and with nodes that come and go. It needs the owner's approval first
 
 ## Installing a node (`haydn-node` and Space hub packages)
-- [ ] `Dockerfile`, `Dockerfile.tee`, `docker-compose.yml`, `setup.sh`, `update.sh`, `move.sh` and `harden.sh` on a real Linux server (their steps are tested with stand-ins for Docker and SSH)
+- [x] `Dockerfile`, `docker-compose.yml` and `harden.sh` on real Linux servers, Debian 13 and Ubuntu 24.04, with a restart (27 December 2026)
+- [x] Getting a real server back from the encrypted copy on the other one: all rows and the Space were there again after 2 seconds (27 December 2026)
+- [ ] `Dockerfile.tee`, `setup.sh`, `update.sh` and `move.sh` on a real Linux server (their steps are tested with stand-ins for Docker and SSH)
 - [ ] Storing files and backups on the real Sia network, and `setup.sh sia` with the real s3d (S, with stand-ins)
 - [x] Upgrading a relay that already has data: from database format 2 to 7, with every row still there
 - [x] Upgrading a Space server that already has data

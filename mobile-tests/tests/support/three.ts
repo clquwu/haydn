@@ -21,7 +21,11 @@ export const test = twoPhones.extend<{ thirdShot: void }, { carol: Phone }>({
 export function startOver() {
   test.describe.configure({ mode: 'serial' });
   test.skip(!third, 'needs a third phone');
-  test.beforeAll(() => { if (third) servers('apps'); });
+  // Empties the app, and opens it again. The tests of another file may have used the same connection.
+  test.beforeAll(async ({ phones: { alice, bob }, carol }) => {
+    servers('apps');
+    for (const phone of [alice, bob, carol]) await phone.launchApp(APP);
+  });
 }
 
 /** Invites `guest`, who still has to set up an account, into a chat with `alice`. */

@@ -337,7 +337,12 @@ class HaydnComprehensiveUnitTest {
     fun appStateDefaultsAndTransparencyRowsHonesty() {
         val defaultState = HaydnAppState()
         assertTrue(defaultState.showChatPrivacyBanner)
-        assertTrue(defaultState.hideIpFromContacts)
+        // The owner's decision of 27 December 2026. What it means has to be said.
+        assertFalse(defaultState.hideIpFromContacts)
+        assertTrue(defaultState.privacyTransparencyRows().any { "can see it" in it.visibility && it.observer == "Your IP address with contacts" })
+        assertTrue(defaultState.messagesOverQuilibrium)
+        assertFalse(defaultState.privacyTransparencyRows().any { it.observer == "Quilibrium nodes" }, "the app knows no nodes")
+        assertTrue(defaultState.privacyTransparencyRows(canUseQuilibrium = true).any { it.observer == "Quilibrium nodes" })
         assertTrue(defaultState.genericLockscreenAlerts)
         assertFalse(defaultState.realCoppiceEncryptionActive)
 
@@ -346,7 +351,7 @@ class HaydnComprehensiveUnitTest {
         val serverRow = previewRows.first { it.observer == "Servers that deliver your messages" }
         assertTrue(serverRow.visibility.startsWith("Preview messages aren’t encrypted."))
         assertFalse(serverRow.visibility.contains("can’t read"))
-        val hiddenIp = previewRows.first { it.observer == "Your IP address with contacts" }
+        val hiddenIp = defaultState.copy(hideIpFromContacts = true).privacyTransparencyRows().first { it.observer == "Your IP address with contacts" }
         assertTrue(hiddenIp.visibility.contains("group audio calls", ignoreCase = true))
         assertTrue(hiddenIp.visibility.contains("instead of exposing your IP", ignoreCase = true))
         assertTrue(previewRows.last().visibility.contains("Others can still see it."))
@@ -364,7 +369,8 @@ class HaydnComprehensiveUnitTest {
             liveRows.first().visibility,
         )
         val ipRow = liveRows.first { it.observer.contains("IP address", ignoreCase = true) }
-        assertTrue(ipRow.visibility.contains("direct file or call connections", ignoreCase = true))
+        assertTrue(ipRow.visibility.contains("calls connect directly", ignoreCase = true))
+        assertTrue(ipRow.visibility.contains("Messages, files and voice notes never show it", ignoreCase = true))
         val userRow = liveRows.first { it.observer == "Finding you by username" }
         assertTrue(userRow.visibility.contains("@alex", ignoreCase = true))
     }

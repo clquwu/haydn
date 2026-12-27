@@ -54,7 +54,7 @@ test('photos, files and voice notes can be answered and reacted to', async ({ ph
   await alice.screen.keyboard.hide();
   await alice.screen.getByLabel('Record a voice note').tap();
   // It can be stopped for a moment, and heard before it goes out.
-  await expect(text(alice, /^Recording · 2s/)).toBeVisible({ timeout: 20_000 });
+  await expect(text(alice, /^Recording · ([2-9]|\d\d)s/)).toBeVisible({ timeout: 20_000 });
   await alice.screen.getByLabel('Pause recording').tap();
   await wait(2);
   await alice.screen.getByLabel('Resume recording').tap();

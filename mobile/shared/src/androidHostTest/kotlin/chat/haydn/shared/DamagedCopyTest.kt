@@ -1,5 +1,6 @@
 package chat.haydn.shared
 
+import java.net.ServerSocket
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
@@ -46,6 +47,43 @@ class DamagedCopyTest {
             val lists = runBlocking { HttpRelayClient(listOf(server.url), autoTwoHopOhttp = false).getBackupSlotCandidates("ab".repeat(32), { "proof" }) { failed += it } }
             assertEquals(0 to listOf(server.url), lists.size to failed)
         }
+    }
+
+    @Test
+    fun aServerThatAnswersByteByByteOrStopsReadingHoldsNothingUpForLong() {
+        fun client(server: ServerSocket) = HttpRelayClient(listOf(server.url), autoTwoHopOhttp = false, longestMs = 700)
+        val trickles = localServer().onRequest { socket, _, _ ->
+            val out = socket.getOutputStream()
+            out.write("HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n".toByteArray())
+            repeat(1000) { out.write(1); out.flush(); Thread.sleep(100) }
+        }
+        // Takes connections, and never reads.
+        val deaf = localServer()
+        for ((server, ask) in listOf<Pair<ServerSocket, suspend (HttpRelayClient) -> Any?>>(
+            trickles to { it.getBackupSlotCandidates("ab".repeat(32), { "proof" }) {} },
+            deaf to { it.putBackupChunk("ab".repeat(32), ByteArray(8 * 1024 * 1024)) { "proof" } },
+        )) server.use {
+            val startedAt = System.nanoTime()
+            runBlocking { runCatching { ask(client(server)) } }
+            assertTrue((System.nanoTime() - startedAt) / 1_000_000 in 600..5_000, "${(System.nanoTime() - startedAt) / 1_000_000} ms")
+        }
+    }
+
+    @Test
+    fun aServerThatJustFailedIsAskedLastForTheNextFile() {
+        val whole = ByteArray(500) { 1 }
+        val asked = AtomicInteger()
+        serve(ByteArray(0)) { asked.incrementAndGet(); 500 }.use { bad ->
+            serve(whole).use { good ->
+                // The server of one chat, which isn't one of the user's own.
+                val client = HttpRelayClient(listOf(good.url), autoTwoHopOhttp = false, otherChatServers = setOf(bad.url))
+                repeat(3) {
+                    val found = runBlocking { client.getEncryptedBlobChecked("cd".repeat(32), listOf(bad.url, good.url), null) }
+                    assertContentEquals(whole, (found as MediaDownloadResult.Ok).bytes)
+                }
+            }
+        }
+        assertEquals(1, asked.get())
     }
 
     @Test

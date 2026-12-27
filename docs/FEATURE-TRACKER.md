@@ -65,6 +65,6 @@ A living checklist of what is built, verified, and live in Haydn today, and what
 - [ ] **Live Production SFU Deployment & Load Test:** Deploy the `--profile voice` LiveKit sidecar in staging and load-test 100–1,000 simultaneous audio-only listeners against `haydn-space-node`.
 - [x] **Upstream `coppice-client` PRs #1–#6 merged** (2026-12-20). Since 2026-12-26 Haydn uses its own version with our open pull requests #7–#23 as well, see [COPPICE-PIN.md](../core/COPPICE-PIN.md).
 - [ ] **iOS / Kotlin Multiplatform port** (reusing pure KMP `mobile/shared` + official `coppice-mobile` Swift bindings).
-- [ ] **Messages over Quilibrium:** built and tested on private nodes, off in released apps. Next: nodes in the signed list of servers, then the public network, both with approval. See [START-HERE](START-HERE.md#messages-over-quilibrium).
+- [ ] **Messages over Quilibrium:** built and tested on private nodes and shortly on public ones, on from the start since 27 December 2026, without effect while the app knows no nodes. Next: nodes in the signed list of servers, then the public network, both with approval. See [START-HERE](START-HERE.md#messages-over-quilibrium).
 - [ ] **Browser without the phone:** make a linked browser a member of each chat, so it works while the phone is off.
 - [ ] **Physical two-device field validation** of live WebRTC audio/video, group audio calls, and browser QR pairing over real LTE/Wi-Fi + TURN.

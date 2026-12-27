@@ -48,9 +48,11 @@ These tests have to pass before anybody gets the app. The rest of [UNTESTED.md](
 
 Private chats can go over Quilibrium instead of Haydn's servers, which then only do what it can't: accounts, usernames, files, calls, waking a phone, Spaces, and messages that no node takes. There is no second copy on our servers.
 
-- **It only runs on private nodes so far.** The app knows no nodes, so the setting **Send messages over Quilibrium** isn't shown. A test build reads them from `files/quilibrium-nodes`, with `address id operator` in each line. The public network needs the owner's yes first, and then nodes in the signed list of servers.
-- Both people have to turn it on. They agree inside the chat (`Quilibrium.kt`), and its owner chooses the nodes: one of Haydn's for one copy, somebody else's for the other.
+- **So far it only runs in tests**, on private nodes and once on public ones (27 December 2026). The app knows no nodes, so the setting **Send messages over Quilibrium** isn't shown. A test build reads them from `files/quilibrium-nodes`, with `address id operator` in each line. The public network needs the owner's yes first, and then nodes in the signed list of servers.
+- It is on from the start (27 December 2026), and both people need to have it on. They agree inside the chat (`Quilibrium.kt`), and its owner chooses the nodes: one of Haydn's for one copy, somebody else's for the other.
 - `core/haydn-quil-client` speaks the nodes' protocol, and `core/haydn-quil-delivery` keeps the records of each chat and answers the SDK in place of a server. `core/scripts/build_android_quil.sh` builds both for Android.
+- Phones connect straight to nodes, not through Haydn's servers, so that chats need those less. Instead, each chat has its own connections, each with a throwaway identity, and a new inbox every day, and packets have one of six sizes (`packet.rs`, `store.rs`, `sync.rs`). The nodes still see the phone's IP address, see [PRIVACY](PRIVACY.md).
+- Around midnight (UTC) a phone reads two days, once an hour the day before too, and once a day all seven. A phone keeps at most 32 connections open, and sends a node at most 120 messages and 2 MB an hour over all chats.
 - Limits of today's nodes: 7 days, 256 MB each, and 120 messages an hour from one sender to one node. What doesn't fit goes over the servers. The numbers are in `docs/QUILIBRIUM-INBOX-TEST.md` in `haydn-nodes`, and the protocol in `docs/private-chat-quil-client-spec.md`.
 - Tests: `cargo test` in `core`, with `HAYDN_QUIL_NODES` for real private nodes, and `mobile-tests/tests/5-quilibrium.test.ts` on two phones.
 

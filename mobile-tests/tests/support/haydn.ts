@@ -117,9 +117,16 @@ export async function openTab(phone: Phone, tab: 'Chats' | 'Spaces' | 'You') {
     const button = phone.screen.getByLabel(label).first();
     if (await button.isVisible()) await button.tap();
   }
-  // A page that is scrolled down has no close button in sight.
-  for (let i = 0; i < 3 && !(await phone.screen.getByLabel('New chat').or(text(phone, 'Spaces')).first().isVisible()); i++) {
-    // While the app starts there is only what Android shows itself, and going back would close the app.
+  // A page that is scrolled down has no close button in sight. After a start it only takes a moment, and going back would close the app.
+  const tabs = phone.screen.getByLabel('New chat').or(text(phone, 'Spaces')).first();
+  await expect.poll(() => tabs.isVisible(), { timeout: 4_000 }).toBe(true).catch(() => {});
+  for (let i = 0; i < 3 && !(await tabs.isVisible()); i++) {
+    if (/mCurrentFocus=.*launcher/i.test(adb(phone, 'shell', 'dumpsys window'))) {
+      adb(phone, 'shell', `am start -n ${APP}/.MainActivity`);
+      await expect.poll(() => tabs.isVisible(), { timeout: 15_000 }).toBe(true).catch(() => {});
+      continue;
+    }
+    // While the app starts there is only what Android shows itself.
     const isStarting = () => textsOn(phone).split('\n').every((line) =>
       /^$|^(Back|Home|Recents)$|^\d\d?:\d\d|signal|^Battery|notification: |^Error/.test(line));
     if (isStarting()) await expect.poll(isStarting, { timeout: 30_000 }).toBe(false);
@@ -211,7 +218,8 @@ export function setOffline(phone: Phone, offline: boolean) {
 
 /** Runs scripts/two-phones.sh, for example `servers('stop', 'relay')`. */
 export const servers = (...command: string[]) =>
-  execFileSync(join(__dirname, '../../scripts/two-phones.sh'), command, { stdio: ['ignore', 'ignore', 'inherit'] });
+  // HAYDN_SERVERS is a program that does the same with servers elsewhere, for tests against real ones.
+  execFileSync(process.env.HAYDN_SERVERS ?? join(__dirname, '../../scripts/two-phones.sh'), command, { stdio: ['ignore', 'ignore', 'inherit'] });
 
 /** Gives up after a minute: while it waits for an emulator that is gone, not even the time limit of the test counts. */
 export const adb = (phone: Phone, ...args: string[]) =>

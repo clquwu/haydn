@@ -54,10 +54,10 @@ data class HaydnAppState(
     val socks5ProxyAddress: String = "",
     /** Optional 2-hop OHTTP gateway origin URL (e.g. `https://gateway.haydn.example`). Fail-closed when set! */
     val ohttpGatewayUrl: String = "",
-    val hideIpFromContacts: Boolean = true,
+    val hideIpFromContacts: Boolean = false,
     val keepChatsOnTwoServers: Boolean = true,
-    /** See `Quilibrium.kt`. Only in chats where both people turned it on. */
-    val messagesOverQuilibrium: Boolean = false,
+    /** See `Quilibrium.kt`. Only in chats where both people have it on, and only while the app knows nodes. */
+    val messagesOverQuilibrium: Boolean = true,
     val genericLockscreenAlerts: Boolean = true,
     /** Keeps checking for calls and messages while the app is closed. */
     val stayConnected: Boolean = true,
@@ -141,7 +141,7 @@ data class HaydnAppState(
     fun withoutInvite(token: String): HaydnAppState = if (activeInviteCode == token) copy(activeInviteCode = null, activeInviteLink = null) else this
 
     /** Plain-language "Who can see what?" rows reflecting actual active settings. */
-    fun privacyTransparencyRows(list: ServerList? = null): List<PrivacyObserverRow> = listOf(
+    fun privacyTransparencyRows(list: ServerList? = null, canUseQuilibrium: Boolean = false): List<PrivacyObserverRow> = listOf(
         PrivacyObserverRow(
             observer = "Message content & voice notes",
             visibility = if (realCoppiceEncryptionActive) {
@@ -178,7 +178,7 @@ data class HaydnAppState(
             visibility = if (hideIpFromContacts) {
                 "Hidden from contacts. Files, voice notes, 1:1 audio/video calls, and group audio calls go through a server. If no call server is available, calls stop instead of exposing your IP."
             } else {
-                "Contacts may see your IP address when direct file or call connections are used."
+                "People in your calls and voice channels can see it, because calls connect directly when they can. To prevent that, turn on “Hide my IP address from contacts”. Messages, files and voice notes never show it to them."
             },
         ),
         PrivacyObserverRow(
@@ -230,10 +230,10 @@ data class HaydnAppState(
     ) + listOfNotNull(
         PrivacyObserverRow(
             observer = "Quilibrium nodes",
-            visibility = "In chats where both of you turned Quilibrium on, its nodes see " +
+            visibility = "In chats where both of you have Quilibrium on, its nodes see " +
                 (if (socks5ProxyAddress.isNotBlank()) "your proxy’s address" else "your IP address") +
                 ", the other person’s, and the time and size of encrypted messages. They don’t see your accounts, names, or what you write. Haydn’s servers still hear that something was sent, so they can wake the other phone.",
-        ).takeIf { messagesOverQuilibrium },
+        ).takeIf { messagesOverQuilibrium && canUseQuilibrium },
     )
 }
 

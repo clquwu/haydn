@@ -38,7 +38,7 @@ test('without the microphone, Haydn says how to allow it, and then it records', 
   await send(alice, `Voice after all ${tag}`);
   await alice.screen.keyboard.hide();
   await record.tap();
-  await expect(text(alice, /^Recording · 2s/)).toBeVisible({ timeout: 20_000 });
+  await expect(text(alice, /^Recording · ([2-9]|\d\d)s/)).toBeVisible({ timeout: 20_000 });
   await alice.screen.getByLabel('Send voice note').tap();
   await openChat(bob, 'Alice');
   await expect(bob.screen.getByLabel('Play voice note').last()).toBeVisible();
@@ -76,7 +76,8 @@ test('without the microphone or camera no call starts and nobody rings', async (
 test('without notifications the app still works, and alerts come once they are allowed', async ({ phones: { alice, bob } }) => {
   test.setTimeout(200_000);
   takeAway(bob, 'POST_NOTIFICATIONS');
-  await wait(4);
+  // Android's question can take a while, and covers the app.
+  for (let i = 0; i < 10 && !(await refuse(bob).isVisible()); i++) await wait(1);
   if (await refuse(bob).isVisible()) await refuse(bob).tap();
   await openTab(bob, 'Chats');
   await openChat(alice, 'Bob');

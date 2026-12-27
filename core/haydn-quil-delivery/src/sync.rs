@@ -1,7 +1,8 @@
-use crate::packet::{pack, ItemId, Lane};
-use crate::store::{Chat, Delivery, Item, NodeName, DAY, PUT};
+use crate::packet::{pack, ItemId};
+use crate::store::{Chat, Delivery, Item, Line, NodeName, DAY, MINUTE, PUT};
 use crate::{Error, Result};
 use coppice::Id;
+use haydn_quil_client::identity::FalconPeerIdentity;
 use haydn_quil_client::node::{Node, NodeError};
 use haydn_quil_client::proto::InboxMessage;
 use serde::Serialize;
@@ -23,6 +24,10 @@ const DAY_AGAIN: Duration = Duration::from_secs(60 * 60);
 const EVERYTHING: u64 = 7 * DAY;
 /// Nodes that a chat left are only read this often. Many of them will be gone.
 const LEFT_AGAIN: Duration = Duration::from_secs(10 * 60);
+/// Around midnight, two days are read each time. That far apart, the clocks of two phones make no difference.
+const AROUND_MIDNIGHT: u64 = 2 * 60 * MINUTE;
+/// More than this are not kept open. The one that was not used for longest is closed.
+const MOST_OPEN: usize = 32;
 /// Requests to one node at the same time.
 const AT_ONCE: usize = 16;
 
@@ -53,8 +58,12 @@ struct Found {
 struct Work {
     chat: Chat,
     group: Id,
-    mine: Lane,
-    theirs: Lane,
+}
+
+impl Work {
+    fn line(&self, node: &NodeName, day: u64) -> Line {
+        Line { node: node.clone(), group: self.group, day }
+    }
 }
 
 impl Delivery {
@@ -91,8 +100,7 @@ impl Delivery {
         let mut work = Vec::new();
         for chat in self.chats()? {
             if !chat.secret.is_empty() && only.is_none_or(|only| only.contains(&chat.group)) {
-                let (mine, theirs) = chat.lanes()?;
-                work.push(Arc::new(Work { group: chat.id()?, mine, theirs, chat }));
+                work.push(Arc::new(Work { group: chat.id()?, chat }));
             }
         }
         Ok(work)
@@ -116,7 +124,7 @@ impl Delivery {
             let left = self.inner().left_nodes(work.group, self.now())?;
             let left = left.into_iter().filter(|node| self.is_due(work.group, node)).map(|node| (node, false)).collect::<Vec<_>>();
             for (node, current) in work.chat.nodes.iter().map(|node| (node.clone(), true)).chain(left) {
-                let place = self.inner().place(work.group, &node.key(), &work.theirs.inbox)?;
+                let place = self.inner().place(work.group, &node.key())?;
                 let (this, work, room) = (self.clone(), work.clone(), room.clone());
                 running.spawn(async move {
                     let _turn = room.acquire_owned().await;
@@ -160,17 +168,23 @@ impl Delivery {
     /// Takes in what a node has for a chat since `place`, one page after the other.
     async fn read_node(&self, work: &Work, node: &NodeName, place: u64) -> Result<Found> {
         let spot = (work.group, node.clone());
-        let whole_day = self.day_again.lock().unwrap().get(&spot).is_none_or(|at| *at <= Instant::now());
         let began = self.now();
+        let before = self.day_again.lock().unwrap().get(&spot).copied();
+        let whole_day = before.is_none_or(|(at, _)| at <= Instant::now());
         let everything = self.inner().is_time_for_everything(work.group, &node.key(), began)?;
         let again = if everything { EVERYTHING } else if whole_day { DAY } else { OVERLAP };
         let from = place.min(began).saturating_sub(again);
+        // Each day has its own inbox. Without a look since, the phone may have slept over midnight.
+        let since = if whole_day { from } else { before.map_or(from, |(_, at)| at) };
+        let first = since.min(began - AROUND_MIDNIGHT.min(began)).max(began.saturating_sub(EVERYTHING + DAY)) / DAY;
+        // Also days that are still to come, because it can be this phone's clock that is wrong.
+        let last = (began + if everything { EVERYTHING } else { AROUND_MIDNIGHT }) / DAY;
         let found = Mutex::new((Found::default(), place.min(self.now()), None));
-        let take_in = |page: Vec<InboxMessage>| {
+        let take_in = |lane: &crate::packet::Lane, page: Vec<InboxMessage>| {
             let mut found = found.lock().unwrap();
             for message in page {
                 // Anybody can put something into an inbox that they know. Only the other phone moves the place.
-                let Some(packet) = work.theirs.open(&message.message) else { continue };
+                let Some(packet) = lane.open(&message.message) else { continue };
                 if let Err(why) = self.inner().take_in(work.group, packet, self.now()) {
                     found.2.get_or_insert(why);
                     return false;
@@ -181,21 +195,33 @@ impl Delivery {
             true
         };
         let take_in = &take_in;
-        let answer = self.ask(node, |open| async move { open.read_pages(&work.theirs.inbox, from, take_in).await }).await;
+        let mut answer = Ok(());
+        for day in first..=last {
+            let lane = &work.chat.lane(false, day)?;
+            // The day that just ended or is about to begin is read each time, so that one is worth a connection.
+            let near = (began.saturating_sub(AROUND_MIDNIGHT) / DAY..=(began + AROUND_MIDNIGHT) / DAY).contains(&day);
+            let line = work.line(node, if near { day } else { Line::OTHER_DAYS });
+            answer = self.ask(&line, |open| async move { open.read_pages(&lane.inbox, from, |page| take_in(lane, page)).await }).await;
+            if answer.is_err() || found.lock().unwrap().2.is_some() {
+                break;
+            }
+        }
+        self.connections.lock().unwrap().remove(&work.line(node, Line::OTHER_DAYS));
         let (mut found, next, problem) = found.into_inner().unwrap();
         if let Some(why) = problem {
             return Err(why);
         }
         found.answered = answer.is_ok();
-        if found.answered && whole_day {
-            self.day_again.lock().unwrap().insert(spot, Instant::now() + DAY_AGAIN);
+        if found.answered {
+            let again = before.filter(|_| !whole_day).map_or_else(|| Instant::now() + DAY_AGAIN, |(at, _)| at);
+            self.day_again.lock().unwrap().insert(spot, (again, began));
         }
         if found.answered && everything {
             self.inner().read_everything(work.group, &node.key(), began)?;
         }
         // Otherwise it is all read again, which does no harm.
         if found.answered && next != place {
-            self.inner().set_place(work.group, &node.key(), &work.theirs.inbox, next)?;
+            self.inner().set_place(work.group, &node.key(), next)?;
         }
         Ok(found)
     }
@@ -253,13 +279,18 @@ impl Delivery {
             }
             for (packet, complete) in pack(&to_confirm, &missing) {
                 let timestamp = self.inner().next_time(work.group, self.now())?;
+                let day = timestamp / DAY;
+                let lane = work.chat.lane(true, day)?;
                 let message = InboxMessage {
-                    address: work.mine.inbox.to_vec(),
+                    address: lane.inbox.to_vec(),
                     timestamp,
-                    message: work.mine.seal(&packet),
+                    message: lane.seal(&packet),
                     ..Default::default()
                 };
-                if self.ask(node, |open| { let message = message.clone(); async move { open.put(message).await } }).await.is_err() {
+                if !self.is_away(node) && !self.inner().may_send(&node.key(), message.message.len(), self.now())? {
+                    break;
+                }
+                if self.ask(&work.line(node, day), |open| { let message = message.clone(); async move { open.put(message).await } }).await.is_err() {
                     break;
                 }
                 self.inner().stored(work.group, &node.key(), &complete, &packet.got, self.now())?;
@@ -276,17 +307,18 @@ impl Delivery {
     /// Over the open connection, or a new one if that has ended meanwhile.
     async fn ask<T, F: std::future::Future<Output = std::result::Result<T, NodeError>>>(
         &self,
-        node: &NodeName,
+        line: &Line,
         what: impl Fn(Arc<Node>) -> F + Clone,
     ) -> std::result::Result<T, NodeError>
     where
         F: Send,
     {
+        let node = &line.node;
         let mut network = self.network.subscribe();
         if self.is_away(node) {
             return Err(NodeError::Away("it didn't answer a moment ago".to_string()));
         }
-        let known = self.connections.lock().unwrap().get(node).cloned();
+        let known = self.open_connection(line);
         if let Some(known) = known {
             let answer = tokio::select! {
                 biased;
@@ -294,7 +326,7 @@ impl Delivery {
                 answer = what(known.clone()) => answer,
             };
             match answer {
-                Err(NodeError::Away(_)) => self.forget_connection(node, &known),
+                Err(NodeError::Away(_)) => self.forget_connection(line, &known),
                 answer => return answer,
             };
         }
@@ -304,38 +336,55 @@ impl Delivery {
             biased;
             // Says nothing about the node.
             _ = network.changed() => return Err(NodeError::Away(NETWORK_CHANGED.to_string())),
-            open = self.connect(node) => open?,
+            open = self.connect(line) => open?,
         };
         let answer = tokio::select! {
             biased;
             _ = network.changed() => {
-                self.forget_connection(node, &open);
+                self.forget_connection(line, &open);
                 return Err(NodeError::Away(NETWORK_CHANGED.to_string()));
             }
             answer = what(open.clone()) => answer,
         };
         // Unless somebody has a newer connection by now.
-        if matches!(answer, Err(NodeError::Away(_))) && self.forget_connection(node, &open) {
+        if matches!(answer, Err(NodeError::Away(_))) && self.forget_connection(line, &open) {
             self.pause(node);
         }
         answer
     }
 
-    /// Everybody who needs a node at the same time shares one connection.
-    async fn connect(&self, node: &NodeName) -> std::result::Result<Arc<Node>, NodeError> {
-        let turn = self.connecting.lock().unwrap().entry(node.clone()).or_default().clone();
+    fn open_connection(&self, line: &Line) -> Option<Arc<Node>> {
+        let mut connections = self.connections.lock().unwrap();
+        let (open, used) = connections.get_mut(line)?;
+        *used = Instant::now();
+        Some(open.clone())
+    }
+
+    /// Whoever needs the same one at the same time shares it.
+    async fn connect(&self, line: &Line) -> std::result::Result<Arc<Node>, NodeError> {
+        let node = &line.node;
+        let turn = {
+            let mut connecting = self.connecting.lock().unwrap();
+            connecting.retain(|_, turn| Arc::strong_count(turn) > 1);
+            connecting.entry(line.clone()).or_default().clone()
+        };
         let _turn = turn.lock().await;
-        if let Some(open) = self.connections.lock().unwrap().get(node) {
-            return Ok(open.clone());
+        if let Some(open) = self.open_connection(line) {
+            return Ok(open);
         }
         if self.is_away(node) {
             return Err(NodeError::Away("it didn't answer a moment ago".to_string()));
         }
         let proxy = self.proxy.lock().unwrap().clone();
-        match Node::connect_through(proxy.as_deref(), &node.address, node.id.as_deref(), &self.identity).await {
+        match Node::connect_through(proxy.as_deref(), &node.address, node.id.as_deref(), &FalconPeerIdentity::generate()).await {
             Ok(open) => {
                 let open = Arc::new(open);
-                self.connections.lock().unwrap().insert(node.clone(), open.clone());
+                let mut connections = self.connections.lock().unwrap();
+                while connections.len() >= MOST_OPEN {
+                    let oldest = connections.iter().min_by_key(|(_, (_, used))| *used).map(|(line, _)| line.clone());
+                    oldest.and_then(|line| connections.remove(&line));
+                }
+                connections.insert(line.clone(), (open.clone(), Instant::now()));
                 Ok(open)
             }
             Err(why) => {
@@ -356,11 +405,11 @@ impl Delivery {
     }
 
     /// Only this one, and whether it was still in use.
-    fn forget_connection(&self, node: &NodeName, ended: &Arc<Node>) -> bool {
+    fn forget_connection(&self, line: &Line, ended: &Arc<Node>) -> bool {
         let mut connections = self.connections.lock().unwrap();
-        let same = connections.get(node).is_some_and(|open| Arc::ptr_eq(open, ended));
+        let same = connections.get(line).is_some_and(|(open, _)| Arc::ptr_eq(open, ended));
         if same {
-            connections.remove(node);
+            connections.remove(line);
         }
         same
     }

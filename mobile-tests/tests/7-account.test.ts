@@ -13,7 +13,7 @@ let oldPhone = '';
 
 /** Which phone signed the key that requests to the username are locked with. Nobody can send one if it isn't linked any more. */
 async function signedBy() {
-  const found = await (await fetch(`${RELAY.replace('10.0.2.2', '127.0.0.1')}/v1/handles/${username}`)).json();
+  const found = await (await fetch(`${RELAY.split(',')[0].replace('10.0.2.2', '127.0.0.1')}/v1/handles/${username}`)).json();
   return JSON.parse(found.sealed_intro_proof_json).device as string;
 }
 

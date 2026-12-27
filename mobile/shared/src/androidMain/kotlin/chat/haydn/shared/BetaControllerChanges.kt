@@ -173,7 +173,7 @@ suspend fun AndroidHaydnBetaController.awaitNews(): Boolean {
 private fun AndroidHaydnBetaController.changesToHold(): List<HeldChanges>? {
     val last = changeMemory.last ?: return null
     // A linked browser can ask for something at any time.
-    if (bundle.browserLinks.isNotEmpty() || state.value.accountDeletion != null) return null
+    if (bundle.browserLinks.isNotEmpty() || state.value.accountDeletion != null || quilibriumMemory.stopped.isNotEmpty()) return null
     val now = PlatformCrypto.nowEpochMillis()
     if (last.silent.isEmpty()) {
         if (chatsWithNews(last, now)?.isEmpty() != true) return null

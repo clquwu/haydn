@@ -41,14 +41,13 @@ class OperatorFailoverPool(
         fun isHealthy(nowMs: Long, cooldownMs: Long) = advertisedHealthy && !coolingDown(nowMs, cooldownMs)
     }
 
-    /** Several requests use one pool at the same time, so each change replaces the whole map. */
+    /** Also has servers of single chats, which are not among [operators]. Several requests use one pool at the same time, so each change replaces the whole map. */
     private val table = AtomicReference<Map<Pair<String, OperatorCapability>, Slot>>(emptyMap())
 
     private fun slot(op: String, cap: OperatorCapability): Slot = table.load()[op to cap] ?: Slot()
 
     private fun update(operatorUrl: String, cap: OperatorCapability, change: (Slot) -> Slot) {
         val norm = operatorUrl.trim().trimEnd('/')
-        if (norm !in operators) return
         while (true) {
             val before = table.load()
             if (table.compareAndSet(before, before + ((norm to cap) to change(before[norm to cap] ?: Slot())))) return
@@ -77,6 +76,9 @@ class OperatorFailoverPool(
     /** Return all operators currently healthy for [capability] (used for multi-TURN & dual voice mirroring). */
     fun healthyFor(capability: OperatorCapability, nowMs: Long): List<String> =
         operators.filter { slot(it, capability).isHealthy(nowMs, failureCooldownMs) }
+
+    fun justFailed(operatorUrl: String, capability: OperatorCapability, nowMs: Long): Boolean =
+        slot(operatorUrl.trim().trimEnd('/'), capability).coolingDown(nowMs, failureCooldownMs)
 
     /** Operators whose last request for [capability] didn't just fail, whatever they say about themselves. */
     fun withoutRecentFailure(capability: OperatorCapability, nowMs: Long): List<String> =

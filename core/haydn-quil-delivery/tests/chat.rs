@@ -10,14 +10,19 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const DAY: u64 = 24 * 60 * 60 * 1000;
 static AHEAD: AtomicU64 = AtomicU64::new(0);
 
-/// Tests that change it, or that need the real time, run one after another, see [`clock_is_mine`].
+/// Tests that change it run alone, see [`clock_is_mine`]. All others hold [`clock_stays`].
 fn clock() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64 + AHEAD.load(Ordering::SeqCst)
 }
 
-async fn clock_is_mine() -> tokio::sync::MutexGuard<'static, ()> {
-    static MINE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-    let guard = MINE.lock().await;
+static CLOCK: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+
+async fn clock_stays() -> tokio::sync::RwLockReadGuard<'static, ()> {
+    CLOCK.read().await
+}
+
+async fn clock_is_mine() -> tokio::sync::RwLockWriteGuard<'static, ()> {
+    let guard = CLOCK.write().await;
     AHEAD.store(0, Ordering::SeqCst);
     guard
 }
@@ -228,6 +233,7 @@ async fn a_chat_goes_on_over_nodes_while_the_server_is_down() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn any_one_node_can_be_down_at_any_time() {
+    let _clock = clock_stays().await;
     let mut nodes = three_nodes().await;
     let mut phones = two_phones(names(&nodes), 2);
     phones[0].send("while all are there");
@@ -245,6 +251,7 @@ async fn any_one_node_can_be_down_at_any_time() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn messages_wait_until_a_node_is_back_and_survive_a_restart() {
+    let _clock = clock_stays().await;
     let mut nodes = three_nodes().await;
     let mut phones = two_phones(names(&nodes), 2);
     nodes.iter().for_each(|node| node.set_full(true));
@@ -276,6 +283,7 @@ async fn messages_wait_until_a_node_is_back_and_survive_a_restart() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_chat_can_move_to_other_nodes() {
+    let _clock = clock_stays().await;
     let before = three_nodes().await;
     let mut phones = two_phones(names(&before), 2);
     talk(&mut phones, 1).await;
@@ -329,6 +337,7 @@ async fn what_lies_on_nodes_that_a_chat_left_is_still_read() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_node_that_was_set_up_anew_gets_everything_again() {
+    let _clock = clock_stays().await;
     let mut nodes = three_nodes().await;
     let mut phones = two_phones(names(&nodes), 3);
     talk(&mut phones, 1).await;
@@ -352,6 +361,7 @@ async fn a_node_that_was_set_up_anew_gets_everything_again() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn nothing_waits_for_an_answer_over_a_network_that_is_gone() {
+    let _clock = clock_stays().await;
     let nodes = three_nodes().await;
     let mut phones = two_phones(names(&nodes), 2);
     talk(&mut phones, 1).await;
@@ -377,6 +387,7 @@ async fn talk_after(phones: &mut [Phone; 2], waiting: &str) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn what_no_node_takes_goes_over_the_server() {
+    let _clock = clock_stays().await;
     let nodes = three_nodes().await;
     let mut phones = two_phones(names(&nodes), 2);
     talk(&mut phones, 1).await;
@@ -568,6 +579,7 @@ fn what_the_own_store_refuses_is_never_sent() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn rubbish_in_an_inbox_changes_nothing() {
+    let _clock = clock_stays().await;
     let nodes = three_nodes().await;
     let mut phones = two_phones(names(&nodes), 2);
     talk(&mut phones, 1).await;
@@ -605,6 +617,7 @@ async fn rubbish_in_an_inbox_changes_nothing() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_deleted_chat_leaves_nothing_behind() {
+    let _clock = clock_stays().await;
     let nodes = three_nodes().await;
     let mut phones = two_phones(names(&nodes), 2);
     talk(&mut phones, 1).await;
@@ -704,6 +717,7 @@ async fn proxy(asked: Arc<Mutex<Vec<String>>>) -> (String, tokio::task::JoinHand
 
 #[tokio::test(flavor = "multi_thread")]
 async fn with_a_proxy_nothing_goes_around_it() {
+    let _clock = clock_stays().await;
     let nodes = three_nodes().await;
     let mut phones = two_phones(names(&nodes), 2);
     talk(&mut phones, 1).await;
@@ -727,6 +741,7 @@ async fn with_a_proxy_nothing_goes_around_it() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn whoever_needs_a_node_at_the_same_time_shares_one_connection() {
+    let _clock = clock_stays().await;
     let nodes = three_nodes().await;
     let mut phones = two_phones(names(&nodes), 3);
     phones[0].send("one");
@@ -734,5 +749,58 @@ async fn whoever_needs_a_node_at_the_same_time_shares_one_connection() {
     // Reading and sending wait for each other only among themselves.
     let (read, sent) = tokio::join!(phones[0].quil.receive(None), phones[0].quil.send(&group));
     assert!(read.unwrap().away.is_empty() && sent.unwrap().away.is_empty());
-    assert_eq!(nodes.iter().map(StandIn::connections).collect::<Vec<_>>(), [1, 1, 1]);
+    assert_eq!(nodes.iter().map(StandIn::connections).collect::<Vec<_>>(), [2, 2, 2], "one for today, and one for all days before");
+    phones[0].quil.receive(None).await.unwrap();
+    assert!(nodes.iter().all(|node| node.connections() <= 3), "the second stays closed, except around midnight");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn each_day_has_another_inbox_and_nothing_gets_lost_at_midnight() {
+    let _mine = clock_is_mine().await;
+    let nodes = three_nodes().await;
+    let mut phones = two_phones(names(&nodes[..1]), 1);
+    let to_midnight = DAY - clock() % DAY;
+    // Written just before midnight, and only read after it, by a phone that never stopped.
+    AHEAD.store(to_midnight - 60_000, Ordering::SeqCst);
+    talk(&mut phones, 1).await;
+    phones[0].send("late");
+    phones[0].sync().await;
+    AHEAD.store(to_midnight + 60_000, Ordering::SeqCst);
+    phones[0].send("early");
+    phones[0].sync().await;
+    phones[1].sync().await;
+    assert_eq!(phones[1].read, ["late", "early"]);
+    phones[1].read.clear();
+    // Asleep for a few days, in which its own timers may have stood still.
+    for day in 1..=3 {
+        AHEAD.store(to_midnight + day * DAY + DAY / 2, Ordering::SeqCst);
+        phones[0].send(&format!("day {day}"));
+        phones[0].sync().await;
+    }
+    phones[1].sync().await;
+    assert_eq!(phones[1].read, ["day 1", "day 2", "day 3"]);
+    let inboxes: std::collections::BTreeSet<_> = nodes[0].messages().into_iter().map(|message| message.address).collect();
+    assert_eq!(inboxes.len(), 5 + 2, "one for each of five days, and two where the other phone answered and confirmed");
+    AHEAD.store(0, Ordering::SeqCst);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phone_keeps_to_what_a_node_takes_from_one_sender() {
+    let _mine = clock_is_mine().await;
+    let nodes = three_nodes().await;
+    let mut phones = two_phones(names(&nodes[..1]), 1);
+    let group = phones[0].chat.group.clone();
+    for n in 0..125 {
+        phones[0].send(&n.to_string());
+        phones[0].quil.send(&group).await.unwrap();
+    }
+    assert_eq!(nodes[0].messages().len(), 120);
+    assert!(phones[0].quil.is_waiting(&group).unwrap(), "the rest can go over a server");
+    phones[0].restart();
+    assert!(!phones[0].quil.send(&group).await.unwrap().refused.is_empty(), "it still knows after a restart");
+    AHEAD.store(DAY / 24 + 60_000, Ordering::SeqCst);
+    phones[0].quil.send(&group).await.unwrap();
+    phones[1].sync().await;
+    assert_eq!(phones[1].read, (0..125).map(|n| n.to_string()).collect::<Vec<_>>());
+    AHEAD.store(0, Ordering::SeqCst);
 }

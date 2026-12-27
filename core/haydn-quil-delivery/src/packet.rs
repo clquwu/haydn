@@ -1,5 +1,5 @@
 //! What lies in an inbox: one or more pieces of encrypted chat records, sealed again with a key that only the two phones
-//! of the chat have. A node sees the size, the time and the inbox.
+//! of the chat have. A node sees the time, the inbox, and which of a few sizes it has.
 
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::XChaCha20Poly1305;
@@ -8,12 +8,14 @@ use sha2::{Digest, Sha256};
 
 pub type ItemId = [u8; 16];
 
-const VERSION: u8 = 1;
+const VERSION: u8 = 2;
 const NONCE: usize = 24;
 const TAG: usize = 16;
 /// One node takes 64 KiB with the address and time around it.
 pub const ROOM: usize = haydn_quil_client::node::MAX_MESSAGE - 64 - NONCE - TAG;
 const HEAD: usize = 4;
+/// Everything is filled up to one of these, so that its size says little about what is in it.
+const SIZES: [usize; 6] = [2 << 10, 4 << 10, 8 << 10, 16 << 10, 32 << 10, ROOM + NONCE + TAG];
 pub const PART_HEAD: usize = 16 + 2 + 2 + 1 + 4;
 pub const MOST_ACKS: usize = 200;
 
@@ -33,7 +35,7 @@ pub struct Packet {
     pub parts: Vec<Part>,
 }
 
-/// One direction of a chat.
+/// One direction of a chat on one day. The next day it has another inbox, so that nobody can follow a chat for long.
 #[derive(Clone)]
 pub struct Lane {
     pub inbox: [u8; 32],
@@ -42,14 +44,15 @@ pub struct Lane {
 
 impl Lane {
     /// `from_owner`: what the chat's owner writes. The other person writes into the other lane.
-    pub fn new(secret: &[u8; 32], from_owner: bool) -> Self {
+    /// `day` counts the days since 1970 in UTC.
+    pub fn new(secret: &[u8; 32], from_owner: bool, day: u64) -> Self {
         let derive = |name: &[u8]| -> [u8; 32] {
-            Sha256::new().chain_update(name).chain_update([from_owner as u8]).chain_update(secret).finalize().into()
+            Sha256::new().chain_update(name).chain_update([from_owner as u8]).chain_update(day.to_be_bytes()).chain_update(secret).finalize().into()
         };
-        let mut inbox = derive(b"haydn quilibrium inbox/1");
+        let mut inbox = derive(b"haydn quilibrium inbox/2");
         // Nodes put every other address into one big heap.
         inbox[0] = inbox[0] & 0x3f | 1;
-        Self { inbox, key: derive(b"haydn quilibrium key/1") }
+        Self { inbox, key: derive(b"haydn quilibrium key/2") }
     }
 
     pub fn seal(&self, packet: &Packet) -> Vec<u8> {
@@ -64,6 +67,8 @@ impl Lane {
             plain.extend((part.bytes.len() as u32).to_be_bytes());
             plain.extend(&part.bytes);
         }
+        let size = SIZES.into_iter().find(|size| *size >= NONCE + plain.len() + TAG).unwrap_or(NONCE + plain.len() + TAG);
+        plain.resize(size - NONCE - TAG, 0);
         let mut sealed = vec![0; NONCE];
         OsRng.fill_bytes(&mut sealed);
         let cipher = XChaCha20Poly1305::new(&self.key.into());
@@ -102,7 +107,7 @@ impl Lane {
             }
             packet.parts.push(part);
         }
-        rest.is_empty().then_some(packet)
+        rest.iter().all(|byte| *byte == 0).then_some(packet)
     }
 }
 
@@ -152,7 +157,7 @@ mod tests {
 
     #[test]
     fn only_the_other_phone_can_write_into_a_lane() {
-        let lane = Lane::new(&[7; 32], true);
+        let lane = Lane::new(&[7; 32], true, 20_000);
         let packet = Packet {
             got: vec![[1; 16], [2; 16]],
             parts: vec![Part { item: [3; 16], index: 0, total: 1, kind: 1, bytes: b"record".to_vec() }],
@@ -160,7 +165,7 @@ mod tests {
         let sealed = lane.seal(&packet);
         assert_eq!(lane.open(&sealed), Some(packet));
         assert_ne!(lane.seal(&Packet::default()), lane.seal(&Packet::default()));
-        for other in [Lane::new(&[7; 32], false), Lane::new(&[8; 32], true)] {
+        for other in [Lane::new(&[7; 32], false, 20_000), Lane::new(&[8; 32], true, 20_000), Lane::new(&[7; 32], true, 20_001)] {
             assert_ne!(other.inbox, lane.inbox);
             assert_eq!(other.open(&sealed), None);
         }
@@ -174,8 +179,22 @@ mod tests {
     }
 
     #[test]
+    fn a_packet_has_one_of_a_few_sizes() {
+        let lane = Lane::new(&[7; 32], true, 20_000);
+        let mut sizes = std::collections::BTreeSet::new();
+        for length in (0..ROOM - HEAD - PART_HEAD).step_by(997).chain([ROOM - HEAD - PART_HEAD]) {
+            let part = Part { item: [3; 16], index: 0, total: 1, kind: 1, bytes: vec![0; length] };
+            let packet = Packet { got: vec![[1; 16]; usize::from(length < 60_000)], parts: vec![part] };
+            let sealed = lane.seal(&packet);
+            sizes.insert(sealed.len());
+            assert_eq!(lane.open(&sealed), Some(packet));
+        }
+        assert_eq!(sizes.into_iter().collect::<Vec<_>>(), SIZES);
+    }
+
+    #[test]
     fn small_items_share_a_packet_and_large_ones_are_cut() {
-        let lane = Lane::new(&[7; 32], true);
+        let lane = Lane::new(&[7; 32], true, 20_000);
         let small: Vec<_> = (0..20u8).map(|n| ([n; 16], 1, vec![n; 2_000])).collect();
         let packets = pack(&[[9; 16]], &small);
         assert_eq!(packets.len(), 1);

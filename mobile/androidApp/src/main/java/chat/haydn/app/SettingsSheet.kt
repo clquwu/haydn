@@ -129,7 +129,7 @@ internal fun SettingsSheet(
                 SheetDivider()
                 SettingSwitchRow(
                     title = "Hide my IP address from contacts",
-                    subtitle = "Files, voice notes and calls go through a server. If it’s unavailable, they stop.",
+                    subtitle = "Calls then go through a server, and stop if it’s unavailable. While this is off, people in your calls and voice channels can see your IP address.",
                     checked = state.hideIpFromContacts,
                     modifier = inset,
                     onCheckedChange = onToggleHideIp,
@@ -158,7 +158,7 @@ internal fun SettingsSheet(
                 }
                 SheetDivider()
                 ExpandableRow("Who can see what?", Icons.Rounded.Visibility) {
-                    state.privacyTransparencyRows(serverList).forEach { row ->
+                    state.privacyTransparencyRows(serverList, canUseQuilibrium).forEach { row ->
                         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             Text(row.observer, style = MaterialTheme.typography.titleSmall)
                             SheetHint(row.visibility)
@@ -201,7 +201,7 @@ internal fun SettingsSheet(
                 if (canUseQuilibrium) {
                     SettingSwitchRow(
                         title = "Send messages over Quilibrium",
-                        subtitle = "A network of nodes that many people run. They see your IP address, but not your account or what you write. It’s used in chats where both of you turn this on. Files, calls and usernames still need Haydn’s servers.",
+                        subtitle = "A network of nodes that many people run. They see your IP address, but not your account or what you write. It’s used in chats where both of you have this on. Files, calls and usernames still need Haydn’s servers.",
                         checked = state.messagesOverQuilibrium,
                         modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
                         onCheckedChange = { on -> scope.launch { saveOrSay(context) { controller.updatePrivacySettings(messagesOverQuilibrium = on) } } },

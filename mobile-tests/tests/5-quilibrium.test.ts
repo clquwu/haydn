@@ -4,32 +4,21 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { APP, expect, serial, test, textsOn, type Phone } from './support/phones';
 import { adb, arrivesBelow, lock, notifications, openActions, openChat, openTab, pushFixture, send, servers, setOffline, tapNewestPhoto, text, unlock } from './support/haydn';
+import { forgetLog, goesOverNodes, log, open, talk, turn, wait, writeNodes } from './support/quilibrium';
 
 // Needs the chat from 1-chat.test.ts and private Quilibrium nodes on this computer, never the public network:
 //   HAYDN_QUIL_NODES='10.0.2.2:8340 Qm…,10.0.2.2:8350 Qm…'
 const nodes = (process.env.HAYDN_QUIL_NODES ?? '').split(',').filter(Boolean);
 /** Their processes on this computer, to freeze them. */
 const processes = (process.env.HAYDN_QUIL_PIDS ?? '').split(' ').filter(Boolean).map(Number);
-const TITLE = 'Send messages over Quilibrium';
 const tag = Date.now().toString(36).slice(-4);
-const wait = (seconds: number) => new Promise((done) => setTimeout(done, seconds * 1_000));
-const open = (phone: Phone) => adb(phone, 'shell', `am start -n ${APP}/.MainActivity`);
-/** What the app's test build says about it. */
-const log = (phone: Phone) => adb(phone, 'logcat', '-d', '-s', 'HaydnQuilibrium:*').toString();
-/** Android 10 sometimes says "failed to clear the 'main' log", and does it the next time. */
-const forgetLog = (phone: Phone) => {
-  for (let i = 0; i < 4; i++) try { return adb(phone, 'logcat', '-c'); } catch { /* Again. */ }
-  return adb(phone, 'logcat', '-c');
-};
-
 /** The first one plays Haydn's own node, the others belong to other people. */
 const operators = ['Haydn', 'Anna', 'Ben'];
 
 test.skip(!nodes.length || nodes.some((node) => !node.startsWith('10.0.2.2:')), 'no private nodes');
 
 function setNodes(phone: Phone, only = nodes) {
-  const known = only.map((node, i) => `${node} ${operators[i] ?? 'Cleo'}`);
-  adb(phone, 'shell', `run-as ${APP} sh -c 'echo "${known.join('\\n')}" > files/quilibrium-nodes'`);
+  writeNodes(phone, only.map((node, i) => `${node} ${operators[i] ?? 'Cleo'}`));
 }
 
 /** The nodes that took each of this phone's last messages, from what it keeps to send them again. */
@@ -48,41 +37,19 @@ function takenBy(phone: Phone): string[][] {
   }
 }
 
-async function turn(phone: Phone, on: boolean) {
-  await phone.screen.keyboard.hide();
-  await openTab(phone, 'You');
-  const row = text(phone, TITLE);
-  for (let i = 0; i < 9 && !(await row.isVisible()); i++) await phone.screen.swipe('up');
-  // It may have been the other way already.
-  for (let i = 0; i < 2; i++) {
-    forgetLog(phone);
-    await row.tap();
-    await expect.poll(() => log(phone)).toMatch(/turned (on|off)/);
-    if (log(phone).includes(on ? 'turned on' : 'turned off')) break;
-  }
-  await openTab(phone, 'Chats');
-}
-
-async function talk(from: Phone, to: Phone, message: string, timeout = 30_000) {
-  await send(from, message);
-  await expect(text(to, message).last()).toBeVisible({ timeout });
-}
-
-/** Sends until it goes over the nodes, which both phones first have to agree on. */
-async function goesOverNodes(alice: Phone, bob: Phone, timeout = 60_000) {
-  const until = Date.now() + timeout;
-  for (let i = 0; ; i++) {
-    [alice, bob].forEach(forgetLog);
-    await talk(alice, bob, `Agreed ${tag} ${i}`);
-    await talk(bob, alice, `Yes ${tag} ${i}`);
-    if ([alice, bob].every((phone) => log(phone).includes('sent to nodes'))) return;
-    if (Date.now() > until) throw new Error(`still over the servers\n${log(alice)}\n${log(bob)}`);
-    await wait(3);
-  }
-}
-
 test.beforeAll(({ phones: { alice, bob } }) => {
   for (const phone of [alice, bob]) setNodes(phone);
+});
+
+test('a chat moves by itself, because the setting is on from the start', async ({ phones: { alice, bob } }) => {
+  test.setTimeout(240_000);
+  for (const phone of [alice, bob]) {
+    adb(phone, 'shell', `am force-stop ${APP}`);
+    open(phone);
+  }
+  await openChat(alice, 'Bob');
+  await openChat(bob, 'Alice');
+  await goesOverNodes(alice, bob, tag);
 });
 
 test('one alone changes nothing, both together move the chat', async ({ phones: { alice, bob } }) => {
@@ -102,7 +69,7 @@ test('one alone changes nothing, both together move the chat', async ({ phones: 
   expect(log(alice)).not.toContain('sent to nodes');
   await turn(bob, true);
   await openChat(bob, 'Alice');
-  await goesOverNodes(alice, bob);
+  await goesOverNodes(alice, bob, tag);
 });
 
 test('one copy goes to a node of Haydn, the other to somebody else', async ({ phones: { alice, bob } }) => {
@@ -210,7 +177,7 @@ test('any node can stop answering, and all of them', async ({ phones: { alice, b
     processes.forEach((node) => process.kill(node, 'SIGCONT'));
   }
   // One that didn't answer gets a pause.
-  await goesOverNodes(alice, bob, 120_000);
+  await goesOverNodes(alice, bob, tag, 120_000);
 });
 
 test('a chat that moves to other nodes still gets what lies on the old ones', async ({ phones: { alice, bob } }) => {
@@ -225,7 +192,7 @@ test('a chat that moves to other nodes still gets what lies on the old ones', as
       }
       await openChat(alice, 'Bob');
       await openChat(bob, 'Alice');
-      await goesOverNodes(alice, bob, 90_000);
+      await goesOverNodes(alice, bob, tag, 90_000);
       adb(reader, 'shell', `am force-stop ${APP}`);
       const message = `Before the move ${tag} for ${back}`;
       await send(writer, message);
@@ -245,7 +212,7 @@ test('a chat that moves to other nodes still gets what lies on the old ones', as
   }
   await openChat(alice, 'Bob');
   await openChat(bob, 'Alice');
-  await goesOverNodes(alice, bob, 90_000);
+  await goesOverNodes(alice, bob, tag, 90_000);
 });
 
 test('calls ring, connect and end', async ({ phones: { alice, bob } }) => {
@@ -275,7 +242,7 @@ test('turned off, it goes over the servers again', async ({ phones: { alice, bob
   // For the tests after this.
   await turn(bob, true);
   await openChat(bob, 'Alice');
-  await goesOverNodes(alice, bob);
+  await goesOverNodes(alice, bob, tag);
 });
 
 test('turned off while the other phone is away, nothing stays behind on the nodes', async ({ phones: { alice, bob } }) => {
@@ -301,7 +268,7 @@ test('turned off while the other phone is away, nothing stays behind on the node
   }
   await turn(alice, true);
   await openChat(alice, 'Bob');
-  await goesOverNodes(alice, bob, 120_000);
+  await goesOverNodes(alice, bob, tag, 120_000);
 });
 
 test('a group goes over it too, and a locked phone still hears of a message', async ({ phones: { alice, bob } }) => {

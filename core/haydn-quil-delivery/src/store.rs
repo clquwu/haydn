@@ -4,7 +4,6 @@ use coppice::{
     DeliveryConfig, DeliveryRegistration, Id, Outbound, Publication, QuotaAdmission, ReplicaLimits, ReplicaServer,
     SqliteReplicaStore, Transport as _,
 };
-use haydn_quil_client::identity::FalconPeerIdentity;
 use haydn_quil_client::node::Node;
 use rusqlite::{params, Connection, OptionalExtension as _};
 use serde::{Deserialize, Serialize};
@@ -26,6 +25,11 @@ pub(crate) const DAY: u64 = 24 * 60 * MINUTE;
 pub(crate) const SEND_AGAIN: u64 = 6 * DAY;
 /// For this long, nodes that a chat left are still read. The other phone may have written there and be off since.
 pub(crate) const READ_LEFT: u64 = 8 * DAY;
+/// What a node takes from one sender.
+const MOST_AN_HOUR: u64 = 120;
+const MOST_BYTES_AN_HOUR: u64 = 2 * 1024 * 1024;
+/// A chat has one place on each node, because its messages get later from inbox to inbox.
+const ALL_INBOXES: [u8; 1] = [0];
 /// Records this old are gone from Haydn servers too.
 const FORGET_RECORDS: u64 = 90 * DAY;
 /// Of one chat, in bytes. More than a whole record needs.
@@ -69,9 +73,9 @@ impl Chat {
         id(&self.group)
     }
 
-    pub(crate) fn lanes(&self) -> Result<(Lane, Lane)> {
-        let secret = id(&self.secret)?;
-        Ok((Lane::new(&secret, self.owner), Lane::new(&secret, !self.owner)))
+    /// Where this phone writes on a day, or where it reads.
+    pub(crate) fn lane(&self, mine: bool, day: u64) -> Result<Lane> {
+        Ok(Lane::new(&id(&self.secret)?, self.owner == mine, day))
     }
 }
 
@@ -107,16 +111,31 @@ pub(crate) struct Inner {
     ticked: Option<u64>,
 }
 
+/// A connection is only for one chat and day, and has an identity of its own. So a node can't tell by it which inboxes
+/// belong together. It still sees the phone's IP address.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct Line {
+    pub node: NodeName,
+    pub group: Id,
+    /// Or [`Self::OTHER_DAYS`].
+    pub day: u64,
+}
+
+impl Line {
+    /// For all days but today, and the one next to it around midnight. Only used for one look.
+    pub const OTHER_DAYS: u64 = u64::MAX;
+}
+
 pub struct Delivery {
     inner: Mutex<Inner>,
-    pub(crate) identity: FalconPeerIdentity,
-    pub(crate) connections: Mutex<HashMap<NodeName, Arc<Node>>>,
-    pub(crate) connecting: Mutex<HashMap<NodeName, Arc<tokio::sync::Mutex<()>>>>,
+    /// With when each was last used.
+    pub(crate) connections: Mutex<HashMap<Line, (Arc<Node>, Instant)>>,
+    pub(crate) connecting: Mutex<HashMap<Line, Arc<tokio::sync::Mutex<()>>>>,
     pub(crate) away_until: Mutex<HashMap<NodeName, Instant>>,
     /// When nodes that a chat left are read again.
     pub(crate) left_again: Mutex<HashMap<(Id, NodeName), Instant>>,
-    /// When the last day on a node is read again.
-    pub(crate) day_again: Mutex<HashMap<(Id, NodeName), Instant>>,
+    /// When the last day on a node is read again, and what time it was when it was last read at all.
+    pub(crate) day_again: Mutex<HashMap<(Id, NodeName), (Instant, u64)>>,
     pub(crate) proxy: Mutex<Option<String>>,
     /// Counts the phone's networks. Whatever waits for an answer over an earlier one gives up.
     pub(crate) network: tokio::sync::watch::Sender<u64>,
@@ -152,6 +171,8 @@ impl Delivery {
              CREATE TABLE IF NOT EXISTS places(grp BLOB NOT NULL, node TEXT NOT NULL, inbox BLOB NOT NULL, next INTEGER NOT NULL, PRIMARY KEY(grp, node, inbox));
              CREATE TABLE IF NOT EXISTS left_nodes(grp BLOB NOT NULL, address TEXT NOT NULL, id TEXT NOT NULL, since INTEGER NOT NULL, PRIMARY KEY(grp, address, id));
              CREATE TABLE IF NOT EXISTS read_everything(grp BLOB NOT NULL, node TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY(grp, node));
+             CREATE TABLE IF NOT EXISTS sent(node TEXT NOT NULL, at INTEGER NOT NULL, bytes INTEGER NOT NULL);
+             CREATE INDEX IF NOT EXISTS sent_to ON sent(node, at);
              CREATE TABLE IF NOT EXISTS news(grp BLOB PRIMARY KEY, count INTEGER NOT NULL);",
         )?;
         // The first test versions wrote them there.
@@ -160,7 +181,6 @@ impl Delivery {
         let store = SqliteReplicaStore::open(folder.join("records.sqlite"))?;
         Ok(Self {
             inner: Mutex::new(Inner { db, secrets, replica: ReplicaServer::new(store, QuotaAdmission, ReplicaLimits::default()), ticked: None }),
-            identity: FalconPeerIdentity::generate(),
             connections: Default::default(),
             connecting: Default::default(),
             away_until: Default::default(),
@@ -238,6 +258,8 @@ impl Delivery {
         }
         work.commit()?;
         inner.secrets.remove(&group);
+        drop(inner);
+        self.connections.lock().unwrap().retain(|line, _| line.group != group);
         Ok(())
     }
 
@@ -431,17 +453,33 @@ impl Inner {
         )?)
     }
 
-    pub fn place(&self, group: Id, node: &str, inbox: &[u8; 32]) -> Result<u64> {
+    /// Counts a message for a node, or says no. A node takes only so many from one sender, and because each chat has a
+    /// sender of its own here, this phone has to keep to that itself.
+    pub fn may_send(&self, node: &str, bytes: usize, now: u64) -> Result<bool> {
+        // Also what lies ahead, after the clock was set back.
+        self.db.prepare_cached("DELETE FROM sent WHERE at <= ?1 OR at > ?2")?.execute([now.saturating_sub(60 * MINUTE), now])?;
+        let (count, sum): (u64, u64) = self
+            .db
+            .prepare_cached("SELECT count(*), coalesce(sum(bytes), 0) FROM sent WHERE node = ?1")?
+            .query_row([node], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        if count >= MOST_AN_HOUR || sum + bytes as u64 > MOST_BYTES_AN_HOUR {
+            return Ok(false);
+        }
+        self.db.prepare_cached("INSERT INTO sent(node, at, bytes) VALUES(?1, ?2, ?3)")?.execute(params![node, now, bytes])?;
+        Ok(true)
+    }
+
+    pub fn place(&self, group: Id, node: &str) -> Result<u64> {
         let next = self
             .db
             .prepare_cached("SELECT next FROM places WHERE grp = ?1 AND node = ?2 AND inbox = ?3")?
-            .query_row(params![group, node, inbox], |row| row.get(0))
+            .query_row(params![group, node, ALL_INBOXES], |row| row.get(0))
             .optional()?;
         Ok(next.unwrap_or(0))
     }
 
-    pub fn set_place(&self, group: Id, node: &str, inbox: &[u8; 32], next: u64) -> Result<()> {
-        self.db.execute("INSERT OR REPLACE INTO places(grp, node, inbox, next) VALUES(?1, ?2, ?3, ?4)", params![group, node, inbox, next])?;
+    pub fn set_place(&self, group: Id, node: &str, next: u64) -> Result<()> {
+        self.db.execute("INSERT OR REPLACE INTO places(grp, node, inbox, next) VALUES(?1, ?2, ?3, ?4)", params![group, node, ALL_INBOXES, next])?;
         Ok(())
     }
 

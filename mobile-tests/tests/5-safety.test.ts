@@ -23,7 +23,7 @@ async function openSetting(phone: Phone, label: string | RegExp) {
 
 test('a username can be removed, and nobody finds it afterwards', async ({ phones: { alice } }) => {
   const name = `gone_${tag}`;
-  const found = async () => (await fetch(`${RELAY.replace('10.0.2.2', '127.0.0.1')}/v1/handles/${name}`)).status;
+  const found = async () => (await fetch(`${RELAY.split(',')[0].replace('10.0.2.2', '127.0.0.1')}/v1/handles/${name}`)).status;
   await (await openSetting(alice, 'Username')).tap();
   await fill(alice.screen.getByRole('textfield').last(), name);
   await alice.screen.keyboard.hide();

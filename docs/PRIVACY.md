@@ -40,17 +40,18 @@ Servers keep encrypted backups of all this for about 8 days, and of message back
 - **A linked browser contacts one server directly.** (The first version of the app can't link one yet.) That server sees the computer's IP address together with your account number, even if your phone uses two servers or a proxy. To hide it, use a VPN or Tor on the computer too.
 - **The page that shows your chats in a browser comes from a website.** Whoever runs that website, or breaks into it, could change the page and read your chats there. The app on your phone doesn't have this weakness.
 - If you remove a browser that is offline, the chats on its screen stay readable there until it's online again or the tab is closed. The same is true if its server holds the news back.
-- Your contacts don't see your IP address while **Hide my IP address from contacts** is on. Calls then go through a call server, which can't listen.
+- **People in your calls and voice channels can see your IP address**, because calls connect directly when they can. In a voice channel of a public Space these can be strangers. To prevent that, turn on **Hide my IP address from contacts**. It is off at first. Calls then go through a call server, which can't listen. Messages, files and voice notes never show your address to contacts.
 - **During a call, one server can link your IP address and your account.** The app contacts the call server directly. It runs on one of your chat's servers, which also knows which account asked for it. It sees the addresses and the amount of data.
 
 ## Messages over Quilibrium
 
-**Not in the released app yet.** It works in test builds, on nodes of our own, and is off until you turn it on.
+**Not in the released app yet.** It works in test builds, on nodes of our own. The setting is on from the start, and does nothing as long as the app knows no nodes.
 
-[Quilibrium](https://quilibrium.com) is a network of nodes that many people run. In a chat where both people turned this on, messages go over its nodes instead of Haydn's servers.
+[Quilibrium](https://quilibrium.com) is a network of nodes that many people run. In a chat where both people have this on, messages go over its nodes instead of Haydn's servers.
 
-- **A node sees** your IP address, when you look for messages, and the time and size of each encrypted message in an inbox with a random address. One phone writes there and the other one reads, so a node can tell **which two IP addresses chat with each other**. The app contacts nodes directly. With a proxy they see the proxy's address.
-- **A node can also tell which inboxes belong to the same phone**, because one connection asks for all of them. That is true with a proxy too.
+- **A node sees** your IP address, when you look for messages, and the time of each encrypted message in an inbox with a random address. One phone writes there and the other one reads, so a node can tell **which two IP addresses chat with each other**. The app contacts nodes directly, and not through Haydn's servers, so that it needs those less. With a proxy they see the proxy's address.
+- Each chat gets a new inbox every day, and messages are filled up to one of six sizes. So a node learns little from the size, and can't follow an inbox for longer than a day. It can still follow your IP address.
+- **By your IP address, a node can also tell which inboxes belong to the same phone.** Each chat has a connection and an identity of its own, so with a proxy, or an address that you share with many people, that is a guess from the times.
 - **A node doesn't see** your accounts, your usernames, or anything you write.
 - Each message goes to two nodes. Once Haydn runs some of its own, one copy is on one of ours, and the other on somebody else's. **We could then put together** the times and IP addresses that our nodes see with what our servers know about accounts. As long as we run all of Haydn's own servers we could do that without Quilibrium too. Once somebody independent runs one of them, a node of ours is the weaker spot.
 - Nodes delete messages after 7 days. The sender's phone sends one again if the other phone didn't get it by then.

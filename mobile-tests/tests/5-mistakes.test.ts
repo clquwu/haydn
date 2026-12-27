@@ -59,6 +59,10 @@ test('wrong network addresses can’t be saved, and the sheet says what is wrong
     await fill(boxes.nth(index), '');
     await alice.screen.keyboard.hide();
     await expect(text(alice, message)).not.toBeVisible();
+    // It can have opened only now, and then the next field lies under it.
+    await wait(1);
+    await alice.screen.keyboard.hide();
+    await wait(1);
   }
   adb(alice, 'shell', 'input keyevent KEYCODE_BACK');
 });
