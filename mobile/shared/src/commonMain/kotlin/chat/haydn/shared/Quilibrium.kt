@@ -33,6 +33,9 @@ fun nodesForChat(known: List<KnownNode>, order: (KnownNode) -> String): List<Qui
     return (ours.take(1) + spread.take(NODES_PER_CHAT - 2) + ours.drop(1) + spread.drop(NODES_PER_CHAT - 2)).take(NODES_PER_CHAT).map { it.node }
 }
 
+private const val MAX_CONFIG = 16 * 1024
+private const val MAX_NODES = 8
+
 /** How one chat goes over Quilibrium. Everything is hex. */
 @Serializable
 data class QuilibriumRoute(
@@ -51,11 +54,6 @@ data class QuilibriumRoute(
             nodes.all { it.address.length in 3..300 && it.id.length in 10..100 } && nodes.distinctBy { it.address }.size == nodes.size
 
     private fun isHex(c: Char) = c in '0'..'9' || c in 'a'..'f'
-
-    private companion object {
-        const val MAX_CONFIG = 16 * 1024
-        const val MAX_NODES = 8
-    }
 }
 
 /** What one phone tells the other. */

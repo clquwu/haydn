@@ -991,11 +991,71 @@ async fn a_letterbox_that_goes_one_way_believes_nobody() {
     AHEAD.store(0, Ordering::SeqCst);
 }
 
+/// Whoever changed something may be off for days after that, so nothing sends it again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_letter_is_still_found_after_days_away() {
+    let _mine = clock_is_mine().await;
+    let nodes = three_nodes().await;
+    let [(anna, chat, _a), (slept, _, _b)] = letterbox(&nodes, true);
+    let [_, (stopped, theirs, folder)] = letterbox(&nodes, true);
+    for phone in [&slept, &stopped] {
+        phone.receive(None).await.unwrap();
+    }
+    drop(stopped);
+    AHEAD.store(DAY, Ordering::SeqCst);
+    anna.post(&chat.group, b"a device was removed").unwrap();
+    anna.send(&chat.group).await.unwrap();
+    AHEAD.store(6 * DAY, Ordering::SeqCst);
+    let secrets = [(theirs.group.clone(), theirs.secret.clone())].into();
+    let restarted = Arc::new(Delivery::open_with_clock(folder.path(), &secrets, clock).unwrap());
+    for phone in [slept, restarted] {
+        phone.receive(None).await.unwrap();
+        assert_eq!(phone.letters(&chat.group).unwrap().len(), 1);
+    }
+    AHEAD.store(0, Ordering::SeqCst);
+}
+
 async fn both_twice(phones: &mut [Phone; 2]) {
     for _ in 0..2 {
         for phone in phones.iter_mut() {
             phone.sync().await;
         }
+    }
+}
+
+/// Somebody waits while a chat is set up, so each step only brings one copy and only looks where the other phone writes now.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chat_is_set_up_with_quick_looks_and_loses_nothing() {
+    let _clock = clock_stays().await;
+    let nodes = three_nodes().await;
+    let (mut phones, ids) = two_strangers(names(&nodes), 2);
+    phones.iter_mut().for_each(Phone::move_to_nodes);
+    let group = phones[0].chat.group.clone();
+    for phone in &phones {
+        phone.quil.prepare(&group).await.unwrap();
+    }
+    let plan = InventoryPlan::new(&ids).unwrap();
+    for publisher in plan.publishers() {
+        let letters = provision(&mut phones, &ids, &plan, publisher);
+        for _ in 0..2 {
+            for phone in phones.iter_mut() {
+                phone.quil.receive_new(&group).await.unwrap();
+                phone.read(false);
+                phone.quil.send_first(&group).await.unwrap();
+                assert!(!phone.quil.is_waiting(&group).unwrap());
+            }
+        }
+        accept(&mut phones, &ids, letters);
+    }
+    phones[0].device.change_members(&ids, Policy::None).unwrap();
+    // The next usual round brings the second copies, and reads what the quick ones left out.
+    let sent = phones[0].quil.send(&group).await.unwrap();
+    assert!(sent.thin.is_empty() && sent.refused.is_empty(), "{sent:?}");
+    both_twice(&mut phones).await;
+    phones[1].device.sync().unwrap();
+    talk(&mut phones, 2).await;
+    for phone in &phones {
+        assert!(phone.route.asked_server.lock().unwrap().is_empty());
     }
 }
 

@@ -67,6 +67,7 @@ class GifUiTest {
         assertTrue(gifProblem(gif(65535, 65535))!!.contains("too large"))
         assertTrue(gifProblem("not a picture".encodeToByteArray())!!.contains("isn’t a GIF"))
         assertTrue(gifProblem("GIF89a".encodeToByteArray())!!.contains("isn’t a GIF"))
+        assertTrue(gifProblem("RIFF1234WEBP".encodeToByteArray())!!.contains("isn’t a GIF"))
     }
 
     @Test fun mapperRecognizesMimeOrLegacyExtensionInDirectAndGroupMessages() {

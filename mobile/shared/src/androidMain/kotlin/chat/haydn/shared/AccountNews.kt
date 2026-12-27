@@ -170,7 +170,7 @@ internal suspend fun AndroidHaydnBetaController.syncAccountNews(serversTell: Boo
             try {
                 hearAccountNews(contact, letter.body)
             } catch (e: IOException) {
-                // It couldn't be saved, so it stays in the box.
+                // It couldn't be saved or used yet, so it stays in the box.
                 return@serializedTx
             } catch (e: Exception) {
                 if (testBuild) android.util.Log.w("HaydnQuilibrium", "news that nobody signed: ${e.message}")
@@ -186,8 +186,13 @@ private suspend fun AndroidHaydnBetaController.hearAccountNews(contact: String, 
     require(news.account == contact && news.statements.size <= 2 * MOST_STATEMENTS) { "about somebody else" }
     val known = bundle.peerStatementsJson[contact] ?: return
     val revision = verifyStatementJsonAndMeta(contact, known, previousJson = null).revision
-    val newer = newerStatements(news.statements.map { verifyStatementJsonAndMeta(contact, it, previousJson = null).revision to it }, revision)
-    if (newer.isEmpty()) return
+    val told = news.statements.map { verifyStatementJsonAndMeta(contact, it, previousJson = null).revision to it }
+    val newer = newerStatements(told, revision)
+    if (newer.isEmpty()) {
+        // This phone missed so many changes that a server has to fill the gap first.
+        if (told.any { it.first > revision }) throw IOException("some changes in between are missing")
+        return
+    }
     noteStatements(contact, newer)
     if (testBuild) android.util.Log.i("HaydnQuilibrium", "heard about an account")
 }

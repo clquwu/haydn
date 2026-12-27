@@ -64,7 +64,11 @@ private val GIF_TILE_TYPES = GIF_TYPES + "image/jpeg"
 
 /** Why a chat couldn't show this GIF, or null if it can. */
 internal fun gifProblem(bytes: ByteArray): String? {
-    if (imageTypeOf(bytes) == "image/webp") return if (pixelsOf(bytes) in 1..MAX_GIF_PIXELS) null else "That GIF is too large. Choose a smaller one."
+    if (imageTypeOf(bytes) == "image/webp") return when (pixelsOf(bytes)) {
+        0L -> "That file isn’t a GIF. Choose another GIF."
+        in 1..MAX_GIF_PIXELS -> null
+        else -> "That GIF is too large. Choose a smaller one."
+    }
     if (bytes.size < 10 || !hasGifHeader(bytes)) return "That file isn’t a GIF. Choose another GIF."
     fun side(at: Int) = (bytes[at].toLong() and 0xff) or ((bytes[at + 1].toLong() and 0xff) shl 8)
     return if (side(6) * side(8) > MAX_GIF_PIXELS) "That GIF is too large. Choose a smaller one." else null
@@ -84,7 +88,8 @@ private const val MAX_ANIMATED_PIXELS = 1_000_000L
 private fun pixelsOf(image: ByteArray): Long {
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
     BitmapFactory.decodeByteArray(image, 0, image.size, bounds)
-    return bounds.outWidth.toLong() * bounds.outHeight
+    // Both are -1 for what isn't a picture.
+    return maxOf(bounds.outWidth, 0).toLong() * bounds.outHeight
 }
 
 private const val MAX_CACHED_BYTES = 24 * 1024 * 1024

@@ -483,6 +483,7 @@ internal fun PersistedBetaBundle.requestTo(name: String, found: ExactHandleLooku
         introText = first?.introText?.ifEmpty { null } ?: hello,
         sealedRequestJson = first?.sealedRequestJson.orEmpty(),
         submitted = first?.submitted == true,
+        setup = first?.setup,
     )
 }
 
@@ -512,6 +513,7 @@ internal suspend fun AndroidHaydnBetaController.sealUsernameRequest(
     lookup: ExactHandleLookup,
     requestId: String,
     introText: String,
+    setup: SetupOffer?,
 ): SealedUsernameRequest {
     val key = lookup.sealedIntroPubkeyHex.lowercase()
     check(Regex("^[0-9a-f]{64}$").matches(key) && lookup.sealedIntroProofJson.isNotBlank()) { HandlePolicy.CANNOT_SEAL }
@@ -539,6 +541,7 @@ internal suspend fun AndroidHaydnBetaController.sealUsernameRequest(
         aadString = "haydn.handle_req.v1|$handle|${lookup.accountId}|${bundle.appState.meAccountIdHex}|$requestId",
         displayName = bundle.appState.meName,
         introText = introText,
+        setup = setup,
     )
     return SealedUsernameRequest(sealed, signUsernameRequest(handle, lookup.accountId, requestId, sealed))
 }
@@ -561,10 +564,11 @@ internal suspend fun AndroidHaydnBetaController.sealWaitingUsernameRequest(
     val server = waiting.originOperatorUrl
     val lookup = (if (server.isEmpty()) relay.lookupExactHandle(waiting.handle) else relay.lookupExactHandleOnOperator(waiting.handle, server))
         ?.takeIf { it.accountId == waiting.targetAccount } ?: return null
+    val setup = newSetup()
     val request = try {
-        sealUsernameRequest(relay, waiting.handle, lookup, waiting.requestId, waiting.introText)
+        sealUsernameRequest(relay, waiting.handle, lookup, waiting.requestId, waiting.introText, setup?.offer)
     } catch (_: IllegalStateException) {
         return null
     }
-    return waiting.copy(sealedRequestJson = request.sealedJson, introProofJson = request.proofJson, senderDisplayName = "")
+    return waiting.copy(sealedRequestJson = request.sealedJson, introProofJson = request.proofJson, senderDisplayName = "", setup = setup)
 }

@@ -281,7 +281,8 @@ class AndroidHaydnBetaController(
     internal val changeMemory = ChangeMemory()
     internal val holdTimes = HoldTimes()
     internal val quilibrium = QuilibriumDelivery(File(appContext.noBackupFilesDir, "haydn-quilibrium"), { bundle.appState.socks5ProxyAddress }) {
-        bundle.conversationMeta.mapNotNull { (group, meta) -> meta.quilibrium.route?.let { group to it.secret } }.toMap()
+        bundle.chatsStartingOnNodes().mapValues { it.value.secret } +
+            bundle.conversationMeta.mapNotNull { (group, meta) -> meta.quilibrium.route?.let { group to it.secret } }
     }.also { NetworkWatch.endOthers = it::networkChanged }
     internal val quilibriumMemory = QuilibriumMemory()
     internal val newsMemory = NewsMemory()
@@ -1538,8 +1539,8 @@ class AndroidHaydnBetaController(
         // Audit R7-H05: if we already persisted an unsubmitted PendingOutgoingInvite for this token, reuse its
         // exact sealed envelope & receipt for idempotent reservation retry!
         // Metadata reduction: carry joiner display name inside the NTRU-sealed body (v2) instead of relay plaintext!
-        val sealedBodyV2 = SealedIntroCrypto.encodeInviteIntroV2(app.meName, trimmed)
         val existingPending = bundle.pendingOutgoingInvites[token]
+        var setup = existingPending?.setup
         val (sealedIntroJson, introReceiptHex) = if (existingPending != null &&
             existingPending.creatorAccount == expectedCreatorAccount &&
             existingPending.creatorOfferSha256 == expectedOfferSha256 &&
@@ -1547,10 +1548,11 @@ class AndroidHaydnBetaController(
         ) {
             existingPending.sealedIntroJson to existingPending.introReceiptHex
         } else {
+            setup = newSetup()
             sealIntroductionEnvelopeJson(
                 recipientStatementJson = creatorStmt,
                 offerJson = preview.creatorOfferJson,
-                introPlaintext = sealedBodyV2,
+                introPlaintext = SealedIntroCrypto.encodeInviteIntroV2(app.meName, trimmed, setup?.offer),
                 expiresSecs = boundedExpires,
             )
         }
@@ -1572,6 +1574,7 @@ class AndroidHaydnBetaController(
             submitted = existingPending?.submitted == true,
             expiresAtMs = resolvedExpiry,
             groupOnly = groupOnly,
+            setup = setup,
         )
         commitBundle(bundle.copy(pendingOutgoingInvites = bundle.pendingOutgoingInvites + (token to prePinned)).requestSaved())
 
@@ -1655,6 +1658,7 @@ class AndroidHaydnBetaController(
             peerDisplayName = verified.senderDisplayName,
             introText = verified.introText,
             originOperatorUrl = verified.originOperatorUrl,
+            setup = verified.setup,
             allowInheritVerified = true,
             decisionBindContext = InviteDecisionBindContext(
                 token = verified.token,
@@ -1967,14 +1971,15 @@ class AndroidHaydnBetaController(
                 val (pendingKey, asked) = bundle.requestTo(if (server == null) clean else address.toString(), lookup, typed, nowMs)
                 val existingReq = bundle.pendingOutgoingHandles[pendingKey]
                 val requestId = asked.requestId
+                val setup = if (asked.sealedRequestJson.isNotBlank()) asked.setup else newSetup()
                 val request = asked.sealedRequestJson.takeIf { it.isNotBlank() }
                     ?.let { SealedUsernameRequest(it, signUsernameRequest(clean, lookup.accountId, requestId, it)) }
-                    ?: sealUsernameRequest(relay, clean, lookup, requestId, asked.introText)
+                    ?: sealUsernameRequest(relay, clean, lookup, requestId, asked.introText, setup?.offer)
                 val bodyJson = request.body(requestId)
                 val target = "/v1/handles/$clean/request"
                 val bodyBytes = bodyJson.toByteArray(Charsets.UTF_8)
                 // Saved before it is sent, because the answer can get lost.
-                val pendingPre = asked.copy(sealedRequestJson = request.sealedJson, introProofJson = request.proofJson)
+                val pendingPre = asked.copy(sealedRequestJson = request.sealedJson, introProofJson = request.proofJson, setup = setup)
                 commitBundle(bundle.copy(pendingOutgoingHandles = bundle.pendingOutgoingHandles + (pendingKey to pendingPre)))
                 // A server refuses requests from accounts it doesn't know.
                 if (server != null) shareAccountWithChatServer(server)
@@ -2170,6 +2175,7 @@ class AndroidHaydnBetaController(
                 peerDisplayName = request.senderDisplayName,
                 introText = request.introText,
                 originOperatorUrl = originOp,
+                setup = request.setup,
                 allowInheritVerified = false,
                 decisionBindContext = null,
                 handleRequestId = request.clientRequestId,

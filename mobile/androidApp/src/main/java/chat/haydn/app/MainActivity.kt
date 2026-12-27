@@ -1345,7 +1345,7 @@ private fun HaydnBetaApp(
                 merge(
                     flow {
                         val askedAtMs = SystemClock.elapsedRealtime()
-                        if (!mayHold || !controller.awaitNews(lookEveryMs = delayMs) || hurried.isTooOften(askedAtMs)) delay(delayMs)
+                        delay(if (mayHold && controller.awaitNews(lookEveryMs = delayMs)) hurried.pauseMs(askedAtMs, delayMs) else delayMs)
                         emit(true)
                     },
                     // Setting up a chat takes many steps on two phones, so it doesn't rely on that alone.

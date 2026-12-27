@@ -328,7 +328,7 @@ class HaydnConnectionService : Service() {
                 interruptions(phase),
                 flow {
                     val askedAtMs = SystemClock.elapsedRealtime()
-                    if (!mayHold || !controller.awaitNews() || hurried.isTooOften(askedAtMs)) delay(wait)
+                    delay(if (mayHold && controller.awaitNews()) hurried.pauseMs(askedAtMs, wait) else wait)
                     emit(Unit)
                 },
             ).first()
@@ -358,10 +358,9 @@ class HaydnConnectionService : Service() {
                 if (answers.isNotEmpty()) alertAbout(controller, answers, readUpTo)
                 // After what this one knows, so that a call that is over doesn't ring.
                 if (isBack && last != null) launch { alertAbout(controller, controller.checkSecondWake(some), readUpTo) }
-                if (last?.report?.waits != true || hurried.isTooOften(askedAtMs)) {
-                    // Not all phones at once, for example after the server was restarted.
-                    delay(SyncPollingPolicy.backgroundDelayMs(hasActiveCall = false, offline) + Random.nextLong(1_000L))
-                }
+                val wait = SyncPollingPolicy.backgroundDelayMs(hasActiveCall = false, offline)
+                // Not all phones at once, for example after the server was restarted.
+                delay(if (last?.report?.waits == true) hurried.pauseMs(askedAtMs, wait) else wait + Random.nextLong(1_000L))
             }
         }
         interruption.first()
@@ -640,12 +639,16 @@ internal object HaydnAlerts {
     }
 }
 
-/** A server that always answers at once, for whatever reason, would keep the phone awake all day. */
+/**
+ * A server that always answers at once, for whatever reason, would keep the phone awake all day. Several answers in a row are
+ * normal while a chat is set up or people write quickly, so the pause between them starts short and gets longer.
+ */
 internal class QuickAnswers {
     private var inARow = 0
 
-    fun isTooOften(askedAtMs: Long): Boolean {
-        inARow = if (SystemClock.elapsedRealtime() - askedAtMs < 1_000L) inARow + 1 else 0
-        return inARow > 3
+    /** How long to wait after an answer to the question from [askedAtMs], [mostMs] at most. */
+    fun pauseMs(askedAtMs: Long, mostMs: Long, nowMs: Long = SystemClock.elapsedRealtime()): Long {
+        inARow = if (nowMs - askedAtMs < 1_000L) inARow + 1 else 0
+        return if (inARow <= 3) 0L else (50L shl minOf(inARow - 3, 12)).coerceAtMost(mostMs)
     }
 }

@@ -101,16 +101,18 @@ internal suspend fun AndroidHaydnBetaController.completeJoinerBootstrapFromDecis
         }
         "|$capToOwnerChan|$capToOwnerPost|$capToJoinerChan|$capToJoinerGet"
     } else ""
+    val sealedRoute = d.optString("quil_sealed", "")
+    val signedToo = capSuffix + if (sealedRoute.isEmpty()) "" else "|quil:$sealedRoute"
     val expectedScope = if (inviteBindContext != null) {
         PlatformCrypto.sha256(
-            "haydn.decision.v2|${inviteBindContext.token}|${inviteBindContext.offerSha256}|${inviteBindContext.introReceiptHex}|$groupId|$ownerAccount|${bundle.appState.meAccountIdHex}|$ownerContact|$ownerOffer|$ownerName$capSuffix"
+            "haydn.decision.v2|${inviteBindContext.token}|${inviteBindContext.offerSha256}|${inviteBindContext.introReceiptHex}|$groupId|$ownerAccount|${bundle.appState.meAccountIdHex}|$ownerContact|$ownerOffer|$ownerName$signedToo"
                 .toByteArray(Charsets.UTF_8),
         )
     } else {
         val rid = handleRequestId?.takeIf { Regex("^[0-9a-f]{64}$").matches(it) } ?: return
         if (d.optString("request_id", "") != rid) return
         PlatformCrypto.sha256(
-            "haydn.decision.handle.v3|$rid|$groupId|$ownerAccount|${bundle.appState.meAccountIdHex}|$ownerContact|$ownerOffer|$ownerName$capSuffix"
+            "haydn.decision.handle.v3|$rid|$groupId|$ownerAccount|${bundle.appState.meAccountIdHex}|$ownerContact|$ownerOffer|$ownerName$signedToo"
                 .toByteArray(Charsets.UTF_8),
         )
     }
@@ -132,6 +134,13 @@ internal suspend fun AndroidHaydnBetaController.completeJoinerBootstrapFromDecis
         )
         return
     }
+
+    // The owner leaves the records of this chat on nodes, because this phone asked for it.
+    val route = if (sealedRoute.isEmpty()) null else {
+        val offered = if (isHandleFlow) bundle.pendingOutgoingHandles[pendingKey]?.setup else bundle.pendingOutgoingInvites[pendingKey]?.setup
+        runCatching { offered?.openRoute(sealedRoute, groupId) }.getOrNull() ?: return
+    }
+    noteNewChat(route)
 
     // Audit R7-H02 / R8-H01 / Neon R8-C01 / Codex R9-M02 / Codex R9-L09:
     // Create & validate CoppiceBootstrap with isolated attempt recovery (preserving `storage_uncertain`!),
@@ -248,6 +257,7 @@ internal suspend fun AndroidHaydnBetaController.completeJoinerBootstrapFromDecis
         toOwnerMailboxCap = capToOwnerPost,
         toJoinerMailboxChannel = capToJoinerChan,
         toJoinerMailboxCap = capToJoinerGet,
+        quilibrium = route?.let { QuilibriumUse.fromStart(it, PlatformCrypto.nowEpochMillis()) } ?: QuilibriumUse(),
     )
     val keepActive = bundle.appState.activeConversationId ?: groupId.takeUnless { groupOnly }
     // Audit R4-H10: commit ConversationCryptoMeta(bootstrap_pending) BEFORE posting bootstrap_request
@@ -367,6 +377,7 @@ internal suspend fun AndroidHaydnBetaController.serviceOwnerPendingRpcsAndEnroll
         needsInventoryRetransmit ||
         needsFinalizedRetransmit
     if (!hasPendingWork) return
+    readSetupRecords(meta)
     // What follows opens the owner's store, and only one at a time may use it.
     if (cachedEndpointKey?.groupIdHex == meta.groupIdHex) closeCachedEndpoint()
 
@@ -1383,6 +1394,14 @@ internal fun AndroidHaydnBetaController.approveMatchingPendingJournalIntents(
     }
 }
 
+/** Whether the chat has exactly its two members, after reading what is new. */
+private fun AndroidHaydnBetaController.isSetUp(ep: CoppiceEndpoint, meta: ConversationCryptoMeta): Boolean {
+    decodeOk(ep.call("""{"op":"sync"}""".toByteArray()))
+    if (decodeOk(ep.call("""{"op":"status"}""".toByteArray())).isNull("era")) return false
+    val members = decodeOk(ep.call("""{"op":"current_membership"}""".toByteArray())).getJSONArray("members")
+    return (0 until members.length()).map { members.getString(it) }.toSet() == setOf(meta.myMemberIdHex, meta.peerMemberIdHex)
+}
+
 internal suspend fun AndroidHaydnBetaController.advanceJoinerEnrollment(meta: ConversationCryptoMeta) {
     if (cachedEndpointKey?.groupIdHex == meta.groupIdHex) {
         closeCachedEndpoint()
@@ -1532,15 +1551,7 @@ internal suspend fun AndroidHaydnBetaController.advanceJoinerEnrollment(meta: Co
             val epKs = CoppiceKeyStore(appContext, epNs)
             val epCfg = existingEndpointConfig(updatedMeta, epNs)
             val transport = makeEndpointTransport(updatedMeta, relay, allowEgress = true, ownerSession = ownerSession)
-            CoppiceEndpoint.open(epCfg, epKs, transport).use { ep ->
-                decodeOk(ep.call("""{"op":"sync"}""".toByteArray()))
-                val st = decodeOk(ep.call("""{"op":"status"}""".toByteArray()))
-                if (st.isNull("era")) return@use false
-                val cm = decodeOk(ep.call("""{"op":"current_membership"}""".toByteArray()))
-                val arr = cm.getJSONArray("members")
-                val membersSet = (0 until arr.length()).map { arr.getString(it) }.toSet()
-                membersSet == setOf(updatedMeta.myMemberIdHex, updatedMeta.peerMemberIdHex)
-            }
+            CoppiceEndpoint.open(epCfg, epKs, transport).use { isSetUp(it, updatedMeta) }
         }.getOrDefault(false)
         if (converged) {
             val ackNow = PlatformCrypto.nowEpochMillis() / 1000L
@@ -1759,6 +1770,8 @@ internal suspend fun AndroidHaydnBetaController.advanceJoinerEnrollment(meta: Co
         }
         return
     }
+
+    readSetupRecords(updatedMeta)
 
     // Audit R8-M06 / Codex R9-H04 / Neon R9-M01: advance joiner mailboxCursor through ONE outer contiguous
     // location ONLY after durable stage completion, STOP at first retryable failure, and NEVER skip failed records!
@@ -2121,15 +2134,15 @@ internal suspend fun AndroidHaydnBetaController.advanceJoinerEnrollment(meta: Co
                     val epNs = endpointNs(meta.groupIdHex, updatedMeta.endpointAttempt)
                     val epKs = CoppiceKeyStore(appContext, epNs)
                     val epCfg = existingEndpointConfig(updatedMeta, epNs)
-                    val transport = makeEndpointTransport(updatedMeta, relay, allowEgress = true, ownerSession = ownerSession)
-                    val verifiedMembers = CoppiceEndpoint.open(epCfg, epKs, transport).use { ep ->
-                        decodeOk(ep.call("""{"op":"sync"}""".toByteArray()))
-                        val cm = decodeOk(ep.call("""{"op":"current_membership"}""".toByteArray()))
-                        val arr = cm.getJSONArray("members")
-                        (0 until arr.length()).map { arr.getString(it) }.toSet()
+                    var atServer = false
+                    val transport = makeEndpointTransport(updatedMeta, relay, allowEgress = true, ownerSession = ownerSession) { atServer }
+                    val isSetUp = CoppiceEndpoint.open(epCfg, epKs, transport).use { ep ->
+                        if (isSetUp(ep, updatedMeta)) return@use true
+                        // Its server has what no node took.
+                        atServer = updatedMeta.readsQuilibrium()
+                        atServer && isSetUp(ep, updatedMeta)
                     }
-                    val expectedRoster = setOf(updatedMeta.myMemberIdHex, updatedMeta.peerMemberIdHex)
-                    check(verifiedMembers == expectedRoster) {
+                    check(isSetUp) {
                         "Finalized Coppice membership roster mismatch. Refusing unverified activation."
                     }
                     // Audit Codex R11-H03: construct & journal authenticated `era_finalized_ack` to stop owner retransmits!

@@ -23,6 +23,9 @@ internal object QuilibriumNative {
     external fun exchange(handle: Long, group: String, request: ByteArray): ByteArray
     external fun merge(request: ByteArray, own: ByteArray, server: ByteArray): ByteArray
     external fun receive(handle: Long, groups: String): String
+    external fun receiveNew(handle: Long, group: String)
+    external fun prepare(handle: Long, group: String)
+    external fun sendFirst(handle: Long, group: String): Boolean
     external fun send(handle: Long, group: String): Boolean
     external fun forServer(handle: Long, group: String, all: Boolean): Array<ByteArray>
     external fun handedOver(handle: Long, group: String, request: ByteArray)
@@ -123,6 +126,12 @@ internal class QuilibriumDelivery(private val folder: File, private val proxy: (
     fun receive(groups: Collection<String>): QuilibriumRound =
         use { json.decodeFromString(QuilibriumNative.receive(it, json.encodeToString(groups.toList()))) }
 
+    /** Quicker, for a chat that is being set up. It only looks at what the other phone writes now. */
+    fun receiveNew(group: String) = use { QuilibriumNative.receiveNew(it, group) }
+
+    /** Opens the connections of a chat meanwhile. */
+    fun prepare(group: String) = use { QuilibriumNative.prepare(it, group) }
+
     /** The chat has read its messages since [receive] said that there are [count] new ones. */
     fun wasRead(group: String, count: Long) = use { QuilibriumNative.wasRead(it, group, count) }
 
@@ -148,9 +157,12 @@ internal class QuilibriumDelivery(private val folder: File, private val proxy: (
         }
     }
 
-    /** Sends what waits in a chat. What no node takes goes to a [server]. False if something still waits. */
-    fun send(group: String, server: (ByteArray) -> Unit): Boolean = use { open ->
-        if (QuilibriumNative.send(open, group)) return@use true
+    /**
+     * Sends what waits in a chat. What no node takes goes to a [server]. False if something still waits. With
+     * [oneIsEnough], the second copy of each record waits for the next time.
+     */
+    fun send(group: String, oneIsEnough: Boolean = false, server: (ByteArray) -> Unit): Boolean = use { open ->
+        if (if (oneIsEnough) QuilibriumNative.sendFirst(open, group) else QuilibriumNative.send(open, group)) return@use true
         try {
             open.bringTo(server, group, all = false)
             true

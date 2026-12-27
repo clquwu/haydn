@@ -72,11 +72,33 @@ impl Work {
 impl Delivery {
     /// Reads for these chats, or for all. Sends nothing, because a device may have been removed since it was written.
     pub async fn receive(self: &Arc<Self>, only: Option<&[String]>) -> Result<Synced> {
+        self.round(only, false).await
+    }
+
+    /// For one chat that is being set up, where somebody waits: only where the other phone writes now. The next
+    /// [`Self::receive`] still looks everywhere.
+    pub async fn receive_new(self: &Arc<Self>, group: &str) -> Result<Synced> {
+        self.round(Some(&[group.to_string()]), true).await
+    }
+
+    /// Opens the connections that a chat needs next, so that nobody waits for them later.
+    pub async fn prepare(self: &Arc<Self>, group: &str) -> Result<()> {
+        for work in self.work(Some(&[group.to_string()]), false)? {
+            let lines = work.chat.nodes.iter().map(|node| work.line(node, self.now() / DAY));
+            let connecting: Vec<_> = lines.map(|line| { let this = self.clone(); async move { this.ask(&line, |_| async { Ok(()) }).await } }).collect();
+            let mut running = tokio::task::JoinSet::new();
+            connecting.into_iter().for_each(|one| _ = running.spawn(one));
+            while running.join_next().await.is_some() {}
+        }
+        Ok(())
+    }
+
+    async fn round(self: &Arc<Self>, only: Option<&[String]>, new: bool) -> Result<Synced> {
         let work = self.work(only, true)?;
         let mut synced = Synced::default();
         {
             let _alone = self.reading.lock().await;
-            self.read(&work, &mut synced).await?;
+            self.read(&work, new, &mut synced).await?;
         }
         for work in &work {
             if let Some(count) = self.inner().news(work.group)? {
@@ -94,8 +116,17 @@ impl Delivery {
 
     /// Sends for one chat. The caller has checked who can read it.
     pub async fn send(self: &Arc<Self>, group: &str) -> Result<Synced> {
+        self.bring(group, false).await
+    }
+
+    /// The same, but ends once each record is on one node. The next [`Self::send`] brings the other copies.
+    pub async fn send_first(self: &Arc<Self>, group: &str) -> Result<Synced> {
+        self.bring(group, true).await
+    }
+
+    async fn bring(self: &Arc<Self>, group: &str, one_is_enough: bool) -> Result<Synced> {
         let mut synced = Synced::default();
-        self.write(&self.work(Some(&[group.to_string()]), false)?, &mut synced).await?;
+        self.write(&self.work(Some(&[group.to_string()]), false)?, one_is_enough, &mut synced).await?;
         Ok(self.with_away(synced))
     }
 
@@ -122,7 +153,7 @@ impl Delivery {
         self.inner().clean_up(self.now())
     }
 
-    async fn read(self: &Arc<Self>, work: &[Arc<Work>], synced: &mut Synced) -> Result<()> {
+    async fn read(self: &Arc<Self>, work: &[Arc<Work>], new: bool, synced: &mut Synced) -> Result<()> {
         let room = Arc::new(tokio::sync::Semaphore::new(AT_ONCE));
         let mut running = tokio::task::JoinSet::new();
         let mut looks = Vec::new();
@@ -130,7 +161,7 @@ impl Delivery {
             let left = self.inner().left_nodes(work.group, self.now())?;
             let left = left.into_iter().filter(|node| self.is_due(work.group, node)).map(|node| (node, false)).collect::<Vec<_>>();
             for (node, current) in work.chat.nodes.iter().map(|node| (node.clone(), true)).chain(left) {
-                let is_time = !work.chat.one_way && self.inner().is_time_for_everything(work.group, &node.key(), self.now())?;
+                let is_time = !new && !work.chat.one_way && self.inner().is_time_for_everything(work.group, &node.key(), self.now())?;
                 looks.push((index, work, node, current, is_time));
             }
         }
@@ -147,7 +178,7 @@ impl Delivery {
             let (this, work, room) = (self.clone(), work.clone(), room.clone());
             running.spawn(async move {
                 let _turn = room.acquire_owned().await;
-                let found = this.read_node(&work, &node, place, everything).await;
+                let found = this.read_node(&work, &node, place, everything, new).await;
                 (index, current, found)
             });
         }
@@ -184,18 +215,22 @@ impl Delivery {
     }
 
     /// Takes in what a node has for a chat since `place`, one page after the other.
-    async fn read_node(&self, work: &Work, node: &NodeName, place: u64, everything: bool) -> Result<Found> {
+    async fn read_node(&self, work: &Work, node: &NodeName, place: u64, everything: bool, new: bool) -> Result<Found> {
         let spot = (work.group, node.clone());
         let began = self.now();
         let before = self.day_again.lock().unwrap().get(&spot).copied();
-        let whole_day = before.is_none_or(|(at, _)| at <= Instant::now());
+        let whole_day = !new && before.is_none_or(|(at, _)| at <= Instant::now());
         let again = if everything { EVERYTHING } else if whole_day { DAY } else { OVERLAP };
         let from = place.min(began).saturating_sub(again);
         // Each day has its own inbox. The phone may have slept over midnight since the last look.
         let since = if everything { from } else { before.map_or(from, |(_, at)| at) };
         let behind = if whole_day { HOURS_BEHIND } else { AROUND_MIDNIGHT };
-        // There, everything comes again.
-        let since = if work.chat.one_way { since.max(began.saturating_sub(SEND_AGAIN)) } else { since };
+        // Whoever writes there may be off since then, so each look goes back to the one before, also after a restart.
+        let since = match (work.chat.one_way, before) {
+            (_, None) if new => began,
+            (true, None) => self.inner().last_look(work.group, &node.key())?.unwrap_or(0).min(began.saturating_sub(SEND_AGAIN)),
+            _ => since,
+        };
         let first = since.min(began.saturating_sub(behind)).max(began.saturating_sub(EVERYTHING + DAY)) / DAY;
         // Also days that are still to come, because it can be this phone's clock that is wrong.
         let last = (began + if everything { EVERYTHING } else { AROUND_MIDNIGHT }) / DAY;
@@ -249,11 +284,11 @@ impl Delivery {
             return Err(why);
         }
         found.answered = answer.is_ok();
-        if found.answered {
+        if found.answered && !new {
             let again = before.filter(|_| !whole_day).map_or_else(|| Instant::now() + DAY_AGAIN, |(at, _)| at);
             self.day_again.lock().unwrap().insert(spot, (again, began));
         }
-        if found.answered && everything {
+        if found.answered && (everything || work.chat.one_way) {
             self.inner().read_everything(work.group, &node.key(), began)?;
         }
         // Otherwise it is all read again, which does no harm.
@@ -263,13 +298,13 @@ impl Delivery {
         Ok(found)
     }
 
-    async fn write(self: &Arc<Self>, work: &[Arc<Work>], synced: &mut Synced) -> Result<()> {
+    async fn write(self: &Arc<Self>, work: &[Arc<Work>], one_is_enough: bool, synced: &mut Synced) -> Result<()> {
         let _alone = self.sending.lock().await;
         let mut running = tokio::task::JoinSet::new();
         for work in work {
             self.inner().send_old_again(work.group, self.now())?;
             let (this, work) = (self.clone(), work.clone());
-            running.spawn(async move { this.write_chat(&work).await.map(|left| (work, left)) });
+            running.spawn(async move { this.write_chat(&work, one_is_enough).await.map(|left| (work, left)) });
         }
         while let Some(done) = running.join_next().await {
             let (work, left) = done.map_err(|_| Error::Other("sending was cut off"))??;
@@ -300,11 +335,14 @@ impl Delivery {
     }
 
     /// Returns everything that isn't confirmed yet.
-    async fn write_chat(&self, work: &Work) -> Result<Vec<Item>> {
+    async fn write_chat(&self, work: &Work, one_is_enough: bool) -> Result<Vec<Item>> {
         let (mut to_confirm, since) = self.inner().to_confirm(work.group)?;
         let now = self.now();
         let mut confirm = is_time_to_confirm(&to_confirm, since, now);
         for node in &work.chat.nodes {
+            if one_is_enough && self.inner().outgoing(work.group)?.iter().all(|item| !item.nodes.is_empty()) {
+                break;
+            }
             let missing: Vec<(ItemId, u8, Vec<u8>)> = {
                 let inner = self.inner();
                 let wanted = |item: &Item| item.nodes.len() < work.chat.copies && !item.nodes.contains_key(&node.key());

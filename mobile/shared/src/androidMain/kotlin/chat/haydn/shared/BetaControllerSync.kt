@@ -878,6 +878,7 @@ private suspend fun AndroidHaydnBetaController.checkInviteRequests(
             offerIdHex = offerMeta.offerIdHex,
             sdkOfferExpiresSecs = offerMeta.sdkOfferExpiresSecs,
             originOperatorUrl = offerMeta.originOperatorUrl.ifEmpty { req.originOperatorUrl },
+            setup = SealedIntroCrypto.setupIn(opened.bodyText),
         )
         verifiedMap[req.token] = record
         if (forGroup) continue
@@ -954,7 +955,8 @@ private suspend fun AndroidHaydnBetaController.checkHandleRequests(
                 continue
             }
             val hk = "${hreq.originOperatorUrl}|${hreq.id}"
-            var resolvedHreq = hreq
+            // Only from what the sender sealed. The server could put one beside it.
+            var resolvedHreq = hreq.copy(setup = null)
             val verifyOutcome: Boolean? = try {
                 when (
                     val r = statements.getValue(hreq.senderAccount).getOrThrow()
@@ -997,6 +999,7 @@ private suspend fun AndroidHaydnBetaController.checkHandleRequests(
                                 resolvedHreq = hreq.copy(
                                     senderDisplayName = openedPayload.displayName,
                                     introText = openedPayload.introText,
+                                    setup = openedPayload.setup?.takeIf { it.isValid },
                                 )
                                 true
                             } else {

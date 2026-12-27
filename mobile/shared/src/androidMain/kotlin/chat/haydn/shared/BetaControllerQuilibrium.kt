@@ -26,6 +26,7 @@ private const val OPEN_GROUP_AGAIN_MS = 15_000L
 private const val TRY_LATE_AGAIN_MS = 10 * MINUTE_MS
 private const val CLEAN_UP_AFTER_MS = 6 * 3_600_000L
 private const val COPIES = 2
+private const val SETUP_TAKES_MS = 45_000L
 private const val TRY_ROUTE_AGAIN_MS = 10 * 60_000L
 
 /** What is remembered between two rounds. Only touched inside `serializedTx`. */
@@ -49,6 +50,10 @@ internal class QuilibriumMemory {
     /** By chat, the revision of its saved route that the delivery store has too. */
     val routes = mutableMapOf<String, Long>()
 }
+
+/** The chats that this phone accepted and that aren't in the list of chats yet. */
+internal fun PersistedBetaBundle.chatsStartingOnNodes(): Map<String, QuilibriumRoute> =
+    pendingGroupRegistrations.values.mapNotNull { new -> new.route?.let { new.groupIdHex to it } }.toMap()
 
 /** From the signed list of servers. A test sets its own, `address id operator` in each line. */
 internal fun AndroidHaydnBetaController.knownNodes(): List<KnownNode> {
@@ -121,12 +126,14 @@ private fun AndroidHaydnBetaController.usesSavedRoute(meta: ConversationCryptoMe
     val route = meta.quilibrium.route ?: return false
     // This phone hasn't said yet that it can use the new one, so it goes on with the one before.
     if (meta.quilibrium.saidHas != route.revision || quilibriumMemory.routes[meta.groupIdHex] == route.revision) return true
-    return runCatching { quilibrium.setChat(meta.groupIdHex, route, meta.isOwner) }
+    return runCatching { if (meta.enrollmentComplete) quilibrium.setChat(meta.groupIdHex, route, meta.isOwner) else startOnNodes(meta.groupIdHex, route, meta.isOwner) }
         .onSuccess { quilibriumMemory.routes[meta.groupIdHex] = route.revision }.isSuccess
 }
 
+private fun nodeOrder(group: String): (KnownNode) -> String = { PlatformCrypto.sha256("$group|${it.node.address}".toByteArray()).toHexLower() }
+
 private suspend fun AndroidHaydnBetaController.newRoute(meta: ConversationCryptoMeta): QuilibriumRoute {
-    val nodes = nodesForChat(knownNodes()) { PlatformCrypto.sha256("${meta.groupIdHex}|${it.node.address}".toByteArray()).toHexLower() }
+    val nodes = nodesForChat(knownNodes(), nodeOrder(meta.groupIdHex))
     return QuilibriumRoute(
         revision = (meta.quilibrium.route?.revision ?: 0L) + 1,
         config = withChatOwner(meta) { deliverySetup(it) }.toHexLower(),
@@ -170,6 +177,8 @@ internal suspend fun AndroidHaydnBetaController.syncQuilibrium(news: News?) {
         val archived = app.conversations.filter { it.isReadOnlyArchive }.mapTo(HashSet()) { it.id }
         val reading = bundle.conversationMeta.values.filter { it.readsQuilibrium() && it.groupIdHex !in archived }.map { it.groupIdHex }
         val now = PlatformCrypto.nowEpochMillis()
+        // While a chat is set up, each step reads for itself. A long look would hold that up.
+        val starting = bundle.conversationMeta.values.filter { !it.enrollmentComplete && now - it.quilibrium.fromStartMs in 0 until SETUP_TAKES_MS }.mapTo(HashSet()) { it.groupIdHex }
         val memory = quilibriumMemory
         memory.handedOver -= reading.toSet()
         // The phone may have been off for all of the days in which it would have handed over what waits, see below.
@@ -184,16 +193,17 @@ internal suspend fun AndroidHaydnBetaController.syncQuilibrium(news: News?) {
         // Also when the last chat was deleted, so that nothing of it stays.
         val cleanUp = now - memory.cleanedUpAtMs !in 0 until CLEAN_UP_AFTER_MS || !reading.containsAll(memory.reading)
         if (cleanUp) {
-            runCatching { quilibrium.forgetAllBut(reading.toSet() + late + newsBoxes()) }.onSuccess {
+            runCatching { quilibrium.forgetAllBut(reading.toSet() + late + newsBoxes() + bundle.chatsStartingOnNodes().keys) }.onSuccess {
                 memory.cleanedUpAtMs = now
                 memory.reading = reading.toSet()
             }
             memory.readAtMs.keys.retainAll(reading.toSet())
         } else memory.reading += reading
-        if (reading.isEmpty() && leaving.isEmpty()) return@serializedTx null
+        // Also without a chat to read. Otherwise the first one would lose the connections that it just began with.
         val returned = NetworkWatch.returns.value != memory.networkReturns
         memory.networkReturns = NetworkWatch.returns.value
-        if (returned) quilibrium.networkChanged()
+        if (returned && (reading.isNotEmpty() || newsBoxes().isNotEmpty())) quilibrium.networkChanged()
+        if (reading.isEmpty() && leaving.isEmpty()) return@serializedTx null
         val serversTell = news != null && news.silent.isEmpty()
         val newest = app.conversations.associate { chat -> chat.id to (chat.messages.maxOfOrNull { it.createdAtMs } ?: 0L) }
         val inOpenGroup = chatsOfOpenGroup()
@@ -201,7 +211,7 @@ internal suspend fun AndroidHaydnBetaController.syncQuilibrium(news: News?) {
         fun isTime(group: String) = now - (memory.readAtMs[group] ?: 0L) !in 0 until wait(group)
         // A server that tells what is new counts on while the phone has no network.
         val all = returned && !serversTell
-        val chats = reading.filter { !isConversationFenced(it) && (all || isTime(it) || it == foregroundThreadConversationId || it in stopped || (news != null && quilibriumHasNews(it, news))) }
+        val chats = reading.filter { it !in starting && !isConversationFenced(it) && (all || isTime(it) || it == foregroundThreadConversationId || it in stopped || (news != null && quilibriumHasNews(it, news))) }
             .filter { usesSavedRoute(bundle.conversationMeta.getValue(it)) }
         // Not all at the same time in the next round either.
         for (group in chats) memory.readAtMs[group] = now - (0L..wait(group) / 4).random()
@@ -273,15 +283,55 @@ private fun AndroidHaydnBetaController.overServers(meta: ConversationCryptoMeta)
 }
 
 /** Brings what the endpoint of [meta] just sent to the nodes, or to the chat's servers if no node takes it. */
-internal suspend fun AndroidHaydnBetaController.sendOverQuilibrium(meta: ConversationCryptoMeta): Boolean {
+internal suspend fun AndroidHaydnBetaController.sendOverQuilibrium(meta: ConversationCryptoMeta, oneIsEnough: Boolean = false): Boolean {
     if (!usesSavedRoute(meta)) return false
     val server = overServers(meta)
     return withContext(Dispatchers.IO) {
         var byServer = 0
-        quilibrium.send(meta.groupIdHex) { request ->
+        quilibrium.send(meta.groupIdHex, oneIsEnough) { request ->
             server(request)
             byServer++
         }.also { if (testBuild) android.util.Log.i("HaydnQuilibrium", if (!it) "not sent" else if (byServer == 0) "sent to nodes" else "sent by server") }
+    }
+}
+
+/** For a request for a chat, so that the chat can be set up over nodes. */
+internal fun AndroidHaydnBetaController.newSetup(): OfferedSetup? =
+    if (wantsQuilibrium()) OfferedSetup(PlatformCrypto.randomBytes(32).toHexLower(), quilibriumNodes()) else null
+
+/** Where the records of a new chat go that [offer] asked for, or null for the servers. [config] is what every server gets about the chat. */
+internal fun AndroidHaydnBetaController.routeForNewChat(offer: SetupOffer?, group: String, config: ByteArray): QuilibriumRoute? =
+    if (wantsQuilibrium()) routeFromStart(offer, knownNodes(), config.toHexLower(), COPIES, nodeOrder(group)) else null
+
+internal fun AndroidHaydnBetaController.noteNewChat(route: QuilibriumRoute?) {
+    if (testBuild) android.util.Log.i("HaydnQuilibrium", if (route != null) "a new chat begins on nodes" else "a new chat begins on servers")
+}
+
+/** Letters of a setup only say that its records are there, so these go first. */
+internal suspend fun AndroidHaydnBetaController.bringSetupRecords(channel: String, step: String) {
+    if (!channel.startsWith("enroll-")) return
+    val meta = bundle.conversationMeta[channel.removePrefix("enroll-").substringBefore("-to-")] ?: return
+    if (meta.quilibrium.fromStartMs == 0L || !meta.isOnQuilibrium()) return
+    if (!sendOverQuilibrium(meta, oneIsEnough = true)) throw IOException("Nothing took the records of a new chat")
+    // The server never heard who can write in the chat now, and has to once a message goes there.
+    if (step == "era_finalized") withContext(Dispatchers.IO) { quilibrium.registration(meta.groupIdHex)?.let(overServers(meta)) }
+}
+
+/** The connections open while the first letters are under way. */
+internal fun AndroidHaydnBetaController.startOnNodes(group: String, route: QuilibriumRoute, isOwner: Boolean) {
+    quilibrium.setChat(group, route, isOwner)
+    quilibriumMemory.routes[group] = route.revision
+    // Also finds out early that no node answers.
+    quilibrium.prepare(group)
+}
+
+/** Before a step of the setup. If it needs more than came in, it fails and is tried again. */
+internal suspend fun AndroidHaydnBetaController.readSetupRecords(meta: ConversationCryptoMeta) {
+    if (meta.enrollmentComplete || !meta.readsQuilibrium() || !usesSavedRoute(meta)) return
+    try {
+        withContext(Dispatchers.IO) { quilibrium.receiveNew(meta.groupIdHex) }
+    } catch (e: IOException) {
+        if (testBuild) android.util.Log.w("HaydnQuilibrium", "nothing was read for a setup: ${e.message}")
     }
 }
 

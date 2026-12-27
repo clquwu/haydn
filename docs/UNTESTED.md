@@ -211,6 +211,8 @@ On three private nodes on one Mac, with the real node software.
 - [x] A chat moves to other nodes when its own are no longer known (U)
 - [x] One person turns it off while the other phone is away: what lies on the nodes goes to the servers too, before the nodes forget it
 - [x] With a SOCKS5 proxy, no connection goes around it (U)
+- [x] A new chat is set up over nodes, goes on over the servers when one turns it off, and is set up by the servers if every node stops answering in the middle
+- [x] A chat that began with a username is set up over nodes
 - [x] Somebody loses a phone and restores the account while a contact's servers are all down: the contact hears it from the nodes, and sending pauses
 - [ ] A chat with a phone that has an older version of the app (U for what it is told)
 - [ ] A phone that was away for more than 7 days (U, with a moved clock)

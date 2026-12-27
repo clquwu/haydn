@@ -545,13 +545,14 @@ impl Inner {
     }
 
     pub fn is_time_for_everything(&self, group: Id, node: &str, now: u64) -> Result<bool> {
-        let at: Option<u64> = self
-            .db
-            .prepare_cached("SELECT at FROM read_everything WHERE grp = ?1 AND node = ?2")?
-            .query_row(params![group, node], |row| row.get(0))
-            .optional()?;
         // Also after the clock was set back.
-        Ok(at.is_none_or(|at| !(at..at + EVERYTHING_AGAIN).contains(&now)))
+        Ok(self.last_look(group, node)?.is_none_or(|at| !(at..at + EVERYTHING_AGAIN).contains(&now)))
+    }
+
+    /// When everything was read there. In a letterbox that goes one way, each look counts.
+    pub fn last_look(&self, group: Id, node: &str) -> Result<Option<u64>> {
+        let mut find = self.db.prepare_cached("SELECT at FROM read_everything WHERE grp = ?1 AND node = ?2")?;
+        Ok(find.query_row(params![group, node], |row| row.get(0)).optional()?)
     }
 
     pub fn read_everything(&self, group: Id, node: &str, now: u64) -> Result<()> {

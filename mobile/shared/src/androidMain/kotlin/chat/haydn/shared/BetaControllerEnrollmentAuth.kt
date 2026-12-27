@@ -360,6 +360,7 @@ internal suspend fun AndroidHaydnBetaController.postSignedMailbox(
             step.all { c -> c in 'a'..'z' || c in 'A'..'Z' || c in '0'..'9' || c == '_' || c == '-' || c == '.' }
     },
 ) {
+    bringSetupRecords(channelId, payloadObj.optString("step"))
     val (wireChannel, capToken) = resolveMailboxChannelAndCap(channelId)
     val b64 = Base64.encodeToString(payloadObj.toString().toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
     val reqJson = JSONObject().put("payload_b64", b64)
@@ -745,6 +746,7 @@ internal suspend fun AndroidHaydnBetaController.createDirectDmAsOwner(
     peerDisplayName: String,
     introText: String,
     originOperatorUrl: String,
+    setup: SetupOffer?,
     allowInheritVerified: Boolean,
     decisionBindContext: InviteDecisionBindContext?,
     handleRequestId: String?,
@@ -809,12 +811,12 @@ internal suspend fun AndroidHaydnBetaController.createDirectDmAsOwner(
     lateinit var groupIdHex: String
     CoppiceOwner.open(ownerCfg, ownerKs, strictOwnerPolicy(null)).use { owner ->
         val status = decodeOk(owner.call("""{"op":"status"}""".toByteArray()))
-        val setup = decodeOk(owner.call("""{"op":"group_setup"}""".toByteArray()))
+        val groupSetup = decodeOk(owner.call("""{"op":"group_setup"}""".toByteArray()))
         groupIdHex = status.getString("group")
         val ownerPubKeyHex = status.getString("owner_public_key")
         val ownerContactHex = status.getString("owner_contact")
-        val bootstrapHex = setup.getString("bootstrap")
-        val deliveryBytes = setup.getString("delivery").hexToBytes()
+        val bootstrapHex = groupSetup.getString("bootstrap")
+        val deliveryBytes = groupSetup.getString("delivery").hexToBytes()
 
         val regIntent = existingReg ?: PendingGroupRegistration(
             key = pendingDecisionMeta.key,
@@ -828,7 +830,11 @@ internal suspend fun AndroidHaydnBetaController.createDirectDmAsOwner(
             peerAccount = peerAccount,
             registeredOnRelay = false,
             createdAtMs = PlatformCrypto.nowEpochMillis(),
+            route = routeForNewChat(setup, groupIdHex, deliveryBytes),
         )
+        // One that began on nodes goes on there, so without the request there is nothing to answer.
+        val route = regIntent.route
+        check(route == null || setup != null) { "This request has to be sent again." }
         if (existingReg == null) {
             commitBundle(
                 bundle.copy(
@@ -866,6 +872,9 @@ internal suspend fun AndroidHaydnBetaController.createDirectDmAsOwner(
             )
         }
 
+        noteNewChat(route)
+        if (route != null) withContext(Dispatchers.IO) { startOnNodes(groupIdHex, route, isOwner = true) }
+
         // Audit M-05: pre-fetch Owner RPC session token BEFORE opening CoppiceEndpoint!
         val ownerSession = preFetchOwnerSession(groupIdHex, strictOp)
 
@@ -873,7 +882,10 @@ internal suspend fun AndroidHaydnBetaController.createDirectDmAsOwner(
         // attempt namespaces & validated reopen so an interrupted prior create NEVER deadlocks on conflict!
         val audience = directAudienceJson(app.meAccountIdHex, peerAccount)
         val deliveryTransport = CoppiceByteTransport { kind, _, req ->
-            if (kind == 0) relay.exchangeDeliveryBlocking(req, strictOp)
+            if (kind == 0) {
+                val server = { request: ByteArray -> relay.exchangeDeliveryBlocking(request, strictOp) }
+                if (route == null) server(req) else quilibrium.exchange(groupIdHex, req, server)
+            }
             else {
                 val (tok, base) = ownerSession ?: throw IOException("Owner RPC session unavailable")
                 relay.forwardOwnerRpcBlocking(groupIdHex, req, tok, base)
@@ -1041,18 +1053,20 @@ internal suspend fun AndroidHaydnBetaController.createDirectDmAsOwner(
             val capSuffix = if (toOwnerChan.isNotEmpty()) {
                 "|$toOwnerChan|$toOwnerPostCap|$toJoinerChan|$toJoinerGetCap"
             } else ""
+            val sealedRoute = if (route != null && setup != null) route.sealedFor(setup, groupIdHex) else ""
+            val signedToo = capSuffix + if (sealedRoute.isEmpty()) "" else "|quil:$sealedRoute"
 
             // Audit R2-H02, R3-L04, R5-M08: bind full acceptance decision transcript INCLUDING owner_name, cap mailboxes & handleRequestId!
             val anchorExpires = (PlatformCrypto.nowEpochMillis() / 1000L) + 7L * 24 * 3600
             val decisionScope = if (decisionBindContext != null) {
                 PlatformCrypto.sha256(
-                    "haydn.decision.v2|${decisionBindContext.token}|${decisionBindContext.offerSha256}|${decisionBindContext.introReceiptHex}|$groupIdHex|${app.meAccountIdHex}|$peerAccount|$ownerContactHex|$myOffer|$NEW_CONTACT$capSuffix"
+                    "haydn.decision.v2|${decisionBindContext.token}|${decisionBindContext.offerSha256}|${decisionBindContext.introReceiptHex}|$groupIdHex|${app.meAccountIdHex}|$peerAccount|$ownerContactHex|$myOffer|$NEW_CONTACT$signedToo"
                         .toByteArray(Charsets.UTF_8),
                 )
             } else {
                 val rid = handleRequestId.orEmpty()
                 PlatformCrypto.sha256(
-                    "haydn.decision.handle.v3|$rid|$groupIdHex|${app.meAccountIdHex}|$peerAccount|$ownerContactHex|$myOffer|$NEW_CONTACT$capSuffix"
+                    "haydn.decision.handle.v3|$rid|$groupIdHex|${app.meAccountIdHex}|$peerAccount|$ownerContactHex|$myOffer|$NEW_CONTACT$signedToo"
                         .toByteArray(Charsets.UTF_8),
                 )
             }
@@ -1077,6 +1091,7 @@ internal suspend fun AndroidHaydnBetaController.createDirectDmAsOwner(
                         put("cap_to_joiner_chan", toJoinerChan)
                         put("cap_to_joiner_get", toJoinerGetCap)
                     }
+                    if (sealedRoute.isNotEmpty()) put("quil_sealed", sealedRoute)
                 }
                 .toString()
 
@@ -1131,6 +1146,7 @@ internal suspend fun AndroidHaydnBetaController.createDirectDmAsOwner(
                 enrollmentStage = "init",
                 ownerAnchorVerified = true,
                 serverIdHex = serverId,
+                quilibrium = route?.let { QuilibriumUse.fromStart(it, now) } ?: QuilibriumUse(),
                 originOperatorUrl = resolvedOriginOp,
                 toOwnerMailboxChannel = toOwnerChan,
                 toOwnerMailboxCap = toOwnerGetCap,

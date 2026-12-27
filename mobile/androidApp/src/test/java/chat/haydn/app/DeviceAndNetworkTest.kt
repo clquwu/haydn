@@ -345,4 +345,17 @@ class DeviceAndNetworkTest {
             assertEquals(way.size, way.toSet().size)
         }
     }
+
+    @Test
+    fun severalQuickAnswersAreFineButNotAllDay() {
+        val answers = QuickAnswers()
+        var now = 0L
+        fun quick() = answers.pauseMs(now, mostMs = 1_500, nowMs = now + 20).also { now += 20 + it }
+        assertEquals(listOf(0L, 0L, 0L, 100L, 200L, 400L, 800L, 1_500L, 1_500L), List(9) { quick() })
+        // After a real wait, it begins again.
+        assertEquals(0L, answers.pauseMs(now, mostMs = 1_500, nowMs = now + 30_000))
+        assertEquals(0L, quick())
+        repeat(100) { quick() }
+        assertEquals(1_500L, quick())
+    }
 }

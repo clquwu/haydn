@@ -137,6 +137,62 @@ unsafe extern "system" fn Java_chat_haydn_shared_QuilibriumNative_receive(
     })
 }
 
+/// See [`Delivery::receive_new`].
+///
+/// # Safety
+/// See [`delivery`].
+#[no_mangle]
+unsafe extern "system" fn Java_chat_haydn_shared_QuilibriumNative_receiveNew(
+    mut env: JNIEnv,
+    _: JClass,
+    handle: jlong,
+    group: JString,
+) {
+    let delivery = unsafe { delivery(handle) };
+    run(&mut env, (), |env| {
+        let group = text(env, &group)?;
+        runtime().block_on(delivery.receive_new(&group)).map(drop)
+    })
+}
+
+/// Goes on after this returned, see [`Delivery::prepare`].
+///
+/// # Safety
+/// See [`delivery`].
+#[no_mangle]
+unsafe extern "system" fn Java_chat_haydn_shared_QuilibriumNative_prepare(
+    mut env: JNIEnv,
+    _: JClass,
+    handle: jlong,
+    group: JString,
+) {
+    let delivery = unsafe { delivery(handle) };
+    run(&mut env, (), |env| {
+        let group = text(env, &group)?;
+        runtime().spawn(async move { delivery.prepare(&group).await });
+        Ok(())
+    })
+}
+
+/// True if a node has everything now, see [`Delivery::send_first`].
+///
+/// # Safety
+/// See [`delivery`].
+#[no_mangle]
+unsafe extern "system" fn Java_chat_haydn_shared_QuilibriumNative_sendFirst(
+    mut env: JNIEnv,
+    _: JClass,
+    handle: jlong,
+    group: JString,
+) -> jboolean {
+    let delivery = unsafe { delivery(handle) };
+    run(&mut env, 0, |env| {
+        let group = text(env, &group)?;
+        runtime().block_on(delivery.send_first(&group))?;
+        Ok(!delivery.is_waiting(&group)? as jboolean)
+    })
+}
+
 /// True if a node has everything now.
 ///
 /// # Safety
