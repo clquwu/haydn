@@ -20,6 +20,8 @@ internal fun wakeChannel(groupIdHex: String, recipientAccountIdHex: String): Str
 /** Best effort and never waited for: the message is already delivered, this only alerts a locked phone. */
 internal fun AndroidHaydnBetaController.wakePeer(meta: ConversationCryptoMeta, eventBytes: ByteArray) {
     val event = runCatching { HaydnEvent.decode(eventBytes) }.getOrNull() ?: return
+    val group = event.kind as? EventKind.GroupSync
+    if (group?.action == "message" && group.groupId in bundle.quietGroups[meta.peerAccountIdHex].orEmpty()) return
     val relay = relayClient()
     val channel = wakeChannel(meta.groupIdHex, meta.peerAccountIdHex)
     // Both know, because the other phone asks the second one when the first is down.
@@ -57,6 +59,7 @@ suspend fun AndroidHaydnBetaController.wakeChannels(): WakeChannels = serialized
     val me = bundle.appState.meAccountIdHex
     val chats = bundle.conversationMeta.values
         .filter { it.enrollmentComplete && it.originOperatorUrl.isNotBlank() && !isConversationFenced(it.groupIdHex) }
+    quietWakeChannels = bundle.quietWakeChannels()
     secondWakeServers = chats.filter { it.secondOperatorUrl.isNotEmpty() }.associate { wakeChannel(it.groupIdHex, me) to it.secondOperatorUrl }
     chats
         .groupBy({ it.originOperatorUrl }, { wakeChannel(it.groupIdHex, me) })

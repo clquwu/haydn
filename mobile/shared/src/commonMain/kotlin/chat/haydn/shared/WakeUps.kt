@@ -152,10 +152,10 @@ class WakeWatch(private val ringMs: Long) {
 
     /**
      * All times are the phone's. Everything up to [readUpTo] was read before it was locked. [onCall] are the channels
-     * of the call it is on, which doesn't ring again.
+     * of the call it is on, which doesn't ring again. Messages on [quiet] ones don't alert.
      */
     @Synchronized
-    fun take(answers: List<WakeAnswer>, readUpTo: (String) -> Long, nowMs: Long, onCall: Set<String> = emptySet()): WakeSignal {
+    fun take(answers: List<WakeAnswer>, readUpTo: (String) -> Long, nowMs: Long, onCall: Set<String> = emptySet(), quiet: Set<String> = emptySet()): WakeSignal {
         var message = false
         for (answer in answers) for (channel in answer.channels) {
             val now = answer.report.now
@@ -171,7 +171,7 @@ class WakeWatch(private val ringMs: Long) {
                 )
             }
             val times = answer.report.channels[channel] ?: WakeTimes()
-            if (times.message > before.messages) message = true
+            if (times.message > before.messages && channel !in quiet) message = true
             before.messages = now
             fun onPhone(serverMs: Long) = nowMs - (now - serverMs)
             if (times.message > 0) heard.note(channel, answer.server, times.message, onPhone(times.message))

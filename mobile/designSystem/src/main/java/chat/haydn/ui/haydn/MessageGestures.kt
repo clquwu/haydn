@@ -44,6 +44,7 @@ internal fun Modifier.messageActions(
     /** What a short tap does, and how a screen reader says it. */
     tapLabel: String? = null,
     tap: () -> Unit = {},
+    links: List<CustomAccessibilityAction> = emptyList(),
 ): Modifier {
     val haptics = LocalHapticFeedback.current
     val clickable = if (open == null) this else combinedClickable(
@@ -60,6 +61,7 @@ internal fun Modifier.messageActions(
         customActions = buildList {
             if (open != null) add(CustomAccessibilityAction(label) { open(); true })
             if (reply != null) add(CustomAccessibilityAction("Reply to message") { reply(); true })
+            addAll(links)
         }
     }
 }

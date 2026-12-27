@@ -1,8 +1,11 @@
 package chat.haydn.ui.haydn.spaces
 
+import android.net.Uri
 import androidx.compose.foundation.text.input.TextFieldState
+import androidx.compose.runtime.Composable
 import chat.haydn.ui.haydn.MessageBarActions
 import chat.haydn.ui.model.DeliveryState
+import chat.haydn.ui.model.FileAttachment
 
 enum class ChannelKind { Public, Members, Vault, Stage, Newer }
 
@@ -34,6 +37,47 @@ data class SpaceMessage(
     /** For an own message in a vault. It goes out by itself, like in the vault's group. */
     val delivery: DeliveryState? = null,
     val fromMe: Boolean = false,
+    /** The names in the text that stand for somebody. */
+    val mentions: List<String> = emptyList(),
+    /** It mentions the user or answers them. */
+    val forMe: Boolean = false,
+    val file: FileAttachment? = null,
+    val voiceSecs: Int? = null,
+) {
+    /** In a line about the message. */
+    val summary: String get() = body.ifBlank {
+        when {
+            voiceSecs != null -> "Voice note"
+            file == null -> body
+            file.isGif -> "GIF"
+            file.isPhoto -> "Photo"
+            else -> file.name
+        }
+    }
+}
+
+/** Photos, files and voice notes in the open channel. */
+class ChannelFiles(
+    val image: @Composable (SpaceMessage) -> Unit,
+    val playback: VoicePlayback,
+    val play: (SpaceMessage) -> Unit,
+    val attach: () -> Unit,
+    val gifs: () -> Unit,
+    val record: () -> Unit,
+    val receiveGif: (suspend (Uri) -> Unit)? = null,
+    /** Above the text field, while something is recorded or on its way. */
+    val footer: @Composable () -> Unit = {},
+)
+
+/** The voice note that plays, if any. */
+class VoicePlayback(
+    val messageId: String? = null,
+    val loading: Boolean = false,
+    val paused: Boolean = false,
+    val progress: Float = 0f,
+    val elapsedSecs: Int = 0,
+    val speed: Float = 1f,
+    val changeSpeed: () -> Unit = {},
 )
 
 data class SpaceChannelRef(val id: String, val name: String)
@@ -64,6 +108,8 @@ data class SpaceChannel(
     val readOnly: Boolean = false,
     val canReadHosted: Boolean = kind == ChannelKind.Public || kind == ChannelKind.Members,
     val topic: String = "",
+    /** How many unread messages mention the user or answer them. */
+    val mentions: Int = 0,
 ) {
     val section get() = when (kind) {
         ChannelKind.Stage -> ChannelSection.Voice
@@ -93,6 +139,7 @@ data class Space(
     val id: String = name,
 ) {
     val unread get() = channels.sumOf { it.unread }
+    val mentions get() = channels.sumOf { it.mentions }
 
     fun channel(id: String?) = channels.firstOrNull { it.id == id && it.kind != ChannelKind.Stage }
         ?: channels.firstOrNull { it.kind != ChannelKind.Stage && it.kind != ChannelKind.Newer }
@@ -130,9 +177,10 @@ class ChannelActions(
     val replyNumber: Int = 0,
     /** Right above it, messages are missing until they are loaded. Null if that is only above all of them. */
     val messageAfterGap: String? = null,
+    val mentioning: MentionActions? = null,
 ) {
     fun withBar(bar: MessageBarActions?) =
-        ChannelActions(openMessage, react, loadOlder, replyingTo, cancelReply, reply, bar, sendAgain, discard, replyNumber, messageAfterGap)
+        ChannelActions(openMessage, react, loadOlder, replyingTo, cancelReply, reply, bar, sendAgain, discard, replyNumber, messageAfterGap, mentioning)
 }
 
 class SpacesActions(
@@ -162,4 +210,5 @@ class SpacesActions(
     val openFound: (channelId: String, messageId: String) -> Unit = { _, _ -> },
     val goTo: String? = null,
     val wentTo: () -> Unit = {},
+    val files: ChannelFiles? = null,
 )

@@ -5,6 +5,7 @@ import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import chat.haydn.shared.*
 import chat.haydn.ui.haydn.MessageBarActions
@@ -37,8 +38,11 @@ internal fun EditSpaceMessage(
 @Composable
 internal fun spaceMessageBar(
     space: BetaSpace?, cid: String?, me: String, controller: HaydnBetaController, feed: SpacesFeed,
-    access: SpaceAccess, messageId: String?, dismiss: () -> Unit, edit: (String) -> Unit,
+    access: SpaceAccess, messageId: String?, dismiss: () -> Unit, forward: (BetaConversation?, BetaMessage) -> Unit,
+    save: (messageId: String, name: String) -> Unit,
+    edit: (String) -> Unit,
 ): MessageBarActions? {
+    val context = LocalContext.current
     var deleting by remember(space?.id, cid) { mutableStateOf<String?>(null) }
     if (space == null || cid == null) return null
     deleting?.let { id ->
@@ -61,12 +65,19 @@ internal fun spaceMessageBar(
     val moderate = hosted && access.messages
     val own = hosted && me.isNotBlank() && message.authorId == me
     val canWrite = feed.actions?.reply != null
+    val file = feed.attached[message.place]
     return MessageBarActions(
         messageId = message.id,
         onDismiss = dismiss,
         onReact = { emoji -> feed.change("Could not update your reaction.") { feed.react(message, emoji) } },
         onReply = if (canWrite) ({ feed.reply(message) }) else null,
-        onEdit = if (own && canWrite) ({ edit(message.id) }) else null,
+        onCopy = if (message.body.isBlank()) null else ({ copyMessage(context, message.body) }),
+        onForward = file.let { attached ->
+            if (attached != null) ({ forward(BetaConversation(attached.group, attached.group, "", ""), attached.whole) })
+            else ({ forward(null, BetaMessage("", fromMe = false, senderName = null, text = message.body, createdAtMs = 0L, timeLabel = "")) })
+        },
+        onSaveFile = file?.whole?.fileName?.let { name -> { save(message.id, name) } },
+        onEdit = if (own && canWrite && message.body.isNotBlank()) ({ edit(message.id) }) else null,
         pinned = message.pinned,
         onPin = if (moderate) ({
             feed.change("Could not update the pin.") {
@@ -90,7 +101,7 @@ internal fun PinnedMessages(space: BetaSpace, cid: String, controller: HaydnBeta
         else -> pins.forEach { event ->
             val message = event.toMessage(space.manifest)
             SheetHint("${message.author} · ${message.time}")
-            Text(message.body)
+            Text(message.summary)
             HorizontalDivider()
         }
     }

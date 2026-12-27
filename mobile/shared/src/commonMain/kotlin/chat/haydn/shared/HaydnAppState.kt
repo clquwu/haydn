@@ -106,6 +106,8 @@ data class HaydnAppState(
     val waitingSpaces: List<RecoverySpaceEntry> = emptyList(),
     val accountDeletion: AccountDeletion? = null,
     val activeSpaceId: String? = null,
+    /** Up to when each Space hub told about news, by its own clock. */
+    val spaceNewsUpToMs: Map<String, Long> = emptyMap(),
     val activeSpaceChannelId: String? = null,
     val favoriteGifs: List<GifSearchItem> = emptyList(),
     /** A request to chat that waited on this phone couldn't be sent. Stays until the user has seen it. */
@@ -139,6 +141,9 @@ data class HaydnAppState(
 
     /** Nobody else can use the invite [token] any more, so it isn't shown any more. A newer one stays. */
     fun withoutInvite(token: String): HaydnAppState = if (activeInviteCode == token) copy(activeInviteCode = null, activeInviteLink = null) else this
+
+    /** With a proxy everything goes through it, so calls can't connect directly either. */
+    val callsHideIp: Boolean get() = hideIpFromContacts || socks5ProxyAddress.isNotBlank()
 
     /** Plain-language "Who can see what?" rows reflecting actual active settings. */
     fun privacyTransparencyRows(list: ServerList? = null, canUseQuilibrium: Boolean = false, readsQuilibrium: Boolean = false): List<PrivacyObserverRow> = listOf(
@@ -175,7 +180,9 @@ data class HaydnAppState(
         ),
         PrivacyObserverRow(
             observer = "Your IP address with contacts",
-            visibility = if (hideIpFromContacts) {
+            visibility = if (socks5ProxyAddress.isNotBlank()) {
+                "Hidden from contacts, because you use a proxy. Calls go through it to a call server. If either doesn’t answer, calls stop instead of exposing your IP."
+            } else if (hideIpFromContacts) {
                 "Hidden from contacts. Files, voice notes, 1:1 audio/video calls, and group audio calls go through a server. If no call server is available, calls stop instead of exposing your IP."
             } else {
                 "People in your calls and voice channels can see it, because calls connect directly when they can. To prevent that, turn on “Hide my IP address from contacts”. Messages, files and voice notes never show it to them."
@@ -278,6 +285,14 @@ data class BetaConversation(
     val readByPeerAtMs: Long = 0L,
     /** The username service could read the first hello. Kept here because older messages aren't always loaded. */
     val firstHelloWasReadable: Boolean = false,
+    /** New messages here don't alert. Calls still ring. */
+    val muted: Boolean = false,
+    /** When it was pinned to the top of the list. 0 means it isn't. */
+    val pinnedAtMs: Long = 0L,
+    /** Until the chat is opened again. */
+    val markedUnread: Boolean = false,
+    /** Nothing from this person reaches this phone any more. */
+    val blocked: Boolean = false,
 )
 
 @Serializable

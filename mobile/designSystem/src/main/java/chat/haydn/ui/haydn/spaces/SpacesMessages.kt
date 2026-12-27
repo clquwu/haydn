@@ -20,6 +20,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import chat.haydn.ui.haydn.linkActions
 import chat.haydn.ui.haydn.DayHeader
 import chat.haydn.ui.haydn.HaydnFloatingComposer
 import chat.haydn.ui.haydn.MessageBar
@@ -142,7 +143,7 @@ internal fun ColumnScope.ChannelChat(
             val new = if (query.isBlank()) postsAfter(messages, followed) else emptyList()
             // Nothing else tells a screen reader that somebody wrote.
             @Suppress("DEPRECATION")
-            if (new.isNotEmpty()) view.announceForAccessibility(new.takeLast(3).joinToString(". ") { "${it.author}: ${it.body}" })
+            if (new.isNotEmpty()) view.announceForAccessibility(new.takeLast(3).joinToString(". ") { "${it.author}: ${it.summary}" })
             followed = newest
             if (follow) list.scrollToItem(0)
         }
@@ -170,7 +171,7 @@ internal fun ColumnScope.ChannelChat(
                     if (newDay && day != null) DayHeader(dayLabel(day, today), Modifier.padding(top = 12.dp))
                     val found = message.foundIn
                     MessageRow(
-                        message, grouped, actions.channel.takeIf { (channel.canReact || message.waiting) && found == null },
+                        message, grouped, actions.files, actions.channel.takeIf { (channel.canReact || message.waiting) && found == null },
                         time = if (day == null || day == today) message.time else "${dayLabel(day, today)}, ${message.time}",
                         openLabel = if (found == null) "Go to message" else "Open channel",
                         openFound = if (query.isBlank()) null else {
@@ -190,9 +191,13 @@ internal fun ColumnScope.ChannelChat(
         actions.channel?.let { channelActions ->
             channelActions.replyingTo?.let { ReplyBanner(it, channelActions.cancelReply, sending) }
         }
+        actions.channel?.mentioning?.let { MentionList(draft, it) }
+        val files = actions.files
+        files?.footer?.invoke()
         HaydnFloatingComposer(
-            placeholder = "Message #${channel.name}", draftKey = channel.id, textOnly = true, draftState = draft,
+            placeholder = "Message #${channel.name}", draftKey = channel.id, textOnly = files == null, draftState = draft,
             sendEnabled = !sending, onSendMessageConfirmed = actions.send,
+            onAttachFile = files?.attach, onOpenGifPicker = files?.gifs, onRecordVoiceNote = files?.record, onReceiveGifUri = files?.receiveGif,
         )
     } else if (channel.canReadHosted && channel.readOnly && !searching) {
         Text("You can’t post in this channel", Modifier.fillMaxWidth().padding(16.dp), style = type.bodyMedium,
@@ -234,7 +239,7 @@ private fun SearchOlderButton(load: suspend () -> Boolean) {
 
 @Composable
 private fun MessageRow(
-    message: SpaceMessage, grouped: Boolean, actions: ChannelActions?, time: String,
+    message: SpaceMessage, grouped: Boolean, files: ChannelFiles?, actions: ChannelActions?, time: String,
     openLabel: String, openFound: (() -> Unit)?,
 ) {
     val c = MaterialTheme.colorScheme
@@ -243,13 +248,15 @@ private fun MessageRow(
     val reply = available?.reply?.let { start -> { start(message) } }
     val interaction = when {
         available != null -> Modifier.heightIn(min = 48.dp).messageActions("Message actions", { available.openMessage(message) }, reply,
-            openLabel.takeIf { openFound != null }, openFound ?: {})
+            openLabel.takeIf { openFound != null }, openFound ?: {}, linkActions(message.body))
         openFound != null -> Modifier.heightIn(min = 48.dp).clickable(role = Role.Button, onClickLabel = openLabel, onClick = openFound)
         else -> Modifier
     }
     SwipeReplyRow(message.id, reply, left = true) {
         available?.messageBar?.takeIf { it.messageId == message.id }?.let { MessageBar(it, fromMe = false) }
-        Row(Modifier.fillMaxWidth().then(interaction).padding(top = if (grouped) 4.dp else 16.dp)
+        val forMe = if (!message.forMe) Modifier else Modifier.background(c.primaryContainer.copy(alpha = 0.35f), RoundedCornerShape(12.dp))
+            .semantics { stateDescription = "For you" }
+        Row(Modifier.fillMaxWidth().then(interaction).padding(top = if (grouped) 4.dp else 16.dp).then(forMe)
             .semantics(mergeDescendants = true) {},
             horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             if (!largeText) {
@@ -269,7 +276,7 @@ private fun MessageRow(
                     Text(time, style = type.labelMedium, color = c.onSurfaceVariant)
                     message.foundIn?.let { Text("#${it.name}", style = type.labelMedium, color = c.primary) }
                 }
-                SpaceMessageBody(message, actions)
+                SpaceMessageBody(message, actions, files)
             }
         }
     }

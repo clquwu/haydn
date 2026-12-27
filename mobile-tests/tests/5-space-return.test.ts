@@ -1,7 +1,7 @@
 import { spawnSync } from 'node:child_process';
 import { join } from 'node:path';
 import { APP, expect, test, type Phone } from './support/phones';
-import { adb, fill, joinSpace, openActions, openChannel, openTab, send, servers, text, tapAdd } from './support/haydn';
+import { adb, fill, joinSpace, openActions, openChannel, openTab, send, servers, text, tapAdd, tapAction } from './support/haydn';
 
 // Needs Alice and Bob from 1-chat.test.ts and the Space from 4-groups-spaces.test.ts. Makes a Space of its own.
 const FIRST = 'http://10.0.2.2:8788';
@@ -76,7 +76,7 @@ test('a phone that was off while a Space moved away and back sees every change',
   await moveTo(alice, SECOND, 'space2', `Reacted ${tag}`);
   await send(alice, `Elsewhere ${tag}`);
   await openActions(alice, `Goes ${tag}`);
-  await alice.screen.getByLabel('Delete message').tap();
+  await tapAction(alice, 'Delete message');
   await text(alice, 'Delete').last().tap();
   await expect(text(alice, `Goes ${tag}`)).not.toBeVisible();
   await openActions(alice, `Reacted ${tag}`);

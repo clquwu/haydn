@@ -7,16 +7,20 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Call
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Videocam
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
@@ -26,11 +30,18 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.ModalBottomSheetProperties
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.SheetValue
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
@@ -50,6 +61,11 @@ internal fun ChatInfoSheet(
     onStartVoiceCall: (() -> Unit)?,
     onStartVideoCall: (() -> Unit)?,
     onNewChat: () -> Unit,
+    muted: Boolean,
+    onMute: ((Boolean) -> Unit)?,
+    blocked: Boolean,
+    /** Null in groups. */
+    onBlock: ((Boolean) -> Unit)?,
     onArchive: (() -> Unit)?,
     disappearingSeconds: Int,
     onSetDisappearing: ((Int) -> Unit)?,
@@ -58,6 +74,7 @@ internal fun ChatInfoSheet(
     onCodeChecked: () -> Unit,
 ) {
     val name = fixture.activeConversationTitle
+    var confirmBlock by remember { mutableStateOf(false) }
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = rememberBottomSheetState(SheetValue.Hidden, setOf(SheetValue.Hidden, SheetValue.Expanded)),
@@ -99,6 +116,24 @@ internal fun ChatInfoSheet(
                     if (onStartVoiceCall != null && videoCall != null) SheetDivider()
                     if (videoCall != null) {
                         SheetRow("Video call", Icons.Rounded.Videocam, onClick = videoCall)
+                    }
+                }
+            }
+            if (onMute != null) {
+                SheetGroup("Alerts") {
+                    Row(
+                        Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                            .toggleable(muted, role = Role.Switch, onValueChange = onMute).padding(horizontal = 16.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text("Mute")
+                            SheetHint(
+                                if (fixture.groupMemberNames == null) "New messages don’t alert. Calls still ring."
+                                else "New messages don’t alert. Calls still ring. The other members’ phones learn that they shouldn’t wake yours.",
+                            )
+                        }
+                        Switch(muted, onCheckedChange = null)
                     }
                 }
             }
@@ -149,6 +184,25 @@ internal fun ChatInfoSheet(
                     Text("Archive this chat and stop sending here")
                 }
             }
+            if (onBlock != null) {
+                if (blocked) OutlinedButton(onClick = { onBlock(false) }, modifier = SheetControl) { Text("Unblock $name") }
+                else TextButton(
+                    onClick = { confirmBlock = true }, modifier = SheetControl,
+                    colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                ) { Text("Block $name") }
+            }
         }
     }
+    if (confirmBlock && onBlock != null) AlertDialog(
+        onDismissRequest = { confirmBlock = false },
+        title = { Text("Block $name?") },
+        text = { Text("Messages, calls and requests from $name don’t reach you any more, and this chat becomes read-only. In groups you’re both in, you no longer see each other’s messages. $name isn’t told.") },
+        confirmButton = {
+            TextButton(
+                { confirmBlock = false; onBlock(true) }, Modifier.heightIn(min = 48.dp),
+                colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
+            ) { Text("Block") }
+        },
+        dismissButton = { TextButton({ confirmBlock = false }, Modifier.heightIn(min = 48.dp)) { Text("Cancel") } },
+    )
 }

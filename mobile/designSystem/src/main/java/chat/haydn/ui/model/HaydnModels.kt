@@ -108,7 +108,13 @@ data class ConversationItem(
     /** Delivery state of the conversation's last outgoing message, when it needs to be surfaced. */
     val tailState: DeliveryState?,
     val hasKeyChangeWarning: Boolean,
+    val muted: Boolean = false,
+    val pinned: Boolean = false,
+    /** The user wants to come back to it, although everything in it was read. */
+    val markedUnread: Boolean = false,
 ) {
+    val unread get() = unreadCount > 0 || markedUnread
+
     /** Preview with the sender prefix, e.g. "Inès: I'll bring…". */
     val previewLine: String
         get() = previewSender?.let { "$it: $previewText" } ?: previewText

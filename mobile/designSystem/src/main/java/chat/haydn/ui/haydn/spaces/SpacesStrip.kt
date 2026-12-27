@@ -46,7 +46,9 @@ internal fun SpaceStrip(spaces: List<Space>, current: Space, actions: SpacesActi
             ) {
                 Box {
                     SpaceAvatar(space, active, Modifier.size(48.dp))
-                    if (!active && space.unread > 0) {
+                    if (!active && space.mentions > 0) {
+                        Box(Modifier.align(Alignment.TopEnd)) { Unread(space.unread, space.mentions) }
+                    } else if (!active && space.unread > 0) {
                         Spacer(Modifier.size(12.dp).align(Alignment.TopEnd).background(c.primary, CircleShape)
                             .semantics { contentDescription = "${space.unread} unread" })
                     }
@@ -124,7 +126,7 @@ internal fun ColumnScope.ChannelList(
                     Text(section.title, Modifier.weight(1f).semantics { heading() },
                         style = MaterialTheme.typography.labelMedium, color = c.onSurfaceVariant,
                         fontWeight = FontWeight.Bold)
-                    if (!expanded) Unread(channels.sumOf { it.unread })
+                    if (!expanded) Unread(channels.sumOf { it.unread }, channels.sumOf { it.mentions })
                 }
             }
             if (expanded) {
@@ -193,6 +195,6 @@ private fun ChannelRow(channel: SpaceChannel, active: Boolean, joined: Boolean, 
                 Text(channel.notice.badge, style = MaterialTheme.typography.labelMedium, color = c.onSurfaceVariant)
             }
         }
-        Unread(channel.unread)
+        Unread(channel.unread, channel.mentions)
     }
 }

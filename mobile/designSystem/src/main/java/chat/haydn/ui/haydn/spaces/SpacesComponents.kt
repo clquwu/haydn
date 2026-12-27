@@ -35,16 +35,16 @@ internal fun SpaceAvatar(space: Space, active: Boolean, modifier: Modifier) {
 
 
 @Composable
-internal fun Unread(count: Int) {
+internal fun Unread(count: Int, mentions: Int = 0) {
     if (count <= 0) return
     val c = MaterialTheme.colorScheme
     Box(
         Modifier.defaultMinSize(24.dp, 22.dp).background(c.primary, CircleShape)
             .padding(horizontal = 6.dp, vertical = 2.dp)
-            .clearAndSetSemantics { contentDescription = "$count unread" },
+            .clearAndSetSemantics { contentDescription = "$count unread" + if (mentions > 0) ", $mentions for you" else "" },
         contentAlignment = Alignment.Center,
     ) {
-        Text(if (count > 99) "99+" else count.toString(), color = c.onPrimary,
+        Text(if (mentions > 0) "@" + (if (mentions > 99) "99+" else mentions) else if (count > 99) "99+" else count.toString(), color = c.onPrimary,
             style = MaterialTheme.typography.labelMedium, fontFamily = Mono)
     }
 }

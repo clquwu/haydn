@@ -2,6 +2,19 @@
 
 package chat.haydn.ui.haydn
 
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.lazy.LazyListScope
+import androidx.compose.material.icons.outlined.PushPin
+import androidx.compose.material.icons.rounded.MarkChatRead
+import androidx.compose.material.icons.rounded.MarkChatUnread
+import androidx.compose.material.icons.rounded.Notifications
+import androidx.compose.material.icons.rounded.NotificationsOff
+import androidx.compose.material.icons.rounded.PushPin
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.animation.AnimatedContent
@@ -88,6 +101,7 @@ fun HaydnInboxScreen(
     onStartChatWithInput: ((String) -> Unit)? = null,
     onOpenSpaces: (() -> Unit)? = null,
     spacesUnreadCount: Int = 0,
+    chatOptions: ChatOptions? = null,
 ) {
     HaydnTheme(darkTheme = darkTheme, colorSchemeOverride = colorSchemeOverride) {
         PixelFrame(modifier.fillMaxSize(), includeIme = false) {
@@ -96,9 +110,10 @@ fun HaydnInboxScreen(
             val actions = LocalShowcase.current
             val motion = MaterialTheme.motionScheme
             var filter by remember { mutableStateOf(ChatFilter.All) }
-            val unreadTotal = fixture.conversations.count { it.unreadCount > 0 }
+            val unreadTotal = fixture.conversations.count { it.unread }
             val filtered = remember(fixture.conversations, filter) { fixture.conversations.filter(filter::matches) }
-            val (unread, earlier) = filtered.partition { it.unreadCount > 0 }
+            val (pinned, others) = filtered.partition { it.pinned }
+            val (unread, earlier) = others.partition { it.unread }
 
             InboxSearchLayout(
                 initials = fixture.meInitials,
@@ -149,6 +164,7 @@ fun HaydnInboxScreen(
                         }
                     }
 
+                    chatCards("Pinned", pinned, onOpenConversation, chatOptions)
                     if (unread.isNotEmpty()) {
                         item(key = "unread") {
                             Text(
@@ -175,36 +191,13 @@ fun HaydnInboxScreen(
                                     chat = chat,
                                     previewLines = 2,
                                     onOpenConversation = onOpenConversation,
+                                    options = chatOptions,
                                 )
                             }
                         }
                     }
 
-                    if (earlier.isNotEmpty()) {
-                        item(key = "earlier") {
-                            Text(
-                                "Earlier",
-                                Modifier.animateItem().padding(start = 32.dp, top = 14.dp, bottom = 4.dp),
-                                color = colors.onSurfaceVariant,
-                                style = type.titleSmall,
-                            )
-                        }
-                        itemsIndexed(earlier, key = { _, chat -> "chat-${chat.id}" }) { index, chat ->
-                            val top = if (index == 0) 28.dp else 6.dp
-                            val bottom = if (index == earlier.lastIndex) 28.dp else 6.dp
-                            Surface(
-                                modifier = Modifier.animateItem().padding(start = 16.dp, end = 16.dp, top = 4.dp),
-                                shape = RoundedCornerShape(top, top, bottom, bottom),
-                                color = colors.surfaceContainerLow,
-                            ) {
-                                HaydnConversationRow(
-                                    chat = chat,
-                                    previewLines = 1,
-                                    onOpenConversation = onOpenConversation,
-                                )
-                            }
-                        }
-                    }
+                    chatCards("Earlier", earlier, onOpenConversation, chatOptions)
 
                     if (filtered.isEmpty()) {
                         item(key = "empty") {
@@ -229,6 +222,54 @@ fun HaydnInboxScreen(
                 )
             }
         }
+    }
+}
+
+private fun LazyListScope.chatCards(
+    title: String, chats: List<ConversationItem>, onOpenConversation: ((String) -> Unit)?, options: ChatOptions?,
+) {
+    if (chats.isEmpty()) return
+    item(key = title) {
+        Text(
+            title,
+            Modifier.animateItem().padding(start = 32.dp, top = 14.dp, bottom = 4.dp),
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            style = MaterialTheme.typography.titleSmall,
+        )
+    }
+    itemsIndexed(chats, key = { _, chat -> "chat-${chat.id}" }) { index, chat ->
+        val top = if (index == 0) 28.dp else 6.dp
+        val bottom = if (index == chats.lastIndex) 28.dp else 6.dp
+        Surface(
+            modifier = Modifier.animateItem().padding(start = 16.dp, end = 16.dp, top = 4.dp),
+            shape = RoundedCornerShape(top, top, bottom, bottom),
+            color = MaterialTheme.colorScheme.surfaceContainerLow,
+        ) {
+            HaydnConversationRow(chat = chat, previewLines = 1, onOpenConversation = onOpenConversation, options = options)
+        }
+    }
+}
+
+/** What holding a chat in the list offers. */
+class ChatOptions(
+    val onPin: (id: String, pinned: Boolean) -> Unit,
+    val onMute: (id: String, muted: Boolean) -> Unit,
+    val onMarkRead: (id: String) -> Unit,
+    val onMarkUnread: (id: String) -> Unit,
+)
+
+@Composable
+private fun ChatOptionsMenu(chat: ConversationItem, options: ChatOptions, open: Boolean, onDismiss: () -> Unit) {
+    DropdownMenu(open, onDismiss) {
+        @Composable
+        fun choice(text: String, icon: ImageVector, action: () -> Unit) = DropdownMenuItem(
+            text = { Text(text) }, onClick = { onDismiss(); action() }, leadingIcon = { Icon(icon, null) },
+        )
+        choice(if (chat.pinned) "Unpin" else "Pin to the top", if (chat.pinned) Icons.Outlined.PushPin else Icons.Rounded.PushPin) { options.onPin(chat.id, !chat.pinned) }
+        if (chat.muted) choice("Unmute", Icons.Rounded.Notifications) { options.onMute(chat.id, false) }
+        else choice("Mute", Icons.Rounded.NotificationsOff) { options.onMute(chat.id, true) }
+        if (chat.unread) choice("Mark as read", Icons.Rounded.MarkChatRead) { options.onMarkRead(chat.id) }
+        else choice("Mark as unread", Icons.Rounded.MarkChatUnread) { options.onMarkUnread(chat.id) }
     }
 }
 
@@ -342,13 +383,17 @@ internal fun HaydnConversationRow(
     chat: ConversationItem,
     previewLines: Int,
     onOpenConversation: ((String) -> Unit)? = null,
+    options: ChatOptions? = null,
 ) {
     val colors = MaterialTheme.colorScheme
     val type = MaterialTheme.typography
+    val haptics = LocalHapticFeedback.current
+    var menuOpen by remember(chat.id) { mutableStateOf(false) }
+    if (options != null) Box { ChatOptionsMenu(chat, options, menuOpen) { menuOpen = false } }
     val semantics = LocalHaydnSemantics.current
     val actions = LocalShowcase.current
     val largeText = LocalDensity.current.fontScale > 1.3f
-    val unread = chat.unreadCount > 0
+    val unread = chat.unread
     val warning = chat.trust as? TrustState.KeyChanged
     val delivery = chat.tailState.takeIf { warning == null }
     val check = delivery?.receiptIcon
@@ -361,7 +406,14 @@ internal fun HaydnConversationRow(
     Row(
         Modifier
             .fillMaxWidth()
-            .clickable {
+            .combinedClickable(
+                onLongClickLabel = "Chat options".takeIf { options != null },
+                onLongClick = if (options == null) null else ({
+                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                    menuOpen = true
+                }),
+                hapticFeedbackEnabled = false,
+            ) {
                 if (onOpenConversation != null) onOpenConversation(chat.id)
                 else actions?.thread?.invoke()
             }
@@ -388,6 +440,10 @@ internal fun HaydnConversationRow(
                 if (!chat.isGroup && chat.trust is TrustState.Verified) {
                     Spacer(Modifier.width(5.dp))
                     HaydnVerificationBadge()
+                }
+                if (chat.muted) {
+                    Spacer(Modifier.width(5.dp))
+                    Icon(Icons.Rounded.NotificationsOff, "Muted", Modifier.size(16.dp), tint = colors.onSurfaceVariant)
                 }
             }
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -424,16 +480,21 @@ internal fun HaydnConversationRow(
                 contentAlignment = Alignment.Center,
                 label = "Unread count",
             ) { count ->
-                if (count > 0) {
+                if (count == 0 && chat.markedUnread) {
                     Box(
-                        Modifier.defaultMinSize(24.dp, 24.dp).background(colors.primary, CircleShape)
+                        Modifier.padding(6.dp).size(12.dp).background(colors.primary, CircleShape)
+                            .clearAndSetSemantics { contentDescription = "Marked as unread" },
+                    )
+                } else if (count > 0) {
+                    Box(
+                        Modifier.defaultMinSize(24.dp, 24.dp).background(if (chat.muted) colors.outline else colors.primary, CircleShape)
                             .padding(horizontal = 6.dp)
                             .clearAndSetSemantics {
                                 contentDescription = if (count == 1) "1 unread message" else "$count unread messages"
                             },
                         contentAlignment = Alignment.Center,
                     ) {
-                        Text("$count", color = colors.onPrimary, style = type.labelMedium)
+                        Text("$count", color = if (chat.muted) colors.surface else colors.onPrimary, style = type.labelMedium)
                     }
                 } else Spacer(Modifier.height(20.dp))
             }

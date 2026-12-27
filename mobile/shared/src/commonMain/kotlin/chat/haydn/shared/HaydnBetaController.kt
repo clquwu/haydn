@@ -171,6 +171,11 @@ interface HaydnBetaController {
     suspend fun confirmRecoveryWordsSaved()
     suspend fun hideMessageLocally(conversationId: String, eventIdHex: String)
     /** Sets the timer for new messages for everyone in the chat. 0 turns it off. */
+    suspend fun muteChat(conversationId: String, muted: Boolean): Result<Unit> = Result.success(Unit)
+    suspend fun pinChat(conversationId: String, pinned: Boolean): Result<Unit> = Result.success(Unit)
+    suspend fun markUnread(conversationId: String): Result<Unit> = Result.success(Unit)
+    /** Only a chat with one person. It is archived, and nothing from them arrives until they are unblocked. */
+    suspend fun blockContact(conversationId: String, blocked: Boolean): Result<Unit> = Result.success(Unit)
     suspend fun setDisappearingTimer(conversationId: String, seconds: Int): Result<Unit>
     /** Audit Codex R9-M12: bounded older-history paging from canonical native Coppice SQLite (respecting local hiding). */
     suspend fun loadOlderMessages(conversationId: String, pageLimit: Int = 32): Result<Int> = Result.success(0)
@@ -264,8 +269,12 @@ interface HaydnBetaController {
         channelId: String,
         body: String,
         replyToEventId: String? = null,
+        mentions: List<SpaceMention> = emptyList(),
     ): Result<Unit> =
         Result.failure(UnsupportedOperationException("Not supported on this platform"))
+    suspend fun setSpaceAlerts(spaceId: String, alerts: SpaceAlerts): Result<Unit> = Result.success(Unit)
+    /** Members with a name that starts like [typed], but an older hub answers with the first of all members. */
+    suspend fun findSpaceMembers(spaceId: String, typed: String): Result<List<SpaceMemberInfo>> = Result.success(emptyList())
     /** Sends a post again that the hub turned down. */
     suspend fun retrySpacePost(spaceId: String, eventId: String): Result<Unit> = Result.success(Unit)
     suspend fun discardSpacePost(spaceId: String, eventId: String): Result<Unit> = Result.success(Unit)

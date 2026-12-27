@@ -50,7 +50,7 @@ internal fun PersistedBetaBundle.withRingingSettled(
     val declined = turnedAway(call) || over != null && over.callIdHex == call.callIdHex && !over.missed
     val chat = appState.conversations.firstOrNull { it.id == call.conversationId }
     return if (declined || chat == null || chat.messages.any { it.eventIdHex == call.notice.eventIdHex }) settled
-    else settled.withIncomingMessage(call.conversationId, call.notice, isOpen(call.conversationId))
+    else settled.withIncomingMessage(call.conversationId, call.notice, isOpen(call.conversationId), alerts = true)
 }
 
 /** While the phone is locked nothing can be saved. Then the next sync does it. */
@@ -60,8 +60,10 @@ internal fun AndroidHaydnBetaController.settleRinging() {
 }
 
 /** Adds something new from someone else to a chat. Unless the chat is [open], the message counts as unread and its notification is queued. */
-internal fun PersistedBetaBundle.withIncomingMessage(conversationId: String, message: BetaMessage, open: Boolean) = copy(
-    unnotifiedIncomingKeys = if (open) unnotifiedIncomingKeys
+internal fun PersistedBetaBundle.withIncomingMessage(
+    conversationId: String, message: BetaMessage, open: Boolean, alerts: Boolean = alerts(conversationId),
+) = copy(
+    unnotifiedIncomingKeys = if (open || !alerts) unnotifiedIncomingKeys
     else (unnotifiedIncomingKeys + "msg|$conversationId|${message.eventIdHex}").distinct(),
     appState = appState.copy(
         conversations = appState.conversations.map { c ->

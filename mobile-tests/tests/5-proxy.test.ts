@@ -2,10 +2,11 @@ import { connect, createServer, type Socket } from 'node:net';
 import { expect, test } from './support/phones';
 import { arrivesBelow, fill, openChat, openTab, pushFixture, send, text } from './support/haydn';
 
-// Needs the chat from 1-chat.test.ts. A SOCKS5 proxy on this computer, which counts what goes through it.
+// Needs the chat from 1-chat.test.ts and `turnserver`. A SOCKS5 proxy on this computer, which counts what goes through it.
 const PORT = 8794;
 const tag = Date.now().toString(36).slice(-4);
 let opened = 0;
+const ports: number[] = [];
 const sockets = new Set<Socket>();
 
 const proxy = createServer((phone) => {
@@ -38,6 +39,7 @@ const proxy = createServer((phone) => {
       // The phone's name for this computer, whatever it is.
       const server = connect(port, '127.0.0.1', () => {
         opened++;
+        ports.push(port);
         phone.write(Buffer.from([5, 0, 0, 1, 0, 0, 0, 0, 0, 0]));
         if (rest.length) server.write(rest);
         phone.pipe(server).pipe(phone);
@@ -52,7 +54,7 @@ test.beforeAll(() => new Promise<void>((done) => proxy.listen(PORT, '127.0.0.1',
 test.afterAll(() => { for (const socket of sockets) socket.destroy(); proxy.close(); });
 
 test('messages and files go through a proxy, and nothing goes around it', async ({ phones: { alice, bob } }) => {
-  test.setTimeout(300_000);
+  test.setTimeout(420_000);
   const setProxy = async (value: string) => {
     await openTab(alice, 'You');
     await text(alice, /^Network/).first().scrollIntoViewIfNeeded();
@@ -82,6 +84,16 @@ test('messages and files go through a proxy, and nothing goes around it', async 
     await text(alice, 'Photo').tap();
     await text(alice, /^(Photo|GIF|Animated).* taken on/i).first().tap();
     await arrivesBelow(bob, bob.screen.getByLabel('Photo', { exact: true }), `Back by proxy ${tag}`, 60_000);
+
+    // Calls go through it too, so the other phone never sees an address of this one.
+    ports.length = 0;
+    await alice.screen.getByLabel('Audio call').tap();
+    await bob.screen.getByLabel('Answer with audio').tap();
+    for (const phone of [alice, bob]) await expect(text(phone, /^\d\d:\d\d$/)).toBeVisible({ timeout: 45_000 });
+    await expect(text(alice, /Direct connections allowed/)).not.toBeVisible();
+    expect(ports).toContain(3478);
+    await alice.screen.getByLabel('End call').tap();
+    for (const phone of [alice, bob]) await expect(phone.screen.getByLabel('Attach photo or file')).toBeVisible({ timeout: 45_000 });
 
     // The proxy stops: nothing gets out, until it is back.
     proxy.close();

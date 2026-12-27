@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security problem
+    url: https://github.com/clquwu/haydn/security/advisories/new
+    about: Private, so that nobody can use it before there is a fix. Please don't open an issue for it.

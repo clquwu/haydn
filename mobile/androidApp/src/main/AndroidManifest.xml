@@ -45,6 +45,11 @@
                 <data android:scheme="haydn" android:host="invite" />
                 <data android:scheme="haydn" android:host="space" />
             </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="*/*" />
+            </intent-filter>
         </activity>
         <service
             android:name=".HaydnConnectionService"

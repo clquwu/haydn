@@ -126,6 +126,7 @@ internal fun SpacesSheet(
                 val me = state.meAccountIdHex
                 val info = page == SpaceSheet.Info
                 if (info) {
+                    AlertsOf(space, controller, action)
                     SpaceManagement(space, me, controller, action, roster, channelId) { navigate(null) }
                     if (roster.access.channels) ExpandableRow("Invite people", Icons.Rounded.PersonAdd) {
                         InviteDetails(space, action, share)

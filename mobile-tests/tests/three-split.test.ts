@@ -1,5 +1,5 @@
 import { expect, type Phone } from './support/phones';
-import { createAccount, enterPin, inviteLink, openActions, openTab, send, text } from './support/haydn';
+import { createAccount, enterPin, inviteLink, openActions, openTab, send, text, tapAction } from './support/haydn';
 import { address, localServers } from './support/local-servers';
 import { emptyPhone, readWords, restoreFrom } from './support/restore';
 import { startOver, test } from './support/three';
@@ -71,7 +71,7 @@ test('two phones of one account write while each reaches another server', async 
     await expect(text(bob, new RegExp(what)).first()).toBeVisible({ timeout: 90_000 });
   }
   await openActions(alice, 'Hidden later');
-  await alice.screen.getByLabel('Hide on this phone').tap();
+  await tapAction(alice, 'Hide on this phone');
   await expect(text(alice, 'Hidden later')).not.toBeVisible();
   for (const phone of [alice, carol]) await backUp(phone);
   allow(alice, ONE);

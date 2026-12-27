@@ -36,6 +36,8 @@ internal fun SpacesScreenHost(
     freeMicrophone: suspend () -> Unit,
     spaceInvite: Pair<Long, ParsedSpaceInvite>?,
     onConsumeSpaceInvite: (Long) -> Unit,
+    onForward: (BetaConversation?, BetaMessage) -> Unit,
+    files: ChatFiles,
 ) {
     val scope = rememberCoroutineScope()
     val lifecycle = LocalLifecycleOwner.current.lifecycle
@@ -82,9 +84,18 @@ internal fun SpacesScreenHost(
         space?.vaultConversation(channel.id, appState.conversations)
     } else null
     val feed = rememberSpacesFeed(space, channel, vault, controller, drafts, appState.meAccountIdHex, appState.nameInSpaces, visible,
+        members = roster.firstPage?.getOrNull()?.members.orEmpty(),
         goTo = goTo, notShown = { goTo = null }) { barMessageId = it.id }
+    // Files go to a vault's group like in Chats, and to other channels through their hub.
+    val fileChat = when {
+        channel?.canChat != true -> null
+        vault != null -> vault.id
+        hosted && sid != null -> SpaceChat(sid, channel.id).id
+        else -> null
+    }
+    val channelFiles = rememberChannelFiles(files, fileChat, "#${channel?.name}", feed, controller) { goTo = it }
     val messageBar = spaceMessageBar(space, cid, appState.meAccountIdHex, controller, feed, access, barMessageId,
-        dismiss = { barMessageId = null }) { id ->
+        dismiss = { barMessageId = null }, forward = onForward, save = { id, name -> if (fileChat != null) files.save(fileChat, id, name) }) { id ->
         sheet = SpaceSheetRequest(SpaceSheet.Message, channelId = cid, messageId = id)
     }
     var voiceJoinError by remember(sid) { mutableStateOf<String?>(null) }
@@ -144,7 +155,7 @@ internal fun SpacesScreenHost(
             }, chatVisible = { visible = it },
             search = feed.search, searchEverywhere = feed.everywhere, setSearchEverywhere = feed.setEverywhere,
             send = feed.send, draft = sid?.let { { id -> drafts.inSpace(appState.meAccountIdHex, it, id) } },
-            channel = feed.actions?.withBar(messageBar),
+            channel = feed.actions?.withBar(messageBar), files = channelFiles,
             joinVoice = joinVoice, mute = controller::toggleSpaceVoiceMute, speaker = controller::toggleSpaceVoiceSpeaker,
             leaveVoice = {
                 scope.launch {

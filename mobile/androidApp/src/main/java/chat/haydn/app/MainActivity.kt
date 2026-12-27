@@ -99,6 +99,7 @@ import chat.haydn.shared.NetworkWatch
 import chat.haydn.shared.awaitNews
 import chat.haydn.shared.KnownServers
 import chat.haydn.shared.BetaConversation
+import chat.haydn.shared.BetaMessage
 import chat.haydn.shared.BetaTrustStatus
 import chat.haydn.shared.PlatformCrypto
 import chat.haydn.shared.screenLockMissing
@@ -116,6 +117,7 @@ import chat.haydn.shared.InvitePreview
 import chat.haydn.shared.NotDoneException
 import chat.haydn.shared.OtherServerException
 import chat.haydn.shared.P0SelfTestReport
+import chat.haydn.shared.SpaceChat
 import chat.haydn.shared.SpaceInviteLink
 import chat.haydn.shared.StorageInitState
 import chat.haydn.shared.SyncPollingPolicy
@@ -124,6 +126,7 @@ import chat.haydn.shared.VoiceDraftState
 import chat.haydn.shared.attachmentDisplayName
 import chat.haydn.shared.UsernameTakenException
 import chat.haydn.shared.securityCode
+import chat.haydn.ui.haydn.ChatOptions
 import chat.haydn.ui.haydn.HaydnContactDevicesScreen
 import chat.haydn.ui.haydn.HaydnInboxScreen
 import chat.haydn.ui.haydn.HaydnRecoveryScreen
@@ -134,6 +137,7 @@ import chat.haydn.ui.haydn.MessageSearchHit
 import chat.haydn.ui.haydn.MessageSearchPage
 import chat.haydn.ui.haydn.MessageBarActions
 import chat.haydn.ui.haydn.nextVoiceSpeed
+import chat.haydn.ui.haydn.spaces.VoicePlayback
 import chat.haydn.ui.haydn.rememberZone
 import chat.haydn.ui.haydn.haydnHorizontalSlide
 import chat.haydn.ui.variants.codex.LocalSimulatedDeviceFrame
@@ -226,6 +230,7 @@ class MainActivity : FragmentActivity() {
             HaydnConnectionService.answeredCall(intent)?.let { waiting.answer(it, SystemClock.elapsedRealtime()) }
         } else {
             intent.data = null
+            intent.replaceExtras(null as Bundle?)
         }
         setContent {
             CompositionLocalProvider(LocalSimulatedDeviceFrame provides false) {
@@ -264,6 +269,13 @@ class MainActivity : FragmentActivity() {
     }
 
     private fun extractInviteFromIntent(intent: Intent?) {
+        sharedIn(intent)?.let {
+            waiting.shared = it
+            // Otherwise turning the phone would offer it again.
+            intent?.action = Intent.ACTION_MAIN
+            intent?.replaceExtras(null as Bundle?)
+            return
+        }
         val data = intent?.data ?: return
         if (!data.scheme.equals("haydn", ignoreCase = true)) return
         intent.data = null
@@ -344,8 +356,8 @@ internal suspend fun HaydnBetaController.sendFileAndCheck(
     drafts: Drafts, conversationId: String, name: String, mime: String, bytes: ByteArray,
 ): String? {
     val reply = drafts.replyIn(state.value.meAccountIdHex, conversationId)
-    val target = state.value.activeConversation
-    if (target?.id != conversationId || target.isReadOnlyArchive || target.trustStatus == BetaTrustStatus.KEY_CHANGED) {
+    val target = state.value.chatWithFiles(conversationId)
+    if (target == null || target.isReadOnlyArchive || target.trustStatus == BetaTrustStatus.KEY_CHANGED) {
         return "Sending is paused. Open the chat and check its status."
     }
     // The chat shows both as a GIF.
@@ -558,14 +570,23 @@ private fun HaydnBetaApp(
 
     val scope = rememberCoroutineScope()
     val voiceNotes = activity.voiceNotes
-    val voiceNote = voiceNotes.inChat(state.meAccountIdHex, state.activeConversationId.orEmpty())
-    val voiceRecorder = voiceNote.recorder
     val activeCall by controller.activeCall.collectAsState()
-    // Otherwise the note of the chat before would still be there for a moment.
-    val voiceDraft by key(voiceRecorder) { voiceRecorder.state.collectAsState() }
 
     val saver = remember(controller) { screenSaver { controller.state.value.activeConversationId } }
     var screen by rememberSaveable(state.meAccountIdHex, stateSaver = saver) { mutableStateOf(BetaScreen.Inbox) }
+    /** The channel that is open in Spaces, as the ID of a chat, and its name. */
+    var spaceChat by rememberSaveable { mutableStateOf<Pair<String, String>?>(null) }
+    val openChatId: () -> String? = {
+        when (screen) {
+            BetaScreen.Thread -> state.activeConversationId
+            BetaScreen.Spaces -> spaceChat?.first
+            else -> null
+        }
+    }
+    val voiceNote = voiceNotes.inChat(state.meAccountIdHex, (if (screen == BetaScreen.Spaces) spaceChat?.first else state.activeConversationId).orEmpty())
+    val voiceRecorder = voiceNote.recorder
+    // Otherwise the note of the chat before would still be there for a moment.
+    val voiceDraft by key(voiceRecorder) { voiceRecorder.state.collectAsState() }
     val waiting = activity.waiting
     val spaceInvite = waiting.spaceInvite
     // The lock screen closes everything. What was in this sheet is still there.
@@ -576,6 +597,10 @@ private fun HaydnBetaApp(
     var recoveryAuthDialog by remember { mutableStateOf<AuthError?>(null) }
     var showRecoveryKeyBackupSheet by rememberSaveable { mutableStateOf(false) }
     var actionTargetMessageId by rememberSaveable { mutableStateOf<String?>(null) }
+    /** The chat and message to forward. From a Space there is only text. */
+    var forwarding by remember { mutableStateOf<Pair<BetaConversation?, BetaMessage>?>(null) }
+    /** What another app shared, and the chat that was chosen for it. */
+    var sharingTo by remember { mutableStateOf<Pair<String, SharedIn>?>(null) }
     val replyTargetMessageId = activity.drafts.replyIn(state.meAccountIdHex, state.activeConversationId)
     var onboardingError by remember { mutableStateOf<String?>(null) }
     val protectedScreens = remember { mutableSetOf<BetaScreen>() }
@@ -794,11 +819,10 @@ private fun HaydnBetaApp(
         if (!voicePlaybackPaused && !voicePlaybackLoading) runCatching { activeAudioPlayer?.applySpeed() }
     }
 
-    fun toggleVoicePlayback(convo: BetaConversation, msgId: String) {
-        val convoId = convo.id
+    fun toggleVoicePlayback(chatId: String, msgId: String) {
+        val convo = state.chatWithFiles(chatId) ?: return
         fun canPlay() = !callHasMicrophone() && lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) &&
-            screen == BetaScreen.Thread && controller.state.value.activeConversation
-                ?.takeIf { it.id == convoId }?.messages.orEmpty().playableForMs(msgId, PlatformCrypto.nowEpochMillis()) > 0
+            openChatId() == chatId && listOfNotNull(controller.state.value.messageIn(chatId, msgId)).playableForMs(msgId, PlatformCrypto.nowEpochMillis()) > 0
 
         if (!canPlay()) return
         if (activeVoiceMessageId == msgId) {
@@ -816,7 +840,7 @@ private fun HaydnBetaApp(
 
         // Invalidate the previous download and reset timing before starting another note.
         releaseActiveAudio()
-        val message = convo.messages.firstOrNull { it.eventIdHex == msgId } ?: return playbackFailed()
+        val message = state.messageIn(chatId, msgId) ?: return playbackFailed()
         val objectId = message.voiceObjectIdHex ?: return playbackFailed()
         val key = message.voiceKeyHex ?: return playbackFailed()
         val sha = message.voiceSha256Hex?.takeIf { it.isNotBlank() } ?: return playbackFailed()
@@ -875,9 +899,10 @@ private fun HaydnBetaApp(
     }
 
     // Stops with its message, also when that expires or is hidden meanwhile.
-    LaunchedEffect(activeVoiceMessageId, state.activeConversation?.messages) {
+    val playingMessage = activeVoiceMessageId?.let { state.messageIn(openChatId(), it) }
+    LaunchedEffect(activeVoiceMessageId, playingMessage) {
         val playing = activeVoiceMessageId ?: return@LaunchedEffect
-        delay(state.activeConversation?.messages.orEmpty().playableForMs(playing, PlatformCrypto.nowEpochMillis()))
+        delay(listOfNotNull(playingMessage).playableForMs(playing, PlatformCrypto.nowEpochMillis()))
         releaseActiveAudio()
     }
 
@@ -916,7 +941,7 @@ private fun HaydnBetaApp(
         ActivityResultContracts.RequestPermission(),
     ) { granted ->
         // Audit H-08: only start recording if user is still on the exact pinned Thread screen!
-        if (granted && screen == BetaScreen.Thread && pendingVoiceConvoId != null && pendingVoiceConvoId == state.activeConversation?.id && canRecord()) {
+        if (granted && pendingVoiceConvoId != null && pendingVoiceConvoId == openChatId() && canRecord()) {
             voiceNote.start()
         }
         // Android doesn't ask again after the second refusal, and then only the settings help.
@@ -1017,9 +1042,9 @@ private fun HaydnBetaApp(
                     }
                 }
                 // Android may have closed the app while the user chose a place, and an old message isn't loaded any more.
-                controller.ensureMessageLoadedInThread(convoId, msgId)
-                val convo = controller.state.value.conversations.firstOrNull { it.id == convoId }
-                val targetMsg = convo?.messages?.firstOrNull { it.eventIdHex == msgId }
+                if (SpaceChat.of(convoId) == null) controller.ensureMessageLoadedInThread(convoId, msgId)
+                val convo = controller.state.value.chatWithFiles(convoId)
+                val targetMsg = controller.state.value.messageIn(convoId, msgId)
                 val objId = targetMsg?.fileObjectIdHex
                 val keyHex = targetMsg?.fileKeyHex
                 val shaHex = targetMsg?.fileSha256Hex
@@ -1067,13 +1092,29 @@ private fun HaydnBetaApp(
         }
     }
 
-    // A system picker pauses the Activity. Only leaving this thread invalidates its destination.
+    fun saveFile(chatId: String, messageId: String, name: String) {
+        pendingFileSaveConvoId = chatId
+        pendingFileSaveMsgId = messageId
+        try {
+            saveFileLauncher.launch(name)
+        } catch (_: ActivityNotFoundException) {
+            pendingFileSaveConvoId = null
+            pendingFileSaveMsgId = null
+            Toast.makeText(context, "Couldn’t open the picker.", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    // A system picker pauses the Activity. Only leaving this chat or channel invalidates its destination.
     val readOnly = state.activeConversation?.let { it.isReadOnlyArchive || it.trustStatus == BetaTrustStatus.KEY_CHANGED } == true
-    val attachmentThreadId = state.activeConversation?.id.takeIf { state.isOnboarded && screen == BetaScreen.Thread && !readOnly }
+    val attachmentThreadId = when (screen) {
+        BetaScreen.Thread -> state.activeConversation?.id.takeIf { !readOnly }
+        BetaScreen.Spaces -> spaceChat?.first
+        else -> null
+    }.takeIf { state.isOnboarded }
     val pickerScope = key(attachmentThreadId) { rememberCoroutineScope() }
 
     fun openAttachmentSheet(gifs: Boolean) {
-        if (screen != BetaScreen.Thread || pendingAttachmentConvoId != null ||
+        if (pendingAttachmentConvoId != null ||
             pendingAttachmentConfirm != null || attachmentSendBusy
         ) return
         pendingAttachmentConvoId = attachmentThreadId ?: return
@@ -1125,8 +1166,8 @@ private fun HaydnBetaApp(
             Toast.makeText(context, "Haydn was locked meanwhile. Unlock it, then choose the file again.", Toast.LENGTH_LONG).show()
             return
         }
-        val target = state.activeConversation
-        if (uri == null || targetId == null || targetId != threadId || target?.id != targetId) {
+        val title = if (screen == BetaScreen.Spaces) spaceChat?.second else state.activeConversation?.title
+        if (uri == null || targetId == null || targetId != threadId || openChatId() != targetId || title == null) {
             dismissAttachmentSheet()
             if (uri != null) Toast.makeText(context, "That didn’t work. Choose the file again.", Toast.LENGTH_LONG).show()
             return
@@ -1137,9 +1178,9 @@ private fun HaydnBetaApp(
             var loaded: PendingAttachmentConfirm? = null
             try {
                 withContext(Dispatchers.IO) {
-                    loaded = loadAttachment(context, uri, targetId, target.title)
+                    loaded = loadAttachment(context, uri, targetId, title)
                 }
-                if (screen != BetaScreen.Thread || state.activeConversation?.id != targetId) return@launch
+                if (openChatId() != targetId) return@launch
                 clearAttachment()
                 val file = requireNotNull(loaded)
                 loaded = null
@@ -1181,9 +1222,26 @@ private fun HaydnBetaApp(
         }
     }
 
+    // Once the chosen chat is open, it goes the same way as something picked there.
+    LaunchedEffect(sharingTo, attachmentThreadId) {
+        val (chat, shared) = sharingTo ?: return@LaunchedEffect
+        if (chat != attachmentThreadId) return@LaunchedEffect
+        sharingTo = null
+        shared.text?.let { text ->
+            activity.drafts.inChat(state.meAccountIdHex, chat).edit {
+                if (length > 0) append("\n")
+                append(text)
+            }
+        }
+        shared.file?.let {
+            pickingFor = chat
+            onAttachmentPicked(it, chat, pickerScope)
+        }
+    }
+
     suspend fun receiveKeyboardGif(targetId: String, uri: Uri) {
         if (attachmentSendBusy || pendingAttachmentConfirm != null || pendingAttachmentConvoId != null ||
-            screen != BetaScreen.Thread || state.activeConversation?.id != targetId
+            openChatId() != targetId
         ) return
         attachmentSendBusy = true
         var loaded: PendingAttachmentConfirm? = null
@@ -1192,7 +1250,7 @@ private fun HaydnBetaApp(
             withContext(Dispatchers.IO) {
                 loaded = loadAttachment(context, uri, targetId, "", keyboardGif = true)
             }
-            if (screen != BetaScreen.Thread || state.activeConversation?.id != targetId) return
+            if (openChatId() != targetId) return
             sending = true
             sendInBackground(requireNotNull(loaded))
         } catch (cancelled: CancellationException) {
@@ -1210,9 +1268,92 @@ private fun HaydnBetaApp(
 
     fun sendAttachment(pending: PendingAttachmentConfirm) {
         if (attachmentSendBusy || pendingAttachmentConfirm !== pending ||
-            screen != BetaScreen.Thread || state.activeConversation?.id != pending.conversationId
+            openChatId() != pending.conversationId
         ) return
         sendInBackground(pending)
+    }
+
+    fun startVoiceNote(chatId: String?) {
+        // The chat may be gone while its screen is still open.
+        if (chatId == null || openChatId() != chatId || !canRecord()) return
+        if (voiceNote.sending) {
+            Toast.makeText(context.applicationContext, "Your last voice note is still being sent.", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (voiceNote.exists) {
+            Toast.makeText(context.applicationContext, "Send or delete this voice note first.", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+            voiceNote.start()
+        } else {
+            pendingVoiceConvoId = chatId
+            micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        }
+    }
+
+    @Composable
+    fun SendingFile() {
+        HaydnReveal(attachmentSendBusy && pendingAttachmentConfirm == null) {
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 8.dp)
+                    .semantics(mergeDescendants = true) { liveRegion = LiveRegionMode.Polite },
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                Text("Sending…", style = MaterialTheme.typography.labelLarge)
+            }
+        }
+    }
+
+    @Composable
+    fun VoiceNoteBar() {
+        key(voiceRecorder) { VoiceRecorderBar(
+            draft = voiceDraft,
+            sendBusy = voiceNote.sending,
+            onPause = { voiceRecorder.pauseRecording() },
+            onResume = { voiceRecorder.resumeRecording() },
+            onStopForReview = { voiceRecorder.stopForReview() },
+            onToggleReviewPlay = { if (!callHasMicrophone()) voiceRecorder.toggleReviewPlayback() },
+            onSend = {
+                // Audit R2-M09, H-08, R4-M15, R7-M21: read finalized bytes on Dispatchers.IO,
+                // and discard ONLY matching recordingId!
+                if (voiceNote.sending) return@VoiceRecorderBar
+                val targetId = openChatId() ?: return@VoiceRecorderBar
+                val recId = voiceDraft.recordingId
+                val reply = activity.drafts.replyIn(state.meAccountIdHex, targetId)
+                fun sent() {
+                    activity.drafts.endReply(reply)
+                    if (voiceRecorder.state.value.recordingId == recId) voiceRecorder.discard()
+                }
+                fun say(text: String) = Toast.makeText(context.applicationContext, text, Toast.LENGTH_LONG).show()
+                voiceNote.send(voiceNotes.viewModelScope) {
+                    var ownedAudioBytes: ByteArray? = null
+                    try {
+                        val finalized = voiceRecorder.readFinalizedBytesAsync(recId) ?: return@send
+                        ownedAudioBytes = finalized.first
+                        controller.sendVoiceNote(
+                            conversationId = targetId,
+                            audioBytes = finalized.first,
+                            durationMs = finalized.second,
+                            waveform = finalized.third,
+                        ).onSuccess { sent() }.onFailure { err ->
+                            // Audit Neon R12-M03 / Codex R12-M07: reconcile uncertain voice admission & surface error!
+                            if (err is UncertainAdmissionException) {
+                                val recRes = controller.reconcileUncertainSendEvent(targetId, err.eventIdHex)
+                                if (recRes.getOrNull() == true) sent()
+                                else say("Couldn’t confirm your voice note was saved. Check the chat before sending it again.")
+                            } else say(sendError(err, "Couldn’t send your voice note. Check your connection and try again."))
+                        }
+                    } finally {
+                        // Audit Codex R9-L03: guarantee unconsumed audio buffer zeroization on cancellation!
+                        ownedAudioBytes?.fill(0)
+                    }
+                }
+            },
+            onDiscard = voiceNote::discard,
+        ) }
     }
 
     // Schedule periodic WorkManager background catch-up once onboarded, request POST_NOTIFICATIONS on Android 13+,
@@ -1370,7 +1511,7 @@ private fun HaydnBetaApp(
     }
 
     // Audit H-08, M-14, R7-M19, R8-M14: track foreground visible Thread ONLY while lifecycle is RESUMED!
-    LaunchedEffect(screen, state.activeConversationId) {
+    LaunchedEffect(screen, state.activeConversationId, spaceChat?.first) {
         if (screen != BetaScreen.Thread) searchTarget = null
         val isResumed = lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
         controller.setForegroundThread(if (isResumed && screen == BetaScreen.Thread) state.activeConversationId else null)
@@ -1633,6 +1774,17 @@ private fun HaydnBetaApp(
                             onNewChat = { inviteSheet = InviteTab.Invite },
                             onOpenSpaces = { screen = BetaScreen.Spaces },
                             spacesUnreadCount = state.unreadInSpaces(),
+                            chatOptions = remember(controller, scope, context) {
+                                fun save(change: suspend () -> Result<Unit>) {
+                                    scope.launch { saveOrSay(context) { change().getOrThrow() } }
+                                }
+                                ChatOptions(
+                                    onPin = { id, pinned -> save { controller.pinChat(id, pinned) } },
+                                    onMute = { id, muted -> save { controller.muteChat(id, muted) } },
+                                    onMarkRead = { id -> save { runCatching { controller.markRead(id) } } },
+                                    onMarkUnread = { id -> save { controller.markUnread(id) } },
+                                )
+                            },
                             onSelectContacts = {
                                 inviteSheet = if (mainFixture.contactRequestsCount > 0) InviteTab.Requests else InviteTab.Invite
                             },
@@ -1652,6 +1804,24 @@ private fun HaydnBetaApp(
                             freeMicrophone = voiceNotes::letGo,
                             spaceInvite = spaceInvite.takeIf { screen == BetaScreen.Spaces },
                             onConsumeSpaceInvite = waiting::consumeInvite,
+                            onForward = { from, message -> forwarding = from to message },
+                            files = ChatFiles(
+                                show = { spaceChat = it },
+                                attach = { openAttachmentSheet(gifs = false) },
+                                gifs = { openAttachmentSheet(gifs = true) },
+                                record = ::startVoiceNote,
+                                receiveGif = { chat -> if (attachmentThreadId != chat || attachmentSendBusy) null else { uri -> receiveKeyboardGif(chat, uri) } },
+                                playback = VoicePlayback(
+                                    activeVoiceMessageId, voicePlaybackLoading, voicePlaybackPaused, voicePlaybackProgress, voicePlaybackElapsedSecs,
+                                    voicePlaybackSpeed, ::cycleVoiceSpeed,
+                                ),
+                                play = ::toggleVoicePlayback,
+                                save = ::saveFile,
+                                footer = {
+                                    SendingFile()
+                                    VoiceNoteBar()
+                                },
+                            ),
                         )
 
                         BetaScreen.Thread -> {
@@ -1699,6 +1869,15 @@ private fun HaydnBetaApp(
                                                 Toast.makeText(context, "Couldn’t change the timer. Try again.", Toast.LENGTH_SHORT).show()
                                             }
                                         }
+                                    },
+                                    muted = activeThreadConvo.muted,
+                                    onMute = if (readOnly) null else { muted ->
+                                        scope.launch { saveOrSay(context) { controller.muteChat(activeThreadConvo.id, muted).getOrThrow() } }
+                                    },
+                                    blocked = activeThreadConvo.blocked,
+                                    onBlock = if (activeThreadConvo.isGroup || activeThreadConvo.peerAccountIdHex.isBlank()) null else { blocked ->
+                                        showChatInfo = false
+                                        scope.launch { saveOrSay(context) { controller.blockContact(activeThreadConvo.id, blocked).getOrThrow() } }
                                     },
                                     onArchive = if (activeThreadConvo.isReadOnlyArchive) null else ({
                                         showChatInfo = false
@@ -1764,28 +1943,7 @@ private fun HaydnBetaApp(
                                 },
                                 onAttachFile = { openAttachmentSheet(gifs = false) },
                                 onOpenGifPicker = { openAttachmentSheet(gifs = true) },
-                                onRecordVoiceNote = record@{
-                                    // The chat may be gone while its screen is still open.
-                                    if (chatId == null || state.activeConversation?.id != chatId || !canRecord()) return@record
-                                    if (voiceNote.sending) {
-                                        Toast.makeText(context.applicationContext, "Your last voice note is still being sent.", Toast.LENGTH_SHORT).show()
-                                        return@record
-                                    }
-                                    if (voiceNote.exists) {
-                                        Toast.makeText(context.applicationContext, "Send or delete this voice note first.", Toast.LENGTH_SHORT).show()
-                                        return@record
-                                    }
-                                    val hasMic = ContextCompat.checkSelfPermission(
-                                        context,
-                                        Manifest.permission.RECORD_AUDIO,
-                                    ) == PackageManager.PERMISSION_GRANTED
-                                    if (hasMic) {
-                                        voiceNote.start()
-                                    } else {
-                                        pendingVoiceConvoId = state.activeConversation?.id
-                                        micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
-                                    }
-                                },
+                                onRecordVoiceNote = { startVoiceNote(chatId) },
                                 onMessageClick = { msgId -> actionTargetMessageId = msgId },
                                 onReplyToMessage = if (readOnly || chatId == null) null else { msgId ->
                                     if (screen == BetaScreen.Thread && state.activeConversation?.id == chatId) {
@@ -1829,18 +1987,10 @@ private fun HaydnBetaApp(
                                             }
                                         },
                                         onReply = if (readOnly) null else ({ activity.drafts.startReply(state.meAccountIdHex, activeThreadConvo.id, id) }),
+                                        onCopy = target.text?.takeIf { it.isNotBlank() }?.let { text -> { copyMessage(context, text) } },
+                                        onForward = if (target.canBeForwarded()) ({ forwarding = activeThreadConvo to target }) else null,
                                         onSaveFile = savedName?.let { name ->
-                                            {
-                                                pendingFileSaveConvoId = activeThreadConvo.id
-                                                pendingFileSaveMsgId = id
-                                                try {
-                                                    saveFileLauncher.launch(name)
-                                                } catch (_: ActivityNotFoundException) {
-                                                    pendingFileSaveConvoId = null
-                                                    pendingFileSaveMsgId = null
-                                                    Toast.makeText(context, "Couldn’t open the picker.", Toast.LENGTH_SHORT).show()
-                                                }
-                                            }
+                                            { saveFile(activeThreadConvo.id, id, name) }
                                         },
                                         onHide = {
                                             if (id == activeVoiceMessageId) releaseActiveAudio()
@@ -1849,20 +1999,10 @@ private fun HaydnBetaApp(
                                     )
                                 },
                                 onToggleVoicePlayback = { msgId ->
-                                    if (activeThreadConvo != null) toggleVoicePlayback(activeThreadConvo, msgId)
+                                    if (activeThreadConvo != null) toggleVoicePlayback(activeThreadConvo.id, msgId)
                                 },
                                 composerFooter = {
-                                    HaydnReveal(attachmentSendBusy && pendingAttachmentConfirm == null) {
-                                        Row(
-                                            Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 8.dp)
-                                                .semantics(mergeDescendants = true) { liveRegion = LiveRegionMode.Polite },
-                                            horizontalArrangement = Arrangement.spacedBy(12.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                        ) {
-                                            CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
-                                            Text("Sending…", style = MaterialTheme.typography.labelLarge)
-                                        }
-                                    }
+                                    SendingFile()
                                     HaydnReveal(replyTargetMessageId != null) {
                                         val replyId = rememberExitFrame(replyTargetMessageId != null, replyTargetMessageId)
                                         val targetText = state.activeConversation?.messages
@@ -1883,51 +2023,7 @@ private fun HaydnBetaApp(
                                             TextButton(onClick = activity.drafts::forgetReply) { Text("Cancel") }
                                         }
                                     }
-                                    key(voiceRecorder) { VoiceRecorderBar(
-                                        draft = voiceDraft,
-                                        sendBusy = voiceNote.sending,
-                                        onPause = { voiceRecorder.pauseRecording() },
-                                        onResume = { voiceRecorder.resumeRecording() },
-                                        onStopForReview = { voiceRecorder.stopForReview() },
-                                        onToggleReviewPlay = { if (!callHasMicrophone()) voiceRecorder.toggleReviewPlayback() },
-                                        onSend = {
-                                            // Audit R2-M09, H-08, R4-M15, R7-M21: read finalized bytes on Dispatchers.IO,
-                                            // and discard ONLY matching recordingId!
-                                            if (voiceNote.sending) return@VoiceRecorderBar
-                                            val targetId = state.activeConversationId ?: return@VoiceRecorderBar
-                                            val recId = voiceDraft.recordingId
-                                            val reply = activity.drafts.replyIn(state.meAccountIdHex, targetId)
-                                            fun sent() {
-                                                activity.drafts.endReply(reply)
-                                                if (voiceRecorder.state.value.recordingId == recId) voiceRecorder.discard()
-                                            }
-                                            fun say(text: String) = Toast.makeText(context.applicationContext, text, Toast.LENGTH_LONG).show()
-                                            voiceNote.send(voiceNotes.viewModelScope) {
-                                                var ownedAudioBytes: ByteArray? = null
-                                                try {
-                                                    val finalized = voiceRecorder.readFinalizedBytesAsync(recId) ?: return@send
-                                                    ownedAudioBytes = finalized.first
-                                                    controller.sendVoiceNote(
-                                                        conversationId = targetId,
-                                                        audioBytes = finalized.first,
-                                                        durationMs = finalized.second,
-                                                        waveform = finalized.third,
-                                                    ).onSuccess { sent() }.onFailure { err ->
-                                                        // Audit Neon R12-M03 / Codex R12-M07: reconcile uncertain voice admission & surface error!
-                                                        if (err is UncertainAdmissionException) {
-                                                            val recRes = controller.reconcileUncertainSendEvent(targetId, err.eventIdHex)
-                                                            if (recRes.getOrNull() == true) sent()
-                                                            else say("Couldn’t confirm your voice note was saved. Check the chat before sending it again.")
-                                                        } else say(sendError(err, "Couldn’t send your voice note. Check your connection and try again."))
-                                                    }
-                                                } finally {
-                                                    // Audit Codex R9-L03: guarantee unconsumed audio buffer zeroization on cancellation!
-                                                    ownedAudioBytes?.fill(0)
-                                                }
-                                            }
-                                        },
-                                        onDiscard = voiceNote::discard,
-                                    ) }
+                                    VoiceNoteBar()
                                 },
                             )
                         }
@@ -2179,6 +2275,28 @@ private fun HaydnBetaApp(
                     }
                 },
             )
+        }
+
+        forwarding?.let { (from, message) ->
+            ChatPickerSheet("Forward to", "Forward", state, MOST_FORWARDS, onDismiss = { forwarding = null }) { chats ->
+                forwarding = null
+                val app = context.applicationContext
+                activity.drafts.viewModelScope.launch {
+                    val problem = if (from != null) controller.forward(from, message, chats)
+                    else controller.forward(BetaConversation("", "", "", ""), message, chats)
+                    Toast.makeText(app, problem ?: "Forwarded", if (problem == null) Toast.LENGTH_SHORT else Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+        waiting.shared?.takeIf { state.isOnboarded }?.let { shared ->
+            ChatPickerSheet("Send to", "Continue", state, most = 1, onDismiss = { waiting.shared = null }) { (chat) ->
+                waiting.shared = null
+                sharingTo = chat to shared
+                if (attachmentThreadId != chat) {
+                    screen = BetaScreen.Inbox
+                    openChat(chat)
+                }
+            }
         }
 
         if (showSettingsSheet) {

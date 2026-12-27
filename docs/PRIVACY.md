@@ -1,6 +1,6 @@
 # What Haydn knows about you
 
-**Updated:** 26 December 2026. Written by the people who build Haydn. No lawyer has reviewed it, and no independent expert has checked the app or its encryption yet.
+**Updated:** 27 December 2026. Written by the people who build Haydn. No lawyer has reviewed it, and no independent expert has checked the app or its encryption yet.
 
 ## In short
 
@@ -26,7 +26,13 @@
 | Your contact list for restoring your account | No | As long as the account exists |
 | The number of a deleted account or Space, or of a chat that was closed, and nothing else about it | Yes | For good, so that an old phone or a backup can't bring it back |
 
-Servers keep encrypted backups of all this for about 8 days, and of message backups a day longer. If no newer backup could be made, the last one stays. Before an update or a restore, a server also keeps a copy of its data on its own disk for up to 7 days. Unused files can move to Sia, a storage network of many independent hosts. They are encrypted before they leave your phone.
+Servers keep encrypted backups of all this for about 8 days, and of message backups a day longer. If no newer backup could be made, the last one stays. Before an update or a restore, a server also keeps a copy of its data on its own disk for up to 7 days.
+
+**Files are also kept on Sia**, a storage network of many independent hosts, usually about 15 minutes after they were sent. That way another server can still find them when one is down. They are encrypted before they leave your phone.
+
+- **A host on Sia sees** pieces of large blocks, each made of many files together, and the address of our server. It can't tell whose files they are, how many, or what is in them.
+- Our servers keep the list of what lies on Sia themselves, with the size and time of each file.
+- When a file is deleted, nobody can find it any more. Its encrypted pieces disappear from the hosts with the last file of its block. That can take as long as files are kept, usually 7 days.
 
 **Servers don't keep a log of requests or IP addresses.** While a request is being answered, a server has to know the address it came from. Its firewall also counts new connections per address for a short time, to stop attacks. The server also counts open downloads, waiting questions, new accounts, GIF requests and linking attempts per address, only in memory.
 
@@ -36,7 +42,7 @@ Servers keep encrypted backups of all this for about 8 days, and of message back
 - To do that, the phone needs each server's key. Servers on Haydn's signed list have theirs in it. For any other server that you add, the phone asks that server itself once, unless two of your other servers name the same key. It then sees your IP address, but not your account. If you enter a gateway under **Network privacy**, that one server tells the phone the keys of servers that aren't on the list, so choose one you trust.
 - With only one server, that server sees your IP address.
 - Once a day the app asks your servers, and Haydn's spare server through them, for updates and the signed list of servers. If none of your servers answers, you can choose under **App updates** to ask the spare server directly. It then sees your IP address, but not your account.
-- With a proxy such as Tor, the servers see the proxy's address. Calls and voice channels don't use it.
+- With a proxy such as Tor, the servers see the proxy's address. Everything the app sends goes through it, calls and voice channels too: these then only run over a call server, so contacts don't see your IP address either. If the proxy doesn't answer, nothing goes around it.
 - **A linked browser contacts one server directly.** (The first version of the app can't link one yet.) That server sees the computer's IP address together with your account number, even if your phone uses two servers or a proxy. To hide it, use a VPN or Tor on the computer too.
 - **The page that shows your chats in a browser comes from a website.** Whoever runs that website, or breaks into it, could change the page and read your chats there. The app on your phone doesn't have this weakness.
 - If you remove a browser that is offline, the chats on its screen stay readable there until it's online again or the tab is closed. The same is true if its server holds the news back.
@@ -71,13 +77,16 @@ Messages, files and invites by link are protected against quantum computers. Thr
 
 A Space is not a private chat. The server that hosts it can read its channels, its members and their names. In public channels everybody can. **Only private vaults are encrypted** like private chats. Copies of a Space on its backup servers can be read by those servers too.
 
+**Photos, files and voice notes in a channel** stay on the Space's servers as long as their post. Your phone encrypts them, but the key is in the post. So whoever can read the channel can open them, and in every channel that isn't a private vault that includes its servers. As in chats, photos lose their hidden details, such as where they were taken, before they are sent.
+
 - **A Space's servers see your IP address** together with your account, because the app contacts them directly. With a proxy they see the proxy's address.
 - **Somebody who knows your account number can ask a Space's server whether you have ever used it.** The app needs that answer when you delete your account. Your number is long and random, and your contacts and the other members of your Spaces have it.
+- **Its servers know whom a message mentions or answers,** because they tell that phone.
 - Voice channels in a Space aren't end-to-end encrypted: the Space's server hands out their keys, so whoever runs it could listen.
 
 Posts and edits in public channels carry a signature of their author. So whoever kept a copy can prove who wrote it, also after it was deleted. The Space's servers check these signatures, your phone doesn't. So in every channel that isn't a private vault, you rely on the server for who wrote a message and what it says.
 
-What people edit or delete in a Space leaves the server's disk within a few minutes, and its backups after about 9 days.
+What people edit or delete in a Space, also a photo or a file, leaves the server's disk within a few minutes, and its backups after about 9 days.
 
 The owner can delete a Space, or move it to other servers. A server that a Space has left deletes its messages as soon as the owner's phone has collected the last ones from it. If it can't be reached, or the Space's main server can't store them, that has to wait. It can keep the settings and the list of members for up to 90 days, so that members who were away still find the new server. After that, everything about the Space goes there. When a Space changes hands, the servers keep the public keys that prove it. They also keep the account numbers, without the names, of people who left or were removed, so that a copy from another server can't bring them back.
 
@@ -98,15 +107,36 @@ Your search words go through the server you use to a GIF server that we run. It 
 
 Haydn doesn't use Google's notification service. The app asks its servers itself whether something is new. That's why Android shows that Haydn is connected.
 
+For Spaces, the app stays connected to each Space's server while Haydn is closed, unless you choose **Nothing** under **Alerts** in the Space info. So that server sees when your phone is reachable. If you mute a group, the phones of its members hear about it, encrypted, so that they don't wake yours. A muted chat with one person stays between you and your phone.
+
+Notifications never show who wrote or what.
+
 ## On your phone
 
 Messages and keys are stored encrypted, and Android leaves them out of its cloud backups. A voice note that you haven't sent yet is an ordinary file in Haydn's own storage, which other apps can't open. It stays there while Haydn is locked, and goes when you send or delete it or when the app starts again. The 24 recovery words open your account, so whoever has them has everything in it. We can't restore them.
 
 **Disappearing messages** are deleted by each phone itself, by its own clock. A phone that is off, or has closed Haydn, still has them until Haydn runs again.
 
+## The website
+
+The page `haydn.chat` tells people about Haydn and leads to the download. The app itself never contacts it. **Cloudflare** hosts the page, so it sees who visits it: your IP address, your browser, the page and the time. We have its visitor statistics turned off, and the page sets no cookies and loads nothing from anybody else.
+
+- **No app traffic goes through Cloudflare:** no messages, files, calls, Spaces or GIFs, and the app isn't downloaded from there either. Your phone connects to the servers directly.
+- Cloudflare also runs the directory (DNS) that says which address `relay.haydn.chat` and our other server names have. When your phone looks one up, your internet provider usually asks for it. So Cloudflare can see that somebody at that provider uses Haydn, sometimes with a part of their IP address, but not who it is or what they send. With a proxy, the proxy looks it up.
+- **Invite links never go to the website.** They start with `haydn://` and open the app.
+
+## How to reach us
+
+There is no email address. Bugs go to [GitHub issues](https://github.com/clquwu/haydn/issues), questions to the Haydn Space once it is open, and security problems to a [private form on GitHub](https://github.com/clquwu/haydn/security/advisories/new).
+
+- **Issues are public.** Everybody can read them, and copies can stay after they are deleted. Never post recovery words, private messages, invite links or other people's names there. The Space is public too.
+- Only the people who run Haydn's repository can read what is sent with the private form. GitHub can read it as well.
+- GitHub needs an account, and its [own rules on privacy](https://docs.github.com/en/site-policy/privacy-policies/github-general-privacy-statement) apply there.
+- Nobody from Haydn ever asks for your 24 recovery words.
+
 ## What we can't do yet
 
 - Delete an account without the app or its 24 recovery words. Nobody else can prove that it is yours. Uninstalling the app only deletes what is on the phone.
 - Make a server delete something while it is down, or one that runs an old version. The app tells you when a server hasn't confirmed it.
 - Hide who chats with whom from the servers.
-- Promise what other people's servers do. Each server says who runs it, in which country, and how to reach them, at `https://SERVER/v1/node`. For the servers on Haydn's list, the app shows the first two under **Other servers**. Ask them about your data there.
+- Promise what other people's servers do. Each server says who runs it, in which country, and where to report problems, at `https://SERVER/v1/node`. For the servers on Haydn's list, the app shows the first two under **Other servers**. Ask them about your data there.

@@ -1,5 +1,5 @@
 import { expect, type Phone } from './support/phones';
-import { adb, createAccount, fill, joinSpace, openActions, openChannel, openTab, send, text } from './support/haydn';
+import { adb, createAccount, fill, joinSpace, offers, openActions, openChannel, openTab, send, text, tapAction } from './support/haydn';
 import { befriend, startOver, test } from './support/three';
 
 startOver();
@@ -61,7 +61,7 @@ test('a moderator manages members, but not the owner and not the roles', async (
   await openChannel(bob, 'general');
   await expect(text(bob, `Rude ${tag}`)).toBeVisible();
   await openActions(bob, `Rude ${tag}`);
-  await bob.screen.getByLabel('Delete message').tap();
+  await tapAction(bob, 'Delete message');
   await text(bob, 'Delete').last().tap();
   await expect(text(carol, `Rude ${tag}`)).not.toBeVisible();
 
@@ -148,12 +148,12 @@ for (const [permission, name] of [['Moderate members', 'Guard'], ['Manage messag
     await send(carol, `Seen by ${name} ${tag}`);
     await openChannel(bob, 'general');
     await expect(text(bob, `Seen by ${name} ${tag}`)).toBeVisible();
-    await openActions(bob, `Seen by ${name} ${tag}`);
     const messages = name === 'Editor';
-    await expect(bob.screen.getByLabel('Pin message')).toHaveCount(messages ? 1 : 0);
-    await expect(bob.screen.getByLabel('Delete message')).toHaveCount(messages ? 1 : 0);
+    expect(await offers(bob, `Seen by ${name} ${tag}`, 'Pin message')).toBe(messages);
+    expect(await offers(bob, `Seen by ${name} ${tag}`, 'Delete message')).toBe(messages);
+    await openActions(bob, `Seen by ${name} ${tag}`);
     if (messages) {
-      await bob.screen.getByLabel('Delete message').tap();
+      await tapAction(bob, 'Delete message');
       await text(bob, 'Delete').last().tap();
       await expect(text(carol, `Seen by ${name} ${tag}`)).not.toBeVisible();
     } else await text(bob, '👍').tap();

@@ -46,6 +46,16 @@ Every version of the app is signed with the same certificate. This is its SHA-25
 
 Compare it with what `apksigner verify --print-certs` (part of Android's build tools) says about your file.
 
+## Bugs, questions and security problems
+
+There is no email address. You reach us in these places only:
+
+- **Bugs:** [open an issue](https://github.com/clquwu/haydn/issues/new/choose). **Issues are public.** Never post recovery words, private messages, invite links or other people's names there.
+- **Security problems:** use the [private form](https://github.com/clquwu/haydn/security/advisories/new), never an issue, so that nobody can use them before there is a fix. See [SECURITY.md](SECURITY.md).
+- **Questions:** in the Haydn Space. Its link will be here once it is open.
+
+Nobody from Haydn ever asks for your 24 recovery words.
+
 ## Privacy
 
 [What Haydn knows about you](docs/PRIVACY.md), including what servers can still see.

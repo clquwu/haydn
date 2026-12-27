@@ -1,5 +1,5 @@
 import { expect, test, type Phone } from './support/phones';
-import { adb, fill, openActions, openChannel, openTab, send, text } from './support/haydn';
+import { adb, fill, offers, openActions, openChannel, openTab, send, text, tapAction } from './support/haydn';
 
 // Needs the Space from 4-groups-spaces.test.ts, which Alice owns and Bob has joined, without a role.
 const tag = Date.now().toString(36).slice(-4);
@@ -87,7 +87,7 @@ test('a moderator can do their work, but nothing to the owner', async ({ phones:
   await send(bob, `Bob announces ${tag}`);
   await expect(text(alice, `Bob announces ${tag}`)).toBeVisible();
   await openActions(bob, `News ${tag}`);
-  await bob.screen.getByLabel('Delete message').tap();
+  await tapAction(bob, 'Delete message');
   await text(bob, 'Delete').last().tap();
   await expect(text(alice, `News ${tag}`)).not.toBeVisible();
   await showChannels(bob);
@@ -131,9 +131,8 @@ test('a role for channels only gives nothing else', async ({ phones: { alice, bo
   await send(alice, `Still here ${tag}`);
   await openChannel(bob, 'general');
   await expect(text(bob, `Still here ${tag}`)).toBeVisible();
+  expect(await offers(bob, `Still here ${tag}`, 'Delete message')).toBe(false);
   await openActions(bob, `Still here ${tag}`);
-  await expect(bob.screen.getByLabel('Delete message')).not.toBeVisible();
-  await bob.screen.keyboard.hide();
   await text(bob, '👍').tap();
   await openInfo(bob, 'Members');
   await closeSheet(bob);

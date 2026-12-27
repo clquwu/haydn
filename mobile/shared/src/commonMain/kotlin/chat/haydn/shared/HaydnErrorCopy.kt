@@ -49,6 +49,10 @@ object HaydnErrorCopy {
 
     internal const val NOT_POSTED = "Not sent. The server didn’t take this message."
 
+    internal const val NO_ROOM = "Not sent. This Space has no room for more files."
+    internal const val FILE_LOST = "Not sent. This phone no longer has the file. Delete this message and choose the file again."
+    internal const val SPACE_FILE_GONE = "This file is no longer available."
+
     internal const val SAVE_UNKNOWN = "Couldn’t check if your message was saved. Restart Haydn and check the channel before sending again."
     internal const val GROUP_UNKNOWN = "Couldn’t check if the group was created. Restart Haydn and look for it before you try again."
 
@@ -80,7 +84,7 @@ object HaydnErrorCopy {
     internal const val FILE_UNAVAILABLE = "Can’t reach the file server. Try again later."
 
     fun download(error: Throwable): String = when (val message = error.message) {
-        FILE_EXPIRED, FILE_UNAVAILABLE -> message
+        FILE_EXPIRED, FILE_UNAVAILABLE, SPACE_FILE_GONE -> message
         else -> "Couldn’t verify or open this file. Ask the sender to send it again."
     }
 }

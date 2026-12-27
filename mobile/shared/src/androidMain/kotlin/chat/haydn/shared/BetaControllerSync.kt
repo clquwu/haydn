@@ -236,7 +236,8 @@ private val accountSteps: List<suspend AndroidHaydnBetaController.(FullSync) -> 
 /** Saved in the same turn, or a request answered in between would come back. */
 private suspend fun AndroidHaydnBetaController.lookForInviteRequests(sync: FullSync) {
     val slots = freeInviteSlots(PlatformCrypto.nowEpochMillis(), sync.issues)
-    val (verified, incoming, failedOrigins) = checkInviteRequests(relayClient(), bundle.appState, slots, sync.issues)
+    val (verified, all, failedOrigins) = checkInviteRequests(relayClient(), bundle.appState, slots, sync.issues)
+    val incoming = all.filter { verified[it.token]?.senderAccount !in bundle.blockedAccounts }
     if (failedOrigins.isNotEmpty()) sync.knowsRequests = false
     val before = bundle.appState.pendingRequests.mapTo(HashSet()) { it.token }
     val toNotify = bundle.unnotifiedIncomingKeys.withRequests("inv|", incoming.map { it.token }, before)
@@ -428,6 +429,9 @@ private suspend fun AndroidHaydnBetaController.syncChat(groupId: String, sync: S
     if (latestMeta.enrollmentComplete && !isConversationFenced(groupId)) {
         if (groupId in bundle.chatsWithOldName) {
             runCatching { sendNewName(latestMeta) }.onFailure { syncIssues += "sending your new name" }
+        }
+        if (groupId in bundle.chatsToTellMuted) {
+            runCatching { sendMutedGroups(latestMeta) }.onFailure { syncIssues += "muting a group" }
         }
         if (groupId in bundle.chatsToTellRead) {
             runCatching { sendReadReceipt(groupId) }.onFailure { syncIssues += "sending a read receipt" }

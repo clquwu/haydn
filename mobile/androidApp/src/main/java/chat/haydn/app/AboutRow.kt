@@ -16,30 +16,44 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
 import chat.haydn.ui.haydn.haydnMark
 
+private const val REPOSITORY = "https://github.com/clquwu/haydn"
+private val REPORTS = listOf(
+    "Report a bug" to "$REPOSITORY/issues/new/choose",
+    "Report a security problem" to "$REPOSITORY/security/advisories/new",
+)
 private val PAGES = listOf(
-    "Privacy notice" to "https://github.com/clquwu/haydn/blob/main/docs/PRIVACY.md",
-    "Source code of the app" to "https://github.com/clquwu/haydn",
+    "Privacy notice" to "$REPOSITORY/blob/main/docs/PRIVACY.md",
+    "Source code of the app" to REPOSITORY,
     "Source code of the servers" to "https://github.com/clquwu/haydn-nodes-source",
 )
 
 /** Everybody may read, change and share Haydn, so it has to say where its source is. */
 @Composable
 internal fun AboutRow() {
-    val browser = LocalUriHandler.current
     var licences by remember { mutableStateOf(false) }
     var failed by remember { mutableStateOf<String?>(null) }
     ExpandableRow("About Haydn", haydnMark, "Version ${BuildConfig.VERSION_NAME}") {
         SheetHint("Haydn is free software under the GNU AGPL 3.0. It comes without any warranty. The pages below open in your browser.")
-        for ((title, address) in PAGES) {
-            FilledTonalButton(
-                onClick = { failed = address.takeIf { runCatching { browser.openUri(address) }.isFailure } },
-                modifier = SheetControl,
-            ) { Text(title) }
-        }
+        for (page in PAGES) PageButton(page) { failed = it }
         FilledTonalButton(onClick = { licences = true }, modifier = SheetControl) { Text("Licenses of others’ work") }
+        SheetHint(
+            "Bug reports on GitHub are public. Never post your recovery words or private messages there. " +
+                "Security problems go through a private form.",
+        )
+        for (page in REPORTS) PageButton(page) { failed = it }
         InlineFeedback(failed?.let { "No browser opened. The address is $it" }, isError = true)
     }
     if (licences) Licences { licences = false }
+}
+
+@Composable
+private fun PageButton(page: Pair<String, String>, onOpened: (failed: String?) -> Unit) {
+    val browser = LocalUriHandler.current
+    val (title, address) = page
+    FilledTonalButton(
+        onClick = { onOpened(address.takeIf { runCatching { browser.openUri(address) }.isFailure }) },
+        modifier = SheetControl,
+    ) { Text(title) }
 }
 
 @Composable

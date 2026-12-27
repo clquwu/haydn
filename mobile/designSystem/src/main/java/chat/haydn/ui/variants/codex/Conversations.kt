@@ -39,7 +39,7 @@ internal enum class ChatFilter {
 
     fun matches(chat: ConversationItem) = when (this) {
         All -> true
-        Unread -> chat.unreadCount > 0
+        Unread -> chat.unread
         Groups -> chat.isGroup
     }
 }

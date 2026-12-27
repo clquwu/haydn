@@ -296,6 +296,10 @@ data class PersistedBetaBundle(
     val chatsWithOldName: Set<String> = emptySet(),
     /** Something was read there, and the other person hasn't been told yet. */
     val chatsToTellRead: Set<String> = emptySet(),
+    /** The other person's phone hasn't heard yet which groups are muted here. */
+    val chatsToTellMuted: Set<String> = emptySet(),
+    /** By account, the groups for which their phone doesn't want to be woken. */
+    val quietGroups: Map<String, List<String>> = emptyMap(),
     /** Chats where so many messages are missing that later ones wait, see [readMailboxPage]. */
     val chatsWithGap: Set<String> = emptySet(),
     /** Creations of a Space that nobody confirmed, see [makeOnce]. */

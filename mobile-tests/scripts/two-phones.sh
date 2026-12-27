@@ -34,7 +34,7 @@ third=haydn_c
 third_port=5574
 # What the servers call themselves. A real phone reaches them at 127.0.0.1, through `adb reverse`, which carries only TCP.
 host="${HAYDN_HOST:-10.0.2.2}"
-turn_over=udp; [ "$host" = 10.0.2.2 ] || turn_over=tcp
+turn_urls="turn:$host:3478?transport=tcp"; [ "$host" != 10.0.2.2 ] || turn_urls="turn:$host:3478?transport=udp,$turn_urls"
 mkdir -p "$run"
 
 # After a restart of the computer, the number can belong to another program.
@@ -73,7 +73,7 @@ start_servers() { # [keep]
     # Calls hide IP addresses by default, so they need a TURN server. It only listens on this machine. Like a real one, it
     # refuses private addresses: trying to send to a phone's own address would break the whole connection.
     if command -v turnserver >/dev/null; then
-        export HAYDN_TURN_SECRET=local-test-only HAYDN_TURN_URLS="turn:$host:3478?transport=$turn_over" \
+        export HAYDN_TURN_SECRET=local-test-only HAYDN_TURN_URLS="$turn_urls" \
             HAYDN_TURN_HEALTH_ADDR=127.0.0.1:3478
         nohup turnserver -n --verbose --use-auth-secret --static-auth-secret="$HAYDN_TURN_SECRET" --realm=haydn.test \
             --listening-ip=127.0.0.1 --relay-ip=127.0.0.1 --listening-port=3478 --allow-loopback-peers \

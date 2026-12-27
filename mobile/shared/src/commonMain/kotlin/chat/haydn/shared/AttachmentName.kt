@@ -33,3 +33,26 @@ internal fun String.shortFileName(): String {
     val ending = substringAfterLast('.', "").takeIf { it.length in 1..10 }?.let { ".$it" }.orEmpty()
     return take(80 - ending.length).dropLastWhile { it.isHighSurrogate() || it == '.' } + ending
 }
+
+/** A name that somebody else chose, or that is about to be sent: no folders, and nothing that hides its real ending. */
+internal fun safeAttachmentName(displayName: String): String {
+    val cleaned = buildString {
+        for (ch in displayName) {
+            val code = ch.code
+            val isBidi = code in 0x202A..0x202E || code in 0x2066..0x2069 || code == 0x200E || code == 0x200F
+            val isCtrl = code < 0x20 || code == 0x7F
+            when {
+                ch == '/' || ch == '\\' -> append('_')
+                isBidi || isCtrl -> Unit
+                else -> append(ch)
+            }
+        }
+    }.replace("..", "_").trim().shortFileName().truncateUtf8Bytes(255)
+    return if (cleaned.isEmpty() || cleaned == "." || cleaned == "..") "file.bin" else cleaned
+}
+
+internal fun sizeLabel(bytes: Long): String = when {
+    bytes < 1024 -> "$bytes B"
+    bytes < 1024 * 1024 -> "${bytes / 1024} KB"
+    else -> ((bytes * 10 + 512 * 1024) / (1024 * 1024)).let { "${it / 10}.${it % 10} MB" }
+}

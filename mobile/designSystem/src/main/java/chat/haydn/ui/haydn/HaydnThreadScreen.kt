@@ -313,7 +313,7 @@ fun HaydnThreadScreen(
                                         Box {
                                             Surface(
                                                 modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)
-                                                    .messageActions("Message options", open, reply)
+                                                    .messageActions("Message options", open, reply, links = linkActions(message.text))
                                                     .semantics { stateDescription = message.sender(fixture.activeConversationTitle) },
                                                 border = when {
                                                     isTarget -> BorderStroke(2.dp, colors.primary)
@@ -342,14 +342,14 @@ fun HaydnThreadScreen(
                                                         !message.fromMe && message.isLastInRun && it.isNotBlank()
                                                     }
                                                     if (inlineImage) {
-                                                        message.text?.let { Text(it, Modifier.padding(8.dp), style = type.bodyMedium) }
+                                                        message.text?.let { MessageText(it, Modifier.padding(8.dp), style = type.bodyMedium) }
                                                         imageContent(message)
                                                         if (time != null) Text(
                                                             time, Modifier.align(Alignment.End).padding(end = 8.dp),
                                                             style = type.labelMedium, color = colors.onSurfaceVariant,
                                                         )
                                                     } else if (message.voiceDurationSecs != null) {
-                                                        message.text?.let { Text(it, style = type.bodyMedium) }
+                                                        message.text?.let { MessageText(it, style = type.bodyMedium) }
                                                         VoiceNote(
                                                             seconds = message.voiceDurationSecs,
                                                             state = voiceState,
@@ -366,7 +366,7 @@ fun HaydnThreadScreen(
                                                         val content = @Composable {
                                                             MessageContent(fixture, message, TransferStyle.Ring) { text, style ->
                                                                 if (time != null) TimestampedText(text, style, time)
-                                                                else Text(text, style = style)
+                                                                else MessageText(text, style = style)
                                                             }
                                                         }
                                                         if (quotedText) QuotedText(message.replyPreview.orEmpty(), message.fromMe, content)
@@ -646,7 +646,7 @@ fun nextVoiceSpeed(speed: Float): Float = when {
 }
 
 @Composable
-private fun VoiceNote(
+internal fun VoiceNote(
     seconds: Int,
     state: VoiceNoteState,
     progress: Float,
@@ -754,7 +754,7 @@ private fun TimestampedText(text: String, style: TextStyle, time: String) {
     val lines = remember { BubbleLines() }
     Layout(
         content = {
-            Text(text, style = style, onTextLayout = { lines.result = it })
+            MessageText(text, style = style, onTextLayout = { lines.result = it })
             Text(time, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
         },
     ) { children, constraints ->

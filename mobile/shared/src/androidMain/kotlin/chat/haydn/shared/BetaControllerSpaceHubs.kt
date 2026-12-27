@@ -7,6 +7,8 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.launch
@@ -382,6 +384,9 @@ internal suspend fun HttpSpaceClient.copyBetween(space: BetaSpace, main: String,
     // Once a damaged channel is repaired, its older messages have to be copied too.
     return answered.count { hub ->
         val copied = quietly { client.copy(main, hub, me, space.id, if (hub in empty) 0L else since) { true } }
+        // Not all of a large Space at once. The rest follows with the next copies.
+        quietly { client.bringFiles(hub, main, me, space.id, FILES_PER_COPY) }
+        quietly { client.bringFiles(main, hub, me, space.id, FILES_PER_COPY) }
         copied != null && copied.sameSettings && copied.hasAll(byOwner) && hub !in damaged
     }
 }
@@ -419,6 +424,35 @@ private suspend fun HttpSpaceClient.copy(
         page = part.head.nextPage
     } while (page.isNotEmpty())
     return CopiedSpace(same, readable, tookAll)
+}
+
+private const val FILES_PER_COPY = 30L * 1024 * 1024
+
+/**
+ * Brings the files that posts on [to] name and that only [from] has, up to [mostBytes] of them. True once it has all that
+ * can be had. A hub from before December 2026 has no files.
+ */
+internal suspend fun HttpSpaceClient.bringFiles(from: String, to: String, me: String, spaceId: String, mostBytes: Long): Boolean {
+    var left = mostBytes
+    val gone = mutableSetOf<String>()
+    while (true) {
+        val missing = try {
+            missingFiles(to, me, spaceId).filter { it.id !in gone }
+        } catch (e: SpaceHttpStatusException) {
+            if (e.statusCode == 404) return true else throw e
+        }
+        if (missing.isEmpty()) return true
+        for (file in missing) {
+            if (left < file.size) return false
+            val content = file(listOf(from), me, spaceId, file.channelId, file.id)
+            if (content == null) {
+                gone += file.id
+                continue
+            }
+            left -= content.size
+            withContext(Dispatchers.IO) { putFile(to, me, spaceId, file.channelId, file.id, content) }
+        }
+    }
 }
 
 private fun SpaceManifestInfo.sameOwnerAndAdmins(other: SpaceManifestInfo): Boolean =
@@ -590,6 +624,8 @@ internal suspend fun HttpSpaceClient.clearOut(
         0L
     }
     if (!copy(hub, main, me, spaceId, since) { true }.tookAll) return false
+    // It has the only copy of some. A large Space takes several times.
+    if (!bringFiles(hub, main, me, spaceId, 4 * FILES_PER_COPY)) return false
     changeHubs(hub, me, spaceId, hubs, leaving = hub, erase = true)
     return true
 }

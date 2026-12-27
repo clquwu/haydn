@@ -10,11 +10,14 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.Forward
 import androidx.compose.material.icons.automirrored.rounded.Reply
 import androidx.compose.material.icons.outlined.PushPin
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.Icon
@@ -23,7 +26,10 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -46,6 +52,8 @@ class MessageBarActions(
     val onDismiss: () -> Unit,
     val onReact: ((String) -> Unit)?,
     val onReply: (() -> Unit)?,
+    val onCopy: (() -> Unit)? = null,
+    val onForward: (() -> Unit)? = null,
     val onSaveFile: (() -> Unit)? = null,
     val onHide: (() -> Unit)? = null,
     val onEdit: (() -> Unit)? = null,
@@ -90,7 +98,9 @@ internal fun MessageBar(actions: MessageBarActions, fromMe: Boolean) {
         val widest = with(density) { LocalWindowInfo.current.containerSize.width.toDp() } - 16.dp
         Surface(Modifier.widthIn(max = widest), CircleShape, color = colors.surfaceContainerHighest, contentColor = colors.onSurface, shadowElevation = 3.dp) {
             Row(Modifier.padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                actions.onReact?.let { react ->
+                val all = actions.buttons()
+                var more by remember(actions.messageId) { mutableStateOf(false) }
+                if (!more) actions.onReact?.let { react ->
                     // On a narrow phone the emoji scroll, so the buttons after them always stay in view.
                     Row(Modifier.weight(1f, fill = false).horizontalScroll(rememberScrollState())) {
                         quickReactions.forEach { emoji ->
@@ -102,19 +112,36 @@ internal fun MessageBar(actions: MessageBarActions, fromMe: Boolean) {
                         }
                     }
                 }
-                actions.onReply?.let { BarButton(Icons.AutoMirrored.Rounded.Reply, "Reply to message", run(it)) }
-                actions.onSaveFile?.let { BarButton(Icons.Rounded.Download, "Save file", run(it)) }
-                actions.onHide?.let { BarButton(Icons.Rounded.VisibilityOff, "Hide on this phone", run(it)) }
-                actions.onEdit?.let { BarButton(Icons.Rounded.Edit, "Edit message", run(it)) }
-                actions.onPin?.let {
-                    BarButton(if (actions.pinned) Icons.Outlined.PushPin else Icons.Rounded.PushPin,
-                        if (actions.pinned) "Unpin message" else "Pin message", run(it))
+                val shown = when {
+                    all.size <= MOST_BUTTONS -> all
+                    more -> all.drop(MOST_BUTTONS - 1)
+                    else -> all.take(MOST_BUTTONS - 1)
                 }
-                actions.onDelete?.let { BarButton(Icons.Rounded.Delete, "Delete message", run(it)) }
+                shown.forEach { BarButton(it.icon, it.label, run(it.action)) }
+                if (all.size > MOST_BUTTONS && !more) BarButton(Icons.Rounded.MoreVert, "More actions") { more = true }
             }
         }
     }
 }
+
+/** More of them would leave no room for the emoji on a phone. */
+internal const val MOST_BUTTONS = 5
+
+internal class MessageBarButton(val icon: ImageVector, val label: String, val action: () -> Unit)
+
+/** The most used ones first. */
+internal fun MessageBarActions.buttons(): List<MessageBarButton> = listOfNotNull(
+    onReply?.let { MessageBarButton(Icons.AutoMirrored.Rounded.Reply, "Reply to message", it) },
+    onCopy?.let { MessageBarButton(Icons.Rounded.ContentCopy, "Copy text", it) },
+    onSaveFile?.let { MessageBarButton(Icons.Rounded.Download, "Save file", it) },
+    onEdit?.let { MessageBarButton(Icons.Rounded.Edit, "Edit message", it) },
+    onForward?.let { MessageBarButton(Icons.AutoMirrored.Rounded.Forward, "Forward message", it) },
+    onDelete?.let { MessageBarButton(Icons.Rounded.Delete, "Delete message", it) },
+    onPin?.let {
+        MessageBarButton(if (pinned) Icons.Outlined.PushPin else Icons.Rounded.PushPin, if (pinned) "Unpin message" else "Pin message", it)
+    },
+    onHide?.let { MessageBarButton(Icons.Rounded.VisibilityOff, "Hide on this phone", it) },
+)
 
 @Composable
 private fun BarButton(icon: ImageVector, label: String, onClick: () -> Unit) {

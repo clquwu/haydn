@@ -55,9 +55,10 @@ class NewerAppsTest {
         val link = SpaceInviteLink.build("sp-1", "ab".repeat(16))
         assertEquals("sp-1", SpaceInviteLink.parse("Join us on Haydn. $link\nGet the app: https://haydn.chat")?.spaceId)
         assertNull(SpaceInviteLink.parse("$link&!paid=1"), "an app that doesn't know this part can't join")
-        val web = link.replace("haydn://", "https://haydn.chat/")
+        val web = link.replace("haydn://space/", "https://haydn.chat/space#")
         assertEquals(SpaceInviteLink.parse(link), SpaceInviteLink.parse("Join us: $web"), "a newer app may send web links")
         assertNull(SpaceInviteLink.parse(web.replace("https", "http")))
+        assertNull(SpaceInviteLink.parse(web.replace("#", "/")), "the website's host would get the code")
     }
 
     @Test

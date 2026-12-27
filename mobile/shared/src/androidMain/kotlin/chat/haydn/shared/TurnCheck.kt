@@ -60,10 +60,14 @@ internal suspend fun withoutNeedlessTcp(
 }
 
 /** Host and port of a `turn:` address that uses UDP. */
-internal fun turnUdpAddress(url: String): Pair<String, Int>? {
+internal fun turnUdpAddress(url: String): Pair<String, Int>? =
+    if (url.substringAfter('?', "").let { it.isEmpty() || it == "transport=udp" }) turnAddress(url) else null
+
+/** The same for one that uses TCP. */
+internal fun turnTcpAddress(url: String): Pair<String, Int>? = if (url.substringAfter('?', "") == "transport=tcp") turnAddress(url) else null
+
+private fun turnAddress(url: String): Pair<String, Int>? {
     if (!url.startsWith("turn:")) return null
-    val query = url.substringAfter('?', "")
-    if (query.isNotEmpty() && query != "transport=udp") return null
     val place = url.removePrefix("turn:").substringBefore('?')
     val port = place.substringAfterLast(':', "").takeIf { ']' !in it }.orEmpty()
     val host = (if (port.isEmpty()) place else place.dropLast(port.length + 1)).trimEnd(':').removeSurrounding("[", "]")

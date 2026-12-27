@@ -12,6 +12,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import chat.haydn.shared.AndroidVoiceRecorder
 import chat.haydn.shared.HaydnAppState
+import chat.haydn.shared.SpaceChat
 import chat.haydn.shared.VoiceDraftState
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.asCoroutineDispatcher
@@ -153,7 +154,9 @@ internal class VoiceNotes @JvmOverloads constructor(app: Application, private va
     /** Deletes those of chats and accounts that are gone. */
     fun keepOnly(state: HaydnAppState) {
         val chats = state.conversations.mapTo(HashSet()) { state.meAccountIdHex to it.id }
-        notes.entries.removeAll { (place, note) -> (place !in chats && !note.sending).also { if (it) note.end() } }
+        val spaces = state.spaces.mapTo(HashSet()) { it.id }
+        fun isInSpace(place: Pair<String, String>) = place.first == state.meAccountIdHex && SpaceChat.of(place.second)?.spaceId in spaces
+        notes.entries.removeAll { (place, note) -> (place !in chats && !isInSpace(place) && !note.sending).also { if (it) note.end() } }
     }
 
     override fun onCleared() = notes.values.forEach { it.end() }

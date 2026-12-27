@@ -1,5 +1,5 @@
 import { expect, test, type Phone } from './support/phones';
-import { adb, field, fill, openActions, openChannel, openTab, send, tapAdd, text } from './support/haydn';
+import { adb, field, fill, openActions, openChannel, openTab, send, tapAdd, text, tapAction } from './support/haydn';
 
 // Needs the two accounts from 1-chat.test.ts. The ways into a Space, and its pinned messages.
 const HUB = process.env.HAYDN_HUB_URL ?? 'http://10.0.2.2:8788';
@@ -108,7 +108,7 @@ test('the list of pinned messages is empty at first, and again once the pinned m
   await send(alice, `To pin ${tag}`);
   await alice.screen.keyboard.hide();
   await openActions(alice, `To pin ${tag}`);
-  await alice.screen.getByLabel('Pin message').tap();
+  await tapAction(alice, 'Pin message');
   await expect(bob.screen.getByLabel('Pinned', { exact: true })).toBeVisible({ timeout: 30_000 });
   await pins(bob, `To pin ${tag}`);
   await openActions(bob, `To pin ${tag}`);
@@ -117,7 +117,7 @@ test('the list of pinned messages is empty at first, and again once the pinned m
   await expect(text(alice, `Answer ${tag}`)).toBeVisible();
   await alice.screen.keyboard.hide();
   await openActions(alice, `To pin ${tag}`);
-  await alice.screen.getByLabel('Delete message').tap();
+  await tapAction(alice, 'Delete message');
   await text(alice, 'Delete').last().tap();
   await expect(bob.screen.getByLabel('Pinned', { exact: true })).not.toBeVisible({ timeout: 30_000 });
   await pins(bob, 'No pinned messages yet.');

@@ -39,6 +39,16 @@ internal fun List<BetaMessage>.playableForMs(eventIdHex: String, nowMs: Long): L
     return message.expiresAtMs?.let { (it - nowMs).coerceAtLeast(0L) } ?: Long.MAX_VALUE
 }
 
+internal fun BetaMessage.toAttachment(): FileAttachment? = fileName?.let { name ->
+    FileAttachment(
+        name = name,
+        sizeLabel = fileSizeLabel ?: "Size unknown",
+        transport = FileTransport.Relay,
+        isGif = isGif(),
+        isPhoto = !isGif() && isInlinePhotoType(fileMimeType),
+    )
+}
+
 object HaydnFixtureMapper {
     /** The open chat, ready to show. */
     class Thread(val messages: List<ChatMessage>, val messageAfterGap: String?, val hasPreEnrollmentPlaintextIntro: Boolean)
@@ -154,6 +164,9 @@ object HaydnFixtureMapper {
             unreadCount = unreadCount,
             tailState = last?.takeUnless { isReadOnlyArchive || it.isNotice }?.toDeliveryState(this),
             hasKeyChangeWarning = trustStatus == BetaTrustStatus.KEY_CHANGED,
+            muted = muted,
+            pinned = pinnedAtMs > 0L,
+            markedUnread = markedUnread,
         )
     }
 
@@ -202,15 +215,7 @@ object HaydnFixtureMapper {
                 }
             }.ifBlank { null }
 
-            val file = msg.fileName?.let { name ->
-                FileAttachment(
-                    name = name,
-                    sizeLabel = msg.fileSizeLabel ?: "Size unknown",
-                    transport = FileTransport.Relay,
-                    isGif = msg.isGif(),
-                    isPhoto = !msg.isGif() && isInlinePhotoType(msg.fileMimeType),
-                )
-            }
+            val file = msg.toAttachment()
 
             ChatMessage(
                 id = msg.eventIdHex,

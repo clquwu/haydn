@@ -57,6 +57,9 @@ data class HaydnEvent(
                 kind.emoji?.let { require(it.isNotEmpty() && it.encodeToByteArray().size <= 32) }
             }
             is EventKind.ReadReceipt -> require(isNonZeroHex32(kind.upToIdHex)) { "invalid read receipt" }
+            is EventKind.MutedGroups -> require(kind.groups.size <= EventKind.MutedGroups.MOST && kind.groups.all { it.length == 64 }) {
+                "invalid muted groups"
+            }
             is EventKind.VoiceNote -> {
                 require(kind.durationMs in 1..MAX_VOICE_NOTE_MS) { "voice note duration out of bounds" }
                 require(kind.waveform.size <= 256 && kind.waveform.all { it in 0..255 }) {
@@ -319,6 +322,16 @@ sealed class EventKind {
     @Serializable
     @SerialName("read_receipt")
     data class ReadReceipt(@SerialName("up_to_id") val upToIdHex: String) : EventKind()
+
+    /**
+     * All groups with both people in them whose messages shouldn't wake the sender's locked phone. It couldn't tell which
+     * group they are for. Older apps skip it and wake the phone.
+     */
+    @Serializable
+    @SerialName("muted_groups")
+    data class MutedGroups(val groups: List<String>) : EventKind() {
+        companion object { const val MOST = 100 }
+    }
 
     /**
      * From the chat's owner: the first server and, if there is one, the second. Both can change, for example when a

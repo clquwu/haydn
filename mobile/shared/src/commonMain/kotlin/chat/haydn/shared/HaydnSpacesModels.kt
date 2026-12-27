@@ -106,6 +106,8 @@ data class SpaceChannelInfo(
     @SerialName("coppice_group_id_hex") val coppiceGroupIdHex: String? = null,
     @SerialName("slow_mode_secs") val slowModeSecs: Int = 0,
     val unreadCount: Int = 0,
+    /** How many of those are for this account. */
+    val unreadMentions: Int = 0,
     val lastPreview: String = "",
     val lastSeq: Long = 0L,
 ) {
@@ -253,7 +255,7 @@ private const val ALL_CHANNELS_ROOM = 12_000_000
 
 private val SpaceMessageInfo.room: Long
     get() = 500 + body.savedLength + authorName.savedLength + authorRoleIds.sumOf { it.length } + authorSignatureHex.length +
-        reactions.entries.sumOf { (emoji, who) -> emoji.savedLength + who.sumOf { it.length } }
+        mentions.sumOf { it.account.length + it.name.savedLength } + files.sumOf { 100 + it.id.length + it.info.savedLength } + reactions.entries.sumOf { (emoji, who) -> emoji.savedLength + who.sumOf { it.length } }
 
 private fun List<SpaceMessageInfo>.newestIn(room: Int): List<SpaceMessageInfo> {
     var left = room.toLong()
@@ -319,6 +321,8 @@ data class SpaceMessageInfo(
     val reactions: Map<String, List<String>> = emptyMap(),
     /** Whether the hub found the author's signature under this text. Null from a phone or a hub that doesn't say. */
     @SerialName("signature_verified") val signatureVerified: Boolean? = null,
+    val mentions: List<SpaceMention> = emptyList(),
+    val files: List<SpacePostFile> = emptyList(),
 ) {
     /** In a channel where people sign what they write, this one only has the word of whoever copied it to the hub. */
     val lacksSignature: Boolean get() = signatureVerified == false && privacyTier == SpaceChannelPrivacyTier.PUBLIC_SIGNED && !deleted
@@ -495,6 +499,7 @@ data class SpaceDigestInfo(
     @SerialName("unread_count") val unreadCount: Long,
     @SerialName("latest_preview") val latestPreview: String = "",
     @SerialName("latest_at_ms") val latestAtMs: Long = 0L,
+    @SerialName("unread_mentions") val unreadMentions: Long = 0L,
 )
 
 /** Written here and not confirmed by a hub yet. It may be there all the same, so it is always sent with the same ID. */
@@ -507,6 +512,9 @@ data class WaitingPost(
     val atMs: Long,
     /** Why the hub turned it down, for the user. Then only the user sends it again. */
     val problem: String? = null,
+    val mentions: List<SpaceMention> = emptyList(),
+    /** The phone keeps them until a hub has them. */
+    val files: List<SpacePostFile> = emptyList(),
 )
 
 @Serializable
@@ -552,6 +560,7 @@ data class BetaSpace(
     val leftMainAtMs: Long = 0L,
     /** The invite code this account joined with while the main hub was away, until that one knows the account too. */
     val joinMainWith: String = "",
+    val alerts: SpaceAlerts = SpaceAlerts.MENTIONS,
 ) {
     val id: String get() = manifest.spaceId
     /** All hubs in the Space's settings, the one everyone should use first. */
@@ -685,7 +694,7 @@ data class BetaSpace(
             val unread = if (readUntil == null) digest.unreadCount.coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
                 else if (digest.latestAtMs > readUntil) 1 else 0
             if (readUntil != null) seen[id] = (digest.latestSeq - unread).coerceAtLeast(0L)
-            ch.copy(unreadCount = unread, lastSeq = digest.latestSeq, lastPreview = digest.latestPreview.ifEmpty { ch.lastPreview })
+            ch.copy(unreadCount = unread, unreadMentions = digest.unreadMentions.coerceIn(0L, unread.toLong()).toInt(), lastSeq = digest.latestSeq, lastPreview = digest.latestPreview.ifEmpty { ch.lastPreview })
         }
         return copy(manifest = manifest.copy(channels = channels), seenSeqByChannel = seen)
     }
@@ -707,6 +716,7 @@ data class BetaSpace(
                 if (ch.channelId != id) ch
                 else ch.copy(
                     unreadCount = if (onScreen) 0 else ch.unreadCount,
+                    unreadMentions = if (onScreen) 0 else ch.unreadMentions,
                     lastSeq = maxOf(ch.lastSeq, event.seq),
                     lastPreview = when {
                         // Something happened to an older one.
@@ -1004,7 +1014,7 @@ data class ParsedSpaceInvite(
 )
 
 object SpaceInviteLink {
-    private val LINK_START = Regex("(haydn:/|https://[^/?#]+)/space/", RegexOption.IGNORE_CASE)
+    private val LINK_START = Regex("haydn://space/|https://[^/?#]+/space/?#", RegexOption.IGNORE_CASE)
     private val SPACE_ID_RE = Regex("^[a-zA-Z0-9_-]{1,64}$")
     private val INVITE_CODE_RE = Regex("^[0-9a-fA-F]{16,64}$")
 
@@ -1068,7 +1078,8 @@ object SpaceInviteLink {
     }
 
     fun parse(raw: String): ParsedSpaceInvite? {
-        // People paste the whole message that it came in. Nothing makes web links yet, but a newer app may.
+        // People paste the whole message that it came in. Nothing makes web links yet, but a newer app may. In those,
+        // everything about the Space has to come after the #, because a browser sends the rest to the website's host.
         val rest = raw.split(Regex("\\s+")).firstNotNullOfOrNull { part ->
             // Links that [build] makes have none of these at their ends.
             val word = part.trimStart { it in "([{<\"'“‘«" }.trimEnd { it in ")]}>\"'”’».,;:!?" }

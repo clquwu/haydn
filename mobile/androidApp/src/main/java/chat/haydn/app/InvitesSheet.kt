@@ -3,6 +3,8 @@
 package chat.haydn.app
 
 import android.content.ClipData
+import android.widget.Toast
+import android.os.Build
 import android.content.ClipboardManager
 import android.content.Context
 import android.os.PersistableBundle
@@ -98,6 +100,12 @@ internal fun Context.copySensitiveLink(label: String, link: String) {
         putBoolean("android.content.extra.IS_SENSITIVE", true)
     }
     getSystemService(ClipboardManager::class.java).setPrimaryClip(clip)
+}
+
+internal fun copyMessage(context: Context, text: String) {
+    context.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("Message", text))
+    // Android 13 and newer show what was copied by themselves.
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) Toast.makeText(context, "Copied", Toast.LENGTH_SHORT).show()
 }
 
 @Composable

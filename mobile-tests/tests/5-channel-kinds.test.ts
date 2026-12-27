@@ -1,5 +1,5 @@
 import { expect, test, type Phone } from './support/phones';
-import { adb, fill, openActions, openChannel, openTab, send, text } from './support/haydn';
+import { adb, fill, openActions, openChannel, openTab, send, text, tapAction } from './support/haydn';
 
 // Needs the Space from 4-groups-spaces.test.ts, which Alice owns and Bob has joined.
 const tag = Date.now().toString(36).slice(-4);
@@ -57,13 +57,13 @@ test('posts in a new public channel are signed, also after changes and a restart
   await send(bob, `Signed two ${tag}`);
   await expect(text(alice, `Signed two ${tag}`)).toBeVisible();
   await openActions(bob, `Signed two ${tag}`);
-  await bob.screen.getByLabel('Edit message').tap();
+  await tapAction(bob, 'Edit message');
   await fill(bob.screen.getByRole('textfield').last(), `Signed again ${tag}`);
   await bob.screen.keyboard.hide();
   await text(bob, 'Save changes').tap();
   await expect(text(alice, `Signed again ${tag}`)).toBeVisible();
   await openActions(alice, `Signed again ${tag}`);
-  await alice.screen.getByLabel('Pin message').tap();
+  await tapAction(alice, 'Pin message');
   await openActions(alice, `Signed again ${tag}`);
   await text(alice, '👍').tap();
   await expect(text(bob, /👍/).first()).toBeVisible();

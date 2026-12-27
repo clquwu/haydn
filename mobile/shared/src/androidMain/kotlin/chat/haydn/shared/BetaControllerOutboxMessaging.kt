@@ -945,6 +945,7 @@ internal suspend fun AndroidHaydnBetaController.pollConversationMessages(meta: C
     val mutableMsgs = convo.messages.toMutableList()
     var newUnread = convo.unreadCount
     var receivedUserMessage = false
+    var quietGroups: List<String>? = null
     val newUnnotifiedMsgKeys = mutableListOf<String>()
     var reactions = bundle.reactionIndex[convo.id].orEmpty()
     var decryptedPeerMessage = false
@@ -993,7 +994,9 @@ internal suspend fun AndroidHaydnBetaController.pollConversationMessages(meta: C
         if (!existingIds.add(decoded.eventIdHex)) continue
 
         // Nobody accepted a chat with this person, so only their group messages count.
-        if (convo.groupOnly && decoded.kind !is EventKind.GroupSync && decoded.kind !is EventKind.Profile && decoded.kind !is EventKind.ChatServers) continue
+        if (convo.groupOnly && decoded.kind !is EventKind.GroupSync && decoded.kind !is EventKind.Profile &&
+            decoded.kind !is EventKind.ChatServers && decoded.kind !is EventKind.MutedGroups
+        ) continue
 
         val safeTs = messageTime(decoded.createdAtMs, nowMs)
         val msgCursor = m.optLong("cursor", 0L).takeIf { it > 0L }
@@ -1068,9 +1071,9 @@ internal suspend fun AndroidHaydnBetaController.pollConversationMessages(meta: C
                         coppiceCursor = msgCursor,
                         fromMe = false,
                         senderName = peerName,
-                        fileName = sanitizeAttachmentName(k.displayName),
+                        fileName = safeAttachmentName(k.displayName),
                         fileMimeType = k.mimeType,
-                        fileSizeLabel = formatBytes(k.sizeBytes),
+                        fileSizeLabel = sizeLabel(k.sizeBytes),
                         isSmallPhoto = k.hasNoPreview(),
                         fileObjectIdHex = k.objectRef.objectId,
                         fileKeyHex = k.objectRef.keyHex,
@@ -1099,7 +1102,7 @@ internal suspend fun AndroidHaydnBetaController.pollConversationMessages(meta: C
                             peerName = peerName,
                             video = k.video,
                             peerRequestsRelayOnly = k.relayOnly,
-                            localHideIp = bundle.appState.hideIpFromContacts,
+                            localHideIp = bundle.appState.callsHideIp,
                             sdp = k.sdp,
                         )?.also { _activeCall.value = it }
                     }
@@ -1148,6 +1151,7 @@ internal suspend fun AndroidHaydnBetaController.pollConversationMessages(meta: C
             is EventKind.ReadReceipt -> if (bundle.appState.readReceiptsEnabled) {
                 timed = timed.withReadByPeer(k.upToIdHex, safeTs, mutableMsgs, hydratedOlderMessages[convo.id].orEmpty())
             }
+            is EventKind.MutedGroups -> quietGroups = k.groups
             is EventKind.Profile -> DisplayNamePolicy.clean(k.displayName)?.takeIf { it != peerName }?.let { name ->
                 if (!convo.groupOnly && peerName != NEW_CONTACT) mutableMsgs.add(newNameNotice(peerName, name, safeTs, formatTime(safeTs)))
                 peerName = name
@@ -1216,7 +1220,9 @@ internal suspend fun AndroidHaydnBetaController.pollConversationMessages(meta: C
             reactionIndex = if (reactions.isEmpty()) bundle.reactionIndex else bundle.reactionIndex + (convo.id to reactions),
             expiringRows = if (newExpiringRows.isEmpty()) bundle.expiringRows
             else bundle.expiringRows + (convo.id to bundle.expiringRows[convo.id].orEmpty() + newExpiringRows),
-            unnotifiedIncomingKeys = (bundle.unnotifiedIncomingKeys + newUnnotifiedMsgKeys).distinct(),
+            quietGroups = quietGroups?.let { bundle.quietGroups + (meta.peerAccountIdHex to it) } ?: bundle.quietGroups,
+            unnotifiedIncomingKeys = if (convo.muted) bundle.unnotifiedIncomingKeys
+            else (bundle.unnotifiedIncomingKeys + newUnnotifiedMsgKeys).distinct(),
             appState = bundle.appState.copy(
                 conversations = updatedConvos,
                 twoWayExchangesCompleted = if (triggerNudge) bundle.appState.twoWayExchangesCompleted + 1 else bundle.appState.twoWayExchangesCompleted,
@@ -1405,6 +1411,6 @@ internal fun PersistedBetaBundle.withMessageOutcome(
 internal fun PersistedBetaBundle.withChatRead(conversationId: String) = copy(
     unnotifiedIncomingKeys = unnotifiedIncomingKeys.filterNot { it.startsWith("msg|$conversationId|") },
     appState = appState.copy(
-        conversations = appState.conversations.map { if (it.id == conversationId) it.copy(unreadCount = 0, unreadIds = emptyList()) else it },
+        conversations = appState.conversations.map { if (it.id == conversationId) it.copy(unreadCount = 0, unreadIds = emptyList(), markedUnread = false) else it },
     ),
 )

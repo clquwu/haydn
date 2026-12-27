@@ -9,6 +9,7 @@ import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObjectBuilder
 import kotlinx.serialization.json.add
 import kotlinx.serialization.json.addJsonObject
 import kotlinx.serialization.json.buildJsonObject
@@ -101,11 +102,32 @@ internal fun spaceSearchTerm(query: String): String = query.trim().also {
 /** What a hub takes. */
 private const val MAX_SEARCH_BYTES = 400
 
-internal fun postRequest(body: String, clientEventId: String, replyToEventId: String?): ByteArray = buildJsonObject {
+internal fun postRequest(body: String, clientEventId: String, replyToEventId: String?, mentions: List<SpaceMention> = emptyList(), files: List<SpacePostFile> = emptyList()): ByteArray = buildJsonObject {
     put("body", body)
     put("client_event_id", clientEventId)
     if (replyToEventId != null) put("reply_to_event_id", replyToEventId)
+    if (mentions.isNotEmpty()) putJsonArray("mentions") {
+        for (mention in mentions) addJsonObject {
+            put("account", mention.account)
+            put("name", mention.name)
+        }
+    }
+    putFiles(files)
 }.toString().toByteArray(Charsets.UTF_8)
+
+private fun JsonObjectBuilder.putFiles(files: List<SpacePostFile>) {
+    if (files.isNotEmpty()) putJsonArray("files") {
+        for (file in files) addJsonObject {
+            put("id", file.id)
+            put("size", file.size)
+            put("info", file.info)
+        }
+    }
+}
+
+/** A file that a post names and that a hub doesn't have. */
+@Serializable
+internal data class MissingFile(@SerialName("channel_id") val channelId: String, val id: String, val size: Long)
 
 /** One part of a Space from one hub for another. What the phone doesn't look at goes on as it came. */
 internal class SpaceExport(val raw: String, val head: Head) {
@@ -213,27 +235,43 @@ class HttpSpaceClient(
         token: String? = null,
         proofHeader: String? = null,
         maxBytes: Int = MAX_ANSWER_BYTES,
-    ): String {
+        held: HeldQuestion? = null,
+    ): String = requestBytes(method, url, bodyBytes, token, proofHeader, maxBytes, held).toString(Charsets.UTF_8)
+
+    private fun requestBytes(
+        method: String,
+        url: String,
+        bodyBytes: ByteArray? = null,
+        token: String? = null,
+        proofHeader: String? = null,
+        maxBytes: Int = MAX_ANSWER_BYTES,
+        held: HeldQuestion? = null,
+        isFile: Boolean = false,
+    ): ByteArray {
         val conn = openConn(url, method, token, proofHeader)
         val hub = url.substringBefore("/v1/")
         val sentAtMs = System.currentTimeMillis()
         // After a failure the next question gets less time, so that the other hub gets its turn.
-        val quick = method == "GET" && maxBytes <= MAX_ANSWER_BYTES
+        val quick = method == "GET" && maxBytes <= MAX_ANSWER_BYTES && !isFile
         if (quick) conn.readTimeout = outages.timeoutMs(hub, conn.readTimeout)
+        if (held != null) conn.readTimeout = held.readTimeoutMs
         // The read timeout restarts with every byte, so a hub could keep a request open for good.
         val large = maxBytes > MAX_ANSWER_BYTES || (bodyBytes?.size ?: 0) > 256 * 1024
-        val tooLong = watchdog.schedule({ runCatching { conn.disconnect() } }, if (large) 90L else 20L, TimeUnit.SECONDS)
+        val tooLong = watchdog.schedule({ runCatching { conn.disconnect() } }, (if (isFile) 300L else if (large) 90L else 20L) + (held?.readTimeoutMs ?: 0) / 1000, TimeUnit.SECONDS)
         try {
+            held?.started(conn)
             if (bodyBytes != null) {
-                conn.setRequestProperty("Content-Type", "application/json")
+                conn.setRequestProperty("Content-Type", if (isFile) "application/octet-stream" else "application/json")
                 conn.doOutput = true
                 conn.setFixedLengthStreamingMode(bodyBytes.size)
                 conn.outputStream.use { it.write(bodyBytes) }
             }
+            held?.sent()
             val code = conn.responseCode
             val stream = if (code in 200..299) conn.inputStream else conn.errorStream
             val resp = stream?.use { readBounded(it, maxBytes) } ?: ByteArray(0)
             outages.answered(hub, System.currentTimeMillis())
+            held?.answered()
             if (code == 401 && token != null) {
                 // Evict stale session token so the next attempt re-authenticates via Falcon-512.
                 val hubPrefix = url.substringBefore("/v1/") + "|"
@@ -243,8 +281,9 @@ class HttpSpaceClient(
                 val work = if (code == 428) runCatching { JSONObject(resp.decodeToString()).getInt("work") }.getOrNull() else null
                 throw SpaceHttpStatusException(code, "Space node HTTP $code", work)
             }
-            return resp.toString(Charsets.UTF_8)
+            return resp
         } catch (e: IOException) {
+            if (held?.arrived == true && e is java.net.SocketTimeoutException) throw NoAnswerException()
             if (quick && e !is SpaceHttpStatusException) outages.failed(hub, sentAtMs, System.currentTimeMillis())
             throw e
         } finally {
@@ -497,11 +536,14 @@ class HttpSpaceClient(
         accountIdHex: String,
         spaceId: String,
         cursor: Int,
+        /** Only those with a name that starts like this. An older hub answers with the first page instead. */
+        typed: String = "",
     ): Pair<String, SpaceMembersPage> {
         val safeSpaceId = requireSafeId(spaceId, "spaceId")
         return withHubFailover(hubs) { hub ->
             val tok = sessionTokenFor(hub, accountIdHex)
-            val raw = requestJson("GET", "$hub/v1/spaces/$safeSpaceId/members?cursor=$cursor&limit=25", null, tok)
+            val name = if (typed.isBlank()) "" else "&name=" + java.net.URLEncoder.encode(typed.trim(), "UTF-8")
+            val raw = requestJson("GET", "$hub/v1/spaces/$safeSpaceId/members?cursor=$cursor&limit=25$name", null, tok)
             json.decodeFromString<SpaceMembersPage>(raw)
         }
     }
@@ -556,25 +598,71 @@ class HttpSpaceClient(
         bodyText: String,
         privacyTier: SpaceChannelPrivacyTier = SpaceChannelPrivacyTier.PUBLIC_SIGNED,
         replyToEventId: String? = null,
+        mentions: List<SpaceMention> = emptyList(),
+        files: List<SpacePostFile> = emptyList(),
+        /** What the hub gets of a file. Null if this phone doesn't have it any more. */
+        contentOf: suspend (SpacePostFile) -> ByteArray? = { null },
     ): Pair<String, SpaceMessageInfo> {
         val safeSpaceId = requireSafeId(spaceId, "spaceId")
         val safeChannelId = requireSafeId(channelId, "channelId")
         return withHubFailover(hubs) { hub ->
             val tok = sessionTokenFor(hub, accountIdHex)
             val routeTarget = "/v1/spaces/$safeSpaceId/channels/$safeChannelId/events"
-            val bodyBytes = postRequest(bodyText, clientEventId, replyToEventId?.ifBlank { null }?.let { requireSafeId(it, "replyToEventId") })
-            val proof = if (privacyTier == SpaceChannelPrivacyTier.PUBLIC_SIGNED) {
-                proofSigner("POST", originAuthority(hub), routeTarget, bodyBytes)
-            } else {
-                null
+            val bodyBytes = postRequest(bodyText, clientEventId, replyToEventId?.ifBlank { null }?.let { requireSafeId(it, "replyToEventId") }, mentions, files)
+            fun send(): String {
+                val proof = if (privacyTier == SpaceChannelPrivacyTier.PUBLIC_SIGNED) proofSigner("POST", originAuthority(hub), routeTarget, bodyBytes) else null
+                return requestJsonBytes("POST", "$hub$routeTarget", bodyBytes, tok, proof)
             }
-            val raw = requestJsonBytes("POST", "$hub$routeTarget", bodyBytes, tok, proof)
+            val raw = try {
+                send()
+            } catch (e: SpaceHttpStatusException) {
+                // It doesn't have the files yet. After a lost answer it does, and then nothing is sent twice.
+                if (e.statusCode != 424 || files.isEmpty()) throw e
+                for (file in files) {
+                    val content = contentOf(file) ?: throw NotDoneException(HaydnErrorCopy.FILE_LOST)
+                    try {
+                        putFile(hub, accountIdHex, safeSpaceId, safeChannelId, file.id, content)
+                    } catch (full: SpaceHttpStatusException) {
+                        throw if (full.statusCode == 507) NotDoneException(HaydnErrorCopy.NO_ROOM) else full
+                    }
+                }
+                send()
+            }
             // Anything else says nothing about this post, which goes on waiting.
             json.decodeFromString<SpaceMessageInfo>(raw).also {
                 if (it.eventId != clientEventId || it.spaceId != safeSpaceId || it.channelId != safeChannelId) throw IOException("The hub answered with another post")
             }
         }
     }
+
+    /** For a hub that has it already, nothing is sent. */
+    internal fun putFile(hub: String, accountIdHex: String, spaceId: String, channelId: String, id: String, content: ByteArray) {
+        val route = "$hub/v1/spaces/${requireSafeId(spaceId, "spaceId")}/channels/${requireSafeId(channelId, "channelId")}/files/${requireSafeId(id, "file")}"
+        requestBytes("PUT", route, content, sessionTokenFor(hub, accountIdHex), isFile = true)
+    }
+
+    /** From the first of the [hubs] that has it. Null if they all answered and none does. */
+    internal suspend fun file(hubs: List<String>, accountIdHex: String, spaceId: String, channelId: String, id: String): ByteArray? = withContext(Dispatchers.IO) {
+        val route = "/v1/spaces/${requireSafeId(spaceId, "spaceId")}/channels/${requireSafeId(channelId, "channelId")}/files/${requireSafeId(id, "file")}"
+        var failure: Exception? = null
+        for (hub in hubs) {
+            try {
+                val content = withHubFailover(listOf(hub)) { requestBytes("GET", "$it$route", null, sessionTokenFor(it, accountIdHex), isFile = true) }.second
+                if (PlatformCrypto.sha256(content).toHexLower() == id) return@withContext content
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if ((e as? SpaceHttpStatusException)?.statusCode != 404) failure = failure ?: e
+            }
+        }
+        failure?.let { throw it }
+        null
+    }
+
+    internal suspend fun missingFiles(hub: String, accountIdHex: String, spaceId: String): List<MissingFile> =
+        withHubFailover(listOf(hub)) {
+            json.decodeFromString<List<MissingFile>>(requestJson("GET", "$it/v1/spaces/${requireSafeId(spaceId, "spaceId")}/files/missing", null, sessionTokenFor(it, accountIdHex)))
+        }.second
 
     suspend fun editMessage(
         hubs: List<String>,
@@ -597,6 +685,7 @@ class HttpSpaceClient(
                 if (shown != null) {
                     put("created_at_ms", shown.createdAtMs)
                     shown.replyToEventId?.let { put("reply_to_event_id", it) }
+                    putFiles(shown.files)
                 }
             }.toString().toByteArray(Charsets.UTF_8)
             val routeTarget = "/v1/spaces/$safeSpaceId/channels/$safeChannelId/events/$safeEventId/edit"
@@ -739,6 +828,22 @@ class HttpSpaceClient(
             val raw = requestJson("GET", "$hub/v1/spaces/$safeSpaceId/search?q=$encoded&limit=50$inChannel", null, tok)
             json.decodeFromString<SpaceSearchPage>(raw)
         }
+    }
+
+    /** What to ask for news with. Null from a hub that is too old to know. */
+    suspend fun newsName(hubUrl: String, accountIdHex: String): String? = withContext(Dispatchers.IO) {
+        val hub = hubUrl.trim().trimEnd('/')
+        try {
+            json.parseToJsonElement(requestJson("GET", "$hub/v1/news/name", null, sessionTokenFor(hub, accountIdHex))).jsonObject.getValue("name").jsonPrimitive.content
+        } catch (e: SpaceHttpStatusException) {
+            if (e.statusCode == 404) null else throw e
+        }
+    }
+
+    /** What is new in some Spaces, once there is something, or after [seconds]. */
+    internal suspend fun awaitNews(hubUrl: String, question: SpaceNewsQuestion, seconds: Int): SpaceNewsAnswer = hold(seconds) { held ->
+        val raw = requestJsonBytes("POST", hubUrl.trim().trimEnd('/') + "/v1/news", json.encodeToString(question).toByteArray(), held = held)
+        json.decodeFromString<SpaceNewsAnswer>(raw)
     }
 
     suspend fun fetchDigests(

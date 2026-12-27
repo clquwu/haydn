@@ -1,0 +1,36 @@
+name: Bug
+description: Something in Haydn doesn't work
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Everybody can read this, also without an account, and it can stay in search engines after it is deleted.**
+
+        Never post your 24 recovery words, a backup file, a security code, an invite link, private messages or names of your contacts. Look at your pictures too. Nobody from Haydn ever asks for your recovery words.
+
+        A security problem belongs in the [private form](https://github.com/clquwu/haydn/security/advisories/new) instead.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What you did, what you expected, and what you saw instead.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: In the app under You, then About Haydn.
+    validations:
+      required: true
+  - type: input
+    id: phone
+    attributes:
+      label: Phone and Android version
+  - type: checkboxes
+    id: checked
+    attributes:
+      label: Before you send it
+      options:
+        - label: There are no recovery words, private messages or other people's names in this, also not in the pictures.
+          required: true

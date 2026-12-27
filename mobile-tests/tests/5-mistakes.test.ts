@@ -19,6 +19,8 @@ test('the settings explain who sees what, check the encryption and show the lice
   await alice.screen.swipe('up');
   await (await find(alice, /^About Haydn$/)).tap();
   await expect(await find(alice, /GNU AGPL 3.0/)).toBeVisible();
+  await expect(await find(alice, /Never post your recovery words/)).toBeVisible();
+  await expect(await find(alice, 'Report a security problem')).toBeVisible();
   await (await find(alice, 'Licenses of others’ work')).tap();
   await expect(text(alice, 'Licenses')).toBeVisible();
   await expect(text(alice, /Apache|MIT|BSD/).first()).toBeVisible();

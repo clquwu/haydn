@@ -34,6 +34,7 @@ import chat.haydn.shared.CALL_NOT_ANSWERED
 import chat.haydn.shared.CallPhase
 import chat.haydn.shared.PlatformCrypto
 import chat.haydn.shared.StorageInitState
+import chat.haydn.shared.SpaceSignal
 import chat.haydn.shared.SyncPollingPolicy
 import chat.haydn.shared.NetworkWatch
 import chat.haydn.shared.VOICE_NOT_LET_IN
@@ -45,8 +46,11 @@ import chat.haydn.shared.awaitNews
 import chat.haydn.shared.awaitWake
 import chat.haydn.shared.checkSecondWake
 import chat.haydn.shared.checkWake
+import chat.haydn.shared.saveSpaceNewsTime
 import chat.haydn.shared.wakeChannels
 import chat.haydn.shared.wakeChannelsOf
+import chat.haydn.shared.watchSpaces
+import chat.haydn.shared.watchesSpaces
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -207,6 +211,15 @@ class HaydnConnectionService : Service() {
         }
         scope.launch { appInFront.collect { if (it) lockedCall.value = false } }
         scope.launch {
+            val hurried = HashMap<String, QuickAnswers>()
+            val pauseMs = { hub: String, askedAtMs: Long, mostMs: Long -> synchronized(hurried) { hurried.getOrPut(hub, ::QuickAnswers) }.pauseMs(askedAtMs, mostMs) }
+            controller.watchSpaces(pauseMs) { signal ->
+                // In the open app, this shows on the Spaces tab.
+                if (appInFront.value) controller.refreshSpacesAndDigests() else HaydnAlerts.postFromSpaces(this@HaydnConnectionService, signal)
+            }
+        }
+        scope.launch { appInFront.collect { if (!it) controller.saveSpaceNewsTime() } }
+        scope.launch {
             // During a call, somebody else's waits until this one is over.
             combine(lockedCall, controller.activeCall) { locked, call -> locked && !call.phase.ongoing }.distinctUntilChanged().collectLatest { ringing ->
                 if (!ringing) return@collectLatest
@@ -288,7 +301,8 @@ class HaydnConnectionService : Service() {
                 alertedWhileLocked = false
             }
             deviceLocked.value = locked
-            nothingToCheck.value = locked && channels.isEmpty()
+            val noChats = locked && channels.isEmpty()
+            nothingToCheck.value = noChats && !controller.watchesSpaces
             fun interruptions(phase: CallPhase) = merge(
                 controller.activeCall.filter { it.phase.ongoing && it.phase != phase },
                 lockChanges.filter { it != lockChange },
@@ -322,7 +336,7 @@ class HaydnConnectionService : Service() {
             }
             offline = if (reached) 0 else offline + 1
             val phase = controller.activeCall.value.phase
-            val wait = SyncPollingPolicy.backgroundDelayMs(phase.ongoing || lockedCall.value, offline, nothingToCheck.value)
+            val wait = SyncPollingPolicy.backgroundDelayMs(phase.ongoing || lockedCall.value, offline, noChats)
             val mayHold = reached && !locked && !phase.ongoing
             merge(
                 interruptions(phase),
@@ -401,7 +415,7 @@ class HaydnConnectionService : Service() {
     @Synchronized
     private fun alertAbout(controller: AndroidHaydnBetaController, answers: List<WakeAnswer>, readUpTo: (String) -> Long) {
         val onCall = controller.wakeChannelsOf(controller.activeCall.value)
-        val signal = watch.take(answers, readUpTo, SystemClock.elapsedRealtime(), onCall)
+        val signal = watch.take(answers, readUpTo, SystemClock.elapsedRealtime(), onCall, controller.quietWakeChannels)
         // Also for a call that rang and wasn't answered.
         if (signal.message || (lockedCall.value && !signal.ringing)) alertedWhileLocked = HaydnAlerts.post(this)
         lockedCall.value = signal.ringing
@@ -568,6 +582,8 @@ internal object HaydnAlerts {
     const val CALL_CHANNEL = "haydn_calls"
     private const val MESSAGE_CHANNEL = "haydn_generic_alerts"
     private const val MESSAGE_NOTIFICATION = 1001
+    private const val SPACES_CHANNEL = "haydn_spaces"
+    private const val SPACES_NOTIFICATION = 1002
 
     fun createChannels(context: Context) {
         val manager = context.getSystemService(NotificationManager::class.java) ?: return
@@ -577,6 +593,8 @@ internal object HaydnAlerts {
             NotificationChannel(CALL_CHANNEL, "Incoming calls", NotificationManager.IMPORTANCE_HIGH)
                 .apply { setSound(null, null) },
             NotificationChannel(MESSAGE_CHANNEL, "Haydn messages", NotificationManager.IMPORTANCE_DEFAULT)
+                .apply { lockscreenVisibility = NotificationCompat.VISIBILITY_PRIVATE },
+            NotificationChannel(SPACES_CHANNEL, "Spaces", NotificationManager.IMPORTANCE_DEFAULT)
                 .apply { lockscreenVisibility = NotificationCompat.VISIBILITY_PRIVATE },
         ))
     }
@@ -611,11 +629,20 @@ internal object HaydnAlerts {
     private var alerted = emptySet<String>()
 
     fun clearUnread(context: Context) {
-        context.getSystemService(NotificationManager::class.java)?.cancel(MESSAGE_NOTIFICATION)
+        val manager = context.getSystemService(NotificationManager::class.java) ?: return
+        manager.cancel(MESSAGE_NOTIFICATION)
+        manager.cancel(SPACES_NOTIFICATION)
     }
 
     /** True if the user knows now, also because the app is on the screen. */
-    fun post(context: Context): Boolean {
+    fun post(context: Context): Boolean = post(context, MESSAGE_CHANNEL, MESSAGE_NOTIFICATION, "You may have new messages")
+
+    fun postFromSpaces(context: Context, signal: SpaceSignal): Boolean = post(
+        context, SPACES_CHANNEL, SPACES_NOTIFICATION,
+        if (signal == SpaceSignal.MENTIONED) "Somebody mentioned you in a Space" else "There are new posts in a Space",
+    )
+
+    private fun post(context: Context, channel: String, id: Int, text: String): Boolean {
         val appInFront = HaydnConnectionService.appInFront
         if (appInFront.value) return true
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && ContextCompat.checkSelfPermission(
@@ -624,11 +651,11 @@ internal object HaydnAlerts {
         if (!manager.areNotificationsEnabled()) return false
         createChannels(context)
         // The person may have turned off this kind of notification only.
-        if (manager.getNotificationChannel(MESSAGE_CHANNEL)?.importance == NotificationManager.IMPORTANCE_NONE) return false
-        manager.notify(MESSAGE_NOTIFICATION, NotificationCompat.Builder(context, MESSAGE_CHANNEL)
+        if (manager.getNotificationChannel(channel)?.importance == NotificationManager.IMPORTANCE_NONE) return false
+        manager.notify(id, NotificationCompat.Builder(context, channel)
             .setSmallIcon(chat.haydn.ui.R.drawable.haydn_mark)
             .setContentTitle("Haydn")
-            .setContentText("You may have new messages")
+            .setContentText(text)
             .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
             .setContentIntent(openApp(context))
             .setAutoCancel(true)

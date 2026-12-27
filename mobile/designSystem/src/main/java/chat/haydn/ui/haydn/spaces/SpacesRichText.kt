@@ -4,6 +4,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.liveRegion
@@ -21,14 +22,18 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import chat.haydn.ui.haydn.MessageText
 import chat.haydn.ui.haydn.ReplyQuote
+import chat.haydn.ui.haydn.VoiceNote
+import chat.haydn.ui.haydn.VoiceNoteState
 import chat.haydn.ui.haydn.receiptIcon
 import chat.haydn.ui.model.DeliveryState
 import chat.haydn.ui.model.label
+import chat.haydn.ui.variants.codex.BadgeText
 import kotlinx.coroutines.delay
 
 @Composable
-internal fun SpaceMessageBody(message: SpaceMessage, actions: ChannelActions?) {
+internal fun SpaceMessageBody(message: SpaceMessage, actions: ChannelActions?, files: ChannelFiles? = null) {
     val type = MaterialTheme.typography
     val c = MaterialTheme.colorScheme
     if (message.deleted) {
@@ -36,7 +41,8 @@ internal fun SpaceMessageBody(message: SpaceMessage, actions: ChannelActions?) {
         return
     }
     message.replyPreview?.let { ReplyQuote(it, compact = true) }
-    Text(message.body, style = type.bodyLarge)
+    if (message.body.isNotBlank()) MessageText(message.body, style = type.bodyLarge, mentions = message.mentions)
+    Attached(message, files)
     message.delivery?.takeIf { it.receiptIcon == null }?.let { delivery ->
         val late by produceState(delivery != DeliveryState.Sending, message.id, delivery) { delay(1_000); value = true }
         if (late) Text(delivery.label(), style = type.labelMedium, color = if (delivery == DeliveryState.Failed) c.error else c.onSurfaceVariant)
@@ -76,6 +82,39 @@ internal fun SpaceMessageBody(message: SpaceMessage, actions: ChannelActions?) {
                             Text("$emoji $count", style = type.labelLarge, color = c.onSurface)
                         }
                     }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun Attached(message: SpaceMessage, files: ChannelFiles?) {
+    val c = MaterialTheme.colorScheme
+    val file = message.file
+    when {
+        message.voiceSecs != null -> Surface(shape = RoundedCornerShape(20.dp), color = c.surfaceContainerLow) {
+            val playback = files?.playback ?: VoicePlayback()
+            val state = VoiceNoteState.forMessage(playback.messageId == message.id, playback.loading, playback.paused)
+            val idle = state == VoiceNoteState.Idle
+            Box(Modifier.padding(start = 6.dp, end = 12.dp, top = 6.dp, bottom = 6.dp).then(if (largeText) Modifier else Modifier.width(208.dp))) {
+                VoiceNote(
+                    message.voiceSecs, state, if (idle) 0f else playback.progress, if (idle) 0 else playback.elapsedSecs,
+                    enabled = files != null, onToggle = { files?.play?.invoke(message) }, time = null, speed = playback.speed, onSpeed = playback.changeSpeed,
+                )
+            }
+        }
+        file == null -> Unit
+        (file.isGif || file.isPhoto) && files != null -> files.image(message)
+        else -> Surface(shape = RoundedCornerShape(20.dp), color = c.surfaceContainerLow) {
+            Row(Modifier.padding(horizontal = 14.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                Box(Modifier.size(40.dp).background(c.tertiaryContainer, RoundedCornerShape(12.dp)), contentAlignment = Alignment.Center) {
+                    BadgeText(file.typeLabel, color = c.onTertiaryContainer, style = MaterialTheme.typography.labelMedium)
+                }
+                Column(Modifier.weight(1f, fill = false)) {
+                    Text(file.name, style = MaterialTheme.typography.titleSmall)
+                    Text(file.sizeLabel, style = MaterialTheme.typography.bodySmall, color = c.onSurfaceVariant)
                 }
             }
         }

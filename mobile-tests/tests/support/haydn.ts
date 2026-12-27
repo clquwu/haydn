@@ -101,7 +101,9 @@ export async function startOver(...phones: Phone[]) {
 export async function openChat(phone: Phone, name: string) {
   const composer = phone.screen.getByLabel('Attach photo or file');
   // The name at the top. A message in another chat can have it too.
-  if (await composer.isVisible() && ((await text(phone, name).first().boundingBox().catch(() => null))?.y ?? 9_999) < 300) return;
+  // A channel looks the same, and there it can be the author of a message.
+  const inChannel = await phone.screen.getByLabel('Show channels or swipe right').isVisible();
+  if (!inChannel && await composer.isVisible() && ((await text(phone, name).first().boundingBox().catch(() => null))?.y ?? 9_999) < 300) return;
   // From another chat, and from the settings where the test before may have ended.
   await openTab(phone, 'Chats');
   await text(phone, name).first().tap();
@@ -160,6 +162,30 @@ export async function openActions(phone: Phone, message: string) {
   }, { timeout: 15_000 }).toBe(true);
 }
 
+/** The buttons that don't fit into the bar of a held message are behind the last one. */
+export async function moreActions(phone: Phone) {
+  const more = phone.screen.getByLabel('More actions');
+  if (await more.isVisible()) await more.tap();
+}
+
+/** Taps a button in the bar that `openActions` opened. */
+export async function tapAction(phone: Phone, label: string) {
+  const button = phone.screen.getByLabel(label);
+  if (!(await button.isVisible())) await moreActions(phone);
+  await button.tap();
+}
+
+/** Whether the bar of a message has a button, also behind "More actions". Closes the bar again. */
+export async function offers(phone: Phone, message: string, label: string) {
+  await openActions(phone, message);
+  const button = phone.screen.getByLabel(label);
+  if (!(await button.isVisible())) await moreActions(phone);
+  const found = await button.isVisible();
+  adb(phone, 'shell', 'input keyevent KEYCODE_BACK');
+  await expect(phone.screen.getByLabel('Reply to message')).not.toBeVisible();
+  return found;
+}
+
 /** Opens an invite to the Space `name`, joins it, and shows its channels. The owner is the only other member. */
 export async function joinSpace(phone: Phone, name: string, link: string) {
   await phone.openUrl(link);
@@ -200,7 +226,9 @@ export async function openChannel(phone: Phone, name: string) {
   const channels = phone.screen.getByLabel('Show channels or swipe right');
   if (await channels.isVisible()) await channels.tap();
   await text(phone, name).first().tap();
-  await expect(channels).toBeVisible();
+  // Android can't read a screen that is losing parts of itself, and the test tool then gives up instead of looking again.
+  await new Promise((done) => setTimeout(done, 700));
+  await expect.poll(() => channels.isVisible().catch(() => false), { timeout: 20_000 }).toBe(true);
 }
 
 /** The titles and texts of the notifications Haydn is showing. The test tool can't see the banner itself. */

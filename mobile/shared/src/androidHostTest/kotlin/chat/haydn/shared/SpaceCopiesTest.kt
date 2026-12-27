@@ -6,6 +6,7 @@ import java.util.concurrent.ConcurrentHashMap
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 import kotlinx.coroutines.runBlocking
@@ -41,6 +42,8 @@ class SpaceCopiesTest {
         /** Where its own copy says that the Space is, if that matters. */
         @Volatile var listed: List<String>? = null
         @Volatile var refusesCopies = false
+        /** Its posts name a file that it doesn't have. No hub here can give one. */
+        @Volatile var lacksFile = false
         /** Gives each message in a part of its own, the newest first. */
         @Volatile var inParts = false
         /** So many parts, then it doesn't answer. */
@@ -59,6 +62,8 @@ class SpaceCopiesTest {
                     if (leaving == null) listed = request.getValue("active_hubs").jsonArray.map { it.jsonPrimitive.content }
                     manifest
                 }
+                path.endsWith("/files/missing") -> if (lacksFile) """[{"channel_id":"general","id":"${"a".repeat(64)}","size":1}]""" else "[]"
+                "/files/" in path -> return socket.reply("503 Service Unavailable")
                 refusesCopies && method == "POST" -> return socket.reply("409 Conflict")
                 method == "GET" -> copy(path.substringAfter("since_ms=").substringBefore("&").toLong(), path.substringAfter("page=").toIntOrNull() ?: 0)
                 path.endsWith("/hubs") -> manifest.also { if (parsed(body).getValue("erase").jsonPrimitive.boolean) erased = true }
@@ -131,6 +136,11 @@ class SpaceCopiesTest {
         // Repaired, but from a backup.
         main.damaged = false
         main.lacksMessages = true
+        // The photos in the posts are still missing.
+        main.lacksFile = true
+        assertFailsWith<SpaceHttpStatusException> { clearOut(5 * hour) }
+        assertFalse(leaving.erased)
+        main.lacksFile = false
         assertTrue(clearOut(5 * hour))
         assertTrue(leaving.erased)
         assertEquals(setOf("old", "new"), main.messages.keys.toSet())

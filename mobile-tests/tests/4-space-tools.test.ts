@@ -1,5 +1,5 @@
 import { expect, test, type Phone } from './support/phones';
-import { adb, fill, openActions, openChannel, openTab, send, text } from './support/haydn';
+import { adb, fill, offers, openActions, openChannel, openTab, send, text, tapAction } from './support/haydn';
 
 // Needs the Space from 4-groups-spaces.test.ts, which Alice owns and Bob has joined.
 const tag = Date.now().toString(36).slice(-4);
@@ -47,12 +47,12 @@ test('Space messages can be reacted to, answered, edited, pinned and deleted', a
   await expect(text(bob, `Answer ${tag}`)).toBeVisible();
 
   // Only the author can edit, only a moderator can pin.
+  expect(await offers(alice, first, 'Edit message')).toBe(false);
   await openActions(alice, first);
-  await expect(alice.screen.getByLabel('Edit message')).not.toBeVisible();
-  await alice.screen.getByLabel('Pin message').tap();
+  await tapAction(alice, 'Pin message');
+  expect(await offers(bob, first, 'Pin message')).toBe(false);
   await openActions(bob, first);
-  await expect(bob.screen.getByLabel('Pin message')).not.toBeVisible();
-  await bob.screen.getByLabel('Edit message').tap();
+  await tapAction(bob, 'Edit message');
   await fill(bob.screen.getByRole('textfield').last(), `Final ${tag}`);
   await bob.screen.keyboard.hide();
   await text(bob, 'Save changes').tap();
@@ -63,9 +63,9 @@ test('Space messages can be reacted to, answered, edited, pinned and deleted', a
   await expect(text(bob, `Final ${tag}`).last()).toBeVisible();
   await closeSheet(bob);
   await openActions(alice, `Final ${tag}`);
-  await alice.screen.getByLabel('Unpin message').tap();
+  await tapAction(alice, 'Unpin message');
   await openActions(alice, `Final ${tag}`);
-  await alice.screen.getByLabel('Delete message').tap();
+  await tapAction(alice, 'Delete message');
   await text(alice, 'Delete').last().tap();
   await expect(text(bob, `Final ${tag}`)).not.toBeVisible();
 });
@@ -124,14 +124,7 @@ test('a role gives a member its permissions', async ({ phones: { alice, bob } })
   // The new role lets Bob pin Alice's message, which he could not do before.
   await send(alice, `From Alice ${tag}`);
   await expect(text(bob, `From Alice ${tag}`)).toBeVisible();
-  await expect.poll(async () => {
-    await openActions(bob, `From Alice ${tag}`);
-    const allowed = await bob.screen.getByLabel('Pin message').isVisible();
-    if (!allowed) await bob.screen.keyboard.hide();
-    return allowed;
-  }, { timeout: 30_000 }).toBe(true);
-  await text(bob, '👍').tap();
-
+  await expect.poll(() => offers(bob, `From Alice ${tag}`, 'Pin message'), { timeout: 30_000 }).toBe(true);
 });
 
 test('a new invite code, removing, banning and leaving work', async ({ phones: { alice, bob } }) => {

@@ -57,10 +57,41 @@ A living checklist of what is built, verified, and live in Haydn today, and what
 - [x] **Phase 5 — Zero-SPOF Hub-to-Hub Standby Replication & 1-Click Self-Host:** Merkle-verified standby snapshot replication (`GET/POST /v1/spaces/{id}/replicate`) with monotonic anti-rollback (`409`), merged by message ID so nothing sent during an outage is lost. An admin's phone copies the Space between its hubs by itself, about a minute after a change, and everyone returns to the first hub once it answers and has the posts from the meantime, or after a day. Plus 1-click Docker/systemd deployment bundle (`services/haydn-space-node/deploy/`).
 - [x] **Phase 6 — Scale Benchmarks, Storage Optimization & Dual-Agent Security Hardening:** 1,000-member Merkle tree build in `0.35ms` (`9.4us` proof verify), 5,000-message Block-Roaring search in `12.67ms` (6x speedup via cached segment read handles), and 50-message history pagination in `0.13ms`. Followed by a full dual-agent (Gemini + Codex High) audit fixing all **5 Critical + 18 High** findings across `haydn-space-node`, `mobile/shared`, and `mobile/androidApp` (device-revocation session kill, replication auth & path-traversal hardening, lock-free timed WebSocket writes, strict `m=audio`-only SDP parsing, RBAC escalation prevention, length-prefixed Merkle `v2` leaves, crash-safe `sync_data()` persistence, mic mute persistence across lazy WebRTC tracks, strict `RELAY_ONLY` enforcement with zero localhost-prefix bypass, RFC 6455 fragmentation & mid-frame timeout handling, `KEY_CHANGED` Private Vault gating, and read-only announcement composers) — **152/152** Kotlin/Android/Paparazzi tests + **6/6** Rust Space tests passing.
 - [x] **Phase 7 — Large Audio Stages (SFU Bridge + Speaker/Listener/Hand-Raise) & Quilibrium L1 `SpaceManifest` Anchoring:** Added `VoiceStageRole` (`Speaker`/`Listener`), `hand_raised`/`muted_by_mod` stage moderation (`voice_raise_hand`, `voice_set_role`, `voice_mod_mute`, up to 1,000 listeners / 8 speakers), optional audio-only LiveKit/Str0m SFU HS256 JWT grant bridge (`POST /v1/spaces/{id}/voice/{cid}/sfu-token`, strictly `canPublishSources: ["microphone"]`, `canPublishData: false`, `can_publish_video: false`) + Docker `--profile sfu` sidecar, and Falcon-signed Quilibrium L1 `SpaceManifestAnchor` checkpoints (`GET/POST /v1/spaces/{id}/anchor`, deterministic length-prefixed `haydn.space.anchor.v1|` SHA-256 verified byte-for-byte across Rust & KMP, exact 3-byte SHAKE256 Dispatch bloom filter + `InboxMessagePut` protobuf frame encoding without dialing mainnet, durable `anchor.json` persistence & standby replication). Android UI (via Codex High) adds Stage status/role/hand-raise/mod controls and the Quilibrium anchor verification card — **156/156** Kotlin/Android/Paparazzi tests (`83` shared, `28` designSystem with all 16 goldens byte-identical, `45` androidApp) + **7/7** Rust Space tests + `clippy -D warnings` passing.
+- [x] **Mentions and notifications in Spaces:** `@name` picks a member, the message shows it, and the phone of that member alerts, also while Haydn is closed. Each Space can be muted. Until then, Spaces only have unread counts inside the app.
 
 ---
 
 ## Remaining / Future Roadmap
+
+### Missing next to Discord and Signal (checked in the code, 27 December 2026)
+Before launch, in this order: the basics everywhere and in the list of chats, then Spaces with mentions and files, then editing messages and managing groups, then pictures, icons and categories. Left out for now: bots and own emoji.
+Everywhere:
+- [x] Links in messages open with a tap
+- [x] Copy the text of a message
+- [x] Forward a message, and share into Haydn from other apps
+- [ ] Profile pictures: made small on the phone and sent encrypted in each chat. In Spaces only if somebody wants that, because the hub sees them
+- [ ] Files straight from Sia to the phone, with a "Hide from Sia nodes" switch, off from the start, that fetches them through our server. The servers have it since 27 December 2026, the app doesn't yet. Phones need approval for the public network
+- [x] Bold, italic and code in messages
+
+Spaces:
+- [x] Mentions, notifications and mute, see section 6
+- [x] Photos, GIFs, files and voice notes in channels
+- [ ] Icon for a Space, categories for channels, another order of channels
+- [ ] Private channels for some roles only, and the "Manage roles" and "Admin" permissions in the app. The hub has them
+- [ ] Timeouts, a log of what moderators did, reporting a message, invites that end
+- [ ] Threads, polls, events, a list of public Spaces
+- [ ] Sound in large stages, and video or screen sharing in voice channels
+
+Chats and groups:
+- [ ] Edit a message, and delete it for everybody
+- [x] Mute a chat, pin it to the top, and mark it as unread
+- [x] Block a contact
+- [ ] Add or remove people in a group, leave it, and rename it
+- [ ] Videos that play in the chat, and more than one photo at a time
+- [ ] Typing indicator, view once, and answering from the notification
+- [ ] Video in group calls: everybody in the group can join, with up to 4 cameras on at a time. The others are heard
+- [ ] Screen sharing
+
 - [ ] **Live Mainnet Quilibrium L1 `SpaceManifest` Broadcast:** Enable live PQNoise broadcast of the already-encoded `InboxMessagePut` manifest anchor frames to approved Quilibrium mainnet nodes once mainnet traffic is explicitly authorized.
 - [ ] **Live Production SFU Deployment & Load Test:** Deploy the `--profile voice` LiveKit sidecar in staging and load-test 100–1,000 simultaneous audio-only listeners against `haydn-space-node`.
 - [x] **Upstream `coppice-client` PRs #1–#6 merged** (2026-12-20). Since 2026-12-26 Haydn uses its own version with our open pull requests #7–#23 as well, see [COPPICE-PIN.md](../core/COPPICE-PIN.md).

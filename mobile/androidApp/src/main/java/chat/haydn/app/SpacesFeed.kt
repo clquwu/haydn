@@ -27,12 +27,14 @@ internal class SpacesFeed(
     val change: (String, suspend () -> Unit) -> Unit,
     /** Searches again after a change. Found messages are only here as long as the search is. */
     val refresh: () -> Unit,
+    /** The files of the messages here, by [place]. */
+    val attached: Map<String, Attached> = emptyMap(),
 )
 
 @Composable
 internal fun rememberSpacesFeed(
     space: BetaSpace?, channel: SpaceChannel?, vault: BetaConversation?, controller: HaydnBetaController,
-    drafts: Drafts, me: String, myName: String, visible: Boolean,
+    drafts: Drafts, me: String, myName: String, visible: Boolean, members: List<SpaceMemberInfo>,
     /** A found message to go to, and what to call if it can't be shown. */
     goTo: String?, notShown: () -> Unit, openMessage: (SpaceMessage) -> Unit,
 ): SpacesFeed = key(space?.id, channel?.id, channel?.kind, vault?.id, channel?.readOnly, channel?.canBrowse) {
@@ -79,7 +81,7 @@ internal fun rememberSpacesFeed(
     val zone = rememberZone()
     val messages = remember(events, waiting, space?.manifest, vault, query, page, heldThen, me, myName, zone) {
         when {
-            vault != null -> vault.vaultMessages(query)
+            vault != null -> vault.vaultMessages(query, myName)
             !hosted -> emptyList()
             else -> {
                 val here = events.associateBy { it.eventId }
@@ -87,11 +89,22 @@ internal fun rememberSpacesFeed(
                 rows.map { (row, byId) ->
                     row.toMessage(space.manifest, byId).copy(
                         fromMe = row.authorAccountHex == me,
+                        forMe = !row.deleted && row.mentions.any { it.account == me },
                         foundIn = if (row.channelId == cid) null
                             else space.manifest.channels.first { it.channelId == row.channelId }.let { SpaceChannelRef(it.channelId, it.name) },
                     )
                 } + if (query.isBlank()) space.waitingMessages(cid, me, myName, here) else emptyList()
             }
+        }
+    }
+    val attached = remember(events, waiting, vault?.messages, page) {
+        if (vault != null) vault.messages.filter { !it.hiddenLocally && it.fileName != null }.associate { it.eventIdHex to Attached(vault.coppiceGroupIdHex, it) }
+        else buildMap {
+            for (hit in page?.events.orEmpty()) hit.attached()?.let { put(if (hit.channelId == cid) hit.eventId else "${hit.channelId}:${hit.eventId}", it) }
+            for (post in waiting) if (post.channelId == cid) {
+                SpaceMessageInfo(0, sid, cid, post.eventId, me, "", body = "", files = post.files).attached()?.let { put(post.eventId, it) }
+            }
+            for (event in events) event.attached()?.let { put(event.eventId, it) }
         }
     }
     val searchingVault = vault != null && query.isNotBlank()
@@ -172,6 +185,7 @@ internal fun rememberSpacesFeed(
             replyNumber++
         }
     }
+    val mentioning = rememberMentioning(sid, cid, controller, active, remember(recent, members, vault, me) { mentionable(recent, members, vault, me) }, isVault = vault != null)
     val refresh: () -> Unit = { if (query.isNotBlank()) changes++ }
     val change: (String, suspend () -> Unit) -> Unit = { failure, work ->
         scope.launch {
@@ -189,10 +203,12 @@ internal fun rememberSpacesFeed(
             if (active && !sending) {
                 feedback = null
                 val target = reply
+                val mentions = if (hosted) mentioning.inPost(body, target?.takeUnless { it.fromMe }?.authorId) else emptyList()
                 drafts.send(draft) {
-                    controller.sendSpaceMessage(sid, cid, body, target?.id)
+                    controller.sendSpaceMessage(sid, cid, body, target?.id, mentions)
                         .onSuccess {
                             if (reply == target) reply = null
+                            mentioning.sent()
                             confirm()
                         }
                         .onFailure { feedback = (it as? NotDoneException)?.userMessage ?: HaydnErrorCopy.send(it, "Couldn’t send your message. Try again.") }
@@ -210,12 +226,13 @@ internal fun rememberSpacesFeed(
             discard = { change("Could not delete the message.") { controller.discardSpacePost(sid, it.id).getOrThrow() } },
             replyNumber = replyNumber,
             messageAfterGap = messages.firstAfterGap(vault?.olderUpToMs) { it.timestamp }?.id,
+            mentioning = mentioning.actions.takeIf { active },
         ),
         reply = startReply, react = react,
         edit = { message, text ->
             controller.editSpaceMessage(sid, cid, message.id, text, found(message)).getOrThrow()
             refresh()
         },
-        change = change, refresh = refresh,
+        change = change, refresh = refresh, attached = attached,
     )
 }

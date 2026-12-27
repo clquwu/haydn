@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { APP, expect, test, type Phone } from './support/phones';
 import { adb, fill, openActions, openChat, openFiles, openTab, pushFile, pushFixture, send, setOffline, tapNewestPhoto,
-  text } from './support/haydn';
+  text, tapAction } from './support/haydn';
 
 // Needs the chat between Alice and Bob from 1-chat.test.ts.
 const tag = Date.now().toString(36).slice(-4);
@@ -30,7 +30,7 @@ test.afterAll(({ phones: { alice, bob } }) => {
 test('a message can be hidden on one phone only', async ({ phones: { alice, bob } }) => {
   await send(alice, `Hide me ${tag}`);
   await openActions(bob, `Hide me ${tag}`);
-  await bob.screen.getByLabel('Hide on this phone').tap();
+  await tapAction(bob, 'Hide on this phone');
   await expect(text(bob, `Hide me ${tag}`)).not.toBeVisible();
   adb(bob, 'shell', 'am', 'force-stop', APP);
   await bob.launchApp(APP);

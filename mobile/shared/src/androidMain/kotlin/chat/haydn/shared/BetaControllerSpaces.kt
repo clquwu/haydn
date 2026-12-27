@@ -314,13 +314,13 @@ internal suspend fun Result<Unit>.orSaved(isSaved: suspend (eventId: String) -> 
 }
 
 /** Saves a post before it is sent. From then on it is one post, whatever happens to the app, the connection or the hub. */
-internal fun AndroidHaydnBetaController.addPostLocked(spaceId: String, channelId: String, body: String, replyToEventId: String?) {
+internal fun AndroidHaydnBetaController.addPostLocked(spaceId: String, channelId: String, body: String, replyToEventId: String?, mentions: List<SpaceMention> = emptyList(), files: List<SpacePostFile> = emptyList()) {
     val target = bundle.appState.spaces.firstOrNull { it.id == spaceId } ?: error("Space not found.")
     require(target.supportsHostedText(channelId)) { "Hosted text messaging is not enabled on this channel." }
-    require(body.trim().fitsIntoPost()) { "text body must be 1 to $MAX_POST_BYTES bytes" }
+    require(files.isNotEmpty() && body.isBlank() || body.trim().fitsIntoPost(mentions)) { "text body must be 1 to $MAX_POST_BYTES bytes" }
     val eventId = PlatformCrypto.randomBytes(16).toHexLower()
     saveOrReload(
-        save = { changeSpaceLocked(spaceId) { it.withPost(channelId, body.trim(), replyToEventId, System.currentTimeMillis(), eventId) } },
+        save = { changeSpaceLocked(spaceId) { it.withPost(channelId, body.trim(), replyToEventId, System.currentTimeMillis(), eventId, mentions, files) } },
         reload = { runCatching { reloadState() }.onFailure { throw NotDoneException(HaydnErrorCopy.SAVE_UNKNOWN) } },
         isSaved = { bundle.appState.spaces.any { space -> space.waitingPosts.any { it.eventId == eventId } } },
     )
@@ -331,11 +331,12 @@ private const val MAX_POST_BYTES = 8192
 internal const val MAX_POST_REQUEST_BYTES = 16 * 1024
 
 /** Quotation marks and line breaks take twice the room when they are sent. The rest around the text is short. */
-internal fun String.fitsIntoPost(): Boolean =
-    encodeToByteArray().size in 1..MAX_POST_BYTES && JsonPrimitive(this).toString().encodeToByteArray().size <= MAX_POST_REQUEST_BYTES - 256
+internal fun String.fitsIntoPost(mentions: List<SpaceMention> = emptyList()): Boolean =
+    encodeToByteArray().size in 1..MAX_POST_BYTES && JsonPrimitive(this).toString().encodeToByteArray().size +
+        mentions.sumOf { 32 + it.account.length + JsonPrimitive(it.name).toString().encodeToByteArray().size } <= MAX_POST_REQUEST_BYTES - 256
 
-internal fun BetaSpace.withPost(channelId: String, body: String, replyToEventId: String?, nowMs: Long, eventId: String): BetaSpace =
-    copy(waitingPosts = waitingPosts + WaitingPost(channelId, body, replyToEventId, eventId, nowMs))
+internal fun BetaSpace.withPost(channelId: String, body: String, replyToEventId: String?, nowMs: Long, eventId: String, mentions: List<SpaceMention> = emptyList(), files: List<SpacePostFile> = emptyList()): BetaSpace =
+    copy(waitingPosts = waitingPosts + WaitingPost(channelId, body, replyToEventId, eventId, nowMs, mentions = mentions, files = files))
 
 internal fun AndroidHaydnBetaController.changeSpaceLocked(spaceId: String, change: (BetaSpace) -> BetaSpace) {
     val app = bundle.appState
@@ -362,6 +363,9 @@ internal fun AndroidHaydnBetaController.sendWaitingPosts(spaceId: String) = cont
                         bodyText = post.body,
                         privacyTier = channel.privacyTier,
                         replyToEventId = post.replyToEventId,
+                        mentions = post.mentions,
+                        files = post.files,
+                        contentOf = { stateStore.mediaCache.get(spaceFileName(it.id)) },
                     )
                     val reload = serializedTx {
                         takeInEventLocked(target, post.channelId, hub, event)
@@ -420,6 +424,8 @@ internal suspend fun sendInOrder(
                 in 400..499 -> refuse(post, HaydnErrorCopy.NOT_POSTED)
                 else -> return false
             }
+        } catch (e: NotDoneException) {
+            refuse(post, e.userMessage)
         }
     }
 }
@@ -491,10 +497,7 @@ internal suspend fun AndroidHaydnBetaController.searchSpaceNow(
     val target = app.spaces.firstOrNull { it.id == spaceId } ?: return SpaceSearchPage()
     if (query.trim().length < 2) return SpaceSearchPage()
     require(channelId == null || target.supportsHostedText(channelId))
-    val hubs = SpaceHubFailoverPolicy.orderedCandidateHubs(
-        manifestHubs = listOf(target.activeHubUrl) + target.hubs,
-        fallbackHubs = fallbackFor(target, app),
-    )
+    val hubs = target.hubsToAsk(app)
     return try {
         spaceClient().search(hubs, app.meAccountIdHex, spaceId, channelId, query).second
     } catch (e: SpaceHttpStatusException) {
@@ -627,7 +630,7 @@ private fun BetaSpace.withMessages(
     channelId: String, messages: List<SpaceMessageInfo>, seq: Long, change: Long?,
 ): BetaSpace = withoutPosts(messages.mapTo(HashSet()) { it.eventId }).copy(
     manifest = manifest.copy(channels = manifest.channels.map {
-        if (it.channelId == channelId) it.copy(unreadCount = 0, lastSeq = seq) else it
+        if (it.channelId == channelId) it.copy(unreadCount = 0, unreadMentions = 0, lastSeq = seq) else it
     }),
     messagesByChannel = messagesByChannel + (channelId to messages),
     seenSeqByChannel = seenSeqByChannel + (channelId to seq),
@@ -752,12 +755,17 @@ private data class AskedSpace(val space: BetaSpace, val hubs: List<String>, val 
 private fun AndroidHaydnBetaController.candidateHubsFor(spaceId: String): AskedSpace {
     val app = bundle.appState
     val target = app.spaces.firstOrNull { it.id == spaceId } ?: error("Space not found.")
-    val hubs = SpaceHubFailoverPolicy.orderedCandidateHubs(
-        manifestHubs = listOf(target.activeHubUrl) + target.hubs,
-        fallbackHubs = fallbackFor(target, app),
-    )
-    return AskedSpace(target, hubs, app.meAccountIdHex)
+    return AskedSpace(target, target.hubsToAsk(app), app.meAccountIdHex)
 }
+
+private fun BetaSpace.hubsToAsk(app: HaydnAppState): List<String> = SpaceHubFailoverPolicy.orderedCandidateHubs(
+    manifestHubs = listOf(activeHubUrl) + hubs,
+    fallbackHubs = fallbackFor(this, app),
+)
+
+/** Without the transaction lock, for what only reads. */
+internal fun AndroidHaydnBetaController.spaceHubsFor(spaceId: String): List<String> =
+    state.value.let { app -> app.spaces.firstOrNull { it.id == spaceId }?.hubsToAsk(app) }.orEmpty()
 
 /** Returns how many more messages are here now. */
 internal suspend fun AndroidHaydnBetaController.loadOlderSpaceMessagesNow(

@@ -73,7 +73,7 @@ internal const val INVITE_LIFE_MS = 24L * 60 * 60 * 1000
 
 /** As long as Coppice keeps the slot anyway, so a member who is away for days needs only one. */
 internal const val GROUP_INVITE_LIFE_MS = 6L * INVITE_LIFE_MS
-private const val MAX_FILE_BYTES = 7 * 1024 * 1024
+internal const val MAX_FILE_BYTES = 7 * 1024 * 1024
 internal const val ANDROID_MAX_OUTBOX_BYTES = 4 * 1024 * 1024
 
 internal class MalformedMailboxFrameException(message: String, cause: Throwable? = null) : Exception(message, cause)
@@ -2387,6 +2387,7 @@ class AndroidHaydnBetaController(
         waveform: List<Int>,
         caption: String?,
     ): Result<Unit> = withContext(Dispatchers.Default) {
+        SpaceChat.of(conversationId)?.let { return@withContext sendSpaceVoiceNote(it, audioBytes, durationMs) }
         // Audit R4-M15: always zeroize caller plaintext audio buffer even if early authorization/validation fails!
         try {
             runCatching {
@@ -2537,28 +2538,13 @@ class AndroidHaydnBetaController(
         }
     }
 
-    internal fun sanitizeAttachmentName(displayName: String): String {
-        val cleaned = buildString {
-            for (ch in displayName) {
-                val code = ch.code
-                val isBidi = code in 0x202A..0x202E || code in 0x2066..0x2069 || code == 0x200E || code == 0x200F
-                val isCtrl = code < 0x20 || code == 0x7F
-                when {
-                    ch == '/' || ch == '\\' -> append('_')
-                    isBidi || isCtrl -> Unit
-                    else -> append(ch)
-                }
-            }
-        }.replace("..", "_").trim().shortFileName().truncateUtf8Bytes(255)
-        return if (cleaned.isEmpty() || cleaned == "." || cleaned == "..") "file.bin" else cleaned
-    }
-
     override suspend fun sendFile(
         conversationId: String,
         displayName: String,
         mimeType: String,
         rawBytes: ByteArray,
     ): Result<Unit> = withContext(Dispatchers.Default) {
+        SpaceChat.of(conversationId)?.let { return@withContext sendSpaceFile(it, displayName, mimeType, rawBytes) }
         // Audit R4-M15 / Neon L-04 / R5-M12: zeroize plaintext attachment bytes on ALL exit paths,
         // sanitize filename BEFORE upload, and validate declared image MIME + magic bytes together!
         try {
@@ -2571,15 +2557,7 @@ class AndroidHaydnBetaController(
                 require(rawBytes.isNotEmpty()) { HaydnErrorCopy.EMPTY_FILE }
                 requireGroupForFile(conversationId)
                 require(rawBytes.size <= MAX_FILE_BYTES) { HaydnErrorCopy.LARGE_FILE }
-                val givenMime = mimeType.trim().filter { it.code in 0x20..0x7E }.take(128).ifEmpty { "application/octet-stream" }
-                val heif = isHeif(rawBytes, givenMime)
-                val safeMime = if (heif) "image/jpeg" else givenMime
-                val safeName = sanitizeAttachmentName(displayName).let { if (heif) sanitizeAttachmentName(it.substringBeforeLast('.').take(60) + ".jpg") else it }
-                val sanitizedBytes = ExifStripper.stripImageMetadata(
-                    bytes = if (heif) heifToJpeg(rawBytes, MAX_FILE_BYTES) else rawBytes,
-                    declaredMimeType = safeMime,
-                    declaredFileName = safeName,
-                )
+                val (safeName, safeMime, sanitizedBytes) = fileToSend(displayName, mimeType, rawBytes)
                 val sanitizedSize = sanitizedBytes.size.toLong()
                 val eventId = PlatformCrypto.randomBytes(16).toHexLower()
                 try {
@@ -2670,7 +2648,7 @@ class AndroidHaydnBetaController(
                 serializedTx {
                     check(bundle.appState.meAccountIdHex == account) { "The account changed." }
                     val now = PlatformCrypto.nowEpochMillis()
-                    val sizeLabel = formatBytes(sanitizedSize)
+                    val sizeLabel = sizeLabel(sanitizedSize)
                     val expiresAt = disappearingDeadline(conversationId, now)
                     val event = HaydnEvent(
                         eventIdHex = eventId,
@@ -2812,6 +2790,7 @@ class AndroidHaydnBetaController(
         // Reads no chat state, so it must not hold the transaction lock: photos load on their own.
     ): Result<ByteArray> = withContext(Dispatchers.Default) {
         runCatching {
+            SpaceChat.of(groupIdHex)?.let { return@runCatching loadSpaceFile(it, objectIdHex, keyHex) }
             // Audit M-06 / R7-M20 / R8-M17: verify SHA-256 INSIDE mirror loop so corrupted mirrors fall through!
             val expectedShaLower = expectedSha256Hex.lowercase()
             require(Regex("^[0-9a-f]{64}$").matches(expectedShaLower)) {
@@ -2926,7 +2905,7 @@ class AndroidHaydnBetaController(
                         conversationId = conversationId,
                         peerName = convo.title,
                         video = effectiveVideo,
-                        hideIpFromContacts = bundle.appState.hideIpFromContacts,
+                        hideIpFromContacts = bundle.appState.callsHideIp,
                         turnServers = turnServers,
                         isGroupCall = isGroup,
                         groupParticipants = groupMeta?.memberDisplayNames?.values?.toList().orEmpty(),
@@ -3203,6 +3182,30 @@ class AndroidHaydnBetaController(
         }
         Unit
     }
+
+    internal val spaceNews = SpaceNewsState()
+
+    override suspend fun muteChat(conversationId: String, muted: Boolean) = change { it.withMuted(conversationId, muted) }
+
+    override suspend fun pinChat(conversationId: String, pinned: Boolean) =
+        change { b -> b.withChat(conversationId) { it.copy(pinnedAtMs = if (pinned) PlatformCrypto.nowEpochMillis() else 0L) } }
+
+    override suspend fun markUnread(conversationId: String) = change { b -> b.withChat(conversationId) { it.copy(markedUnread = true) } }
+
+    override suspend fun blockContact(conversationId: String, blocked: Boolean) =
+        change { if (blocked) it.withBlocked(conversationId) else it.withUnblocked(conversationId) }
+
+    private suspend fun change(next: (PersistedBetaBundle) -> PersistedBetaBundle): Result<Unit> = serializedTx {
+        runCatching {
+            val changed = next(bundle)
+            if (changed != bundle) commitBundle(changed)
+        }
+    }
+
+    /** Messages there don't alert while the phone is locked. Read together with [wakeChannels]. */
+    @Volatile
+    var quietWakeChannels: Set<String> = emptySet()
+        internal set
 
     override suspend fun setDisappearingTimer(conversationId: String, seconds: Int): Result<Unit> =
         serializedTx { setDisappearingTimerLocked(conversationId, seconds) }
@@ -3580,9 +3583,9 @@ class AndroidHaydnBetaController(
                     fromMe = fromMe,
                     senderName = senderLabel,
                     reactions = indexedReactions,
-                    fileName = sanitizeAttachmentName(k.displayName),
+                    fileName = safeAttachmentName(k.displayName),
                     fileMimeType = k.mimeType,
-                    fileSizeLabel = formatBytes(k.sizeBytes),
+                    fileSizeLabel = sizeLabel(k.sizeBytes),
                     isSmallPhoto = k.hasNoPreview(),
                     fileObjectIdHex = k.objectRef.objectId,
                     fileKeyHex = k.objectRef.keyHex,
@@ -3747,7 +3750,7 @@ class AndroidHaydnBetaController(
         SpaceVoiceController(
             appContext = appContext,
             meAccountProvider = { state.value.meAccountIdHex },
-            hideIpProvider = { state.value.hideIpFromContacts },
+            hideIpProvider = { state.value.callsHideIp },
             socks5Provider = { state.value.socks5ProxyAddress },
             turnCredsProvider = {
                 serializedTx { relayClient() }.fetchAllTurnCredentials(state.value.meAccountIdHex, proofSigner("GET", "/v1/turn/credentials"))
@@ -3795,6 +3798,7 @@ class AndroidHaydnBetaController(
         channelId: String,
         body: String,
         replyToEventId: String?,
+        mentions: List<SpaceMention>,
     ): Result<Unit> = runCatching {
         val vaultConvId = serializedTx {
             val app = bundle.appState
@@ -3812,10 +3816,15 @@ class AndroidHaydnBetaController(
         if (vaultConvId != null) {
             sendInVault(vaultConvId, body.trim(), replyToEventId).getOrThrow()
         } else {
-            serializedTx { addPostLocked(spaceId, channelId, body, replyToEventId) }
+            serializedTx { addPostLocked(spaceId, channelId, body, replyToEventId, mentions) }
             sendWaitingPosts(spaceId)
         }
     }
+
+    override suspend fun setSpaceAlerts(spaceId: String, alerts: SpaceAlerts) = change { it.withSpaceAlerts(spaceId, alerts) }
+
+    override suspend fun findSpaceMembers(spaceId: String, typed: String) =
+        runCatching { findSpaceMembersNow(spaceId, typed) }.onFailure { if (it is CancellationException) throw it }
 
     override suspend fun retrySpacePost(spaceId: String, eventId: String): Result<Unit> = runCatching {
         serializedTx { changePostLocked(spaceId, eventId) { it.copy(problem = null) } }
@@ -4331,12 +4340,6 @@ class AndroidHaydnBetaController(
         val root = JSONObject(text)
         if (root.has("error")) throw CoppiceCommandError(root.getString("error"))
         return root.getJSONObject("ok")
-    }
-
-    internal fun formatBytes(bytes: Long): String = when {
-        bytes < 1024 -> "$bytes B"
-        bytes < 1024 * 1024 -> "${bytes / 1024} KB"
-        else -> String.format(Locale.US, "%.1f MB", bytes / (1024.0 * 1024.0))
     }
 }
 

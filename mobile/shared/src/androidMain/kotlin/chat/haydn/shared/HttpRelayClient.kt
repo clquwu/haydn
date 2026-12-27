@@ -1619,7 +1619,8 @@ class HttpRelayClient(
                 }
                 null
             }
-            withoutNeedlessTcp(results)
+            // Asking over UDP which way works would already go around the proxy.
+            if (socks5ProxyAddress.isNotBlank()) CallTunnels.through(socks5ProxyAddress, results) else withoutNeedlessTcp(results)
         }
 
     // --- Enrollment Mailboxes & Owner RPC Bridge (Strict Origin Pinning — Audit M-05, M-10, R4-H13) ---

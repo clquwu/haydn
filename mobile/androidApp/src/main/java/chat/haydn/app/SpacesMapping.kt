@@ -88,7 +88,7 @@ internal fun BetaSpace.toSpace(
             val vault = if (kind == ChannelKind.Vault) vaultConversation(ch.channelId, conversations) else null
             val participants = voiceParticipantsByChannel[ch.channelId]
             SpaceChannel(
-                name = ch.name, topic = ch.topic, id = ch.channelId, kind = kind, unread = unread(ch, conversations),
+                name = ch.name, topic = ch.topic, id = ch.channelId, kind = kind, unread = unread(ch, conversations), mentions = ch.unreadMentions,
                 listeners = when {
                     kind != ChannelKind.Stage -> emptyList()
                     participants != null -> {
@@ -130,11 +130,14 @@ internal fun SpaceMessageInfo.toMessage(manifest: SpaceManifestInfo, byId: Map<S
         when {
             original == null -> "Reply to an earlier message"
             original.deleted -> "Message deleted"
-            else -> "${original.authorName} · ${original.body.take(120)}"
+            else -> "${original.authorName} · ${original.summary.take(120)}"
         }
     }
+    val attached = attached()?.whole
     return SpaceMessage(authorName, time, if (deleted) "" else body, tag, authorAccountHex, createdAtMs, eventId,
+        file = attached?.toAttachment(), voiceSecs = attached?.voiceDurationMs?.let(::voiceSeconds),
         replyPreview = preview.takeUnless { deleted },
+        mentions = if (deleted) emptyList() else mentions.map { it.name }.filter { it.isNotBlank() },
         edited = editedAtMs != null, deleted = deleted, pinned = pinned, unsigned = lacksSignature,
         reactions = if (deleted) emptyList() else reactions.mapNotNull { (emoji, accounts) ->
             if (accounts.isEmpty()) null else emoji to accounts.size
@@ -144,7 +147,7 @@ internal fun SpaceMessageInfo.toMessage(manifest: SpaceManifestInfo, byId: Map<S
 /** What was written here and isn't on the hub yet. */
 internal fun BetaSpace.waitingMessages(channelId: String, me: String, myName: String, byId: Map<String, SpaceMessageInfo>): List<SpaceMessage> =
     waitingPosts.filter { it.channelId == channelId && it.eventId !in byId }.map { post ->
-        SpaceMessageInfo(0, id, channelId, post.eventId, me, myName, createdAtMs = post.atMs, body = post.body, replyToEventId = post.replyToEventId)
+        SpaceMessageInfo(0, id, channelId, post.eventId, me, myName, createdAtMs = post.atMs, body = post.body, replyToEventId = post.replyToEventId, mentions = post.mentions, files = post.files)
             .toMessage(manifest, byId).copy(waiting = true, problem = post.problem, fromMe = true)
     }
 
@@ -229,19 +232,22 @@ internal suspend fun loadOlderUntilShown(
     }
 }
 
-internal fun BetaConversation.vaultMessages(query: String): List<SpaceMessage> {
+internal fun BetaConversation.vaultMessages(query: String, myName: String = ""): List<SpaceMessage> {
     if (!isLocalCoppiceBacked || isLocked) return emptyList()
+    val names = memberNames + myName
     val hidden = messages.filter { it.hiddenLocally }.map { it.eventIdHex }.toSet()
     return messages.asSequence().filterNot { it.hiddenLocally || it.isPreEnrollmentPlaintextIntro }
         .distinctBy { it.eventIdHex }.map { msg ->
             val author = if (msg.fromMe) "You" else msg.senderName ?: "Member"
             SpaceMessage(
-                author, clockTimeOf(msg.createdAtMs), msg.text ?: msg.fileName ?: msg.voiceCaption
-                    ?: if (msg.voiceDurationMs != null) "Voice note" else "Attachment",
+                author, clockTimeOf(msg.createdAtMs), msg.text ?: msg.voiceCaption
+                    ?: if (msg.voiceDurationMs == null && msg.fileName == null) "Attachment" else "",
+                file = msg.toAttachment(), voiceSecs = msg.voiceDurationMs?.let(::voiceSeconds),
                 authorId = if (msg.fromMe) "self" else "member:${msg.senderAccount ?: author}", timestamp = msg.createdAtMs,
                 id = msg.eventIdHex, replyPreview = msg.replyPreviewText.takeIf { msg.replyToEventIdHex !in hidden },
                 reactions = msg.reactions.values.groupingBy { it }.eachCount().toList(),
                 delivery = with(HaydnFixtureMapper) { msg.toDeliveryState() }, fromMe = msg.fromMe,
+                mentions = names, forMe = !msg.fromMe && Mentions.find(msg.text.orEmpty(), listOf(myName)).isNotEmpty(),
             )
-        }.filter { query.isBlank() || matchesSearch(query, it.body, it.author) }.toList()
+        }.filter { query.isBlank() || matchesSearch(query, it.summary, it.author) }.toList()
 }
