@@ -51,7 +51,7 @@ internal class QuilibriumMemory {
 }
 
 /** From the signed list of servers. A test sets its own, `address id operator` in each line. */
-private fun AndroidHaydnBetaController.knownNodes(): List<KnownNode> {
+internal fun AndroidHaydnBetaController.knownNodes(): List<KnownNode> {
     val listed = serverList?.nodes.orEmpty()
     if (!testBuild) return listed
     val lines = runCatching { File(appContext.filesDir, "quilibrium-nodes").readLines() }.getOrNull() ?: return listed
@@ -60,7 +60,7 @@ private fun AndroidHaydnBetaController.knownNodes(): List<KnownNode> {
 
 internal fun AndroidHaydnBetaController.quilibriumNodes(): List<QuilibriumNode> = knownNodes().map { it.node }
 
-private fun AndroidHaydnBetaController.wantsQuilibrium() = bundle.appState.messagesOverQuilibrium && quilibriumNodes().isNotEmpty()
+internal fun AndroidHaydnBetaController.wantsQuilibrium() = bundle.appState.messagesOverQuilibrium && quilibriumNodes().isNotEmpty()
 
 internal fun ConversationCryptoMeta.isOnQuilibrium() = quilibrium.sends(isOwner)
 
@@ -83,7 +83,7 @@ internal suspend fun AndroidHaydnBetaController.settleQuilibrium(group: String) 
         val wants = wantsQuilibrium()
         val use = if (meta.quilibrium.needsRoute(meta.isOwner, wants, knownNodes())) meta.quilibrium.copy(route = newRoute(meta)) else meta.quilibrium
         val known = quilibriumNodes().toSet()
-        val word = use.nextWord(meta.isOwner, wants) { it in known } ?: return
+        val word = use.nextWord(meta.isOwner, wants) { it in known }?.let { if (it.on) it.copy(news = newsSecretFor(meta.peerAccountIdHex)) else it } ?: return
         // Before the other phone hears that this one can read there.
         if (word.has > 0) {
             quilibriumMemory.routes.remove(group)
@@ -184,7 +184,7 @@ internal suspend fun AndroidHaydnBetaController.syncQuilibrium(news: News?) {
         // Also when the last chat was deleted, so that nothing of it stays.
         val cleanUp = now - memory.cleanedUpAtMs !in 0 until CLEAN_UP_AFTER_MS || !reading.containsAll(memory.reading)
         if (cleanUp) {
-            runCatching { quilibrium.forgetAllBut(reading.toSet() + late) }.onSuccess {
+            runCatching { quilibrium.forgetAllBut(reading.toSet() + late + newsBoxes()) }.onSuccess {
                 memory.cleanedUpAtMs = now
                 memory.reading = reading.toSet()
             }

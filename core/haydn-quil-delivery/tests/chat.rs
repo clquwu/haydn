@@ -111,6 +111,13 @@ impl Phone {
         Synced { refused: sent.refused, thin: sent.thin, away: sent.away, ..received }
     }
 
+    /// From now on, without the server.
+    fn move_to_nodes(&mut self) {
+        self.quil.set_chat(&self.chat).unwrap();
+        *self.route.quil.lock().unwrap() = Some((self.chat.group.clone(), self.quil.clone()));
+        *self.route.server_is_up.lock().unwrap() = false;
+    }
+
     /// The app was closed and opened again.
     fn restart(&mut self) {
         *self.route.quil.lock().unwrap() = None;
@@ -125,11 +132,53 @@ impl Phone {
 
 /// Two people whose chat was set up over a server that is down from now on.
 fn two_phones(nodes: Vec<NodeName>, copies: usize) -> [Phone; 2] {
+    let (mut phones, ids) = two_strangers(nodes, copies);
+    let plan = InventoryPlan::new(&ids).unwrap();
+    for publisher in plan.publishers() {
+        let letters = provision(&mut phones, &ids, &plan, publisher);
+        accept(&mut phones, &ids, letters);
+        phones.iter_mut().for_each(|phone| drop(phone.device.poll().unwrap()));
+    }
+    phones[0].device.change_members(&ids, Policy::None).unwrap();
+    phones[1].device.sync().unwrap();
+    phones[0].send("over the server");
+    phones[1].read(false);
+    assert_eq!(phones[1].read, ["over the server"]);
+
+    for phone in &mut phones {
+        phone.move_to_nodes();
+        phone.route.asked_server.lock().unwrap().clear();
+        phone.read.clear();
+    }
+    phones
+}
+
+/// One phone makes keys for both. What it returns is what the app brings the other one in the letters of the setup.
+fn provision(phones: &mut [Phone; 2], ids: &[Id], plan: &InventoryPlan, publisher: Id) -> Vec<EnrollmentDelivery> {
+    let required = plan.required_offers(publisher, ids[0]).unwrap();
+    let offers: Vec<_> = phones
+        .iter()
+        .map(|phone| phone.device.join_request().unwrap())
+        .filter(|offer| required.binary_search(&offer.device_id()).is_ok())
+        .collect();
+    let from = ids.iter().position(|id| *id == publisher).unwrap();
+    phones[from].device.provision_inventory(plan, &offers, ids[0], 8).unwrap().0
+}
+
+fn accept(phones: &mut [Phone; 2], ids: &[Id], letters: Vec<EnrollmentDelivery>) {
+    for delivery in letters {
+        let to = ids.iter().position(|id| *id == delivery.recipient).unwrap();
+        phones[to].device.accept_inventory(&[delivery.request]).unwrap();
+    }
+}
+
+/// Two people who don't have a chat yet.
+fn two_strangers(nodes: Vec<NodeName>, copies: usize) -> ([Phone; 2], Vec<Id>) {
     let authority = Arc::new(Mutex::new(TrustedAuthority::new()));
     let config = GroupConfig::new(authority.lock().unwrap().public_key(), Limits::default()).unwrap();
     let server = MemoryDelivery::default();
     server.register_group(config.delivery_config()).unwrap();
-    let mut phones = [true, false].map(|owner| {
+    let phones = [true, false].map(|owner| {
         let route = Route {
             server: server.clone(),
             server_is_up: Arc::new(Mutex::new(true)),
@@ -149,40 +198,13 @@ fn two_phones(nodes: Vec<NodeName>, copies: usize) -> [Phone; 2] {
             owner,
             nodes: nodes.clone(),
             copies,
+            letters: false,
+            one_way: false,
         };
         Phone { device, route, chat, quil, folder, read: Vec::new() }
     });
-    let ids: Vec<Id> = phones.iter().map(|phone| phone.device.join_request().unwrap().device_id()).collect();
-    let plan = InventoryPlan::new(&ids).unwrap();
-    for publisher in plan.publishers() {
-        let required = plan.required_offers(publisher, ids[0]).unwrap();
-        let offers: Vec<_> = phones
-            .iter()
-            .map(|phone| phone.device.join_request().unwrap())
-            .filter(|offer| required.binary_search(&offer.device_id()).is_ok())
-            .collect();
-        let from = ids.iter().position(|id| *id == publisher).unwrap();
-        let (deliveries, _) = phones[from].device.provision_inventory(&plan, &offers, ids[0], 8).unwrap();
-        for delivery in deliveries {
-            let to = ids.iter().position(|id| *id == delivery.recipient).unwrap();
-            phones[to].device.accept_inventory(&[delivery.request]).unwrap();
-        }
-        phones.iter_mut().for_each(|phone| drop(phone.device.poll().unwrap()));
-    }
-    phones[0].device.change_members(&ids, Policy::None).unwrap();
-    phones[1].device.sync().unwrap();
-    phones[0].send("over the server");
-    phones[1].read(false);
-    assert_eq!(phones[1].read, ["over the server"]);
-
-    for phone in &mut phones {
-        phone.quil.set_chat(&phone.chat).unwrap();
-        *phone.route.quil.lock().unwrap() = Some((phone.chat.group.clone(), phone.quil.clone()));
-        *phone.route.server_is_up.lock().unwrap() = false;
-        phone.route.asked_server.lock().unwrap().clear();
-        phone.read.clear();
-    }
-    phones
+    let ids = phones.iter().map(|phone| phone.device.join_request().unwrap().device_id()).collect();
+    (phones, ids)
 }
 
 fn names(nodes: &[StandIn]) -> Vec<NodeName> {
@@ -877,4 +899,128 @@ async fn a_chat_with_a_silent_node_does_not_take_the_turn_of_the_others() {
     }
     assert_eq!(phones[1].read, ["from another day"]);
     AHEAD.store(0, Ordering::SeqCst);
+}
+
+/// Both ends of a letterbox, the owner's first.
+fn letterbox(nodes: &[StandIn], one_way: bool) -> [(Arc<Delivery>, Chat, tempfile::TempDir); 2] {
+    [true, false].map(|owner| {
+        let folder = tempfile::tempdir().unwrap();
+        let quil = Arc::new(Delivery::open_with_clock(folder.path(), &Default::default(), clock).unwrap());
+        let chat = Chat {
+            group: "1b".repeat(32), config: String::new(), secret: "2b".repeat(32), owner, nodes: names(nodes), copies: 2, letters: true, one_way,
+        };
+        quil.set_chat(&chat).unwrap();
+        (quil, chat, folder)
+    })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_phones_without_a_chat_can_write_letters() {
+    let _clock = clock_stays().await;
+    let nodes = three_nodes().await;
+    let [(anna, chat, _a), (ben, _, _b)] = letterbox(&nodes, false);
+    let letters = [b"small".to_vec(), vec![7; 150_000]];
+    for letter in letters.iter().chain(&letters) {
+        anna.post(&chat.group, letter).unwrap();
+    }
+    anna.send(&chat.group).await.unwrap();
+    // One node has gone since.
+    nodes[0].set_silent(true);
+    let mut got = ben.receive(None).await.unwrap();
+    if got.unread.contains(&chat.group) {
+        got = ben.receive(None).await.unwrap();
+    }
+    assert_eq!(got.news.get(&chat.group), Some(&2));
+    let found = ben.letters(&chat.group).unwrap();
+    assert_eq!(found.iter().map(|(_, letter)| letter.clone()).collect::<Vec<_>>(), letters);
+    ben.took(&chat.group, found[0].0).unwrap();
+    assert_eq!(ben.letters(&chat.group).unwrap(), found[1..]);
+    // Numbers aren't used again.
+    ben.took(&chat.group, found[1].0).unwrap();
+    anna.post(&chat.group, b"one more").unwrap();
+    anna.send(&chat.group).await.unwrap();
+    ben.receive(None).await.unwrap();
+    assert!(ben.letters(&chat.group).unwrap()[0].0 > found[1].0);
+    // The answer says that they arrived.
+    ben.post(&chat.group, b"answer").unwrap();
+    ben.send(&chat.group).await.unwrap();
+    anna.receive(None).await.unwrap();
+    assert_eq!(anna.letters(&chat.group).unwrap()[0].1, b"answer");
+    assert!(anna.send(&chat.group).await.unwrap().thin.is_empty());
+    // What was taken doesn't come back.
+    ben.receive(None).await.unwrap();
+    assert_eq!(ben.letters(&chat.group).unwrap().len(), 1);
+    ben.forget_chat(&chat.group).unwrap();
+    assert!(ben.letters(&chat.group).unwrap().is_empty());
+    assert!(ben.post(&chat.group, b"more").is_err());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_letterbox_that_goes_one_way_believes_nobody() {
+    let _mine = clock_is_mine().await;
+    let nodes = three_nodes().await;
+    let [(anna, chat, _a), (ben, _, _b)] = letterbox(&nodes, true);
+    let [_, (thief, theirs, _c)] = letterbox(&nodes, true);
+    anna.post(&chat.group, b"a device was removed").unwrap();
+    anna.send(&chat.group).await.unwrap();
+    // Somebody who has the secret says that it arrived.
+    thief.forget_chat(&chat.group).unwrap();
+    thief.set_chat(&Chat { one_way: false, ..theirs.clone() }).unwrap();
+    thief.receive(None).await.unwrap();
+    assert_eq!(thief.letters(&chat.group).unwrap().len(), 1);
+    thief.post(&chat.group, b"I have it").unwrap();
+    thief.send(&chat.group).await.unwrap();
+    assert_eq!(anna.receive(None).await.unwrap(), Synced::default());
+    // So it still comes after the nodes have thrown the first one away.
+    nodes.iter().for_each(StandIn::forget_all);
+    AHEAD.store(9 * DAY, Ordering::SeqCst);
+    assert!(ben.receive(None).await.unwrap().news.is_empty());
+    anna.send(&chat.group).await.unwrap();
+    ben.receive(None).await.unwrap();
+    let found = ben.letters(&chat.group).unwrap();
+    assert_eq!(found[0].1, b"a device was removed");
+    ben.took(&chat.group, found[0].0).unwrap();
+    // Ben never writes anything himself, and what comes again is not new.
+    AHEAD.store(12 * DAY, Ordering::SeqCst);
+    let before: usize = nodes.iter().map(|node| node.messages().len()).sum();
+    assert!(ben.receive(None).await.unwrap().to_send.is_empty());
+    assert_eq!(nodes.iter().map(|node| node.messages().len()).sum::<usize>(), before);
+    anna.send(&chat.group).await.unwrap();
+    ben.receive(None).await.unwrap();
+    assert!(ben.letters(&chat.group).unwrap().is_empty());
+    AHEAD.store(0, Ordering::SeqCst);
+}
+
+async fn both_twice(phones: &mut [Phone; 2]) {
+    for _ in 0..2 {
+        for phone in phones.iter_mut() {
+            phone.sync().await;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chat_can_be_set_up_over_nodes_alone() {
+    let _clock = clock_stays().await;
+    let nodes = three_nodes().await;
+    let (mut phones, ids) = two_strangers(names(&nodes), 2);
+    phones.iter_mut().for_each(Phone::move_to_nodes);
+    let plan = InventoryPlan::new(&ids).unwrap();
+    for publisher in plan.publishers() {
+        let letters = provision(&mut phones, &ids, &plan, publisher);
+        // The records first, because the letters only say where they are.
+        both_twice(&mut phones).await;
+        accept(&mut phones, &ids, letters);
+        both_twice(&mut phones).await;
+    }
+    phones[0].device.change_members(&ids, Policy::None).unwrap();
+    phones[0].sync().await;
+    phones[1].sync().await;
+    phones[1].device.sync().unwrap();
+    talk(&mut phones, 2).await;
+    for phone in &phones {
+        assert!(phone.route.asked_server.lock().unwrap().is_empty());
+    }
+    let sizes: Vec<usize> = nodes.iter().flat_map(|node| node.messages()).map(|message| message.message.len()).collect();
+    println!("{} packets, {} KB", sizes.len(), sizes.iter().sum::<usize>() / 1024);
 }

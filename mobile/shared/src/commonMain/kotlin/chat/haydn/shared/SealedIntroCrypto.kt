@@ -1,5 +1,7 @@
 package chat.haydn.shared
 
+import kotlinx.serialization.EncodeDefault
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
@@ -197,18 +199,23 @@ data class SealedUsernameRequestEnvelope(
     val ct: String,
 )
 
+@OptIn(ExperimentalSerializationApi::class)
 @Serializable
 data class UsernameRequestPayload(
     val v: Int = 1,
     @SerialName("display_name") val displayName: String,
     @SerialName("intro_text") val introText: String,
+    /** See `QuilibriumSetup.kt`. */
+    @EncodeDefault(EncodeDefault.Mode.NEVER) val setup: SetupOffer? = null,
 )
 
+@OptIn(ExperimentalSerializationApi::class)
 @Serializable
 data class SealedInviteIntroV2(
     val v: Int = 2,
     val name: String,
     val text: String,
+    @EncodeDefault(EncodeDefault.Mode.NEVER) val setup: SetupOffer? = null,
 )
 
 /**
@@ -230,12 +237,15 @@ object SealedIntroCrypto {
         aadString: String,
         displayName: String,
         introText: String,
+        setup: SetupOffer? = null,
     ): String {
         val recipientPub = recipientPubKeyHex.hexToBytes()
         require(recipientPub.size == 32) { "Invalid recipient sealed-intro public key" }
-        val payloadBytes = json.encodeToString(
-            UsernameRequestPayload(v = 1, displayName = displayName.trim(), introText = introText.trim()),
+        fun payload(setup: SetupOffer?) = json.encodeToString(
+            UsernameRequestPayload(v = 1, displayName = displayName.trim(), introText = introText.trim(), setup = setup),
         ).encodeToByteArray()
+        // A long hello leaves no room for it. The chat then begins on the servers.
+        val payloadBytes = payload(setup).takeIf { 4 + it.size <= USERNAME_REQ_BUCKET_BYTES } ?: payload(null)
         require(4 + payloadBytes.size <= USERNAME_REQ_BUCKET_BYTES) {
             "Username request exceeds fixed padded bucket"
         }
@@ -343,8 +353,11 @@ object SealedIntroCrypto {
     }
 
     /** Encode joiner display name + intro text inside the NTRU-encrypted invite body (zero plaintext name on relay). */
-    fun encodeInviteIntroV2(displayName: String, introText: String): String =
-        json.encodeToString(SealedInviteIntroV2(v = 2, name = displayName.trim(), text = introText.trim()))
+    fun encodeInviteIntroV2(displayName: String, introText: String, setup: SetupOffer? = null): String =
+        json.encodeToString(SealedInviteIntroV2(v = 2, name = displayName.trim(), text = introText.trim(), setup = setup))
+
+    fun setupIn(rawBody: String): SetupOffer? =
+        runCatching { json.decodeFromString<SealedInviteIntroV2>(rawBody.trim()).setup }.getOrNull()?.takeIf { it.isValid }
 
     /** Decode invite intro body; gracefully falls back to legacy raw text + relay display name if older client. */
     fun decodeInviteIntro(rawBody: String, fallbackDisplayName: String): Pair<String, String> {

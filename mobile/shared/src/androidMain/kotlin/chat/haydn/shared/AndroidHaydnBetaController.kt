@@ -284,6 +284,7 @@ class AndroidHaydnBetaController(
         bundle.conversationMeta.mapNotNull { (group, meta) -> meta.quilibrium.route?.let { group to it.secret } }.toMap()
     }.also { NetworkWatch.endOthers = it::networkChanged }
     internal val quilibriumMemory = QuilibriumMemory()
+    internal val newsMemory = NewsMemory()
     /** Only touched inside `serializedTx`. */
     internal var allHealthy: AllHealthy? = null
     internal var nextHistoryAtMs = 0L
@@ -2615,7 +2616,7 @@ class AndroidHaydnBetaController(
                 val mediaKey = PlatformCrypto.randomBytes(32)
                 val mediaKeyHex = mediaKey.toHexLower()
                 // Without a preview the others just load the whole photo.
-                val preview = if (safeMime.startsWith("image/") && safeMime != "image/gif") {
+                val preview = if (safeMime.startsWith("image/") && !isGifFile(safeName, safeMime)) {
                     runCatching { sealPreview(conversationId, mediaKey, sanitizedBytes) }.getOrNull()
                 } else null
                 val objectId = preview?.photoIdHex ?: PlatformCrypto.randomBytes(32).toHexLower()
@@ -2654,7 +2655,7 @@ class AndroidHaydnBetaController(
                         recipients = recipients,
                     ) to previewStored.await()
                 }
-                val noPreview = !previewStored && safeMime.startsWith("image/") && safeMime != "image/gif"
+                val noPreview = !previewStored && safeMime.startsWith("image/") && !isGifFile(safeName, safeMime)
                 // The sender's own chat shows it without downloading it again.
                 stateStore.mediaCache.put("file:$objectId", ciphertext, cacheTurn)
                 // Audit Neon R8-M04 / R8-M13 / Codex R9-M14: apply explicit shareable media-mirror eligibility policy!
@@ -2871,7 +2872,7 @@ class AndroidHaydnBetaController(
             val updated = if (exists) {
                 current.filterNot { it.id == gif.id || it.mediaUrl == gif.mediaUrl }
             } else {
-                (listOf(gif) + current.filterNot { it.id == gif.id || it.mediaUrl == gif.mediaUrl }).take(64)
+                (listOf(gif.copy(blur = "")) + current.filterNot { it.id == gif.id || it.mediaUrl == gif.mediaUrl }).take(64)
             }
             commitBundle(bundle.copy(appState = bundle.appState.copy(favoriteGifs = updated)))
             !exists

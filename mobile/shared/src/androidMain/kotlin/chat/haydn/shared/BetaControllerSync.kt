@@ -69,6 +69,7 @@ internal suspend fun AndroidHaydnBetaController.syncNowInternal(): Result<Unit> 
         askWhatChanged() to mail.await()
     }
     syncQuilibrium(news)
+    syncAccountNews(serversTell = news != null && news.silent.isEmpty())
     val (known, needsAll) = serializedTx {
         changeMemory.last = news
         runCatching { beginSync(news, mail, startedAtMs) }

@@ -27,6 +27,10 @@ internal object QuilibriumNative {
     external fun forServer(handle: Long, group: String, all: Boolean): Array<ByteArray>
     external fun handedOver(handle: Long, group: String, request: ByteArray)
     external fun wasRead(handle: Long, group: String, count: Long)
+    external fun post(handle: Long, group: String, letter: ByteArray)
+    external fun letters(handle: Long, group: String): Array<ByteArray>
+    external fun took(handle: Long, group: String, number: Long)
+    external fun registration(handle: Long, group: String): ByteArray?
     external fun setProxy(handle: Long, proxy: String)
     external fun networkChanged(handle: Long)
     external fun cleanUp(handle: Long)
@@ -45,12 +49,16 @@ internal data class QuilibriumRound(
     val unconfirmed: Set<String> = emptySet(),
 )
 
+/** No later one in the same letterbox has a lower [number]. */
+internal class Letter(val number: Long, val body: ByteArray)
+
 @Serializable
 private data class NativeNode(val address: String, val id: String)
 
 @Serializable
 private data class NativeChat(
     val group: String, val config: String, val secret: String, val owner: Boolean, val nodes: List<NativeNode>, val copies: Int,
+    val letters: Boolean = false, @SerialName("one_way") val oneWay: Boolean = false,
 )
 
 /**
@@ -81,6 +89,30 @@ internal class QuilibriumDelivery(private val folder: File, private val proxy: (
         val nodes = route.nodes.map { node -> NativeNode(node.address, node.id) }
         QuilibriumNative.setChat(it, json.encodeToString(NativeChat(group, route.config, route.secret, isOwner, nodes, route.copies)))
     }
+
+    /** Inboxes outside of any chat, see `AccountNews.kt`. Only the owner writes there, and nobody confirms anything. */
+    fun setLetterbox(box: String, secret: String, isOwner: Boolean, nodes: List<QuilibriumNode>, copies: Int) = use {
+        val named = nodes.map { node -> NativeNode(node.address, node.id) }
+        QuilibriumNative.setChat(it, json.encodeToString(NativeChat(box, "", secret, isOwner, named, copies, letters = true, oneWay = true)))
+    }
+
+    fun post(box: String, letter: ByteArray) = use { QuilibriumNative.post(it, box, letter) }
+
+    /** Brings them to the nodes that don't have them yet, or not since a while. False if one is on no node. */
+    fun sendLetters(box: String): Boolean = use { QuilibriumNative.send(it, box) }
+
+    /** They stay until [took]. */
+    fun letters(box: String): List<Letter> = use {
+        QuilibriumNative.letters(it, box).map { letter -> Letter(java.nio.ByteBuffer.wrap(letter).long, letter.copyOfRange(8, letter.size)) }
+    }
+
+    /** All up to [number]. */
+    fun took(box: String, number: Long) = use { QuilibriumNative.took(it, box, number) }
+
+    /** Tells a server who can write in a chat that was set up over nodes. */
+    fun registration(group: String): ByteArray? = use { QuilibriumNative.registration(it, group) }
+
+    fun forget(group: String) = use { QuilibriumNative.forgetChat(it, group) }
 
     /** Never opens a store just for this. */
     fun forgetAllBut(groups: Set<String>) {

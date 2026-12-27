@@ -68,6 +68,8 @@ data class QuilibriumWord(
     @EncodeDefault(EncodeDefault.Mode.NEVER) val has: Long = 0,
     /** Only from the chat's owner. */
     @EncodeDefault(EncodeDefault.Mode.NEVER) val route: QuilibriumRoute? = null,
+    /** The secret of the letterbox where this account leaves changes of its devices for the other one, see `AccountNews.kt`. */
+    @EncodeDefault(EncodeDefault.Mode.NEVER) val news: String = "",
 )
 
 /** What both phones of a chat said so far. */
@@ -83,6 +85,12 @@ data class QuilibriumUse(
     val stoppedAtMs: Long = 0,
     /** This phone could use a route once, maybe another one than now. */
     val everRead: Boolean = false,
+    /** From the other phone, see [QuilibriumWord.news]. */
+    val news: String = "",
+    /** This phone told the other one its own. */
+    val saidNews: Boolean = false,
+    /** Since when this chat was set up over nodes. Its servers don't have what was sent then, but this phone does. */
+    val fromStartMs: Long = 0,
 ) {
     private val bothWant get() = said && otherSaid
 
@@ -110,22 +118,26 @@ data class QuilibriumUse(
     fun nextWord(isOwner: Boolean, wants: Boolean, knows: (QuilibriumNode) -> Boolean): QuilibriumWord? {
         if (!wants) return if (said) QuilibriumWord(on = false) else null
         val has = route?.takeIf { isOwner || it.revision == saidHas || it.nodes.all(knows) }?.revision ?: 0L
-        if (said && has == saidHas) return null
+        if (said && has == saidHas && saidNews) return null
         return QuilibriumWord(on = true, has = has, route = route.takeIf { isOwner && has != saidHas })
     }
 
     fun afterSaying(word: QuilibriumWord, nowMs: Long): QuilibriumUse =
-        copy(said = word.on, saidHas = if (word.on) word.has else saidHas, everRead = everRead || saidHas > 0 || word.has > 0).stopped(nowMs)
+        copy(said = word.on, saidNews = saidNews || word.on, saidHas = if (word.on) word.has else saidHas, everRead = everRead || saidHas > 0 || word.has > 0).stopped(nowMs)
 
     fun afterHearing(word: QuilibriumWord, isOwner: Boolean, nowMs: Long): QuilibriumUse {
         val newer = word.route?.takeIf { !isOwner && it.isValid && it.revision > (route?.revision ?: 0L) }
-        return copy(otherSaid = word.on, otherHas = if (isOwner) word.has else 0L, route = newer ?: route).stopped(nowMs)
+        return copy(otherSaid = word.on, otherHas = if (isOwner) word.has else 0L, route = newer ?: route, news = word.news.ifEmpty { news }).stopped(nowMs)
     }
 
     private fun stopped(nowMs: Long) = copy(stoppedAtMs = if (bothWant && saidHas > 0) 0L else if (stoppedAtMs == 0L) nowMs else stoppedAtMs)
 
-    private companion object {
+    companion object {
+        /** For both phones of a chat that begins on nodes, see `QuilibriumSetup.kt`. */
+        fun fromStart(route: QuilibriumRoute, nowMs: Long) =
+            QuilibriumUse(route, said = true, saidHas = route.revision, otherSaid = true, otherHas = route.revision, everRead = true, fromStartMs = nowMs)
+
         /** Nodes keep a message for 7 days. */
-        const val READ_ON_MS = 8L * 86_400_000L
+        private const val READ_ON_MS = 8L * 86_400_000L
     }
 }

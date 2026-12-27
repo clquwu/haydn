@@ -28,6 +28,7 @@ Already covered on two phones: setup, invites, text, reply, reaction, offline se
 - [x] An account that can't be opened any more, without the recovery words: **Start over**
 - [x] GIFs: search, favorites and sending
 - [x] GIFs from the phone
+- [x] GIFs from our own GIF server: search, favorites, and sending one that moves on both phones, live on the two rented servers (27 December 2026)
 - [ ] GIFs from the keyboard (S for media)
 - [x] A JPEG with a name that ends in `.gif` arrives as a photo
 - [x] Open a chat, leave the app and let Android end it, come back: that chat or the inbox, never another chat
@@ -177,7 +178,7 @@ Not in the first version, so none of this holds up the launch.
 - [ ] Real HTTPS behind a proxy, with real phones over mobile data (N)
 - [x] TURN server reached from outside this computer: calls on two emulators through each of the two rented servers, over UDP, and once over TCP while UDP was blocked (27 December 2026)
 - [ ] Attestation on real protected hardware: Nitro, SEV-SNP or TDX (N; only a sample document is tested)
-- [ ] GIF search with a real provider key (N)
+- [x] GIF search and pictures from our own GIF server, on both rented servers. Nobody else can use it through them (27 December 2026)
 
 ## Space hub (`haydn-space-node`)
 - [x] Search among 400,000 messages of one channel: 2 to 29 milliseconds in the index on this computer
@@ -210,6 +211,7 @@ On three private nodes on one Mac, with the real node software.
 - [x] A chat moves to other nodes when its own are no longer known (U)
 - [x] One person turns it off while the other phone is away: what lies on the nodes goes to the servers too, before the nodes forget it
 - [x] With a SOCKS5 proxy, no connection goes around it (U)
+- [x] Somebody loses a phone and restores the account while a contact's servers are all down: the contact hears it from the nodes, and sending pauses
 - [ ] A chat with a phone that has an older version of the app (U for what it is told)
 - [ ] A phone that was away for more than 7 days (U, with a moved clock)
 - [ ] Battery and data of a phone that uses it all day

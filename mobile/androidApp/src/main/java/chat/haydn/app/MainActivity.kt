@@ -4,6 +4,7 @@ package chat.haydn.app
 
 import androidx.compose.foundation.layout.size
 import android.media.ExifInterface
+import chat.haydn.shared.isGifFile
 import chat.haydn.shared.ExifStripper
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
@@ -348,7 +349,7 @@ internal suspend fun HaydnBetaController.sendFileAndCheck(
         return "Sending is paused. Open the chat and check its status."
     }
     // The chat shows both as a GIF.
-    if (mime.equals("image/gif", ignoreCase = true) || name.endsWith(".gif", ignoreCase = true)) gifProblem(bytes)?.let { return it }
+    if (isGifFile(name, mime)) gifProblem(bytes)?.let { return it }
     val error = sendFile(conversationId, name, mime, bytes).exceptionOrNull()
     if (error is UncertainAdmissionException) {
         val result = reconcileUncertainSendEvent(conversationId, error.eventIdHex)

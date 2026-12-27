@@ -68,6 +68,7 @@ data class PendingOutgoingInvite(
     val expiresAtMs: Long = 0L,
     /** Connects two members of a group, so the chat it opens stays hidden. */
     val groupOnly: Boolean = false,
+    val setup: OfferedSetup? = null,
 )
 
 @Serializable
@@ -99,6 +100,7 @@ data class PendingOutgoingHandleRequest(
     val submitted: Boolean = false,
     /** Audit Neon R9-L03: bounded retry backoff timestamp for rate-limited (429) handle submissions. */
     val retryAfterMs: Long = 0L,
+    val setup: OfferedSetup? = null,
 )
 
 @Serializable
@@ -196,6 +198,8 @@ data class PendingGroupRegistration(
     val myBindingJson: String = "",
     /** Audit Codex R11-M03: creation timestamp for safe abandoned never-activated registration cleanup. */
     val createdAtMs: Long = 0L,
+    /** What was uploaded so far is on these nodes, so it has to go on there. */
+    val route: QuilibriumRoute? = null,
 )
 
 @Serializable
@@ -210,6 +214,7 @@ data class VerifiedIntroductionRecord(
     val offerIdHex: String? = null,
     val sdkOfferExpiresSecs: Long = 0L,
     val originOperatorUrl: String = "",
+    val setup: SetupOffer? = null,
 )
 
 @Serializable
@@ -284,6 +289,8 @@ data class PersistedBetaBundle(
     val peerStatementsJson: Map<String, String> = emptyMap(),
     /** By chat over Quilibrium, when both accounts were last found unchanged, see `goesOnWithoutServers`. */
     val accountsCheckedAtMs: Map<String, Long> = emptyMap(),
+    /** By contact, the last change of this account that is left for them on Quilibrium, see `AccountNews.kt`. */
+    val accountNews: Map<String, ToldNews> = emptyMap(),
     val conversationMeta: Map<String, ConversationCryptoMeta> = emptyMap(),
     /** Chats where the other person hasn't got this account's new display name yet. */
     val chatsWithOldName: Set<String> = emptySet(),

@@ -54,7 +54,8 @@ Private chats can go over Quilibrium instead of Haydn's servers, which then only
 - Phones connect straight to nodes, not through Haydn's servers, so that chats need those less. Instead, each chat has its own connections, each with a throwaway identity, and a new inbox every day, and packets have one of six sizes (`packet.rs`, `store.rs`, `sync.rs`). The nodes still see the phone's IP address, see [PRIVACY](PRIVACY.md).
 - Around midnight (UTC) a phone reads two days, once an hour also what ended up to 6 hours ago, and every three days all seven. Each day has a connection of its own, so a node can't tell that two days are the same chat. A chat that nobody woke is read every 10 minutes, after a quiet day every hour. A phone keeps at most 32 connections open, and sends a node at most 120 messages and 2 MB an hour over all chats.
 - Limits of today's nodes: 7 days, 256 MB each, and 120 messages an hour from one sender to one node. What doesn't fit goes over the servers. The numbers are in `docs/QUILIBRIUM-INBOX-TEST.md` in `haydn-nodes`, and the protocol in `docs/private-chat-quil-client-spec.md`.
-- Tests: `cargo test` in `core`, with `HAYDN_QUIL_NODES` for real private nodes, and `mobile-tests/tests/5-quilibrium.test.ts` on two phones.
+- Changes of somebody's devices also go to each contact over the nodes (`AccountNews.kt`), because a restored phone isn't in the old chats. Each pair of contacts has an inbox in each direction. Its secret comes from the account's backup key, and contacts learn it in their chat.
+- Tests: `cargo test` in `core`, with `HAYDN_QUIL_NODES` for real private nodes, and `mobile-tests/tests/5-quilibrium.test.ts` and `9-account-news.test.ts` on two phones.
 
 ## Local Quilibrium Test Network Reference
 - The local Quilibrium test-network launcher scripts remain in `C:\Users\clq\Documents\GitHub\filestoragequil\tools\quil-node\` (run in WSL with `.wslconfig` memory capped to `16GB`).

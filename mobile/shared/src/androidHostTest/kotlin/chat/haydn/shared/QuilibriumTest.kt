@@ -207,4 +207,11 @@ class QuilibriumTest {
         assertEquals(biggest, (HaydnEvent.decode(event(QuilibriumWord(true, 1, biggest)).encode()).kind as EventKind.ChatServers).quilibrium?.route)
         assertFailsWith<IllegalArgumentException> { event(null).copy(kind = EventKind.ChatServers(emptyList(), 3)).encode() }
     }
+
+    @Test
+    fun theSecretForAccountNewsIsKept() {
+        val heard = QuilibriumUse().afterHearing(QuilibriumWord(on = true, news = "ab"), isOwner = true, nowMs = 1)
+        assertEquals("ab", heard.news)
+        assertEquals("ab", heard.afterHearing(QuilibriumWord(on = false), isOwner = true, nowMs = 2).news, "older apps and \"off\" don't say it")
+    }
 }

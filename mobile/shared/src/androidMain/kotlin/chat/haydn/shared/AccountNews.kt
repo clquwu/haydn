@@ -1,0 +1,193 @@
+package chat.haydn.shared
+
+import java.io.IOException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
+
+/*
+ * Haydn's servers know the devices of each account, and phones ask them before they write to somebody. A server that is down,
+ * or that hides that a device was removed, would leave contacts in the dark. So a phone whose account changed also leaves the
+ * signed change for each contact on Quilibrium nodes, in a letterbox that only the two of them know. This also works for a new
+ * phone, which has none of the old chats: the secret comes from a key that the recovery words give back.
+ *
+ * It is only a second way. What the servers say still has to be heard before anything is sent.
+ */
+
+/** Of [revision], since [sinceMs], in the letterbox [box]. Without one there was nothing to tell. */
+@Serializable
+data class ToldNews(val revision: Long, val sinceMs: Long = 0, val box: String = "")
+
+@Serializable
+internal data class AccountNewsLetter(val account: String, val statements: List<String>)
+
+private const val HOUR_MS = 3_600_000L
+/** The servers are still the first ones to ask, and each look takes connections of its own. */
+private const val READ_AGAIN_MS = 6 * HOUR_MS
+private const val READ_AGAIN_WITHOUT_SERVERS_MS = 10 * 60_000L
+/** While no node takes it. */
+private const val SEND_AGAIN_MS = 2 * 60_000L
+/** Nodes forget it after days, so it is sent again for this long. A contact who is away longer hears it from the servers. */
+private const val TELL_FOR_MS = 30 * 24 * HOUR_MS
+/** The contact usually misses only the last one, and otherwise asks the servers. */
+private const val MOST_STATEMENTS = 4
+private const val MOST_LETTER_BYTES = 1024 * 1024
+/** In one round, so that chats don't wait. */
+private const val MOST_AT_ONCE = 4
+private const val WRITE_TO = 4
+private const val READ_FROM = 2
+
+private val newsJson = Json { ignoreUnknownKeys = true }
+private val SECRET = Regex("[0-9a-f]{64}")
+
+internal fun isNewsSecret(secret: String) = SECRET.matches(secret)
+
+/** The same on every phone of this account, and another one for each contact. */
+internal fun newsSecret(directoryKey: ByteArray, contact: String): String =
+    RecoveryBackupCrypto.hkdfSha256(directoryKey, "haydn account news/1".toByteArray(), contact.lowercase().toByteArray(), 32).toHexLower()
+
+internal fun newsBox(secret: String): String = PlatformCrypto.sha256("haydn account news box/1|$secret".toByteArray()).toHexLower()
+
+/** Both phones know about the same nodes, but one may have an older list. So more are written to than are read. */
+internal fun newsNodes(known: List<KnownNode>, secret: String): List<QuilibriumNode> =
+    nodesForChat(known) { PlatformCrypto.sha256("$secret|${it.node.address}".toByteArray()).toHexLower() }
+
+/** What is new after [known], in order and without a gap, or nothing. */
+internal fun newerStatements(statements: List<Pair<Long, String>>, known: Long): List<String> {
+    val newer = statements.filter { it.first > known }.distinctBy { it.first }.sortedBy { it.first }
+    return if (newer.withIndex().all { (index, it) -> it.first == known + 1 + index }) newer.map { it.second } else emptyList()
+}
+
+/** Contacts who haven't heard of [revision]. Whoever this phone has a chat with, and no note about, met it as it is now. */
+internal fun PersistedBetaBundle.contactsToTell(revision: Long): Pair<List<String>, List<String>> {
+    val live = conversationMeta.values.mapTo(HashSet()) { it.peerAccountIdHex }
+    val contacts = appState.conversations.filterNot { it.isGroup }.map { it.peerAccountIdHex }.filter { SECRET.matches(it) && it != appState.meAccountIdHex }.distinct()
+    return contacts.filter { (accountNews[it]?.revision ?: 0L) < revision }.partition { it in accountNews || it !in live }
+}
+
+/** Only touched inside `serializedTx`. */
+internal class NewsMemory {
+    /** By letterbox. */
+    val readAtMs = mutableMapOf<String, Long>()
+    val sentAtMs = mutableMapOf<String, Long>()
+}
+
+/** For the word that turns Quilibrium on in a chat. */
+internal fun AndroidHaydnBetaController.newsSecretFor(contact: String): String {
+    val (directoryKey, archiveKey) = stateStore.readBackupSubkeys(bundle.appState.meAccountIdHex) ?: return ""
+    archiveKey.fill(0)
+    return try { newsSecret(directoryKey, contact) } finally { directoryKey.fill(0) }
+}
+
+/** By letterbox, the secret and the contact who writes there. */
+private fun AndroidHaydnBetaController.newsToRead(): Map<String, Pair<String, String>> {
+    val archived = bundle.appState.conversations.filter { it.isReadOnlyArchive }.mapTo(HashSet()) { it.id }
+    return bundle.conversationMeta.values.filter { it.readsQuilibrium() && isNewsSecret(it.quilibrium.news) && it.groupIdHex !in archived }
+        .associate { newsBox(it.quilibrium.news) to (it.quilibrium.news to it.peerAccountIdHex) }
+}
+
+private fun AndroidHaydnBetaController.newsBeingTold(): Map<String, ToldNews> {
+    val now = PlatformCrypto.nowEpochMillis()
+    return bundle.accountNews.filterValues { it.box.isNotEmpty() && now - it.sinceMs in 0 until TELL_FOR_MS }
+}
+
+/** The letterboxes that the delivery store has to keep. */
+internal fun AndroidHaydnBetaController.newsBoxes(): Set<String> = newsToRead().keys + newsBeingTold().values.map { it.box }
+
+/** Writes a letter for each contact who hasn't heard of the newest change of this account. */
+private fun AndroidHaydnBetaController.writeAccountNews() {
+    val app = bundle.appState
+    val latest = bundle.myLatestStatementJson ?: return
+    // First on a server, or the contact would know more than the servers and wait for them.
+    if (bundle.pendingStatementPublicationJson != null || bundle.pendingOwnAccountStatements.isNotEmpty()) return
+    val info = verifyStatementJsonAndMeta(app.meAccountIdHex, latest, previousJson = null)
+    if (app.meDeviceIdHex !in info.deviceIds) return
+    val (toTell, met) = bundle.contactsToTell(info.revision)
+    if (toTell.isEmpty() && met.isEmpty()) return
+    var news = bundle.accountNews + met.associateWith { ToldNews(info.revision) }
+    val history = bundle.myHistory.takeIf { it.accountIdHex == app.meAccountIdHex && it.statements.lastOrNull() == latest }?.statements
+    val letter = newsJson.encodeToString(AccountNewsLetter(app.meAccountIdHex, (history ?: listOf(latest)).takeLast(MOST_STATEMENTS))).encodeToByteArray()
+    val now = PlatformCrypto.nowEpochMillis()
+    for (contact in toTell) {
+        if (isDeletedContact(contact)) {
+            news = news + (contact to ToldNews(info.revision))
+            continue
+        }
+        val secret = newsSecretFor(contact).ifEmpty { return }
+        val nodes = newsNodes(knownNodes(), secret).take(WRITE_TO)
+        val box = newsBox(secret)
+        // What it still says about earlier changes is in the new letter too.
+        quilibrium.forget(box)
+        quilibrium.setLetterbox(box, secret, isOwner = true, nodes, copies = nodes.size)
+        quilibrium.post(box, letter)
+        news = news + (contact to ToldNews(info.revision, now, box))
+        newsMemory.sentAtMs.remove(box)
+    }
+    commitBundle(bundle.copy(accountNews = news))
+    if (testBuild && toTell.isNotEmpty()) android.util.Log.i("HaydnQuilibrium", "tells ${toTell.size} about the account")
+}
+
+internal suspend fun AndroidHaydnBetaController.syncAccountNews(serversTell: Boolean) {
+    val memory = newsMemory
+    val (read, send) = serializedTx {
+        val app = bundle.appState
+        if (!app.isOnboarded || app.storageInitState != StorageInitState.READY || stateStore.needsReload || !wantsQuilibrium()) return@serializedTx null
+        runCatching { writeAccountNews() }.onFailure { if (testBuild) android.util.Log.w("HaydnQuilibrium", "can't tell contacts now: ${it.message}") }
+        val now = PlatformCrypto.nowEpochMillis()
+        val wait = if (serversTell) READ_AGAIN_MS else READ_AGAIN_WITHOUT_SERVERS_MS
+        val boxes = newsToRead()
+        memory.readAtMs.keys.retainAll(boxes.keys)
+        // Not all of them right after each start of the app.
+        for (box in boxes.keys) memory.readAtMs.getOrPut(box) { if (serversTell) now - (0L until wait).random() else 0L }
+        val read = boxes.filterKeys { now - memory.readAtMs.getValue(it) !in 0 until wait }.entries.take(MOST_AT_ONCE).associate { it.toPair() }
+        for ((box, from) in read) {
+            quilibrium.setLetterbox(box, from.first, isOwner = false, newsNodes(knownNodes(), from.first).take(READ_FROM), copies = 1)
+            memory.readAtMs[box] = now
+        }
+        val send = newsBeingTold().filterValues { now - (memory.sentAtMs[it.box] ?: 0L) !in 0 until HOUR_MS }.entries.take(MOST_AT_ONCE)
+        for ((contact, told) in send) {
+            val secret = newsSecretFor(contact)
+            val nodes = newsNodes(knownNodes(), secret).take(WRITE_TO)
+            quilibrium.setLetterbox(told.box, secret, isOwner = true, nodes, copies = nodes.size)
+            memory.sentAtMs[told.box] = now
+        }
+        (read to send.map { it.value.box }).takeIf { read.isNotEmpty() || send.isNotEmpty() }
+    } ?: return
+    val letters = withContext(Dispatchers.IO) {
+        val unsent = send.filterNot { box -> runCatching { quilibrium.sendLetters(box) }.getOrDefault(false) }
+        serializedTx { for (box in unsent) memory.sentAtMs[box] = PlatformCrypto.nowEpochMillis() - HOUR_MS + SEND_AGAIN_MS }
+        if (testBuild && send.isNotEmpty()) android.util.Log.i("HaydnQuilibrium", "left news in ${send.size - unsent.size} of ${send.size} letterboxes")
+        if (read.isEmpty()) return@withContext emptyMap()
+        val round = try { quilibrium.receive(read.keys) } catch (_: IOException) { QuilibriumRound(unread = read.keys) }
+        val soon = PlatformCrypto.nowEpochMillis() - READ_AGAIN_MS + READ_AGAIN_WITHOUT_SERVERS_MS
+        serializedTx { if (serversTell) for (box in round.unread) memory.readAtMs[box] = soon }
+        read.mapValues { (box, _) -> runCatching { quilibrium.letters(box) }.getOrDefault(emptyList()) }.filterValues { it.isNotEmpty() }
+    }
+    for ((box, all) in letters) serializedTx {
+        val contact = read.getValue(box).second
+        for (letter in all) {
+            try {
+                hearAccountNews(contact, letter.body)
+            } catch (e: IOException) {
+                // It couldn't be saved, so it stays in the box.
+                return@serializedTx
+            } catch (e: Exception) {
+                if (testBuild) android.util.Log.w("HaydnQuilibrium", "news that nobody signed: ${e.message}")
+            }
+            runCatching { quilibrium.took(box, letter.number) }
+        }
+    }
+}
+
+private suspend fun AndroidHaydnBetaController.hearAccountNews(contact: String, letter: ByteArray) {
+    require(letter.size <= MOST_LETTER_BYTES) { "too long" }
+    val news = newsJson.decodeFromString<AccountNewsLetter>(letter.decodeToString())
+    require(news.account == contact && news.statements.size <= 2 * MOST_STATEMENTS) { "about somebody else" }
+    val known = bundle.peerStatementsJson[contact] ?: return
+    val revision = verifyStatementJsonAndMeta(contact, known, previousJson = null).revision
+    val newer = newerStatements(news.statements.map { verifyStatementJsonAndMeta(contact, it, previousJson = null).revision to it }, revision)
+    if (newer.isEmpty()) return
+    noteStatements(contact, newer)
+    if (testBuild) android.util.Log.i("HaydnQuilibrium", "heard about an account")
+}

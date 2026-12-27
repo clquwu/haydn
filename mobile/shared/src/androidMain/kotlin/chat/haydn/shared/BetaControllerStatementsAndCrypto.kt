@@ -224,6 +224,10 @@ private suspend fun AndroidHaydnBetaController.fetchPeerStatements(peerAccount: 
 internal suspend fun AndroidHaydnBetaController.refreshPeerStatementsStrict(peerAccount: String) =
     refreshPeerStatementsStrict(peerAccount, fetchPeerStatements(peerAccount))
 
+/** The same with statements that came another way. They need the same signatures. */
+internal suspend fun AndroidHaydnBetaController.noteStatements(peerAccount: String, newer: List<String>) =
+    refreshPeerStatementsStrict(peerAccount, PeerStatements(bundle.peerStatementsJson[peerAccount], Result.success(newer), isDeleted = false))
+
 private suspend fun AndroidHaydnBetaController.refreshPeerStatementsStrict(peerAccount: String, fetched: PeerStatements) {
     val cachedJson = fetched.cachedJson
     // Nothing else changes them in between.

@@ -56,7 +56,8 @@ Servers keep encrypted backups of all this for about 8 days, and of message back
 - Each message goes to two nodes. Once Haydn runs some of its own, one copy is on one of ours, and the other on somebody else's. **We could then put together** the times and IP addresses that our nodes see with what our servers know about accounts. As long as we run all of Haydn's own servers we could do that without Quilibrium too. Once somebody independent runs one of them, a node of ours is the weaker spot.
 - Nodes delete messages after 7 days. The sender's phone sends one again every two days until the other phone has it. After you turn this off, your phone still looks there for up to 8 days, for messages that were already on their way.
 - **Haydn's servers still have a part in it.** They hear that something was sent, so they can wake the other phone, and still know who has a chat with whom. They also carry files and calls, and messages that no node takes.
-- Only the servers can say that somebody removed a device. If none of them answers, a chat over Quilibrium goes on for up to 24 hours after the last check. So a removal can take that long to have an effect on such a chat.
+- **When your devices change,** your phone also leaves that in an inbox for each contact, on up to four nodes. It is signed and encrypted, and stays for up to 30 days. Your contacts' phones look there every 6 hours, or every 10 minutes while no server answers. So they also hear of a lost phone without our servers. These inboxes change every day, like the others.
+- Otherwise only the servers can say that somebody removed a device. If none of them answers, a chat over Quilibrium goes on for up to 24 hours after the last check. So a removal can take that long to have an effect on such a chat.
 
 ## Computers of the future
 
@@ -91,7 +92,7 @@ In the app: **You**, then **Delete account**. The app asks every server it knows
 
 ## Searching for GIFs
 
-Your search words go through our server to GifCities, a service of the Internet Archive. It sees our server, not you. The server holds the words in memory for a few minutes. It keeps GIFs and results on its disk until it needs the space, without noting who searched. Whoever runs a server can choose another GIF service, which then gets the search words.
+Your search words go through the server you use to a GIF server that we run. It never hears who searched. What it doesn't know yet, it asks KLIPY, a company with a GIF collection, which then sees the words and our server's address, but not yours. The GIF server keeps words and results for some days, so that the next search for them doesn't go to KLIPY. Your own server holds them in memory for a few minutes. If the GIF server doesn't answer, the words go to GifCities instead, a service of the Internet Archive. Whoever runs a server can choose another GIF service.
 
 ## Notifications
 

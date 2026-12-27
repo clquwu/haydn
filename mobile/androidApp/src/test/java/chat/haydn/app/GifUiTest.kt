@@ -78,6 +78,8 @@ class GifUiTest {
             message,
             message.copy(eventIdHex = "n", fromMe = false, fileName = "wave.GiF", fileMimeType = null),
             message.copy(eventIdHex = "p", fileName = "wave.gif.png", fileMimeType = "image/png"),
+            message.copy(eventIdHex = "q", fileName = "wave.gif.webp", fileMimeType = "image/webp"),
+            message.copy(eventIdHex = "r", fileName = "wave.webp", fileMimeType = "image/webp"),
             message.copy(eventIdHex = "hidden", hiddenLocally = true),
         ))
         for (group in listOf(false, true)) {
@@ -85,8 +87,8 @@ class GifUiTest {
                 activeConversationId = conversation.id, conversations = listOf(conversation.copy(isGroup = group)),
             )
             val messages = HaydnFixtureMapper.toFixture(state).threadMessages
-            assertEquals(listOf(true, true, false), messages.map { it.file?.isGif })
-            assertEquals(listOf(false, false, true), messages.map { it.file?.isPhoto })
+            assertEquals(listOf(true, true, false, true, false), messages.map { it.file?.isGif })
+            assertEquals(listOf(false, false, true, false, true), messages.map { it.file?.isPhoto })
         }
     }
 

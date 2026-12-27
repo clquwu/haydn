@@ -1,5 +1,5 @@
 use crate::packet::{pack, ItemId};
-use crate::store::{Chat, Delivery, Item, Line, NodeName, DAY, MINUTE, PUT};
+use crate::store::{Chat, Delivery, Item, Line, NodeName, DAY, MINUTE, PUT, SEND_AGAIN};
 use crate::{Error, Result};
 use coppice::Id;
 use haydn_quil_client::identity::FalconPeerIdentity;
@@ -72,7 +72,7 @@ impl Work {
 impl Delivery {
     /// Reads for these chats, or for all. Sends nothing, because a device may have been removed since it was written.
     pub async fn receive(self: &Arc<Self>, only: Option<&[String]>) -> Result<Synced> {
-        let work = self.work(only)?;
+        let work = self.work(only, true)?;
         let mut synced = Synced::default();
         {
             let _alone = self.reading.lock().await;
@@ -95,14 +95,16 @@ impl Delivery {
     /// Sends for one chat. The caller has checked who can read it.
     pub async fn send(self: &Arc<Self>, group: &str) -> Result<Synced> {
         let mut synced = Synced::default();
-        self.write(&self.work(Some(&[group.to_string()]))?, &mut synced).await?;
+        self.write(&self.work(Some(&[group.to_string()]), false)?, &mut synced).await?;
         Ok(self.with_away(synced))
     }
 
-    fn work(&self, only: Option<&[String]>) -> Result<Vec<Arc<Work>>> {
+    fn work(&self, only: Option<&[String]>, reading: bool) -> Result<Vec<Arc<Work>>> {
         let mut work = Vec::new();
         for chat in self.chats()? {
-            if !chat.secret.is_empty() && only.is_none_or(|only| only.contains(&chat.group)) {
+            // Nobody else writes into a letterbox that goes one way.
+            let read = !chat.one_way || !chat.owner || !reading;
+            if read && !chat.secret.is_empty() && only.is_none_or(|only| only.contains(&chat.group)) {
                 work.push(Arc::new(Work { group: chat.id()?, chat }));
             }
         }
@@ -128,7 +130,7 @@ impl Delivery {
             let left = self.inner().left_nodes(work.group, self.now())?;
             let left = left.into_iter().filter(|node| self.is_due(work.group, node)).map(|node| (node, false)).collect::<Vec<_>>();
             for (node, current) in work.chat.nodes.iter().map(|node| (node.clone(), true)).chain(left) {
-                let is_time = self.inner().is_time_for_everything(work.group, &node.key(), self.now())?;
+                let is_time = !work.chat.one_way && self.inner().is_time_for_everything(work.group, &node.key(), self.now())?;
                 looks.push((index, work, node, current, is_time));
             }
         }
@@ -192,6 +194,8 @@ impl Delivery {
         // Each day has its own inbox. The phone may have slept over midnight since the last look.
         let since = if everything { from } else { before.map_or(from, |(_, at)| at) };
         let behind = if whole_day { HOURS_BEHIND } else { AROUND_MIDNIGHT };
+        // There, everything comes again.
+        let since = if work.chat.one_way { since.max(began.saturating_sub(SEND_AGAIN)) } else { since };
         let first = since.min(began.saturating_sub(behind)).max(began.saturating_sub(EVERYTHING + DAY)) / DAY;
         // Also days that are still to come, because it can be this phone's clock that is wrong.
         let last = (began + if everything { EVERYTHING } else { AROUND_MIDNIGHT }) / DAY;
@@ -201,7 +205,7 @@ impl Delivery {
             for message in page {
                 // Anybody can put something into an inbox that they know. Only the other phone moves the place.
                 let Some(packet) = lane.open(&message.message) else { continue };
-                if let Err(why) = self.inner().take_in(work.group, packet, self.now()) {
+                if let Err(why) = self.inner().take_in(&work.chat, packet, self.now()) {
                     found.2.get_or_insert(why);
                     return false;
                 }
@@ -320,7 +324,7 @@ impl Delivery {
                     message: lane.seal(&packet),
                     ..Default::default()
                 };
-                if !self.is_away(node) && !self.inner().may_send(&node.key(), message.message.len(), self.now())? {
+                if !self.is_away(node) && !self.inner().may_send(&node.key(), work.chat.letters, message.message.len(), self.now())? {
                     break;
                 }
                 match self.ask(&work.line(node, day), |open| { let message = message.clone(); async move { open.put(message).await } }).await {

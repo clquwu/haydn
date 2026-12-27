@@ -15,6 +15,8 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 /// The kinds of requests that an endpoint makes, see `handle_delivery_rpc` in the SDK.
 const REGISTER: u8 = 0;
 pub(crate) const PUT: u8 = 1;
+/// Not one of the SDK's: a letter, see [`Chat::letters`].
+const LETTER: u8 = 200;
 const FETCH: u8 = 2;
 const FETCH_BATCH: u8 = 4;
 const HEAD: u8 = 9;
@@ -39,6 +41,8 @@ const EVERYTHING_AGAIN: u64 = 3 * DAY;
 const FORGET_RECORDS: u64 = 90 * DAY;
 /// Of one chat, in bytes. More than a whole record needs.
 const MOST_PIECES: u64 = 32 * 1024 * 1024;
+/// Letters that nobody has taken yet, of one letterbox.
+const MOST_LETTERS: u64 = 64;
 /// Of one record. That many don't fit into [`MOST_PIECES`] when they are as large as [`pack`](crate::packet::pack) makes them.
 const MOST_PARTS: u16 = 1024;
 
@@ -71,6 +75,14 @@ pub struct Chat {
     pub nodes: Vec<NodeName>,
     /// How many nodes should have each message.
     pub copies: usize,
+    /// No chat but a letterbox: inboxes for what two phones tell each other outside of their chat, in any form. `group` is then
+    /// just a name for it, and `config` is empty.
+    #[serde(default)]
+    pub letters: bool,
+    /// Only the owner writes there, and nobody confirms anything. So it is sent again until the letterbox is forgotten, also
+    /// when somebody else who knows the secret claims to have got it.
+    #[serde(default)]
+    pub one_way: bool,
 }
 
 impl Chat {
@@ -174,6 +186,7 @@ impl Delivery {
              CREATE TABLE IF NOT EXISTS read_everything(grp BLOB NOT NULL, node TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY(grp, node));
              CREATE TABLE IF NOT EXISTS sent(node TEXT NOT NULL, at INTEGER NOT NULL, bytes INTEGER NOT NULL);
              CREATE INDEX IF NOT EXISTS sent_to ON sent(node, at);
+             CREATE TABLE IF NOT EXISTS letters(sequence INTEGER PRIMARY KEY AUTOINCREMENT, grp BLOB NOT NULL, item BLOB NOT NULL, body BLOB NOT NULL, UNIQUE(grp, item));
              CREATE TABLE IF NOT EXISTS news(grp BLOB PRIMARY KEY, count INTEGER NOT NULL);",
         )?;
         // The first test versions wrote them there.
@@ -212,9 +225,11 @@ impl Delivery {
         if chat.nodes.is_empty() || chat.copies == 0 {
             return Err(Error::Other("a chat needs a node"));
         }
-        let config = hex::decode(&chat.config).map_err(|_| Error::Other("not hex"))?;
-        let config = DeliveryConfig::from_service_bytes(&config)?;
-        if config.group != group {
+        let config = if chat.letters { None } else {
+            let config = hex::decode(&chat.config).map_err(|_| Error::Other("not hex"))?;
+            Some(DeliveryConfig::from_service_bytes(&config)?)
+        };
+        if config.as_ref().is_some_and(|config| config.group != group) {
             return Err(Error::Other("the settings of another chat"));
         }
         let mut inner = self.inner();
@@ -222,7 +237,12 @@ impl Delivery {
         if known.as_ref() == Some(chat) {
             return Ok(());
         }
-        inner.replica.configure(&config)?;
+        if known.as_ref().is_some_and(|known| known.letters != chat.letters) {
+            return Err(Error::Other("a chat is no letterbox"));
+        }
+        if let Some(config) = config {
+            inner.replica.configure(&config)?;
+        }
         let body = serde_json::to_string(&Chat { secret: String::new(), ..chat.clone() }).map_err(|_| Error::Other("can't be written"))?;
         let waiting = inner.outgoing(group)?;
         let before = known.map_or(Vec::new(), |known| known.nodes);
@@ -255,7 +275,7 @@ impl Delivery {
         // First, so that a chat whose records can't be deleted now is still known and gets another try.
         inner.replica.collect(group, &[], 0)?;
         let work = inner.db.transaction()?;
-        for table in ["chats", "outgoing", "pieces", "got", "places", "left_nodes", "read_everything", "news"] {
+        for table in ["chats", "outgoing", "pieces", "got", "places", "left_nodes", "read_everything", "news", "letters"] {
             work.execute(&format!("DELETE FROM {table} WHERE grp = ?1"), [group])?;
         }
         work.commit()?;
@@ -310,6 +330,37 @@ impl Delivery {
                 Err(_) => Ok(Reply::AskServer),
             },
         }
+    }
+
+    /// Puts a letter into a letterbox. The next [`Self::send`] brings it to the nodes. The same one again changes nothing.
+    pub fn post(&self, group: &str, letter: &[u8]) -> Result<()> {
+        let group = id(group)?;
+        let mut inner = self.inner();
+        if !inner.chats()?.iter().any(|chat| chat.letters && chat.id().is_ok_and(|id| id == group)) {
+            return Err(Error::Other("not a letterbox"));
+        }
+        inner.queue(group, LETTER, letter)
+    }
+
+    /// What came in, oldest first, each with its number. No later one has the same or a lower number. It stays until [`Self::took`].
+    pub fn letters(&self, group: &str) -> Result<Vec<(u64, Vec<u8>)>> {
+        let inner = self.inner();
+        let mut find = inner.db.prepare_cached("SELECT sequence, body FROM letters WHERE grp = ?1 ORDER BY sequence")?;
+        let rows = find.query_map([id(group)?], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// All up to this number.
+    pub fn took(&self, group: &str, number: u64) -> Result<()> {
+        self.inner().db.execute("DELETE FROM letters WHERE grp = ?1 AND sequence <= ?2", params![id(group)?, number])?;
+        Ok(())
+    }
+
+    /// The request that tells a Haydn server who can write in this chat now. One that was set up over nodes never told it.
+    pub fn registration(&self, group: &str) -> Result<Option<Vec<u8>>> {
+        use coppice::ReplicaStore as _;
+        let registration = self.inner().replica.storage().registration(id(group)?)?;
+        Ok(registration.map(|registration| make_request(REGISTER, &registration.to_bytes())))
     }
 
     /// Requests that bring a Haydn server what no node took, oldest first. Tell [`Self::handed_over`] when it has them.
@@ -461,8 +512,8 @@ impl Inner {
     }
 
     /// Counts a message for a node, or says no. A node takes only so many from one sender, and because each chat has a
-    /// sender of its own here, this phone has to keep to that itself.
-    pub fn may_send(&self, node: &str, bytes: usize, now: u64) -> Result<bool> {
+    /// sender of its own here, this phone has to keep to that itself. Letters leave half of it to the chats.
+    pub fn may_send(&self, node: &str, letters: bool, bytes: usize, now: u64) -> Result<bool> {
         self.db.prepare_cached("DELETE FROM sent WHERE at <= ?1")?.execute([now.saturating_sub(60 * MINUTE)])?;
         // The clock was set back, and nobody knows how long ago that really was.
         self.db.prepare_cached("UPDATE sent SET at = ?1 WHERE at > ?1")?.execute([now])?;
@@ -471,7 +522,8 @@ impl Inner {
             .db
             .prepare_cached("SELECT count(*), coalesce(sum(bytes), 0) FROM sent WHERE node = ?1")?
             .query_row([node], |row| Ok((row.get(0)?, row.get(1)?)))?;
-        if count >= MOST_AN_HOUR || sum + bytes as u64 > MOST_BYTES_AN_HOUR {
+        let part = if letters { 2 } else { 1 };
+        if count >= MOST_AN_HOUR / part || sum + bytes as u64 > MOST_BYTES_AN_HOUR / part {
             return Ok(false);
         }
         self.db.prepare_cached("INSERT INTO sent(node, at, bytes) VALUES(?1, ?2, ?3)")?.execute(params![node, now, bytes])?;
@@ -512,9 +564,10 @@ impl Inner {
         Ok(self.db.query_row("SELECT count FROM news WHERE grp = ?1", [group], |row| row.get(0)).optional()?)
     }
 
-    pub fn take_in(&mut self, group: Id, packet: Packet, now: u64) -> Result<()> {
+    pub fn take_in(&mut self, chat: &Chat, packet: Packet, now: u64) -> Result<()> {
+        let group = chat.id()?;
         self.tick(now)?;
-        for item in packet.got {
+        for item in packet.got.into_iter().filter(|_| !chat.one_way) {
             self.db.execute("DELETE FROM outgoing WHERE grp = ?1 AND item = ?2", params![group, item])?;
         }
         // Added up once: a packet can have thousands of small parts, and there can be as many of them here.
@@ -527,14 +580,14 @@ impl Inner {
             if let Some(told) = had {
                 // The other phone sends it again, so it never heard that this one has it. Right after the first time, it
                 // is only the copy from another node.
-                if told != 0 && told + DAY < now {
+                if !chat.one_way && told != 0 && told + DAY < now {
                     self.db.execute("UPDATE got SET told = 0, at = ?3 WHERE grp = ?1 AND item = ?2", params![group, part.item, now])?;
                 }
                 continue;
             }
             let (item, kind) = (part.item, part.kind);
             let Some(body) = self.complete(group, part, now, &mut stored)? else { continue };
-            let added = item_id(kind, &body) == item && self.add(group, kind, &body)?;
+            let added = item_id(kind, &body) == item && self.add(group, chat.letters, kind, &body)?;
             if self.db.execute("DELETE FROM pieces WHERE grp = ?1 AND item = ?2", params![group, item])? > 0 {
                 stored = None;
             }
@@ -542,7 +595,8 @@ impl Inner {
             if !added {
                 continue;
             }
-            self.db.execute("INSERT OR IGNORE INTO got(grp, item, at) VALUES(?1, ?2, ?3)", params![group, item, now])?;
+            let told = if chat.one_way { now } else { 0 };
+            self.db.execute("INSERT OR IGNORE INTO got(grp, item, at, told) VALUES(?1, ?2, ?3, ?4)", params![group, item, now, told])?;
         }
         Ok(())
     }
@@ -596,10 +650,10 @@ impl Inner {
     }
 
     /// False for a record that makes no sense. The endpoint checks who wrote it.
-    fn add(&mut self, group: Id, kind: u8, body: &[u8]) -> Result<bool> {
+    fn add(&mut self, group: Id, letters: bool, kind: u8, body: &[u8]) -> Result<bool> {
         // Before it is there, so that nothing can come in without it.
         self.db.execute("INSERT INTO news(grp, count) VALUES(?1, 1) ON CONFLICT(grp) DO UPDATE SET count = count + 1", [group])?;
-        let added = self.ingest(group, kind, body);
+        let added = if letters { self.keep_letter(group, kind, body) } else { self.ingest(group, kind, body) };
         if !matches!(added, Ok(Some(true))) {
             self.db.execute("UPDATE news SET count = count - 1 WHERE grp = ?1", [group])?;
             self.db.execute("DELETE FROM news WHERE grp = ?1 AND count = 0", [group])?;
@@ -608,6 +662,15 @@ impl Inner {
     }
 
     /// Whether it is new, or `None` for a record that makes no sense.
+    fn keep_letter(&mut self, group: Id, kind: u8, body: &[u8]) -> Result<Option<bool>> {
+        let waiting: u64 = self.db.query_row("SELECT count(*) FROM letters WHERE grp = ?1", [group], |row| row.get(0))?;
+        if kind != LETTER || waiting >= MOST_LETTERS {
+            return Ok(None);
+        }
+        self.db.execute("INSERT OR IGNORE INTO letters(grp, item, body) VALUES(?1, ?2, ?3)", params![group, item_id(kind, body), body])?;
+        Ok(Some(true))
+    }
+
     fn ingest(&mut self, group: Id, kind: u8, body: &[u8]) -> Result<Option<bool>> {
         let added = match kind {
             PUT => match Outbound::from_bytes(body).and_then(|record| Publication::from_outbound(&record)) {
@@ -637,7 +700,7 @@ impl Inner {
         self.db.execute("DELETE FROM read_everything WHERE (grp, node) IN (SELECT grp, address || ' ' || id FROM left_nodes WHERE since <= ?1)", left)?;
         self.db.execute("DELETE FROM left_nodes WHERE since <= ?1", left)?;
         self.tick(now)?;
-        for chat in self.chats()? {
+        for chat in self.chats()?.into_iter().filter(|chat| !chat.letters) {
             self.replica.collect(chat.id()?, &[], FORGET_RECORDS / 1000)?;
         }
         Ok(())
@@ -785,8 +848,10 @@ mod tests {
     fn rubbish_from_the_other_phone_does_not_pile_up() {
         let folder = tempfile::tempdir().unwrap();
         let delivery = Delivery::open(folder.path(), &HashMap::new()).unwrap();
-        let group = [1; 32];
-        let take_in = |part: Part| delivery.inner().take_in(group, Packet { got: vec![], parts: vec![part] }, 1_000).unwrap();
+        let chat = Chat {
+            group: "01".repeat(32), config: String::new(), secret: "02".repeat(32), owner: true, nodes: vec![], copies: 2, letters: false, one_way: false,
+        };
+        let take_in = |part: Part| delivery.inner().take_in(&chat, Packet { got: vec![], parts: vec![part] }, 1_000).unwrap();
         for n in 0..50u8 {
             // One with the wrong name, and one with the right name that is no record.
             take_in(Part { item: [n; 16], index: 0, total: 1, kind: PUT, bytes: vec![n] });
@@ -816,7 +881,7 @@ mod tests {
         delivery.inner().db.execute("DELETE FROM pieces", []).unwrap();
         let many = || (100..112).flat_map(|item| (0..900).map(move |index| part(item, index, MOST_PARTS))).collect::<Vec<_>>();
         for _ in 0..3 {
-            delivery.inner().take_in(group, Packet { got: vec![], parts: many() }, 1_000).unwrap();
+            delivery.inner().take_in(&chat, Packet { got: vec![], parts: many() }, 1_000).unwrap();
             let bytes: u64 = delivery.inner().db.query_row("SELECT sum(length(body) + 4096) FROM pieces", [], |row| row.get(0)).unwrap();
             assert!((MOST_PIECES / 2..=MOST_PIECES).contains(&bytes), "{bytes}");
         }
@@ -826,7 +891,7 @@ mod tests {
     fn secrets_from_the_first_test_versions_are_taken_out_of_the_file() {
         let folder = tempfile::tempdir().unwrap();
         let (group, secret) = ("01".repeat(32), "02".repeat(32));
-        let chat = Chat { group: group.clone(), config: String::new(), secret: secret.clone(), owner: true, nodes: vec![], copies: 2 };
+        let chat = Chat { group: group.clone(), config: String::new(), secret: secret.clone(), owner: true, nodes: vec![], copies: 2, letters: false, one_way: false };
         let delivery = Delivery::open(folder.path(), &HashMap::new()).unwrap();
         let old = serde_json::to_string(&chat).unwrap();
         delivery.inner().db.execute("INSERT INTO chats(grp, body) VALUES(?1, ?2)", params![[1u8; 32], old]).unwrap();

@@ -37,6 +37,8 @@ data class GifSearchItem(
     val width: Int = 160,
     val height: Int = 160,
     val mime: String = "image/gif",
+    /** A tiny JPEG in Base64, to show until the preview is there. */
+    val blur: String = "",
 )
 
 /** The server refuses a longer search. In UTF-8, where a Chinese character has three. */
@@ -156,6 +158,8 @@ data class PendingHandleRequest(
     @SerialName("client_request_id") val clientRequestId: String = "",
     @SerialName("created_at_ms") val createdAtMs: Long,
     val originOperatorUrl: String = "",
+    /** From what only this phone can read, and never from the server. */
+    val setup: SetupOffer? = null,
 )
 
 /**

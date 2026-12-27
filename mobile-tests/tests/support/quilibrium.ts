@@ -14,7 +14,7 @@ export const forgetLog = (phone: Phone) => {
 
 /** `address id operator` in each line. */
 export function writeNodes(phone: Phone, known: string[]) {
-  adb(phone, 'shell', `run-as ${APP} sh -c 'echo "${known.join('\\n')}" > files/quilibrium-nodes'`);
+  adb(phone, 'shell', `run-as ${APP} sh -c 'mkdir -p files; echo "${known.join('\\n')}" > files/quilibrium-nodes'`);
 }
 
 export async function turn(phone: Phone, on: boolean) {

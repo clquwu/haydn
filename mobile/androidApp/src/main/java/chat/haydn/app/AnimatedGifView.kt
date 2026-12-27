@@ -7,8 +7,10 @@ import android.graphics.drawable.BitmapDrawable
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.util.Base64
 import android.view.View
 import android.widget.ImageView
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -18,6 +20,9 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onVisibilityChanged
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -51,8 +56,15 @@ internal fun imageTypeOf(bytes: ByteArray): String? {
 /** A chat doesn't show a GIF with more, not even as a still picture. */
 private const val MAX_GIF_PIXELS = 16_000_000L
 
+/** What a GIF can be: a real one, or an animated WebP, which is much smaller. */
+private val GIF_TYPES = setOf("image/gif", "image/webp")
+
+/** The sheet only shows a still JPEG of some. */
+private val GIF_TILE_TYPES = GIF_TYPES + "image/jpeg"
+
 /** Why a chat couldn't show this GIF, or null if it can. */
 internal fun gifProblem(bytes: ByteArray): String? {
+    if (imageTypeOf(bytes) == "image/webp") return if (pixelsOf(bytes) in 1..MAX_GIF_PIXELS) null else "That GIF is too large. Choose a smaller one."
     if (bytes.size < 10 || !hasGifHeader(bytes)) return "That file isn’t a GIF. Choose another GIF."
     fun side(at: Int) = (bytes[at].toLong() and 0xff) or ((bytes[at + 1].toLong() and 0xff) shl 8)
     return if (side(6) * side(8) > MAX_GIF_PIXELS) "That GIF is too large. Choose a smaller one." else null
@@ -166,6 +178,8 @@ internal fun GifTile(
     modifier: Modifier,
     onPick: (() -> Unit)? = null,
     photo: Boolean = false,
+    /** A tiny JPEG to show until then. */
+    blur: String = "",
     /** True after a failure, when a kept copy may be broken. */
     load: suspend (again: Boolean) -> ByteArray,
 ) = key(cache, id) {
@@ -181,7 +195,7 @@ internal fun GifTile(
             val data = cached ?: load(attempt > 0)
             pending = GifSource(data)
             ensureActive()
-            require(photo || hasGifHeader(data))
+            require(photo || imageTypeOf(data) in GIF_TILE_TYPES)
             if (cached == null) cache.put(id, data.copyOf())
             source = pending
             awaitCancellation()
@@ -200,6 +214,8 @@ internal fun GifTile(
     } else said
     Box(modifier.background(MaterialTheme.colorScheme.surfaceContainerHigh).then(pick), contentAlignment = Alignment.Center) {
         val frame = source
+        val early = remember(blur) { blurredPicture(blur) }
+        if (early != null && !ready && !failed) Image(early, null, Modifier.matchParentSize(), contentScale = ContentScale.Crop)
         when {
             failed -> TextButton(
                 onClick = {
@@ -210,17 +226,24 @@ internal fun GifTile(
                 },
                 modifier = Modifier.heightIn(min = 48.dp),
             ) { Text(if (photo) "Retry photo" else "Retry GIF") }
-            frame == null -> GifLoading(photo)
+            frame == null -> if (early == null) GifLoading(photo)
             else -> AnimatedGifBytesView(
                 frame.bytes, Modifier.matchParentSize(),
                 onClaim = { frame.claimed = true },
                 onReady = { ready = true },
                 onFailure = { failed = true },
                 photo = photo,
+                showsLoading = early == null,
             )
         }
     }
 }
+
+private fun blurredPicture(base64: String): ImageBitmap? = if (base64.isEmpty()) null else runCatching {
+    val jpeg = Base64.decode(base64, Base64.DEFAULT)
+    require(pixelsOf(jpeg) in 1..10_000)
+    BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size)?.asImageBitmap()
+}.getOrNull()
 
 @Composable
 internal fun GifLoading(photo: Boolean = false) {
@@ -237,12 +260,13 @@ internal fun AnimatedGifBytesView(
     onReady: () -> Unit = {},
     onFailure: () -> Unit = {},
     photo: Boolean = false,
+    showsLoading: Boolean = true,
 ) = key(bytes) {
     val scope = rememberCoroutineScope()
     var loading by remember { mutableStateOf(true) }
     var job by remember { mutableStateOf<Job?>(null) }
     Box(modifier, contentAlignment = Alignment.Center) {
-        if (loading) GifLoading(photo)
+        if (loading && showsLoading) GifLoading(photo)
         AndroidView(
             modifier = Modifier.matchParentSize(),
             factory = { context ->
@@ -269,7 +293,7 @@ internal fun AnimatedGifBytesView(
                                 else ByteBuffer.allocateDirect(bytes.size).also { it.put(bytes); it.flip(); direct = it }
                             val source = ImageDecoder.createSource(data)
                             ImageDecoder.decodeDrawable(source) { decoder, info, _ ->
-                                require(if (photo) isInlinePhotoType(info.mimeType) else info.mimeType == "image/gif")
+                                require(if (photo) isInlinePhotoType(info.mimeType) else info.mimeType in GIF_TILE_TYPES)
                                 val size = info.size
                                 require(size.width.toLong() * size.height <= MAX_ANIMATED_PIXELS)
                                 val longest = maxOf(size.width, size.height)

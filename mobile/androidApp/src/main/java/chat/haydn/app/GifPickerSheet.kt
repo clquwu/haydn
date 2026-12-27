@@ -29,6 +29,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.SecureFlagPolicy
 import androidx.lifecycle.viewModelScope
+import chat.haydn.shared.ANIMATED_WEBP
 import chat.haydn.shared.GifSearchItem
 import chat.haydn.shared.GifSearchResponse
 import chat.haydn.shared.HaydnBetaController
@@ -143,7 +144,9 @@ internal fun GifPickerSheet(
                 val problem = try {
                     val bytes = cache.copy(item.mediaUrl) ?: controller.downloadRelayGif(item.mediaUrl, again).getOrThrow()
                     try {
-                        controller.sendFileAndCheck(drafts, conversationId, "${item.id}.gif", "image/gif", bytes)
+                        val webp = imageTypeOf(bytes) == "image/webp"
+                        val (name, mime) = if (webp) item.id + ANIMATED_WEBP to "image/webp" else "${item.id}.gif" to "image/gif"
+                        controller.sendFileAndCheck(drafts, conversationId, name, mime, bytes)
                     } finally {
                         bytes.fill(0)
                     }
@@ -298,6 +301,7 @@ internal fun GifPickerSheet(
                             cache, item.previewUrl, item.title.ifBlank { "GIF" }, Modifier.matchParentSize(),
                             // While a search runs, these are still the results of the one before.
                             onPick = if (sending || loading) null else { { send(item) } },
+                            blur = item.blur,
                         ) { again -> controller.downloadRelayGif(item.previewUrl, again).getOrThrow() }
 
                         val favorite = item.isFavorite(favoriteGifs)

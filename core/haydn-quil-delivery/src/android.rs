@@ -48,6 +48,16 @@ fn text(env: &mut JNIEnv, from: &JString) -> Result<String> {
     Ok(env.get_string(from)?.into())
 }
 
+fn byte_arrays(env: &mut JNIEnv, all: &[Vec<u8>]) -> Result<jobjectArray> {
+    let list = env.new_object_array(all.len() as i32, "[B", JObject::null())?;
+    for (index, bytes) in all.iter().enumerate() {
+        let bytes = env.byte_array_from_slice(bytes)?;
+        env.set_object_array_element(&list, index as i32, &bytes)?;
+        env.delete_local_ref(bytes)?;
+    }
+    Ok(list.into_raw())
+}
+
 #[no_mangle]
 extern "system" fn Java_chat_haydn_shared_QuilibriumNative_open(mut env: JNIEnv, _: JClass, folder: JString, secrets: JString) -> jlong {
     run(&mut env, 0, |env| {
@@ -159,13 +169,7 @@ unsafe extern "system" fn Java_chat_haydn_shared_QuilibriumNative_forServer(
     let delivery = unsafe { delivery(handle) };
     run(&mut env, std::ptr::null_mut(), |env| {
         let requests = delivery.for_server(&text(env, &group)?, all != 0)?;
-        let list = env.new_object_array(requests.len() as i32, "[B", JObject::null())?;
-        for (index, request) in requests.iter().enumerate() {
-            let request = env.byte_array_from_slice(request)?;
-            env.set_object_array_element(&list, index as i32, &request)?;
-            env.delete_local_ref(request)?;
-        }
-        Ok(list.into_raw())
+        byte_arrays(env, &requests)
     })
 }
 
@@ -237,6 +241,50 @@ unsafe extern "system" fn Java_chat_haydn_shared_QuilibriumNative_chats(mut env:
         let groups: Vec<String> = delivery.chats()?.into_iter().map(|chat| chat.group).collect();
         let answer = serde_json::to_string(&groups).map_err(|_| Error::Other("can't be written"))?;
         Ok(env.new_string(answer)?.into_raw())
+    })
+}
+
+/// # Safety
+/// See [`delivery`].
+#[no_mangle]
+unsafe extern "system" fn Java_chat_haydn_shared_QuilibriumNative_post(mut env: JNIEnv, _: JClass, handle: jlong, group: JString, letter: JByteArray) {
+    let delivery = unsafe { delivery(handle) };
+    run(&mut env, (), |env| delivery.post(&text(env, &group)?, &env.convert_byte_array(&letter)?))
+}
+
+/// # Safety
+/// See [`delivery`].
+#[no_mangle]
+unsafe extern "system" fn Java_chat_haydn_shared_QuilibriumNative_letters(mut env: JNIEnv, _: JClass, handle: jlong, group: JString) -> jobjectArray {
+    let delivery = unsafe { delivery(handle) };
+    run(&mut env, std::ptr::null_mut(), |env| {
+        // The number first, in 8 bytes.
+        let letters: Vec<Vec<u8>> = delivery.letters(&text(env, &group)?)?.into_iter().map(|(number, letter)| [&number.to_be_bytes(), &letter[..]].concat()).collect();
+        byte_arrays(env, &letters)
+    })
+}
+
+/// # Safety
+/// See [`delivery`].
+#[no_mangle]
+unsafe extern "system" fn Java_chat_haydn_shared_QuilibriumNative_took(mut env: JNIEnv, _: JClass, handle: jlong, group: JString, number: jlong) {
+    let delivery = unsafe { delivery(handle) };
+    run(&mut env, (), |env| delivery.took(&text(env, &group)?, number as u64))
+}
+
+/// Null if this phone doesn't know it either.
+///
+/// # Safety
+/// See [`delivery`].
+#[no_mangle]
+unsafe extern "system" fn Java_chat_haydn_shared_QuilibriumNative_registration(mut env: JNIEnv, _: JClass, handle: jlong, group: JString) -> jbyteArray {
+    let delivery = unsafe { delivery(handle) };
+    run(&mut env, std::ptr::null_mut(), |env| {
+        let request = delivery.registration(&text(env, &group)?)?;
+        Ok(match request {
+            Some(request) => env.byte_array_from_slice(&request)?.into_raw(),
+            None => std::ptr::null_mut(),
+        })
     })
 }
 

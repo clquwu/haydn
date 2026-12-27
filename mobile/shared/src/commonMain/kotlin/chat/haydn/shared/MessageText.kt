@@ -19,8 +19,13 @@ private const val FIRST_MESSAGE_MS = 1_767_225_600_000L
 /** When a message counts as sent. The sender's clock can be wrong, and nobody may put a message far into the future. */
 internal fun messageTime(sentAtMs: Long, nowMs: Long): Long = maxOf(FIRST_MESSAGE_MS, minOf(sentAtMs, nowMs + 600_000L))
 
-fun BetaMessage.isGif(): Boolean =
-    fileMimeType.equals("image/gif", ignoreCase = true) || fileName?.endsWith(".gif", ignoreCase = true) == true
+fun BetaMessage.isGif(): Boolean = isGifFile(fileName, fileMimeType)
+
+/** At the end of the name of an animated WebP that somebody chose as a GIF. Older apps show it as a still photo. */
+const val ANIMATED_WEBP = ".gif.webp"
+
+fun isGifFile(name: String?, mime: String?): Boolean =
+    mime.equals("image/gif", ignoreCase = true) || listOf(".gif", ANIMATED_WEBP).any { name?.endsWith(it, ignoreCase = true) == true }
 
 fun BetaMessage.imageLabel(): String? = when {
     isGif() -> "GIF"
