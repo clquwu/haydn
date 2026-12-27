@@ -30,6 +30,9 @@ class ChangeWatch {
 
     fun hasNews(name: String, mark: ChangeMark): Boolean = settled[name] != mark
 
+    /** Only the second look is missing, see [looked]. It doesn't have to wait, because it comes once for each mark. */
+    fun needsOnlySecondLook(name: String, mark: ChangeMark): Boolean = hasNews(name, mark) && lookedAt[name] == mark
+
     /**
      * Call this after a look at everything under [name], with the [mark] from before it. Settled after two looks for the
      * same mark: the first may bring something that needs another step, or end before everything was read.

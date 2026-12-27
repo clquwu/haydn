@@ -5,6 +5,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
@@ -150,11 +151,20 @@ private class HeldChanges(val server: String, val relay: HttpRelayClient, val na
 
 /**
  * After [AndroidHaydnBetaController.syncNow]: returns once there is news for another round, or after a minute or so. False when
- * the servers can't tell or this phone has something left to do, so the next round shouldn't take that long.
+ * the servers can't tell or this phone has something left to do, so the next round shouldn't take that long. Returns at once
+ * after a round that found something, because it may have made another step possible.
  */
-suspend fun AndroidHaydnBetaController.awaitNews(): Boolean {
-    val questions = serializedTx { changesToHold() } ?: return false
+suspend fun AndroidHaydnBetaController.awaitNews(
+    /** Also returns once this phone has something to do itself. In an open app that can happen at any time. */
+    lookEveryMs: Long? = null,
+): Boolean {
+    val (held, lookAgain) = serializedTx { changesToHold().let { it to (it == null && needsSecondLook()) } }
+    val questions = held ?: return lookAgain
     return channelFlow {
+        if (lookEveryMs != null) launch {
+            do delay(lookEveryMs) while (serializedTx { changesToHold() != null && !readsOpenChatNow() })
+            send(true)
+        }
         for (question in questions) launch {
             send(
                 try {
@@ -169,6 +179,10 @@ suspend fun AndroidHaydnBetaController.awaitNews(): Boolean {
         }
     }.first()
 }
+
+private fun AndroidHaydnBetaController.needsSecondLook(): Boolean = changeMemory.last?.let { last ->
+    last.silent.isEmpty() && (last.chats + last.account).any { (name, mark) -> changeMemory.watch.needsOnlySecondLook(name, mark) }
+} == true
 
 private fun AndroidHaydnBetaController.changesToHold(): List<HeldChanges>? {
     val last = changeMemory.last ?: return null

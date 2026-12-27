@@ -141,7 +141,7 @@ data class HaydnAppState(
     fun withoutInvite(token: String): HaydnAppState = if (activeInviteCode == token) copy(activeInviteCode = null, activeInviteLink = null) else this
 
     /** Plain-language "Who can see what?" rows reflecting actual active settings. */
-    fun privacyTransparencyRows(list: ServerList? = null, canUseQuilibrium: Boolean = false): List<PrivacyObserverRow> = listOf(
+    fun privacyTransparencyRows(list: ServerList? = null, canUseQuilibrium: Boolean = false, readsQuilibrium: Boolean = false): List<PrivacyObserverRow> = listOf(
         PrivacyObserverRow(
             observer = "Message content & voice notes",
             visibility = if (realCoppiceEncryptionActive) {
@@ -232,8 +232,9 @@ data class HaydnAppState(
             observer = "Quilibrium nodes",
             visibility = "In chats where both of you have Quilibrium on, its nodes see " +
                 (if (socks5ProxyAddress.isNotBlank()) "your proxy’s address" else "your IP address") +
-                ", the other person’s, and the time and size of encrypted messages. They don’t see your accounts, names, or what you write. Haydn’s servers still hear that something was sent, so they can wake the other phone.",
-        ).takeIf { messagesOverQuilibrium && canUseQuilibrium },
+                ", the other person’s, and the time and size of encrypted messages. They don’t see your accounts, names, or what you write. Haydn’s servers still hear that something was sent, so they can wake the other phone." +
+                (if (messagesOverQuilibrium) "" else " You turned this off. For up to 8 days, this phone still looks there for messages that were already on their way."),
+        ).takeIf { (messagesOverQuilibrium && canUseQuilibrium) || readsQuilibrium },
     )
 }
 

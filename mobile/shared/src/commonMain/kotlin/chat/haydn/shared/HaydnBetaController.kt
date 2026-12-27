@@ -59,6 +59,8 @@ interface HaydnBetaController {
     )
     /** Whether this app knows any nodes. */
     val canUseQuilibrium: Boolean get() = false
+    /** Whether a chat still looks on its nodes, also for a while after it was turned off. */
+    val readsQuilibrium: Boolean get() = false
     suspend fun setAppLockEnabled(enabled: Boolean): Result<Unit> = Result.success(Unit)
     /** For a passkey that the phone destroyed. Only works with the words of this account. */
     suspend fun turnOffLostPasskey(words: List<String>): Result<Unit> = Result.failure(UnsupportedOperationException())

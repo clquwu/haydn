@@ -162,8 +162,7 @@ private suspend fun AndroidHaydnBetaController.beginSync(news: News?, mail: Map<
                 // reconcileOutboxDrafts enforces strict own + peer statement freshness before sending
                 reconcileOutboxDrafts(activeMeta)
             } else {
-                refreshOwnStatementsStrict()
-                refreshPeerStatementsStrict(activeMeta.peerAccountIdHex)
+                refreshStatementsStrict(activeMeta.peerAccountIdHex)
                 !isConversationFenced(activeId)
             }
             if (!reconcileOk || hasUnsent(activeId)) {
@@ -200,7 +199,7 @@ private class FullSync(val accountIdHex: String, val hasNews: Boolean) {
  */
 private suspend fun AndroidHaydnBetaController.beginFullSync(news: News?): Result<SyncRound?> = runCatching {
     val sync = serializedTx {
-        val issue = runCatching { checkRelayHealthInternal() }.exceptionOrNull()?.let { "checking the server connection" }
+        val issue = runCatching { if (!wereAllHealthyJustNow()) checkRelayHealthInternal() }.exceptionOrNull()?.let { "checking the server connection" }
         noteServersThatAreDown()
         FullSync(bundle.appState.meAccountIdHex, news?.account.orEmpty().any { (name, mark) -> changeMemory.watch.hasNews(name, mark) })
             .apply { issue?.let { issues += it } }

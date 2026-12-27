@@ -21,15 +21,20 @@ const HEAD: u8 = 9;
 
 pub(crate) const MINUTE: u64 = 60_000;
 pub(crate) const DAY: u64 = 24 * 60 * MINUTE;
-/// Before a node throws it away after 7 days.
-pub(crate) const SEND_AGAIN: u64 = 6 * DAY;
+/// Nodes throw it away after 7 days, but some public ones had lost it after 4.
+pub(crate) const SEND_AGAIN: u64 = 2 * DAY;
 /// For this long, nodes that a chat left are still read. The other phone may have written there and be off since.
 pub(crate) const READ_LEFT: u64 = 8 * DAY;
 /// What a node takes from one sender.
 const MOST_AN_HOUR: u64 = 120;
 const MOST_BYTES_AN_HOUR: u64 = 2 * 1024 * 1024;
+/// A node counts the address, the time and its own key too.
+const NODE_ADDS: usize = 160;
 /// A chat has one place on each node, because its messages get later from inbox to inbox.
 const ALL_INBOXES: [u8; 1] = [0];
+/// How often the inboxes of all days are read. Each is another connection, and what the other phone doesn't confirm comes again
+/// in the inbox of a later day anyway.
+const EVERYTHING_AGAIN: u64 = 3 * DAY;
 /// Records this old are gone from Haydn servers too.
 const FORGET_RECORDS: u64 = 90 * DAY;
 /// Of one chat, in bytes. More than a whole record needs.
@@ -117,13 +122,7 @@ pub(crate) struct Inner {
 pub(crate) struct Line {
     pub node: NodeName,
     pub group: Id,
-    /// Or [`Self::OTHER_DAYS`].
     pub day: u64,
-}
-
-impl Line {
-    /// For all days but today, and the one next to it around midnight. Only used for one look.
-    pub const OTHER_DAYS: u64 = u64::MAX;
 }
 
 pub struct Delivery {
@@ -136,6 +135,8 @@ pub struct Delivery {
     pub(crate) left_again: Mutex<HashMap<(Id, NodeName), Instant>>,
     /// When the last day on a node is read again, and what time it was when it was last read at all.
     pub(crate) day_again: Mutex<HashMap<(Id, NodeName), (Instant, u64)>>,
+    /// When the last look at all days of a chat began, so that one with a silent node doesn't take the turn of the others.
+    pub(crate) everything_tried: Mutex<HashMap<Id, Instant>>,
     pub(crate) proxy: Mutex<Option<String>>,
     /// Counts the phone's networks. Whatever waits for an answer over an earlier one gives up.
     pub(crate) network: tokio::sync::watch::Sender<u64>,
@@ -186,6 +187,7 @@ impl Delivery {
             away_until: Default::default(),
             left_again: Default::default(),
             day_again: Default::default(),
+            everything_tried: Default::default(),
             proxy: Default::default(),
             network: Default::default(),
             reading: Default::default(),
@@ -444,20 +446,27 @@ impl Inner {
         Ok((rows.iter().map(|(item, _)| *item).collect(), rows.first().map(|(_, at)| *at)))
     }
 
-    /// Never the same twice, and never back, because the other phone goes on from the last one it saw.
-    pub fn next_time(&self, group: Id, now: u64) -> Result<u64> {
-        Ok(self.db.query_row(
-            "UPDATE chats SET last_time = max(last_time + 1, ?2) WHERE grp = ?1 RETURNING last_time",
-            params![group, now],
-            |row| row.get(0),
-        )?)
+    /// Never the same twice, and never back, because the other phone goes on from the last one it saw. With the one before.
+    pub fn next_time(&self, group: Id, now: u64) -> Result<(u64, u64)> {
+        let before: u64 = self.db.prepare_cached("SELECT last_time FROM chats WHERE grp = ?1")?.query_row([group], |row| row.get(0))?;
+        let next = now.max(before + 1);
+        self.db.prepare_cached("UPDATE chats SET last_time = ?2 WHERE grp = ?1")?.execute(params![group, next])?;
+        Ok((next, before))
+    }
+
+    /// For one that no node took.
+    pub fn take_time_back(&self, group: Id, time: u64, before: u64) -> Result<()> {
+        self.db.prepare_cached("UPDATE chats SET last_time = ?3 WHERE grp = ?1 AND last_time = ?2")?.execute(params![group, time, before])?;
+        Ok(())
     }
 
     /// Counts a message for a node, or says no. A node takes only so many from one sender, and because each chat has a
     /// sender of its own here, this phone has to keep to that itself.
     pub fn may_send(&self, node: &str, bytes: usize, now: u64) -> Result<bool> {
-        // Also what lies ahead, after the clock was set back.
-        self.db.prepare_cached("DELETE FROM sent WHERE at <= ?1 OR at > ?2")?.execute([now.saturating_sub(60 * MINUTE), now])?;
+        self.db.prepare_cached("DELETE FROM sent WHERE at <= ?1")?.execute([now.saturating_sub(60 * MINUTE)])?;
+        // The clock was set back, and nobody knows how long ago that really was.
+        self.db.prepare_cached("UPDATE sent SET at = ?1 WHERE at > ?1")?.execute([now])?;
+        let bytes = bytes + NODE_ADDS;
         let (count, sum): (u64, u64) = self
             .db
             .prepare_cached("SELECT count(*), coalesce(sum(bytes), 0) FROM sent WHERE node = ?1")?
@@ -490,7 +499,7 @@ impl Inner {
             .query_row(params![group, node], |row| row.get(0))
             .optional()?;
         // Also after the clock was set back.
-        Ok(at.is_none_or(|at| !(at..at + DAY).contains(&now)))
+        Ok(at.is_none_or(|at| !(at..at + EVERYTHING_AGAIN).contains(&now)))
     }
 
     pub fn read_everything(&self, group: Id, node: &str, now: u64) -> Result<()> {

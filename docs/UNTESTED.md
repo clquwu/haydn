@@ -137,7 +137,7 @@ Already covered on two phones: setup, invites, text, reply, reaction, offline se
 - [x] A server restored from a backup, with the phones going on
 - [x] The same with an account that linked and removed a browser since that backup, and no other server
 - [x] Everything through a forwarding server that can't read the requests, without ever going around it
-- [ ] The same over real HTTPS between two real servers (N)
+- [x] The same over real HTTPS between two real servers: accounts, chats, files, groups and calls on two emulators (27 December 2026)
 - [ ] Server attestation check in the app (S)
 
 ## Spaces
@@ -160,7 +160,7 @@ Already covered on two phones: setup, invites, text, reply, reaction, offline se
 - [x] Two hubs of a Space failing in a row: what you wrote on the second and third is there once the first is back (U)
 - [x] Sending a message while a full sync waits for a slow server: it goes out at once (N)
 - [x] A restored Space whose server is gone: "Try again" and "Remove from this phone" under **Add** (U)
-- [x] A chat of 800 messages: read back to the first one, searched, and all there after a restore
+- [x] A chat of 800 messages: read back to the first one, searched, and all there after a restore. Also on the real servers, like the next one
 - [x] A chat of 1,000 messages with a gap, because a stored piece could not be read for a while: "Load older messages" at the gap fills it
 - [x] A copied post without its author's signature says "Not signed by the author"
 
@@ -175,7 +175,7 @@ Not in the first version, so none of this holds up the launch.
 - [ ] Running for days with real use: cleanup, storage limits, memory (N)
 - [x] A busy evening on two rented servers, with the people played by the other one over TLS (27 December 2026). 5,000 people get answers in 20 ms once Caddy keeps its connections. The numbers are in STORAGE-AND-COSTS.md of haydn-nodes
 - [ ] Real HTTPS behind a proxy, with real phones over mobile data (N)
-- [x] TURN server reached from outside this computer: calls on two emulators through the rented server's TURN (27 December 2026)
+- [x] TURN server reached from outside this computer: calls on two emulators through each of the two rented servers, over UDP, and once over TCP while UDP was blocked (27 December 2026)
 - [ ] Attestation on real protected hardware: Nitro, SEV-SNP or TDX (N; only a sample document is tested)
 - [ ] GIF search with a real provider key (N)
 
@@ -214,6 +214,8 @@ On three private nodes on one Mac, with the real node software.
 - [ ] A phone that was away for more than 7 days (U, with a moved clock)
 - [ ] Battery and data of a phone that uses it all day
 - [x] Around midnight, when each chat gets another inbox, and after days asleep (U). At most 120 messages an hour to a node, the rest over the servers (U)
+- [x] Reactions, and that a message was read, reach a chat that is open on the other phone. No server announces those
+- [ ] Nodes from the signed list of servers, in a released app (U for the list)
 - [x] The public network, a small test: two phones with throwaway accounts, straight to three public nodes, with the owner's approval (27 December 2026). Texts both ways, a phone that was away, and back to the servers
 - [ ] The public network for days, with many chats and with nodes that come and go. It needs the owner's approval first
 

@@ -11,10 +11,15 @@ class ChangeWatchTest {
     @Test
     fun aChatIsLeftAloneOnlyAfterTwoCompleteLooks() {
         assertTrue(watch.hasNews("chat", mark(0)), "never looked at, even if nothing happened since the server started")
+        assertFalse(watch.needsOnlySecondLook("chat", mark(1)))
         watch.looked("chat", mark(1), finished = true)
         assertTrue(watch.hasNews("chat", mark(1)))
+        assertTrue(watch.needsOnlySecondLook("chat", mark(1)))
         watch.looked("chat", mark(1), finished = true)
         assertFalse(watch.hasNews("chat", mark(1)))
+        assertFalse(watch.needsOnlySecondLook("chat", mark(1)) || watch.needsOnlySecondLook("chat", mark(2)), "or it would go on without a pause")
+        watch.looked("failing", mark(1), finished = false)
+        assertFalse(watch.needsOnlySecondLook("failing", mark(1)))
         assertTrue(watch.hasNews("chat", mark(2)))
         assertTrue(watch.hasNews("other", mark(1)))
     }

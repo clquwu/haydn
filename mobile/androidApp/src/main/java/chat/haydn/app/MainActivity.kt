@@ -95,6 +95,7 @@ import androidx.lifecycle.viewModelScope
 import chat.haydn.shared.AndroidHaydnBetaController
 import chat.haydn.shared.AppUpdates
 import chat.haydn.shared.NetworkWatch
+import chat.haydn.shared.awaitNews
 import chat.haydn.shared.KnownServers
 import chat.haydn.shared.BetaConversation
 import chat.haydn.shared.BetaTrustStatus
@@ -146,6 +147,7 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.dropWhile
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.merge
 import kotlinx.coroutines.isActive
@@ -1313,8 +1315,10 @@ private fun HaydnBetaApp(
         lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
             var consecutiveOfflinePolls = 0
             var enrollingPolls = 0
+            val hurried = QuickAnswers()
             HaydnConnectionService.screens.whileInFront { HaydnAlerts.clearUnread(context); while (isActive) {
                 val returns = NetworkWatch.returns.value
+                val online = NetworkWatch.online.value
                 controller.syncNow()
                 val latest = controller.state.value
                 val phase = controller.activeCall.value.phase
@@ -1333,17 +1337,26 @@ private fun HaydnBetaApp(
                     relayConnected = latest.relayConnected,
                     consecutiveOfflinePolls = consecutiveOfflinePolls,
                 )
+                // Then a server answers as soon as there is something new.
+                val mayHold = latest.relayConnected && (phase == CallPhase.IDLE || phase == CallPhase.ENDED)
                 // Only interrupt the wait, never an in-flight sync. Compare with the values
                 // above so a change just before collection starts still wakes the loop.
-                withTimeoutOrNull(delayMs) {
-                    merge(
-                        snapshotFlow { screen == BetaScreen.Thread }.dropWhile { it == inActiveThread },
-                        snapshotFlow { inviteSheet != null }.dropWhile { it == invitesSheetOpen },
-                        NetworkWatch.returns.dropWhile { it == returns }.map { true },
-                        controller.state.map { it.relayConnected }.dropWhile { it == latest.relayConnected },
-                        controller.state.map { SyncPollingPolicy.hasActiveEnrollment(it) }.dropWhile { it == enrolling },
-                    ).first { it }
-                }
+                merge(
+                    flow {
+                        val askedAtMs = SystemClock.elapsedRealtime()
+                        if (!mayHold || !controller.awaitNews(lookEveryMs = delayMs) || hurried.isTooOften(askedAtMs)) delay(delayMs)
+                        emit(true)
+                    },
+                    // Setting up a chat takes many steps on two phones, so it doesn't rely on that alone.
+                    flow { delay(if (enrolling) maxOf(delayMs, 3_000L) else Long.MAX_VALUE); emit(true) },
+                    controller.activeCall.map { it.phase }.dropWhile { it == phase }.map { true },
+                    NetworkWatch.online.dropWhile { it == online }.map { true },
+                    snapshotFlow { screen == BetaScreen.Thread }.dropWhile { it == inActiveThread },
+                    snapshotFlow { inviteSheet != null }.dropWhile { it == invitesSheetOpen },
+                    NetworkWatch.returns.dropWhile { it == returns }.map { true },
+                    controller.state.map { it.relayConnected }.dropWhile { it == latest.relayConnected },
+                    controller.state.map { SyncPollingPolicy.hasActiveEnrollment(it) }.dropWhile { it == enrolling },
+                ).first { it }
             } }
         }
     }

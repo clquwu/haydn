@@ -128,7 +128,9 @@ internal class QuilibriumDelivery(private val folder: File, private val proxy: (
     }
 
     /** For a chat that stops: brings a [server] everything that the other phone may not have, because nodes forget it. */
-    fun handOver(group: String, server: (ByteArray) -> Unit) = use { it.bringTo(server, group, all = true) }
+    fun handOver(group: String, server: (ByteArray) -> Unit) {
+        if (folder.isDirectory) use { it.bringTo(server, group, all = true) }
+    }
 
     private fun Long.bringTo(server: (ByteArray) -> Unit, group: String, all: Boolean) {
         for (request in QuilibriumNative.forServer(this, group, all)) {

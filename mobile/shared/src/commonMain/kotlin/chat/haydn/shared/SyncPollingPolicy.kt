@@ -13,7 +13,7 @@ object SyncPollingPolicy {
         enrollingPolls: Int = 0,
     ): Long = when {
         !relayConnected -> if (consecutiveOfflinePolls <= 1) 5_000L else 8_000L
-        hasActiveEnrollment && enrollingPolls <= MAX_FAST_ENROLLING_POLLS -> 350L
+        hasActiveEnrollment && enrollingPolls <= MAX_FAST_ENROLLING_POLLS -> 100L
         inActiveThread || hasActiveCall || invitesSheetOpen || hasPendingWork -> 1_500L
         else -> 3_000L
     }

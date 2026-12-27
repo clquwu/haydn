@@ -175,6 +175,16 @@ class QuilibriumTest {
     }
 
     @Test
+    fun chatsThatNobodyWakesAreReadLessOften() {
+        val (hour, week) = 3_600_000L to 7 * 86_400_000L
+        assertEquals(10 * 60_000L, readAgainAfterMs(serversTell = true, quietForMs = hour))
+        assertEquals(60 * 60_000L, readAgainAfterMs(serversTell = true, quietForMs = week))
+        assertEquals(15_000L, readAgainAfterMs(serversTell = false, quietForMs = hour), "nobody else says that something is there")
+        assertEquals(5 * 60_000L, readAgainAfterMs(serversTell = false, quietForMs = week))
+        assertEquals(10 * 60_000L, readAgainAfterMs(serversTell = true, quietForMs = -hour), "from a phone whose clock is ahead")
+    }
+
+    @Test
     fun serversCanAllBeSilentAtOnce() {
         val outages = ServerOutages()
         listOf("a", "b").forEach { outages.failed(it, 1_000, 1_100) }

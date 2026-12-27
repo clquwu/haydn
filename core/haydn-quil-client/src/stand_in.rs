@@ -9,6 +9,7 @@ use crate::proto::{
     grpc_frame_decode, grpc_frame_encode, InboxMessage, InboxMessagePut, InboxMessageRequest, InboxMessageResponse,
     PATH_PUT_INBOX_MESSAGE,
 };
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -21,6 +22,10 @@ struct State {
     full: bool,
     /// Hears everything and says nothing.
     silent: bool,
+    /// Refuses what is more than 10 minutes ahead of this, as a real node does.
+    clock: Option<u64>,
+    /// Who asked for which group of inboxes.
+    asked: BTreeSet<(String, Vec<u8>)>,
 }
 
 pub struct StandIn {
@@ -78,6 +83,16 @@ impl StandIn {
         self.state.lock().unwrap().full = full;
     }
 
+    pub fn set_clock(&self, clock: Option<u64>) {
+        self.state.lock().unwrap().clock = clock;
+    }
+
+    /// How many groups of inboxes the most curious identity asked for.
+    pub fn most_asked_by_one(&self) -> usize {
+        let state = self.state.lock().unwrap();
+        state.asked.iter().map(|(who, _)| state.asked.iter().filter(|(other, _)| other == who).count()).max().unwrap_or(0)
+    }
+
     pub fn set_silent(&self, silent: bool) {
         self.state.lock().unwrap().silent = silent;
     }
@@ -99,6 +114,7 @@ impl StandIn {
 
 async fn serve(stream: tokio::net::TcpStream, identity: Arc<FalconPeerIdentity>, state: Arc<Mutex<State>>) -> Option<()> {
     let channel = PqNoiseChannel::accept_with_kem::<Sntrup761>(stream, &identity).await.ok()?;
+    let who = channel.remote_peer_id.clone();
     let mut connection = h2::server::Builder::new()
         .initial_window_size(8 << 20)
         .initial_connection_window_size(16 << 20)
@@ -107,12 +123,12 @@ async fn serve(stream: tokio::net::TcpStream, identity: Arc<FalconPeerIdentity>,
         .ok()?;
     let mut running = tokio::task::JoinSet::new();
     while let Some(Ok((request, respond))) = connection.accept().await {
-        running.spawn(answer(request, respond, state.clone()));
+        running.spawn(answer(request, respond, who.clone(), state.clone()));
     }
     Some(())
 }
 
-async fn answer(request: http::Request<h2::RecvStream>, mut respond: h2::server::SendResponse<bytes::Bytes>, state: Arc<Mutex<State>>) -> Option<()> {
+async fn answer(request: http::Request<h2::RecvStream>, mut respond: h2::server::SendResponse<bytes::Bytes>, who: String, state: Arc<Mutex<State>>) -> Option<()> {
     let put = request.uri().path() == PATH_PUT_INBOX_MESSAGE;
     let mut body = request.into_body();
     let mut all = Vec::new();
@@ -125,7 +141,7 @@ async fn answer(request: http::Request<h2::RecvStream>, mut respond: h2::server:
     if state.lock().unwrap().silent {
         std::future::pending::<()>().await;
     }
-    let reply = if put { store(&state, asked) } else { Ok(find(&state, asked)?) };
+    let reply = if put { store(&state, asked) } else { Ok(find(&state, who, asked)?) };
     let head = http::Response::builder().header("content-type", "application/grpc");
     match reply {
         Ok(reply) => {
@@ -143,7 +159,7 @@ fn store(state: &Mutex<State>, asked: &[u8]) -> Result<Vec<u8>, &'static str> {
     if state.full {
         return Err("8");
     }
-    if message.encode().len() > MAX_MESSAGE {
+    if message.encode().len() > MAX_MESSAGE || state.clock.is_some_and(|clock| message.timestamp > clock + 600_000) {
         return Err("3");
     }
     state.messages.push(message);
@@ -151,9 +167,10 @@ fn store(state: &Mutex<State>, asked: &[u8]) -> Result<Vec<u8>, &'static str> {
     Ok(Vec::new())
 }
 
-fn find(state: &Mutex<State>, asked: &[u8]) -> Option<Vec<u8>> {
+fn find(state: &Mutex<State>, who: String, asked: &[u8]) -> Option<Vec<u8>> {
     let asked = InboxMessageRequest::decode(asked).ok()?;
-    let state = state.lock().unwrap();
+    let mut state = state.lock().unwrap();
+    state.asked.insert((who, asked.filter.to_vec()));
     let fits = |message: &&InboxMessage| {
         filter_for_address(&message.address)[..] == asked.filter[..] && message.timestamp >= asked.from_timestamp
     };

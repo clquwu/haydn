@@ -284,6 +284,8 @@ class AndroidHaydnBetaController(
         bundle.conversationMeta.mapNotNull { (group, meta) -> meta.quilibrium.route?.let { group to it.secret } }.toMap()
     }.also { NetworkWatch.endOthers = it::networkChanged }
     internal val quilibriumMemory = QuilibriumMemory()
+    /** Only touched inside `serializedTx`. */
+    internal var allHealthy: AllHealthy? = null
     internal var nextHistoryAtMs = 0L
 
     /**
@@ -1307,6 +1309,7 @@ class AndroidHaydnBetaController(
     }
 
     override val canUseQuilibrium: Boolean get() = quilibriumNodes().isNotEmpty()
+    override val readsQuilibrium: Boolean get() = bundle.conversationMeta.values.any { it.readsQuilibrium() }
 
     override suspend fun updatePrivacySettings(
         hideIpFromContacts: Boolean?,
@@ -4080,6 +4083,8 @@ class AndroidHaydnBetaController(
             .put("server", if (server == null) meta.serverIdHex.ifEmpty { serverIdForOperator(null) } else serverIdForOperator(server))
             .put("owner_contact", meta.ownerContactHex)
             .put("mode", JSONObject().put("kind", "existing"))
+            // [makeEndpointTransport] takes several requests in one call.
+            .put("together", true)
             .toString()
             .toByteArray(Charsets.UTF_8)
 
@@ -4093,12 +4098,21 @@ class AndroidHaydnBetaController(
         /** For a chat over Quilibrium: ask its servers now, instead of what came from the nodes. */
         atServer: () -> Boolean = { false },
     ): CoppiceByteTransport = CoppiceByteTransport { kind, route, req ->
+        val one = { request: ByteArray -> exchangeOne(meta, relay, allowEgress, ownerSession, onNoInbox, atServer, kind and 1, route, request) }
+        // What goes to the nodes is only written down here, which can't be done at the same time.
+        if (kind == 2) exchangeTogether(req, atOnce = if (meta.isOnQuilibrium()) 1 else SERVER_REQUESTS_AT_ONCE, one) else one(req)
+    }
+
+    private fun exchangeOne(
+        meta: ConversationCryptoMeta, relay: HttpRelayClient, allowEgress: Boolean, ownerSession: Pair<String, String>?,
+        onNoInbox: (refused: Boolean) -> Unit, atServer: () -> Boolean, kind: Int, route: ByteArray, req: ByteArray,
+    ): ByteArray {
         // Audit H-04, R2-C02, R4-H01: fence delivery egress whenever live OR persisted quarantine is active!
         if (!allowEgress || meta.egressFenced || isConversationFenced(meta.groupIdHex)) {
             throw IOException("Transport egress fenced pending device revocation reconciliation")
         }
         val strictOp = meta.originOperatorUrl.ifEmpty { null }
-        if (kind == 0) {
+        return if (kind == 0) {
             val second = meta.secondOperatorUrl.ifEmpty { null }
             fun askServer(request: ByteArray) = relay.exchangeDeliveryBlocking(
                 request, strictOp, second,

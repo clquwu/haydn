@@ -20,7 +20,10 @@ const NETWORK_CHANGED: &str = "the phone's network changed";
 const OVERLAP: u64 = 5 * 60 * 1000;
 /// Or far behind. So the whole last day is read again too, but only this often.
 const DAY_AGAIN: Duration = Duration::from_secs(60 * 60);
-/// And once a day everything that a node still has, for a clock that is days behind.
+/// In that look, how far behind a clock can be. Each older day takes a connection of its own.
+const HOURS_BEHIND: u64 = 6 * 60 * MINUTE;
+/// And every few days everything that a node still has, for a clock that is days behind. Only for one chat in each round,
+/// because that takes many connections.
 const EVERYTHING: u64 = 7 * DAY;
 /// Nodes that a chat left are only read this often. Many of them will be gone.
 const LEFT_AGAIN: Duration = Duration::from_secs(10 * 60);
@@ -120,18 +123,31 @@ impl Delivery {
     async fn read(self: &Arc<Self>, work: &[Arc<Work>], synced: &mut Synced) -> Result<()> {
         let room = Arc::new(tokio::sync::Semaphore::new(AT_ONCE));
         let mut running = tokio::task::JoinSet::new();
+        let mut looks = Vec::new();
         for (index, work) in work.iter().enumerate() {
             let left = self.inner().left_nodes(work.group, self.now())?;
             let left = left.into_iter().filter(|node| self.is_due(work.group, node)).map(|node| (node, false)).collect::<Vec<_>>();
             for (node, current) in work.chat.nodes.iter().map(|node| (node.clone(), true)).chain(left) {
-                let place = self.inner().place(work.group, &node.key())?;
-                let (this, work, room) = (self.clone(), work.clone(), room.clone());
-                running.spawn(async move {
-                    let _turn = room.acquire_owned().await;
-                    let found = this.read_node(&work, &node, place).await;
-                    (index, current, found)
-                });
+                let is_time = self.inner().is_time_for_everything(work.group, &node.key(), self.now())?;
+                looks.push((index, work, node, current, is_time));
             }
+        }
+        // Only for one chat in a round, the one that has waited longest for its turn.
+        let everything = {
+            let mut tried = self.everything_tried.lock().unwrap();
+            let due = looks.iter().filter(|look| look.4).map(|look| look.1.group);
+            let chat = due.min_by_key(|group| tried.get(group).copied());
+            chat.inspect(|group| _ = tried.insert(*group, Instant::now()))
+        };
+        for (index, work, node, current, is_time) in looks {
+            let place = self.inner().place(work.group, &node.key())?;
+            let everything = is_time && everything == Some(work.group);
+            let (this, work, room) = (self.clone(), work.clone(), room.clone());
+            running.spawn(async move {
+                let _turn = room.acquire_owned().await;
+                let found = this.read_node(&work, &node, place, everything).await;
+                (index, current, found)
+            });
         }
         let (mut read, mut failed) = (BTreeSet::new(), BTreeSet::new());
         while let Some(done) = running.join_next().await {
@@ -166,17 +182,17 @@ impl Delivery {
     }
 
     /// Takes in what a node has for a chat since `place`, one page after the other.
-    async fn read_node(&self, work: &Work, node: &NodeName, place: u64) -> Result<Found> {
+    async fn read_node(&self, work: &Work, node: &NodeName, place: u64, everything: bool) -> Result<Found> {
         let spot = (work.group, node.clone());
         let began = self.now();
         let before = self.day_again.lock().unwrap().get(&spot).copied();
         let whole_day = before.is_none_or(|(at, _)| at <= Instant::now());
-        let everything = self.inner().is_time_for_everything(work.group, &node.key(), began)?;
         let again = if everything { EVERYTHING } else if whole_day { DAY } else { OVERLAP };
         let from = place.min(began).saturating_sub(again);
-        // Each day has its own inbox. Without a look since, the phone may have slept over midnight.
-        let since = if whole_day { from } else { before.map_or(from, |(_, at)| at) };
-        let first = since.min(began - AROUND_MIDNIGHT.min(began)).max(began.saturating_sub(EVERYTHING + DAY)) / DAY;
+        // Each day has its own inbox. The phone may have slept over midnight since the last look.
+        let since = if everything { from } else { before.map_or(from, |(_, at)| at) };
+        let behind = if whole_day { HOURS_BEHIND } else { AROUND_MIDNIGHT };
+        let first = since.min(began.saturating_sub(behind)).max(began.saturating_sub(EVERYTHING + DAY)) / DAY;
         // Also days that are still to come, because it can be this phone's clock that is wrong.
         let last = (began + if everything { EVERYTHING } else { AROUND_MIDNIGHT }) / DAY;
         let found = Mutex::new((Found::default(), place.min(self.now()), None));
@@ -195,18 +211,35 @@ impl Delivery {
             true
         };
         let take_in = &take_in;
+        let connect = |day: Option<u64>| async move {
+            if let Some(day) = day {
+                // A failure comes back when that day is read.
+                let _ = self.ask(&work.line(node, day), |_| async { Ok(()) }).await;
+            }
+        };
+        let read = |day: u64| async move {
+            let lane = work.chat.lane(false, day)?;
+            let line = work.line(node, day);
+            let answer = self.ask(&line, |open| { let lane = lane.clone(); async move { open.read_pages(&lane.inbox, from, |page| take_in(&lane, page)).await } }).await;
+            // The day that just ended or is about to begin is read each time, so that one is worth keeping it open.
+            if !(began.saturating_sub(AROUND_MIDNIGHT) / DAY..=(began + AROUND_MIDNIGHT) / DAY).contains(&day) {
+                self.connections.lock().unwrap().remove(&line);
+            }
+            Ok::<_, Error>(answer)
+        };
         let mut answer = Ok(());
-        for day in first..=last {
-            let lane = &work.chat.lane(false, day)?;
-            // The day that just ended or is about to begin is read each time, so that one is worth a connection.
-            let near = (began.saturating_sub(AROUND_MIDNIGHT) / DAY..=(began + AROUND_MIDNIGHT) / DAY).contains(&day);
-            let line = work.line(node, if near { day } else { Line::OTHER_DAYS });
-            answer = self.ask(&line, |open| async move { open.read_pages(&lane.inbox, from, |page| take_in(lane, page)).await }).await;
-            if answer.is_err() || found.lock().unwrap().2.is_some() {
-                break;
+        // In their order, so that messages arrive in theirs. Only connecting, which takes longest, happens at the same time.
+        let days: Vec<u64> = (first..=last).collect();
+        'days: for days in days.chunks(4) {
+            let day = |n: usize| days.get(n).copied();
+            tokio::join!(connect(day(0)), connect(day(1)), connect(day(2)), connect(day(3)));
+            for day in days {
+                answer = read(*day).await?;
+                if answer.is_err() || found.lock().unwrap().2.is_some() {
+                    break 'days;
+                }
             }
         }
-        self.connections.lock().unwrap().remove(&work.line(node, Line::OTHER_DAYS));
         let (mut found, next, problem) = found.into_inner().unwrap();
         if let Some(why) = problem {
             return Err(why);
@@ -278,7 +311,7 @@ impl Delivery {
                 continue;
             }
             for (packet, complete) in pack(&to_confirm, &missing) {
-                let timestamp = self.inner().next_time(work.group, self.now())?;
+                let (timestamp, before) = self.inner().next_time(work.group, self.now())?;
                 let day = timestamp / DAY;
                 let lane = work.chat.lane(true, day)?;
                 let message = InboxMessage {
@@ -290,8 +323,14 @@ impl Delivery {
                 if !self.is_away(node) && !self.inner().may_send(&node.key(), message.message.len(), self.now())? {
                     break;
                 }
-                if self.ask(&work.line(node, day), |open| { let message = message.clone(); async move { open.put(message).await } }).await.is_err() {
-                    break;
+                match self.ask(&work.line(node, day), |open| { let message = message.clone(); async move { open.put(message).await } }).await {
+                    Ok(()) => (),
+                    Err(NodeError::Away(_)) => break,
+                    Err(_) => {
+                        // Nobody has seen this time. It may be far ahead, from before the phone's clock was corrected.
+                        self.inner().take_time_back(work.group, timestamp, before)?;
+                        break;
+                    }
                 }
                 self.inner().stored(work.group, &node.key(), &complete, &packet.got, self.now())?;
                 if !packet.got.is_empty() {

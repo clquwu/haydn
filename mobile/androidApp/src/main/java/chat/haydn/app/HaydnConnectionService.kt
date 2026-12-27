@@ -368,16 +368,6 @@ class HaydnConnectionService : Service() {
         coroutineContext.cancelChildren()
     }
 
-    /** A server that always answers at once, for whatever reason, would keep the phone awake all day. */
-    private class QuickAnswers {
-        private var inARow = 0
-
-        fun isTooOften(askedAtMs: Long): Boolean {
-            inARow = if (SystemClock.elapsedRealtime() - askedAtMs < 1_000L) inARow + 1 else 0
-            return inARow > 3
-        }
-    }
-
     /** A locked phone can't open its keys, so it can't read what arrived. The relay only says that something did. */
     private suspend fun checkWhileLocked(
         controller: AndroidHaydnBetaController, channels: WakeChannels, readUpTo: (String) -> Long,
@@ -647,5 +637,15 @@ internal object HaydnAlerts {
         // It was opened just now, and has cleared the alerts already.
         if (appInFront.value) clearUnread(context)
         return true
+    }
+}
+
+/** A server that always answers at once, for whatever reason, would keep the phone awake all day. */
+internal class QuickAnswers {
+    private var inARow = 0
+
+    fun isTooOften(askedAtMs: Long): Boolean {
+        inARow = if (SystemClock.elapsedRealtime() - askedAtMs < 1_000L) inARow + 1 else 0
+        return inARow > 3
     }
 }

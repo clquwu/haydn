@@ -8,10 +8,22 @@ import kotlinx.coroutines.withContext
 
 /* Which chats go over Quilibrium, see `Quilibrium.kt`, and when their nodes are read. */
 
-/** How long an open app leaves a chat alone that nobody woke it for. */
-private const val READ_ALL_AFTER_MS = 120_000L
-/** The same while a server can't say what came in. */
-private const val READ_ALL_WITHOUT_NEWS_MS = 15_000L
+private const val MINUTE_MS = 60_000L
+private const val DAY_MS = 86_400_000L
+
+/**
+ * How long an open app leaves a chat alone that nobody woke it for. Its servers usually do, and then this is only in case they
+ * didn't. Each chat needs its own connection to each of its nodes, so reading all of them often would take a lot of data.
+ */
+internal fun readAgainAfterMs(serversTell: Boolean, quietForMs: Long): Long = when {
+    serversTell -> if (quietForMs < DAY_MS) 10 * MINUTE_MS else 60 * MINUTE_MS
+    else -> if (quietForMs < DAY_MS) 15_000L else 5 * MINUTE_MS
+}
+
+/** After all nodes of a chat were silent. */
+private const val READ_SILENT_AGAIN_MS = 2 * MINUTE_MS
+private const val OPEN_GROUP_AGAIN_MS = 15_000L
+private const val TRY_LATE_AGAIN_MS = 10 * MINUTE_MS
 private const val CLEAN_UP_AFTER_MS = 6 * 3_600_000L
 private const val COPIES = 2
 private const val TRY_ROUTE_AGAIN_MS = 10 * 60_000L
@@ -22,7 +34,11 @@ internal class QuilibriumMemory {
     val news = mutableMapOf<String, Long>()
     /** By wake channel, the chat that it is for. */
     var channels = emptyMap<String, String>()
-    var readAllAtMs = 0L
+    /** By chat, when its nodes were last read. */
+    val readAtMs = mutableMapOf<String, Long>()
+    /** Chats that no longer read, of which nothing waits here any more. */
+    val handedOver = mutableSetOf<String>()
+    var triedLateAtMs = 0L
     var cleanedUpAtMs = 0L
     /** Chats that may have something on this phone. */
     var reading = emptySet<String>()
@@ -34,10 +50,11 @@ internal class QuilibriumMemory {
     val routes = mutableMapOf<String, Long>()
 }
 
-/** Set by a test, `address id operator` in each line. The signed list of servers will name nodes once Haydn may use the public network. */
+/** From the signed list of servers. A test sets its own, `address id operator` in each line. */
 private fun AndroidHaydnBetaController.knownNodes(): List<KnownNode> {
-    if (!testBuild) return emptyList()
-    val lines = runCatching { File(appContext.filesDir, "quilibrium-nodes").readLines() }.getOrDefault(emptyList())
+    val listed = serverList?.nodes.orEmpty()
+    if (!testBuild) return listed
+    val lines = runCatching { File(appContext.filesDir, "quilibrium-nodes").readLines() }.getOrNull() ?: return listed
     return lines.map { it.trim().split(Regex("\\s+")) }.filter { it.size in 2..3 }.map { KnownNode(QuilibriumNode(it[0], it[1]), it.getOrElse(2) { "" }) }
 }
 
@@ -145,7 +162,7 @@ internal fun AndroidHaydnBetaController.quilibriumHasNews(group: String, news: N
 
 /** Reads for the chats that are due, and sends what waits. Reading isn't in a turn of the account, so nothing waits for the nodes. */
 internal suspend fun AndroidHaydnBetaController.syncQuilibrium(news: News?) {
-    class Due(val chats: List<String>, val cleanUp: Boolean)
+    class Due(/** With how long each can be left alone after this. */ val chats: Map<String, Long>, val leaving: List<String>, val cleanUp: Boolean)
 
     val due = serializedTx {
         val app = bundle.appState
@@ -154,57 +171,97 @@ internal suspend fun AndroidHaydnBetaController.syncQuilibrium(news: News?) {
         val reading = bundle.conversationMeta.values.filter { it.readsQuilibrium() && it.groupIdHex !in archived }.map { it.groupIdHex }
         val now = PlatformCrypto.nowEpochMillis()
         val memory = quilibriumMemory
+        memory.handedOver -= reading.toSet()
+        // The phone may have been off for all of the days in which it would have handed over what waits, see below.
+        val late = bundle.conversationMeta.values.filter { meta ->
+            meta.quilibrium.stoppedAtMs != 0L && !meta.readsQuilibrium() && meta.groupIdHex !in archived && meta.groupIdHex !in memory.handedOver
+        }.map { it.groupIdHex }
+        val leaving = if (now - memory.triedLateAtMs in 0 until TRY_LATE_AGAIN_MS) emptyList() else late
+        if (leaving.isNotEmpty()) memory.triedLateAtMs = now
         // Only once, because nodes that don't answer would keep the phone busy. After that it is tried when the chat is read.
         val stopped = memory.stopped.toSet()
         memory.stopped.clear()
         // Also when the last chat was deleted, so that nothing of it stays.
         val cleanUp = now - memory.cleanedUpAtMs !in 0 until CLEAN_UP_AFTER_MS || !reading.containsAll(memory.reading)
         if (cleanUp) {
-            runCatching { quilibrium.forgetAllBut(reading.toSet()) }.onSuccess {
+            runCatching { quilibrium.forgetAllBut(reading.toSet() + late) }.onSuccess {
                 memory.cleanedUpAtMs = now
                 memory.reading = reading.toSet()
             }
+            memory.readAtMs.keys.retainAll(reading.toSet())
         } else memory.reading += reading
-        if (reading.isEmpty()) return@serializedTx null
+        if (reading.isEmpty() && leaving.isEmpty()) return@serializedTx null
         val returned = NetworkWatch.returns.value != memory.networkReturns
         memory.networkReturns = NetworkWatch.returns.value
         if (returned) quilibrium.networkChanged()
-        val readAllAfterMs = if (news != null && news.silent.isEmpty()) READ_ALL_AFTER_MS else READ_ALL_WITHOUT_NEWS_MS
-        val all = returned || now - memory.readAllAtMs !in 0 until readAllAfterMs
-        if (all) memory.readAllAtMs = now
-        val chats = reading.filter { !isConversationFenced(it) && (all || it == foregroundThreadConversationId || it in stopped || (news != null && quilibriumHasNews(it, news))) }
+        val serversTell = news != null && news.silent.isEmpty()
+        val newest = app.conversations.associate { chat -> chat.id to (chat.messages.maxOfOrNull { it.createdAtMs } ?: 0L) }
+        val inOpenGroup = chatsOfOpenGroup()
+        fun wait(group: String) = readAgainAfterMs(serversTell, now - (newest[group] ?: 0L)).let { if (group in inOpenGroup) minOf(it, OPEN_GROUP_AGAIN_MS) else it }
+        fun isTime(group: String) = now - (memory.readAtMs[group] ?: 0L) !in 0 until wait(group)
+        // A server that tells what is new counts on while the phone has no network.
+        val all = returned && !serversTell
+        val chats = reading.filter { !isConversationFenced(it) && (all || isTime(it) || it == foregroundThreadConversationId || it in stopped || (news != null && quilibriumHasNews(it, news))) }
             .filter { usesSavedRoute(bundle.conversationMeta.getValue(it)) }
-        Due(chats, cleanUp).takeIf { chats.isNotEmpty() }
+        // Not all at the same time in the next round either.
+        for (group in chats) memory.readAtMs[group] = now - (0L..wait(group) / 4).random()
+        Due(chats.associateWith(::wait), leaving, cleanUp).takeIf { chats.isNotEmpty() || leaving.isNotEmpty() }
     } ?: return
     val round = try {
         withContext(Dispatchers.IO) {
             if (due.cleanUp) quilibrium.cleanUp()
-            quilibrium.receive(due.chats)
+            if (due.chats.isEmpty()) QuilibriumRound() else quilibrium.receive(due.chats.keys)
         }
     } catch (e: IOException) {
         if (testBuild) android.util.Log.w("HaydnQuilibrium", "nothing was read: ${e.message}")
+        serializedTx { for ((group, wait) in due.chats) readSoonAgain(group, wait) }
         return
     }
     serializedTx {
         quilibriumMemory.news += round.news
         if (testBuild && round != QuilibriumRound()) android.util.Log.i("HaydnQuilibrium", "new in ${round.news.size}, unread ${round.unread.size}, to send ${round.toSend.size}")
-        for (group in due.chats) {
+        for ((group, wait) in due.chats) {
             val channel = wakeChannel(group, bundle.appState.meAccountIdHex)
             news?.chats?.get(channel)?.let { changeMemory.watch.looked(channel, it, finished = group !in round.unread) }
+            if (group in round.unread) readSoonAgain(group, wait)
         }
     }
     // It may have been written long ago, so a device that was removed since must not get it.
-    for (group in round.toSend + round.unconfirmed) serializedTx {
+    for (group in round.toSend + round.unconfirmed + due.leaving) serializedTx {
         val meta = bundle.conversationMeta[group] ?: return@serializedTx
-        val stops = !meta.isOnQuilibrium() && group in round.unconfirmed
+        val stops = !meta.isOnQuilibrium() && (group in round.unconfirmed || group in due.leaving)
         if (!stops && group !in round.toSend) return@serializedTx
         if (isConversationFenced(group) || !areAccountsChecked(meta) || isConversationFenced(group)) return@serializedTx
         val now = bundle.conversationMeta[group] ?: meta
         // Until a server took it, each round tries again. Then the other phone gets it however long it is away.
         if (stops) runCatching { withContext(Dispatchers.IO) { quilibrium.handOver(group, overServers(now)) } }
-            .onSuccess { if (testBuild) android.util.Log.i("HaydnQuilibrium", "handed over") }
+            .onSuccess {
+                if (group in due.leaving) quilibriumMemory.handedOver += group
+                if (testBuild) android.util.Log.i("HaydnQuilibrium", "handed over")
+            }
         if (now.isOnQuilibrium() && group in round.toSend) runCatching { sendOverQuilibrium(now) }
     }
+}
+
+/** The chats that bring what the members of the group on the screen write. */
+private fun AndroidHaydnBetaController.chatsOfOpenGroup(): Set<String> {
+    val members = bundle.smallGroups[foregroundThreadConversationId]?.memberAccountIds ?: return emptySet()
+    return bundle.conversationMeta.values.filter { it.peerAccountIdHex in members && it.readsQuilibrium() }.mapTo(HashSet()) { it.groupIdHex }
+}
+
+/**
+ * Whether the chat on the screen has to look at its nodes by itself now. Servers only hear about messages, and not that
+ * something about them changed, such as a reaction or that they were read.
+ */
+internal fun AndroidHaydnBetaController.readsOpenChatNow(): Boolean {
+    if (bundle.conversationMeta[foregroundThreadConversationId]?.readsQuilibrium() == true) return true
+    val now = PlatformCrypto.nowEpochMillis()
+    return chatsOfOpenGroup().any { now - (quilibriumMemory.readAtMs[it] ?: 0L) !in 0 until OPEN_GROUP_AGAIN_MS }
+}
+
+/** The last look at [group] didn't work, and normally the next one is after [waitMs]. */
+private fun AndroidHaydnBetaController.readSoonAgain(group: String, waitMs: Long) {
+    if (waitMs > READ_SILENT_AGAIN_MS) quilibriumMemory.readAtMs[group] = PlatformCrypto.nowEpochMillis() - waitMs + READ_SILENT_AGAIN_MS
 }
 
 private fun AndroidHaydnBetaController.overServers(meta: ConversationCryptoMeta): (ByteArray) -> Unit {
@@ -256,8 +313,7 @@ internal suspend fun AndroidHaydnBetaController.areAccountsChecked(meta: Convers
     // Asking them again for each message would only make it wait.
     if (goesOnWithoutServers(meta) { serverOutages.isSilentNow(it, now) }) return true
     return runCatching {
-        refreshOwnStatementsStrict()
-        refreshPeerStatementsStrict(meta.peerAccountIdHex)
+        refreshStatementsStrict(meta.peerAccountIdHex)
     }.onSuccess { noteAccountsChecked(meta) }.isSuccess || goesOnWithoutServers(meta)
 }
 

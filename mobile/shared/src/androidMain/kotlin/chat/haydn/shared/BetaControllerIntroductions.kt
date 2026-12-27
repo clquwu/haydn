@@ -107,8 +107,7 @@ internal fun AndroidHaydnBetaController.pruneExpiredOutgoingIntroductions() {
 internal suspend fun AndroidHaydnBetaController.ensureConversationAuthorizedForSend(conversationId: String): ConversationCryptoMeta {
     val meta = ensureConversationLocallySendable(conversationId)
     // Fail closed on network/divergence error during statement refresh!
-    refreshOwnStatementsStrict()
-    refreshPeerStatementsStrict(meta.peerAccountIdHex)
+    refreshStatementsStrict(meta.peerAccountIdHex)
     // Re-check after refresh in case a revocation just tripped the egress fence!
     return ensureConversationLocallySendable(conversationId)
 }

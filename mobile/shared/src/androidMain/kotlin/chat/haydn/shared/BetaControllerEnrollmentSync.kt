@@ -8,6 +8,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -321,17 +323,18 @@ internal suspend fun AndroidHaydnBetaController.serviceOwnerPendingRpcsAndEnroll
 
     val strictOp = meta.originOperatorUrl.ifEmpty { null }
     // Audit R7-M07: propagate relay polling failures so syncNow() records "owner enrollment" in syncIssues!
-    val pendingRpcs = relay.pollPendingOwnerRpcs(
-        meta.groupIdHex,
-        proofSigner("GET", "/v1/owner/${meta.groupIdHex}/pending"),
-        strictOperatorUrl = strictOp,
-    )
-    // Once the other phone has confirmed that the chat is set up, nothing in there matters any more.
-    val mailboxItems = if (meta.enrollmentComplete && meta.joinerFinalizedAcked) emptyList() else pollSignedMailbox(
-        "enroll-${meta.groupIdHex}-to-owner",
-        meta.mailboxCursor,
-        strictOperatorUrl = strictOp,
-    )
+    val (pendingRpcs, mailboxItems) = coroutineScope {
+        val rpcs = async {
+            relay.pollPendingOwnerRpcs(meta.groupIdHex, proofSigner("GET", "/v1/owner/${meta.groupIdHex}/pending"), strictOperatorUrl = strictOp)
+        }
+        // Once the other phone has confirmed that the chat is set up, nothing in there matters any more.
+        val mailbox = if (meta.enrollmentComplete && meta.joinerFinalizedAcked) emptyList() else pollSignedMailbox(
+            "enroll-${meta.groupIdHex}-to-owner",
+            meta.mailboxCursor,
+            strictOperatorUrl = strictOp,
+        )
+        rpcs.await() to mailbox
+    }
     val nowSecsEntry = PlatformCrypto.nowEpochMillis() / 1000L
     val retransmitIntervalSecs = 6L * 3600L // Audit Codex R11-H03: periodic retransmit well inside 7d mailbox TTL
     val decisionRefreshIntervalSecs = 3L * 86_400L // Audit Codex R12-H03: refresh 7d owner anchor every 3d before bootstrap

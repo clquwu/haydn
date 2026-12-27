@@ -1900,21 +1900,30 @@ class HttpRelayClient(
         var lastErr: Throwable? = null
         var conflict: IllegalStateException? = null
         val now = System.currentTimeMillis()
-        for (base in operators) {
+        // Signed one after the other, then all servers get it at once.
+        val proofs = operators.associateWith { runCatching { proofForOp(originAuthority(it)) } }
+        proofs.values.firstNotNullOfOrNull { it.exceptionOrNull() as? IllegalStateException }?.let { throw it }
+        val answers = operators.map { base ->
+            async {
+                runCatching {
+                    sendRaw(
+                        method = "PUT",
+                        url = "$base/v1/backup/slots/$slotIdHex",
+                        body = ciphertext,
+                        contentType = "application/octet-stream",
+                        readTimeoutMs = 15_000,
+                        maxResp = MAX_JSON_BYTES,
+                        extraHeaders = mapOf(
+                            "X-Haydn-Proof" to proofs.getValue(base).getOrThrow(),
+                            "X-Haydn-Backup-Revision" to revision.toString(),
+                        ),
+                    ).first
+                }
+            }
+        }.awaitAll()
+        for ((base, answer) in operators.zip(answers)) {
             try {
-                val proof = proofForOp(originAuthority(base))
-                val (code, _) = sendRaw(
-                    method = "PUT",
-                    url = "$base/v1/backup/slots/$slotIdHex",
-                    body = ciphertext,
-                    contentType = "application/octet-stream",
-                    readTimeoutMs = 15_000,
-                    maxResp = MAX_JSON_BYTES,
-                    extraHeaders = mapOf(
-                        "X-Haydn-Proof" to proof,
-                        "X-Haydn-Backup-Revision" to revision.toString(),
-                    ),
-                )
+                val code = answer.getOrThrow()
                 if (code in 200..299) {
                     failoverPool.recordSuccess(base, OperatorCapability.SIA)
                     succeeded += base

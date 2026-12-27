@@ -501,17 +501,17 @@ async fn each_copy_is_renewed_before_its_node_throws_it_away() {
     nodes[1].set_full(true);
     phones[0].send("hello");
     phones[0].sync().await;
-    AHEAD.store(5 * DAY, Ordering::SeqCst);
+    AHEAD.store(DAY, Ordering::SeqCst);
     nodes[1].set_full(false);
     phones[0].sync().await;
     let copies = || nodes[..2].iter().map(|node| node.messages().len()).collect::<Vec<_>>();
     assert_eq!(copies(), [1, 1]);
-    AHEAD.store(6 * DAY + DAY / 2, Ordering::SeqCst);
+    AHEAD.store(2 * DAY + DAY / 2, Ordering::SeqCst);
     phones[0].sync().await;
     phones[0].sync().await;
-    assert_eq!(copies(), [2, 1], "the first one is over six days old");
+    assert_eq!(copies(), [2, 1], "the first one is over two days old");
     // Set back, so nobody knows how old they are.
-    AHEAD.store(DAY, Ordering::SeqCst);
+    AHEAD.store(DAY / 2, Ordering::SeqCst);
     phones[0].sync().await;
     phones[0].sync().await;
     assert_eq!(copies(), [3, 2]);
@@ -529,8 +529,8 @@ async fn a_node_with_a_wrong_time_hides_nothing() {
     let (minute, hours, days) = (clock() - 60_000, clock() - DAY / 2, clock() - 3 * DAY);
     for (text, time) in [("first", u64::MAX), ("second", i64::MAX as u64 - 1), ("third", minute), ("fourth", hours), ("fifth", days)] {
         if time == days {
-            // Everything is only read again once a day.
-            AHEAD.store(DAY + 60_000, Ordering::SeqCst);
+            // Everything is only read again every three days.
+            AHEAD.store(3 * DAY + 60_000, Ordering::SeqCst);
         }
         phones[0].send(text);
         phones[0].sync().await;
@@ -749,9 +749,10 @@ async fn whoever_needs_a_node_at_the_same_time_shares_one_connection() {
     // Reading and sending wait for each other only among themselves.
     let (read, sent) = tokio::join!(phones[0].quil.receive(None), phones[0].quil.send(&group));
     assert!(read.unwrap().away.is_empty() && sent.unwrap().away.is_empty());
-    assert_eq!(nodes.iter().map(StandIn::connections).collect::<Vec<_>>(), [2, 2, 2], "one for today, and one for all days before");
+    let first: Vec<_> = nodes.iter().map(StandIn::connections).collect();
+    assert!(first.iter().all(|connections| (15..=17).contains(connections)), "one for each day that is read: {first:?}");
     phones[0].quil.receive(None).await.unwrap();
-    assert!(nodes.iter().all(|node| node.connections() <= 3), "the second stays closed, except around midnight");
+    assert_eq!(nodes.iter().map(StandIn::connections).collect::<Vec<_>>(), first, "today's stays open, and the others aren't needed");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -790,6 +791,7 @@ async fn a_phone_keeps_to_what_a_node_takes_from_one_sender() {
     let nodes = three_nodes().await;
     let mut phones = two_phones(names(&nodes[..1]), 1);
     let group = phones[0].chat.group.clone();
+    AHEAD.store(DAY, Ordering::SeqCst);
     for n in 0..125 {
         phones[0].send(&n.to_string());
         phones[0].quil.send(&group).await.unwrap();
@@ -798,9 +800,81 @@ async fn a_phone_keeps_to_what_a_node_takes_from_one_sender() {
     assert!(phones[0].quil.is_waiting(&group).unwrap(), "the rest can go over a server");
     phones[0].restart();
     assert!(!phones[0].quil.send(&group).await.unwrap().refused.is_empty(), "it still knows after a restart");
+    AHEAD.store(0, Ordering::SeqCst);
+    assert!(!phones[0].quil.send(&group).await.unwrap().refused.is_empty(), "also after the clock was set back");
     AHEAD.store(DAY / 24 + 60_000, Ordering::SeqCst);
     phones[0].quil.send(&group).await.unwrap();
     phones[1].sync().await;
     assert_eq!(phones[1].read, (0..125).map(|n| n.to_string()).collect::<Vec<_>>());
+    AHEAD.store(0, Ordering::SeqCst);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn no_identity_asks_for_the_inboxes_of_two_days() {
+    let _mine = clock_is_mine().await;
+    let nodes = three_nodes().await;
+    let mut phones = two_phones(names(&nodes[..1]), 1);
+    talk(&mut phones, 1).await;
+    // Away for days, so that all of them are read.
+    AHEAD.store(5 * DAY, Ordering::SeqCst);
+    talk(&mut phones, 1).await;
+    phones[0].restart();
+    phones[0].sync().await;
+    assert_eq!(nodes[0].most_asked_by_one(), 1);
+    AHEAD.store(0, Ordering::SeqCst);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_clock_that_was_wrong_for_a_while_does_not_keep_a_chat_off_the_nodes() {
+    let _mine = clock_is_mine().await;
+    let nodes = three_nodes().await;
+    let mut phones = two_phones(names(&nodes[..1]), 1);
+    nodes[0].set_clock(Some(clock()));
+    let group = phones[0].chat.group.clone();
+    AHEAD.store(DAY, Ordering::SeqCst);
+    phones[0].send("from tomorrow");
+    phones[0].quil.send(&group).await.unwrap();
+    assert!(phones[0].quil.is_waiting(&group).unwrap());
+    AHEAD.store(0, Ordering::SeqCst);
+    nodes[0].set_clock(Some(clock()));
+    phones[0].send("from today");
+    phones[0].quil.send(&group).await.unwrap();
+    assert!(!phones[0].quil.is_waiting(&group).unwrap());
+    phones[1].sync().await;
+    assert_eq!(phones[1].read, ["from tomorrow", "from today"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chat_with_a_silent_node_does_not_take_the_turn_of_the_others() {
+    let _mine = clock_is_mine().await;
+    let nodes = three_nodes().await;
+    let mut phones = two_phones(names(&nodes[..1]), 1);
+    talk(&mut phones, 1).await;
+    // It is the first one that is read.
+    let silent = loop {
+        let [other, _] = two_phones(names(&nodes[1..2]), 1);
+        if other.chat.group < phones[1].chat.group {
+            break other.chat;
+        }
+    };
+    phones[1].quil.set_chat(&silent).unwrap();
+    nodes[1].set_silent(true);
+    AHEAD.store(2 * DAY, Ordering::SeqCst);
+    for _ in 0..2 {
+        phones[1].sync().await;
+    }
+    phones[1].read.clear();
+    // The other phone's clock is behind, so only a look at all days finds this.
+    AHEAD.store(0, Ordering::SeqCst);
+    phones[0].send("from another day");
+    phones[0].sync().await;
+    AHEAD.store(2 * DAY, Ordering::SeqCst);
+    phones[1].sync().await;
+    assert!(phones[1].read.is_empty());
+    AHEAD.store(5 * DAY + 60_000, Ordering::SeqCst);
+    for _ in 0..2 {
+        phones[1].sync().await;
+    }
+    assert_eq!(phones[1].read, ["from another day"]);
     AHEAD.store(0, Ordering::SeqCst);
 }

@@ -9,6 +9,7 @@ import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertNull
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -93,6 +94,31 @@ class DamagedCopyTest {
                 runBlocking { HttpRelayClient(listOf(server.url), autoTwoHopOhttp = false).putBackupChunk("ab".repeat(32), ByteArray(64)) { "proof" } }
             }
         }
+    }
+
+    /** The first one only answers once the other has the backup too. */
+    @Test
+    fun bothServersGetTheBackupAtTheSameTime() {
+        val both = CountDownLatch(2)
+        fun server(status: String) = localServer().onRequest { socket, _, _ ->
+            both.countDown()
+            socket.reply(if (both.await(5, TimeUnit.SECONDS)) status else "500 Too late")
+        }
+        server("200 OK").use { first ->
+            server("409 Conflict").use { second ->
+                val relay = HttpRelayClient(listOf(first.url, second.url), autoTwoHopOhttp = false)
+                assertEquals(listOf(first.url), runBlocking { relay.putBackupSlot("ab".repeat(32), 2, ByteArray(64)) { "proof" } })
+            }
+        }
+    }
+
+    @Test
+    fun healthyServersAreAskedAgainAfterAMomentOrAChange() {
+        val healthy = AllHealthy(listOf("a", "b"), networkReturns = 1, atNanos = 0)
+        assertTrue(healthy.stillCounts(listOf("a", "b"), 1, 4_000_000_000L))
+        assertFalse(healthy.stillCounts(listOf("a", "b"), 1, 5_000_000_000L))
+        assertFalse(healthy.stillCounts(listOf("a"), 1, 1L), "other servers")
+        assertFalse(healthy.stillCounts(listOf("a", "b"), 2, 1L), "the network was away")
     }
 
     @Test

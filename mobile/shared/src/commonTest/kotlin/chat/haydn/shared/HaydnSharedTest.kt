@@ -1260,4 +1260,22 @@ class HaydnSharedTest {
         assertNull(ServerList.parse(text(server("fi", ""))), "nobody runs it")
         assertNull(ServerList.parse(text(server("fi", "Haydn")).replace("0a0a", "zz")), "a bad key")
     }
+
+    @Test
+    fun theServerListNamesQuilibriumNodes() {
+        val id = "Qm" + "a".repeat(44)
+        fun list(vararg nodes: String) = ServerList.parse(
+            """{"version":3,"made_at_ms":1,"servers":[],"quilibrium":[${nodes.joinToString()}]}""",
+        )
+        fun node(address: String, id: String, operator: String) = """{"address":"$address","id":"$id","operator":"$operator"}"""
+        assertEquals(
+            listOf(KnownNode(QuilibriumNode("node.example:8340", id), "Anna"), KnownNode(QuilibriumNode("192.0.2.1:8340", id), "Ben")),
+            assertNotNull(list(node("node.example:8340", id, "Anna"), node("192.0.2.1:8340", id, "Ben"))).nodes,
+        )
+        assertEquals(emptyList(), assertNotNull(ServerList.parse("""{"version":3,"made_at_ms":1,"servers":[]}""")).nodes, "from before")
+        assertNull(list(node("node.example:8340", id, "Anna"), node("node.example:8340", id, "Ben")), "twice")
+        for ((address, name, operator) in listOf(Triple("node.example", id, "Anna"), Triple("node.example:8340", "Qm1", "Anna"), Triple("node.example:8340", id, ""), Triple("a b:1", id, "Anna"))) {
+            assertNull(list(node(address, name, operator)), "$address $name $operator")
+        }
+    }
 }

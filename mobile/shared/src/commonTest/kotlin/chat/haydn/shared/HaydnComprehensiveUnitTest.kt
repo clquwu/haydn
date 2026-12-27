@@ -343,6 +343,9 @@ class HaydnComprehensiveUnitTest {
         assertTrue(defaultState.messagesOverQuilibrium)
         assertFalse(defaultState.privacyTransparencyRows().any { it.observer == "Quilibrium nodes" }, "the app knows no nodes")
         assertTrue(defaultState.privacyTransparencyRows(canUseQuilibrium = true).any { it.observer == "Quilibrium nodes" })
+        val turnedOff = defaultState.copy(messagesOverQuilibrium = false)
+        assertFalse(turnedOff.privacyTransparencyRows(canUseQuilibrium = true).any { it.observer == "Quilibrium nodes" })
+        assertTrue("8 days" in turnedOff.privacyTransparencyRows(readsQuilibrium = true).single { it.observer == "Quilibrium nodes" }.visibility)
         assertTrue(defaultState.genericLockscreenAlerts)
         assertFalse(defaultState.realCoppiceEncryptionActive)
 

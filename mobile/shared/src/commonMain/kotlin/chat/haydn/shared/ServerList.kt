@@ -16,13 +16,20 @@ data class ListedServer(
     val spaces: String = "",
 )
 
+/** A Quilibrium node on the signed list, for chats that go over that network. [address] is `host:port`, [id] is `Qm…`. */
+@Serializable
+data class ListedNode(val address: String, val id: String, val operator: String)
+
 /** Servers that anybody can use. A server that isn't here works just as well when it is added by hand. */
 @Serializable
 data class ServerList(
     val version: Long,
     @SerialName("made_at_ms") val madeAtMs: Long,
     val servers: List<ListedServer>,
+    val quilibrium: List<ListedNode> = emptyList(),
 ) {
+    val nodes: List<KnownNode> get() = quilibrium.map { KnownNode(QuilibriumNode(it.address, it.id), it.operator) }
+
     private fun find(origin: String) = servers.find { it.address == origin }
 
     val hasSeveralOperators: Boolean get() = servers.distinctBy { it.operator }.size > 1
@@ -53,6 +60,8 @@ data class ServerList(
         private const val STARTERS = 3
         private val json = Json { ignoreUnknownKeys = true }
         private val KEY = Regex("[0-9a-f]{64}")
+        private val NODE_ADDRESS = Regex("[a-z0-9.-]{1,253}:[1-9][0-9]{0,4}")
+        private val NODE_ID = Regex("Qm[1-9A-HJ-NP-Za-km-z]{44}")
 
         /** Reads a list whose signatures were already checked. Null if it makes no sense. */
         fun parse(text: String): ServerList? = runCatching { json.decodeFromString<ServerList>(text) }.getOrNull()?.takeIf { list ->
@@ -61,7 +70,9 @@ data class ServerList(
                     it.address == OhttpRoutingPolicy.normalizeOrigin(it.address) && "://" in it.address && KEY.matches(it.identity) &&
                         it.operator.length in 1..60 && it.country.length <= 40 &&
                         (it.spaces.isEmpty() || it.spaces == OhttpRoutingPolicy.normalizeOrigin(it.spaces) && "://" in it.spaces)
-                }
+                } &&
+                list.quilibrium.size <= 500 && list.quilibrium.distinctBy { it.address }.size == list.quilibrium.size &&
+                list.quilibrium.all { NODE_ADDRESS.matches(it.address) && NODE_ID.matches(it.id) && it.operator.length in 1..60 }
         }
     }
 }

@@ -54,7 +54,7 @@ Servers keep encrypted backups of all this for about 8 days, and of message back
 - **By your IP address, a node can also tell which inboxes belong to the same phone.** Each chat has a connection and an identity of its own, so with a proxy, or an address that you share with many people, that is a guess from the times.
 - **A node doesn't see** your accounts, your usernames, or anything you write.
 - Each message goes to two nodes. Once Haydn runs some of its own, one copy is on one of ours, and the other on somebody else's. **We could then put together** the times and IP addresses that our nodes see with what our servers know about accounts. As long as we run all of Haydn's own servers we could do that without Quilibrium too. Once somebody independent runs one of them, a node of ours is the weaker spot.
-- Nodes delete messages after 7 days. The sender's phone sends one again if the other phone didn't get it by then.
+- Nodes delete messages after 7 days. The sender's phone sends one again every two days until the other phone has it. After you turn this off, your phone still looks there for up to 8 days, for messages that were already on their way.
 - **Haydn's servers still have a part in it.** They hear that something was sent, so they can wake the other phone, and still know who has a chat with whom. They also carry files and calls, and messages that no node takes.
 - Only the servers can say that somebody removed a device. If none of them answers, a chat over Quilibrium goes on for up to 24 hours after the last check. So a removal can take that long to have an effect on such a chat.
 

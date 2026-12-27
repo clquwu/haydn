@@ -51,10 +51,16 @@ test('older messages that could not be read for a while fill the gap later', asy
   await button.tap();
   await wait(3);
   const seen = new Set<number>();
-  // What fills the gap can be below or above what is on the screen, and one phone may write faster. So from the newest up.
-  for (let i = 0; i < 300 && !(await lines(bob)).some((n) => n > MANY - 4); i++) await bob.screen.swipe('up');
+  // What fills the gap can be below or above what is on the screen. One phone may write faster, so the end can be hundreds
+  // of lines of the other one. So from the real end up, where nothing moves any more.
+  let before = '';
+  for (let i = 0, still = 0; i < 400 && still < 4; i++) {
+    await bob.screen.swipe('up');
+    const now = (await lines(bob)).join(' ');
+    still = now === before ? still + 1 : 0;
+    before = now;
+  }
   expect((await lines(bob)).some((n) => n > MANY - 4)).toBe(true);
-  for (let i = 0; i < 3; i++) await bob.screen.swipe('up');
   for (let i = 0; i < 600 && !(seen.has(1) && seen.has(2)); i++) {
     for (const n of await lines(bob)) seen.add(n);
     // Everything is loaded, unless there are messages from before this test in another piece.

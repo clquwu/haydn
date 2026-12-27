@@ -3,6 +3,7 @@ package chat.haydn.shared
 import android.content.Context
 import android.os.Build
 import android.util.Base64
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -181,21 +182,24 @@ internal suspend fun AndroidHaydnBetaController.refreshOwnStatementsStrict() {
     )
 }
 
-/**
- * Audit H-01, H-02, R2-C02, R2-H05, R3-M04, R4-H01, Neon H-08: strictly refresh peer AccountStatement chain verifying
- * consecutive `follows` digests, queueing EVERY intermediate revision for ordered endpoint
- * observation, and atomically fencing affected conversations (live + durable) if ANY peer device was revoked!
- */
-internal suspend fun AndroidHaydnBetaController.refreshPeerStatementsStrict(peerAccount: String) {
+/** Both accounts of a chat. Their servers are asked at the same time, because every message waits for this. */
+internal suspend fun AndroidHaydnBetaController.refreshStatementsStrict(peerAccount: String) = coroutineScope {
+    val peers = async { fetchPeerStatements(peerAccount) }
+    refreshOwnStatementsStrict()
+    refreshPeerStatementsStrict(peerAccount, peers.await())
+}
+
+private class PeerStatements(val cachedJson: String?, val newer: Result<List<String>>, val isDeleted: Boolean)
+
+private suspend fun AndroidHaydnBetaController.fetchPeerStatements(peerAccount: String): PeerStatements {
     val cachedJson = bundle.peerStatementsJson[peerAccount]
-    val cachedInfo = cachedJson?.let { verifyStatementJsonAndMeta(peerAccount, it, previousJson = null) }
-    val currentRev = cachedInfo?.revision ?: 0L
-    val prevDevices = cachedInfo?.devicePubKeys ?: emptySet()
-    val relay = relayClientForPeer(peerAccount)
-    // Audit H-02 / R3-M04 / R7-H06: check /latest against trusted local (revision, digest) even single-op,
-    // and require all configured operators when >= 2 are configured to block split-view withholding!
-    val newer = relay
-        .fetchAccountStatementsFromChecked(
+    return try {
+        val cachedInfo = cachedJson?.let { verifyStatementJsonAndMeta(peerAccount, it, previousJson = null) }
+        val currentRev = cachedInfo?.revision ?: 0L
+        val relay = relayClientForPeer(peerAccount)
+        // Audit H-02 / R3-M04 / R7-H06: check /latest against trusted local (revision, digest) even single-op,
+        // and require all configured operators when >= 2 are configured to block split-view withholding!
+        val newer = relay.fetchAccountStatementsFromChecked(
             accountIdHex = peerAccount,
             fromRevision = currentRev + 1,
             verifier = statementVerifier(),
@@ -204,8 +208,29 @@ internal suspend fun AndroidHaydnBetaController.refreshPeerStatementsStrict(peer
             expectedMinRevision = currentRev,
             expectedDigestAtMinRev = cachedInfo?.digestHex,
         )
-        .also { if (relay.saysDeleted(peerAccount) && noteDeletedContact(peerAccount)) throw IOException("The account was deleted") }
-        .getOrThrow()
+        PeerStatements(cachedJson, newer, relay.saysDeleted(peerAccount))
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        PeerStatements(cachedJson, Result.failure(e), isDeleted = false)
+    }
+}
+
+/**
+ * Audit H-01, H-02, R2-C02, R2-H05, R3-M04, R4-H01, Neon H-08: strictly refresh peer AccountStatement chain verifying
+ * consecutive `follows` digests, queueing EVERY intermediate revision for ordered endpoint
+ * observation, and atomically fencing affected conversations (live + durable) if ANY peer device was revoked!
+ */
+internal suspend fun AndroidHaydnBetaController.refreshPeerStatementsStrict(peerAccount: String) =
+    refreshPeerStatementsStrict(peerAccount, fetchPeerStatements(peerAccount))
+
+private suspend fun AndroidHaydnBetaController.refreshPeerStatementsStrict(peerAccount: String, fetched: PeerStatements) {
+    val cachedJson = fetched.cachedJson
+    // Nothing else changes them in between.
+    check(bundle.peerStatementsJson[peerAccount] == cachedJson) { "The account changed meanwhile" }
+    if (fetched.isDeleted && noteDeletedContact(peerAccount)) throw IOException("The account was deleted")
+    val newer = fetched.newer.getOrThrow()
+    val prevDevices = cachedJson?.let { verifyStatementJsonAndMeta(peerAccount, it, previousJson = null) }?.devicePubKeys ?: emptySet()
     if (newer.isEmpty()) return
     var prev = cachedJson
     var prevDevs = prevDevices
@@ -326,7 +351,18 @@ internal fun AndroidHaydnBetaController.engageEgressFenceAndKeyChanged(conversat
 internal suspend fun <T> Collection<T>.anyAtOnce(check: suspend (T) -> Boolean): Boolean =
     channelFlow { forEach { launch { send(check(it)) } } }.firstOrNull { it } != null
 
+/** All servers answered well a moment ago. Setting up a chat takes many rounds, and opening the app checks before the first one. */
+internal class AllHealthy(private val servers: List<String>, private val networkReturns: Int, private val atNanos: Long) {
+    fun stillCounts(servers: List<String>, networkReturns: Int, nowNanos: Long) =
+        this.servers == servers && this.networkReturns == networkReturns && nowNanos - atNanos in 0 until 5_000_000_000L
+}
+
+internal fun AndroidHaydnBetaController.wereAllHealthyJustNow(): Boolean =
+    bundle.appState.relayConnected && allHealthy?.stillCounts(relayClient().operatorUrls, NetworkWatch.returns.value, System.nanoTime()) == true
+
 internal suspend fun AndroidHaydnBetaController.checkRelayHealthInternal() {
+    allHealthy = null
+    val networkReturns = NetworkWatch.returns.value
     val relay = relayClient()
     var healthyCount = 0
     var firstOp = "Server"
@@ -389,8 +425,8 @@ internal suspend fun AndroidHaydnBetaController.checkRelayHealthInternal() {
             ),
         )
     }
+    if (total > 0 && healthyCount == total) allHealthy = AllHealthy(relay.operatorUrls, networkReturns, System.nanoTime())
 }
-
 
 internal fun AndroidHaydnBetaController.bindGroupOffer(statementJson: String, groupIdHex: String, offerHex: String): String =
     withAccount { acct ->

@@ -79,7 +79,8 @@ internal fun SettingsSheet(
 ) {
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
-    val canUseQuilibrium = remember(controller) { controller.canUseQuilibrium }
+    val canUseQuilibrium = remember(controller, serverList) { controller.canUseQuilibrium }
+    val readsQuilibrium = remember(controller, state.messagesOverQuilibrium) { controller.readsQuilibrium }
     var linkedDevices by remember { mutableStateOf(false) }
     var networkPrivacy by remember { mutableStateOf(false) }
     var deleteAccount by remember { mutableStateOf(false) }
@@ -158,7 +159,7 @@ internal fun SettingsSheet(
                 }
                 SheetDivider()
                 ExpandableRow("Who can see what?", Icons.Rounded.Visibility) {
-                    state.privacyTransparencyRows(serverList, canUseQuilibrium).forEach { row ->
+                    state.privacyTransparencyRows(serverList, canUseQuilibrium, readsQuilibrium).forEach { row ->
                         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             Text(row.observer, style = MaterialTheme.typography.titleSmall)
                             SheetHint(row.visibility)
