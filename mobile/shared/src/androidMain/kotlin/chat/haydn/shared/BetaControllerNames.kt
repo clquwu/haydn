@@ -1,5 +1,7 @@
 package chat.haydn.shared
 
+import java.util.Base64
+
 /** Everybody this account already chats with still has to hear about the new name. */
 internal fun AndroidHaydnBetaController.updateDisplayNameLocked(newName: String) {
     val updated = bundle.appState.withUpdatedDisplayName(newName)
@@ -10,17 +12,66 @@ internal fun AndroidHaydnBetaController.updateDisplayNameLocked(newName: String)
     )
 }
 
-/** Sends the name inside the encrypted chat, like a message. Offline it waits in the outbox. */
-internal suspend fun AndroidHaydnBetaController.sendNewName(meta: ConversationCryptoMeta) {
+private val PersistedBetaBundle.myPicture get() = appState.pictures[appState.meAccountIdHex].orEmpty()
+
+/** The other person hasn't got this account's name or picture as they are now. */
+internal fun PersistedBetaBundle.owesProfile(chatId: String): Boolean = chatId in chatsWithOldName || owesPicture(chatId)
+
+private fun PersistedBetaBundle.owesPicture(chatId: String): Boolean =
+    pictureSentTo[chatId].orEmpty() != myPicture && appState.conversations.none { it.id == chatId && it.blocked }
+
+/** Sends the name inside the encrypted chat, like a message, and the picture if it changed. Offline it waits in the outbox. */
+internal suspend fun AndroidHaydnBetaController.sendProfile(meta: ConversationCryptoMeta) {
     ensureConversationAuthorizedForSend(meta.groupIdHex)
+    val chat = meta.groupIdHex
+    val id = bundle.myPicture
+    val picture = when {
+        !bundle.owesPicture(chat) -> null
+        id.isEmpty() -> ""
+        else -> stateStore.pictures.get(id)?.let { Base64.getEncoder().encodeToString(it) }
+    }
     val event = HaydnEvent(
         eventIdHex = PlatformCrypto.randomBytes(16).toHexLower(),
         createdAtMs = PlatformCrypto.nowEpochMillis(),
-        kind = EventKind.Profile(DisplayNamePolicy.requireValid(bundle.appState.meName)),
+        kind = EventKind.Profile(DisplayNamePolicy.requireValid(bundle.appState.meName), picture),
     )
     enqueueAndTransmitControlEvent(meta, event)
     // After a crash before this line it goes out twice, which nobody notices.
-    commitBundle(bundle.copy(chatsWithOldName = bundle.chatsWithOldName - meta.groupIdHex))
+    commitBundle(bundle.copy(chatsWithOldName = bundle.chatsWithOldName - chat, pictureSentTo = bundle.pictureSentTo + (chat to id)))
+}
+
+internal suspend fun AndroidHaydnBetaController.setProfilePictureLocked(picture: ByteArray?) {
+    require(picture == null || picture.size in 1..EventKind.Profile.MAX_PICTURE_BYTES) { "The picture is too large." }
+    changePicture(bundle.appState.meAccountIdHex, picture ?: ByteArray(0)) { commitBundle(bundle.withPicture(bundle.appState.meAccountIdHex, it)) }
+}
+
+/** Saves [picture] before [commit] names it, and deletes the one before after that. */
+internal fun AndroidHaydnBetaController.changePicture(account: String, picture: ByteArray, commit: (id: String) -> Unit) {
+    val before = bundle.appState.pictures[account]
+    val id = if (picture.isEmpty()) "" else PlatformCrypto.sha256(picture).toHexLower()
+    if (id.isNotEmpty()) {
+        stateStore.pictures.put(id, picture)
+        check(stateStore.pictures.has(id)) { "The picture couldn’t be saved." }
+    }
+    commit(id)
+    if (before != null && before !in bundle.appState.pictures.values) stateStore.pictures.forget(before)
+}
+
+/** An empty [id] is no picture. */
+internal fun PersistedBetaBundle.withPicture(account: String, id: String): PersistedBetaBundle =
+    copy(appState = appState.copy(pictures = if (id.isEmpty()) appState.pictures - account else appState.pictures + (account to id)))
+
+/** Null if it isn't one, or says nothing. */
+internal fun EventKind.Profile.pictureBytes(): ByteArray? = picture?.let { text ->
+    runCatching { Base64.getDecoder().decode(text) }.getOrNull()?.takeIf { it.isNotEmpty() || text.isEmpty() }
+}
+
+/** Without those of people whose chat was deleted. */
+internal fun PersistedBetaBundle.withPicturesInUse(): PersistedBetaBundle {
+    val people = conversationMeta.values.mapTo(HashSet()) { it.peerAccountIdHex } + smallGroups.values.flatMap { it.memberAccountIds } + appState.meAccountIdHex
+    val used = appState.pictures.filterKeys { it in people }
+    val sent = pictureSentTo.filterKeys { it in conversationMeta }
+    return if (used == appState.pictures && sent == pictureSentTo) this else copy(pictureSentTo = sent, appState = appState.copy(pictures = used))
 }
 
 /** Shown in the chat, so nobody can turn into somebody else unseen. */

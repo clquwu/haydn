@@ -1,5 +1,6 @@
 package chat.haydn.app
 
+import androidx.compose.ui.graphics.ImageBitmap
 import chat.haydn.shared.*
 import chat.haydn.ui.haydn.spaces.*
 import java.net.URI
@@ -64,6 +65,7 @@ internal fun BetaSpace.toSpace(
     voice: VoiceSession?,
     conversations: List<BetaConversation> = emptyList(),
     access: SpaceAccess = defaultMemberAccess,
+    icon: ImageBitmap? = null,
 ): Space {
     val hubs = (listOf(activeHubUrl) + manifest.activeHubs).filter(String::isNotBlank).distinct()
     val regions = hubs.mapNotNull { url ->
@@ -72,7 +74,7 @@ internal fun BetaSpace.toSpace(
     val hubLabel = if (hubs.size == 1) "1 hub" else "${hubs.size} hubs"
     val count = manifest.memberCount
     return Space(
-        name = name, shortName = name.substringBefore(' '), id = id,
+        name = name, shortName = name.substringBefore(' '), id = id, icon = icon,
         members = if (count == 1L) "1 member" else "$count members",
         hubs = if (regions.isNotEmpty() && regions.size == hubs.size)
             "$hubLabel · ${regions.joinToString("/").uppercase()}" else hubLabel,
@@ -88,12 +90,12 @@ internal fun BetaSpace.toSpace(
             val vault = if (kind == ChannelKind.Vault) vaultConversation(ch.channelId, conversations) else null
             val participants = voiceParticipantsByChannel[ch.channelId]
             SpaceChannel(
-                name = ch.name, topic = ch.topic, id = ch.channelId, kind = kind, unread = unread(ch, conversations), mentions = ch.unreadMentions,
+                name = ch.name, topic = ch.topic, id = ch.channelId, kind = kind, unread = unread(ch, conversations), mentions = ch.unreadMentions, category = ch.category,
                 listeners = when {
                     kind != ChannelKind.Stage -> emptyList()
                     participants != null -> {
                         val hasSpeakers = participants.any { it.role == VoiceStageRole.SPEAKER }
-                        participants.take(12).map { Listener(it.stageName(hasSpeakers), it.muted) }
+                        participants.take(12).map { Listener(it.stageName(hasSpeakers), it.muted, it.accountIdHex) }
                     }
                     joined && voice?.localOnly == true && voice.statusLabel == null -> listOf(Listener("You", voice.muted))
                     else -> emptyList()
@@ -241,13 +243,14 @@ internal fun BetaConversation.vaultMessages(query: String, myName: String = ""):
             val author = if (msg.fromMe) "You" else msg.senderName ?: "Member"
             SpaceMessage(
                 author, clockTimeOf(msg.createdAtMs), msg.text ?: msg.voiceCaption
-                    ?: if (msg.voiceDurationMs == null && msg.fileName == null) "Attachment" else "",
+                    ?: if (msg.isDeleted) "" else if (msg.voiceDurationMs == null && msg.fileName == null) "Attachment" else "",
                 file = msg.toAttachment(), voiceSecs = msg.voiceDurationMs?.let(::voiceSeconds),
                 authorId = if (msg.fromMe) "self" else "member:${msg.senderAccount ?: author}", timestamp = msg.createdAtMs,
                 id = msg.eventIdHex, replyPreview = msg.replyPreviewText.takeIf { msg.replyToEventIdHex !in hidden },
                 reactions = msg.reactions.values.groupingBy { it }.eachCount().toList(),
                 delivery = with(HaydnFixtureMapper) { msg.toDeliveryState() }, fromMe = msg.fromMe,
                 mentions = names, forMe = !msg.fromMe && Mentions.find(msg.text.orEmpty(), listOf(myName)).isNotEmpty(),
+                edited = msg.editedAtMs != null, deleted = msg.isDeleted,
             )
-        }.filter { query.isBlank() || matchesSearch(query, it.summary, it.author) }.toList()
+        }.filter { query.isBlank() || !it.deleted && matchesSearch(query, it.summary, it.author) }.toList()
 }

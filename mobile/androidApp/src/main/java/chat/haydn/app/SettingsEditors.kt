@@ -2,6 +2,10 @@
 
 package chat.haydn.app
 
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.FlowRow
+import chat.haydn.shared.profilePicture
+import androidx.compose.material.icons.rounded.AccountCircle
 import androidx.activity.compose.LocalActivity
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Arrangement
@@ -135,6 +139,25 @@ internal fun DisplayNameRow(
             isError = saved == false,
         )
         SheetHint("Everybody you chat with gets the new name. Spaces you’re in keep the old one.")
+    }
+}
+
+@Composable
+internal fun ProfilePictureRow(state: HaydnAppState, controller: HaydnBetaController) {
+    val action = rememberEditorAction()
+    val hasPicture = state.meAccountIdHex in state.pictures
+    fun save(picture: ByteArray?) = action.run("Saving…", "Couldn’t save your picture. Try again.") {
+        controller.setProfilePicture(picture).getOrThrow()
+        if (picture == null) "Picture removed." else "Picture saved."
+    }
+    val pick = rememberPicturePicker(action, ::profilePicture) { save(it) }
+    ExpandableRow("Profile picture", Icons.Rounded.AccountCircle) {
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            TextButton(pick, Modifier.heightIn(min = 48.dp), enabled = !action.busy) { Text(if (hasPicture) "Change picture" else "Choose a picture") }
+            if (hasPicture) TextButton({ save(null) }, Modifier.heightIn(min = 48.dp), enabled = !action.busy) { Text("Remove picture") }
+        }
+        action.Feedback()
+        SheetHint("Everybody you chat with gets it, also the other people in your groups. It’s sent encrypted, so servers can’t see it.")
     }
 }
 

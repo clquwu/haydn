@@ -101,6 +101,8 @@ internal fun SettingsSheet(
             SheetGroup("Account") {
                 DisplayNameRow(state, onUpdateDisplayName)
                 SheetDivider()
+                ProfilePictureRow(state, controller)
+                SheetDivider()
                 UsernameRow(state, usernameProgress, usernameError, onPublishHandle, onUnpublishHandle)
                 SheetDivider()
                 SheetRow("My card", Icons.Rounded.Badge, onClick = onOpenDevices)
@@ -266,7 +268,7 @@ private fun ProfileHeader(state: HaydnAppState, initials: String, onDismiss: () 
         Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        Monogram(initials, modifier = Modifier.clearAndSetSemantics {})
+        Monogram(initials, account = state.meAccountIdHex, modifier = Modifier.clearAndSetSemantics {})
         Column(Modifier.weight(1f)) {
             Text(state.meName.ifBlank { "You" }, Modifier.semantics { heading() }, style = MaterialTheme.typography.titleLarge)
             if (below.isNotEmpty()) SheetHint(below)

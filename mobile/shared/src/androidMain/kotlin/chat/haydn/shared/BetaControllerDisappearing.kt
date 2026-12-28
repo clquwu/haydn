@@ -5,6 +5,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.coppice.client.CoppiceEndpoint
 import org.json.JSONObject
@@ -90,6 +91,8 @@ internal fun PersistedBetaBundle.withTimer(conversationId: String, change: Haydn
 internal suspend fun AndroidHaydnBetaController.purgeExpiredMessagesLocked(nowMs: Long) {
     purgeQueuedGroupEvents(nowMs)
     stopDisappearedSends(nowMs)
+    runCatching { settleChanges() }
+    runCatching { deleteRowsLocked() }
     val drafts = bundle.outboxDrafts.withoutExpiredText(nowMs)
     if (drafts != bundle.outboxDrafts) commitBundle(bundle.copy(outboxDrafts = drafts))
     val (history, expiredInPages) = expireHistoryPages(bundle.localHistory, nowMs, stateStore::readHistoryPage, stateStore::writeHistoryPage) { old, new ->
@@ -153,18 +156,27 @@ internal suspend fun AndroidHaydnBetaController.purgeExpiredMessagesLocked(nowMs
     }
 }
 
-/** While the app is in front. The next sync deletes for good what this hides, but it can hang on a slow connection. */
-suspend fun AndroidHaydnBetaController.hideExpiredMessages() = withContext(Dispatchers.Default) { _state.hideExpired() }
+/** Somebody can set the phone's clock, and waiting doesn't notice that. */
+private const val LOOK_AT_CLOCK_MS = 5_000L
 
-internal suspend fun MutableStateFlow<HaydnAppState>.hideExpired() = collectLatest { shown ->
-    val deadline = shown.conversations.minOfOrNull { it.nextDeadlineMs } ?: Long.MAX_VALUE
-    if (deadline == Long.MAX_VALUE) return@collectLatest
-    while (PlatformCrypto.nowEpochMillis() < deadline) delay(deadline - PlatformCrypto.nowEpochMillis())
-    val nowMs = PlatformCrypto.nowEpochMillis()
-    update { state -> state.copy(conversations = state.conversations.map { it.withoutExpired(nowMs) ?: it }) }
+/** While the app is in front. Hides first, because deleting has to wait for whatever is being sent or read. */
+suspend fun AndroidHaydnBetaController.hideExpiredMessages() = withContext(Dispatchers.Default) {
+    _state.hideExpired {
+        // Not cut off by the next change of the state.
+        controllerScope.launch { serializedTx { runCatching { purgeExpiredMessagesLocked(PlatformCrypto.nowEpochMillis()) } } }
+    }
 }
 
-private fun <T> AndroidHaydnBetaController.withEndpointOffline(meta: ConversationCryptoMeta, block: (CoppiceEndpoint) -> T): T {
+internal suspend fun MutableStateFlow<HaydnAppState>.hideExpired(hidden: () -> Unit = {}) = collectLatest { shown ->
+    val deadline = shown.conversations.minOfOrNull { it.nextDeadlineMs } ?: Long.MAX_VALUE
+    if (deadline == Long.MAX_VALUE) return@collectLatest
+    while (PlatformCrypto.nowEpochMillis() < deadline) delay(minOf(deadline - PlatformCrypto.nowEpochMillis(), LOOK_AT_CLOCK_MS))
+    val nowMs = PlatformCrypto.nowEpochMillis()
+    update { state -> state.copy(conversations = state.conversations.map { it.withoutExpired(nowMs) ?: it }) }
+    hidden()
+}
+
+internal fun <T> AndroidHaydnBetaController.withEndpointOffline(meta: ConversationCryptoMeta, block: (CoppiceEndpoint) -> T): T {
     val epNs = endpointNs(meta.groupIdHex, meta.endpointAttempt)
     val offline = makeEndpointTransport(meta, relayClient(), allowEgress = false, ownerSession = null)
     return withEndpoint(meta, existingEndpointConfig(meta, epNs), keyStoreFor(epNs), offline, block)

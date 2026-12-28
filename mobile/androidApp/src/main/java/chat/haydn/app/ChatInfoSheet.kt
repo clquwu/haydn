@@ -90,7 +90,7 @@ internal fun ChatInfoSheet(
                 Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                Monogram(fixture.activeConversationInitials, modifier = Modifier.clearAndSetSemantics {})
+                Monogram(fixture.activeConversationInitials, account = fixture.activeAccount, modifier = Modifier.clearAndSetSemantics {})
                 Column(Modifier.weight(1f)) {
                     Text(name, Modifier.semantics { heading() }, style = MaterialTheme.typography.titleLarge)
                     SheetHint(fixture.chatStatus)

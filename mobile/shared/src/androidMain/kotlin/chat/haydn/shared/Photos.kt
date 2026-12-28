@@ -119,3 +119,28 @@ private fun toJpeg(source: ImageDecoder.Source, maxBytes: Int, open: () -> Input
 
 private fun Bitmap.compressed(format: Bitmap.CompressFormat, quality: Int): ByteArray =
     ByteArrayOutputStream().also { check(compress(format, quality, it)) }.toByteArray()
+
+private const val ICON_SIDE = 256
+
+/** The middle of a picture as a small square, with nothing but the picture in it. */
+fun squareIcon(picture: ByteArray): ByteArray = smallSquare(picture, listOf(ICON_SIDE), MAX_SPACE_ICON_BYTES)
+
+/** Small enough for a message. */
+fun profilePicture(picture: ByteArray): ByteArray = smallSquare(picture, listOf(192, 160, 128, 96), EventKind.Profile.MAX_PICTURE_BYTES)
+
+private fun smallSquare(picture: ByteArray, sides: List<Int>, mostBytes: Int): ByteArray {
+    val whole = requireNotNull(decodePhoto(picture, side = 1024)) { "This image can't be read." }
+    val side = minOf(whole.width, whole.height)
+    val square = Bitmap.createBitmap(whole, (whole.width - side) / 2, (whole.height - side) / 2, side, side)
+    @Suppress("DEPRECATION")
+    val webp = if (Build.VERSION.SDK_INT >= 30) Bitmap.CompressFormat.WEBP_LOSSY else Bitmap.CompressFormat.WEBP
+    return try {
+        sides.firstNotNullOf { size ->
+            val small = Bitmap.createScaledBitmap(square, size, size, true)
+            listOf(85, 70, 50, 30).firstNotNullOfOrNull { quality -> small.compressed(webp, quality).takeIf { it.size <= mostBytes } }
+                .also { if (small !== square) small.recycle() }
+        }
+    } finally {
+        setOf(whole, square).forEach { it.recycle() }
+    }
+}

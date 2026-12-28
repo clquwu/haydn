@@ -260,7 +260,7 @@ private fun MessageRow(
             .semantics(mergeDescendants = true) {},
             horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             if (!largeText) {
-                if (grouped) SpokenAuthor(message, Modifier.width(40.dp)) else MemberAvatar(message.author)
+                if (grouped) SpokenAuthor(message, Modifier.width(40.dp)) else MemberAvatar(message.author, account = message.authorId)
             }
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                 if (grouped && largeText) SpokenAuthor(message, Modifier.width(1.dp))

@@ -40,6 +40,8 @@ data class HaydnAppState(
     /** Members of a group are still being connected with this phone. */
     val connectingMembers: Boolean = false,
     val meAccountIdHex: String = "",
+    /** By account, also this one, the hash of its picture. The pictures are in files of their own. */
+    val pictures: Map<String, String> = emptyMap(),
     val meDeviceIdHex: String = "",
     val wordsSaved: Boolean = false,
     val showProgressiveRecoveryNudge: Boolean = false,
@@ -353,6 +355,10 @@ data class BetaMessage(
     val expiresAtMs: Long? = null,
     /** A line about the chat itself, such as a timer change. Not something a person wrote. */
     @EncodeDefault(NEVER) val isNotice: Boolean = false,
+    /** When its sender changed the text last, by the sender's clock. */
+    @EncodeDefault(NEVER) val editedAtMs: Long? = null,
+    /** Its sender deleted it for everyone, so nothing but its place is left. */
+    @EncodeDefault(NEVER) val isDeleted: Boolean = false,
 )
 
 @Serializable

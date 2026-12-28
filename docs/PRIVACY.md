@@ -73,9 +73,19 @@ Messages, files and invites by link are protected against quantum computers. Thr
 - the outer layer that hides from the passing server what your phone asks another server for. The messages inside have their own protection.
 - **calls**, which use the usual encryption of WebRTC
 
+## Profile picture
+
+It is optional. Your phone makes it small and removes hidden details, for example where it was taken. Then it goes to everybody you chat with, and to the other people in your groups, as an encrypted message. The servers can't see it, and can't tell it from a longer text. They keep it as long as other messages. People you haven't accepted, or have blocked, don't get it.
+
+If you change or remove it, the app of the others does the same as soon as it hears about it. Somebody can have taken a screenshot before. It isn't in your backup, so choose it again after a restore.
+
 ## Spaces
 
 A Space is not a private chat. The server that hosts it can read its channels, its members and their names. In public channels everybody can. **Only private vaults are encrypted** like private chats. Copies of a Space on its backup servers can be read by those servers too.
+
+**Your profile picture** isn't shown in a Space unless you turn on **Show my profile picture here** in its info. Then its servers and members can see it. When you turn it off or leave, the servers delete it within a few minutes, and their backups after about 9 days.
+
+**A Space's name, description and icon** can be seen by its servers and by everybody who has an invite. Your phone makes the icon small and removes hidden details, for example where a photo was taken.
 
 **Photos, files and voice notes in a channel** stay on the Space's servers as long as their post. Your phone encrypts them, but the key is in the post. So whoever can read the channel can open them, and in every channel that isn't a private vault that includes its servers. As in chats, photos lose their hidden details, such as where they were taken, before they are sent.
 
@@ -116,6 +126,8 @@ Notifications never show who wrote or what.
 Messages and keys are stored encrypted, and Android leaves them out of its cloud backups. A voice note that you haven't sent yet is an ordinary file in Haydn's own storage, which other apps can't open. It stays there while Haydn is locked, and goes when you send or delete it or when the app starts again. The 24 recovery words open your account, so whoever has them has everything in it. We can't restore them.
 
 **Disappearing messages** are deleted by each phone itself, by its own clock. A phone that is off, or has closed Haydn, still has them until Haydn runs again.
+
+**Editing a message, or deleting it for everyone,** changes it on every phone in the chat as soon as that phone is online, also in the message backups. Everybody sees that a message was edited or deleted. Somebody may have read it before, or kept a copy, and a phone with an older version of Haydn doesn't delete it. The servers keep the encrypted message or file, which they can't read, for as long as the table above says.
 
 ## The website
 

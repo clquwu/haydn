@@ -294,6 +294,8 @@ data class PersistedBetaBundle(
     val conversationMeta: Map<String, ConversationCryptoMeta> = emptyMap(),
     /** Chats where the other person hasn't got this account's new display name yet. */
     val chatsWithOldName: Set<String> = emptySet(),
+    /** By chat, the hash of the picture of this account that the other person got. Without one, they got none. */
+    val pictureSentTo: Map<String, String> = emptyMap(),
     /** Something was read there, and the other person hasn't been told yet. */
     val chatsToTellRead: Set<String> = emptySet(),
     /** The other person's phone hasn't heard yet which groups are muted here. */
@@ -454,6 +456,10 @@ data class PersistedBetaBundle(
     val oldOwnChats: Map<String, String> = emptyMap(),
     /** Older messages of chats the SDK has no history of, by chat. */
     val localHistory: Map<String, LocalHistory> = emptyMap(),
+    /** Edits and deletions by chat whose message isn't in the state. */
+    val waitingChanges: Map<String, List<MessageChange>> = emptyMap(),
+    /** By private chat, deleted messages that are still in the SDK's database. */
+    val rowsToDelete: Map<String, List<RowsToDelete>> = emptyMap(),
 ) {
     /** Every request needs them, and finding them takes a look at every chat. */
     internal val allChatServers: Set<String> by lazy { findChatServers(includeArchived = true) }
@@ -817,9 +823,14 @@ class AndroidEncryptedStateStore(context: Context) {
     }
 
     /** Kept in the sealed store and erased with it. */
-    internal val mediaCache = MediaCache(File(appContext.cacheDir, "media")) {
+    internal val mediaCache = MediaCache(File(appContext.cacheDir, "media")) { mediaKey() }
+
+    /** Of contacts and this account. Not in the cache folder, because nobody sends them again when Android cleans it. */
+    internal val pictures = MediaCache(File(appContext.noBackupFilesDir, "haydn-pictures")) { mediaKey() }
+
+    private fun mediaKey(): ByteArray? {
         val existing = keyStore.read(mediaKeySlot)
-        if (existing != null && existing.size == 32 + 32) {
+        return if (existing != null && existing.size == 32 + 32) {
             existing.copyOfRange(32, 64).also { existing.fill(0) }
         } else {
             PlatformCrypto.randomBytes(32).takeIf { keyStore.compareExchange(mediaKeySlot, null, it) }
@@ -1455,6 +1466,7 @@ class AndroidEncryptedStateStore(context: Context) {
         lastCommittedGeneration = 0L
         commitUncertain = false
         mediaCache.clear()
+        pictures.clear()
         CoppiceKeyStore.eraseNamespace(appContext, namespace)
         CoppiceKeyStore.eraseNamespace(appContext, witnessNamespace)
         CoppiceKeyStore.eraseNamespace(appContext, backupKeysNamespace)

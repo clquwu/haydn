@@ -1,5 +1,8 @@
 package chat.haydn.app
 
+import chat.haydn.ui.haydn.LocalPictures
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -105,6 +108,8 @@ internal fun HaydnCallOverlay(
     call: ActiveCallState,
     controller: HaydnBetaController,
     privacyClaims: Boolean,
+    /** The other person, not in a group call. */
+    account: String?,
     onAnswer: (Boolean) -> Unit,
     onResumeVideo: () -> Unit,
     onHangup: () -> Unit,
@@ -144,7 +149,7 @@ internal fun HaydnCallOverlay(
             if (incoming) {
                 // Ringing takes only the room it needs. The app stays visible, dimmed, behind it.
                 Box(Modifier.fillMaxSize().safeDrawingPadding().padding(12.dp), contentAlignment = Alignment.TopCenter) {
-                    IncomingCall(call, privacyClaims, onAnswer, onHangup)
+                    IncomingCall(call, account, privacyClaims, onAnswer, onHangup)
                 }
             } else Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.surface) {
                 Box(Modifier.fillMaxSize()) {
@@ -156,7 +161,7 @@ internal fun HaydnCallOverlay(
                         verticalArrangement = Arrangement.spacedBy(16.dp),
                     ) {
                         if (video == null) {
-                            CallPerson(call, privacyClaims, failed, Modifier.weight(1f).fillMaxWidth())
+                            CallPerson(call, account, privacyClaims, failed, Modifier.weight(1f).fillMaxWidth())
                         } else {
                             Row(Modifier.weight(1f).fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                                 Surface(
@@ -192,7 +197,12 @@ private fun ActiveCallState.details(privacyClaims: Boolean) = callLabel(privacyC
     if (iceMode == IceTransportMode.RELAY_ONLY) "Call server required" else "Direct connections allowed"
 
 @Composable
-private fun CallAvatar(call: ActiveCallState, size: Dp) {
+private fun CallAvatar(call: ActiveCallState, account: String?, size: Dp) {
+    val picture = account?.let { LocalPictures.current(it) }
+    if (picture != null) {
+        Image(picture, null, Modifier.size(size).clip(CircleShape), contentScale = ContentScale.Crop)
+        return
+    }
     Box(
         Modifier.size(size).background(MaterialTheme.colorScheme.primaryContainer, CircleShape).clearAndSetSemantics {},
         contentAlignment = Alignment.Center,
@@ -216,7 +226,7 @@ private fun CallName(call: ActiveCallState, style: TextStyle, align: TextAlign? 
 }
 
 @Composable
-private fun IncomingCall(call: ActiveCallState, privacyClaims: Boolean, onAnswer: (Boolean) -> Unit, onHangup: () -> Unit) {
+private fun IncomingCall(call: ActiveCallState, account: String?, privacyClaims: Boolean, onAnswer: (Boolean) -> Unit, onHangup: () -> Unit) {
     val colors = MaterialTheme.colorScheme
     Surface(
         Modifier.widthIn(max = 480.dp).fillMaxWidth(), shape = RoundedCornerShape(28.dp),
@@ -227,7 +237,7 @@ private fun IncomingCall(call: ActiveCallState, privacyClaims: Boolean, onAnswer
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
             Row(horizontalArrangement = Arrangement.spacedBy(14.dp), verticalAlignment = Alignment.CenterVertically) {
-                CallAvatar(call, 56.dp)
+                CallAvatar(call, account, 56.dp)
                 Column(Modifier.weight(1f)) {
                     CallStatus(call, MaterialTheme.typography.labelLarge)
                     CallName(call, MaterialTheme.typography.titleLarge)
@@ -274,13 +284,13 @@ private fun RowScope.AnswerButton(
 
 /** Fills the screen of a call without video. */
 @Composable
-private fun CallPerson(call: ActiveCallState, privacyClaims: Boolean, videoFailed: Boolean, modifier: Modifier) {
+private fun CallPerson(call: ActiveCallState, account: String?, privacyClaims: Boolean, videoFailed: Boolean, modifier: Modifier) {
     Box(modifier, contentAlignment = Alignment.Center) {
         Column(
             Modifier.verticalScroll(rememberScrollState()).fillMaxWidth(),
             horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            CallAvatar(call, 144.dp)
+            CallAvatar(call, account, 144.dp)
             Spacer(Modifier.height(14.dp))
             CallName(call, MaterialTheme.typography.headlineLarge, TextAlign.Center)
             CallStatus(call, MaterialTheme.typography.titleLarge)

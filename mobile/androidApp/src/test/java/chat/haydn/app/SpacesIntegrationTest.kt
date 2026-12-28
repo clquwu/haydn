@@ -42,7 +42,7 @@ class SpacesIntegrationTest {
         val current = space.copy(voiceParticipantsByChannel = mapOf("audio" to people, "general" to people))
         for (voice in listOf(null, session)) {
             val ui = current.toSpace(voice)
-            assertEquals(listOf(Listener("Amara"), Listener("Lea", true)), ui.channels.last().listeners)
+            assertEquals(listOf(Listener("Amara", account = "a"), Listener("Lea", true, "b")), ui.channels.last().listeners)
             assertTrue(ui.channels.first().listeners.isEmpty())
         }
         assertTrue(space.toSpace(session).channels.last().listeners.isEmpty())
@@ -102,7 +102,7 @@ class SpacesIntegrationTest {
         }
         val current = space.copy(voiceParticipantsByChannel = mapOf("audio" to audience))
         val preview = current.toSpace(null).channels.single { it.id == "audio" }.listeners
-        assertEquals(List(12) { Listener("Guest $it", true) }, preview)
+        assertEquals(List(12) { Listener("Guest $it", true, "id$it") }, preview)
         assertEquals(1_000, current.voiceParticipantsByChannel.getValue("audio").size)
     }
 
@@ -114,9 +114,9 @@ class SpacesIntegrationTest {
         fun listeners(roster: List<SpaceVoiceParticipant>) =
             space.copy(voiceParticipantsByChannel = mapOf("audio" to roster)).toSpace(null)
                 .channels.single { it.id == "audio" }.listeners
-        assertEquals(listOf(Listener("Amara"), Listener("Lea (audience)"), Listener("Sam (hand raised)"),
-            Listener("Jo (mod muted)", true)), listeners(people))
-        assertEquals(listOf(Listener("Lea")), listeners(listOf(listener)))
+        assertEquals(listOf(Listener("Amara", account = "a"), Listener("Lea (audience)", account = "b"), Listener("Sam (hand raised)", account = "c"),
+            Listener("Jo (mod muted)", true, "d")), listeners(people))
+        assertEquals(listOf(Listener("Lea", account = "b")), listeners(listOf(listener)))
     }
 
     @Test fun anchorStatusRequiresBothHubMatchAndLocalVerification() {

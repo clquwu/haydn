@@ -1,5 +1,9 @@
 package chat.haydn.ui.haydn.spaces
 
+import chat.haydn.ui.haydn.LocalPictures
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.draw.clip
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
@@ -28,7 +32,9 @@ internal fun SpaceAvatar(space: Space, active: Boolean, modifier: Modifier) {
     }
     Box(modifier.background(fill, if (active) RoundedCornerShape(32) else CircleShape),
         contentAlignment = Alignment.Center) {
-        Text(firstLetter(space.shortName), style = MaterialTheme.typography.titleLarge,
+        val shape = if (active) RoundedCornerShape(32) else CircleShape
+        if (space.icon != null) Image(space.icon, null, Modifier.matchParentSize().clip(shape), contentScale = ContentScale.Crop)
+        else Text(firstLetter(space.shortName), style = MaterialTheme.typography.titleLarge,
             color = ink, modifier = Modifier.clearAndSetSemantics {})
     }
 }
@@ -50,7 +56,12 @@ internal fun Unread(count: Int, mentions: Int = 0) {
 }
 
 @Composable
-internal fun MemberAvatar(name: String, small: Boolean = false) {
+internal fun MemberAvatar(name: String, small: Boolean = false, account: String? = null) {
+    val picture = account?.let { LocalPictures.current(it) }
+    if (picture != null) {
+        Image(picture, null, Modifier.size(if (small) 26.dp else 40.dp).clip(CircleShape), contentScale = ContentScale.Crop)
+        return
+    }
     val c = MaterialTheme.colorScheme
     val (bg, fg) = when (name.hashCode().mod(3)) {
         0 -> c.tertiaryContainer to c.onTertiaryContainer

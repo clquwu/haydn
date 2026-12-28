@@ -987,7 +987,8 @@ class AndroidHaydnBetaController(
             if (loaded.appState.isOnboarded) {
                 // Audit H-04 / R4-H03 / Neon M-05: validate native account credential, non-retired state,
                 // and pin revision/digest compatibility BEFORE assigning `bundle = loaded`!
-                val reconciled = reopenExistingAccountStatus(loaded)
+                val reconciled = reopenExistingAccountStatus(loaded).withPicturesInUse()
+                stateStore.pictures.keepOnly(reconciled.appState.pictures.values)
                 // Hydrate fail-closed in-memory fence from persisted conversation metadata (Audit R4-H01 / R5-H09)
                 reconciled.conversationMeta.forEach { (gid, m) ->
                     if (m.egressFenced) liveFencedConversations.add(gid)
@@ -1101,6 +1102,17 @@ class AndroidHaydnBetaController(
     override suspend fun updateDisplayName(newName: String): Result<Unit> = serializedTx {
         runCatching { updateDisplayNameLocked(newName) }
     }
+
+    override suspend fun setProfilePicture(picture: ByteArray?): Result<Unit> = serializedTx {
+        runCatching { setProfilePictureLocked(picture) }
+    }.onSuccess { updateFacesSoon() }
+
+    override suspend fun showPictureInSpace(spaceId: String, show: Boolean): Result<Unit> =
+        runCatching { showPictureInSpaceNow(spaceId, show) }.onFailure { if (it is CancellationException) throw it }
+
+    override suspend fun spacePictures(spaceId: String, accounts: Set<String>): Map<String, ByteArray> = spacePicturesNow(spaceId, accounts)
+
+    override suspend fun profilePicture(id: String): ByteArray? = withContext(Dispatchers.IO) { stateStore.pictures.get(id) }
 
     override suspend fun updateRelayUrls(urls: List<String>): Result<Unit> = serializedTx {
         runCatching {
@@ -2336,49 +2348,31 @@ class AndroidHaydnBetaController(
                 }).getOrThrow()
                 return@runCatching
             }
-            // Audit Codex R10-M08: validate & prepare outbox admission BEFORE mutating local reaction,
-            // and commit BOTH the reaction projection AND immutable control draft in ONE atomic commitBundle!
-            val encodedBytes = event.encode()
-            val encodedB64 = Base64.encodeToString(encodedBytes, Base64.NO_WRAP)
-            prepareOutboxAdmission(conversationId, candidateDraftB64Len = encodedB64.length)
-            ensureConversationAuthorizedForSend(conversationId)
-            val freshMeta = ensureConversationLocallySendable(conversationId, candidateDraftB64Len = encodedB64.length)
-            val existingDrafts = bundle.outboxDrafts[freshMeta.groupIdHex].orEmpty()
-            val seq = freshMeta.nextOutboxSequence
-            val draft = PersistedOutboxDraft(
-                sequence = seq,
-                eventIdHex = event.eventIdHex,
-                eventBytesB64 = encodedB64,
-                status = "queued",
-            )
-            val nextMeta = freshMeta.copy(
-                nextOutboxSequence = seq + 1,
-                unretiredSinceLastRetire = freshMeta.unretiredSinceLastRetire + 1,
-            )
-            commitBundle(
-                bundle.withReaction(conversationId, targetEventIdHex, bundle.appState.meAccountIdHex, emoji, hydratedOlderMessages).copy(
-                    conversationMeta = bundle.conversationMeta + (freshMeta.groupIdHex to nextMeta),
-                    outboxDrafts = bundle.outboxDrafts + (freshMeta.groupIdHex to (existingDrafts + draft)),
-                ),
-            )
-            // Post-admission transmission off the UI critical path (non-fatal if offline; draft reconciles on sync!)
-            val expectedAcct = bundle.appState.meAccountIdHex
-            if (nextMeta.enrollmentComplete && !isConversationFenced(freshMeta.groupIdHex)) {
-                val targetGroupId = freshMeta.groupIdHex
-                controllerScope.launch {
-                    serializedTx {
-                        runCatching {
-                            if (bundle.appState.meAccountIdHex != expectedAcct) return@runCatching
-                            val liveMeta = bundle.conversationMeta[targetGroupId] ?: return@runCatching
-                            if (!liveMeta.enrollmentComplete || isConversationFenced(targetGroupId)) return@runCatching
-                            if (sendWaiting(targetGroupId)) runCatching { retireResolvedPrefixIfNeeded(targetGroupId, forceIfAny = false) }
-                        }
-                    }
-                }
+            sendQuietly(conversationId, event) {
+                it.withReaction(conversationId, targetEventIdHex, it.appState.meAccountIdHex, emoji, hydratedOlderMessages)
             }
-            Unit
         }
     }
+
+    internal fun sendInBackground(chat: String, account: String) {
+        controllerScope.launch {
+            serializedTx {
+                runCatching {
+                    if (bundle.appState.meAccountIdHex != account) return@runCatching
+                    val meta = bundle.conversationMeta[chat] ?: return@runCatching
+                    // Nothing is encrypted before this. Without a connection it waits for the next sync.
+                    if (!meta.enrollmentComplete || !areAccountsChecked(meta) || isConversationFenced(chat)) return@runCatching
+                    if (sendWaiting(chat)) runCatching { retireResolvedPrefixIfNeeded(chat, forceIfAny = false) }
+                }
+            }
+        }
+    }
+
+    override suspend fun editMessage(conversationId: String, eventIdHex: String, text: String): Result<Unit> =
+        serializedTx { editMessageLocked(conversationId, eventIdHex, text) }
+
+    override suspend fun deleteForEveryone(conversationId: String, eventIdHex: String): Result<Unit> =
+        serializedTx { deleteMessageLocked(conversationId, eventIdHex) }
 
     override suspend fun sendVoiceNote(
         conversationId: String,
@@ -3891,6 +3885,14 @@ class AndroidHaydnBetaController(
         privacyTier: SpaceChannelPrivacyTier,
     ): Result<SpaceManifestInfo> =
         runCatching { createSpaceChannelNow(spaceId, channelId, name, topic, kind, privacyTier) }.onFailure { if (it is CancellationException) throw it }
+
+    override suspend fun updateSpace(spaceId: String, name: String?, description: String?, icon: ByteArray?): Result<SpaceManifestInfo> =
+        runCatching { updateSpaceNow(spaceId, name, description, icon) }.onFailure { if (it is CancellationException) throw it }
+
+    override suspend fun spaceIcon(spaceId: String): ByteArray? = spaceIconNow(spaceId)
+
+    override suspend fun sortSpaceChannels(spaceId: String, channels: List<PlacedChannel>): Result<SpaceManifestInfo> =
+        runCatching { sortSpaceChannelsNow(spaceId, channels) }.onFailure { if (it is CancellationException) throw it }
 
     override suspend fun updateSpaceChannel(
         spaceId: String,

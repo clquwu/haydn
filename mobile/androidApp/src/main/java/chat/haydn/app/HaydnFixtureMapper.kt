@@ -96,6 +96,8 @@ object HaydnFixtureMapper {
             meName = meName,
             meHandle = state.usernameStatus(),
             meInitials = meInitials,
+            meAccount = state.meAccountIdHex,
+            activeAccount = active?.takeUnless { it.isGroup }?.peerAccountIdHex,
             syncStatus = if (state.relayConnected) null else "Offline",
             contactRequestsCount = state.pendingRequests.size + state.pendingHandleRequests.size,
             wordsSaved = state.wordsSaved,
@@ -147,6 +149,7 @@ object HaydnFixtureMapper {
         val preview = when {
             isReadOnlyArchive -> archiveDividerNote ?: "Archived · Read only"
             last == null -> "Say hello"
+            last.isDeleted -> last.summary().orEmpty()
             lastVoiceDur != null -> "Voice note (${voiceSeconds(lastVoiceDur)}s)"
             last.fileName != null -> last.imageLabel() ?: "File: ${last.fileName}"
             else -> last.text.orEmpty()
@@ -157,6 +160,7 @@ object HaydnFixtureMapper {
             isGroup = isGroup,
             memberCount = if (isGroup) memberNames.size else null,
             initials = initialsFor(title),
+            account = peerAccountIdHex.takeUnless { isGroup },
             trust = toTrustState(),
             previewText = preview,
             previewSender = if (isReadOnlyArchive || last?.isNotice == true) null else if (last?.fromMe == true) "You" else if (isGroup) last?.senderName else null,
@@ -205,7 +209,7 @@ object HaydnFixtureMapper {
             val isFirst = prev == null || prev.isNotice || !prev.isBySameAs(msg) || days[idx - 1] != days[idx]
             val isLast = next == null || next.isNotice || !next.isBySameAs(msg) || days[idx + 1] != days[idx]
 
-            val renderedText = buildString {
+            val renderedText = if (msg.isDeleted) msg.summary() else buildString {
                 if (msg.voiceDurationMs == null && !msg.text.isNullOrBlank()) {
                     // Keep the pre-enrollment disclosure alongside the original hello.
                     if (msg.isPreEnrollmentPlaintextIntro) {
@@ -234,6 +238,9 @@ object HaydnFixtureMapper {
                 reactions = msg.reactions.values.groupingBy { it }.eachCount().toList(),
                 voiceDurationSecs = msg.voiceDurationMs?.let(::voiceSeconds),
                 voiceCaption = msg.voiceCaption?.takeIf { it.isNotBlank() },
+                edited = msg.editedAtMs != null,
+                deleted = msg.isDeleted,
+                senderAccount = if (msg.fromMe) null else msg.senderAccount ?: chat?.peerAccountIdHex?.takeUnless { chat.isGroup },
             )
         }
     }

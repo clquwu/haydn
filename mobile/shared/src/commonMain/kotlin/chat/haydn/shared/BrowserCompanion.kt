@@ -194,7 +194,7 @@ object BrowserCompanion {
             id = m.eventIdHex,
             mine = m.fromMe,
             sender = m.senderName,
-            text = attachment ?: m.text.orEmpty(),
+            text = m.summary().takeIf { m.isDeleted } ?: attachment ?: m.text.orEmpty(),
             at = m.createdAtMs,
             status = if (!m.fromMe || m.isNotice) null else when (m.delivery) {
                 BetaDeliveryStatus.SENT_TO_RELAY, BetaDeliveryStatus.DELIVERED_TO_DEVICE, null -> "Sent"

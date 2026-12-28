@@ -127,6 +127,16 @@ internal fun SpacesSheet(
                 val info = page == SpaceSheet.Info
                 if (info) {
                     AlertsOf(space, controller, action)
+                    SettingSwitchRow(
+                        title = "Show my profile picture here",
+                        subtitle = if (me in state.pictures) "The members and servers of this Space can see it." else "You have none yet. Choose one in the settings.",
+                        checked = space.showsMyPicture, enabled = !action.busy, modifier = Modifier.padding(horizontal = 4.dp),
+                    ) { show ->
+                        action.run("Saving…", "Could not save that.") {
+                            controller.showPictureInSpace(space.id, show).getOrThrow()
+                            null
+                        }
+                    }
                     SpaceManagement(space, me, controller, action, roster, channelId) { navigate(null) }
                     if (roster.access.channels) ExpandableRow("Invite people", Icons.Rounded.PersonAdd) {
                         InviteDetails(space, action, share)

@@ -169,6 +169,12 @@ interface HaydnBetaController {
     // Trust, recovery, history & lifecycle
     suspend fun readPendingRecoveryWords(): List<String>
     suspend fun confirmRecoveryWordsSaved()
+    /** Another text for a message of my own, also on the phones of the others. */
+    suspend fun editMessage(conversationId: String, eventIdHex: String, text: String): Result<Unit>
+
+    /** Takes a message of my own away from everyone in the chat. */
+    suspend fun deleteForEveryone(conversationId: String, eventIdHex: String): Result<Unit>
+
     suspend fun hideMessageLocally(conversationId: String, eventIdHex: String)
     /** Sets the timer for new messages for everyone in the chat. 0 turns it off. */
     suspend fun muteChat(conversationId: String, muted: Boolean): Result<Unit> = Result.success(Unit)
@@ -304,6 +310,27 @@ interface HaydnBetaController {
         kind: SpaceChannelKind,
         privacyTier: SpaceChannelPrivacyTier,
     ): Result<SpaceManifestInfo> = Result.failure(UnsupportedOperationException("Not supported on this platform"))
+    /** A small picture from `profilePicture`, or null for none any more. Everybody this account chats with gets it. */
+    suspend fun setProfilePicture(picture: ByteArray?): Result<Unit>
+
+    /** One of [HaydnAppState.pictures], or null if it is lost. */
+    suspend fun profilePicture(id: String): ByteArray?
+
+    /** Whether the members of a Space, and its servers, see the profile picture of this account. */
+    suspend fun showPictureInSpace(spaceId: String, show: Boolean): Result<Unit>
+
+    /** The pictures that these members chose to show in a Space. Without a connection, those that this phone has seen. */
+    suspend fun spacePictures(spaceId: String, accounts: Set<String>): Map<String, ByteArray>
+
+    /** Another name, description or icon for a Space. Null leaves it as it is, and an empty [icon] takes it away. */
+    suspend fun updateSpace(spaceId: String, name: String?, description: String?, icon: ByteArray?): Result<SpaceManifestInfo>
+
+    /** The icon of a Space, or null if it has none or no server has it. */
+    suspend fun spaceIcon(spaceId: String): ByteArray?
+
+    /** Shows the channels in this order, each under its category. */
+    suspend fun sortSpaceChannels(spaceId: String, channels: List<PlacedChannel>): Result<SpaceManifestInfo>
+
     suspend fun updateSpaceChannel(
         spaceId: String,
         channelId: String,

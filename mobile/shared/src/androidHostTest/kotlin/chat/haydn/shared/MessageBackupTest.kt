@@ -1950,6 +1950,25 @@ class MessageBackupTest {
         assertEquals(uploads, a.uploads, "nothing left to do")
     }
 
+    @Test
+    fun anEditedOrDeletedMessageIsChangedInTheBackupToo() {
+        val phone = phone(A)
+        phone.write(message("one", at = 1), message("two", at = 2, mine = true).copy(delivery = BetaDeliveryStatus.SENT_TO_SOME), message("three", at = 3))
+        phone.sync()
+        fun change(change: MessageChange) = phone.commitBundle(phone.bundle.withWaitingChange("c", change).withChangesMade("c"))
+        change(MessageChange("one", atMs = 10, text = "better"))
+        change(MessageChange("two", mine = true, atMs = 11, text = "also better"))
+        phone.sync()
+        assertEquals(listOf("better" to 10L, "also better" to 11L, "three" to null), restorableMessages(a).sortedBy { it.createdAtMs }.map { it.text to it.editedAtMs })
+        assertTrue(phone.bundle.partlySentInBackup.isEmpty())
+        change(MessageChange("one", atMs = 12))
+        repeat(2) { phone.sync() }
+        assertEquals(setOf("two", "three"), restorableMessages(a).map { it.eventIdHex }.toSet())
+        val uploads = a.uploads
+        phone.sync()
+        assertEquals(uploads, a.uploads, "nothing left to do")
+    }
+
     /** Nothing else changes once the server is back, so the backup has to remember it. */
     @Test
     fun aCorrectionThatCouldNotBeMadeIsTriedAgain() {

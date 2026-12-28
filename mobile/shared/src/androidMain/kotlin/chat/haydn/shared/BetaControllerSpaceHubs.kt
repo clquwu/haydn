@@ -417,6 +417,7 @@ private suspend fun HttpSpaceClient.copy(
         val (ours, leftOut) = if (theirs != null && trusted(theirs)) applyCopy(to, me, spaceId, part.raw)
             else applyReplicationSnapshot(to, me, spaceId, part.raw, messagesOnly = true)
         if (theirs != null) same = theirs == ours
+        if (theirs != null && ours.icon.isNotEmpty()) bringIcon(from, to, me, spaceId, ours.icon)
         if (part.head.unreadable.isNotEmpty()) readable = false
         // Nobody misses the messages of a channel that was deleted on the second hub.
         val channels = ours.channels.map { it.channelId }.toSet()
@@ -427,6 +428,17 @@ private suspend fun HttpSpaceClient.copy(
 }
 
 private const val FILES_PER_COPY = 30L * 1024 * 1024
+
+/** The settings only have its hash. A hub from before 28 December 2026 has none. */
+private suspend fun HttpSpaceClient.bringIcon(from: String, to: String, me: String, spaceId: String, icon: String) {
+    if (!iconsThere.add("$to|$icon") || picture(listOf(to), me, spaceId, icon) != null) return
+    try {
+        picture(listOf(from), me, spaceId, icon)?.let { putPicture(to, me, spaceId, it) } ?: iconsThere.remove("$to|$icon")
+    } catch (e: Exception) {
+        iconsThere -= "$to|$icon"
+        if (e !is SpaceHttpStatusException) throw e
+    }
+}
 
 /**
  * Brings the files that posts on [to] name and that only [from] has, up to [mostBytes] of them. True once it has all that

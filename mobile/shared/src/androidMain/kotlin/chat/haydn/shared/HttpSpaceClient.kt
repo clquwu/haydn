@@ -36,6 +36,9 @@ import java.util.concurrent.FutureTask
 import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 
+/** What a hub takes. The phone makes them much smaller. */
+internal const val MAX_SPACE_ICON_BYTES = 64 * 1024
+
 /**
  * Multi-hub Android HTTP client for `services/haydn-space-node` with:
  * - Post-quantum Falcon-512 `AccountStatement` + origin-bound `RequestProof` authentication (`/v1/session`)
@@ -657,6 +660,61 @@ class HttpSpaceClient(
         }
         failure?.let { throw it }
         null
+    }
+
+    /** By hub, icons that are there. Asked once, because copies are made often. */
+    internal val iconsThere: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
+
+    internal suspend fun putPicture(hub: String, accountIdHex: String, spaceId: String, content: ByteArray): String = withContext(Dispatchers.IO) {
+        val id = PlatformCrypto.sha256(content).toHexLower()
+        requestBytes("PUT", "$hub/v1/spaces/${requireSafeId(spaceId, "spaceId")}/pictures/$id", content, sessionTokenFor(hub, accountIdHex))
+        id
+    }
+
+    /** From the first of the [hubs] that has it. Null if none does. */
+    internal suspend fun picture(hubs: List<String>, accountIdHex: String, spaceId: String, id: String): ByteArray? = withContext(Dispatchers.IO) {
+        val route = "/v1/spaces/${requireSafeId(spaceId, "spaceId")}/pictures/${requireSafeId(id, "picture")}"
+        hubs.firstNotNullOfOrNull { hub ->
+            try {
+                withHubFailover(listOf(hub)) { requestBytes("GET", "$it$route", null, sessionTokenFor(it, accountIdHex), maxBytes = MAX_SPACE_ICON_BYTES) }.second
+                    .takeIf { PlatformCrypto.sha256(it).toHexLower() == id }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                null
+            }
+        }
+    }
+
+    /** The picture of this account in a Space. An empty one takes it away. */
+    internal suspend fun putFace(hub: String, accountIdHex: String, spaceId: String, picture: ByteArray) = withContext(Dispatchers.IO) {
+        requestBytes("PUT", "$hub/v1/spaces/${requireSafeId(spaceId, "spaceId")}/faces", picture, sessionTokenFor(hub, accountIdHex))
+    }
+
+    /** By account, the pictures that differ from the [known] hashes, in base64. Empty for none any more. */
+    internal suspend fun changedFaces(hubs: List<String>, accountIdHex: String, spaceId: String, known: Map<String, String>): Pair<String, Map<String, String>> =
+        withHubFailover(hubs) { hub ->
+            val raw = requestJson("POST", "$hub/v1/spaces/${requireSafeId(spaceId, "spaceId")}/faces", "{\"known\":${json.encodeToString(known)}}", sessionTokenFor(hub, accountIdHex))
+            json.decodeFromString<Map<String, Map<String, String>>>(raw)["pictures"].orEmpty()
+        }
+
+    internal suspend fun updateSpace(
+        hubs: List<String>, accountIdHex: String, spaceId: String, name: String?, description: String?, icon: ByteArray?,
+    ): Pair<String, SpaceManifestInfo> = withHubFailover(hubs) { hub ->
+        val req = JSONObject()
+        if (name != null) req.put("name", name)
+        if (description != null) req.put("description", description)
+        if (icon != null) req.put("icon", if (icon.isEmpty()) "" else putPicture(hub, accountIdHex, spaceId, icon))
+        val raw = requestJson("POST", "$hub/v1/spaces/${requireSafeId(spaceId, "spaceId")}/update", req.toString(), sessionTokenFor(hub, accountIdHex))
+        json.decodeFromString<SpaceManifestInfo>(raw)
+    }
+
+    internal suspend fun sortChannels(
+        hubs: List<String>, accountIdHex: String, spaceId: String, channels: List<PlacedChannel>,
+    ): Pair<String, SpaceManifestInfo> = withHubFailover(hubs) { hub ->
+        val req = "{\"channels\":${json.encodeToString(channels)}}"
+        val raw = requestJson("POST", "$hub/v1/spaces/${requireSafeId(spaceId, "spaceId")}/channels/sort", req, sessionTokenFor(hub, accountIdHex))
+        json.decodeFromString<SpaceManifestInfo>(raw)
     }
 
     internal suspend fun missingFiles(hub: String, accountIdHex: String, spaceId: String): List<MissingFile> =

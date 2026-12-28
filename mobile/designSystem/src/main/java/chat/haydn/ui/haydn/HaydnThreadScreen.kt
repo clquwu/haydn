@@ -80,6 +80,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.input.ImeAction
@@ -180,7 +181,7 @@ fun HaydnThreadScreen(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         if (!largeText) {
-                            Monogram(initials, modifier = Modifier.size(40.dp))
+                            Monogram(initials, modifier = Modifier.size(40.dp), account = fixture.activeAccount)
                             Spacer(Modifier.width(10.dp))
                         }
                         Column {
@@ -292,7 +293,7 @@ fun HaydnThreadScreen(
                                 horizontalAlignment = if (message.fromMe) Alignment.End else Alignment.Start,
                             ) {
                                 val open = onMessageClick?.let { show -> { show(message.id) } }
-                                val reply = onReplyToMessage?.takeUnless { paused }?.let { start -> { start(message.id) } }
+                                val reply = onReplyToMessage?.takeUnless { paused || message.deleted }?.let { start -> { start(message.id) } }
                                 val edge = if (message.fromMe) Alignment.End else Alignment.Start
                                 SwipeReplyRow(
                                     message.id, reply, alignment = edge,
@@ -301,7 +302,7 @@ fun HaydnThreadScreen(
                                         {
                                             if (message.isLastInRun) {
                                                 val sender = message.senderName?.trim()?.takeIf { fixture.groupMemberNames != null && it.isNotEmpty() }
-                                                Monogram(sender?.let { firstLetter(it) } ?: initials, modifier = Modifier.size(36.dp))
+                                                Monogram(sender?.let { firstLetter(it) } ?: initials, modifier = Modifier.size(36.dp), account = message.senderAccount)
                                             } else {
                                                 Spacer(Modifier.width(36.dp))
                                             }
@@ -338,9 +339,10 @@ fun HaydnThreadScreen(
                                                     if (!quotedText) message.replyPreview?.let {
                                                         ReplyQuote(it, Modifier.fillMaxWidth(), fromMe = message.fromMe)
                                                     }
-                                                    val time = message.timeLabel.takeIf {
-                                                        !message.fromMe && message.isLastInRun && it.isNotBlank()
-                                                    }
+                                                    val time = listOfNotNull(
+                                                        "Edited".takeIf { message.edited },
+                                                        message.timeLabel.takeIf { !message.fromMe && message.isLastInRun && it.isNotBlank() },
+                                                    ).joinToString(" · ").ifEmpty { null }
                                                     if (inlineImage) {
                                                         message.text?.let { MessageText(it, Modifier.padding(8.dp), style = type.bodyMedium) }
                                                         imageContent(message)
@@ -364,7 +366,9 @@ fun HaydnThreadScreen(
                                                         message.voiceCaption?.let { Text(it, style = type.bodyLarge) }
                                                     } else {
                                                         val content = @Composable {
-                                                            MessageContent(fixture, message, TransferStyle.Ring) { text, style ->
+                                                            MessageContent(fixture, message, TransferStyle.Ring) { text, normal ->
+                                                                val style = if (!message.deleted) normal
+                                                                    else normal.copy(color = colors.onSurfaceVariant, fontStyle = FontStyle.Italic)
                                                                 if (time != null) TimestampedText(text, style, time)
                                                                 else MessageText(text, style = style)
                                                             }

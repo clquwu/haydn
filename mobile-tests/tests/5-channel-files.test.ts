@@ -110,7 +110,9 @@ test('a GIF from the server can be sent to a channel', async ({ phones: { alice,
   await alice.screen.getByLabel('GIFs').tap();
   await text(alice, 'Trending').first().tap();
   await expect(alice.screen.getByLabel('Favorite GIF').nth(1)).toBeVisible();
-  await alice.screen.getByLabel('party', { exact: false }).first().tap();
+  // The star is in the corner of its GIF. The titles are different on every server.
+  const star = (await alice.screen.getByLabel('Favorite GIF').first().boundingBox())!;
+  await alice.screen.tap(star.x - 20, star.y + star.height + 20);
   await arrivesBelow(bob, bob.screen.getByLabel('Animated GIF'), before);
 });
 

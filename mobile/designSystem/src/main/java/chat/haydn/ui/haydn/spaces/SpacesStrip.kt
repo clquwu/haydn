@@ -103,17 +103,16 @@ internal fun ColumnScope.ChannelList(
     space: Space, current: SpaceChannel?, voice: VoiceSession?, actions: SpacesActions,
     open: (SpaceChannel) -> Unit,
 ) {
-    var collapsed by remember { mutableStateOf(emptySet<ChannelSection>()) }
-    val sections = remember(space.channels) { space.channels.groupBy { it.section } }
+    var collapsed by remember { mutableStateOf(emptySet<String>()) }
+    val sections = remember(space.channels) { space.sections() }
     val c = MaterialTheme.colorScheme
     LazyColumn(
         Modifier.weight(1f).fillMaxWidth(),
         contentPadding = PaddingValues(start = 10.dp, end = 10.dp, bottom = 12.dp),
     ) {
         item { SpaceHeader(space, actions) }
-        ChannelSection.entries.forEach { section ->
+        sections.forEach { (section, channels) ->
             val expanded = section !in collapsed
-            val channels = sections[section].orEmpty()
             item(key = "section:$section") {
                 Row(
                     Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable(role = Role.Button) {
@@ -123,7 +122,7 @@ internal fun ColumnScope.ChannelList(
                 ) {
                     Icon(if (expanded) Icons.Rounded.ExpandMore else Icons.Rounded.ChevronRight,
                         null, Modifier.size(20.dp), tint = c.onSurfaceVariant)
-                    Text(section.title, Modifier.weight(1f).semantics { heading() },
+                    Text(section, Modifier.weight(1f).semantics { heading() },
                         style = MaterialTheme.typography.labelMedium, color = c.onSurfaceVariant,
                         fontWeight = FontWeight.Bold)
                     if (!expanded) Unread(channels.sumOf { it.unread }, channels.sumOf { it.mentions })
@@ -144,7 +143,7 @@ internal fun ColumnScope.ChannelList(
                         Row(Modifier.padding(start = 48.dp, top = 4.dp, bottom = 4.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                            MemberAvatar(listener.name, small = true)
+                            MemberAvatar(listener.name, small = true, account = listener.account)
                             Text(listener.name, Modifier.weight(1f, fill = false),
                                 style = MaterialTheme.typography.bodyMedium, color = c.onSurfaceVariant)
                             if (listener.muted) Icon(Icons.Rounded.MicOff, "Muted", Modifier.size(16.dp), c.onSurfaceVariant)

@@ -87,7 +87,7 @@ internal fun ChatPickerSheet(
 }
 
 /** What is left of [message] to send on, or null for a line about the chat itself or a file that is gone. */
-internal fun BetaMessage.canBeForwarded(): Boolean = !isNotice && !hiddenLocally && when {
+internal fun BetaMessage.canBeForwarded(): Boolean = !isNotice && !hiddenLocally && !isDeleted && when {
     voiceDurationMs != null -> !voiceObjectIdHex.isNullOrBlank() && !voiceKeyHex.isNullOrBlank() && !voiceSha256Hex.isNullOrBlank()
     fileName != null -> !fileObjectIdHex.isNullOrBlank() && !fileKeyHex.isNullOrBlank() && !fileSha256Hex.isNullOrBlank()
     else -> !text.isNullOrBlank()

@@ -117,6 +117,7 @@ fun HaydnInboxScreen(
 
             InboxSearchLayout(
                 initials = fixture.meInitials,
+                account = fixture.meAccount,
                 conversations = fixture.conversations,
                 onOpenConversation = onOpenConversation,
                 onProfileClick = onProfileClick,
@@ -426,6 +427,7 @@ internal fun HaydnConversationRow(
             initials = chat.initials,
             shape = if (chat.isGroup) RoundedCornerShape(16.dp) else CircleShape,
             group = chat.isGroup,
+            account = chat.account,
         )
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {

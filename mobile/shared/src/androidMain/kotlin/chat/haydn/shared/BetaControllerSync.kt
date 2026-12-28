@@ -427,8 +427,8 @@ private suspend fun AndroidHaydnBetaController.syncChat(groupId: String, sync: S
     }
     val latestMeta = bundle.conversationMeta[groupId] ?: return true
     if (latestMeta.enrollmentComplete && !isConversationFenced(groupId)) {
-        if (groupId in bundle.chatsWithOldName) {
-            runCatching { sendNewName(latestMeta) }.onFailure { syncIssues += "sending your new name" }
+        if (bundle.owesProfile(groupId)) {
+            runCatching { sendProfile(latestMeta) }.onFailure { syncIssues += "sending your name and picture" }
         }
         if (groupId in bundle.chatsToTellMuted) {
             runCatching { sendMutedGroups(latestMeta) }.onFailure { syncIssues += "muting a group" }

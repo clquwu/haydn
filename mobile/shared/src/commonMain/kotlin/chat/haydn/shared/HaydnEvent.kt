@@ -56,6 +56,11 @@ data class HaydnEvent(
                 require(isNonZeroHex32(kind.targetIdHex))
                 kind.emoji?.let { require(it.isNotEmpty() && it.encodeToByteArray().size <= 32) }
             }
+            is EventKind.Edit -> {
+                require(isNonZeroHex32(kind.targetIdHex)) { "invalid edit" }
+                require(kind.body.isNotBlank() && kind.body.encodeToByteArray().size <= MAX_TEXT_BODY_BYTES) { "text body must be 1..$MAX_TEXT_BODY_BYTES bytes" }
+            }
+            is EventKind.Delete -> require(isNonZeroHex32(kind.targetIdHex)) { "invalid deletion" }
             is EventKind.ReadReceipt -> require(isNonZeroHex32(kind.upToIdHex)) { "invalid read receipt" }
             is EventKind.MutedGroups -> require(kind.groups.size <= EventKind.MutedGroups.MOST && kind.groups.all { it.length == 64 }) {
                 "invalid muted groups"
@@ -109,8 +114,9 @@ data class HaydnEvent(
             }
             is EventKind.Profile -> require(
                 kind.displayName == kind.displayName.trim() && kind.displayName.isNotEmpty() &&
-                    DisplayNamePolicy.fits(kind.displayName) && kind.displayName.none(DisplayNamePolicy::isInvisibleControl),
-            ) { "invalid display name" }
+                    DisplayNamePolicy.fits(kind.displayName) && kind.displayName.none(DisplayNamePolicy::isInvisibleControl) &&
+                    (kind.picture?.length ?: 0) <= EventKind.Profile.MAX_PICTURE_LENGTH,
+            ) { "invalid profile" }
             is EventKind.ChatServers -> require(kind.servers.size in 1..2 && kind.servers.all { it.length in 8..300 } && kind.revision > 0) {
                 "invalid chat servers"
             }
@@ -209,7 +215,7 @@ data class HaydnEvent(
         }
 
         /** These say nothing that people would miss. */
-        private val QUIET_KINDS = setOf("reaction", "delivery_receipt", "read_receipt", "call_ice", "call_end", "profile")
+        private val QUIET_KINDS = setOf("reaction", "delivery_receipt", "read_receipt", "call_ice", "call_end", "profile", "delete")
 
         /**
          * A later version, or values that this app doesn't know in a kind that it does know, like a new group action.
@@ -249,6 +255,16 @@ sealed class EventKind {
         /** The same as [Text.replyToSender]. */
         @SerialName("target_sender") val targetSender: String? = null,
     ) : EventKind()
+
+    /** Another text for a message of the same sender. The latest one counts. */
+    @Serializable
+    @SerialName("edit")
+    data class Edit(@SerialName("target_id") val targetIdHex: String, val body: String) : EventKind()
+
+    /** Takes a message of the same sender away from everyone in the chat. */
+    @Serializable
+    @SerialName("delete")
+    data class Delete(@SerialName("target_id") val targetIdHex: String) : EventKind()
 
     @Serializable
     @SerialName("voice_note")
@@ -313,7 +329,20 @@ sealed class EventKind {
     /** The sender's new name. Apps from before December 2026 skip it. */
     @Serializable
     @SerialName("profile")
-    data class Profile(@SerialName("display_name") val displayName: String) : EventKind()
+    data class Profile(
+        @SerialName("display_name") val displayName: String,
+        /**
+         * A small picture in base64, empty for none any more. Null says nothing about it. It fits into a message of the same
+         * size as a longer text, so servers can't tell that it is one.
+         */
+        val picture: String? = null,
+    ) : EventKind() {
+        companion object {
+            /** With a name and everything around it, the event still fits into 8 KB. */
+            const val MAX_PICTURE_BYTES = 5_700
+            const val MAX_PICTURE_LENGTH = (MAX_PICTURE_BYTES + 2) / 3 * 4
+        }
+    }
 
     /**
      * The sender has read everything up to this message of the other person. Only in chats between two people, and only while

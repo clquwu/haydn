@@ -105,6 +105,10 @@ data class SpaceChannelInfo(
     @SerialName("min_send_perm") val minSendPerm: Long = 2L,
     @SerialName("coppice_group_id_hex") val coppiceGroupIdHex: String? = null,
     @SerialName("slow_mode_secs") val slowModeSecs: Int = 0,
+    /** Channels with the same one are shown together under it. */
+    val category: String = "",
+    /** The hub sends the channels in order. This only counts for the anchor. */
+    val position: Int = 0,
     val unreadCount: Int = 0,
     /** How many of those are for this account. */
     val unreadMentions: Int = 0,
@@ -118,6 +122,10 @@ data class SpaceChannelInfo(
     val needsUpdate: Boolean
         get() = kind == SpaceChannelKind.UNKNOWN || privacyTier == SpaceChannelPrivacyTier.UNKNOWN
 }
+
+/** A channel and the category it goes under, if any. */
+@Serializable
+data class PlacedChannel(@SerialName("channel_id") val channelId: String, val category: String = "")
 
 @Serializable
 data class SpaceMemberInfo(
@@ -166,6 +174,8 @@ data class SpaceManifestInfo(
     @SerialName("revocation_root_hex") val revocationRootHex: String = "",
     @SerialName("member_count") val memberCount: Long = 1L,
     @SerialName("updated_at_ms") val updatedAtMs: Long = 0L,
+    /** The hash of a picture that the hub has. */
+    val icon: String = "",
 ) {
     /** Hubs leave both out for anybody who isn't in the Space. */
     val isForMember get() = inviteCode.isNotEmpty() || adminAccounts.isNotEmpty()
@@ -561,6 +571,8 @@ data class BetaSpace(
     /** The invite code this account joined with while the main hub was away, until that one knows the account too. */
     val joinMainWith: String = "",
     val alerts: SpaceAlerts = SpaceAlerts.MENTIONS,
+    /** Its servers and members see the profile picture of this account. */
+    val showsMyPicture: Boolean = false,
 ) {
     val id: String get() = manifest.spaceId
     /** All hubs in the Space's settings, the one everyone should use first. */
@@ -947,10 +959,14 @@ object SpaceManifestVerifier {
             appendLengthPrefixed(buf, ch.minSendPerm.toString().encodeToByteArray())
             appendLengthPrefixed(buf, (ch.coppiceGroupIdHex ?: "").encodeToByteArray())
             appendLengthPrefixed(buf, ch.slowModeSecs.toString().encodeToByteArray())
+            if (ch.category.isNotEmpty() || ch.position != 0) {
+                for (field in listOf("place", ch.category, ch.position.toString())) appendLengthPrefixed(buf, field.encodeToByteArray())
+            }
         }
         appendLengthPrefixed(buf, manifest.membershipRootHex.encodeToByteArray())
         appendLengthPrefixed(buf, manifest.revocationRootHex.encodeToByteArray())
         appendLengthPrefixed(buf, manifest.memberCount.toString().encodeToByteArray())
+        if (manifest.icon.isNotEmpty()) for (field in listOf("icon", manifest.icon)) appendLengthPrefixed(buf, field.encodeToByteArray())
         return PlatformCrypto.sha256(buf.toByteArray()).toHexLower()
     }
 

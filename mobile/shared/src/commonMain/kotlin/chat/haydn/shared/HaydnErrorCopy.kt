@@ -5,6 +5,7 @@ open class NotDoneException(val userMessage: String) : IllegalStateException(use
 
 /** Only show known, user-facing messages. Other failures can contain server replies or local paths. */
 object HaydnErrorCopy {
+    internal const val OLD_HUB_SORT = "This Space’s server is too old for this. Nothing was changed."
     internal const val OLD_HUB = "This Space’s server is too old to change who can post. Everything else was saved."
     internal const val SERVER_ADDRESS = "Enter a server address starting with https://"
     internal const val SETUP_PENDING = "Waiting for the servers to confirm your account. Connect to the internet and try again."

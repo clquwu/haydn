@@ -969,7 +969,7 @@ internal class ArchiveSync(
                     if (farBehind) entry.copy(replyPreviewText = null) else entry
                 } ?: continue
                 if (isArchived) {
-                    if (!entry.sentToSome) changed += entry
+                    if (!entry.sentToSome || entry.editedAtMs != null) changed += entry
                     continue
                 }
                 if (cut && room <= 0) {
@@ -1122,6 +1122,7 @@ internal fun BetaMessage.toArchive(conversationId: String, disappearing: Set<Str
         createdAtMs = createdAtMs,
         notSent = fromMe && (delivery == BetaDeliveryStatus.FAILED || delivery == BetaDeliveryStatus.QUARANTINED_REVOKED),
         sentToSome = fromMe && delivery == BetaDeliveryStatus.SENT_TO_SOME,
+        editedAtMs = editedAtMs,
     )
 }
 
@@ -1134,6 +1135,7 @@ internal fun ArchivedTextMessage.toMessage(timeLabel: String) = BetaMessage(
     replyPreviewText = replyPreviewText,
     createdAtMs = createdAtMs,
     timeLabel = timeLabel,
+    editedAtMs = editedAtMs,
     delivery = when {
         !fromMe -> null
         notSent -> BetaDeliveryStatus.FAILED
@@ -1143,14 +1145,16 @@ internal fun ArchivedTextMessage.toMessage(timeLabel: String) = BetaMessage(
 )
 
 /** Puts messages from the backup into restored chats. A chat that goes on here has its own history. */
+private fun List<BetaMessage>.lastEdited() = sortedByDescending { it.editedAtMs ?: 0L }.distinctBy { it.eventIdHex }
+
 internal fun List<BetaConversation>.withArchived(messages: List<BetaMessage>, conversationId: String): List<BetaConversation> {
     val known = firstOrNull { it.id == conversationId }
     if (known != null) {
         if (!known.isReadOnlyArchive || known.isLocalCoppiceBacked) return this
-        val merged = known.copy(messages = (known.messages + messages).distinctBy { it.eventIdHex }.sortedBy { it.createdAtMs })
+        val merged = known.copy(messages = (known.messages + messages).lastEdited().sortedBy { it.createdAtMs })
         return map { if (it.id == conversationId) merged else it }
     }
-    val sorted = messages.distinctBy { it.eventIdHex }.sortedBy { it.createdAtMs }
+    val sorted = messages.lastEdited().sortedBy { it.createdAtMs }
     return this + BetaConversation(
         id = conversationId,
         title = sorted.firstOrNull { !it.fromMe && !it.senderName.isNullOrBlank() }?.senderName ?: "Restored chat",

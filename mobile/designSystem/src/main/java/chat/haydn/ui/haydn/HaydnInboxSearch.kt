@@ -2,6 +2,8 @@
 
 package chat.haydn.ui.haydn
 
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.foundation.Image
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.animateFloatAsState
@@ -131,6 +133,7 @@ internal class MessageSearchState {
 @Composable
 internal fun InboxSearchLayout(
     initials: String,
+    account: String? = null,
     conversations: List<ConversationItem>,
     onOpenConversation: ((String) -> Unit)?,
     onProfileClick: (() -> Unit)?,
@@ -163,6 +166,7 @@ internal fun InboxSearchLayout(
             searchMessages = onSearchMessages != null && onOpenMessageHit != null,
             onDismiss = ::dismiss,
             onProfile = { (onProfileClick ?: actions?.devices)?.invoke() },
+            account = account,
         )
         Box(Modifier.fillMaxWidth().weight(1f)) {
             Box(
@@ -237,6 +241,7 @@ internal fun SearchPill(
     onDismiss: () -> Unit,
     onProfile: () -> Unit,
     searchMessages: Boolean = false,
+    account: String? = null,
 ) {
     val motion = MaterialTheme.motionScheme
     val colors = MaterialTheme.colorScheme
@@ -303,7 +308,9 @@ internal fun SearchPill(
                     onClick = onProfile,
                     modifier = Modifier.semantics { contentDescription = "My card and devices" },
                 ) {
-                    BadgeText(initials, style = MaterialTheme.typography.titleSmall)
+                    val picture = account?.let { LocalPictures.current(it) }
+                    if (picture != null) Image(picture, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+                    else BadgeText(initials, style = MaterialTheme.typography.titleSmall)
                 }
             }
         }

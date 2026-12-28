@@ -1,5 +1,6 @@
 package chat.haydn.ui.haydn.spaces
 
+import androidx.compose.ui.graphics.ImageBitmap
 import android.net.Uri
 import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.runtime.Composable
@@ -82,7 +83,7 @@ class VoicePlayback(
 
 data class SpaceChannelRef(val id: String, val name: String)
 
-data class Listener(val name: String, val muted: Boolean = false)
+data class Listener(val name: String, val muted: Boolean = false, val account: String? = null)
 
 data class VoiceSession(
     val spaceId: String,
@@ -110,6 +111,8 @@ data class SpaceChannel(
     val topic: String = "",
     /** How many unread messages mention the user or answer them. */
     val mentions: Int = 0,
+    /** Where an admin put it. Those without one are shown by their kind. */
+    val category: String = "",
 ) {
     val section get() = when (kind) {
         ChannelKind.Stage -> ChannelSection.Voice
@@ -137,9 +140,16 @@ data class Space(
     val hubs: String,
     val channels: List<SpaceChannel>,
     val id: String = name,
+    val icon: ImageBitmap? = null,
 ) {
     val unread get() = channels.sumOf { it.unread }
     val mentions get() = channels.sumOf { it.mentions }
+
+    /** What the list shows, in this order. The kinds stay as long as nobody made a category, also empty ones. */
+    fun sections(): List<Pair<String, List<SpaceChannel>>> {
+        if (channels.none { it.category.isNotBlank() }) return ChannelSection.entries.map { kind -> kind.title to channels.filter { it.section == kind } }
+        return channels.groupBy { it.category.ifBlank { it.section.title } }.toList()
+    }
 
     fun channel(id: String?) = channels.firstOrNull { it.id == id && it.kind != ChannelKind.Stage }
         ?: channels.firstOrNull { it.kind != ChannelKind.Stage && it.kind != ChannelKind.Newer }

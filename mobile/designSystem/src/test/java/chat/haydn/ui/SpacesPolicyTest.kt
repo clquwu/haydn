@@ -31,6 +31,17 @@ class SpacesPolicyTest {
         assertTrue(voice.all { it.notice.badge == "Audio only" && !it.canChat })
     }
 
+    @Test fun channelsAreShownByKindUntilThereIsACategory() {
+        val space = spaces.first()
+        assertEquals(ChannelSection.entries.map { it.title }, space.sections().map { it.first })
+        assertEquals(space.channels.size, space.sections().sumOf { it.second.size })
+        val sorted = space.copy(channels = space.channels.map { if (it.name == "lounge" || it.id == "general") it.copy(category = "Evenings") else it })
+        val evenings = sorted.sections().single { it.first == "Evenings" }.second
+        assertEquals(setOf("general", "lounge"), evenings.map { it.name }.toSet())
+        assertEquals(space.channels.map { it.id }.toSet(), sorted.sections().flatMap { it.second }.map { it.id }.toSet())
+        assertTrue(sorted.sections().none { it.second.isEmpty() })
+    }
+
     @Test fun honestLabelsAndGatedVault() {
         assertEquals("Public", ChannelKind.Public.notice(false).badge)
         assertEquals("Members and the hosting server can read public channels.", ChannelKind.Public.notice(false).detail)

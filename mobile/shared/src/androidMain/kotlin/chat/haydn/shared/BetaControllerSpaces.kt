@@ -1,6 +1,7 @@
 package chat.haydn.shared
 
 import android.os.SystemClock
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.conflate
@@ -758,7 +759,7 @@ private fun AndroidHaydnBetaController.candidateHubsFor(spaceId: String): AskedS
     return AskedSpace(target, target.hubsToAsk(app), app.meAccountIdHex)
 }
 
-private fun BetaSpace.hubsToAsk(app: HaydnAppState): List<String> = SpaceHubFailoverPolicy.orderedCandidateHubs(
+internal fun BetaSpace.hubsToAsk(app: HaydnAppState): List<String> = SpaceHubFailoverPolicy.orderedCandidateHubs(
     manifestHubs = listOf(activeHubUrl) + hubs,
     fallbackHubs = fallbackFor(this, app),
 )
@@ -858,6 +859,30 @@ internal suspend fun AndroidHaydnBetaController.toggleSpaceMessageReactionNow(
 internal fun BetaSpace.wantsReaction(channelId: String, eventId: String, emoji: String, me: String, found: SpaceMessageInfo?): Boolean? {
     val shown = found ?: messagesByChannel[channelId]?.firstOrNull { it.eventId == eventId }
     return shown?.let { me !in it.reactions[emoji].orEmpty() }
+}
+
+/** A hub that doesn't know the question answers as if there was no such Space. */
+private suspend fun <T> onNewHub(work: suspend () -> T): T = try {
+    work()
+} catch (e: SpaceHttpStatusException) {
+    throw if (e.statusCode == 404 || e.statusCode == 405) NotDoneException(HaydnErrorCopy.OLD_HUB_SORT) else e
+}
+
+internal suspend fun AndroidHaydnBetaController.updateSpaceNow(spaceId: String, name: String?, description: String?, icon: ByteArray?): SpaceManifestInfo =
+    onNewHub { changeSettings(spaceId) { (_, hubs, me) -> updateSpace(hubs, me, spaceId, name?.trim(), description?.trim(), icon) } }
+        .also { if (icon != null && it.icon.isNotEmpty()) stateStore.mediaCache.put("icon:${it.icon}", icon) }
+
+internal suspend fun AndroidHaydnBetaController.sortSpaceChannelsNow(spaceId: String, channels: List<PlacedChannel>): SpaceManifestInfo =
+    onNewHub { changeSettings(spaceId) { (_, hubs, me) -> sortChannels(hubs, me, spaceId, channels) } }
+
+/** Only reads, so it doesn't take the transaction lock. */
+internal suspend fun AndroidHaydnBetaController.spaceIconNow(spaceId: String): ByteArray? {
+    val app = state.value
+    val space = app.spaces.firstOrNull { it.id == spaceId } ?: return null
+    val id = space.manifest.icon.ifEmpty { return null }
+    withContext(Dispatchers.IO) { stateStore.mediaCache.get("icon:$id") }?.let { return it }
+    return spaceClient().picture(space.hubsToAsk(app), app.meAccountIdHex, spaceId, id)
+        ?.also { withContext(Dispatchers.IO) { stateStore.mediaCache.put("icon:$id", it) } }
 }
 
 internal suspend fun AndroidHaydnBetaController.updateSpaceChannelNow(

@@ -63,6 +63,11 @@ class MediaCache(private val folder: File, private val maxBytes: Long = MAX_BYTE
         quietly { remove(file(id, it)) }
     }
 
+    @Synchronized
+    fun keepOnly(ids: Collection<String>) {
+        quietly { secret -> files().filter { it !in ids.mapTo(HashSet()) { id -> file(id, secret) } }.forEach(::remove) }
+    }
+
     /** For a wiped account. The next one gets another key. */
     @Synchronized
     fun clear() {

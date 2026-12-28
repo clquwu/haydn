@@ -21,7 +21,11 @@ internal fun SpaceManagement(
 ) {
     val access = roster.access
     val manifest = space.manifest
+    if (access.admin) {
+        ExpandableRow("Name and icon", Icons.Rounded.Edit) { SpaceLook(space, controller, action) }
+    }
     if (access.channels) {
+        ExpandableRow("Order and categories", Icons.Rounded.SwapVert) { SortChannels(space, controller, action) }
         ExpandableRow("Channel settings", Icons.Rounded.Tune) {
             ChannelSettings(space, channelId, access, controller, action)
         }

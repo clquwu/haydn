@@ -2,6 +2,9 @@
 
 package chat.haydn.ui.variants.codex
 
+import chat.haydn.ui.haydn.LocalPictures
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -57,7 +60,13 @@ fun Monogram(
     shape: Shape = CircleShape,
     group: Boolean = false,
     modifier: Modifier = Modifier,
+    account: String? = null,
 ) {
+    val picture = account?.let { LocalPictures.current(it) }
+    if (picture != null) {
+        Image(picture, null, modifier.size(48.dp).clip(shape), contentScale = ContentScale.Crop)
+        return
+    }
     val colors = MaterialTheme.colorScheme
     val (fill, ink) = when {
         group -> colors.tertiaryContainer to colors.onTertiaryContainer

@@ -958,8 +958,10 @@ internal suspend fun AndroidHaydnBetaController.pollConversationMessages(meta: C
 
     var peerName = convo.title
     var newNameAtMs: Long? = null
+    var newPicture: ByteArray? = null
     var servers = liveMeta
     var ringing: RingingCall? = null
+    val changes = mutableListOf<MessageChange>()
 
     fun addNotice(notice: BetaMessage) {
         mutableMsgs.add(notice)
@@ -1152,10 +1154,15 @@ internal suspend fun AndroidHaydnBetaController.pollConversationMessages(meta: C
                 timed = timed.withReadByPeer(k.upToIdHex, safeTs, mutableMsgs, hydratedOlderMessages[convo.id].orEmpty())
             }
             is EventKind.MutedGroups -> quietGroups = k.groups
-            is EventKind.Profile -> DisplayNamePolicy.clean(k.displayName)?.takeIf { it != peerName }?.let { name ->
-                if (!convo.groupOnly && peerName != NEW_CONTACT) mutableMsgs.add(newNameNotice(peerName, name, safeTs, formatTime(safeTs)))
-                peerName = name
-                newNameAtMs = safeTs
+            is EventKind.Edit -> changes += MessageChange(k.targetIdHex, atMs = decoded.createdAtMs, text = k.body)
+            is EventKind.Delete -> changes += MessageChange(k.targetIdHex, atMs = decoded.createdAtMs)
+            is EventKind.Profile -> {
+                k.pictureBytes()?.let { newPicture = it }
+                DisplayNamePolicy.clean(k.displayName)?.takeIf { it != peerName }?.let { name ->
+                    if (!convo.groupOnly && peerName != NEW_CONTACT) mutableMsgs.add(newNameNotice(peerName, name, safeTs, formatTime(safeTs)))
+                    peerName = name
+                    newNameAtMs = safeTs
+                }
             }
             is EventKind.GroupSync -> {
                 if (liveMeta.hasSavedForGroup(msgCursor)) continue
@@ -1232,8 +1239,12 @@ internal suspend fun AndroidHaydnBetaController.pollConversationMessages(meta: C
             val at = newNameAtMs ?: return@let it
             it.withNameInGroups(meta.peerAccountIdHex, peerName) { before, now -> newNameNotice(before, now, at, formatTime(at)) }
         }.let { if (ringing == null) it else settled(it).copy(ringing = ringing) }.let(::settled)
-            .let { if (receivedUserMessage && foregroundThreadConversationId == convo.id) it.withReceiptDue(convo.id) else it },
+            .let { if (receivedUserMessage && foregroundThreadConversationId == convo.id) it.withReceiptDue(convo.id) else it }
+            .let { changes.fold(it) { b, change -> b.withWaitingChange(convo.id, change) }.withChangesMade(convo.id) },
     )
+    // After the messages. Without room for it, the picture from before stays.
+    newPicture?.let { picture -> runCatching { changePicture(meta.peerAccountIdHex, picture) { commitBundle(bundle.withPicture(meta.peerAccountIdHex, it)) } } }
+    runCatching { settleChanges() }
     noteQuilibriumWord(liveMeta, servers)
     stoppedBy?.let { throw it }
     if (convo.id in bundle.chatsToTellRead) tellReadSoon(convo.id)

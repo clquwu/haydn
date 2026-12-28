@@ -143,7 +143,7 @@ private fun AndroidHaydnBetaController.chatsWithNews(news: News, now: Long): Lis
         mark == null || changeMemory.watch.hasNews(chat, mark) || quilibriumHasNews(chat, news) || bundle.canStillSend(chat, ::isConversationFenced) ||
             // A sync does nothing in a stopped chat.
             !isConversationFenced(chat) &&
-            (chat in bundle.chatsWithOldName || chat in bundle.chatsToTellRead || chat in bundle.chatsToTellMuted || bundle.conversationMeta[chat]?.let { serversNeedWork(it) || quilibriumNeedsWork(it) } == true)
+            (bundle.owesProfile(chat) || chat in bundle.chatsToTellRead || chat in bundle.chatsToTellMuted || bundle.conversationMeta[chat]?.let { serversNeedWork(it) || quilibriumNeedsWork(it) } == true)
     }
 }
 

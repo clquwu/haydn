@@ -100,6 +100,8 @@ import chat.haydn.shared.awaitNews
 import chat.haydn.shared.KnownServers
 import chat.haydn.shared.BetaConversation
 import chat.haydn.shared.BetaMessage
+import chat.haydn.shared.canBeDeletedForEveryone
+import chat.haydn.shared.hasEditableText
 import chat.haydn.shared.BetaTrustStatus
 import chat.haydn.shared.PlatformCrypto
 import chat.haydn.shared.screenLockMissing
@@ -235,7 +237,7 @@ class MainActivity : FragmentActivity() {
         setContent {
             CompositionLocalProvider(LocalSimulatedDeviceFrame provides false) {
                 val currentDeepLink = waiting.chatInvite
-                HaydnBetaApp(
+                ProvidePictures(remember { HaydnAppControllerHolder.get(applicationContext) }) { HaydnBetaApp(
                     activity = this@MainActivity,
                     deepLinkIntentId = currentDeepLink?.first ?: 0L,
                     deepLinkToken = currentDeepLink?.second,
@@ -257,7 +259,7 @@ class MainActivity : FragmentActivity() {
                         }
                         startActivity(Intent.createChooser(shareIntent, "Share Haydn invite"))
                     },
-                )
+                ) }
             }
         }
     }
@@ -599,6 +601,9 @@ private fun HaydnBetaApp(
     var actionTargetMessageId by rememberSaveable { mutableStateOf<String?>(null) }
     /** The chat and message to forward. From a Space there is only text. */
     var forwarding by remember { mutableStateOf<Pair<BetaConversation?, BetaMessage>?>(null) }
+    // The chat and the message in it.
+    var editing by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var deleting by remember { mutableStateOf<Pair<String, String>?>(null) }
     /** What another app shared, and the chat that was chosen for it. */
     var sharingTo by remember { mutableStateOf<Pair<String, SharedIn>?>(null) }
     val replyTargetMessageId = activity.drafts.replyIn(state.meAccountIdHex, state.activeConversationId)
@@ -1975,7 +1980,7 @@ private fun HaydnBetaApp(
                                     MessageBarActions(
                                         messageId = id,
                                         onDismiss = { actionTargetMessageId = null },
-                                        onReact = if (readOnly) null else { emoji ->
+                                        onReact = if (readOnly || target.isDeleted) null else { emoji ->
                                             scope.launch {
                                                 // The same one again takes it back.
                                                 val mine = target.reactions[state.meAccountIdHex]
@@ -1986,12 +1991,16 @@ private fun HaydnBetaApp(
                                                 }
                                             }
                                         },
-                                        onReply = if (readOnly) null else ({ activity.drafts.startReply(state.meAccountIdHex, activeThreadConvo.id, id) }),
+                                        onReply = if (readOnly || target.isDeleted) null else ({ activity.drafts.startReply(state.meAccountIdHex, activeThreadConvo.id, id) }),
                                         onCopy = target.text?.takeIf { it.isNotBlank() }?.let { text -> { copyMessage(context, text) } },
                                         onForward = if (target.canBeForwarded()) ({ forwarding = activeThreadConvo to target }) else null,
                                         onSaveFile = savedName?.let { name ->
                                             { saveFile(activeThreadConvo.id, id, name) }
                                         },
+                                        onEdit = if (readOnly || !target.canBeDeletedForEveryone || !target.hasEditableText) null
+                                        else ({ editing = activeThreadConvo.id to id }),
+                                        onDelete = if (readOnly || !target.canBeDeletedForEveryone) null
+                                        else ({ deleting = activeThreadConvo.id to id }),
                                         onHide = {
                                             if (id == activeVoiceMessageId) releaseActiveAudio()
                                             saving { controller.hideMessageLocally(activeThreadConvo.id, id) }
@@ -2277,6 +2286,21 @@ private fun HaydnBetaApp(
             )
         }
 
+        editing?.let { (chat, id) ->
+            val message = state.conversations.firstOrNull { it.id == chat }?.messages?.firstOrNull { it.eventIdHex == id && it.hasEditableText }
+            EditMessageSheet(message, onDismiss = { editing = null }) { text -> controller.editMessage(chat, id, text) }
+        }
+        deleting?.let { (chat, id) ->
+            DeleteMessageDialog(onDismiss = { deleting = null }) {
+                deleting = null
+                if (id == activeVoiceMessageId) releaseActiveAudio()
+                scope.launch {
+                    controller.deleteForEveryone(chat, id).onFailure {
+                        Toast.makeText(context, sendError(it, "Couldn’t delete the message. Try again."), Toast.LENGTH_LONG).show()
+                    }
+                }
+            }
+        }
         forwarding?.let { (from, message) ->
             ChatPickerSheet("Forward to", "Forward", state, MOST_FORWARDS, onDismiss = { forwarding = null }) { chats ->
                 forwarding = null
@@ -2377,6 +2401,7 @@ private fun HaydnBetaApp(
                 call = activeCall,
                 controller = controller,
                 privacyClaims = state.conversations.any { it.id == activeCall.conversationId && it.isLocalCoppiceBacked },
+                account = state.conversations.firstOrNull { it.id == activeCall.conversationId && !it.isGroup }?.peerAccountIdHex,
                 onAnswer = { video -> requestCall(CallAction.Answer(callId, video)) },
                 onResumeVideo = { requestCall(CallAction.ResumeVideo(callId)) },
                 onHangup = { scope.launch { withContext(NonCancellable) { controller.endActiveCall("hangup", callId) } } },

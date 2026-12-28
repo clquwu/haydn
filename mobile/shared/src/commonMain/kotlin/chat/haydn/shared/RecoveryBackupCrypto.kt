@@ -496,6 +496,7 @@ data class ArchivedTextMessage(
     @EncodeDefault(EncodeDefault.Mode.NEVER) val notSent: Boolean = false,
     /** Not everyone in the group had it. */
     @EncodeDefault(EncodeDefault.Mode.NEVER) val sentToSome: Boolean = false,
+    @EncodeDefault(EncodeDefault.Mode.NEVER) val editedAtMs: Long? = null,
 )
 
 @Serializable

@@ -112,6 +112,8 @@ data class ConversationItem(
     val pinned: Boolean = false,
     /** The user wants to come back to it, although everything in it was read. */
     val markedUnread: Boolean = false,
+    /** The other person, not in a group. */
+    val account: String? = null,
 ) {
     val unread get() = unreadCount > 0 || markedUnread
 
@@ -141,6 +143,10 @@ data class ChatMessage(
     val isNotice: Boolean = false,
     /** 0 when unknown. */
     val sentAtMs: Long = 0,
+    val edited: Boolean = false,
+    /** The text only says so. */
+    val deleted: Boolean = false,
+    val senderAccount: String? = null,
 )
 
 /** A conversation a newly linked browser can't open yet, worded around a person. */
@@ -203,6 +209,9 @@ data class HaydnFixture(
     val isEnrolling: Boolean = false,
     /** Null for one-to-one chats. The group roster includes the local user. */
     val groupMemberNames: List<String>? = null,
+    val meAccount: String? = null,
+    /** The other person in the open chat, not in a group. */
+    val activeAccount: String? = null,
 ) {
     val activeConversationInitials: String
         get() = activeConversationTitle.split(" ").take(2).joinToString("") { firstLetter(it) }

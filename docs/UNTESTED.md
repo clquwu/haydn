@@ -17,6 +17,8 @@ Already covered on two phones: setup, invites, text, reply, reaction, offline se
 - [x] The "Device changed" screen through to a replacement chat
 - [x] Archive a chat, and start a new one with the same person
 - [x] Hide a message on this phone
+- [x] Edit a message, and delete it for everybody: in a chat and in a group, also for a phone that was offline, and before it was sent
+- [ ] The same for a message that is no longer loaded, and after a restore (U)
 - [x] Older messages load by themselves in a long chat, and jumping to a search result
 - [x] Read receipts: “Read” appears once the other person has the message on the screen, and for neither of the two when one turns them off
 - [x] The question before a photo goes out without its location: only when it has one, and not any more after **Don’t show this again**
@@ -193,6 +195,9 @@ Not in the first version, so none of this holds up the launch.
 - [x] A raised hand is up again after the network was gone for a moment
 - [x] A post sent while the phone goes back to the main hub arrives there once (U for each step)
 - [x] A post written without a network is sent once, also after Haydn was closed
+- [ ] A profile picture: a contact sees it, after a restart too, until it is removed. In a Space only after turning it on there
+- [ ] A profile picture in a group with somebody who is no contact, and in calls
+- [ ] Another name and an icon for a Space, channels in another order and under categories, also on a backup hub
 - [x] Several Spaces keep their names, channels, unread counts and drafts apart
 - [x] A vault deleted and made again with the same name and other people: the earlier member can't write to the new one's group, and the new one is offered its own (U)
 - [x] A vault renamed while an invited phone is offline: that phone is still offered its group (U)

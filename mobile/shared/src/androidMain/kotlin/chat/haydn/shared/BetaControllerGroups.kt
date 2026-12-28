@@ -389,8 +389,9 @@ internal suspend fun AndroidHaydnBetaController.handleIncomingGroupSync(
             fun newId() = known.newId(innerEvent.eventIdHex, senderAccountIdHex).also { newId = it }
             // If the app ends before the caller saves, the disk doesn't know that this was read either, so it is read again.
             fun keep(next: PersistedBetaBundle) = keepOutcome(alongside(next.withReusedId(gid, newId)), savedLater = true)
-            fun show(message: BetaMessage) =
-                keep(bundle.withIncomingMessage(gid, message.copy(senderAccount = senderAccountIdHex), open = foregroundThreadConversationId == gid))
+            fun show(message: BetaMessage) = keep(
+                bundle.withIncomingMessage(gid, message.copy(senderAccount = senderAccountIdHex), open = foregroundThreadConversationId == gid).withChangesMade(gid),
+            )
 
             when (val k = innerEvent.kind) {
                 is EventKind.Text -> {
@@ -426,6 +427,8 @@ internal suspend fun AndroidHaydnBetaController.handleIncomingGroupSync(
                     val target = known.meant(k.targetIdHex, k.targetSender) ?: return
                     keep(bundle.withReaction(gid, target, senderAccountIdHex, k.emoji, hydratedOlderMessages))
                 }
+                is EventKind.Edit -> keep(bundle.withGroupChange(gid, MessageChange(k.targetIdHex, senderAccountIdHex, atMs = innerEvent.createdAtMs, text = k.body)))
+                is EventKind.Delete -> keep(bundle.withGroupChange(gid, MessageChange(k.targetIdHex, senderAccountIdHex, atMs = innerEvent.createdAtMs)))
                 is EventKind.VoiceNote -> {
                     val messageId = newId() ?: return
                     val msg = BetaMessage(

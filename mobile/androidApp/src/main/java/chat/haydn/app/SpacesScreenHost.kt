@@ -65,9 +65,10 @@ internal fun SpacesScreenHost(
     val request = sheet
     val roster = rememberSpaceRoster(space, appState.meAccountIdHex, controller, request)
     val access = roster.access
-    val spaces = remember(appState.spaces, appState.conversations, voice, sid, access) {
+    val icons = rememberSpaceIcons(appState.spaces, controller)
+    val spaces = remember(appState.spaces, appState.conversations, voice, sid, access, icons) {
         appState.spaces.map { item ->
-            item.toSpace(voice, appState.conversations, if (item.id == sid) access else SpaceAccess())
+            item.toSpace(voice, appState.conversations, if (item.id == sid) access else SpaceAccess(), icons[item.manifest.icon])
         }
     }
     var channelId by rememberSaveable(sid) {
@@ -135,6 +136,7 @@ internal fun SpacesScreenHost(
         if (!reading || vault == null || vault.unreadCount == 0) return@LaunchedEffect
         lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) { saveOrSay({}) { controller.markRead(vault.id) } }
     }
+    ProvideSpacePictures(space, appState.pictures[appState.meAccountIdHex], controller) {
     HaydnSpacesScreen(
         spaces, sid, cid, feed.messages, voice,
         hub = hub, onHubChange = { hub = it }, searchQuery = feed.query, status = feed.status, sending = feed.sending,
@@ -165,6 +167,7 @@ internal fun SpacesScreenHost(
             },
         ),
     )
+    }
     SpaceNotices(appState, space, controller)
     // A Space that is added can become the open one before its sheet has closed. That must not end what the sheet is doing.
     key(request, sid.takeUnless { request?.page in addsSpace }) {
