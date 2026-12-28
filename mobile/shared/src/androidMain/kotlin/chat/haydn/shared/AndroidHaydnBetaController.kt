@@ -13,6 +13,8 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -126,7 +128,7 @@ class AndroidHaydnBetaController(
                                 )
                             }
                         } else {
-                            val meta = runCatching { ensureConversationAuthorizedForSend(cur.conversationId) }.getOrNull()
+                            val meta = runCatching { ensureAuthorizedForCall(cur.conversationId) }.getOrNull()
                             if (meta != null && meta.enrollmentComplete && !meta.egressFenced) {
                                 runCatching { enqueueAndTransmitControlEvent(meta, iceEvent) }
                             }
@@ -143,6 +145,13 @@ class AndroidHaydnBetaController(
                 val cur = synchronized(callSm) { callSm.state }
                 if (cur.callIdHex == callIdHex && cur.isGroupCall) {
                     controllerScope.launch { serializedTx { groupCallPeerLeft(callIdHex, peerKey) } }
+                    if (reason == NO_CALL_SERVER) noCallServer.tryEmit(Unit)
+                } else if (reason == NO_CALL_SERVER) {
+                    // The other phone may still be ringing.
+                    if (cur.callIdHex == callIdHex) {
+                        noCallServer.tryEmit(Unit)
+                        controllerScope.launch { endActiveCall(reason, callIdHex) }
+                    }
                 } else {
                     val ended = synchronized(callSm) {
                         callSm.endOnly(callIdHex, reason)?.also { _activeCall.value = callSm.resetToIdle() }
@@ -153,6 +162,7 @@ class AndroidHaydnBetaController(
             },
             onCameraFacing = { callIdHex, front -> synchronized(callSm) { _activeCall.value = callSm.onCameraFacing(callIdHex, front) } },
             onCameraFailed = { callIdHex -> synchronized(callSm) { _activeCall.value = callSm.onCameraFailed(callIdHex) } },
+            onPeerCamera = ::noteCamera,
         )
     }
 
@@ -165,6 +175,22 @@ class AndroidHaydnBetaController(
 
     override fun attachRemoteVideoSink(sink: Any?) {
         runCatching { webRtcEngine.attachRemoteVideoSink(sink as? org.webrtc.VideoSink) }
+    }
+
+    override fun attachPeerVideoSink(account: String, sink: Any?) {
+        runCatching { webRtcEngine.attachPeerVideoSink(account, sink as? org.webrtc.VideoSink) }
+    }
+
+    @Volatile
+    private var cameraOnAtMs = 0L
+
+    /** Somebody else in the group call turned their camera on or off. */
+    internal fun noteCamera(callIdHex: String, account: String, on: Boolean) = synchronized(callSm) {
+        val group = bundle.smallGroups[callSm.state.conversationId]
+        val camera = CallCamera(account, group?.memberDisplayNames?.get(account).orEmpty().ifEmpty { "Member" })
+        _activeCall.value = callSm.onCamera(callIdHex, camera, on)
+        val justNow = android.os.SystemClock.elapsedRealtime() - cameraOnAtMs < 5_000L
+        if (on && callSm.losesPlaceTo(account, bundle.appState.meAccountIdHex, justNow)) toggleCallVideo()
     }
 
     @OptIn(ExperimentalCoroutinesApi::class)
@@ -204,6 +230,8 @@ class AndroidHaydnBetaController(
     internal val browserChats = BrowserChats()
     internal val _state = MutableStateFlow(HaydnAppState())
     override val state: StateFlow<HaydnAppState> = _state.asStateFlow()
+
+    override val noCallServer = MutableSharedFlow<Unit>(extraBufferCapacity = 1, onBufferOverflow = BufferOverflow.DROP_OLDEST)
 
     internal val _activeCall = MutableStateFlow(ActiveCallState())
     override val activeCall: StateFlow<ActiveCallState> = _activeCall.asStateFlow()
@@ -264,6 +292,10 @@ class AndroidHaydnBetaController(
     internal val closeRetryAtMs = java.util.concurrent.ConcurrentHashMap<String, Long>()
     /** Read while the phone is locked: where to ask about a wake channel when the first server is down. */
     @Volatile internal var secondWakeServers: Map<String, String> = emptyMap()
+    /** By wake channel, the chats that go over Quilibrium. */
+    @Volatile internal var chatsOnNodes: Map<String, String> = emptyMap()
+    /** Chats with something that came from the nodes while the phone was locked. They are read first after that. */
+    internal val cameWhileLocked: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
     internal var cachedRelaySocks5: String = ""
     internal var cachedRelayOhttp: String = ""
     internal var cachedRelayClient: HttpRelayClient? = null
@@ -610,6 +642,7 @@ class AndroidHaydnBetaController(
         otherChatServers = bundle.chatServers(),
         keyring = serverKeyring,
         outages = serverOutages,
+        ticketServers = ticketServers,
         givesWay = if (givesWay) ({ waitingTurns.get() > 0 }) else null,
         // Only for servers on the signed list. Nobody else learns that somebody uses a server of their own.
         spareForwarders = { target -> serverList?.takeIf { it.identityOf(target) != null }?.let { list -> spareServers + list.servers.map { it.address } }.orEmpty() },
@@ -872,6 +905,10 @@ class AndroidHaydnBetaController(
     }
 
     internal val testBuild by lazy { appContext.isTestBuild() }
+
+    /** What a test put into the app's folder. Only for test builds. */
+    internal fun testLines(name: String): List<String>? =
+        runCatching { File(appContext.filesDir, name).readLines().map { it.trim() }.filter { it.isNotEmpty() } }.getOrNull()
 
     internal fun isDebuggableBuild(): Boolean = testBuild
 
@@ -1335,6 +1372,7 @@ class AndroidHaydnBetaController(
         tellAboutPhotoPlaces: Boolean?,
         askBeforeFiles: Boolean?,
         messagesOverQuilibrium: Boolean?,
+        hideFromSia: Boolean?,
     ) {
         val mustDropDirectVoice = serializedTx {
             val cur = bundle.appState
@@ -1357,6 +1395,7 @@ class AndroidHaydnBetaController(
                         tellAboutPhotoPlaces = tellAboutPhotoPlaces ?: cur.tellAboutPhotoPlaces,
                         askBeforeFiles = askBeforeFiles ?: cur.askBeforeFiles,
                         messagesOverQuilibrium = messagesOverQuilibrium ?: cur.messagesOverQuilibrium,
+                        hideFromSia = hideFromSia ?: cur.hideFromSia,
                     ),
                 ).let { if (readReceiptsEnabled == false) it.withoutReadReceipts() else it },
             )
@@ -2123,6 +2162,10 @@ class AndroidHaydnBetaController(
                     bundle.copy(
                         usedScopedReplayNonces = nextReplayMap,
                         blockedAccounts = if (blockSender) bundle.blockedAccounts + request.senderAccount else bundle.blockedAccounts,
+                        blockedNames = if (blockSender && request.senderDisplayName.isNotBlank()) {
+                            bundle.blockedNames + (request.senderAccount to request.senderDisplayName)
+                        } else bundle.blockedNames,
+                        unblocksToTell = if (blockSender) bundle.unblocksToTell - request.senderAccount else bundle.unblocksToTell,
                         pendingGroupRegistrations = bundle.pendingGroupRegistrations - decisionKey,
                         unnotifiedIncomingKeys = bundle.unnotifiedIncomingKeys.filterNot {
                             it == "hreq|${request.originOperatorUrl}|${request.id}"
@@ -2775,6 +2818,41 @@ class AndroidHaydnBetaController(
         }
     }
 
+    override val siaQuestion = SiaQuestion(PlatformCrypto::nowEpochMillis)
+
+    private val ticketServers = TicketServers()
+
+    private val siaFiles = SiaFiles(
+        read = { ticket, sha256, limitMs ->
+            SiaNative.read(ticket.text, sha256, HttpRelayClient.MAX_BLOB_BYTES, limitMs, ownNetwork = testBuild && ticket.fromTestServer)
+        },
+    )
+
+    /** The file straight from the Sia nodes, or `null` when it isn't there, they don't send it or it isn't [allowed]. */
+    private suspend fun fromSia(objectIdHex: String, sha256: String, servers: List<String>, afterFailure: Boolean = false, allowed: () -> Boolean): ByteArray? {
+        if (!allowed() || !siaFiles.worthTrying()) return null
+        val (server, answer) = relayClient().siaTicket(objectIdHex, servers, afterFailure) ?: return null
+        val ticket = SiaFiles.ticketOf(answer, server) ?: return null
+        // The switch can have been turned on, or a proxy set, while the server answered.
+        if (!allowed()) return null
+        val file = siaFiles.load(ticket, sha256)
+        if (testBuild) android.util.Log.i("HaydnSia", if (file == null) "nodes didn't send a file" else "read ${file.size} bytes from nodes")
+        return file
+    }
+
+    /** The servers don't send a file, and the person wants to stay hidden from the nodes. Only they can change that. */
+    private suspend fun askForSia(objectIdHex: String, sha256: String, servers: List<String>): ByteArray? {
+        fun wantsToHide() = bundle.appState.hideFromSia && bundle.appState.socks5ProxyAddress.isBlank()
+        // Without a ticket the nodes can't help either.
+        if (!wantsToHide() || relayClient().siaTicket(objectIdHex, servers, afterFailure = true) == null) return null
+        when (siaQuestion.ask()) {
+            SiaAnswer.WAIT -> return null
+            SiaAnswer.ALWAYS -> updatePrivacySettings(hideFromSia = false)
+            SiaAnswer.ONCE -> Unit
+        }
+        return fromSia(objectIdHex, sha256, servers, afterFailure = true, allowed = { bundle.appState.socks5ProxyAddress.isBlank() })
+    }
+
     override suspend fun downloadAndDecryptMedia(
         groupIdHex: String,
         objectIdHex: String,
@@ -2793,7 +2871,7 @@ class AndroidHaydnBetaController(
             val cacheTurn = stateStore.mediaCache.turn
             val cached = withContext(Dispatchers.IO) { stateStore.mediaCache.get("file:$objectIdHex") }
                 ?.takeIf { PlatformCrypto.sha256(it).toHexLower() == expectedShaLower }
-            val ciphertext = cached ?: when (
+            val ciphertext = cached ?: fromSia(objectIdHex, expectedShaLower, mirrorOperators, allowed = { bundle.appState.readsFromSia }) ?: when (
                 val res = relayClient().getEncryptedBlobChecked(
                     objectIdHex = objectIdHex,
                     mirrorOperators = mirrorOperators,
@@ -2806,7 +2884,7 @@ class AndroidHaydnBetaController(
                 is MediaDownloadResult.Corrupted ->
                     error(res.reason)
                 is MediaDownloadResult.Unavailable ->
-                    error(HaydnErrorCopy.FILE_UNAVAILABLE)
+                    askForSia(objectIdHex, expectedShaLower, mirrorOperators) ?: error(HaydnErrorCopy.FILE_UNAVAILABLE)
             }
             val key = keyHex.hexToBytes()
             val aad = "haydn.media.v1|$groupIdHex|$objectIdHex".toByteArray(Charsets.UTF_8)
@@ -2880,7 +2958,7 @@ class AndroidHaydnBetaController(
                 requireOpenGroup(conversationId)
                 val groupMeta = if (isGroup) bundle.smallGroups[conversationId] else null
                 val dmMeta = if (!isGroup) {
-                    val m = ensureConversationAuthorizedForSend(conversationId)
+                    val m = ensureAuthorizedForCall(conversationId)
                     require(m.enrollmentComplete) {
                         "Wait for this chat to finish setting up before starting a call."
                     }
@@ -2891,6 +2969,7 @@ class AndroidHaydnBetaController(
                     state.value.meAccountIdHex,
                     proofSigner("GET", "/v1/turn/credentials"),
                 )
+                val addressServers = addressServersFor(turnServers)
                 val callId = PlatformCrypto.randomBytes(16).toHexLower()
                 fun hungUp() = synchronized(callSm) { callSm.state.callIdHex } != callId
                 val callState = synchronized(callSm) {
@@ -2903,6 +2982,7 @@ class AndroidHaydnBetaController(
                         turnServers = turnServers,
                         isGroupCall = isGroup,
                         groupParticipants = groupMeta?.memberDisplayNames?.values?.toList().orEmpty(),
+                        addressServers = addressServers,
                     ).getOrThrow().also { _activeCall.value = it }
                 }
 
@@ -2922,6 +3002,7 @@ class AndroidHaydnBetaController(
                                     isGroupCall = true,
                                     iceMode = callState.iceMode,
                                     turnServers = callState.turnServers,
+                                    addressServers = callState.addressServers,
                                 )
                             }.getOrElse {
                                 groupCall.left(callId, peerAcct)
@@ -2954,6 +3035,7 @@ class AndroidHaydnBetaController(
                             isGroupCall = false,
                             iceMode = callState.iceMode,
                             turnServers = callState.turnServers,
+                            addressServers = callState.addressServers,
                         )
                         check(!hungUp())
                         val offerEvent = HaydnEvent(
@@ -2981,6 +3063,19 @@ class AndroidHaydnBetaController(
             }
         }
 
+    /**
+     * Nobody else is asked while a server for calls still answers, or while this phone hides its address. Ours may have
+     * stopped a moment ago, when the app doesn't know it yet, so each call asks.
+     */
+    private suspend fun addressServersFor(turnServers: List<TurnCredentials>): List<String> {
+        val app = bundle.appState
+        if (app.callsHideIp || app.relayConnected && turnServers.needTcp()) return emptyList()
+        val public = if (testBuild) testLines("address-servers") else null
+        val found = findAddressServer(relayClient().knownCallServers(), public ?: serverList?.addressServers.orEmpty().map { it.address }, app.meAccountIdHex)
+        if (testBuild) android.util.Log.i("HaydnCalls", "finds its address: ${if (found == null) "nowhere" else if (public?.contains(found) == true) "public" else "own"}")
+        return listOfNotNull(found)
+    }
+
     override suspend fun answerIncomingCall(callIdHex: String, withVideo: Boolean): Result<ActiveCallState> =
         aloneOnMicrophone {
             // Only a call this tap took over is ended when something fails, not one a first tap already answered.
@@ -2992,7 +3087,7 @@ class AndroidHaydnBetaController(
                 requireOpenGroup(convId)
                 val effectiveVideo = if (isGroup) false else withVideo
                 val dmMeta = if (!isGroup) {
-                    val m = ensureConversationAuthorizedForSend(convId)
+                    val m = ensureAuthorizedForCall(convId)
                     require(m.enrollmentComplete) {
                         "Wait for this chat to finish setting up before answering the call."
                     }
@@ -3002,8 +3097,9 @@ class AndroidHaydnBetaController(
                     state.value.meAccountIdHex,
                     proofSigner("GET", "/v1/turn/credentials"),
                 )
+                val addressServers = if (cur.iceMode == IceTransportMode.RELAY_ONLY) emptyList() else addressServersFor(turnServers)
                 val accepted = synchronized(callSm) {
-                    callSm.acceptIncomingMultiTurn(effectiveVideo, turnServers, callIdHex).getOrThrow().also { _activeCall.value = it }
+                    callSm.acceptIncomingMultiTurn(effectiveVideo, turnServers, callIdHex, addressServers).getOrThrow().also { _activeCall.value = it }
                 }
                 answering = accepted
                 // From here on it can't become a missed call.
@@ -3020,6 +3116,7 @@ class AndroidHaydnBetaController(
                     isGroupCall = isGroup,
                     iceMode = accepted.iceMode,
                     turnServers = accepted.turnServers,
+                    addressServers = accepted.addressServers,
                 )
 
                 val answerEvent = HaydnEvent(
@@ -3102,7 +3199,7 @@ class AndroidHaydnBetaController(
             } else {
                 // Audit R3-H02 / M-01: gate CallEnd on statement freshness & egress fence (never transmit stale ciphertext!)
                 val told = runCatching {
-                    val authedMeta = ensureConversationAuthorizedForSend(cur.conversationId)
+                    val authedMeta = ensureAuthorizedForCall(cur.conversationId)
                     if (authedMeta.enrollmentComplete && !authedMeta.egressFenced) enqueueAndTransmitControlEvent(authedMeta, endEvent) else null
                 }
                 // A locked phone can't send messages, and the server for them may be down. This way the other one still hears that the call is over.
@@ -3116,7 +3213,10 @@ class AndroidHaydnBetaController(
 
     override fun toggleCallSpeaker() = changeCall({ toggleSpeaker() }) { setSpeaker(it.speakerOn) }
 
-    override fun toggleCallVideo() = changeCall({ toggleVideo() }) { setVideoEnabled(it.videoEnabled) }
+    override fun toggleCallVideo() = changeCall({ toggleVideo() }) {
+        if (it.videoEnabled) cameraOnAtMs = android.os.SystemClock.elapsedRealtime()
+        setVideoEnabled(it.videoEnabled)
+    }
 
     override fun toggleCallCamera() {
         if (activeCall.value.videoEnabled) webRtcEngine.switchCamera()
@@ -3187,7 +3287,16 @@ class AndroidHaydnBetaController(
     override suspend fun markUnread(conversationId: String) = change { b -> b.withChat(conversationId) { it.copy(markedUnread = true) } }
 
     override suspend fun blockContact(conversationId: String, blocked: Boolean) =
-        change { if (blocked) it.withBlocked(conversationId) else it.withUnblocked(conversationId) }
+        change { if (blocked) it.withBlocked(conversationId) else it.withUnblocked(conversationId) }.onSuccess { if (!blocked) tellSoon() }
+
+    override fun blockedPeople(): List<BlockedPerson> = bundle.blockedPeople()
+
+    override suspend fun unblockPerson(accountIdHex: String) = change { it.withUnblockedAccount(accountIdHex) }.onSuccess { tellSoon() }
+
+    /** If a server doesn't answer, a later sync tells it. */
+    private fun tellSoon() {
+        controllerScope.launch { serializedTx { runCatching { tellServersOfUnblocks() } } }
+    }
 
     private suspend fun change(next: (PersistedBetaBundle) -> PersistedBetaBundle): Result<Unit> = serializedTx {
         runCatching {
@@ -3883,8 +3992,9 @@ class AndroidHaydnBetaController(
         topic: String,
         kind: SpaceChannelKind,
         privacyTier: SpaceChannelPrivacyTier,
+        onlyRoles: List<String>,
     ): Result<SpaceManifestInfo> =
-        runCatching { createSpaceChannelNow(spaceId, channelId, name, topic, kind, privacyTier) }.onFailure { if (it is CancellationException) throw it }
+        runCatching { createSpaceChannelNow(spaceId, channelId, name, topic, kind, privacyTier, onlyRoles) }.onFailure { if (it is CancellationException) throw it }
 
     override suspend fun updateSpace(spaceId: String, name: String?, description: String?, icon: ByteArray?): Result<SpaceManifestInfo> =
         runCatching { updateSpaceNow(spaceId, name, description, icon) }.onFailure { if (it is CancellationException) throw it }
@@ -3901,8 +4011,9 @@ class AndroidHaydnBetaController(
         topic: String?,
         slowModeSecs: Int?,
         minSendPerm: Long?,
+        onlyRoles: List<String>?,
     ): Result<SpaceManifestInfo> =
-        runCatching { updateSpaceChannelNow(spaceId, channelId, name, topic, slowModeSecs, minSendPerm) }.onFailure { if (it is CancellationException) throw it }
+        runCatching { updateSpaceChannelNow(spaceId, channelId, name, topic, slowModeSecs, minSendPerm, onlyRoles) }.onFailure { if (it is CancellationException) throw it }
 
     override suspend fun deleteSpaceChannel(
         spaceId: String,
@@ -3942,6 +4053,24 @@ class AndroidHaydnBetaController(
         roleIds: List<String>,
     ): Result<SpaceManifestInfo> =
         runCatching { assignSpaceMemberRolesNow(spaceId, targetAccountIdHex, roleIds) }.onFailure { if (it is CancellationException) throw it }
+
+    override suspend fun spaceDesk(spaceId: String): Result<SpaceDesk> =
+        runCatching { spaceDeskNow(spaceId) }.onFailure { if (it is CancellationException) throw it }
+
+    override suspend fun setSpaceTimeout(spaceId: String, accountIdHex: String, seconds: Long): Result<Unit> =
+        runCatching { atDesk(spaceId) { (_, hubs, me) -> setTimeout(hubs, me, spaceId, accountIdHex, seconds) } }.onFailure { if (it is CancellationException) throw it }
+
+    override suspend fun reportSpaceMessage(spaceId: String, channelId: String, eventId: String, reason: String): Result<Unit> =
+        runCatching { atDesk(spaceId) { (_, hubs, me) -> reportMessage(hubs, me, spaceId, channelId, eventId, reason.trim()) } }.onFailure { if (it is CancellationException) throw it }
+
+    override suspend fun closeSpaceReport(spaceId: String, reportId: String): Result<Unit> =
+        runCatching { atDesk(spaceId) { (_, hubs, me) -> closeReport(hubs, me, spaceId, reportId) } }.onFailure { if (it is CancellationException) throw it }
+
+    override suspend fun createSpaceInvite(spaceId: String, hours: Int, uses: Int?): Result<Unit> =
+        runCatching { atDesk(spaceId) { (_, hubs, me) -> createInvite(hubs, me, spaceId, hours, uses) } }.onFailure { if (it is CancellationException) throw it }
+
+    override suspend fun endSpaceInvite(spaceId: String, code: String): Result<Unit> =
+        runCatching { atDesk(spaceId) { (_, hubs, me) -> endInvite(hubs, me, spaceId, code) } }.onFailure { if (it is CancellationException) throw it }
 
     override suspend fun kickSpaceMember(spaceId: String, accountIdHex: String): Result<Unit> =
         runCatching { kickSpaceMemberNow(spaceId, accountIdHex) }.onFailure { if (it is CancellationException) throw it }

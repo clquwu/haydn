@@ -52,7 +52,7 @@ test('a new owner takes over on both hubs', async ({ phones: { alice, bob } }) =
   await text(alice, 'Invite').first().tap();
   id = await text(alice, /^sp-[0-9a-f]{32}$/).getText();
   const code = await text(alice, /^[0-9a-f]{24}$/).getText();
-  await alice.screen.getByLabel('Close sheet').first().tap();
+  await alice.screen.getByLabel('Close Invite people').tap();
   if (!(await text(alice, '2 hubs').isVisible())) {
     await alice.screen.getByLabel('Space info and members').first().tap();
     await tap(alice, 'Hub settings');

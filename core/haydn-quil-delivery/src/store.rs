@@ -7,7 +7,7 @@ use coppice::{
 use haydn_quil_client::node::Node;
 use rusqlite::{params, Connection, OptionalExtension as _};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -17,6 +17,8 @@ const REGISTER: u8 = 0;
 pub(crate) const PUT: u8 = 1;
 /// Not one of the SDK's: a letter, see [`Chat::letters`].
 const LETTER: u8 = 200;
+/// On its way, a PUT that a locked phone tells its user about. Nodes can't see it.
+pub(crate) const PUT_AND_ALERT: u8 = 201;
 const FETCH: u8 = 2;
 const FETCH_BATCH: u8 = 4;
 const HEAD: u8 = 9;
@@ -115,6 +117,8 @@ pub enum Reply {
 pub(crate) struct Item {
     pub id: ItemId,
     pub kind: u8,
+    /// Whether it is worth waking somebody for.
+    pub alerts: bool,
     /// Which nodes have it, and since when.
     pub nodes: BTreeMap<String, u64>,
 }
@@ -126,6 +130,8 @@ pub(crate) struct Inner {
     replica: ReplicaServer<SqliteReplicaStore>,
     /// The second that the store was last told, because each time is a write.
     ticked: Option<u64>,
+    /// Chats with something new since the last look that is worth waking somebody for.
+    pub alerted: BTreeSet<Id>,
 }
 
 /// A connection is only for one chat and day, and has an identity of its own. So a node can't tell by it which inboxes
@@ -189,12 +195,15 @@ impl Delivery {
              CREATE TABLE IF NOT EXISTS letters(sequence INTEGER PRIMARY KEY AUTOINCREMENT, grp BLOB NOT NULL, item BLOB NOT NULL, body BLOB NOT NULL, UNIQUE(grp, item));
              CREATE TABLE IF NOT EXISTS news(grp BLOB PRIMARY KEY, count INTEGER NOT NULL);",
         )?;
+        if db.prepare("SELECT alerts FROM outgoing").is_err() {
+            db.execute("ALTER TABLE outgoing ADD COLUMN alerts INTEGER NOT NULL DEFAULT 0", [])?;
+        }
         // The first test versions wrote them there.
         db.execute("UPDATE chats SET body = json_set(body, '$.secret', '') WHERE json_extract(body, '$.secret') != ''", [])?;
         let secrets = secrets.iter().map(|(group, secret)| Ok((id(group)?, secret.clone()))).collect::<Result<_>>()?;
         let store = SqliteReplicaStore::open(folder.join("records.sqlite"))?;
         Ok(Self {
-            inner: Mutex::new(Inner { db, secrets, replica: ReplicaServer::new(store, QuotaAdmission, ReplicaLimits::default()), ticked: None }),
+            inner: Mutex::new(Inner { db, secrets, replica: ReplicaServer::new(store, QuotaAdmission, ReplicaLimits::default()), ticked: None, alerted: Default::default() }),
             connections: Default::default(),
             connecting: Default::default(),
             away_until: Default::default(),
@@ -332,6 +341,12 @@ impl Delivery {
         }
     }
 
+    /// What the chat just wrote is a message or a call. The other phone may be locked and hear of it only from the nodes.
+    pub fn alert(&self, group: &str) -> Result<()> {
+        self.inner().db.execute("UPDATE outgoing SET alerts = 1 WHERE grp = ?1 AND kind = ?2 AND nodes = '{}'", params![id(group)?, PUT])?;
+        Ok(())
+    }
+
     /// Puts a letter into a letterbox. The next [`Self::send`] brings it to the nodes. The same one again changes nothing.
     pub fn post(&self, group: &str, letter: &[u8]) -> Result<()> {
         let group = id(group)?;
@@ -443,12 +458,13 @@ impl Inner {
 
     /// Everything that the other phone hasn't confirmed, oldest first. [`Self::body`] has what is in it.
     pub fn outgoing(&self, group: Id) -> Result<Vec<Item>> {
-        let mut find = self.db.prepare_cached("SELECT item, kind, nodes FROM outgoing WHERE grp = ?1 ORDER BY sequence")?;
+        let mut find = self.db.prepare_cached("SELECT item, kind, nodes, alerts FROM outgoing WHERE grp = ?1 ORDER BY sequence")?;
         let rows = find.query_map([group], |row| {
             Ok(Item {
                 id: row.get(0)?,
                 kind: row.get(1)?,
                 nodes: serde_json::from_str(&row.get::<_, String>(2)?).unwrap_or_default(),
+                alerts: row.get(3)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -573,7 +589,11 @@ impl Inner {
         }
         // Added up once: a packet can have thousands of small parts, and there can be as many of them here.
         let mut stored = None;
-        for part in packet.parts {
+        for mut part in packet.parts {
+            let alerts = part.kind == PUT_AND_ALERT;
+            if alerts {
+                part.kind = PUT;
+            }
             let had: Option<u64> = self
                 .db
                 .query_row("SELECT told FROM got WHERE grp = ?1 AND item = ?2", params![group, part.item], |row| row.get(0))
@@ -595,6 +615,9 @@ impl Inner {
             // Rubbish leaves nothing behind, or there would be no end to it.
             if !added {
                 continue;
+            }
+            if alerts {
+                self.alerted.insert(group);
             }
             let told = if chat.one_way { now } else { 0 };
             self.db.execute("INSERT OR IGNORE INTO got(grp, item, at, told) VALUES(?1, ?2, ?3, ?4)", params![group, item, now, told])?;

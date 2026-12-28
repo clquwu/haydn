@@ -317,6 +317,8 @@ internal fun AndroidHaydnBetaController.eraseEverythingLocked() = erasure.run {
     refusedSecondServers.clear()
     chatsLostByServer.clear()
     secondWakeServers = emptyMap()
+    chatsOnNodes = emptyMap()
+    cameWhileLocked.clear()
     refusedChats.clear()
     closeRetryAtMs.clear()
     handleAskedAtMs.clear()

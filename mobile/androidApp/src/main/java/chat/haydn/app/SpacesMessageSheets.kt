@@ -60,6 +60,8 @@ internal fun spaceMessageBar(
             dismissButton = { TextButton({ deleting = null }, Modifier.heightIn(min = 48.dp)) { Text("Cancel") } },
         )
     }
+    var reporting by remember(space.id, cid) { mutableStateOf<String?>(null) }
+    reporting?.let { ReportMessage(space, cid, it, controller, feed) { reporting = null } }
     val message = feed.messages.firstOrNull { it.id == messageId && !it.deleted } ?: return null
     val hosted = space.supportsHostedText(cid)
     val moderate = hosted && access.messages
@@ -85,6 +87,8 @@ internal fun spaceMessageBar(
             }
         }) else null,
         onDelete = if (own || moderate) ({ deleting = message.id }) else null,
+        // Moderators can act themselves.
+        onReport = if (hosted && !own && !moderate) ({ reporting = message.id }) else null,
     )
 }
 

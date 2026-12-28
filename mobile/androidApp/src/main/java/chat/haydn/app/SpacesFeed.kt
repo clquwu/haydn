@@ -192,7 +192,7 @@ internal fun rememberSpacesFeed(
             feedback = null
             runCatching { work() }.onSuccess { refresh() }.onFailure {
                 ensureActive()
-                feedback = failure
+                feedback = (it as? NotDoneException)?.userMessage ?: failure
             }
         }
     }

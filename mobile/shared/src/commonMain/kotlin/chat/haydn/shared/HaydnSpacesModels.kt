@@ -109,6 +109,8 @@ data class SpaceChannelInfo(
     val category: String = "",
     /** The hub sends the channels in order. This only counts for the anchor. */
     val position: Int = 0,
+    /** Only people with one of these roles, and admins, get in. Empty means everybody. */
+    @SerialName("only_roles") val onlyRoles: List<String> = emptyList(),
     val unreadCount: Int = 0,
     /** How many of those are for this account. */
     val unreadMentions: Int = 0,
@@ -144,7 +146,57 @@ data class SpaceMembersPage(
     val me: SpaceMemberInfo? = null,
     /** On the first page, for those who can lift a ban. Null from a hub from before 25 December 2026. */
     val banned: List<SpaceMemberInfo>? = null,
+    /** Until when this account can only read here. 0 if it can write. */
+    @SerialName("my_timeout_ms") val myTimeoutMs: Long = 0,
 )
+
+/** What moderators see: who can only read for a while, what was done, what was reported, and invites that end. */
+@Serializable
+data class SpaceDesk(
+    /** Until when, by account. */
+    val timeouts: Map<String, Long> = emptyMap(),
+    /** The newest is the first. */
+    val log: List<Entry> = emptyList(),
+    val reports: List<Report> = emptyList(),
+    val invites: List<Invite> = emptyList(),
+    /** Of the people in it who are still in the Space. */
+    val names: Map<String, String> = emptyMap(),
+) {
+    @Serializable
+    data class Entry(
+        @SerialName("at_ms") val atMs: Long,
+        val by: String,
+        /** Newer hubs may know more words than this app. */
+        val what: String,
+        val whom: String = "",
+        @SerialName("channel_id") val channelId: String = "",
+        val detail: String = "",
+    )
+
+    @Serializable
+    data class Report(
+        val id: String,
+        @SerialName("at_ms") val atMs: Long,
+        @SerialName("channel_id") val channelId: String,
+        @SerialName("event_id") val eventId: String,
+        val from: String,
+        val author: String,
+        val reason: String = "",
+        val body: String = "",
+        val deleted: Boolean = false,
+    )
+
+    @Serializable
+    data class Invite(
+        val code: String,
+        val by: String,
+        @SerialName("ends_ms") val endsMs: Long,
+        /** How many more people can use it. Null means as many as want to. */
+        val left: Int? = null,
+        /** The hub that knows it. Backups don't. */
+        val hub: String = "",
+    )
+}
 
 @Serializable
 data class SpaceMerkleProof(
@@ -961,6 +1013,9 @@ object SpaceManifestVerifier {
             appendLengthPrefixed(buf, ch.slowModeSecs.toString().encodeToByteArray())
             if (ch.category.isNotEmpty() || ch.position != 0) {
                 for (field in listOf("place", ch.category, ch.position.toString())) appendLengthPrefixed(buf, field.encodeToByteArray())
+            }
+            if (ch.onlyRoles.isNotEmpty()) {
+                for (field in listOf("only", ch.onlyRoles.size.toString()) + ch.onlyRoles) appendLengthPrefixed(buf, field.encodeToByteArray())
             }
         }
         appendLengthPrefixed(buf, manifest.membershipRootHex.encodeToByteArray())

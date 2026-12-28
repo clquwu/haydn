@@ -101,6 +101,26 @@ class ChatOptionsTest {
     }
 
     @Test
+    fun somebodyBlockedWithoutAChatCanBeUnblocked() {
+        val asked = "c".repeat(64)
+        val servers = listOf("https://a", "https://b")
+        val blocked = before.copy(appState = before.appState.copy(relayUrls = servers)).withBlocked("bob")
+            .let { it.copy(blockedAccounts = it.blockedAccounts + asked, blockedNames = mapOf(asked to "Cleo")) }
+        assertEquals(setOf(bob, asked), blocked.blockedPeople().map { it.accountIdHex }.toSet())
+        assertTrue(blocked.blockedPeople().any { it.accountIdHex == asked && it.name == "Cleo" })
+
+        val free = blocked.withUnblockedAccount(asked)
+        assertEquals(setOf(bob), free.blockedAccounts)
+        assertEquals(mapOf(asked to servers.toSet()), free.unblocksToTell, "each server has a block of its own")
+        assertEquals(emptyMap(), free.blockedNames)
+        assertEquals(free, free.withUnblockedAccount(asked), "twice changes nothing")
+        assertEquals("Account cccccccc", blocked.copy(blockedNames = emptyMap()).blockedPeople().first { it.accountIdHex == asked }.name)
+
+        val again = free.withUnblocked("bob").withBlocked("bob")
+        assertEquals(setOf(asked), again.unblocksToTell.keys, "blocked again, so nothing is taken back")
+    }
+
+    @Test
     fun openingAChatTakesTheMarkAway() {
         val marked = before.withChat("eve") { it.copy(markedUnread = true) }
         assertTrue(marked.chat("eve").markedUnread)

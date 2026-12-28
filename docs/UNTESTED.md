@@ -74,7 +74,8 @@ Already covered on two phones: setup, invites, text, reply, reaction, offline se
 - [x] Decline and no answer
 - [x] Busy, and losing the network mid-call
 - [x] Group call with three people, and one of them leaving
-- [ ] Group call with four to eight people (N)
+- [ ] Group call with four to eight people, and five cameras at once (N)
+- [x] Cameras on and off in a group call, in both directions
 - [x] Declining on the lock screen while somebody else calls right after: the second call still rings and connects
 - [x] Turning the phone while an answered call waits for the unlock (U)
 - [x] A third person calling during a call on a locked phone: no second ringtone, the button still hangs up the first call, and the third rings once it is over (U)
@@ -195,9 +196,13 @@ Not in the first version, so none of this holds up the launch.
 - [x] A raised hand is up again after the network was gone for a moment
 - [x] A post sent while the phone goes back to the main hub arrives there once (U for each step)
 - [x] A post written without a network is sent once, also after Haydn was closed
-- [ ] A profile picture: a contact sees it, after a restart too, until it is removed. In a Space only after turning it on there
+- [x] A profile picture: a contact sees it, after a restart too, until it is removed. In a Space only after turning it on there
 - [ ] A profile picture in a group with somebody who is no contact, and in calls
-- [ ] Another name and an icon for a Space, channels in another order and under categories, also on a backup hub
+- [x] Another name and an icon for a Space, channels in another order and under categories
+- [ ] The same on a backup hub (S)
+- [x] A channel for one role: hidden without it, open with it, gone when it is taken away, and open for everybody again
+- [x] A timeout: reading works, posting says for how long, and ending it. A reported message that a moderator deletes, and the log
+- [x] An invite that ends: made and taken back. Joining with one, and with one that is used up (S)
 - [x] Several Spaces keep their names, channels, unread counts and drafts apart
 - [x] A vault deleted and made again with the same name and other people: the earlier member can't write to the new one's group, and the new one is offered its own (U)
 - [x] A vault renamed while an invited phone is offline: that phone is still offered its group (U)
@@ -213,6 +218,10 @@ On three private nodes on one Mac, with the real node software.
 - [x] No Haydn server answers, also after a restart of the app
 - [x] Any one node stops answering, or all of them: then the servers carry the messages
 - [x] A phone that was offline, and one that is locked
+- [x] A locked phone hears of a message from the nodes while no Haydn server answers, and stays quiet for a reaction (28 December 2026)
+- [x] Audio and video calls while no Haydn server answers, with a local server that tells phones their address
+- [x] The first call right after the servers stopped, and a call with a hidden address that ends by itself when no server for calls answers
+- [ ] The same over the mobile networks of two real phones, where a direct call may not be possible at all
 - [x] A chat moves to other nodes when its own are no longer known (U)
 - [x] One person turns it off while the other phone is away: what lies on the nodes goes to the servers too, before the nodes forget it
 - [x] With a SOCKS5 proxy, no connection goes around it (U)
@@ -233,7 +242,12 @@ On three private nodes on one Mac, with the real node software.
 - [x] `Dockerfile`, `docker-compose.yml` and `harden.sh` on real Linux servers, Debian 13 and Ubuntu 24.04, with a restart (27 December 2026)
 - [x] Getting a real server back from the encrypted copy on the other one: all rows and the Space were there again after 2 seconds (27 December 2026)
 - [ ] `Dockerfile.tee`, `setup.sh`, `update.sh` and `move.sh` on a real Linux server (their steps are tested with stand-ins for Docker and SSH)
-- [ ] Storing files and backups on the real Sia network, and `setup.sh sia` with the real s3d (S, with stand-ins)
+- [x] Files on the real Sia network, put there by the servers (27 December 2026)
+- [ ] Backups on the real Sia network, and `setup.sh sia` with the real s3d (S, with stand-ins)
+- [x] Phones that fetch files from Sia nodes themselves, nodes that don't answer, and **Hide from Sia nodes** with its question, with a local stand-in for Sia
+- [ ] The same with the real Sia network. It needs the owner's approval first
+- [x] Backups that go to several other servers, each of which is enough to restore from (S)
+- [ ] The same on real servers. It needs a third one
 - [x] Upgrading a relay that already has data: from database format 2 to 7, with every row still there
 - [x] Upgrading a Space server that already has data
 

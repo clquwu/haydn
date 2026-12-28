@@ -718,6 +718,7 @@ internal suspend fun AndroidHaydnBetaController.transmitImmutableDraft(
         val msgId = if (op.isNull("message_id")) null else op.optString("message_id", "").ifEmpty { null }
         val pending = op.optBoolean("upload_pending", true)
         // So far a chat over Quilibrium only left it on this phone. It is tried again like any other that isn't sent.
+        if (!pending && meta.isOnQuilibrium() && wakesPeer(meta, exactEventBytes)) runCatching { quilibrium.alert(meta.groupIdHex) }
         val sent = !pending && (!meta.isOnQuilibrium() || sendOverQuilibrium(meta))
         val status = if (sent) BetaDeliveryStatus.SENT_TO_RELAY else BetaDeliveryStatus.QUEUED_OFFLINE
         if (sent) wakePeer(meta, exactEventBytes)

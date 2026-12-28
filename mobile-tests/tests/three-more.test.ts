@@ -93,7 +93,7 @@ test('three people share a private vault', async ({ phones: { alice, bob }, caro
   await text(alice, 'Create Space').last().tap();
   await text(alice, 'Invite').first().tap();
   const [id, code] = [await text(alice, /^sp-[0-9a-f]{32}$/).getText(), await text(alice, /^[0-9a-f]{24}$/).getText()];
-  await alice.screen.getByLabel('Close sheet').first().tap();
+  await alice.screen.getByLabel('Close Invite people').tap();
   const link = `haydn://space/${id}?code=${code}&hub=${encodeURIComponent(HUB)}`;
   await joinSpace(bob, `Trio ${tag}`, link);
   await carol.openUrl(link);

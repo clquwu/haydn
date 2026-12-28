@@ -64,6 +64,7 @@ internal fun PersistedBetaBundle.withBlocked(id: String): PersistedBetaBundle {
     val gone = requests.map { "inv|$it" } + handles.map { "hreq|${it.originOperatorUrl}|${it.id}" } + open.map { "msg|${it.id}|" }
     return archived.copy(
         blockedAccounts = archived.blockedAccounts + account,
+        unblocksToTell = archived.unblocksToTell - account,
         unnotifiedIncomingKeys = archived.unnotifiedIncomingKeys.filterNot { key -> gone.any { key == it || it.endsWith('|') && key.startsWith(it) } },
         appState = archived.appState.copy(
             conversations = archived.appState.conversations.map {
@@ -78,9 +79,35 @@ internal fun PersistedBetaBundle.withBlocked(id: String): PersistedBetaBundle {
 
 /** The chat stays archived. To write again, one of the two needs a new invite. */
 internal fun PersistedBetaBundle.withUnblocked(id: String): PersistedBetaBundle {
-    val account = appState.conversations.firstOrNull { it.id == id }?.peerAccountIdHex.orEmpty()
+    return withUnblockedAccount(appState.conversations.firstOrNull { it.id == id }?.peerAccountIdHex.orEmpty())
+}
+
+/** Each server keeps blocks of its own, so all of them are told. */
+internal fun PersistedBetaBundle.withUnblockedAccount(account: String): PersistedBetaBundle {
+    if (account !in blockedAccounts) return this
     return copy(
         blockedAccounts = blockedAccounts - account,
+        blockedNames = blockedNames - account,
+        unblocksToTell = unblocksToTell + (account to appState.relayUrls.toSet()),
         appState = appState.copy(conversations = appState.conversations.map { if (it.peerAccountIdHex == account && !it.isGroup) it.copy(blocked = false) else it }),
     )
+}
+
+internal fun PersistedBetaBundle.blockedPeople(): List<BlockedPerson> = blockedAccounts.map { account ->
+    val chat = appState.conversations.lastOrNull { !it.isGroup && it.peerAccountIdHex == account && it.title.isNotBlank() && it.title != NEW_CONTACT }
+    BlockedPerson(account, chat?.title ?: blockedNames[account] ?: "Account ${account.take(8)}")
+}.sortedBy { it.name.lowercase() }
+
+/** Until each server heard it, or no longer is one of this account's. */
+internal suspend fun AndroidHaydnBetaController.tellServersOfUnblocks() {
+    for ((account, servers) in bundle.unblocksToTell) {
+        val left = servers.filterTo(mutableSetOf()) { server ->
+            server in bundle.appState.relayUrls && runCatching {
+                relayClient().unblockSender(account, proofSigner("DELETE", "/v1/handles/blocks/$account"), server)
+            }.isFailure
+        }
+        if (left == servers) continue
+        val rest = if (left.isEmpty()) bundle.unblocksToTell - account else bundle.unblocksToTell + (account to left)
+        commitBundle(bundle.copy(unblocksToTell = rest))
+    }
 }

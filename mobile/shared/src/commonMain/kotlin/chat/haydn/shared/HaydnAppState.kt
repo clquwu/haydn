@@ -60,6 +60,8 @@ data class HaydnAppState(
     val keepChatsOnTwoServers: Boolean = true,
     /** See `Quilibrium.kt`. Only in chats where both people have it on, and only while the app knows nodes. */
     val messagesOverQuilibrium: Boolean = true,
+    /** Files then only come through the servers. */
+    val hideFromSia: Boolean = false,
     val genericLockscreenAlerts: Boolean = true,
     /** Keeps checking for calls and messages while the app is closed. */
     val stayConnected: Boolean = true,
@@ -147,6 +149,9 @@ data class HaydnAppState(
     /** With a proxy everything goes through it, so calls can't connect directly either. */
     val callsHideIp: Boolean get() = hideIpFromContacts || socks5ProxyAddress.isNotBlank()
 
+    /** With a proxy everything goes through it, and the way to the Sia nodes can't. */
+    val readsFromSia: Boolean get() = !hideFromSia && socks5ProxyAddress.isBlank()
+
     /** Plain-language "Who can see what?" rows reflecting actual active settings. */
     fun privacyTransparencyRows(list: ServerList? = null, canUseQuilibrium: Boolean = false, readsQuilibrium: Boolean = false): List<PrivacyObserverRow> = listOf(
         PrivacyObserverRow(
@@ -188,6 +193,14 @@ data class HaydnAppState(
                 "Hidden from contacts. Files, voice notes, 1:1 audio/video calls, and group audio calls go through a server. If no call server is available, calls stop instead of exposing your IP."
             } else {
                 "People in your calls and voice channels can see it, because calls connect directly when they can. To prevent that, turn on “Hide my IP address from contacts”. Messages, files and voice notes never show it to them."
+            },
+        ),
+        PrivacyObserverRow(
+            observer = "Sia nodes that store files",
+            visibility = "Sia is a network of computers that many people run. Photos, voice notes and files are stored there in encrypted pieces. " + when {
+                socks5ProxyAddress.isNotBlank() -> "You use a proxy, so files come through your servers, and the nodes don’t see your IP address."
+                hideFromSia -> "Files come to you through your servers, so the nodes don’t see your IP address."
+                else -> "When your phone loads one from there, the nodes see your IP address and which pieces it takes, but not who you are or what’s inside. To prevent that, turn on “Hide from Sia nodes”."
             },
         ),
         PrivacyObserverRow(

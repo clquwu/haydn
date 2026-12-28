@@ -91,5 +91,5 @@ test('unread mentions are counted apart from other posts', async ({ phones: { al
   await openChannel(bob, 'general');
   await expect(text(bob, `Two for @Bob ${tag}`)).toBeVisible();
   await bob.screen.getByLabel('Show channels or swipe right').tap();
-  await expect(bob.screen.getByLabel(/for you/)).not.toBeVisible();
+  await expect(bob.screen.getByLabel('for you', { exact: false })).not.toBeVisible();
 });

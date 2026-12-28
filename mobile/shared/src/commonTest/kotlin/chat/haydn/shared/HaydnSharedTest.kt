@@ -1278,4 +1278,14 @@ class HaydnSharedTest {
             assertNull(list(node(address, name, operator)), "$address $name $operator")
         }
     }
+
+    @Test
+    fun theServerListNamesAddressServers() {
+        fun list(vararg servers: String) = ServerList.parse("""{"version":3,"made_at_ms":1,"servers":[],"address_servers":[${servers.joinToString()}]}""")
+        fun server(address: String, operator: String = "Anna") = """{"address":"$address","operator":"$operator"}"""
+        assertEquals(listOf(ListedAddressServer("stun.example:3478", "Anna")), assertNotNull(list(server("stun.example:3478"))).addressServers)
+        assertEquals(emptyList(), assertNotNull(ServerList.parse("""{"version":3,"made_at_ms":1,"servers":[]}""")).addressServers, "from before")
+        for (address in listOf("stun.example", "stun:stun.example:3478", "a b:1", "stun.example:3478?x")) assertNull(list(server(address)), address)
+        assertNull(list(server("stun.example:3478", "")))
+    }
 }

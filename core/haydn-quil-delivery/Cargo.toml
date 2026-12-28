@@ -23,6 +23,8 @@ thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
+# Not used here. The app has one library for both, so they share what they have in common.
+haydn-sia-reader = { path = "../haydn-sia-reader" }
 jni = "0.21"
 
 [dev-dependencies]

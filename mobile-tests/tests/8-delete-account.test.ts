@@ -58,7 +58,7 @@ async function createSpace(phone: Phone, name: string) {
   await text(phone, 'Invite').first().tap();
   const id = await text(phone, /^sp-[0-9a-f]{32}$/).getText();
   const code = await text(phone, /^[0-9a-f]{24}$/).getText();
-  await phone.screen.getByLabel('Close sheet').first().tap();
+  await phone.screen.getByLabel('Close Invite people').tap();
   // An owner who knows a second hub adds it a moment later. Without it in the link, the other phone asks before using it.
   const both = await expect(text(phone, '2 hubs')).toBeVisible({ timeout: 15_000 }).then(() => true, () => false);
   return `haydn://space/${id}?code=${code}&hub=${encodeURIComponent(HUB)}${both ? `&hub2=${encodeURIComponent(BACKUP)}` : ''}`;

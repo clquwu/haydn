@@ -17,6 +17,7 @@ import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.Flag
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.VisibilityOff
@@ -60,6 +61,7 @@ class MessageBarActions(
     val pinned: Boolean = false,
     val onPin: (() -> Unit)? = null,
     val onDelete: (() -> Unit)? = null,
+    val onReport: (() -> Unit)? = null,
 )
 
 val quickReactions = listOf("👍", "❤️", "😂", "😮", "😢", "🙏")
@@ -140,6 +142,7 @@ internal fun MessageBarActions.buttons(): List<MessageBarButton> = listOfNotNull
     onPin?.let {
         MessageBarButton(if (pinned) Icons.Outlined.PushPin else Icons.Rounded.PushPin, if (pinned) "Unpin message" else "Pin message", it)
     },
+    onReport?.let { MessageBarButton(Icons.Rounded.Flag, "Report message", it) },
     onHide?.let { MessageBarButton(Icons.Rounded.VisibilityOff, "Hide on this phone", it) },
 )
 

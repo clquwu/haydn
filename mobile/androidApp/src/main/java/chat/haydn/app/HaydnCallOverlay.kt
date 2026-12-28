@@ -1,5 +1,9 @@
 package chat.haydn.app
 
+import chat.haydn.shared.MAX_CALL_CAMERAS
+import chat.haydn.shared.CallCamera
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.BoxWithConstraints
 import chat.haydn.ui.haydn.LocalPictures
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.foundation.Image
@@ -91,12 +95,16 @@ import android.os.SystemClock
 
 internal val ActiveCallState.hasVideo: Boolean get() = videoEnabled && !isGroupCall
 
+/** In a group call, anybody's camera. */
+internal val ActiveCallState.showsGroupVideo: Boolean get() = isGroupCall && (videoEnabled || cameras.isNotEmpty())
+
 /** Also while only the other person's camera is on. */
 internal val ActiveCallState.showsVideo: Boolean get() = hasVideo || (remoteVideo && !isGroupCall)
 
 internal fun ActiveCallState.callLabel(privacyClaims: Boolean): String {
     val encrypted = privacyClaims && liveMediaActive
     return when {
+        showsGroupVideo -> if (encrypted) "Encrypted group video call" else "Group video call"
         isGroupCall -> if (encrypted) "Encrypted group audio call" else "Group audio call"
         showsVideo -> if (encrypted) "Encrypted video call" else "Video call"
         else -> if (encrypted) "Encrypted audio call" else "Audio call"
@@ -123,10 +131,10 @@ internal fun HaydnCallOverlay(
         ),
     ) {
         // A locked phone can't read the other one's answer, so it must not lock by itself before the call is connected.
-        if (call.phase != CallPhase.ACTIVE || call.showsVideo) Spacer(Modifier.keepScreenOn())
+        if (call.phase != CallPhase.ACTIVE || call.showsVideo || call.showsGroupVideo) Spacer(Modifier.keepScreenOn())
         key(call.callIdHex) {
             val incoming = call.phase == CallPhase.INCOMING_RINGING
-            val showVideo = call.showsVideo && !incoming
+            val showVideo = (call.showsVideo || call.showsGroupVideo) && !incoming
             var egl by remember(controller, showVideo) { mutableStateOf<EglBase.Context?>(null) }
             var failed by remember(controller, showVideo) { mutableStateOf(false) }
             LaunchedEffect(controller, showVideo) {
@@ -153,7 +161,7 @@ internal fun HaydnCallOverlay(
                 }
             } else Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.surface) {
                 Box(Modifier.fillMaxSize()) {
-                    if (video != null) {
+                    if (video != null && !call.isGroupCall) {
                         CallVideo(controller, video, local = false, mirror = false, Modifier.fillMaxSize()) { failed = true }
                     }
                     Column(
@@ -163,7 +171,7 @@ internal fun HaydnCallOverlay(
                         if (video == null) {
                             CallPerson(call, account, privacyClaims, failed, Modifier.weight(1f).fillMaxWidth())
                         } else {
-                            Row(Modifier.weight(1f).fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                            Row(if (call.isGroupCall) Modifier.fillMaxWidth() else Modifier.weight(1f).fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                                 Surface(
                                     Modifier.weight(1f, fill = false), shape = SheetShape,
                                     color = MaterialTheme.colorScheme.surfaceContainerHigh,
@@ -174,7 +182,7 @@ internal fun HaydnCallOverlay(
                                         SheetHint(call.details(privacyClaims))
                                     }
                                 }
-                                if (call.hasVideo) {
+                                if (call.hasVideo && !call.isGroupCall) {
                                     Spacer(Modifier.width(12.dp))
                                     val shape = RoundedCornerShape(LocalVideoRadius)
                                     CallVideo(
@@ -185,6 +193,7 @@ internal fun HaydnCallOverlay(
                                 }
                             }
                         }
+                        if (video != null && call.isGroupCall) GroupVideos(call, controller, video, Modifier.weight(1f).fillMaxWidth()) { failed = true }
                         CallControls(call, controller, onResumeVideo, onHangup)
                     }
                 }
@@ -282,6 +291,35 @@ private fun RowScope.AnswerButton(
     }
 }
 
+/** Everybody whose camera is on. The others are only heard, and their names are above. */
+@Composable
+private fun GroupVideos(call: ActiveCallState, controller: HaydnBetaController, egl: EglBase.Context, modifier: Modifier, onFailure: () -> Unit) {
+    val others = call.cameras.take(if (call.videoEnabled) MAX_CALL_CAMERAS - 1 else MAX_CALL_CAMERAS)
+    val shown: List<CallCamera?> = others + if (call.videoEnabled) listOf(null) else emptyList()
+    BoxWithConstraints(modifier) {
+        val across = if (shown.size > 2 || maxWidth > maxHeight) 2 else 1
+        Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            shown.chunked(across).forEach { row ->
+                Row(Modifier.weight(1f).fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    row.forEach { camera ->
+                        key(camera?.account) {
+                            Box(Modifier.weight(1f).fillMaxHeight().clip(SheetShape)) {
+                                CallVideo(controller, egl, local = camera == null, mirror = camera == null && call.frontCamera,
+                                    modifier = Modifier.fillMaxSize(), peer = camera, onFailure = onFailure)
+                                Surface(Modifier.align(Alignment.BottomStart).padding(8.dp), shape = RoundedCornerShape(12.dp),
+                                    color = Color.Black.copy(alpha = 0.55f), contentColor = Color.White) {
+                                    Text(camera?.name ?: "You", Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                                        style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /** Fills the screen of a call without video. */
 @Composable
 private fun CallPerson(call: ActiveCallState, account: String?, privacyClaims: Boolean, videoFailed: Boolean, modifier: Modifier) {
@@ -339,7 +377,10 @@ private fun CallControls(
     // WebRTC negotiates a camera track only when starting or accepting with video.
     val negotiatedVideo = rememberSaveable { call.showsVideo }
     // Five buttons have to fit in one row on a narrow phone.
-    val cameraButtons = !call.isGroupCall && negotiatedVideo
+    // In a group anybody can turn a camera on later, once somebody is there.
+    val cameraButtons = if (call.isGroupCall) call.phase == CallPhase.ACTIVE || call.videoEnabled else negotiatedVideo
+    val noRoom = call.isGroupCall && !call.videoEnabled && !call.hasRoomForCamera
+    if (cameraButtons && noRoom) Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) { SheetHint("$MAX_CALL_CAMERAS cameras are on. That’s the most in one call.") }
     val button = Modifier.size(if (cameraButtons) 56.dp else 64.dp)
     FlowRow(
         Modifier.fillMaxWidth(),
@@ -360,15 +401,15 @@ private fun CallControls(
         }
         if (cameraButtons) {
             FilledTonalIconButton(
-                onClick = if (call.hasVideo) controller::toggleCallVideo else onResumeVideo,
-                modifier = button,
+                onClick = if (call.videoEnabled) controller::toggleCallVideo else onResumeVideo,
+                modifier = button, enabled = !noRoom,
             ) {
                 Icon(
-                    if (call.hasVideo) Icons.Rounded.Videocam else Icons.Rounded.VideocamOff,
-                    if (call.hasVideo) "Turn video off" else "Turn video on",
+                    if (call.videoEnabled) Icons.Rounded.Videocam else Icons.Rounded.VideocamOff,
+                    if (call.videoEnabled) "Turn video off" else "Turn video on",
                 )
             }
-            if (call.hasVideo) {
+            if (call.videoEnabled) {
                 FilledTonalIconButton(onClick = controller::toggleCallCamera, modifier = button) {
                     Icon(Icons.Rounded.Cameraswitch, "Switch camera")
                 }

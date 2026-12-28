@@ -1,5 +1,5 @@
 import { APP, expect, test, type Phone } from './support/phones';
-import { adb, arrivesBelow, enterPin, field, fill, joinSpace, notifications, openActions, openChannel, openChat, openFiles, openTab, pushFixture, send, tapAdd, tapNewestPhoto, text } from './support/haydn';
+import { adb, arrivesBelow, enterPin, field, fill, joinSpace, notifications, openActions, openChannel, openChat, openFiles, openTab, pushFixture, send, tapAdd, tapNewestPhoto, text, settingsRow } from './support/haydn';
 
 // Needs the chat from 1-chat.test.ts and the group from 4-groups-spaces.test.ts. Things that work alone, used together.
 const HUB = process.env.HAYDN_HUB_URL ?? 'http://10.0.2.2:8788';
@@ -70,9 +70,7 @@ test('photos, files, answers and reactions disappear too', async ({ phones: { al
 test('while Haydn is locked, nothing counts as read, and a call waits behind the lock', async ({ phones: { alice, bob } }) => {
   test.setTimeout(300_000);
   const turn = async () => {
-    await openTab(bob, 'You');
-    const row = text(bob, 'Screen lock for Haydn').first();
-    for (let i = 0; i < 7 && !(await row.isVisible()); i++) await bob.screen.swipe('up');
+    const row = await settingsRow(bob, 'Screen lock for Haydn');
     await row.tap();
     await wait(2);
     await enterPin(bob, () => text(bob, 'Screen lock for Haydn').isVisible());
@@ -141,7 +139,7 @@ test('several Spaces keep apart what belongs to them', async ({ phones: { alice,
     await text(alice, 'Invite').first().tap();
     const id = await text(alice, /^sp-[0-9a-f]{32}$/).getText();
     const code = await text(alice, /^[0-9a-f]{24}$/).getText();
-    await alice.screen.getByLabel('Close sheet').first().tap();
+    await alice.screen.getByLabel('Close Invite people').tap();
     await openTab(bob, 'Spaces');
     await joinSpace(bob, name, `haydn://space/${id}?code=${code}&hub=${encodeURIComponent(HUB)}`);
     await openChannel(alice, 'general');

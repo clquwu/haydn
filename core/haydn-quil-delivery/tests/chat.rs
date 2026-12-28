@@ -216,6 +216,32 @@ async fn three_nodes() -> Vec<StandIn> {
 }
 
 /// A conversation in both directions, with every message arriving once and in order.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_locked_phone_hears_what_is_worth_waking_somebody_for() {
+    let _clock = clock_stays().await;
+    let nodes = three_nodes().await;
+    let mut phones = two_phones(names(&nodes), 2);
+    let group = phones[0].chat.group.clone();
+    phones[0].send("somebody read something");
+    phones[0].sync().await;
+    let round = phones[1].quil.receive(None).await.unwrap();
+    assert!(round.news.contains_key(&group) && round.alerts.is_empty(), "{round:?}");
+
+    phones[0].send("a message");
+    phones[0].quil.alert(&group).unwrap();
+    // Still known when the app was closed before a node took it.
+    phones[0].restart();
+    phones[0].sync().await;
+    let round = phones[1].quil.receive(None).await.unwrap();
+    assert!(round.alerts.contains(&group), "{round:?}");
+    // Once, although there are two copies and the last minutes are read again.
+    let round = phones[1].quil.receive(None).await.unwrap();
+    assert!(round.news.contains_key(&group) && round.alerts.is_empty(), "{round:?}");
+    phones[1].read(false);
+    assert_eq!(phones[1].read, ["somebody read something", "a message"]);
+    assert!(phones[1].sync().await.unread.is_empty());
+}
+
 async fn talk(phones: &mut [Phone; 2], rounds: usize) {
     for round in 0..rounds {
         for from in [0, 1] {

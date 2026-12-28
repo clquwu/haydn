@@ -113,6 +113,8 @@ data class SpaceChannel(
     val mentions: Int = 0,
     /** Where an admin put it. Those without one are shown by their kind. */
     val category: String = "",
+    /** Only for some roles. */
+    val limited: Boolean = false,
 ) {
     val section get() = when (kind) {
         ChannelKind.Stage -> ChannelSection.Voice
@@ -130,6 +132,8 @@ data class SpaceChannel(
     val canReact get() = canBrowse && (canReadHosted || !readOnly)
     internal val notice get() = if (kind == ChannelKind.Vault && readOnly && !privacyClaims) {
         ChannelNotice("Private vault", "A member’s device changed. Sending is paused in this vault.")
+    } else if (limited && (kind == ChannelKind.Public || kind == ChannelKind.Members)) {
+        ChannelNotice("Some roles only", "People without one of these roles don’t get in. The hosting server can read messages.")
     } else kind.notice(privacyClaims)
 }
 

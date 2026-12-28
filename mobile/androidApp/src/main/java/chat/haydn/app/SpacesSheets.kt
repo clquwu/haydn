@@ -102,7 +102,7 @@ internal fun SpacesSheet(
                 ) { Text(page.title) }
             }
             SpaceSheet.Channel -> if (space != null) {
-                CreateChannel(space.id, controller, action) { navigate(null) }
+                CreateChannel(space, roster.access, controller, action) { navigate(null) }
             }
             SpaceSheet.Vault -> if (space != null && channelId != null) {
                 val ids = GroupContactPicker(state, action.busy)
@@ -125,6 +125,7 @@ internal fun SpacesSheet(
                 if (space.manifest.description.isNotBlank()) SheetHint(space.manifest.description)
                 val me = state.meAccountIdHex
                 val info = page == SpaceSheet.Info
+                val desk = rememberSpaceDesk(space, roster.access, controller, action)
                 if (info) {
                     AlertsOf(space, controller, action)
                     SettingSwitchRow(
@@ -137,10 +138,11 @@ internal fun SpacesSheet(
                             null
                         }
                     }
-                    SpaceManagement(space, me, controller, action, roster, channelId) { navigate(null) }
+                    SpaceManagement(space, me, controller, action, roster, channelId, desk) { navigate(null) }
                     if (roster.access.channels) ExpandableRow("Invite people", Icons.Rounded.PersonAdd) {
                         InviteDetails(space, action, share)
                         RotateInvite(space, controller, action)
+                        if (desk != null) EndingInvites(space, desk, action, share)
                     }
                     ExpandableRow("Hub settings", Icons.Rounded.Settings) {
                         HubSettings(space, me == space.manifest.founderAccountHex, state.spaceHubUrls, controller, action)
@@ -148,6 +150,7 @@ internal fun SpacesSheet(
                 } else {
                     InviteDetails(space, action, share)
                     RotateInvite(space, controller, action)
+                    if (desk != null) EndingInvites(space, desk, action, share)
                 }
             }
         }
@@ -191,11 +194,12 @@ internal class SpaceFormFields(private val hub: String, private var invite: Pars
 }
 
 @Composable
-private fun CreateChannel(spaceId: String, controller: HaydnBetaController, action: EditorAction, close: () -> Unit) {
+private fun CreateChannel(space: BetaSpace, access: SpaceAccess, controller: HaydnBetaController, action: EditorAction, close: () -> Unit) {
     val name = remember { TextFieldState() }
     val topic = remember { TextFieldState() }
     var kind by remember { mutableStateOf(SpaceChannelKind.TEXT) }
     var tier by remember { mutableStateOf(SpaceChannelPrivacyTier.MEMBERS_ONLY) }
+    var only by remember { mutableStateOf(emptySet<String>()) }
     val id = name.value().lowercase().replace(Regex("\\s+"), "-")
     // Not made from the name: a channel that takes the place of a deleted one must not be taken for it. The same for another try.
     val channelId = remember(id) { UUID.randomUUID().toString() }
@@ -233,13 +237,15 @@ private fun CreateChannel(spaceId: String, controller: HaydnBetaController, acti
         tier == SpaceChannelPrivacyTier.PUBLIC_SIGNED -> SheetHint("The hosting server can read messages. Each one is signed by whoever wrote it.")
         else -> SheetHint("The hosting server can read messages. You also rely on it for who wrote them.")
     }
+    val limited = if (canLimit(channelId, tier)) only else emptySet()
+    if (canLimit(channelId, tier)) WhoGetsIn(space.manifest, only, access, action) { only = it }
     Button({
         action.run("Creating…", "Check your permissions or try a different channel name.") {
-            controller.createSpaceChannel(spaceId, channelId, name.value(), topic.value(), kind, tier).getOrThrow()
+            controller.createSpaceChannel(space.id, channelId, name.value(), topic.value(), kind, tier, limited.toList()).getOrThrow()
             close()
             null
         }
-    }, SheetControl, enabled = valid && !action.busy) { Text("Create Channel") }
+    }, SheetControl, enabled = valid && access.canLimitTo(limited.toList()) && !action.busy) { Text("Create Channel") }
 }
 
 @Composable

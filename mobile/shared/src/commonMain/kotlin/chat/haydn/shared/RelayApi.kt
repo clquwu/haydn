@@ -374,6 +374,16 @@ interface HaydnRelayApi {
         expectedSha256Hex: String? = null,
     ): MediaDownloadResult
 
+    /**
+     * The answer of a server that gives out a ticket for reading this file from the Sia nodes, with its address. A server
+     * that just failed is only asked [afterFailure]: it may be unable to send the file itself, but still have a ticket.
+     */
+    suspend fun siaTicket(
+        objectIdHex: String,
+        mirrorOperators: List<String> = emptyList(),
+        afterFailure: Boolean = false,
+    ): Pair<String, ByteArray>? = null
+
     // Layer 2 & 3 zero-knowledge backup slots & owner-only encrypted archive chunks
     suspend fun putBackupSlot(
         slotIdHex: String,

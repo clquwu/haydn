@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds libhaydn_quil_delivery.so, which carries chats over Quilibrium.
+# Builds libhaydn_quil_delivery.so, which carries chats over Quilibrium and reads files from the Sia nodes.
 # Usage: core/scripts/build_android_quil.sh [abi ...]   (default: arm64-v8a)
 set -euo pipefail
 

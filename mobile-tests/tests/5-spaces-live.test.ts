@@ -97,7 +97,7 @@ test('somebody who is removed from the Space also leaves its voice channel', asy
   await showChannels(alice);
   await text(alice, 'Invite').first().tap();
   const [id, code] = [await text(alice, /^sp-[0-9a-f]{32}$/).getText(), await text(alice, /^[0-9a-f]{24}$/).getText()];
-  await alice.screen.getByLabel('Close sheet').first().tap();
+  await alice.screen.getByLabel('Close Invite people').tap();
   await joinVoice(alice, bob);
   await openChannel(alice, 'general');
   await openInfo(alice, 'Members');

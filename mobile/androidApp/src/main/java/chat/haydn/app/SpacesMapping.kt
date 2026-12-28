@@ -78,7 +78,7 @@ internal fun BetaSpace.toSpace(
         members = if (count == 1L) "1 member" else "$count members",
         hubs = if (regions.isNotEmpty() && regions.size == hubs.size)
             "$hubLabel · ${regions.joinToString("/").uppercase()}" else hubLabel,
-        channels = manifest.channels.distinctBy { it.channelId }.map { ch ->
+        channels = manifest.channels.distinctBy { it.channelId }.filter(access::lists).map { ch ->
             val kind = when {
                 ch.needsUpdate -> ChannelKind.Newer
                 ch.kind == SpaceChannelKind.AUDIO_STAGE -> ChannelKind.Stage
@@ -90,7 +90,7 @@ internal fun BetaSpace.toSpace(
             val vault = if (kind == ChannelKind.Vault) vaultConversation(ch.channelId, conversations) else null
             val participants = voiceParticipantsByChannel[ch.channelId]
             SpaceChannel(
-                name = ch.name, topic = ch.topic, id = ch.channelId, kind = kind, unread = unread(ch, conversations), mentions = ch.unreadMentions, category = ch.category,
+                name = ch.name, topic = ch.topic, limited = ch.onlyRoles.isNotEmpty(), id = ch.channelId, kind = kind, unread = unread(ch, conversations), mentions = ch.unreadMentions, category = ch.category,
                 listeners = when {
                     kind != ChannelKind.Stage -> emptyList()
                     participants != null -> {

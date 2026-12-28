@@ -1,6 +1,5 @@
 package chat.haydn.shared
 
-import java.io.File
 import java.io.IOException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -10,6 +9,7 @@ import kotlinx.coroutines.withContext
 
 private const val MINUTE_MS = 60_000L
 private const val DAY_MS = 86_400_000L
+private const val WEEK_MS = 7 * DAY_MS
 
 /**
  * How long an open app leaves a chat alone that nobody woke it for. Its servers usually do, and then this is only in case they
@@ -17,7 +17,8 @@ private const val DAY_MS = 86_400_000L
  */
 internal fun readAgainAfterMs(serversTell: Boolean, quietForMs: Long): Long = when {
     serversTell -> if (quietForMs < DAY_MS) 10 * MINUTE_MS else 60 * MINUTE_MS
-    else -> if (quietForMs < DAY_MS) 15_000L else 5 * MINUTE_MS
+    // A call rings for a minute.
+    else -> if (quietForMs < DAY_MS) 15_000L else if (quietForMs < WEEK_MS) 40_000L else 5 * MINUTE_MS
 }
 
 /** After all nodes of a chat were silent. */
@@ -47,6 +48,8 @@ internal class QuilibriumMemory {
     /** Chats that just stopped. The next round brings what waits on the nodes to the servers, and doesn't wait for news. */
     val stopped = mutableSetOf<String>()
     val routeRetryAtMs = mutableMapOf<String, Long>()
+    /** When a sync last asked the servers, by the clock that nobody can set. */
+    var serversAskedAtMs = 0L
     /** By chat, the revision of its saved route that the delivery store has too. */
     val routes = mutableMapOf<String, Long>()
 }
@@ -59,8 +62,8 @@ internal fun PersistedBetaBundle.chatsStartingOnNodes(): Map<String, QuilibriumR
 internal fun AndroidHaydnBetaController.knownNodes(): List<KnownNode> {
     val listed = serverList?.nodes.orEmpty()
     if (!testBuild) return listed
-    val lines = runCatching { File(appContext.filesDir, "quilibrium-nodes").readLines() }.getOrNull() ?: return listed
-    return lines.map { it.trim().split(Regex("\\s+")) }.filter { it.size in 2..3 }.map { KnownNode(QuilibriumNode(it[0], it[1]), it.getOrElse(2) { "" }) }
+    val lines = testLines("quilibrium-nodes") ?: return listed
+    return lines.map { it.split(Regex("\\s+")) }.filter { it.size in 2..3 }.map { KnownNode(QuilibriumNode(it[0], it[1]), it.getOrElse(2) { "" }) }
 }
 
 internal fun AndroidHaydnBetaController.quilibriumNodes(): List<QuilibriumNode> = knownNodes().map { it.node }
@@ -208,7 +211,9 @@ internal suspend fun AndroidHaydnBetaController.syncQuilibrium(news: News?) {
         val newest = app.conversations.associate { chat -> chat.id to (chat.messages.maxOfOrNull { it.createdAtMs } ?: 0L) }
         val inOpenGroup = chatsOfOpenGroup()
         fun wait(group: String) = readAgainAfterMs(serversTell, now - (newest[group] ?: 0L)).let { if (group in inOpenGroup) minOf(it, OPEN_GROUP_AGAIN_MS) else it }
-        fun isTime(group: String) = now - (memory.readAtMs[group] ?: 0L) !in 0 until wait(group)
+        val cameEarlier = cameWhileLocked.toSet().also { cameWhileLocked -= it }
+        val inCall = if (serversTell) emptySet() else chatsOfCall()
+        fun isTime(group: String) = group in cameEarlier || group in inCall || now - (memory.readAtMs[group] ?: 0L) !in 0 until wait(group)
         // A server that tells what is new counts on while the phone has no network.
         val all = returned && !serversTell
         val chats = reading.filter { it !in starting && !isConversationFenced(it) && (all || isTime(it) || it == foregroundThreadConversationId || it in stopped || (news != null && quilibriumHasNews(it, news))) }
@@ -254,8 +259,26 @@ internal suspend fun AndroidHaydnBetaController.syncQuilibrium(news: News?) {
 }
 
 /** The chats that bring what the members of the group on the screen write. */
-private fun AndroidHaydnBetaController.chatsOfOpenGroup(): Set<String> {
-    val members = bundle.smallGroups[foregroundThreadConversationId]?.memberAccountIds ?: return emptySet()
+private fun AndroidHaydnBetaController.chatsOfOpenGroup(): Set<String> = chatsOfGroup(foregroundThreadConversationId)
+
+/** Where the others in the current call answer or hang up. */
+private fun AndroidHaydnBetaController.chatsOfCall(): Set<String> {
+    val call = activeCall.value
+    if (call.phase == CallPhase.IDLE || call.phase == CallPhase.ENDED) return emptySet()
+    return chatsOfGroup(call.conversationId) + call.conversationId
+}
+
+/** Whether this sync leaves the servers out, see [SyncPollingPolicy.onlyReadsCall]. */
+internal fun AndroidHaydnBetaController.onlyReadsCall(): Boolean {
+    val now = android.os.SystemClock.elapsedRealtime()
+    val only = SyncPollingPolicy.onlyReadsCall(activeCall.value.phase, state.value.relayConnected, now - quilibriumMemory.serversAskedAtMs) &&
+        chatsOfCall().any { chat -> bundle.conversationMeta[chat]?.let { goesOnWithoutServers(it) } == true }
+    if (!only) quilibriumMemory.serversAskedAtMs = now
+    return only
+}
+
+private fun AndroidHaydnBetaController.chatsOfGroup(group: String?): Set<String> {
+    val members = bundle.smallGroups[group]?.memberAccountIds ?: return emptySet()
     return bundle.conversationMeta.values.filter { it.peerAccountIdHex in members && it.readsQuilibrium() }.mapTo(HashSet()) { it.groupIdHex }
 }
 

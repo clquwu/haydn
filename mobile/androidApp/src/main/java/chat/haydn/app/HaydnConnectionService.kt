@@ -46,6 +46,7 @@ import chat.haydn.shared.awaitNews
 import chat.haydn.shared.awaitWake
 import chat.haydn.shared.checkSecondWake
 import chat.haydn.shared.checkWake
+import chat.haydn.shared.lookOnNodes
 import chat.haydn.shared.saveSpaceNewsTime
 import chat.haydn.shared.wakeChannels
 import chat.haydn.shared.wakeChannelsOf
@@ -356,6 +357,8 @@ class HaydnConnectionService : Service() {
         for ((relay, names) in channels) for (some in names.chunked(WakeWatch.MOST_CHANNELS)) launch {
             var last: WakeAnswer? = null
             var offline = 0
+            var silentSinceMs = 0L
+            var lookedAtMs = 0L
             val hurried = QuickAnswers()
             while (true) {
                 val askedAtMs = SystemClock.elapsedRealtime()
@@ -369,6 +372,12 @@ class HaydnConnectionService : Service() {
                 val isBack = last == null
                 last = answers.singleOrNull()?.takeIf { it.server == relay }
                 offline = if (answers.isEmpty()) offline + 1 else 0
+                if (offline == 1) silentSinceMs = askedAtMs
+                val now = SystemClock.elapsedRealtime()
+                if (offline > 0 && NetworkWatch.online.value && SyncPollingPolicy.looksOnNodes(now - silentSinceMs, now - lookedAtMs)) {
+                    lookedAtMs = now
+                    if (controller.lookOnNodes(some)) alertedWhileLocked = HaydnAlerts.post(this@HaydnConnectionService)
+                }
                 if (answers.isNotEmpty()) alertAbout(controller, answers, readUpTo)
                 // After what this one knows, so that a call that is over doesn't ring.
                 if (isBack && last != null) launch { alertAbout(controller, controller.checkSecondWake(some), readUpTo) }

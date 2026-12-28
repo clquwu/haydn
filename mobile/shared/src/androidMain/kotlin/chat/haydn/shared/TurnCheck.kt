@@ -59,6 +59,9 @@ internal suspend fun withoutNeedlessTcp(
     }.also { lastChecked = Checked(servers, network, it) }
 }
 
+/** This network blocks UDP, and nobody can tell a phone its address without it. Asking would only hold up each call. */
+internal fun List<TurnCredentials>.needTcp(): Boolean = any { server -> server.urls.any { turnTcpAddress(it) != null } }
+
 /** Host and port of a `turn:` address that uses UDP. */
 internal fun turnUdpAddress(url: String): Pair<String, Int>? =
     if (url.substringAfter('?', "").let { it.isEmpty() || it == "transport=udp" }) turnAddress(url) else null
@@ -75,13 +78,18 @@ private fun turnAddress(url: String): Pair<String, Int>? {
 }
 
 /** Any answer to a request for a place counts, also that a password is missing. */
-internal fun answersOverUdp(address: Pair<String, Int>): Boolean = runCatching {
+internal fun answersOverUdp(address: Pair<String, Int>): Boolean =
+    // Allocate, 8 bytes of attributes, the STUN cookie, an ID, and the attribute that asks for UDP (RFC 8656).
+    asks(address, "000300082112a442".hexToBytes() + PlatformCrypto.randomBytes(12) + "0019000411000000".hexToBytes())
+
+/** Whether it tells a phone its address (RFC 8489). */
+internal fun tellsAddress(address: Pair<String, Int>): Boolean =
+    asks(address, "000100002112a442".hexToBytes() + PlatformCrypto.randomBytes(12), wanted = 0x0101)
+
+private fun asks(address: Pair<String, Int>, question: ByteArray, /** Any if null. */ wanted: Int? = null): Boolean = runCatching {
     DatagramSocket().use { socket ->
         socket.soTimeout = ANSWER_MS
         socket.connect(InetSocketAddress(address.first, address.second))
-        val id = PlatformCrypto.randomBytes(12)
-        // Allocate, 8 bytes of attributes, the STUN cookie, an ID, and the attribute that asks for UDP (RFC 8656).
-        val question = "000300082112a442".hexToBytes() + id + "0019000411000000".hexToBytes()
         repeat(TRIES) {
             socket.send(DatagramPacket(question, question.size))
             val reply = DatagramPacket(ByteArray(1500), 1500)
@@ -90,8 +98,27 @@ internal fun answersOverUdp(address: Pair<String, Int>): Boolean = runCatching {
             } catch (_: java.net.SocketTimeoutException) {
                 return@repeat
             }
-            if (reply.length >= 20 && reply.data.copyOfRange(4, 20).contentEquals(question.copyOfRange(4, 20))) return true
+            if (reply.length >= 20 && reply.data.copyOfRange(4, 20).contentEquals(question.copyOfRange(4, 20)) &&
+                (wanted == null || reply.data[0].toInt() shl 8 or (reply.data[1].toInt() and 0xff) == wanted)
+            ) return true
         }
         false
     }
 }.getOrDefault(false)
+
+/**
+ * A server for calls also tells a phone the address that others can reach it at. When none can be used, this finds one that
+ * does only that: ours if it still answers, and otherwise a public one. It sees the phone's IP address, but not who is called
+ * or that it's Haydn. Always the same one for an account as long as it answers, so that not several companies see that.
+ */
+internal suspend fun findAddressServer(
+    ours: List<Pair<String, Int>>, public: List<String>, accountIdHex: String, answers: (Pair<String, Int>) -> Boolean = ::tellsAddress,
+): String? = withContext(Dispatchers.IO) {
+    fun Pair<String, Int>.text() = if (':' in first) "[$first]:$second" else "$first:$second"
+    val own = ours.distinct().map { it.text() to it }
+    val others = public.distinct().sortedBy { PlatformCrypto.sha256("$accountIdHex|$it".toByteArray()).toHexLower() }
+        .mapNotNull { address -> turnUdpAddress("turn:$address")?.let { address to it } }
+    val places = (own + others).toMap()
+    firstAnswers(own.map { it.first }, SERVERS_PER_CALL) { name -> name.takeIf { answers(places.getValue(it)) } }.firstOrNull()
+        ?: firstAnswers(others.map { it.first }, 1) { name -> name.takeIf { answers(places.getValue(it)) } }.firstOrNull()
+}

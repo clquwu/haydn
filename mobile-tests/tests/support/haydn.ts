@@ -140,6 +140,26 @@ export async function openTab(phone: Phone, tab: 'Chats' | 'Spaces' | 'You') {
   await text(phone, tab).last().tap();
 }
 
+/** Below this, a tap presses the buttons of Android instead, for example Back. The list goes on underneath. */
+const SCREEN_BOTTOM = 2_150;
+
+/** A row of the settings, once the list has stopped moving. */
+export async function settingsRow(phone: Phone, title: string | RegExp): Promise<Locator> {
+  await openTab(phone, 'You');
+  const row = text(phone, title).first();
+  const place = async () => await row.isVisible() ? (await row.boundingBox().catch(() => null))?.y : undefined;
+  let before: number | undefined;
+  for (let swipes = 0; swipes < 10;) {
+    await new Promise((done) => setTimeout(done, 500));
+    const now = await place();
+    if (process.env.HAYDN_SAY) console.log(`${title} at ${now}`);
+    if (now !== undefined && now <= SCREEN_BOTTOM && now === before) break;
+    before = now;
+    if (now === undefined || now > SCREEN_BOTTOM) { await phone.screen.swipe('up'); swipes++; }
+  }
+  return row;
+}
+
 /** Waits for one of `what` below the message `before`. Counting doesn't work: a long chat only has what is on the screen. */
 export async function arrivesBelow(phone: Phone, what: Locator, before: string, timeout = 30_000) {
   await expect.poll(async () => {

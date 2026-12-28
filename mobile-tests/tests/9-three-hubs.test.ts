@@ -53,7 +53,7 @@ test('what is written on the second and third hub is there once the first is bac
   await text(alice, 'Invite').first().tap();
   id = await text(alice, /^sp-[0-9a-f]{32}$/).getText();
   const code = await text(alice, /^[0-9a-f]{24}$/).getText();
-  await alice.screen.getByLabel('Close sheet').first().tap();
+  await alice.screen.getByLabel('Close Invite people').tap();
   await expect(text(alice, '3 hubs')).toBeVisible({ timeout: 30_000 });
   await joinSpace(bob, space, `haydn://space/${id}?code=${code}&hub=${encodeURIComponent(hubs[0])}&hub2=${encodeURIComponent(hubs[1])}&hub3=${encodeURIComponent(hubs[2])}`);
   for (const phone of [alice, bob]) await openChannel(phone, 'general');

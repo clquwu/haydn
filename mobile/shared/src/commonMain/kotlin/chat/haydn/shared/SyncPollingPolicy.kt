@@ -12,10 +12,22 @@ object SyncPollingPolicy {
         hasActiveEnrollment: Boolean = false,
         enrollingPolls: Int = 0,
     ): Long = when {
+        // The other phone's answer can still come over Quilibrium.
+        !relayConnected && hasActiveCall -> 1_500L
         !relayConnected -> if (consecutiveOfflinePolls <= 1) 5_000L else 8_000L
         hasActiveEnrollment && enrollingPolls <= MAX_FAST_ENROLLING_POLLS -> 100L
         inActiveThread || hasActiveCall || invitesSheetOpen || hasPendingWork -> 1_500L
         else -> 3_000L
+    }
+
+    /**
+     * Whether a sync only reads the chat of the call, after no server answered in the last one. Waiting for servers that are
+     * down would hold up the call. Once people talk, only the end of it can come, so the servers are asked now and then.
+     */
+    fun onlyReadsCall(phase: CallPhase, relayConnected: Boolean, sinceServersAskedMs: Long): Boolean = !relayConnected && when (phase) {
+        CallPhase.OUTGOING_RINGING, CallPhase.INCOMING_RINGING, CallPhase.CONNECTING -> true
+        CallPhase.ACTIVE -> sinceServersAskedMs in 0 until 30_000L
+        CallPhase.IDLE, CallPhase.ENDED -> false
     }
 
     /** The other phone may never answer, so setting up a chat is only checked this often for a while. */
@@ -28,6 +40,13 @@ object SyncPollingPolicy {
         consecutiveOfflinePolls > 0 -> (consecutiveOfflinePolls * 10_000L).coerceAtMost(60_000L)
         else -> 5_000L
     }
+
+    /**
+     * Whether a locked phone looks on the Quilibrium nodes itself, after none of a chat's servers answered for
+     * [silentForMs]. A server that restarts is back sooner. Later it looks less often, because that costs battery.
+     */
+    fun looksOnNodes(silentForMs: Long, sinceLastLookMs: Long): Boolean =
+        silentForMs >= 30_000L && sinceLastLookMs >= if (silentForMs < 3_600_000L) 55_000L else 290_000L
 
     /**
      * Without it the phone sleeps between two checks. The open app keeps the phone awake, and offline or on a locked

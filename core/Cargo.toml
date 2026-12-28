@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["haydn-quil-client", "haydn-quil-delivery"]
+members = ["haydn-quil-client", "haydn-quil-delivery", "haydn-sia-reader"]
 exclude = ["vendor"]
 
 [profile.release]

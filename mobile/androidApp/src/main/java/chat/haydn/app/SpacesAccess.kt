@@ -14,11 +14,11 @@ internal const val SEND = 1L shl 1
 internal const val MANAGE_MESSAGES = 1L shl 2
 internal const val BAN_MEMBERS = 1L shl 3
 internal const val MANAGE_CHANNELS = 1L shl 4
-private const val MANAGE_ROLES = 1L shl 5
+internal const val MANAGE_ROLES = 1L shl 5
 internal const val ADMIN = 1L shl 6
-private const val EVERYTHING = DEFAULT_MEMBER_PERMS or MANAGE_MESSAGES or BAN_MEMBERS or MANAGE_CHANNELS or MANAGE_ROLES or ADMIN
+internal const val EVERYTHING = DEFAULT_MEMBER_PERMS or MANAGE_MESSAGES or BAN_MEMBERS or MANAGE_CHANNELS or MANAGE_ROLES or ADMIN
 
-internal class SpaceAccess(private val mask: Long = 0, val owner: Boolean = false) {
+internal class SpaceAccess(private val mask: Long = 0, val owner: Boolean = false, private val roleIds: List<String> = emptyList()) {
     val admin get() = mask and ADMIN != 0L
     val channels get() = admin || mask and MANAGE_CHANNELS != 0L
     val messages get() = admin || mask and MANAGE_MESSAGES != 0L
@@ -33,8 +33,13 @@ internal class SpaceAccess(private val mask: Long = 0, val owner: Boolean = fals
     /** The hub refuses changes to the owner, to admins unless the owner makes them, and to roles that can do more. */
     fun canRemove(them: SpaceAccess) = members && !them.owner && (owner || !them.admin)
     fun canChangeRolesOf(them: SpaceAccess) = roles && !them.owner && (owner || !them.admin) && (admin || has(them.mask))
-    fun canRead(channel: SpaceChannelInfo) = has(channel.minReadPerm)
-    fun canSend(channel: SpaceChannelInfo) = has(channel.minSendPerm)
+    private fun getsIn(channel: SpaceChannelInfo) = channel.onlyRoles.isEmpty() || admin || channel.onlyRoles.any { it in roleIds }
+    fun canRead(channel: SpaceChannelInfo) = has(channel.minReadPerm) && getsIn(channel)
+    fun canSend(channel: SpaceChannelInfo) = has(channel.minSendPerm) && getsIn(channel)
+    /** The hub refuses a channel that shuts out whoever makes it. */
+    fun canLimitTo(roles: List<String>) = roles.isEmpty() || admin || roles.any { it in roleIds }
+    /** Others don't find it in the list. */
+    fun lists(channel: SpaceChannelInfo) = getsIn(channel)
     /** Change its settings or delete it. */
     fun canManage(channel: SpaceChannelInfo) = channels && canRead(channel)
 }
@@ -45,7 +50,7 @@ internal fun SpaceManifestInfo.accessOf(member: SpaceMemberInfo): SpaceAccess {
     val id = member.accountIdHex
     if (founderAccountHex == id || id in adminAccounts) return SpaceAccess(EVERYTHING, owner = founderAccountHex == id)
     if (member.banned) return SpaceAccess()
-    return SpaceAccess(roles.filter { it.roleId in member.roleIds }.map { it.permissions }.reduceOrNull(Long::or) ?: DEFAULT_MEMBER_PERMS)
+    return SpaceAccess(roles.filter { it.roleId in member.roleIds }.map { it.permissions }.reduceOrNull(Long::or) ?: DEFAULT_MEMBER_PERMS, roleIds = member.roleIds)
 }
 
 internal suspend fun SpaceManifestInfo.accessFor(

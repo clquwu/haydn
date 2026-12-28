@@ -1,5 +1,6 @@
 package chat.haydn.app
 
+import chat.haydn.shared.CallCamera
 import android.graphics.Outline
 import android.view.View
 import android.view.ViewOutlineProvider
@@ -28,17 +29,19 @@ internal fun CallVideo(
     local: Boolean,
     mirror: Boolean,
     modifier: Modifier,
+    /** One of the others in a group call. */
+    peer: CallCamera? = null,
     onFailure: () -> Unit,
 ) {
     val context = LocalContext.current
     val radius = with(LocalDensity.current) { LocalVideoRadius.toPx() }
-    var renderer by remember(controller, egl, local, context, radius) { mutableStateOf<SurfaceViewRenderer?>(null) }
-    DisposableEffect(controller, egl, local, context, radius) {
+    var renderer by remember(controller, egl, local, peer?.account, context, radius) { mutableStateOf<SurfaceViewRenderer?>(null) }
+    DisposableEffect(controller, egl, local, peer?.account, context, radius) {
         val view = SurfaceViewRenderer(context)
         try {
             view.init(egl, null)
             view.setScalingType(RendererCommon.ScalingType.SCALE_ASPECT_FILL)
-            view.contentDescription = if (local) "Your camera" else "Other person’s video"
+            view.contentDescription = if (local) "Your camera" else if (peer != null) "Video of ${peer.name}" else "Other person’s video"
             if (local) {
                 view.setZOrderMediaOverlay(true)
                 view.outlineProvider = object : ViewOutlineProvider() {
@@ -54,7 +57,7 @@ internal fun CallVideo(
                 }
                 controller.attachLocalVideoSink(view)
             } else {
-                controller.attachRemoteVideoSink(view)
+                if (peer != null) controller.attachPeerVideoSink(peer.account, view) else controller.attachRemoteVideoSink(view)
             }
             renderer = view
         } catch (_: RuntimeException) {
@@ -62,7 +65,7 @@ internal fun CallVideo(
         }
         onDispose {
             try {
-                if (local) controller.attachLocalVideoSink(null) else controller.attachRemoteVideoSink(null)
+                if (local) controller.attachLocalVideoSink(null) else if (peer != null) controller.attachPeerVideoSink(peer.account, null) else controller.attachRemoteVideoSink(null)
             } finally {
                 view.release()
             }

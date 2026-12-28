@@ -1,5 +1,5 @@
 use crate::packet::{pack, ItemId};
-use crate::store::{Chat, Delivery, Item, Line, NodeName, DAY, MINUTE, PUT, SEND_AGAIN};
+use crate::store::{Chat, Delivery, Item, Line, NodeName, DAY, MINUTE, PUT, PUT_AND_ALERT, SEND_AGAIN};
 use crate::{Error, Result};
 use coppice::Id;
 use haydn_quil_client::identity::FalconPeerIdentity;
@@ -39,6 +39,8 @@ const AT_ONCE: usize = 16;
 pub struct Synced {
     /// Chats with records that their endpoint may not have read, see [`Delivery::was_read`].
     pub news: BTreeMap<String, u64>,
+    /// Chats with something that this round found and that is worth waking somebody for, see [`Delivery::alert`].
+    pub alerts: BTreeSet<String>,
     /// Chats that no node could be read for.
     pub unread: BTreeSet<String>,
     /// Chats with something for [`Delivery::send`].
@@ -101,6 +103,9 @@ impl Delivery {
             self.read(&work, new, &mut synced).await?;
         }
         for work in &work {
+            if self.inner().alerted.remove(&work.group) {
+                synced.alerts.insert(work.chat.group.clone());
+            }
             if let Some(count) = self.inner().news(work.group)? {
                 synced.news.insert(work.chat.group.clone(), count);
             }
@@ -347,7 +352,7 @@ impl Delivery {
                 let inner = self.inner();
                 let wanted = |item: &Item| item.nodes.len() < work.chat.copies && !item.nodes.contains_key(&node.key());
                 let items = inner.outgoing(work.group)?.into_iter().filter(wanted);
-                items.map(|item| Ok((item.id, item.kind, inner.body(work.group, &item)?))).collect::<Result<_>>()?
+                items.map(|item| Ok((item.id, if item.alerts { PUT_AND_ALERT } else { item.kind }, inner.body(work.group, &item)?))).collect::<Result<_>>()?
             };
             if missing.is_empty() && !confirm {
                 continue;

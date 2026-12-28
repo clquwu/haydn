@@ -42,7 +42,7 @@ test('a moderator manages members, but not the owner and not the roles', async (
   await text(alice, 'Create Space').last().tap();
   await text(alice, 'Invite').first().tap();
   const [id, code] = [await text(alice, /^sp-[0-9a-f]{32}$/).getText(), await text(alice, /^[0-9a-f]{24}$/).getText()];
-  await alice.screen.getByLabel('Close sheet').first().tap();
+  await alice.screen.getByLabel('Close Invite people').tap();
   link = `haydn://space/${id}?code=${code}&hub=${encodeURIComponent(HUB)}`;
   await joinSpace(bob, `Rules ${tag}`, link);
   await carol.openUrl(link);
@@ -96,7 +96,7 @@ test('a moderator moves a member off the stage, and not the owner', async ({ pho
   await move.tap();
   await openInfo(carol, 'Audio stage');
   await expect(text(carol, 'Raise hand')).toBeVisible({ timeout: 30_000 });
-  await expect(carol.screen.getByLabel(/^(Move to audience|Mute) /)).not.toBeVisible();
+  for (const button of ['Move to audience, ', 'Mute Alice', 'Mute Bob']) await expect(carol.screen.getByLabel(button, { exact: false })).not.toBeVisible();
   await closeSheet(carol);
   await closeSheet(bob);
 });

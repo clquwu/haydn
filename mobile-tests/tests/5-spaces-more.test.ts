@@ -32,7 +32,7 @@ test('a vault goes on when Haydn is closed while it is being made', async ({ pho
   await text(alice, 'Invite').first().tap();
   id = await text(alice, /^sp-[0-9a-f]{32}$/).getText();
   code = await text(alice, /^[0-9a-f]{24}$/).getText();
-  await alice.screen.getByLabel('Close sheet').first().tap();
+  await alice.screen.getByLabel('Close Invite people').tap();
   await joinSpace(bob, name, `haydn://space/${id}?code=${code}&hub=${encodeURIComponent(FIRST)}`);
 
   await openChannel(alice, 'core-vault');

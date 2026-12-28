@@ -381,6 +381,7 @@ internal fun AndroidHaydnBetaController.sendWaitingPosts(spaceId: String) = cont
                         serializedTx { changeSpaceLocked(spaceId) { it.withAnswer(asked, asked.activeHubUrl, manifest) } }
                     }
                 },
+                timeout = { whyTimeout(spaceId) },
             )
         }
     }
@@ -412,6 +413,7 @@ internal suspend fun sendInOrder(
     send: suspend (WaitingPost) -> Unit,
     refuse: suspend (WaitingPost, why: String) -> Unit,
     tooFast: suspend (WaitingPost) -> String,
+    timeout: suspend () -> String = { HaydnErrorCopy.TIMEOUT },
 ): Boolean {
     while (true) {
         val post = next() ?: return true
@@ -421,6 +423,7 @@ internal suspend fun sendInOrder(
             when (e.statusCode) {
                 429 -> refuse(post, tooFast(post))
                 403 -> refuse(post, HaydnErrorCopy.NO_POSTING)
+                423 -> refuse(post, timeout())
                 401, 408 -> return false
                 in 400..499 -> refuse(post, HaydnErrorCopy.NOT_POSTED)
                 else -> return false
@@ -455,7 +458,7 @@ private suspend fun <T, R> AndroidHaydnBetaController.changeOnHub(
     save: suspend (asked: BetaSpace, hub: String, answer: T) -> R,
 ): Pair<T, R> = spaceHubUpkeep.inTurn(spaceId) {
     val asked = serializedTx { candidateHubsFor(spaceId) }
-    val (hub, answer) = spaceClient().ask(asked)
+    val (hub, answer) = sayingTimeout { spaceClient().ask(asked) }
     answer to serializedTx { save(asked.space, hub, answer) }
 }
 
@@ -482,11 +485,22 @@ internal suspend fun AndroidHaydnBetaController.createSpaceChannelNow(
     topic: String,
     kind: SpaceChannelKind,
     privacyTier: SpaceChannelPrivacyTier,
+    onlyRoles: List<String>,
 ): SpaceManifestInfo = changeSettings(spaceId) { (space, hubs, me) ->
     // A hub only compares the IDs, and every new channel has its own.
     require(space.manifest.channels.none { it.name.equals(name.trim(), ignoreCase = true) }) { "There is a channel with this name already." }
-    createChannel(hubs, me, spaceId, channelId.trim().lowercase(), name.trim(), topic.trim(), kind, privacyTier)
+    createChannel(hubs, me, spaceId, channelId.trim().lowercase(), name.trim(), topic.trim(), kind, privacyTier, onlyRoles)
+}.also {
+    if (!it.isOnlyFor(onlyRoles, channelId.trim().lowercase())) {
+        // Nobody may write there who takes it for a private one.
+        deleteSpaceChannelNow(spaceId, channelId.trim().lowercase())
+        throw NotDoneException(HaydnErrorCopy.OLD_HUB_SORT)
+    }
 }
+
+/** A hub that is older than private channels says nothing. */
+internal fun SpaceManifestInfo.isOnlyFor(roles: List<String>, channelId: String): Boolean =
+    channels.any { it.channelId == channelId && it.onlyRoles.toSet() == roles.toSet() }
 
 /** Only reads, so it doesn't take the transaction lock: a slow hub must not hold up sending. */
 internal suspend fun AndroidHaydnBetaController.searchSpaceNow(
@@ -751,9 +765,9 @@ private fun fallbackFor(space: BetaSpace, app: HaydnAppState): List<String> =
     if (space.activeHubUrl.isBlank() && space.hubs.isEmpty()) app.spaceHubUrls else emptyList()
 
 /** A Space as it was when its hubs were asked, those hubs in order, and who asked. */
-private data class AskedSpace(val space: BetaSpace, val hubs: List<String>, val me: String)
+internal data class AskedSpace(val space: BetaSpace, val hubs: List<String>, val me: String)
 
-private fun AndroidHaydnBetaController.candidateHubsFor(spaceId: String): AskedSpace {
+internal fun AndroidHaydnBetaController.candidateHubsFor(spaceId: String): AskedSpace {
     val app = bundle.appState
     val target = app.spaces.firstOrNull { it.id == spaceId } ?: error("Space not found.")
     return AskedSpace(target, target.hubsToAsk(app), app.meAccountIdHex)
@@ -862,7 +876,7 @@ internal fun BetaSpace.wantsReaction(channelId: String, eventId: String, emoji: 
 }
 
 /** A hub that doesn't know the question answers as if there was no such Space. */
-private suspend fun <T> onNewHub(work: suspend () -> T): T = try {
+internal suspend fun <T> onNewHub(work: suspend () -> T): T = try {
     work()
 } catch (e: SpaceHttpStatusException) {
     throw if (e.statusCode == 404 || e.statusCode == 405) NotDoneException(HaydnErrorCopy.OLD_HUB_SORT) else e
@@ -892,9 +906,13 @@ internal suspend fun AndroidHaydnBetaController.updateSpaceChannelNow(
     topic: String?,
     slowModeSecs: Int?,
     minSendPerm: Long?,
+    onlyRoles: List<String>?,
 ): SpaceManifestInfo =
-    changeSettings(spaceId) { (_, hubs, me) -> updateChannel(hubs, me, spaceId, channelId, name, topic, slowModeSecs, minSendPerm) }
-        .also { if (minSendPerm != null && !it.lets(minSendPerm, channelId)) throw NotDoneException(HaydnErrorCopy.OLD_HUB) }
+    changeSettings(spaceId) { (_, hubs, me) -> updateChannel(hubs, me, spaceId, channelId, name, topic, slowModeSecs, minSendPerm, onlyRoles) }
+        .also {
+            if (minSendPerm != null && !it.lets(minSendPerm, channelId)) throw NotDoneException(HaydnErrorCopy.OLD_HUB)
+            if (onlyRoles != null && !it.isOnlyFor(onlyRoles, channelId)) throw NotDoneException(HaydnErrorCopy.OLD_HUB)
+        }
 
 /** A hub that is older than this setting saves the others and says nothing. */
 internal fun SpaceManifestInfo.lets(minSendPerm: Long, channelId: String): Boolean {

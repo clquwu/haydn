@@ -1,5 +1,5 @@
 import { APP, expect, test, type Phone } from './support/phones';
-import { adb, enterPin, fill, openChat, openTab, text } from './support/haydn';
+import { adb, enterPin, fill, openChat, openTab, text, settingsRow } from './support/haydn';
 
 // Needs the chat from 1-chat.test.ts and the Space from 4-groups-spaces.test.ts.
 const tag = Date.now().toString(36).slice(-4);
@@ -17,9 +17,7 @@ async function stays(phone: Phone, what: ReturnType<typeof text>) {
   await expect(what).toBeVisible();
 }
 async function toggleLock(phone: Phone) {
-  await openTab(phone, 'You');
-  const row = text(phone, 'Screen lock for Haydn').first();
-  for (let i = 0; i < 8 && !(await row.isVisible()); i++) await phone.screen.swipe('up');
+  const row = await settingsRow(phone, 'Screen lock for Haydn');
   await row.tap();
   await wait(2);
   await enterPin(phone, () => row.isVisible());

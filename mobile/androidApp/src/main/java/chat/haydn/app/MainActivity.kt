@@ -573,6 +573,9 @@ private fun HaydnBetaApp(
     val scope = rememberCoroutineScope()
     val voiceNotes = activity.voiceNotes
     val activeCall by controller.activeCall.collectAsState()
+    LaunchedEffect(controller) {
+        controller.noCallServer.collect { Toast.makeText(activity, NO_CALL_SERVER_TEXT, Toast.LENGTH_LONG).show() }
+    }
 
     val saver = remember(controller) { screenSaver { controller.state.value.activeConversationId } }
     var screen by rememberSaveable(state.meAccountIdHex, stateSaver = saver) { mutableStateOf(BetaScreen.Inbox) }
@@ -979,7 +982,7 @@ private fun HaydnBetaApp(
                 throw cancelled
             } catch (error: Exception) {
                 val message = if (error.message?.contains("No server is available to hide") == true) {
-                    "No call server is available to hide your IP address. Try again later."
+                    NO_CALL_SERVER_TEXT
                 } else "Couldn’t connect the call. Check your connection and try again."
                 Toast.makeText(context, message, Toast.LENGTH_LONG).show()
             } finally {
@@ -2394,6 +2397,8 @@ private fun HaydnBetaApp(
             )
         }
 
+        controller.siaQuestion?.let { SiaQuestionDialog(it) }
+
         // Use the call's own chat for the honesty flag, even when another thread is open.
         if (activeCall.phase != CallPhase.IDLE && activeCall.phase != CallPhase.ENDED) {
             val callId = activeCall.callIdHex
@@ -2409,3 +2414,5 @@ private fun HaydnBetaApp(
         }
     }
 }
+
+private const val NO_CALL_SERVER_TEXT = "No call server is available to hide your IP address. Try again later."

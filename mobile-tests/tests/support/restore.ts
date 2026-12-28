@@ -1,11 +1,9 @@
 import { APP, expect, type Phone } from './phones';
-import { adb, allow, enterPin, field, fill, openTab, setupStep, text, useServers } from './haydn';
+import { adb, allow, enterPin, field, fill, setupStep, text, useServers, settingsRow } from './haydn';
 
 /** Reads the 24 words in the settings, as their owner would. */
 export async function readWords(phone: Phone) {
-  await openTab(phone, 'You');
-  const row = text(phone, /24 recovery words|Recovery words saved/).first();
-  for (let i = 0; i < 5 && !(await row.isVisible()); i++) await phone.screen.swipe('up');
+  const row = await settingsRow(phone, /24 recovery words|Recovery words saved/);
   // A tap misses while the list is still moving.
   const inHaydn = () => adb(phone, 'shell', 'dumpsys window | grep mCurrentFocus').includes('MainActivity');
   await expect.poll(async () => {

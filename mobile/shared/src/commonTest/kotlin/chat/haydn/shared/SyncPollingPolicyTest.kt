@@ -2,6 +2,8 @@ package chat.haydn.shared
 
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertTrue
 
 class SyncPollingPolicyTest {
     @Test
@@ -77,7 +79,8 @@ class SyncPollingPolicyTest {
     fun offlineBackoffTakesPriorityOverActivity() {
         assertEquals(5_000L, delayMs(relayConnected = false, consecutiveOfflinePolls = 0))
         assertEquals(5_000L, delayMs(relayConnected = false, consecutiveOfflinePolls = 1, inActiveThread = true))
-        assertEquals(8_000L, delayMs(relayConnected = false, consecutiveOfflinePolls = 2, hasActiveCall = true))
+        assertEquals(8_000L, delayMs(relayConnected = false, consecutiveOfflinePolls = 2, inActiveThread = true))
+        assertEquals(1_500L, delayMs(relayConnected = false, consecutiveOfflinePolls = 2, hasActiveCall = true), "the other phone may answer over Quilibrium")
         assertEquals(8_000L, delayMs(relayConnected = false, consecutiveOfflinePolls = 10))
     }
 
@@ -119,5 +122,28 @@ class SyncPollingPolicyTest {
         )
         assertEquals(100L, delay(SyncPollingPolicy.MAX_FAST_ENROLLING_POLLS))
         assertEquals(3_000L, delay(SyncPollingPolicy.MAX_FAST_ENROLLING_POLLS + 1))
+    }
+
+    @Test
+    fun aLockedPhoneLooksOnTheNodesWhenItsServersStaySilent() {
+        val never = 1_000_000_000L
+        assertFalse(SyncPollingPolicy.looksOnNodes(silentForMs = 5_000, sinceLastLookMs = never), "it may only restart")
+        assertTrue(SyncPollingPolicy.looksOnNodes(30_000, never))
+        assertFalse(SyncPollingPolicy.looksOnNodes(60_000, 30_000))
+        assertTrue(SyncPollingPolicy.looksOnNodes(90_000, 60_000))
+        assertFalse(SyncPollingPolicy.looksOnNodes(2 * 3_600_000, 60_000), "after an hour, less often")
+        assertTrue(SyncPollingPolicy.looksOnNodes(2 * 3_600_000, 300_000))
+    }
+
+    @Test
+    fun aCallDoesNotWaitForServersThatAreDown() {
+        fun only(phase: CallPhase, connected: Boolean = false, sinceAsked: Long = 5_000) = SyncPollingPolicy.onlyReadsCall(phase, connected, sinceAsked)
+        for (phase in listOf(CallPhase.OUTGOING_RINGING, CallPhase.INCOMING_RINGING, CallPhase.CONNECTING)) {
+            assertTrue(only(phase, sinceAsked = 3_600_000), "$phase")
+            assertFalse(only(phase, connected = true), "$phase")
+        }
+        assertTrue(only(CallPhase.ACTIVE))
+        assertFalse(only(CallPhase.ACTIVE, sinceAsked = 30_000), "they may be back")
+        for (phase in listOf(CallPhase.IDLE, CallPhase.ENDED)) assertFalse(only(phase), "$phase")
     }
 }

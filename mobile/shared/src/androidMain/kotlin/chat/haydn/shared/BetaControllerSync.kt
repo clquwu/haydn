@@ -64,13 +64,14 @@ internal suspend fun AndroidHaydnBetaController.syncNowInternal(): Result<Unit> 
     checkIfOtherHungUp()
     // First, because nothing is asked or read before. If it fails, [beginSync] says why.
     if (stateStore.needsReload) serializedTx { if (stateStore.needsReload) runCatching { reloadState() } }
-    val (news, mail) = coroutineScope {
+    val forCall = serializedTx { onlyReadsCall() }
+    val (news, mail) = if (forCall) null to emptyMap() else coroutineScope {
         val mail = async { runCatching { readLinkedBrowsers() }.getOrDefault(emptyMap()) }
         askWhatChanged() to mail.await()
     }
     syncQuilibrium(news)
-    syncAccountNews(serversTell = news != null && news.silent.isEmpty())
-    val (known, needsAll) = serializedTx {
+    if (!forCall) syncAccountNews(serversTell = news != null && news.silent.isEmpty())
+    val (known, needsAll) = if (forCall) null to false else serializedTx {
         changeMemory.last = news
         runCatching { beginSync(news, mail, startedAtMs) }
     }.getOrElse { return@withLock Result.failure(it) }
@@ -478,6 +479,7 @@ private suspend fun AndroidHaydnBetaController.syncChat(groupId: String, sync: S
 }
 
 private val finishingSteps: List<suspend AndroidHaydnBetaController.(SyncRound) -> Unit> = listOf(
+    { sync -> if (sync.only == null) tellServersOfUnblocks() },
     { sync ->
         // Audit Neon R9-M02 / Codex R9-M01: sweep cross-chat resolved prefixes whenever global active outbox
         // bytes exceed half the 4 MiB ceiling so sub-threshold chats can NEVER deadlock global admission!

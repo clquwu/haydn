@@ -197,6 +197,8 @@ class HaydnSpacesTest {
             channels = listOf(full.channels[0].copy(position = 2), full.channels[1].copy(category = "Évènements")), icon = "55".repeat(32),
         )
         assertEquals("fa78a26a99608170bd850f3730d1726d79247cd1d4d27e8ea37ea664006288a8", SpaceManifestVerifier.anchorDigestHex(sorted))
+        val limited = sorted.copy(channels = listOf(sorted.channels[0], sorted.channels[1].copy(onlyRoles = listOf("everyone", "mod"))))
+        assertEquals("6f34720fe759cc2c8c27ec3700ed1cfb1edb274939b2fd472673e3c3ee30252f", SpaceManifestVerifier.anchorDigestHex(limited))
 
         // Reordering activeHubs MUST change the digest (preserves failover priority order)!
         val reorderedHubs = m1.copy(activeHubs = listOf("https://fi.haydn.chat", "https://pl.haydn.chat"))

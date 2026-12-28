@@ -1,5 +1,7 @@
 package chat.haydn.app
 
+import chat.haydn.shared.MAX_CALL_CAMERAS
+import chat.haydn.shared.CallCamera
 import android.Manifest
 import android.content.pm.ServiceInfo
 import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
@@ -236,7 +238,10 @@ class GroupAndCallTest {
         assertFalse(answer.available(state, groupCall, true))
         assertFalse(groupCall.hasVideo)
         assertTrue(CallAction.Answer("a", false).available(state, groupCall, false))
-        assertFalse(CallAction.ResumeVideo("a").available(state, groupCall.copy(phase = CallPhase.ACTIVE, videoEnabled = false), false))
+        val active = groupCall.copy(phase = CallPhase.ACTIVE, videoEnabled = false)
+        assertTrue(CallAction.ResumeVideo("a").available(state, active, false))
+        val full = List(MAX_CALL_CAMERAS) { CallCamera("$it", "Person $it") }
+        assertFalse(CallAction.ResumeVideo("a").available(state, active.copy(cameras = full), false))
     }
 
     @Test
@@ -296,7 +301,9 @@ class GroupAndCallTest {
         assertTrue(onlyTheirs.showsVideo && !onlyTheirs.hasVideo)
         assertFalse(onlyTheirs.copy(isGroupCall = true).showsVideo)
         assertEquals("Encrypted video call", active.copy(videoEnabled = true).callLabel(true))
-        assertEquals("Encrypted group audio call", active.copy(isGroupCall = true, videoEnabled = true).callLabel(true))
+        assertEquals("Encrypted group audio call", active.copy(isGroupCall = true).callLabel(true))
+        assertEquals("Encrypted group video call", active.copy(isGroupCall = true, videoEnabled = true).callLabel(true))
+        assertEquals("Encrypted group video call", active.copy(isGroupCall = true, cameras = listOf(CallCamera("a", "Ada"))).callLabel(true))
     }
 
     @Test

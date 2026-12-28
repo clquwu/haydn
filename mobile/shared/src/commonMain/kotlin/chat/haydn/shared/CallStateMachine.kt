@@ -29,6 +29,9 @@ enum class CallPhase {
     ENDED,
 }
 
+/** Why a call ended that had to go through a server for calls. */
+const val NO_CALL_SERVER = "no_call_server"
+
 enum class IceTransportMode {
     /** Strictly TURN relay candidates only — zero direct-IP fallback (`Hide my IP from contacts` ON). */
     RELAY_ONLY,
@@ -47,6 +50,8 @@ data class ActiveCallState(
     val videoEnabled: Boolean = false,
     /** The other person called or answered with video. It goes on when this phone's own camera is off. */
     val remoteVideo: Boolean = false,
+    /** The others in a group call whose cameras are on, in the order in which they turned them on. */
+    val cameras: List<CallCamera> = emptyList(),
     val muted: Boolean = false,
     val speakerOn: Boolean = false,
     val frontCamera: Boolean = true,
@@ -54,6 +59,8 @@ data class ActiveCallState(
     val iceMode: IceTransportMode = IceTransportMode.RELAY_ONLY,
     val turnServerLabel: String = "",
     val turnServers: List<TurnCredentials> = emptyList(),
+    /** `host:port` of the one that tells this phone its address while none of [turnServers] can. Never when it hides that. */
+    val addressServers: List<String> = emptyList(),
     val remoteOfferSdp: String? = null,
     /** When it began to ring. */
     val began: TimeMark? = null,
@@ -61,7 +68,14 @@ data class ActiveCallState(
     val startedAtMs: Long? = null,
     /** Goes to the other phone in [EventKind.CallEnd], which takes 64 bytes at most. */
     val endReason: String? = null,
-)
+) {
+    val hasRoomForCamera: Boolean get() = cameras.size < MAX_CALL_CAMERAS
+}
+
+/** Each phone sends its video to everybody itself, so more would be too much for it and its connection. */
+const val MAX_CALL_CAMERAS = 4
+
+data class CallCamera(val account: String, val name: String)
 
 /**
  * Pure KMP WebRTC + TURN call state machine and strict IP-privacy ICE candidate filter.
@@ -119,6 +133,7 @@ class CallStateMachine {
         turnServers: List<TurnCredentials>,
         isGroupCall: Boolean = false,
         groupParticipants: List<String> = emptyList(),
+        addressServers: List<String> = emptyList(),
     ): Result<ActiveCallState> {
         if (current.phase != CallPhase.IDLE && current.phase != CallPhase.ENDED) {
             return Result.failure(IllegalStateException("Another call is already active"))
@@ -159,6 +174,7 @@ class CallStateMachine {
             iceMode = iceMode,
             turnServerLabel = label,
             turnServers = validTurn,
+            addressServers = addressServers.takeIf { iceMode != IceTransportMode.RELAY_ONLY }.orEmpty(),
             began = TimeSource.Monotonic.markNow(),
         )
         return Result.success(current)
@@ -216,6 +232,7 @@ class CallStateMachine {
         withVideo: Boolean,
         turnServers: List<TurnCredentials>,
         callIdHex: String = current.callIdHex,
+        addressServers: List<String> = emptyList(),
     ): Result<ActiveCallState> {
         if (current.phase != CallPhase.INCOMING_RINGING || current.callIdHex != callIdHex) {
             return Result.failure(IllegalStateException("No incoming call to accept"))
@@ -239,6 +256,7 @@ class CallStateMachine {
             speakerOn = effectiveVideo,
             turnServerLabel = label,
             turnServers = validTurn,
+            addressServers = addressServers.takeIf { current.iceMode != IceTransportMode.RELAY_ONLY }.orEmpty(),
         )
         return Result.success(current)
     }
@@ -279,7 +297,20 @@ class CallStateMachine {
 
     fun toggleSpeaker() = change { copy(speakerOn = !speakerOn) }
 
-    fun toggleVideo() = change { if (isGroupCall) this else copy(videoEnabled = !videoEnabled) }
+    fun toggleVideo() = change { if (isGroupCall && !videoEnabled && !hasRoomForCamera) this else copy(videoEnabled = !videoEnabled) }
+
+    /** Somebody in a group call turned their camera on or off, or left. */
+    fun onCamera(callId: String, camera: CallCamera, on: Boolean) = change {
+        val others = cameras.filter { it.account != camera.account }
+        when {
+            callIdHex != callId || !isGroupCall || on == (others.size < cameras.size) -> this
+            else -> copy(cameras = if (on) others + camera else others)
+        }
+    }
+
+    /** Two people can take the last place at the same time. Then the one with the lower account keeps it. */
+    fun losesPlaceTo(account: String, me: String, justTurnedOn: Boolean): Boolean =
+        current.videoEnabled && justTurnedOn && current.cameras.size >= MAX_CALL_CAMERAS && me > account
 
     fun onCameraFacing(callId: String, front: Boolean) = change { if (callIdHex == callId) copy(frontCamera = front) else this }
 

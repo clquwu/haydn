@@ -155,13 +155,13 @@ class HttpSpaceClient(
 ) {
     private val json = Json { ignoreUnknownKeys = true }
 
-    private fun requireSafeId(raw: String, label: String): String {
+    internal fun requireSafeId(raw: String, label: String): String {
         val clean = raw.trim()
         require(SAFE_ID_RE.matches(clean)) { "Invalid $label" }
         return clean
     }
 
-    private fun requireHexAccount(raw: String, label: String): String {
+    internal fun requireHexAccount(raw: String, label: String): String {
         val clean = raw.trim().lowercase()
         require(HEX_ACCOUNT_RE.matches(clean)) { "Invalid $label" }
         return clean
@@ -847,6 +847,7 @@ class HttpSpaceClient(
         topic: String,
         kind: SpaceChannelKind,
         privacyTier: SpaceChannelPrivacyTier,
+        onlyRoles: List<String>,
     ): Pair<String, SpaceManifestInfo> {
         val safeSpaceId = requireSafeId(spaceId, "spaceId")
         val safeChannelId = requireSafeId(channelId, "channelId")
@@ -865,6 +866,7 @@ class HttpSpaceClient(
                 .put("topic", topic)
                 .put("kind", kindStr)
                 .put("privacy_tier", tierStr)
+                .apply { if (onlyRoles.isNotEmpty()) put("only_roles", JSONArray(onlyRoles)) }
                 .toString()
             val raw = requestJson("POST", "$hub/v1/spaces/$safeSpaceId/channels", req, tok)
             json.decodeFromString<SpaceManifestInfo>(raw)
@@ -956,6 +958,21 @@ class HttpSpaceClient(
         }
     }
 
+    suspend fun desk(hubs: List<String>, accountIdHex: String, spaceId: String): Pair<String, SpaceDesk> {
+        val safeSpaceId = requireSafeId(spaceId, "spaceId")
+        return withHubFailover(hubs) { hub ->
+            json.decodeFromString<SpaceDesk>(requestJson("GET", "$hub/v1/spaces/$safeSpaceId/desk", null, sessionTokenFor(hub, accountIdHex)))
+        }
+    }
+
+    /** Asks for a change whose answer nobody needs. The caller checks what is in [path]. */
+    suspend fun postAt(hubs: List<String>, accountIdHex: String, spaceId: String, path: String, body: JSONObject) {
+        val safeSpaceId = requireSafeId(spaceId, "spaceId")
+        withHubFailover(hubs) { hub ->
+            requestJson("POST", "$hub/v1/spaces/$safeSpaceId/$path", body.toString(), sessionTokenFor(hub, accountIdHex))
+        }
+    }
+
     suspend fun kickMember(
         hubs: List<String>,
         accountIdHex: String,
@@ -1019,6 +1036,7 @@ class HttpSpaceClient(
         topic: String? = null,
         slowModeSecs: Int? = null,
         minSendPerm: Long? = null,
+        onlyRoles: List<String>? = null,
     ): Pair<String, SpaceManifestInfo> {
         val safeSpaceId = requireSafeId(spaceId, "spaceId")
         val safeChannelId = requireSafeId(channelId, "channelId")
@@ -1029,6 +1047,7 @@ class HttpSpaceClient(
                 if (topic != null) put("topic", topic)
                 if (slowModeSecs != null) put("slow_mode_secs", slowModeSecs)
                 if (minSendPerm != null) put("min_send_perm", minSendPerm)
+                if (onlyRoles != null) put("only_roles", JSONArray(onlyRoles))
             }.toString()
             val raw = requestJson("POST", "$hub/v1/spaces/$safeSpaceId/channels/$safeChannelId/update", req, tok)
             json.decodeFromString<SpaceManifestInfo>(raw)

@@ -22,6 +22,7 @@ internal object QuilibriumNative {
     external fun chats(handle: Long): String
     external fun exchange(handle: Long, group: String, request: ByteArray): ByteArray
     external fun merge(request: ByteArray, own: ByteArray, server: ByteArray): ByteArray
+    external fun alert(handle: Long, group: String)
     external fun receive(handle: Long, groups: String): String
     external fun receiveNew(handle: Long, group: String)
     external fun prepare(handle: Long, group: String)
@@ -44,6 +45,8 @@ internal object QuilibriumNative {
 internal data class QuilibriumRound(
     /** How much came in that the chat may not have read yet. */
     val news: Map<String, Long> = emptyMap(),
+    /** This round found a message or a call there. */
+    val alerts: Set<String> = emptySet(),
     /** No node could be read. */
     val unread: Set<String> = emptySet(),
     /** Something waits to be sent. */
@@ -125,6 +128,9 @@ internal class QuilibriumDelivery(private val folder: File, private val proxy: (
 
     fun receive(groups: Collection<String>): QuilibriumRound =
         use { json.decodeFromString(QuilibriumNative.receive(it, json.encodeToString(groups.toList()))) }
+
+    /** What the chat just wrote is worth waking the other person for, should their phone only hear of it from the nodes. */
+    fun alert(group: String) = use { QuilibriumNative.alert(it, group) }
 
     /** Quicker, for a chat that is being set up. It only looks at what the other phone writes now. */
     fun receiveNew(group: String) = use { QuilibriumNative.receiveNew(it, group) }

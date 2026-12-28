@@ -1,5 +1,5 @@
 import { APP, expect, type Phone } from './phones';
-import { adb, openTab, send, text } from './haydn';
+import { adb, openTab, send, settingsRow, text } from './haydn';
 
 export const TITLE = 'Send messages over Quilibrium';
 export const wait = (seconds: number) => new Promise((done) => setTimeout(done, seconds * 1_000));
@@ -19,9 +19,7 @@ export function writeNodes(phone: Phone, known: string[]) {
 
 export async function turn(phone: Phone, on: boolean) {
   await phone.screen.keyboard.hide();
-  await openTab(phone, 'You');
-  const row = text(phone, TITLE);
-  for (let i = 0; i < 9 && !(await row.isVisible()); i++) await phone.screen.swipe('up');
+  const row = await settingsRow(phone, TITLE);
   // It may have been the other way already.
   for (let i = 0; i < 2; i++) {
     forgetLog(phone);

@@ -18,6 +18,7 @@ import androidx.compose.material.icons.rounded.Devices
 import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.Restore
 import androidx.compose.material.icons.rounded.Badge
+import androidx.compose.material.icons.rounded.Block
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -82,6 +83,8 @@ internal fun SettingsSheet(
     val canUseQuilibrium = remember(controller, serverList) { controller.canUseQuilibrium }
     val readsQuilibrium = remember(controller, state.messagesOverQuilibrium) { controller.readsQuilibrium }
     var linkedDevices by remember { mutableStateOf(false) }
+    var blockedPeople by remember(state) { mutableStateOf(controller.blockedPeople()) }
+    var showsBlocked by remember { mutableStateOf(false) }
     var networkPrivacy by remember { mutableStateOf(false) }
     var deleteAccount by remember { mutableStateOf(false) }
     ModalBottomSheet(
@@ -139,6 +142,14 @@ internal fun SettingsSheet(
                 )
                 SheetDivider()
                 SettingSwitchRow(
+                    title = "Hide from Sia nodes",
+                    subtitle = "Files then come through your servers. While this is off, your phone loads them from the computers that store them. Those see your IP address, but not who you are or what’s inside.",
+                    checked = state.hideFromSia,
+                    modifier = inset,
+                    onCheckedChange = { on -> scope.launch { saveOrSay(context) { controller.updatePrivacySettings(hideFromSia = on) } } },
+                )
+                SheetDivider()
+                SettingSwitchRow(
                     title = "Hide details when locked",
                     subtitle = "Don’t show who you’re in a call with. Alerts about messages never show names or text.",
                     checked = state.genericLockscreenAlerts,
@@ -153,6 +164,10 @@ internal fun SettingsSheet(
                     modifier = inset,
                     onCheckedChange = onToggleReadReceipts,
                 )
+                if (blockedPeople.isNotEmpty()) {
+                    SheetDivider()
+                    SheetRow("Blocked people", Icons.Rounded.Block, if (blockedPeople.size == 1) "1 person" else "${blockedPeople.size} people") { showsBlocked = true }
+                }
                 if (!state.tellAboutPhotoPlaces || !state.askBeforeFiles) {
                     SheetDivider()
                     SheetRow("Ask again before sending files", Icons.Rounded.Restore) {
@@ -235,6 +250,7 @@ internal fun SettingsSheet(
         }
     }
     if (linkedDevices) LinkedDevicesSheet(state, controller) { linkedDevices = false }
+    if (showsBlocked) BlockedPeopleSheet(blockedPeople, controller, { blockedPeople = controller.blockedPeople() }) { showsBlocked = false }
     if (networkPrivacy) NetworkPrivacySheet(state, controller) { networkPrivacy = false }
     if (deleteAccount) DeleteAccountSheet(state, controller) { deleteAccount = false }
 }

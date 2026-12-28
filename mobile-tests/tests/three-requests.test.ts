@@ -1,6 +1,6 @@
 import { expect, type Phone } from './support/phones';
 import { APP } from './support/phones';
-import { adb, createAccount, field, fill, openChat, openTab, inviteLink, send, text } from './support/haydn';
+import { adb, createAccount, field, fill, openChat, openTab, inviteLink, send, settingsRow, text } from './support/haydn';
 import { befriend, startOver, test } from './support/three';
 
 startOver();
@@ -69,6 +69,23 @@ test('a declined request does not come back', async ({ phones: { alice }, carol 
 test('a blocked person can’t ask again', async ({ phones: { bob }, carol }) => {
   test.setTimeout(150_000);
   await turnDown(carol, bob, `${username}c`, 'Block');
+});
+
+test('after unblocking, they can ask again', async ({ phones: { bob }, carol }) => {
+  test.setTimeout(150_000);
+  await (await settingsRow(carol, 'Blocked people')).tap();
+  await carol.screen.getByLabel('Unblock Bob').tap();
+  await expect(text(carol, 'Bob is no longer blocked.')).toBeVisible();
+  await expect(carol.screen.getByLabel('Unblock Bob')).not.toBeVisible();
+  await carol.screen.getByLabel('Close Blocked people').tap();
+  // Their server hears of it right away.
+  await new Promise((done) => setTimeout(done, 4_000));
+  await openTab(carol, 'Chats');
+  await askByUsername(bob, `${username}c`);
+  await text(carol, '1 contact request').tap({ timeout: 45_000 });
+  await text(carol, 'Decline').tap();
+  await expect(text(carol, 'Decline')).not.toBeVisible();
+  await openTab(carol, 'Chats');
 });
 
 test('an invite link works for one person only', async ({ phones: { alice, bob }, carol }) => {

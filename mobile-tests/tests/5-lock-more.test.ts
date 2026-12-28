@@ -1,15 +1,12 @@
 import { APP, expect, test, type Phone } from './support/phones';
-import { adb, enterPin, lock, openChat, openFiles, openTab, pushFixture, send, text, unlock } from './support/haydn';
+import { adb, enterPin, lock, openChat, openFiles, openTab, pushFixture, send, text, unlock, settingsRow } from './support/haydn';
 
 // Needs the chat from 1-chat.test.ts.
 const tag = Date.now().toString(36).slice(-4);
 const wait = (seconds: number) => new Promise((done) => setTimeout(done, seconds * 1_000));
 
 async function toggle(phone: Phone, label: string) {
-  await openTab(phone, 'You');
-  const row = text(phone, label).first();
-  for (let i = 0; i < 8 && !(await row.isVisible()); i++) await phone.screen.swipe('up');
-  await row.scrollIntoViewIfNeeded();
+  const row = await settingsRow(phone, label);
   await row.tap();
   await wait(2);
 }

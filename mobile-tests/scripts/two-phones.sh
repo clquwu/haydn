@@ -132,6 +132,8 @@ boot() { # name port
 prepare() { # port
     local s="emulator-$1"
     is_ours "$1" || return 1
+    # Otherwise a call's own lines push out what the tests look for.
+    "$adb" -s "$s" logcat -G 4M || true
     # Haydn needs a screen lock for unlock, restore and device linking.
     # An older Android says that any PIN is right when there is none, and changes nothing when there is one.
     local sdk; sdk="$("$adb" -s "$s" shell getprop ro.build.version.sdk | tr -d '\r')"
@@ -208,7 +210,7 @@ case "${1:-}" in
     up) both boot; for p in "${ports[@]}"; do is_ours "$p"; done; start_servers; both prepare; "$adb" devices ;;
     boot) both boot; for p in "${ports[@]}"; do is_ours "$p"; unlock "emulator-$p"; done ;;
     servers) start_servers keep ;;
-    stop) case "${2:-}" in relay|relay2|space|space2) stop_pid "$2" ;; *) echo "Stop which server?" >&2; exit 2 ;; esac ;;
+    stop) case "${2:-}" in relay|relay2|space|space2|turn) stop_pid "$2" ;; *) echo "Stop which server?" >&2; exit 2 ;; esac ;;
     pause|resume)
         case "${2:-}" in relay|relay2|space|space2) ;; *) echo "$1 which server?" >&2; exit 2 ;; esac
         is_running "$2" || { echo "$2 isn't running" >&2; exit 1; }

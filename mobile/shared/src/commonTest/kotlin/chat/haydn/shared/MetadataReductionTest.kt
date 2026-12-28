@@ -206,7 +206,7 @@ class MetadataReductionTest {
                 groupParticipants = listOf("Alice", "Bob", "Carol"),
             ).isFailure,
         )
-        // Outgoing audio-only group call succeeds and toggleVideo stays false
+        // A group call starts with sound only, and the camera goes on when the user says so
         val started = sm.startOutgoingMultiTurn(
             callIdHex = "aa".repeat(16),
             conversationId = "bb".repeat(32),
@@ -219,7 +219,24 @@ class MetadataReductionTest {
         ).getOrThrow()
         assertTrue(started.isGroupCall)
         assertFalse(started.videoEnabled)
+        assertTrue(sm.toggleVideo().videoEnabled)
         assertFalse(sm.toggleVideo().videoEnabled)
+        // Four cameras at most, the own one included
+        val call = "aa".repeat(16)
+        fun camera(account: String, on: Boolean) = sm.onCamera(call, CallCamera(account, account.uppercase()), on)
+        for (account in listOf("b", "c", "d")) camera(account, true)
+        assertEquals(listOf("b", "c", "d"), camera("b", true).cameras.map { it.account })
+        assertTrue(sm.toggleVideo().videoEnabled)
+        // Two took the last place at once: both see four others or three others and themselves, and only one gives way
+        assertEquals(4, camera("e", true).cameras.size)
+        assertTrue(sm.losesPlaceTo("e", me = "f", justTurnedOn = true))
+        assertFalse(sm.losesPlaceTo("e", me = "a", justTurnedOn = true))
+        assertFalse(sm.losesPlaceTo("e", me = "f", justTurnedOn = false))
+        assertFalse(sm.toggleVideo().videoEnabled)
+        assertFalse(sm.toggleVideo().videoEnabled)
+        assertEquals(listOf("b", "c", "d"), camera("e", false).cameras.map { it.account })
+        assertTrue(sm.toggleVideo().videoEnabled)
+        assertEquals(3, sm.onCamera("cc".repeat(16), CallCamera("e", "E"), true).cameras.size)
         sm.resetToIdle()
 
         // Incoming group offer with malicious video=true is downgraded to audio-only!

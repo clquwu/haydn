@@ -1,5 +1,8 @@
 //! What `QuilibriumNative.kt` calls. Every call may block, so never from the main thread.
 
+// Keeps its functions in the library.
+extern crate haydn_sia_reader as _;
+
 use crate::{merge, Delivery, Error, Reply, Result};
 use jni::objects::{JByteArray, JClass, JObject, JString};
 use jni::sys::{jboolean, jbyteArray, jlong, jobjectArray, jstring};
@@ -117,6 +120,16 @@ unsafe extern "system" fn Java_chat_haydn_shared_QuilibriumNative_exchange(
         };
         Ok(env.byte_array_from_slice(&[&[kind], &reply[..]].concat())?.into_raw())
     })
+}
+
+/// See [`Delivery::alert`].
+///
+/// # Safety
+/// See [`delivery`].
+#[no_mangle]
+unsafe extern "system" fn Java_chat_haydn_shared_QuilibriumNative_alert(mut env: JNIEnv, _: JClass, handle: jlong, group: JString) {
+    let delivery = unsafe { delivery(handle) };
+    run(&mut env, (), |env| delivery.alert(&text(env, &group)?))
 }
 
 /// # Safety

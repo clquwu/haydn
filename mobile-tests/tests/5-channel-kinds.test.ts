@@ -7,7 +7,11 @@ const wait = (seconds: number) => new Promise((done) => setTimeout(done, seconds
 
 async function tap(phone: Phone, label: string | RegExp, last = false) {
   const found = last ? text(phone, label).last() : text(phone, label).first();
-  await found.scrollIntoViewIfNeeded();
+  if (!(await found.isVisible())) {
+    await found.scrollIntoViewIfNeeded();
+    // A tap while it still moves only stops it.
+    await wait(1);
+  }
   await found.tap();
 }
 async function openInfo(phone: Phone, section: string) {
@@ -110,7 +114,10 @@ test('a post that slow mode refused can be sent again or deleted', async ({ phon
   await create(alice, `slow-${tag}`);
   await openChannel(alice, `slow-${tag}`);
   await openInfo(alice, 'Channel settings');
-  await tap(alice, '15s');
+  await tap(alice, /^15\ss$/);
+  await text(alice, 'Save channel').scrollIntoViewIfNeeded();
+  await expect(text(alice, 'Save channel')).toBeEnabled();
+  await wait(1);
   await tap(alice, 'Save channel');
   await expect(text(alice, 'Channel settings saved.')).toBeVisible();
   await closeSheet(alice);
@@ -135,7 +142,7 @@ test('a post that slow mode refused can be sent again or deleted', async ({ phon
   await expect(text(bob, `Slow 3 ${tag}`)).not.toBeVisible();
   // Turned off again, two in a row go through.
   await openInfo(alice, 'Channel settings');
-  await tap(alice, '0s');
+  await tap(alice, 'Off');
   await tap(alice, 'Save channel');
   await expect(text(alice, 'Channel settings saved.')).toBeVisible();
   await closeSheet(alice);

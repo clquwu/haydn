@@ -28,7 +28,7 @@ internal sealed class CallAction(val video: Boolean) : java.io.Serializable {
         }
         is Answer -> call.callIdHex == callId && call.phase == CallPhase.INCOMING_RINGING &&
             (!video || (!call.isGroupCall && call.videoEnabled))
-        is ResumeVideo -> call.callIdHex == callId && !call.isGroupCall && !call.videoEnabled &&
+        is ResumeVideo -> call.callIdHex == callId && !call.videoEnabled && (!call.isGroupCall || call.hasRoomForCamera) &&
             call.phase in listOf(CallPhase.OUTGOING_RINGING, CallPhase.CONNECTING, CallPhase.ACTIVE)
     }
 

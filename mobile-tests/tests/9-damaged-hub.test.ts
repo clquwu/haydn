@@ -62,7 +62,7 @@ async function newSpace(alice: Phone, bob: Phone, space: string) {
   await text(alice, 'Invite').first().tap();
   id = await text(alice, /^sp-[0-9a-f]{32}$/).getText();
   const code = await text(alice, /^[0-9a-f]{24}$/).getText();
-  await alice.screen.getByLabel('Close sheet').first().tap();
+  await alice.screen.getByLabel('Close Invite people').tap();
   await joinSpace(bob, space, `haydn://space/${id}?code=${code}&hub=${encodeURIComponent(hubs[0])}&hub2=${encodeURIComponent(hubs[1])}`);
   for (const phone of [alice, bob]) await openChannel(phone, 'general');
   await send(alice, `Before ${tag}`);

@@ -18,6 +18,7 @@
 | :--- | :--- | :--- |
 | Your account number and the public keys of your devices | Yes | As long as the account exists |
 | Your public username, if you choose one. Your display name isn't shown with it | Yes, and so can anybody who types it | Until you remove it. The server notes the username for about 10 days more, or as long as it has a backup from before, so that a restored backup doesn't bring it back. The same goes for people you block |
+| Whom you blocked after they asked by username, so that nothing more from them reaches you. Not whom you blocked in a chat, unless they ask by username later | Yes | Until you unblock them, or one of the accounts is deleted |
 | Which accounts are in a chat together, when messages pass, and when a call starts and ends | Yes | As long as the chat exists |
 | Private messages | No | At least 14 days, then deleted once they aren't needed any more. Each chat is on two servers, unless that is turned off. In each chat, the person who accepted the request decides this for both |
 | Photos, files and voice notes | No, only their size | 7 days, or what the server's operator has set |
@@ -31,6 +32,8 @@ Servers keep encrypted backups of all this for about 8 days, and of message back
 **Files are also kept on Sia**, a storage network of many independent hosts, usually about 15 minutes after they were sent. That way another server can still find them when one is down. They are encrypted before they leave your phone.
 
 - **A host on Sia sees** pieces of large blocks, each made of many files together, and the address of our server. It can't tell whose files they are, how many, or what is in them.
+- **Phones can load files straight from those hosts.** Then the hosts a phone asks see its IP address and which pieces it takes. They don't see who asks or what is in the pieces. A host that also knows which block a file is in could tell that two addresses loaded the same file. Our server only knows that the phone asked where the file is. *Our servers don't offer this yet, so today every file comes through them.*
+- **"Hide from Sia nodes"** in the settings turns that off. It is off unless you turn it on. Files then only come through our servers. If they don't send one, the app asks before it goes to the hosts. With a proxy, files always come through our servers.
 - Our servers keep the list of what lies on Sia themselves, with the size and time of each file.
 - When a file is deleted, nobody can find it any more. Its encrypted pieces disappear from the hosts with the last file of its block. That can take as long as files are kept, usually 7 days.
 
@@ -48,6 +51,7 @@ Servers keep encrypted backups of all this for about 8 days, and of message back
 - If you remove a browser that is offline, the chats on its screen stay readable there until it's online again or the tab is closed. The same is true if its server holds the news back.
 - **People in your calls and voice channels can see your IP address**, because calls connect directly when they can. In a voice channel of a public Space these can be strangers. To prevent that, turn on **Hide my IP address from contacts**. It is off at first. Calls then go through a call server, which can't listen. Messages, files and voice notes never show your address to contacts.
 - **During a call, one server can link your IP address and your account.** The app contacts the call server directly. It runs on one of your chat's servers, which also knows which account asked for it. It sees the addresses and the amount of data.
+- **While none of Haydn's call servers answers,** a phone can't find out its own address, which the other phone needs for a direct call. Then it asks a public server that does nothing else (STUN). That server sees your IP address and when you asked, but not who you are, whom you call, or that it's Haydn. The app asks only one of them, and the same one each time. It never asks one while **Hide my IP address from contacts** or a proxy is on. **The app knows no such server yet,** so for now it asks nobody.
 
 ## Messages over Quilibrium
 
@@ -58,6 +62,8 @@ Servers keep encrypted backups of all this for about 8 days, and of message back
 - **A node sees** your IP address, when you look for messages, and the time of each encrypted message in an inbox with a random address. One phone writes there and the other one reads, so a node can tell **which two IP addresses chat with each other**. The app contacts nodes directly, and not through Haydn's servers, so that it needs those less. With a proxy they see the proxy's address.
 - Each chat gets a new inbox every day, and messages are filled up to one of six sizes. So a node learns little from the size, and can't follow an inbox for longer than a day. It can still follow your IP address.
 - **By your IP address, a node can also tell which inboxes belong to the same phone.** Each chat has a connection and an identity of its own, so with a proxy, or an address that you share with many people, that is a guess from the times.
+- While none of Haydn's servers answers, a locked phone looks there too, about once a minute and after an hour every five minutes, so that it can still tell you about a message.
+- Calls in such a chat are set up over the nodes too. A node can't tell a call from messages, but it sees that several come right after each other. While none of our servers answers, only an open app rings. Otherwise you find a missed call.
 - **A node doesn't see** your accounts, your usernames, or anything you write.
 - Each message goes to two nodes. Once Haydn runs some of its own, one copy is on one of ours, and the other on somebody else's. **We could then put together** the times and IP addresses that our nodes see with what our servers know about accounts. As long as we run all of Haydn's own servers we could do that without Quilibrium too. Once somebody independent runs one of them, a node of ours is the weaker spot.
 - Nodes delete messages after 7 days. The sender's phone sends one again every two days until the other phone has it. After you turn this off, your phone still looks there for up to 8 days, for messages that were already on their way. If you asked for a chat before that, it is still set up over the nodes, and then moves to the servers.
@@ -86,6 +92,10 @@ A Space is not a private chat. The server that hosts it can read its channels, i
 **Your profile picture** isn't shown in a Space unless you turn on **Show my profile picture here** in its info. Then its servers and members can see it. When you turn it off or leave, the servers delete it within a few minutes, and their backups after about 9 days.
 
 **A Space's name, description and icon** can be seen by its servers and by everybody who has an invite. Your phone makes the icon small and removes hidden details, for example where a photo was taken.
+
+**Channels for some roles only** are closed for the other members. The app doesn't show them such a channel, but its name and topic still reach every member's phone. These channels aren't encrypted: the Space's servers can read them like any other channel. For something that nobody else may read, use a private vault.
+
+**Moderators see what you report:** the message, your name and your reason. The Space's server also keeps a list for them of what moderators did, for example who banned whom, without the text of any message. Entries go after 90 days.
 
 **Photos, files and voice notes in a channel** stay on the Space's servers as long as their post. Your phone encrypts them, but the key is in the post. So whoever can read the channel can open them, and in every channel that isn't a private vault that includes its servers. As in chats, photos lose their hidden details, such as where they were taken, before they are sent.
 

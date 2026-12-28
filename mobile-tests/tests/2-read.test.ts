@@ -1,5 +1,5 @@
 import { expect, test, type Phone } from './support/phones';
-import { adb, openChat, openTab, send, text } from './support/haydn';
+import { adb, openChat, openTab, send, text, settingsRow } from './support/haydn';
 
 // Needs the chat between Alice and Bob from 1-chat.test.ts.
 const tag = Date.now().toString(36).slice(-4);
@@ -8,9 +8,7 @@ const wait = (seconds: number) => new Promise((done) => setTimeout(done, seconds
 const receipt = (phone: Phone, kind: 'Sent' | 'Read') => text(phone, new RegExp(`^${kind} (· )?\\d`)).last();
 
 async function toggleReceipts(phone: Phone) {
-  await openTab(phone, 'You');
-  const row = text(phone, 'Read receipts').first();
-  for (let i = 0; i < 6 && !(await row.isVisible()); i++) await phone.screen.swipe('up');
+  const row = await settingsRow(phone, 'Read receipts');
   await row.tap();
   await wait(1);
   adb(phone, 'shell', 'input keyevent KEYCODE_BACK');

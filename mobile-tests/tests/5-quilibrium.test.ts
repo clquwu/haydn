@@ -136,6 +136,40 @@ test('the chat goes on while no server of Haydn answers', async ({ phones: { ali
   await talk(bob, alice, `They are back ${tag}`, 60_000);
 });
 
+test('a locked phone hears of a message while no server of Haydn answers', async ({ phones: { alice, bob } }) => {
+  test.setTimeout(420_000);
+  const told = () => log(bob).match(/to tell [1-9]/g)?.length ?? 0;
+  await openChat(alice, 'Bob');
+  await openChat(bob, 'Alice');
+  // Something to react to later. Nobody has to hear of that.
+  await talk(bob, alice, `Before ${tag}`, 60_000);
+  servers('stop', 'relay');
+  servers('stop', 'relay2');
+  await openTab(bob, 'Chats');
+  lock(bob);
+  forgetLog(bob);
+  try {
+    await openActions(alice, `Before ${tag}`);
+    await text(alice, '❤️').tap();
+    // It looks once a minute, after the servers were silent for a while.
+    await expect.poll(() => log(bob), { timeout: 120_000 }).toMatch(/locked: new in 1, to tell 0/);
+    expect(notifications(bob)).not.toMatch(/You may have new messages/);
+    await send(alice, `Nobody told you ${tag}`);
+    await expect.poll(() => notifications(bob), { timeout: 120_000 }).toContain('You may have new messages');
+    expect(told()).toBe(1);
+  } finally {
+    await unlock(bob);
+  }
+  try {
+    open(bob);
+    await openChat(bob, 'Alice');
+    await expect(text(bob, `Nobody told you ${tag}`).last()).toBeVisible({ timeout: 45_000 });
+  } finally {
+    servers('servers');
+  }
+  await talk(bob, alice, `Now I know ${tag}`, 60_000);
+});
+
 test('a phone that was offline reads everything in order', async ({ phones: { alice, bob } }) => {
   test.setTimeout(240_000);
   await openChat(alice, 'Bob');

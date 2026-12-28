@@ -20,6 +20,10 @@ data class ListedServer(
 @Serializable
 data class ListedNode(val address: String, val id: String, val operator: String)
 
+/** Tells a phone its own address (STUN), for calls while no server for calls can be used. [address] is `host:port`. */
+@Serializable
+data class ListedAddressServer(val address: String, val operator: String)
+
 /** Servers that anybody can use. A server that isn't here works just as well when it is added by hand. */
 @Serializable
 data class ServerList(
@@ -27,6 +31,7 @@ data class ServerList(
     @SerialName("made_at_ms") val madeAtMs: Long,
     val servers: List<ListedServer>,
     val quilibrium: List<ListedNode> = emptyList(),
+    @SerialName("address_servers") val addressServers: List<ListedAddressServer> = emptyList(),
 ) {
     val nodes: List<KnownNode> get() = quilibrium.map { KnownNode(QuilibriumNode(it.address, it.id), it.operator) }
 
@@ -72,7 +77,8 @@ data class ServerList(
                         (it.spaces.isEmpty() || it.spaces == OhttpRoutingPolicy.normalizeOrigin(it.spaces) && "://" in it.spaces)
                 } &&
                 list.quilibrium.size <= 500 && list.quilibrium.distinctBy { it.address }.size == list.quilibrium.size &&
-                list.quilibrium.all { NODE_ADDRESS.matches(it.address) && NODE_ID.matches(it.id) && it.operator.length in 1..60 }
+                list.quilibrium.all { NODE_ADDRESS.matches(it.address) && NODE_ID.matches(it.id) && it.operator.length in 1..60 } &&
+                list.addressServers.size <= 20 && list.addressServers.all { NODE_ADDRESS.matches(it.address) && it.operator.length in 1..60 }
         }
     }
 }

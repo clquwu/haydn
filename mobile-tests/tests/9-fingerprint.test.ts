@@ -1,5 +1,5 @@
 import { APP, expect, test, type Phone } from './support/phones';
-import { adb, createAccount, enterPin, openTab, startOver, text } from './support/haydn';
+import { adb, createAccount, enterPin, openTab, startOver, text, settingsRow } from './support/haydn';
 
 // Starts over with a new account, and gives Bob's phone a fingerprint. Taking it away again resets the phone's screen lock, so the account goes too.
 const wait = (seconds: number) => new Promise((done) => setTimeout(done, seconds * 1_000));
@@ -52,9 +52,7 @@ test('Haydn opens with the fingerprint, and not with another one', async ({ phon
   const open = () => adb(bob, 'shell', `am start -n ${APP}/.MainActivity`);
   const inside = () => bob.screen.getByLabel('New chat').or(text(bob, 'My card')).first().isVisible();
   open();
-  await openTab(bob, 'You');
-  const row = text(bob, 'Screen lock for Haydn').first();
-  for (let i = 0; i < 8 && !(await row.isVisible()); i++) await bob.screen.swipe('up');
+  const row = await settingsRow(bob, 'Screen lock for Haydn');
   await row.tap();
   await wait(2);
   // Turning it on asks once.

@@ -93,6 +93,8 @@ class HttpRelayClient(
     private val givesWay: (() -> Boolean)? = null,
     /** How long a request may take in all, except for a file. */
     private val longestMs: Long = LONGEST_REQUEST_MS,
+    /** Kept while the app runs, also when the servers change. */
+    private val ticketServers: TicketServers = TicketServers(),
     /** Other servers that can pass a request on to this one when none of the user's own answers. */
     private val spareForwarders: (String) -> List<String> = { emptyList() },
 ) : HaydnRelayApi {
@@ -335,7 +337,7 @@ class HttpRelayClient(
         private const val MAX_JSON_BYTES = 1 * 1024 * 1024
         private const val MAX_RPC_BYTES = 8 * 1024 * 1024
         private const val MAX_OWNER_RPC_BYTES = 2 * 1024 * 1024
-        private const val MAX_BLOB_BYTES = 8 * 1024 * 1024
+        internal const val MAX_BLOB_BYTES = 8 * 1024 * 1024
         private const val MAX_GIF_BYTES = 7 * 1024 * 1024
         /** The server a sealed request is for. The rest of the request says nothing about it. */
         private const val FORWARD_TO = "X-Haydn-Forward-To"
@@ -1561,6 +1563,16 @@ class HttpRelayClient(
         }
     }
 
+    /** A server that is older than this keeps its block, and there is nothing to wait for. */
+    suspend fun unblockSender(accountIdHex: String, proofForOp: OperatorProofSigner, server: String) = withContext(Dispatchers.IO) {
+        requireHex64(accountIdHex, "accountIdHex")
+        executePinnedOrFailoverBlocking(OperatorCapability.QUIL_ANCHOR, server) { base ->
+            val (code, _) = sendRaw("DELETE", "$base/v1/handles/blocks/$accountIdHex", null, null, extraHeaders = proofHeaderFor(base, proofForOp))
+            if (code == 503) throw SubsystemUnavailableException(code)
+            if (code !in 200..299 && code != 404 && code != 405) throw IOException("Unblocking failed (HTTP $code)")
+        }
+    }
+
     override suspend fun fetchHandleDecision(
         handle: String,
         proofForOp: OperatorProofSigner,
@@ -1587,6 +1599,9 @@ class HttpRelayClient(
     }
 
     // --- Ephemeral TURN REST Credentials ---
+
+    /** Where the servers for calls were that this phone was last told about. */
+    fun knownCallServers(): List<Pair<String, Int>> = cachedTurn.values.flatMap { it.urls }.mapNotNull(::turnUdpAddress).distinct()
 
     override suspend fun fetchAllTurnCredentials(accountIdHex: String, proofForOp: OperatorProofSigner): List<TurnCredentials> =
         withContext(Dispatchers.IO) {
@@ -1885,6 +1900,23 @@ class HttpRelayClient(
             sawNotFound -> MediaDownloadResult.NotFoundOrExpired
             else -> MediaDownloadResult.Unavailable("No configured media operators available.")
         }
+    }
+
+    override suspend fun siaTicket(objectIdHex: String, mirrorOperators: List<String>, afterFailure: Boolean): Pair<String, ByteArray>? = withContext(Dispatchers.IO) {
+        requireHex64(objectIdHex, "objectIdHex")
+        val now = System.currentTimeMillis()
+        val known = failoverPool.orderedFor(OperatorCapability.SIA, now)
+        val ofChat = mirrorOperators.mapNotNull { canonicalizeOperatorOriginUrl(it, allowLanHttp = true) }.filter { it in known }
+        for (base in (ofChat + known).distinct()) {
+            ensureActive()
+            if (!ticketServers.gives(base) || !afterFailure && failoverPool.justFailed(base, OperatorCapability.SIA, now)) continue
+            val (code, body) = runCatching { getRaw("$base/v1/blobs/$objectIdHex/sia-ticket", MAX_JSON_BYTES) }.getOrNull() ?: continue
+            when (code) {
+                200 -> return@withContext base to body
+                501 -> ticketServers.givesNone(base)
+            }
+        }
+        null
     }
 
     override suspend fun putBackupSlot(

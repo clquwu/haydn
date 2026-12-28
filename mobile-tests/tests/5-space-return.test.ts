@@ -64,7 +64,7 @@ test('a phone that was off while a Space moved away and back sees every change',
   await text(alice, 'Invite').first().tap();
   id = await text(alice, /^sp-[0-9a-f]{32}$/).getText();
   const code = await text(alice, /^[0-9a-f]{24}$/).getText();
-  await alice.screen.getByLabel('Close sheet').first().tap();
+  await alice.screen.getByLabel('Close Invite people').tap();
   await joinSpace(bob, name, `haydn://space/${id}?code=${code}&hub=${encodeURIComponent(FIRST)}`);
   for (const phone of [alice, bob]) await openChannel(phone, 'general');
   for (const word of ['Stays', 'Goes', 'Reacted']) {

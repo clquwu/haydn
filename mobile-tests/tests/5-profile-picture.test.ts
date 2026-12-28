@@ -6,7 +6,7 @@ import { adb, openChannel, openChat, openTab, pushFixture, send, tapNewestPhoto,
 const tag = Date.now().toString(36).slice(-4);
 test.describe.configure({ mode: 'serial' });
 
-/** How much of the space left of [name] has the colors of photo.png: some blue, and as much red as green. */
+/** How much of the space left of [name] has the colors of photo.png, which has the same blue everywhere. */
 async function showsPhoto(phone: Phone, name: ReturnType<typeof text>) {
   const box = (await name.boundingBox())!;
   const raw = execFileSync('adb', ['-s', serial(phone), 'exec-out', 'screencap'], { maxBuffer: 64 * 1024 * 1024, timeout: 20_000 });
@@ -17,7 +17,7 @@ async function showsPhoto(phone: Phone, name: ReturnType<typeof text>) {
     for (let x = Math.max(0, Math.round(box.x - 50 * dp)); x < box.x - 14 * dp; x += 3) {
       const [r, g, b] = raw.subarray(16 + (y * width + x) * 4);
       all++;
-      if (Math.abs(b - 140) < 16 && Math.abs(r - g) < 14 && Math.abs(r - 127) < 110 && Math.abs(r - b) + Math.abs(g - b) > 12) alike++;
+      if (Math.abs(b - 140) < 20 && Math.abs(r - b) + Math.abs(g - b) > 40) alike++;
     }
   }
   return alike / all;
@@ -48,6 +48,13 @@ test('a contact sees my picture, also after a restart, until I remove it', async
   await openTab(bob, 'Chats');
   await openChat(bob, 'Alice');
   const title = () => text(bob, 'Alice').first();
+  // One may be left from an earlier run.
+  await openPictures(alice);
+  if (await text(alice, 'Remove picture').isVisible()) {
+    await text(alice, 'Remove picture').tap();
+    await expect(text(alice, 'Picture removed.')).toBeVisible();
+  }
+  await alice.screen.getByLabel('Close settings').tap();
   await expectPhoto(bob, title, false);
   await choose(alice);
   await expectPhoto(bob, title, true);

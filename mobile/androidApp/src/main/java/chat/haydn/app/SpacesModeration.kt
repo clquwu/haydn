@@ -19,6 +19,7 @@ import chat.haydn.shared.*
 @Composable
 internal fun SpaceMembers(
     space: BetaSpace, me: String, controller: HaydnBetaController, action: EditorAction, roster: SpaceRoster,
+    desk: SpaceDeskState?,
 ) {
     var cursors by remember(roster) { mutableStateOf(listOf(0)) }
     val cursor = cursors.last()
@@ -43,6 +44,7 @@ internal fun SpaceMembers(
                 ExpandableRow(member.displayName, Icons.Rounded.Person, roles) {
                     SelectionContainer { SheetHint(id) }
                     if (access.canChangeRolesOf(them)) AssignRoles(space, member, access, controller, action)
+                    if (desk != null && access.canRemove(them)) Timeout(member, desk, action)
                     MemberActions(space, member, access, access.canRemove(them), controller, action, bannedAccount)
                 }
             }

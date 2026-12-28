@@ -16,7 +16,7 @@ A living checklist of what is built, verified, and live in Haydn today, and what
 - [x] **Small Encrypted Groups (2–8 people):** Owner-managed small groups tunneled over pairwise verified post-quantum Coppice channels (zero relay group-roster leakage, verified per-sender attribution, text/reactions/voice notes/files, and fail-closed read-only archiving on owner loss with zero silent group recreation). Members who never met are connected automatically: one makes a one-time invite for exactly the other account and the owner passes it on. The chat it opens is hidden and only carries group messages and calls.
 - [x] **Live WebRTC Audio & Video Calls:** Real `io.github.webrtc-sdk:android` media streams wired over Coppice-encrypted `CallOffer`/`CallAnswer`/`CallIce`/`CallEnd` signaling + strict TURN `RELAY_ONLY` enforcement when IP hiding is enabled (zero direct-IP fallback):
   - **1:1 chats:** Live encrypted **Audio & Video** calls with fullscreen remote `SurfaceViewRenderer` + rounded local PiP preview and camera/mute/speaker controls.
-  - **Group chats:** Live encrypted **Audio-only** calls (video strictly disabled in state machine, engine, and UI).
+  - **Group chats:** Live encrypted calls. They start with sound only. Up to 4 people at a time can turn their camera on, and the others are heard.
 - [x] **Rich messaging & fixed-size bucket padding:** Replies, emoji reactions, voice notes, photos & file attachments (in-app Photo Picker + file picker, automatic EXIF/GPS stripping, SHA-256 verification). All `HaydnEvent` payloads are padded (`HPD1`) to fixed buckets (`512 B`, `2 KiB`, `8 KiB`, `32 KiB`) across Rust & Kotlin, and encrypted media blobs are padded (`HMB1`) to coarse buckets (`64 KiB`–`7.8 MB`). Long-press opens a small bar at the message, and voice notes play at 1x, 1.5x or 2x.
 - [x] **Unlinkable capability-token enrollment mailboxes:** New chats mint opaque `cap-<64hex>` channels registered via `POST /v1/mailbox/caps` and authenticated strictly via `X-Haydn-Mailbox-Cap` (zero account IDs or group IDs on mailbox POST/GET).
 - [x] **New display names reach everybody you already chat with**, encrypted in each chat, with a small note there. Spaces keep the old one.
@@ -69,27 +69,28 @@ Everywhere:
 - [x] Links in messages open with a tap
 - [x] Copy the text of a message
 - [x] Forward a message, and share into Haydn from other apps
-- [ ] Profile pictures: made small on the phone and sent encrypted in each chat. In Spaces only if somebody wants that, because the hub sees them
-- [ ] Files straight from Sia to the phone, with a "Hide from Sia nodes" switch, off from the start, that fetches them through our server. The servers have it since 27 December 2026, the app doesn't yet. Phones need approval for the public network
+- [x] Profile pictures: made small on the phone and sent encrypted in each chat. In Spaces only if somebody wants that, because the hub sees them
+- [ ] Files straight from Sia to the phone, with a "Hide from Sia nodes" switch, off from the start, that fetches them through our server. Built on 28 December 2026 and tested with a local stand-in. The live servers don't give phones the tickets for it until that is approved
 - [x] Bold, italic and code in messages
 
 Spaces:
 - [x] Mentions, notifications and mute, see section 6
 - [x] Photos, GIFs, files and voice notes in channels
-- [ ] Icon for a Space, categories for channels, another order of channels
-- [ ] Private channels for some roles only, and the "Manage roles" and "Admin" permissions in the app. The hub has them
-- [ ] Timeouts, a log of what moderators did, reporting a message, invites that end
+- [x] Icon for a Space, categories for channels, another order of channels
+- [x] Private channels for some roles only, and the "Manage roles" and "Admin" permissions in the app
+- [x] Timeouts, a log of what moderators did, reporting a message, invites that end
 - [ ] Threads, polls, events, a list of public Spaces
 - [ ] Sound in large stages, and video or screen sharing in voice channels
 
 Chats and groups:
 - [x] Edit a message, and delete it for everybody
 - [x] Mute a chat, pin it to the top, and mark it as unread
-- [x] Block a contact
+- [x] Block a contact, and unblock anybody again from the list in the settings, also people who only asked by username
 - [ ] Add or remove people in a group, leave it, and rename it
 - [ ] Videos that play in the chat, and more than one photo at a time
 - [ ] Typing indicator, view once, and answering from the notification
-- [ ] Video in group calls: everybody in the group can join, with up to 4 cameras on at a time. The others are heard
+- [x] Calls go on while none of our servers answers, in chats over Quilibrium. Tested on this computer only, see [START-HERE](START-HERE.md)
+- [x] Video in group calls: everybody in the group can join, with up to 4 cameras on at a time. The others are heard
 - [ ] Screen sharing
 
 - [ ] **Live Mainnet Quilibrium L1 `SpaceManifest` Broadcast:** Enable live PQNoise broadcast of the already-encoded `InboxMessagePut` manifest anchor frames to approved Quilibrium mainnet nodes once mainnet traffic is explicitly authorized.

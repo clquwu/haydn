@@ -17,7 +17,7 @@ import java.util.UUID
 @Composable
 internal fun SpaceManagement(
     space: BetaSpace, me: String, controller: HaydnBetaController, action: EditorAction,
-    roster: SpaceRoster, channelId: String?, close: () -> Unit,
+    roster: SpaceRoster, channelId: String?, desk: SpaceDeskState?, close: () -> Unit,
 ) {
     val access = roster.access
     val manifest = space.manifest
@@ -38,7 +38,11 @@ internal fun SpaceManagement(
         } else manifest.roles.forEach { Text(it.name) }
     }
     ExpandableRow("Members", Icons.Rounded.Group, "${manifest.memberCount} in this Space") {
-        SpaceMembers(space, me, controller, action, roster)
+        SpaceMembers(space, me, controller, action, roster, desk)
+    }
+    if (desk != null && (access.messages || access.members)) {
+        Reports(space, desk, access, action)
+        ModerationLog(space, desk)
     }
     if (manifest.channels.any { it.kind == SpaceChannelKind.AUDIO_STAGE }) {
         ExpandableRow("Audio stage", Icons.Rounded.Mic) {
@@ -145,7 +149,7 @@ private fun ChannelSettings(space: BetaSpace, initial: String?, access: SpaceAcc
     var selected by remember { mutableStateOf(initial ?: space.activeChannelId) }
     val channel = channels.find { it.channelId == selected } ?: channels.firstOrNull() ?: return
     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        channels.forEach { option ->
+        channels.filter(access::lists).forEach { option ->
             FilterChip(channel.channelId == option.channelId, { selected = option.channelId },
                 { Text("#${option.name}") }, Modifier.sizeIn(48.dp, 48.dp), enabled = !action.busy)
         }
@@ -160,6 +164,7 @@ private fun ChannelSettings(space: BetaSpace, initial: String?, access: SpaceAcc
         val topic = rememberTextDraft(channel.topic)
         var slow by rememberDraft(channel.slowModeSecs)
         var send by rememberDraft(channel.minSendPerm or SEND)
+        var only by rememberDraft(channel.onlyRoles.toSet())
         val title = name.text.toString().trim()
         val detail = topic.text.toString().trim()
         if (channel.needsUpdate) SheetHint(NEWER_CHANNEL) else {
@@ -177,23 +182,25 @@ private fun ChannelSettings(space: BetaSpace, initial: String?, access: SpaceAcc
                 }
             }
             Text("Slow mode", style = MaterialTheme.typography.titleSmall)
-            SheetHint("How long members wait between messages. Set 0s to turn it off.")
+            SheetHint("How long members wait between messages. Off lets them post at any time.")
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                listOf(0, 5, 15, 60).forEach { seconds ->
-                    FilterChip(slow == seconds, { slow = seconds }, { Text("${seconds}s") },
+                listOf(0, 5, 15, 60, 300, 900, 3600).forEach { seconds ->
+                    FilterChip(slow == seconds, { slow = seconds }, { Text(slowModeLabel(seconds)) },
                         Modifier.sizeIn(48.dp, 48.dp), enabled = !action.busy)
                 }
             }
         }
-        val changed = title != channel.name || detail != channel.topic || slow != channel.slowModeSecs ||
+        if (canLimit(channel.channelId, channel.privacyTier) && !channel.needsUpdate) WhoGetsIn(space.manifest, only, access, action) { only = it }
+        val changed = only != channel.onlyRoles.toSet() || title != channel.name || detail != channel.topic || slow != channel.slowModeSecs ||
             send != channel.minSendPerm or SEND
         if (!channel.needsUpdate) Button({
             action.run("Saving…", "Could not update the channel.") {
-                controller.updateSpaceChannel(space.id, cid, title, detail, slow, send.takeIf { it != channel.minSendPerm or SEND }).getOrThrow()
+                controller.updateSpaceChannel(space.id, cid, title, detail, slow, send.takeIf { it != channel.minSendPerm or SEND },
+                    only.toList().takeIf { only != channel.onlyRoles.toSet() }).getOrThrow()
                 "Channel settings saved."
             }
         }, SheetControl, enabled = changed && !action.busy && title.isShortName &&
-            detail.characters <= MAX_TOPIC) { Text("Save channel") }
+            detail.characters <= MAX_TOPIC && access.canLimitTo(only.toList())) { Text("Save channel") }
         if (cid != "general") {
             ConfirmSpaceAction("Delete channel", "Remove #${channel.name} from ${space.name} for everyone?", action) {
                 action.run("Deleting…", "Could not delete the channel.") {
@@ -208,6 +215,39 @@ private fun ChannelSettings(space: BetaSpace, initial: String?, access: SpaceAcc
             }
         }
     }
+}
+
+internal fun slowModeLabel(seconds: Int) = when {
+    seconds == 0 -> "Off"
+    seconds < 60 -> "$seconds s"
+    seconds == 60 -> "1 min"
+    seconds < 3600 -> "${seconds / 60} min"
+    else -> "1 hour"
+}
+
+/** Everybody new arrives in "general", and a vault has its own members. */
+internal fun canLimit(channelId: String, tier: SpaceChannelPrivacyTier) = channelId != "general" && tier != SpaceChannelPrivacyTier.PRIVATE_VAULT
+
+/** [only] are the roles that get in, or none for everybody. */
+@Composable
+internal fun WhoGetsIn(manifest: SpaceManifestInfo, only: Set<String>, access: SpaceAccess, action: EditorAction, change: (Set<String>) -> Unit) {
+    // Everybody has the member role, or lost it for another one.
+    val roles = manifest.roles.filter { it.roleId != "owner" && it.roleId != "member" }.sortedByDescending { it.position }
+    Text("Who gets in", style = MaterialTheme.typography.titleSmall)
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        FilterChip(only.isEmpty(), { change(emptySet()) }, { Text("Everyone here") }, Modifier.sizeIn(48.dp, 48.dp), enabled = !action.busy)
+        roles.forEach { role ->
+            FilterChip(role.roleId in only, { change((only - "owner").let { if (role.roleId in it) it - role.roleId else it + role.roleId }) },
+                { Text(role.name) }, Modifier.sizeIn(48.dp, 48.dp), enabled = !action.busy)
+        }
+    }
+    SheetHint(when {
+        !access.canLimitTo(only.toList()) -> "Choose a role that you have too, or you would shut yourself out."
+        only.isEmpty() && roles.isEmpty() -> "Create a role first to keep a channel for some people only."
+        only.isEmpty() -> "Everybody in this Space. Choose roles to keep it for some people only."
+        only == setOf("owner") -> "Only admins, because the role that could get in was deleted."
+        else -> "Only people with these roles, and admins. It isn’t in the list for others, but its name is no secret, and the server can still read it."
+    })
 }
 
 /** What somebody is changing. It follows what is [saved], for example by another admin, until they change it themselves. */
@@ -245,7 +285,8 @@ internal enum class PostingRule(val label: String, val needs: Long) {
 }
 
 /** The ones to choose from for a role. It keeps any other that it has. */
-private val rolePermissions = listOf(MANAGE_MESSAGES to "Manage messages", BAN_MEMBERS to "Moderate members", MANAGE_CHANNELS to "Manage channels")
+private val rolePermissions = listOf(MANAGE_MESSAGES to "Manage messages", BAN_MEMBERS to "Moderate members", MANAGE_CHANNELS to "Manage channels",
+    MANAGE_ROLES to "Manage roles", ADMIN to "Admin")
 
 @Composable
 private fun Roles(space: BetaSpace, access: SpaceAccess, controller: HaydnBetaController, action: EditorAction) {
@@ -284,9 +325,16 @@ private fun RoleEditor(
     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         for ((bit, label) in rolePermissions) {
             // Nobody can give away what they don't have.
-            if (access.has(bit)) FilterChip(permissions and bit != 0L, { permissions = permissions xor bit }, { Text(label) },
+            if (access.has(bit) && (bit != ADMIN || access.owner)) FilterChip(permissions and bit != 0L, {
+                // An admin can do all of it.
+                permissions = if (bit == ADMIN && permissions and ADMIN == 0L) permissions or EVERYTHING else permissions xor bit
+            }, { Text(label) },
                 Modifier.sizeIn(48.dp, 48.dp), enabled = !action.busy)
         }
+    }
+    when {
+        permissions and ADMIN != 0L -> SheetHint("Admins can change everything here and get into every channel. Only you can make somebody an admin, or delete this Space.")
+        permissions and MANAGE_ROLES != 0L -> SheetHint("They can give others any role that can do no more than they can.")
     }
     val changed = role == null || title != role.name || permissions != role.permissions
     Button({

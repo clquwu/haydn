@@ -3,11 +3,13 @@ package chat.haydn.shared
 import java.io.IOException
 import java.security.MessageDigest
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /** Where to look for wake-ups, by relay. Read while the phone is unlocked and kept in memory only. */
 typealias WakeChannels = Map<String, List<String>>
@@ -17,11 +19,20 @@ internal fun wakeChannel(groupIdHex: String, recipientAccountIdHex: String): Str
     MessageDigest.getInstance("SHA-256")
         .digest("chat.haydn.wake.v1|$groupIdHex|$recipientAccountIdHex".toByteArray()).toHexLower()
 
+/** What the other person of [meta] may want to hear about, and hasn't muted. */
+private fun AndroidHaydnBetaController.newsFor(meta: ConversationCryptoMeta, eventBytes: ByteArray): HaydnEvent? {
+    val event = runCatching { HaydnEvent.decode(eventBytes) }.getOrNull() ?: return null
+    val group = event.kind as? EventKind.GroupSync
+    return event.takeUnless { group?.action == "message" && group.groupId in bundle.quietGroups[meta.peerAccountIdHex].orEmpty() }
+}
+
+/** Whether a locked phone tells about it. The end of a call is no news there. */
+internal fun AndroidHaydnBetaController.wakesPeer(meta: ConversationCryptoMeta, eventBytes: ByteArray): Boolean =
+    newsFor(meta, eventBytes)?.let { WakeUps.kindOf(it, PlatformCrypto.nowEpochMillis(), callWith(meta)) } in setOf(WakeKind.MESSAGE, WakeKind.CALL)
+
 /** Best effort and never waited for: the message is already delivered, this only alerts a locked phone. */
 internal fun AndroidHaydnBetaController.wakePeer(meta: ConversationCryptoMeta, eventBytes: ByteArray) {
-    val event = runCatching { HaydnEvent.decode(eventBytes) }.getOrNull() ?: return
-    val group = event.kind as? EventKind.GroupSync
-    if (group?.action == "message" && group.groupId in bundle.quietGroups[meta.peerAccountIdHex].orEmpty()) return
+    val event = newsFor(meta, eventBytes) ?: return
     val relay = relayClient()
     val channel = wakeChannel(meta.groupIdHex, meta.peerAccountIdHex)
     // Both know, because the other phone asks the second one when the first is down.
@@ -61,6 +72,7 @@ suspend fun AndroidHaydnBetaController.wakeChannels(): WakeChannels = serialized
         .filter { it.enrollmentComplete && it.originOperatorUrl.isNotBlank() && !isConversationFenced(it.groupIdHex) }
     quietWakeChannels = bundle.quietWakeChannels()
     secondWakeServers = chats.filter { it.secondOperatorUrl.isNotEmpty() }.associate { wakeChannel(it.groupIdHex, me) to it.secondOperatorUrl }
+    chatsOnNodes = chats.filter { it.readsQuilibrium() }.associate { wakeChannel(it.groupIdHex, me) to it.groupIdHex }
     chats
         .groupBy({ it.originOperatorUrl }, { wakeChannel(it.groupIdHex, me) })
 }
@@ -116,6 +128,19 @@ suspend fun AndroidHaydnBetaController.awaitWake(relayUrl: String, channels: Lis
     listOf(WakeAnswer(relayUrl, channels, report))
 } catch (_: IOException) {
     checkWake(relayUrl, channels)
+}
+
+/**
+ * Looks on the Quilibrium nodes for messages in the chats of these [channels], for a locked phone whose servers don't answer.
+ * True if there is one to tell about. The chat itself can only read it once the phone is unlocked.
+ */
+suspend fun AndroidHaydnBetaController.lookOnNodes(channels: List<String>): Boolean {
+    val groups = chatsOnNodes.filterKeys { it in channels }
+    if (groups.isEmpty()) return false
+    val found = withContext(Dispatchers.IO) { runCatching { quilibrium.receive(groups.values) }.getOrNull() } ?: return false
+    cameWhileLocked += found.news.keys
+    if (testBuild) android.util.Log.i("HaydnQuilibrium", "locked: new in ${found.news.size}, to tell ${found.alerts.size}, unread ${found.unread.size}")
+    return groups.any { (channel, group) -> group in found.alerts && channel !in quietWakeChannels }
 }
 
 /**

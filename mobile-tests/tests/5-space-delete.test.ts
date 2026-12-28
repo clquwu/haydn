@@ -55,7 +55,7 @@ async function createSpace(phone: Phone, name: string, hub = FIRST) {
   await text(phone, 'Invite').first().tap();
   const id = await text(phone, /^sp-[0-9a-f]{32}$/).getText();
   const code = await text(phone, /^[0-9a-f]{24}$/).getText();
-  await phone.screen.getByLabel('Close sheet').first().tap();
+  await phone.screen.getByLabel('Close Invite people').tap();
   return { id, code };
 }
 

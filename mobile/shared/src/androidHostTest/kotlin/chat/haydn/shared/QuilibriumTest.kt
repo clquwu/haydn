@@ -180,6 +180,7 @@ class QuilibriumTest {
         assertEquals(10 * 60_000L, readAgainAfterMs(serversTell = true, quietForMs = hour))
         assertEquals(60 * 60_000L, readAgainAfterMs(serversTell = true, quietForMs = week))
         assertEquals(15_000L, readAgainAfterMs(serversTell = false, quietForMs = hour), "nobody else says that something is there")
+        assertEquals(40_000L, readAgainAfterMs(serversTell = false, quietForMs = 48 * hour), "a call rings for a minute")
         assertEquals(5 * 60_000L, readAgainAfterMs(serversTell = false, quietForMs = week))
         assertEquals(10 * 60_000L, readAgainAfterMs(serversTell = true, quietForMs = -hour), "from a phone whose clock is ahead")
     }

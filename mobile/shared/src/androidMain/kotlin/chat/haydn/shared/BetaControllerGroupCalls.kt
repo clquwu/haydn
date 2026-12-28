@@ -43,6 +43,7 @@ internal fun AndroidHaydnBetaController.groupCallPeerLeft(callIdHex: String, acc
     groupCall.left(callIdHex, account)
     if (!groupCall.isIn(callIdHex)) return
     webRtcEngine.removePeer(callIdHex, account)
+    noteCamera(callIdHex, account, on = false)
     val ringing = synchronized(callSm) { callSm.state.phase } == CallPhase.OUTGOING_RINGING
     if (if (ringing) !groupCall.isEmpty() else groupCall.hasJoined()) return
     controllerScope.launch {
@@ -73,6 +74,7 @@ private suspend fun AndroidHaydnBetaController.answerMember(callIdHex: String, a
             isGroupCall = true,
             iceMode = iceMode,
             turnServers = call.turnServers,
+            addressServers = call.addressServers,
         )
         val answer = EventKind.CallAnswer(callIdHex, video = false, relayOnly = iceMode == IceTransportMode.RELAY_ONLY, sdp = sdp)
         sendCallEvent(call.conversationId, account, "call", answer)
@@ -91,6 +93,7 @@ private suspend fun AndroidHaydnBetaController.offerConnection(account: String) 
             isGroupCall = true,
             iceMode = call.iceMode,
             turnServers = call.turnServers,
+            addressServers = call.addressServers,
         )
         val offer = EventKind.CallOffer(call.callIdHex, video = false, relayOnly = call.iceMode == IceTransportMode.RELAY_ONLY, sdp = sdp)
         sendCallEvent(call.conversationId, account, "call_join", offer)

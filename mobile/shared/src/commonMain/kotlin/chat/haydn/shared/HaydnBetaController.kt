@@ -1,7 +1,9 @@
 package chat.haydn.shared
 
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.emptyFlow
 
 /** What a message backup did. [serversNotReached] don't have it as it is now. */
 data class MessageBackupResult(
@@ -24,6 +26,9 @@ data class MessageBackupResult(
 interface HaydnBetaController {
     val state: StateFlow<HaydnAppState>
     val activeCall: StateFlow<ActiveCallState>
+
+    /** A call ended because it had to go through a server for calls, and none answered. */
+    val noCallServer: Flow<Unit> get() = emptyFlow()
 
     suspend fun initialize()
 
@@ -56,7 +61,10 @@ interface HaydnBetaController {
         tellAboutPhotoPlaces: Boolean? = null,
         askBeforeFiles: Boolean? = null,
         messagesOverQuilibrium: Boolean? = null,
+        hideFromSia: Boolean? = null,
     )
+    /** Asks what to do while the servers don't send a file and "Hide from Sia nodes" is on. */
+    val siaQuestion: SiaQuestion? get() = null
     /** Whether this app knows any nodes. */
     val canUseQuilibrium: Boolean get() = false
     /** Whether a chat still looks on its nodes, also for a while after it was turned off. */
@@ -155,6 +163,8 @@ interface HaydnBetaController {
     // WebRTC + TURN encrypted voice/video calls (1:1 audio+video; group audio-only)
     val webRtcEglContext: Any? get() = null
     fun attachLocalVideoSink(sink: Any?) = Unit
+    /** The same for one of the others in a group call. */
+    fun attachPeerVideoSink(account: String, sink: Any?)
     fun attachRemoteVideoSink(sink: Any?) = Unit
     suspend fun startCall(conversationId: String, video: Boolean): Result<ActiveCallState>
     /** Fails if [callIdHex] is over by the time this gets its turn, also when another call rings by then. */
@@ -182,6 +192,11 @@ interface HaydnBetaController {
     suspend fun markUnread(conversationId: String): Result<Unit> = Result.success(Unit)
     /** Only a chat with one person. It is archived, and nothing from them arrives until they are unblocked. */
     suspend fun blockContact(conversationId: String, blocked: Boolean): Result<Unit> = Result.success(Unit)
+
+    /** Also those who only asked by username, and never had a chat with this account. */
+    fun blockedPeople(): List<BlockedPerson> = emptyList()
+
+    suspend fun unblockPerson(accountIdHex: String): Result<Unit> = Result.success(Unit)
     suspend fun setDisappearingTimer(conversationId: String, seconds: Int): Result<Unit>
     /** Audit Codex R9-M12: bounded older-history paging from canonical native Coppice SQLite (respecting local hiding). */
     suspend fun loadOlderMessages(conversationId: String, pageLimit: Int = 32): Result<Int> = Result.success(0)
@@ -309,6 +324,8 @@ interface HaydnBetaController {
         topic: String,
         kind: SpaceChannelKind,
         privacyTier: SpaceChannelPrivacyTier,
+        /** Who gets in. Empty means everybody. */
+        onlyRoles: List<String> = emptyList(),
     ): Result<SpaceManifestInfo> = Result.failure(UnsupportedOperationException("Not supported on this platform"))
     /** A small picture from `profilePicture`, or null for none any more. Everybody this account chats with gets it. */
     suspend fun setProfilePicture(picture: ByteArray?): Result<Unit>
@@ -339,6 +356,8 @@ interface HaydnBetaController {
         slowModeSecs: Int? = null,
         /** What somebody needs to post there. */
         minSendPerm: Long? = null,
+        /** Who gets in. An empty list opens it for everybody. */
+        onlyRoles: List<String>? = null,
     ): Result<SpaceManifestInfo> = Result.failure(UnsupportedOperationException("Not supported on this platform"))
     suspend fun deleteSpaceChannel(spaceId: String, channelId: String): Result<SpaceManifestInfo> =
         Result.failure(UnsupportedOperationException("Not supported on this platform"))
@@ -363,6 +382,21 @@ interface HaydnBetaController {
     suspend fun banSpaceMember(spaceId: String, accountIdHex: String): Result<Unit> =
         Result.failure(UnsupportedOperationException("Not supported on this platform"))
     suspend fun unbanSpaceMember(spaceId: String, accountIdHex: String): Result<Unit> =
+        Result.failure(UnsupportedOperationException("Not supported on this platform"))
+    /** For moderators, and the invites for those who can invite. */
+    suspend fun spaceDesk(spaceId: String): Result<SpaceDesk> =
+        Result.failure(UnsupportedOperationException("Not supported on this platform"))
+    /** They can only read for so long. 0 ends it. */
+    suspend fun setSpaceTimeout(spaceId: String, accountIdHex: String, seconds: Long): Result<Unit> =
+        Result.failure(UnsupportedOperationException("Not supported on this platform"))
+    suspend fun reportSpaceMessage(spaceId: String, channelId: String, eventId: String, reason: String): Result<Unit> =
+        Result.failure(UnsupportedOperationException("Not supported on this platform"))
+    suspend fun closeSpaceReport(spaceId: String, reportId: String): Result<Unit> =
+        Result.failure(UnsupportedOperationException("Not supported on this platform"))
+    /** An invite that ends by itself, and for only so many people if [uses] says so. */
+    suspend fun createSpaceInvite(spaceId: String, hours: Int, uses: Int?): Result<Unit> =
+        Result.failure(UnsupportedOperationException("Not supported on this platform"))
+    suspend fun endSpaceInvite(spaceId: String, code: String): Result<Unit> =
         Result.failure(UnsupportedOperationException("Not supported on this platform"))
     suspend fun leaveSpace(spaceId: String): Result<Unit> =
         Result.failure(UnsupportedOperationException("Not supported on this platform"))
@@ -424,3 +458,5 @@ interface HaydnBetaController {
     suspend fun replicateSpaceToBackupHubs(spaceId: String): Result<Int> =
         Result.success(0)
 }
+
+data class BlockedPerson(val accountIdHex: String, val name: String)

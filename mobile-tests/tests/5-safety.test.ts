@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import { join } from 'node:path';
 import { APP, expect, test, type Phone } from './support/phones';
-import { adb, enterPin, fill, openChat, openTab, send, setOffline, text } from './support/haydn';
+import { adb, enterPin, fill, openChat, openTab, send, setOffline, text, settingsRow } from './support/haydn';
 
 // Needs the chat from 1-chat.test.ts.
 const RELAY = process.env.HAYDN_RELAY_URL ?? 'http://10.0.2.2:8787';
@@ -14,10 +14,7 @@ const backups = () => Number(execFileSync('sqlite3', [
 const open = (phone: Phone) => adb(phone, 'shell', `am start -n ${APP}/.MainActivity`);
 
 async function openSetting(phone: Phone, label: string | RegExp) {
-  await openTab(phone, 'You');
-  const row = text(phone, label).first();
-  for (let i = 0; i < 8 && !(await row.isVisible()); i++) await phone.screen.swipe('up');
-  await row.scrollIntoViewIfNeeded();
+  const row = await settingsRow(phone, label);
   return row;
 }
 
