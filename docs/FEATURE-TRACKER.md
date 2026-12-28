@@ -28,7 +28,7 @@ A living checklist of what is built, verified, and live in Haydn today, and what
 - [x] **Notes to self:** text, photos, files and voice notes that stay on this phone. Text is in the message backup.
 - [x] **Unified Inbox search:** Searches chats, local message history (paginated + jump-to-message), and offers 1-tap `@username` / invite-link start-chat shortcuts.
 
-### 2. Multi-Device & Seed-Free Browser Linking (`AGENTS.md §2.6`)
+### 2. Multi-Device & Seed-Free Browser Linking
 - [x] **Seed-free phone-authorized device/browser linking:** Phone generates a short-lived (5-minute) single-use `haydn://link/<session>?r=<origin>#k=<ephemeralKey>&a=<acct>` QR/code (**24-word seed never leaves the phone or touches the browser**). Companion devices/browsers submit their own local public device key over AES-256-GCM `/v1/pairing/{session_id}`, phone approves via `CoppiceAccount.change_devices` rev `N+1`, and users can view & revoke linked devices (up to 15) in 1 tap under **You → Linked devices & browsers**.
 - [x] **Linked browser (`web/`):** Reads and sends chats through the phone while Haydn is open on it. The browser holds its own Coppice device key, the phone approves it, and messages travel over a sealed in-memory relay channel (`/v1/companion`). See `web/README.md`. Hidden in the first version: `-Phaydn.linkedBrowser=true` shows it.
 

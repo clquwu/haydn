@@ -3,6 +3,9 @@
 **Status:** Active unified plan (supersedes the scattered November drafts in `docs/private-chat-*.md`, incorporating the **2026-11-27 `QuilibriumNetwork/coppice-client` SDK release**, the **Codex plan step-up review** in `haydn/docs/plan-stepup-codex.md`, and the **locked Material 3 Expressive Dynamic-Color Android UI**).  
 **Date:** 2026-12-17 · **Licence:** AGPL-3.0 (apps & services); `coppice-client` is dual MIT / Apache-2.0.
 
+
+**Changed on 28 December 2026:** the rules are in [AGENTS.md](../AGENTS.md) and count more than this plan. The steps in section 4 are history. What is done and what comes next is in [START-HERE.md](START-HERE.md).
+
 ---
 
 ## 1. Product Thesis & Core Decisions
@@ -16,7 +19,7 @@ Haydn is a free, open-source, post-quantum private messenger built on Quilibrium
 | **Onboarding & recovery** | **Invitation-first**: invited friend replies immediately via a single-use signed NTRU offer link/QR. Recovery is progressive (prompted *after* first two-way exchange) and clearly separates **account recovery** (24 words + optional v1.1 passkey-PRF/OS-cloud encrypted copy), **chat locators** (SDK recovery directory), and **message archive** (encrypted, on the user's own servers, on by default and easy to turn off). |
 | **Everyday messenger scope** | **Text DMs + small groups, voice notes (tap-to-record/pause/review), quick replies & reactions, local encrypted search, offline crash-safe queue** ship before calls. Disappearing messages ship only after passing the local SDK purge gate. |
 | **Accessibility** | **Release gate, not polish**: TalkBack, VoiceOver, WCAG 2.2 AA, 48×48dp targets, 200% font scaling, dynamic/OLED/high-contrast themes, non-panic audio/visual/QR verification without a camera, plain-language states. |
-| **Delivery & parking** | Test **Quilibrium Dispatch vs. operator-run replicated Coppice delivery** in P0 before committing scale numbers. **No unconditional central company parking** — use two independent operators + scheduled day-6 custody with prearranged opaque retrieval capabilities. |
+| **Delivery** | Private chats go over Quilibrium, and over two servers where that doesn't work. **Whenever possible one server is ours and the other belongs to another operator**, so that neither sees the full picture. Haydn has to keep working as far as possible without our servers. |
 | **Files & calls** | Never store file bytes on Quilibrium. Direct P2P (`iroh`) first, operator relays when blocked (or when **Hide my IP from contacts** is on), self-run **Sia** renter for offline recipients (7-day expiry, random object names, client-side encryption). Calls (WebRTC P2P + operator TURN) follow after beta messaging is rock-solid. |
 | **Platforms & UI** | **Android first** (Jetpack Compose + Material 3 Expressive `1.5.0`, Dynamic Phone Color, KMP shared mobile state + official `coppice-mobile` JNI bindings), then **linked PC browser PWA** (React + TypeScript + `coppice-client` WASM worker, gated on **seed-free browser pairing**), then **iPhone** (SwiftUI + official Swift bindings). |
 | **Clean-room rules** | Never copy AGPL/GPL code from Quorum; never read or port Klearu. Never send traffic to public networks without explicit go-ahead. |
@@ -63,12 +66,12 @@ Android (Compose M3E)          iOS (SwiftUI)               PC Browser (React + V
 3. **Owner-loss continuity (never silent):** If a conversation's owner phone is permanently lost, show a clear **"Start a replacement chat · Review members"** flow that creates a fresh group with explicit per-member opt-in and places a read-only divider above the old local archive.
 4. **Private first contact & spam control:** Default to **invitation-only** single-use links/QRs backed by `coppice-client` signed NTRU offers (24h default expiry, 512-byte text-only intro, link preview GET never consumes the offer). Optional handles are exact-match only with bounded pending slots and quiet decline/block.
 5. **Privacy & metadata controls:**
-   - Replace unconditional company parking with **2 independent operators + scheduled day-6 custody** using prearranged opaque per-object capabilities (30-day max parked retention, never delete on first group ack).
+   - One of our servers and one of another operator for each chat and each sealed request, whenever possible (replaces the earlier plan with day-6 custody).
    - Generic lockscreen notifications by default (no sender/body/avatar/inline reply while locked); `FLAG_SECURE` on recovery, verification, and locked chats; no personalized keyboard learning on secrets.
    - Local encrypted SQLite search (zero OS indexing, zero server search).
    - **Purge gate before shipping disappearing messages:** prove canonical local SDK rows, WAL, search index, quotes, and caches are actually purged on expiry; otherwise label local removal **"Hide here"** and defer timers until upstream purge lands.
    - **Browser linking gate:** prove a browser-generated key can receive phone-side root authorization **without the 24-word seed ever touching JS, WASM, or the pairing channel** before enabling Haydn Web.
-6. **Honesty & audit discipline:** Keep all encryption claims behind the `privacyClaims` flag until real `coppice-client` transport is wired. Commission an independent cryptographic & composition audit (pure-PQ NTRU-HPS-2048-677 + Falcon-padded-512, first contact, rollback/retry, mobile storage) before any public launch.
+6. **Honesty & audit discipline:** The app, the documents and the website only claim what is true today. Haydn starts as a beta that says openly that no outside expert has checked its encryption yet. The independent audit (pure-PQ NTRU-HPS-2048-677 + Falcon-padded-512, first contact, our own group key, sealed requests, vouchers, rollback/retry, mobile storage) comes after the first release.
 
 ---
 
