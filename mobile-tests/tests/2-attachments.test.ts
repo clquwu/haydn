@@ -2,7 +2,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, test, type Phone } from './support/phones';
-import { adb, arrivesBelow, openActions, openChat, openFiles, openTab, pushFile, pushFixture, send, tapNewestPhoto, text } from './support/haydn';
+import { adb, arrivesBelow, openActions, openChat, openFiles, openTab, pushFile, pushFixture, send, sendNewestPhoto, text } from './support/haydn';
 
 // A new name each time, because the file picker puts new files first.
 const tag = Date.now().toString(36).slice(-4);
@@ -45,7 +45,7 @@ test('a photo and a file can be sent and saved', async ({ phones: { alice, bob }
 
   await alice.screen.getByLabel('Attach photo or file').tap();
   await text(alice, 'Photo').tap();
-  await tapNewestPhoto(alice);
+  await sendNewestPhoto(alice);
   // It doesn't say where it was taken, so nothing is asked.
   await expect(bob.screen.getByLabel('Photo', { exact: true }).last()).toBeVisible();
 
@@ -73,7 +73,7 @@ for (const from of ['camera.jpg', 'camera.heic']) {
     await alice.screen.keyboard.hide();
     await alice.screen.getByLabel('Attach photo or file').tap();
     await text(alice, 'Photo').tap();
-    await tapNewestPhoto(alice, `haydn-${from}`);
+    await sendNewestPhoto(alice, `haydn-${from}`);
     await expect.poll(async () => {
       const [photo, before] = [await photos.first().boundingBox(), await text(bob, `Now ${from}`).last().boundingBox()];
       return Boolean(photo && before && photo.y > before.y);
@@ -120,6 +120,8 @@ test('a photo that says where it was taken is asked about, until that is turned 
     await alice.screen.getByLabel('Attach photo or file').tap();
     await openFiles(alice);
     await text(alice, name).first().tap();
+    // It waits above the text field until it is sent.
+    await alice.screen.getByLabel('Send message').tap();
   };
   // Left from an earlier run, they would be the newest photos of another test.
   adb(alice, 'shell', 'rm -f /sdcard/Download/place*.jpg');
@@ -146,6 +148,7 @@ test('a photo that says where it was taken is asked about, until that is turned 
   await pick(3);
   await expect(asked).toBeVisible();
   await text(alice, 'Cancel').tap();
+  await alice.screen.getByLabel('Remove photo 1').tap();
 });
 
 test('a voice note can be recorded, played and sped up', async ({ phones: { alice, bob } }) => {

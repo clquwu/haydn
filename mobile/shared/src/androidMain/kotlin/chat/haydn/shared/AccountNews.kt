@@ -12,7 +12,8 @@ import kotlinx.serialization.json.Json
  * signed change for each contact on Quilibrium nodes, in a letterbox that only the two of them know. This also works for a new
  * phone, which has none of the old chats: the secret comes from a key that the recovery words give back.
  *
- * It is only a second way. What the servers say still has to be heard before anything is sent.
+ * What the servers say still has to be heard before anything is sent. Only while none of them answers, this counts instead,
+ * see [WithoutServers].
  */
 
 /** Of [revision], since [sinceMs], in the letterbox [box]. Without one there was nothing to tell. */
@@ -37,6 +38,8 @@ private const val MOST_LETTER_BYTES = 1024 * 1024
 private const val MOST_AT_ONCE = 4
 private const val WRITE_TO = 4
 private const val READ_FROM = 2
+/** While only nodes can tell, one of them alone could hide it. */
+private const val BELIEVE_FROM = 2
 
 private val newsJson = Json { ignoreUnknownKeys = true }
 private val SECRET = Regex("[0-9a-f]{64}")
@@ -140,9 +143,12 @@ internal suspend fun AndroidHaydnBetaController.syncAccountNews(serversTell: Boo
         memory.readAtMs.keys.retainAll(boxes.keys)
         // Not all of them right after each start of the app.
         for (box in boxes.keys) memory.readAtMs.getOrPut(box) { if (serversTell) now - (0L until wait).random() else 0L }
-        val read = boxes.filterKeys { now - memory.readAtMs.getValue(it) !in 0 until wait }.entries.take(MOST_AT_ONCE).associate { it.toPair() }
+        // Those first where something waits to be sent, and then those that waited longest.
+        val waiting = if (serversTell) emptySet() else bundle.conversationMeta.values.filter { hasUnsent(it.groupIdHex) }.mapTo(HashSet()) { it.peerAccountIdHex }
+        val read = boxes.filterKeys { now - memory.readAtMs.getValue(it) !in 0 until wait }.entries
+            .sortedWith(compareBy({ it.value.second !in waiting }, { memory.readAtMs.getValue(it.key) })).take(MOST_AT_ONCE).associate { it.toPair() }
         for ((box, from) in read) {
-            quilibrium.setLetterbox(box, from.first, isOwner = false, newsNodes(knownNodes(), from.first).take(READ_FROM), copies = 1)
+            quilibrium.setLetterbox(box, from.first, isOwner = false, newsNodes(knownNodes(), from.first).take(if (serversTell) READ_FROM else WRITE_TO), copies = 1)
             memory.readAtMs[box] = now
         }
         val send = newsBeingTold().filterValues { now - (memory.sentAtMs[it.box] ?: 0L) !in 0 until HOUR_MS }.entries.take(MOST_AT_ONCE)
@@ -154,15 +160,16 @@ internal suspend fun AndroidHaydnBetaController.syncAccountNews(serversTell: Boo
         }
         (read to send.map { it.value.box }).takeIf { read.isNotEmpty() || send.isNotEmpty() }
     } ?: return
-    val letters = withContext(Dispatchers.IO) {
+    val (letters, looked) = withContext(Dispatchers.IO) {
         val unsent = send.filterNot { box -> runCatching { quilibrium.sendLetters(box) }.getOrDefault(false) }
         serializedTx { for (box in unsent) memory.sentAtMs[box] = PlatformCrypto.nowEpochMillis() - HOUR_MS + SEND_AGAIN_MS }
         if (testBuild && send.isNotEmpty()) android.util.Log.i("HaydnQuilibrium", "left news in ${send.size - unsent.size} of ${send.size} letterboxes")
-        if (read.isEmpty()) return@withContext emptyMap()
+        if (read.isEmpty()) return@withContext emptyMap<String, List<Letter>>() to emptySet<String>()
         val round = try { quilibrium.receive(read.keys) } catch (_: IOException) { QuilibriumRound(unread = read.keys) }
         val soon = PlatformCrypto.nowEpochMillis() - READ_AGAIN_MS + READ_AGAIN_WITHOUT_SERVERS_MS
         serializedTx { if (serversTell) for (box in round.unread) memory.readAtMs[box] = soon }
-        read.mapValues { (box, _) -> runCatching { quilibrium.letters(box) }.getOrDefault(emptyList()) }.filterValues { it.isNotEmpty() }
+        val all = read.mapValues { (box, _) -> runCatching { quilibrium.letters(box) }.getOrNull() }
+        all.mapValues { it.value.orEmpty() } to read.keys.filter { it !in round.unread && all[it] != null && (round.readFrom[it] ?: 0) >= BELIEVE_FROM }.toSet()
     }
     for ((box, all) in letters) serializedTx {
         val contact = read.getValue(box).second
@@ -171,12 +178,14 @@ internal suspend fun AndroidHaydnBetaController.syncAccountNews(serversTell: Boo
                 hearAccountNews(contact, letter.body)
             } catch (e: IOException) {
                 // It couldn't be saved or used yet, so it stays in the box.
+                runCatching { waitForServers(contact) }
                 return@serializedTx
             } catch (e: Exception) {
                 if (testBuild) android.util.Log.w("HaydnQuilibrium", "news that nobody signed: ${e.message}")
             }
             runCatching { quilibrium.took(box, letter.number) }
         }
+        if (!serversTell && box in looked) runCatching { noteNewsRead(contact) }
     }
 }
 

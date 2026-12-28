@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { APP, expect, serial, test, textsOn, type Phone } from './support/phones';
-import { adb, arrivesBelow, lock, notifications, openActions, openChat, openTab, pushFixture, send, servers, setOffline, tapNewestPhoto, text, unlock } from './support/haydn';
+import { adb, arrivesBelow, lock, notifications, openActions, openChat, openTab, pushFixture, send, servers, setOffline, sendNewestPhoto, text, unlock } from './support/haydn';
 import { forgetLog, goesOverNodes, log, open, talk, turn, wait, writeNodes } from './support/quilibrium';
 
 // Needs the chat from 1-chat.test.ts and private Quilibrium nodes on this computer, never the public network:
@@ -108,7 +108,7 @@ test('a photo, a reply, a reaction and a long message', async ({ phones: { alice
   pushFixture(alice, 'photo.png', `/sdcard/Pictures/quil-${tag}.png`);
   await alice.screen.getByLabel('Attach photo or file').tap();
   await text(alice, 'Photo').tap();
-  await tapNewestPhoto(alice);
+  await sendNewestPhoto(alice);
   await arrivesBelow(bob, bob.screen.getByLabel('Photo', { exact: true }), `Answered ${tag}`);
 });
 

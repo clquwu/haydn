@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { APP, expect, test, type Phone } from './support/phones';
-import { adb, arrivesBelow, fill, openChat, openTab, pushFixture, pushFile, send, tapNewestPhoto, text } from './support/haydn';
+import { adb, arrivesBelow, fill, openChat, openTab, pushFixture, pushFile, send, sendNewestPhoto, text } from './support/haydn';
 
 // Needs the chat between Alice and Bob from 1-chat.test.ts.
 const tag = Date.now().toString(36).slice(-4);
@@ -18,7 +18,7 @@ async function pickNewest(phone: Phone) {
   await phone.screen.keyboard.hide();
   await phone.screen.getByLabel('Attach photo or file').tap();
   await text(phone, 'Photo').tap();
-  await tapNewestPhoto(phone);
+  await sendNewestPhoto(phone);
 }
 
 test('a GIF from the phone moves, and a photo that is only called .gif is a photo', async ({ phones: { alice, bob } }) => {

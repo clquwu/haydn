@@ -309,6 +309,20 @@ export async function tapNewestPhoto(phone: Phone, name?: string) {
   await text(phone, photo).first().tap();
 }
 
+/** Chooses the newest photo for a chat or channel, which can take several, and sends it. */
+export async function sendNewestPhoto(phone: Phone, name?: string) {
+  await tapNewestPhoto(phone, name);
+  await sendChosen(phone);
+}
+
+/** Closes the picker, if it still waits for more photos, and sends what is above the text field. */
+export async function sendChosen(phone: Phone) {
+  const add = text(phone, /^(Add|Done)( \(\d+\))?$/);
+  await expect(phone.screen.getByLabel('Send message').or(add).first()).toBeVisible();
+  if (await add.isVisible()) await add.tap();
+  await phone.screen.getByLabel('Send message').tap();
+}
+
 /** The files of an older Android open where they were left. */
 async function showRecent(phone: Phone) {
   if (Number(adb(phone, 'shell', 'getprop ro.build.version.sdk')) >= 33) return;

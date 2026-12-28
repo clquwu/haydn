@@ -1,5 +1,5 @@
 import { APP, expect, test, type Phone } from './support/phones';
-import { adb, allow, notifications, openActions, openChat, openTab, pushFixture, send, tapAction, tapNewestPhoto, text } from './support/haydn';
+import { adb, allow, arrivesBelow, notifications, openActions, openChat, openTab, pushFixture, send, tapAction, sendNewestPhoto, text } from './support/haydn';
 
 // Needs the chat between Alice and Bob from 1-chat.test.ts.
 const tag = Date.now().toString(36).slice(-4);
@@ -74,21 +74,24 @@ test('a message and a photo can be forwarded', async ({ phones: { alice, bob } }
   await expect.poll(() => text(alice, `Pass on ${tag}`).count(), { timeout: 30_000 }).toBe(2);
 
   pushFixture(alice, 'photo.png', '/sdcard/Pictures/haydn-forward.png');
-  const photos = (phone: Phone) => phone.screen.getByLabel('Photo', { exact: true }).count();
-  const [atAlice, atBob] = [await photos(alice), await photos(bob)];
+  const photos = (phone: Phone) => phone.screen.getByLabel('Photo', { exact: true });
+  await send(alice, `Before the photo ${tag}`);
+  await expect(text(bob, `Before the photo ${tag}`)).toBeVisible();
   await alice.screen.getByLabel('Attach photo or file').tap();
   await text(alice, 'Photo').first().tap();
-  await tapNewestPhoto(alice, 'haydn-forward.png');
-  await expect.poll(() => photos(bob), { timeout: 40_000 }).toBeGreaterThan(atBob);
+  await sendNewestPhoto(alice, 'haydn-forward.png');
+  await arrivesBelow(bob, photos(bob), `Before the photo ${tag}`, 40_000);
+  // Alice has her own photo above this, and the one that comes back below it.
+  await send(bob, `Sending it back ${tag}`);
+  await expect(text(alice, `Sending it back ${tag}`)).toBeVisible();
   await expect.poll(async () => {
-    if (!(await text(bob, '😂').isVisible())) await bob.screen.getByLabel('Photo', { exact: true }).last().longPress();
+    if (!(await text(bob, '😂').isVisible())) await photos(bob).last().longPress();
     return text(bob, '😂').isVisible();
   }, { timeout: 15_000 }).toBe(true);
   await tapAction(bob, 'Forward message');
   await text(bob, 'Alice').last().tap();
   await text(bob, 'Forward').last().tap();
-  // The one Alice sent, and the one that came back.
-  await expect.poll(() => photos(alice), { timeout: 40_000 }).toBeGreaterThan(atAlice + 1);
+  await arrivesBelow(alice, photos(alice), `Sending it back ${tag}`, 40_000);
 });
 
 test('another app can share into a chat', async ({ phones: { alice, bob } }) => {

@@ -1,6 +1,6 @@
 import { connect, createServer, type Socket } from 'node:net';
 import { expect, test } from './support/phones';
-import { arrivesBelow, fill, openChat, openTab, pushFixture, send, text } from './support/haydn';
+import { arrivesBelow, fill, openChat, openTab, pushFixture, send, text, sendNewestPhoto } from './support/haydn';
 
 // Needs the chat from 1-chat.test.ts and `turnserver`. A SOCKS5 proxy on this computer, which counts what goes through it.
 const PORT = 8794;
@@ -82,7 +82,7 @@ test('messages and files go through a proxy, and nothing goes around it', async 
     await alice.screen.keyboard.hide();
     await alice.screen.getByLabel('Attach photo or file').tap();
     await text(alice, 'Photo').tap();
-    await text(alice, /^(Photo|GIF|Animated).* taken on/i).first().tap();
+    await sendNewestPhoto(alice);
     await arrivesBelow(bob, bob.screen.getByLabel('Photo', { exact: true }), `Back by proxy ${tag}`, 60_000);
 
     // Calls go through it too, so the other phone never sees an address of this one.

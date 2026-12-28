@@ -41,6 +41,8 @@ interface HaydnBetaController {
         revokeOtherDevicesOnRestore: Boolean = false,
         forceResetCorruptedStorage: Boolean = false,
         publicUsername: String? = null,
+        /** Link to a Space that the new account joins as soon as its server answers. */
+        spaceToJoin: String? = null,
     ): Result<Unit>
 
     /** Changes the name for future invites and requests. Public username updates remain explicit. */
@@ -62,6 +64,8 @@ interface HaydnBetaController {
         askBeforeFiles: Boolean? = null,
         messagesOverQuilibrium: Boolean? = null,
         hideFromSia: Boolean? = null,
+        typingIndicatorEnabled: Boolean? = null,
+        messagesInAlerts: Boolean? = null,
     )
     /** Asks what to do while the servers don't send a file and "Hide from Sia nodes" is on. */
     val siaQuestion: SiaQuestion? get() = null
@@ -109,6 +113,8 @@ interface HaydnBetaController {
     fun setForegroundThread(conversationId: String?)
     /** When the user leaves the app. Android can end it then, and comes back to the chat that was open. */
     fun saveOpenChat() = Unit
+    /** Opens the chat for notes, and makes it the first time. */
+    suspend fun openNotes(): Result<Unit>
     suspend fun createSmallGroup(title: String, memberConversationIds: List<String>): Result<String>
     suspend fun sendText(conversationId: String, body: String, replyToEventIdHex: String? = null): Result<Unit>
     suspend fun sendReaction(conversationId: String, targetEventIdHex: String, emoji: String?): Result<Unit>
@@ -124,7 +130,13 @@ interface HaydnBetaController {
         displayName: String,
         mimeType: String,
         rawBytes: ByteArray,
+        /** Shown with it. Not in a Space, where text is a post of its own. */
+        caption: String = "",
+        viewOnce: Boolean = false,
     ): Result<Unit>
+
+    /** The content of a photo that can be viewed once. From then on it is gone, on both phones. */
+    suspend fun openOnce(conversationId: String, eventIdHex: String): Result<ByteArray>
 
     /** A photo to show in the chat: its small preview, or the whole photo if there is none. */
     suspend fun loadPhoto(

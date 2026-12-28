@@ -1119,17 +1119,12 @@ class HaydnSharedTest {
 
     @Test
     fun operatorTransparencyRowDisclosesNetworkAndIdentityMetadata() {
-        // Operators handle connections, signed request proofs and group registration, while
-        // display names on invites, username requests, exact sizes, and enrollment mailboxes are protected.
+        // What they can't read, and what they still know.
         val row = HaydnAppState(realCoppiceEncryptionActive = true).privacyTransparencyRows()
             .first { it.observer == "Servers that deliver your messages" }
-        assertTrue(row.visibility.contains("IP address", ignoreCase = true))
-        assertTrue(row.visibility.contains("account and device IDs", ignoreCase = true))
-        assertTrue(row.visibility.contains("can’t read your chat messages"))
-        assertTrue(row.visibility.contains("display names on invites"))
-        assertTrue(row.visibility.contains("padded to fixed sizes"))
-        assertTrue(row.visibility.contains("unlinkable tokens"))
-        assertTrue(row.visibility.contains("message timing"))
+        assertTrue(row.visibility.contains("IP address"))
+        assertTrue(row.visibility.contains("can’t read your messages, files, the names on invites, or requests to chat"))
+        assertTrue(row.visibility.contains("know which accounts chat with each other, and when"))
     }
 
     @Test

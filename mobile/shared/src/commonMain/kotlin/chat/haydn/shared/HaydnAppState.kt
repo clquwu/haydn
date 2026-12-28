@@ -85,6 +85,10 @@ data class HaydnAppState(
     val spacesNotInBackup: Int = 0,
     /** Until December 2026 this was saved as off, without a way to turn it on. Its new name leaves that behind. */
     @SerialName("readReceipts") val readReceiptsEnabled: Boolean = true,
+    /** Both people have to have it on, like with [readReceiptsEnabled]. */
+    val typingIndicatorEnabled: Boolean = true,
+    /** On an unlocked phone, alerts show who wrote and what, and can be answered. */
+    val messagesInAlerts: Boolean = true,
     /** Says so before it sends a photo whose place it took out. */
     val tellAboutPhotoPlaces: Boolean = true,
     /** Asks before it sends a file, which can say where it was made. */
@@ -165,20 +169,20 @@ data class HaydnAppState(
         PrivacyObserverRow(
             observer = "Servers that deliver your messages",
             visibility = (if (realCoppiceEncryptionActive) {
-                "These servers can’t read your chat messages, display names on invites, or contact requests sent by invite or username. Messages and media are padded to fixed sizes, and enrollment mailboxes use unlinkable tokens. "
+                "These servers can’t read your messages, files, the names on invites, or requests to chat. They do know which accounts chat with each other, and when. "
             } else {
                 "Preview messages aren’t encrypted. "
             }) + (when {
                 socks5ProxyAddress.isNotBlank() ->
-                    "Your IP address is routed through your SOCKS5 proxy. Servers can still see account and device IDs on signed requests, group registration, and message timing."
+                    "They see the address of your proxy, not your own."
                 relayUrls.any { OhttpRoutingPolicy.hasNoWay(it, relayUrls, ohttpGatewayUrl) } ->
                     "Your gateway is also your only server, so nobody can hide your IP address from it. Haydn sends it nothing until you add another server or remove the gateway."
                 OhttpRoutingPolicy.isAutoTwoHopActive(relayUrls, ohttpGatewayUrl) ->
                     "Your requests go through a second server, which sees your IP address but can’t read them. The server that reads them doesn’t see your IP address. If the same operator runs both, it could still link your IP address to your account. " +
                         (if (list?.hasSeveralOperators != true) "Haydn runs all of its own servers today. " else "Settings shows who runs each server. ") +
-                        "During a call, the call server sees both. Servers can still see account and device IDs on signed requests, group registration, and message timing."
+                        "During a call, the call server sees both."
                 else ->
-                    "Servers can still see your IP address on a single-server connection (add a second HTTPS server from another operator to hide it, or set a Tor/SOCKS5 proxy), account and device IDs on signed requests, group registration, and message timing."
+                    "With only one server, it also sees your IP address. To hide it, add a second server from somebody else, or a proxy such as Tor."
             }) + if (linkedDevices.any { !it.isCurrentDevice }) {
                 " Your linked browser contacts one server directly, so that server sees the computer’s IP address together with your account."
             } else {
@@ -190,9 +194,9 @@ data class HaydnAppState(
             visibility = if (socks5ProxyAddress.isNotBlank()) {
                 "Hidden from contacts, because you use a proxy. Calls go through it to a call server. If either doesn’t answer, calls stop instead of exposing your IP."
             } else if (hideIpFromContacts) {
-                "Hidden from contacts. Files, voice notes, 1:1 audio/video calls, and group audio calls go through a server. If no call server is available, calls stop instead of exposing your IP."
+                "Hidden from contacts. Files, voice notes and calls go through a server. If no call server is available, calls stop instead of exposing your IP."
             } else {
-                "People in your calls and voice channels can see it, because calls connect directly when they can. To prevent that, turn on “Hide my IP address from contacts”. Messages, files and voice notes never show it to them."
+                "People in your calls and voice channels can see it, because calls connect directly when they can. So can the person in a chat, because files go straight from phone to phone when they can. To prevent that, turn on “Hide my IP address from contacts”. Messages never show it to them."
             },
         ),
         PrivacyObserverRow(
@@ -237,7 +241,7 @@ data class HaydnAppState(
             observer = "Message history backup",
             visibility = if (messageBackupEnabled) {
                 if (realCoppiceEncryptionActive) {
-                    "On by default. Chat history is encrypted on this device into fixed-size chunks before saving to your relay so your 24 recovery words restore your chats."
+                    "On by default. Chat history is encrypted on this device into fixed-size chunks before it’s saved on your servers, so your 24 recovery words restore your chats."
                 } else {
                     "Message backup is on."
                 }
@@ -247,7 +251,15 @@ data class HaydnAppState(
         ),
         PrivacyObserverRow(
             observer = "Hiding & disappearing messages",
-            visibility = "“Hide on this phone” only hides the message here. Others can still see it. Disappearing messages are deleted from every phone in the chat when their time is up. A phone that is off, or has closed Haydn, deletes them the next time Haydn runs. Someone can still copy or photograph them first.",
+            visibility = "“Hide on this phone” only hides the message here. Others can still see it. Disappearing messages are deleted from every phone in the chat when their time is up. A phone that is off, or has closed Haydn, deletes them the next time Haydn runs. Someone can still copy or photograph them first. The same goes for messages you edit or delete for everyone.",
+        ),
+        PrivacyObserverRow(
+            observer = "Spaces",
+            visibility = "The servers of a Space can read its channels and could listen to its voice channels. Only private vaults are encrypted like your chats. Everybody in a Space can see your name there.",
+        ),
+        PrivacyObserverRow(
+            observer = "Hidden details in files",
+            visibility = "Photos and videos lose hidden details, such as where they were taken, before they’re sent. PDFs and other files arrive exactly as they are.",
         ),
     ) + listOfNotNull(
         PrivacyObserverRow(
@@ -259,6 +271,11 @@ data class HaydnAppState(
         ).takeIf { (messagesOverQuilibrium && canUseQuilibrium) || readsQuilibrium },
     )
 }
+
+/** The chat with nobody else. Nothing of it is sent to anyone, and it only leaves this phone in the message backup. */
+const val NOTES_CHAT = "note-to-self"
+
+val BetaConversation.isNotes: Boolean get() = id == NOTES_CHAT
 
 @Serializable
 data class BetaConversation(
@@ -372,6 +389,8 @@ data class BetaMessage(
     @EncodeDefault(NEVER) val editedAtMs: Long? = null,
     /** Its sender deleted it for everyone, so nothing but its place is left. */
     @EncodeDefault(NEVER) val isDeleted: Boolean = false,
+    /** A photo that can be opened one time. Afterwards nothing is left of it, as if it was deleted. Its sender can't open it. */
+    @EncodeDefault(NEVER) val viewOnce: Boolean = false,
 )
 
 @Serializable
@@ -424,6 +443,7 @@ internal fun List<BetaConversation>.searchVisible(
         var readTo = after
         for (msg in chat.messages.sortedBy { it.createdAtMs }) {
             if (msg.hiddenLocally || msg.createdAtMs <= after) continue
+            if (msg.viewOnce) continue
             val text = msg.text ?: msg.voiceCaption ?: msg.fileName ?: continue
             if (text.lowercase().contains(needle)) {
                 if (hits.size >= enough && msg.createdAtMs > readTo) {

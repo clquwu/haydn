@@ -166,7 +166,7 @@ internal fun AttachmentSheet(
             verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
             AttachmentOption(
-                Icons.Rounded.Image, "Photo", "Choose a photo or a GIF",
+                Icons.Rounded.Image, "Photo", "Choose up to $MOST_PHOTOS photos or GIFs",
                 RoundedCornerShape(20.dp, 20.dp, 6.dp, 6.dp), onPhoto,
             )
             AttachmentOption(

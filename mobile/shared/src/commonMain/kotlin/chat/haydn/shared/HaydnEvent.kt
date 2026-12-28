@@ -46,7 +46,7 @@ data class HaydnEvent(
         require(createdAtMs >= 0L) { "created_at_ms must be non-negative" }
         expiresAtMs?.let { require(it >= 0L) { "expires_at_ms must be non-negative" } }
         when (kind) {
-            is EventKind.Unknown -> Unit
+            is EventKind.Unknown, is EventKind.Typing -> Unit
             is EventKind.Text -> {
                 val len = kind.body.encodeToByteArray().size
                 require(len in 1..MAX_TEXT_BODY_BYTES) { "text body must be 1..$MAX_TEXT_BODY_BYTES bytes" }
@@ -73,22 +73,12 @@ data class HaydnEvent(
                 kind.caption?.let { require(it.encodeToByteArray().size <= 2048) }
                 kind.objectRef.validate()
             }
-            is EventKind.FileCard -> {
-                require(
-                    kind.displayName.isNotEmpty() &&
-                        kind.displayName != "." &&
-                        kind.displayName.encodeToByteArray().size <= 255 &&
-                        !kind.displayName.contains('/') &&
-                        !kind.displayName.contains('\\') &&
-                        !kind.displayName.contains('\u0000') &&
-                        !kind.displayName.contains("..") &&
-                        kind.displayName.none(DisplayNamePolicy::isInvisibleControl) &&
-                        kind.mimeType.isNotEmpty() &&
-                        kind.mimeType.encodeToByteArray().size <= 128 &&
-                        kind.sizeBytes > 0,
-                ) { "invalid file card metadata" }
-                kind.objectRef.validate()
+            is EventKind.FileCard -> validate(kind)
+            is EventKind.ViewOnce -> {
+                validate(kind.photo)
+                require(kind.photo.mimeType.startsWith("image/")) { "only photos can be viewed once" }
             }
+            is EventKind.Opened -> require(isNonZeroHex32(kind.targetIdHex)) { "invalid opened photo" }
             is EventKind.CallOffer -> {
                 require(isNonZeroHex32(kind.callIdHex))
                 require(kind.sdp.isNotEmpty() && kind.sdp.encodeToByteArray().size <= MAX_TEXT_BODY_BYTES)
@@ -104,6 +94,15 @@ data class HaydnEvent(
                         kind.candidate.encodeToByteArray().size <= 4096 &&
                         kind.sdpMid.encodeToByteArray().size <= 128,
                 )
+            }
+            is EventKind.FileOffer -> {
+                require(isNonZeroHex32(kind.transferIdHex) && listOf(kind.objectId, kind.ciphertextSha256Hex).all(Regex("^[0-9a-f]{64}$")::matches)) { "invalid file offer" }
+                require(kind.sizeBytes in 1..EventKind.FileOffer.MAX_BYTES) { "invalid size of an offered file" }
+                require(kind.sdp.isNotEmpty() && kind.sdp.encodeToByteArray().size <= MAX_TEXT_BODY_BYTES)
+            }
+            is EventKind.FileAnswer -> {
+                require(isNonZeroHex32(kind.transferIdHex))
+                require(kind.sdp.isNotEmpty() && kind.sdp.encodeToByteArray().size <= MAX_TEXT_BODY_BYTES)
             }
             is EventKind.CallEnd -> {
                 require(isNonZeroHex32(kind.callIdHex))
@@ -145,8 +144,27 @@ data class HaydnEvent(
         return padEventJson(encoded)
     }
 
+    private fun validate(kind: EventKind.FileCard) {
+        require(
+            kind.displayName.isNotEmpty() &&
+                kind.displayName != "." &&
+                kind.displayName.encodeToByteArray().size <= 255 &&
+                !kind.displayName.contains('/') &&
+                !kind.displayName.contains('\\') &&
+                !kind.displayName.contains('\u0000') &&
+                !kind.displayName.contains("..") &&
+                kind.displayName.none(DisplayNamePolicy::isInvisibleControl) &&
+                kind.mimeType.isNotEmpty() &&
+                kind.mimeType.encodeToByteArray().size <= 128 &&
+                kind.sizeBytes > 0,
+        ) { "invalid file card metadata" }
+        kind.caption?.let { require(it.isNotBlank() && it.encodeToByteArray().size <= MAX_CAPTION_BYTES) { "invalid text with a file" } }
+        kind.objectRef.validate()
+    }
+
     companion object {
         const val MAX_TEXT_BODY_BYTES: Int = 28 * 1024
+        const val MAX_CAPTION_BYTES: Int = 8 * 1024
         const val MAX_TRANSPORT_EVENT_BYTES: Int = 32 * 1024
         val EVENT_PAD_MAGIC: ByteArray = byteArrayOf(0x48, 0x50, 0x44, 0x31) // "HPD1"
         val EVENT_PAD_BUCKETS: IntArray = intArrayOf(512, 2048, 8192, MAX_TRANSPORT_EVENT_BYTES)
@@ -215,7 +233,7 @@ data class HaydnEvent(
         }
 
         /** These say nothing that people would miss. */
-        private val QUIET_KINDS = setOf("reaction", "delivery_receipt", "read_receipt", "call_ice", "call_end", "profile", "delete")
+        private val QUIET_KINDS = setOf("reaction", "delivery_receipt", "read_receipt", "call_ice", "call_end", "profile", "delete", "typing", "opened")
 
         /**
          * A later version, or values that this app doesn't know in a kind that it does know, like a new group action.
@@ -256,6 +274,21 @@ sealed class EventKind {
         @SerialName("target_sender") val targetSender: String? = null,
     ) : EventKind()
 
+    /** Somebody is writing. Always with a time when it ends. */
+    @Serializable
+    @SerialName("typing")
+    data object Typing : EventKind()
+
+    /** A photo that the other person can open one time. Older apps say that they can't show it, instead of keeping it. */
+    @Serializable
+    @SerialName("view_once")
+    data class ViewOnce(val photo: FileCard) : EventKind()
+
+    /** One of those was opened, so its sender doesn't need to keep anything of it either. */
+    @Serializable
+    @SerialName("opened")
+    data class Opened(@SerialName("target_id") val targetIdHex: String) : EventKind()
+
     /** Another text for a message of the same sender. The latest one counts. */
     @Serializable
     @SerialName("edit")
@@ -285,6 +318,8 @@ sealed class EventKind {
         @SerialName("object_ref") val objectRef: EncryptedMediaRef,
         /** A photo whose preview isn't on any server, so nobody needs to look for it. */
         @SerialName("no_preview") @EncodeDefault(EncodeDefault.Mode.NEVER) val noPreview: Boolean = false,
+        /** What was written with it. */
+        @EncodeDefault(EncodeDefault.Mode.NEVER) val caption: String? = null,
     ) : EventKind()
 
     @Serializable
@@ -322,6 +357,26 @@ sealed class EventKind {
     ) : EventKind()
 
     /** Applies to messages sent after it. 0 turns the timer off. */
+    /** The sender wants to give the other phone an encrypted file without a server. Its key follows with the message. Older apps skip it. */
+    @Serializable
+    @SerialName("file_offer")
+    data class FileOffer(
+        @SerialName("transfer_id") val transferIdHex: String,
+        @SerialName("object_id") val objectId: String,
+        @SerialName("size_bytes") val sizeBytes: Int,
+        @SerialName("ciphertext_sha256_hex") val ciphertextSha256Hex: String,
+        val sdp: String,
+    ) : EventKind() {
+        companion object {
+            /** As much as a server takes. */
+            const val MAX_BYTES = 8 * 1024 * 1024
+        }
+    }
+
+    @Serializable
+    @SerialName("file_answer")
+    data class FileAnswer(@SerialName("transfer_id") val transferIdHex: String, val sdp: String) : EventKind()
+
     @Serializable
     @SerialName("disappearing_timer")
     data class DisappearingTimer(val seconds: Int) : EventKind()

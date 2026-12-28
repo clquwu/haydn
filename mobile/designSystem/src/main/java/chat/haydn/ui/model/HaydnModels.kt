@@ -146,6 +146,8 @@ data class ChatMessage(
     val edited: Boolean = false,
     /** The text only says so. */
     val deleted: Boolean = false,
+    /** A photo that can be opened one time. */
+    val viewOnce: Boolean = false,
     val senderAccount: String? = null,
 )
 
@@ -207,6 +209,10 @@ data class HaydnFixture(
     /** Why it is read-only, if there is more to say than that. */
     val archiveNote: String? = null,
     val isEnrolling: Boolean = false,
+    /** The other person, right now. */
+    val isTyping: Boolean = false,
+    /** The chat with nobody else. */
+    val isNotes: Boolean = false,
     /** Null for one-to-one chats. The group roster includes the local user. */
     val groupMemberNames: List<String>? = null,
     val meAccount: String? = null,
@@ -221,6 +227,8 @@ data class HaydnFixture(
             isReadOnlyArchive -> archiveNote ?: "Archived · Read only"
             activeConversationTrust is TrustState.KeyChanged -> activeConversationTrust.label()
             isEnrolling -> "Setting up private chat…"
+            isTyping -> "Writing…"
+            isNotes -> "Only for you"
             groupMemberNames != null -> "${groupMemberNames.size} members"
             privacyClaims -> "Private chat"
             else -> "Chat preview"
@@ -232,12 +240,14 @@ data class HaydnFixture(
 
     /** Note shown once at the top of a conversation's history (Audit R8-M20). */
     fun openingNote(): String = when {
+        isNotes -> "Nobody else gets what you write here. With message backup on, text is backed up. Photos and files stay on this phone only."
         privacyClaims && hasPreEnrollmentPlaintextIntro -> OPENING_NOTE_WITH_HANDLE_INTRO_CLAIM
         privacyClaims -> OPENING_NOTE_CLAIM
         else -> TEST_BUILD_NOTE
     }
 
     fun composerPlaceholder(name: String): String {
+        if (isNotes) return "Write a note"
         val recipient = if (groupMemberNames != null) "group" else name
         return if (privacyClaims) "Message $recipient privately" else "Message $recipient"
     }

@@ -38,6 +38,8 @@ internal class WaitingActions : ViewModel() {
         private set
     var answeredCall by mutableStateOf<String?>(null)
         private set
+    /** From an alert. */
+    var chatToOpen by mutableStateOf<String?>(null)
     /** From another app, until the user has chosen a chat for it. */
     var shared by mutableStateOf<SharedIn?>(null)
     private var lastId = 0L

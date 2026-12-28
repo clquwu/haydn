@@ -20,6 +20,10 @@ SERVERS=https://haydnchat.org
 SERVER_LIST=$HOME/haydn-keys/servers.json
 LIST_KEYS="$HOME/haydn-keys/anna.pub $HOME/haydn-keys/ben.pub $HOME/haydn-keys/cleo.pub"
 
+# The invite link of Haydn's own Space. New accounts join it, unless they turn that off. Somebody who replaces the invite in
+# the Space has to put the new link here, and older apps don't join any more. Leave it out for an app without that.
+# HAYDN_SPACE="haydn://space/ID?code=CODE&hub=https%3A%2F%2Fspaces.haydn.chat"
+
 # SERVER:FOLDER for ssh, with the spare one. Leave it out to copy the files yourself.
 # PUBLISH_TO="fi:haydn/releases at:haydn/releases es:haydn/releases spare:haydn/releases"
 

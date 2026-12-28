@@ -1,5 +1,5 @@
 import { expect, test, type Phone } from './support/phones';
-import { adb, arrivesBelow, openActions, openChat, openFiles, pushFixture, send, tapNewestPhoto, text } from './support/haydn';
+import { adb, arrivesBelow, openActions, openChat, openFiles, pushFixture, send, sendNewestPhoto, text } from './support/haydn';
 
 // Needs the chat between Alice and Bob from 1-chat.test.ts.
 const tag = Date.now().toString(36).slice(-4);
@@ -17,7 +17,7 @@ async function drag(phone: Phone, what: ReturnType<typeof text>, dx: number) {
 test('photos, files and voice notes can be answered and reacted to', async ({ phones: { alice, bob } }) => {
   test.setTimeout(300_000);
   const answer = async (what: ReturnType<typeof text>, line: string, emoji: string) => {
-    const bar = text(bob, '🙏');
+    const bar = bob.screen.getByLabel('Reply to message');
     const open = async () => expect.poll(async () => {
       if (!(await bar.isVisible())) await what.longPress();
       return bar.isVisible();
@@ -37,7 +37,7 @@ test('photos, files and voice notes can be answered and reacted to', async ({ ph
   pushFixture(alice, 'photo.png', `/sdcard/Pictures/reply-${tag}.png`);
   await alice.screen.getByLabel('Attach photo or file').tap();
   await text(alice, 'Photo').tap();
-  await tapNewestPhoto(alice);
+  await sendNewestPhoto(alice);
   const photo = bob.screen.getByLabel('Photo', { exact: true });
   await arrivesBelow(bob, photo, `Photo now ${tag}`);
   await answer(photo.last(), `Nice photo ${tag}`, '❤️');
@@ -69,6 +69,7 @@ test('photos, files and voice notes can be answered and reacted to', async ({ ph
 
 test('a reaction can be changed and taken back, and both people can have one', async ({ phones: { alice, bob } }) => {
   test.setTimeout(120_000);
+  // The first four emoji are in view on every phone. The others scroll. No other message here has a 👍.
   const line = `React here ${tag}`;
   await send(alice, line);
   await expect(text(bob, line)).toBeVisible();
@@ -76,21 +77,21 @@ test('a reaction can be changed and taken back, and both people can have one', a
   await text(bob, '❤️').tap();
   await expect(text(alice, /^❤️/).last()).toBeVisible();
   await openActions(bob, line);
-  await text(bob, '😢').tap();
-  await expect(text(alice, /^😢/).last()).toBeVisible();
+  await text(bob, '👍').tap();
+  await expect(text(alice, /^👍/).last()).toBeVisible();
   await openActions(alice, line);
   await text(alice, '😂').tap();
   await expect(text(bob, /^😂/).last()).toBeVisible();
-  await expect(text(alice, /^😢/).last()).toBeVisible();
+  await expect(text(alice, /^👍/).last()).toBeVisible();
   await openActions(bob, line);
   // The one in the bar, not the one below the message.
-  const bar = (await text(bob, '👍').first().boundingBox())!;
-  for (let i = await text(bob, '😢').count() - 1; i >= 0; i--) {
-    const box = await text(bob, '😢').nth(i).boundingBox();
-    if (box && Math.abs(box.y - bar.y) < 20) { await text(bob, '😢').nth(i).tap(); break; }
+  const bar = (await bob.screen.getByLabel('Reply to message').boundingBox())!;
+  for (let i = await text(bob, '👍').count() - 1; i >= 0; i--) {
+    const box = await text(bob, '👍').nth(i).boundingBox();
+    if (box && Math.abs(box.y + box.height / 2 - bar.y - bar.height / 2) < 20) { await text(bob, '👍').nth(i).tap(); break; }
   }
   await wait(4);
-  await expect(text(alice, /^😢/)).not.toBeVisible();
+  await expect(text(alice, /^👍/)).not.toBeVisible();
   await expect(text(alice, /^😂/).last()).toBeVisible();
 });
 

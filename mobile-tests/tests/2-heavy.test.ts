@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { APP, expect, test, type Phone } from './support/phones';
-import { adb, arrivesBelow, openActions, openChat, openTab, pushFile, send, text } from './support/haydn';
+import { adb, arrivesBelow, openActions, openChat, openTab, pushFile, send, text, sendNewestPhoto } from './support/haydn';
 
 // Needs the chat from 1-chat.test.ts, and python3.
 const tag = Date.now().toString(36).slice(-4);
@@ -36,7 +36,7 @@ test('GIFs of 4000 by 4000 pixels do not close the app', async ({ phones: { alic
     await alice.screen.keyboard.hide();
     await alice.screen.getByLabel('Attach photo or file').tap();
     await text(alice, 'Photo').tap();
-    await text(alice, /^(Photo|GIF|Animated).* taken on/i).first().tap();
+    await sendNewestPhoto(alice);
     await arrivesBelow(bob, bob.screen.getByLabel('Animated GIF', { exact: true }), `Before GIF ${i} ${tag}`, 60_000);
   }
   await wait(5);

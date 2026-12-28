@@ -40,6 +40,7 @@ test('a damaged photo is not sent as it is', async ({ phones: { alice, bob } }) 
   await expect(alice.screen.getByLabel('Attach photo or file')).toBeVisible();
   await wait(2);
   await expect(text(alice, /^Send (photo|file|without)/)).not.toBeVisible();
+  await expect(alice.screen.getByLabel('Photo 1 of 1')).not.toBeVisible();
   await send(alice, `After broken ${tag}`);
   await expect(text(bob, `After broken ${tag}`)).toBeVisible();
   await expect(text(bob, `broken-${tag}.jpg`)).not.toBeVisible();

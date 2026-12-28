@@ -63,4 +63,37 @@ class AccountNewsTest {
             assertTrue(newsNodes(nodes.drop(1), secret).take(2).any { it in written })
         }
     }
+
+    /** A phone that looks at the nodes every few hours, from the last answer of a server until it has to stop. */
+    @Test
+    fun aChatGoesOnForWeeksOnlyWhileNodesShowNoChange() {
+        val hour = 3_600_000L
+        val day = 24 * hour
+        assertFalse(WithoutServers.goesOn(null, 1, 2))
+        assertTrue(WithoutServers.goesOn(0, null, day - 1))
+        assertFalse(WithoutServers.goesOn(0, null, day), "nobody said anything for a day")
+        var seen: Long? = null
+        for (now in 0L until 40 * day step 4 * hour) {
+            if (WithoutServers.showsAll(0, seen, now)) seen = now
+            assertEquals(now < 30 * day, WithoutServers.goesOn(0, seen, now), "after ${now / day} days")
+        }
+        // Six hours without an answer from the nodes.
+        assertFalse(WithoutServers.goesOn(0, 10 * day, 10 * day + 6 * hour))
+        // What nodes said before the servers did is older than what the servers said.
+        assertFalse(WithoutServers.goesOn(10 * day, 9 * day, 11 * day + 1))
+        // A clock that was turned back.
+        assertFalse(WithoutServers.goesOn(10 * day, 10 * day, 9 * day))
+    }
+
+    @Test
+    fun aPhoneThatWasOffForLongAsksAServerFirst() {
+        val day = 24 * 3_600_000L
+        // Switched on again after four days: one look at the nodes is enough.
+        assertFalse(WithoutServers.goesOn(0, day, 5 * day))
+        assertTrue(WithoutServers.showsAll(0, day, 5 * day))
+        // After six, a letter could have come and gone.
+        assertFalse(WithoutServers.showsAll(0, day, 7 * day))
+        assertFalse(WithoutServers.showsAll(0, null, 6 * day))
+        assertFalse(WithoutServers.showsAll(null, day, day + 1))
+    }
 }

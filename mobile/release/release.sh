@@ -24,6 +24,8 @@ case $version in *[!0-9.]* | '' | .* | *. | *..*) fail "The version must look li
 [ -z "${HAYDN_ALLOW_CHANGES:-}" ] || [ -z "${PUBLISH_TO:-}" ] ||
   fail "HAYDN_ALLOW_CHANGES is set. Only for a test on your own computer, without PUBLISH_TO"
 
+case ${HAYDN_SPACE:-} in "" | haydn://space/*"?code="*"&hub=https"*) ;; *) fail "HAYDN_SPACE isn't an invite link to a Space on a server with https" ;; esac
+
 mkdir -p "$OUT"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
@@ -182,7 +184,7 @@ mv "$OUT/last-version-code.part" "$OUT/last-version-code"
 rm -f "$mobile/androidApp/build/outputs/apk/$type/"*.apk
 (cd "$mobile" && sh gradlew -q ":androidApp:assemble$(printf '%s' "$type" | cut -c1 | tr a-z A-Z)$(printf '%s' "$type" | cut -c2-)" \
   "-Phaydn.releaseKey=$public" "-Phaydn.releaseServers=$SERVERS" \
-  -Phaydn.updater=true -Phaydn.linkedBrowser=false "-Phaydn.listKeys=$list_keys" "-Phaydn.serverList=$work/assets" "-Phaydn.versionCode=$code" "-Phaydn.version=$version")
+  -Phaydn.updater=true -Phaydn.linkedBrowser=false "-Phaydn.listKeys=$list_keys" "-Phaydn.serverList=$work/assets" "-Phaydn.space=${HAYDN_SPACE:-}" "-Phaydn.versionCode=$code" "-Phaydn.version=$version")
 set -- "$mobile/androidApp/build/outputs/apk/$type/"*.apk
 [ $# = 1 ] && [ -e "$1" ] || fail "Gradle made no app, or more than one: $*"
 built=$1

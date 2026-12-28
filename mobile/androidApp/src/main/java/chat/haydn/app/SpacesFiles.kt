@@ -21,6 +21,9 @@ internal class ChatFiles(
     val play: (chatId: String, messageId: String) -> Unit,
     val save: (chatId: String, messageId: String, name: String) -> Unit,
     val footer: @Composable () -> Unit,
+    val photosWait: (chatId: String) -> Boolean,
+    /** Then the text that was written with them. */
+    val sendPhotos: (chatId: String, then: () -> Unit) -> Unit,
 )
 
 /** The file of a message, and a small copy of it for the list. */
@@ -66,6 +69,6 @@ internal fun rememberChannelFiles(
         // One that a search found is loaded first.
         play = { if (controller.state.value.messageIn(chatId, it.id) != null) files.play(chatId, it.id) else goTo(it.id) },
         attach = files.attach, gifs = files.gifs, record = { files.record(chatId) }, receiveGif = files.receiveGif(chatId),
-        footer = files.footer,
+        footer = files.footer, waiting = files.photosWait(chatId),
     )
 }

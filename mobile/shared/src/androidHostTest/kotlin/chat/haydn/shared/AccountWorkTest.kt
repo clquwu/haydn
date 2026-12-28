@@ -3,6 +3,8 @@ package chat.haydn.shared
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNotNull
+import kotlin.test.assertFails
+import kotlin.test.assertFailsWith
 import kotlin.test.assertNull
 import kotlinx.coroutines.runBlocking
 
@@ -29,7 +31,26 @@ class AccountWorkTest {
         val account = "07".repeat(32)
         assertEquals("0000000000000004", firstNumber(account, 3))
         assertNotNull(AccountWork.compute(account, 5))
-        assertNull(AccountWork.compute(account, 9), "no server may ask for this much")
+        assertNull(AccountWork.compute(account, 11), "no server may ask for this much")
+    }
+
+    @Test
+    fun aServerCanAskForMoreAndLaterMakeANetworkWait() = runBlocking {
+        val account = "07".repeat(32)
+        val answers = ArrayDeque(listOf("428 X" to "{\"work\":1}", "428 X" to "{\"work\":3}", "201 X" to "", "429 X" to "{\"new_accounts_in_seconds\":10800}", "429 X" to ""))
+        val asked = mutableListOf<String>()
+        localServer().onRequest { socket, head, _ ->
+            asked += head.lineSequence().first()
+            val (status, body) = answers.removeFirst()
+            socket.reply(status, body.toByteArray())
+        }.use { server ->
+            val relay = HttpRelayClient(listOf(server.url), autoTwoHopOhttp = false)
+            relay.publishAccountStatement(account, "{}")
+            assertEquals(listOf(false, true, true), asked.map { "?work=" in it })
+            assertEquals(HaydnErrorCopy.MANY_NEW_ACCOUNTS, assertFailsWith<NewAccountsLaterException> { relay.publishAccountStatement(account, "{}") }.message)
+            // Too many requests of any other kind.
+            assert(assertFails { relay.publishAccountStatement(account, "{}") } !is NewAccountsLaterException)
+        }
     }
 
     private fun firstNumber(accountIdHex: String, bits: Int): String {

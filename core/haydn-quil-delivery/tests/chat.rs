@@ -1035,7 +1035,8 @@ async fn a_letter_is_still_found_after_days_away() {
     let secrets = [(theirs.group.clone(), theirs.secret.clone())].into();
     let restarted = Arc::new(Delivery::open_with_clock(folder.path(), &secrets, clock).unwrap());
     for phone in [slept, restarted] {
-        phone.receive(None).await.unwrap();
+        // The phone counts how many said it, because one alone could hide it.
+        assert_eq!(phone.receive(None).await.unwrap().read_from.get(&chat.group), Some(&3));
         assert_eq!(phone.letters(&chat.group).unwrap().len(), 1);
     }
     AHEAD.store(0, Ordering::SeqCst);

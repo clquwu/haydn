@@ -118,6 +118,8 @@ fun HaydnOnboardingScreen(
     initialInviteToken: String?,
     invitePreview: InvitePreview?,
     defaultRelayUrl: String,
+    /** Haydn's own Space, or empty. */
+    haydnSpace: String,
     storageLockedOrCorrupted: Boolean,
     hasPendingRestore: Boolean = false,
     busy: Boolean,
@@ -136,6 +138,7 @@ fun HaydnOnboardingScreen(
         introText: String?,
         revokeOtherDevices: Boolean,
         publicUsername: String?,
+        spaceToJoin: String?,
     ) -> Unit,
 ) {
     val importedName = remember { ImportedField() }
@@ -158,6 +161,7 @@ fun HaydnOnboardingScreen(
     var importedWords by remember { mutableStateOf(false) }
     var importPending by remember { mutableStateOf(false) }
     var revokeOtherDevices by remember { mutableStateOf(true) }
+    var joinsHaydnSpace by remember { mutableStateOf(true) }
     var showNetwork by remember { mutableStateOf(false) }
 
     fun forgetBackup() {
@@ -201,6 +205,7 @@ fun HaydnOnboardingScreen(
             if (restoring) null else introText.text.toString().ifBlank { null },
             restoring && revokeOtherDevices,
             if (restoring) null else username.text.toString().trim().ifBlank { null },
+            haydnSpace.takeIf { !restoring && joinsHaydnSpace && it.isNotEmpty() },
         )
     }
 
@@ -315,6 +320,13 @@ fun HaydnOnboardingScreen(
                                         if (who != null) TextButton({ inviteCode.clearText() }, Modifier.heightIn(min = 48.dp), enabled = current) {
                                             Text("Don’t use this invite")
                                         }
+                                        if (haydnSpace.isNotEmpty()) SettingSwitchRow(
+                                            title = "Join the Haydn Space",
+                                            subtitle = "News and help. Everybody there can see your name.",
+                                            checked = joinsHaydnSpace,
+                                            onCheckedChange = { joinsHaydnSpace = it },
+                                            enabled = current,
+                                        )
                                     }
                                     SetupStep.Words -> {
                                         SetupTitle("Welcome back", "Import your backup file, or type your 24 recovery words.")

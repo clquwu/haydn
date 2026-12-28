@@ -135,7 +135,7 @@ internal fun SettingsSheet(
                 SheetDivider()
                 SettingSwitchRow(
                     title = "Hide my IP address from contacts",
-                    subtitle = "Calls then go through a server, and stop if it’s unavailable. While this is off, people in your calls and voice channels can see your IP address.",
+                    subtitle = "Calls and files then go through a server, and calls stop if it’s unavailable. While this is off, your contacts and people in your voice channels can see your IP address.",
                     checked = state.hideIpFromContacts,
                     modifier = inset,
                     onCheckedChange = onToggleHideIp,
@@ -151,10 +151,18 @@ internal fun SettingsSheet(
                 SheetDivider()
                 SettingSwitchRow(
                     title = "Hide details when locked",
-                    subtitle = "Don’t show who you’re in a call with. Alerts about messages never show names or text.",
+                    subtitle = "Don’t show who you’re in a call with. Messages never show on the lock screen.",
                     checked = state.genericLockscreenAlerts,
                     modifier = inset,
                     onCheckedChange = onToggleGenericLockscreen,
+                )
+                SheetDivider()
+                SettingSwitchRow(
+                    title = "Typing indicator",
+                    subtitle = "In chats with one person, you both see when the other is writing. Turned off, neither of you does.",
+                    checked = state.typingIndicatorEnabled,
+                    modifier = inset,
+                    onCheckedChange = { on -> scope.launch { saveOrSay(context) { controller.updatePrivacySettings(typingIndicatorEnabled = on) } } },
                 )
                 SheetDivider()
                 SettingSwitchRow(
@@ -186,6 +194,15 @@ internal fun SettingsSheet(
             }
 
             SheetGroup("Notifications") {
+                SettingSwitchRow(
+                    title = "Messages in alerts",
+                    subtitle = if (state.appLockEnabled) "Alerts say nothing about them while Haydn has a lock of its own."
+                    else "While your phone is unlocked, alerts show who wrote and what, and you can answer there. Android and apps that may read your alerts see that too.",
+                    checked = state.messagesInAlerts,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+                    onCheckedChange = { on -> scope.launch { saveOrSay(context) { controller.updatePrivacySettings(messagesInAlerts = on) } } },
+                )
+                SheetDivider()
                 SettingSwitchRow(
                     title = "Stay connected",
                     subtitle = "Get calls and messages while Haydn is closed. Uses more battery.",

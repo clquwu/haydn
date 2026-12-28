@@ -353,7 +353,7 @@ class GroupDeliveryTest {
 
     @Test
     fun onlyCallsOvertakeWhatWaits() {
-        fun overtakes(action: String) = HaydnEvent(eventIdHex = "ab", createdAtMs = 1, kind = EventKind.GroupSync("g", action)).isForCall
+        fun overtakes(action: String) = HaydnEvent(eventIdHex = "ab", createdAtMs = 1, kind = EventKind.GroupSync("g", action)).isForConnecting
         assertEquals(listOf("call", "call_join"), listOf("create", "message", "call", "call_join", "introduce", "leave").filter(::overtakes))
     }
 

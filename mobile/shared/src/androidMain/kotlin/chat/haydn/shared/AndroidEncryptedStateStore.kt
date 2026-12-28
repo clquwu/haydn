@@ -289,6 +289,8 @@ data class PersistedBetaBundle(
     val peerStatementsJson: Map<String, String> = emptyMap(),
     /** By chat over Quilibrium, when both accounts were last found unchanged, see `goesOnWithoutServers`. */
     val accountsCheckedAtMs: Map<String, Long> = emptyMap(),
+    /** By contact, when nodes last showed no change of the account while no server answered, see [WithoutServers]. */
+    val newsReadAtMs: Map<String, Long> = emptyMap(),
     /** By contact, the last change of this account that is left for them on Quilibrium, see `AccountNews.kt`. */
     val accountNews: Map<String, ToldNews> = emptyMap(),
     val conversationMeta: Map<String, ConversationCryptoMeta> = emptyMap(),
@@ -440,6 +442,8 @@ data class PersistedBetaBundle(
     val linkedDeviceLabels: Map<String, String> = emptyMap(),
     /** Spaces from the recovery directory that this phone has not rejoined yet. */
     val pendingSpaceRestores: List<RecoverySpaceEntry> = emptyList(),
+    /** Link to a Space that a new account wants to be in, until it is or can't be. */
+    val spaceToJoin: String = "",
     /** Spaces that were taken off this phone. The contact list of another phone doesn't bring them back. */
     val removedSpaces: Set<String> = emptySet(),
     /** Private channels to linked browsers, by device ID. */
@@ -831,6 +835,15 @@ class AndroidEncryptedStateStore(context: Context) {
 
     /** Of contacts and this account. Not in the cache folder, because nobody sends them again when Android cleans it. */
     internal val pictures = MediaCache(File(appContext.noBackupFilesDir, "haydn-pictures")) { mediaKey() }
+
+    /** Those that came straight from another phone, or went to it. No server has them. */
+    internal val directFiles = MediaCache(File(appContext.noBackupFilesDir, "haydn-direct"), maxBytes = 300L * 1024 * 1024) { mediaKey() }
+
+    /** Nobody else has them, so they stay until the note is deleted. */
+    internal val noteFiles = MediaCache(File(appContext.noBackupFilesDir, "haydn-notes"), maxBytes = Long.MAX_VALUE) { mediaKey() }
+
+    /** An encrypted file of a chat, if it is on this phone. */
+    internal fun keptFile(objectIdHex: String): ByteArray? = "file:$objectIdHex".let { mediaCache.get(it) ?: directFiles.get(it) ?: noteFiles.get(it) }
 
     private fun mediaKey(): ByteArray? {
         val existing = keyStore.read(mediaKeySlot)
@@ -1471,6 +1484,8 @@ class AndroidEncryptedStateStore(context: Context) {
         commitUncertain = false
         mediaCache.clear()
         pictures.clear()
+        directFiles.clear()
+        noteFiles.clear()
         CoppiceKeyStore.eraseNamespace(appContext, namespace)
         CoppiceKeyStore.eraseNamespace(appContext, witnessNamespace)
         CoppiceKeyStore.eraseNamespace(appContext, backupKeysNamespace)

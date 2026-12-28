@@ -8,6 +8,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.int
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 
 /**
  * The small computation that a server wants for a new account, so nobody makes a million of them.
@@ -17,7 +21,9 @@ import kotlinx.coroutines.withContext
  */
 internal object AccountWork {
     /** A server that asks for more is refused, so none can drain the battery. */
-    const val MOST_BITS = 8
+    const val MOST_BITS = 10
+    /** How often a server can ask for more, because others made accounts meanwhile. */
+    const val MOST_ROUNDS = 3
     private const val N = 8192
     private const val R = 8
 
@@ -45,6 +51,18 @@ internal object AccountWork {
 
     private fun zeroBits(hash: ByteArray): Int = hash.toHexString().hexToLong().countLeadingZeroBits()
 }
+
+/** This network made so many new accounts that the server takes no more from it for some hours. */
+internal class NewAccountsLaterException : java.io.IOException(HaydnErrorCopy.MANY_NEW_ACCOUNTS)
+
+/** Is this why a server answered 429? It can also be about too many requests. */
+internal fun manyNewAccounts(answer: ByteArray): Boolean = numberIn(answer, "new_accounts_in_seconds") != null
+
+/** How many bits a server that answered 428 wants. */
+internal fun workAsked(answer: ByteArray): Int? = numberIn(answer, "work")
+
+private fun numberIn(answer: ByteArray, name: String): Int? =
+    runCatching { Json.parseToJsonElement(answer.decodeToString()).jsonObject[name]?.jsonPrimitive?.int }.getOrNull()
 
 /** Keeps its memory between hashes. For one thread. */
 internal class Scrypt(private val n: Int, r: Int) {

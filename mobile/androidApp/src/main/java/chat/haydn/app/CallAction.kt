@@ -1,5 +1,6 @@
 package chat.haydn.app
 
+import chat.haydn.shared.isNotes
 import android.Manifest
 import chat.haydn.shared.ActiveCallState
 import chat.haydn.shared.BetaTrustStatus
@@ -23,7 +24,7 @@ internal sealed class CallAction(val video: Boolean) : java.io.Serializable {
             inThread && chat != null && chat.id == conversationId &&
                 (call.phase == CallPhase.IDLE || call.phase == CallPhase.ENDED) &&
                 state.realCoppiceEncryptionActive && chat.isLocalCoppiceBacked &&
-                !chat.isReadOnlyArchive && !chat.isLocked && chat.trustStatus != BetaTrustStatus.KEY_CHANGED &&
+                !chat.isNotes && !chat.isReadOnlyArchive && !chat.isLocked && chat.trustStatus != BetaTrustStatus.KEY_CHANGED &&
                 !(video && chat.isGroup)
         }
         is Answer -> call.callIdHex == callId && call.phase == CallPhase.INCOMING_RINGING &&

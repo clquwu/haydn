@@ -624,20 +624,24 @@ class HttpRelayClient(
             try {
                 val url = "$base/v1/accounts/$accountIdHex/statements"
                 var (code, reply) = sendRaw("POST", if (work == null) url else "$url?work=$work", bytes, "application/json", 12_000)
-                if (code == 428) {
+                var rounds = 0
+                while (code == 428 && rounds++ < AccountWork.MOST_ROUNDS) {
                     // New here. The same result counts on every server, unless one asks for more.
-                    val bits = JSONObject(reply.decodeToString()).getInt("work")
+                    val bits = workAsked(reply) ?: throw IOException("This server didn’t say how much to compute")
                     work = AccountWork.compute(accountIdHex, bits) ?: throw IOException("This server asks for too much computing")
-                    code = sendRaw("POST", "$url?work=$work", bytes, "application/json", 12_000).first
+                    val next = sendRaw("POST", "$url?work=$work", bytes, "application/json", 12_000)
+                    code = next.first
+                    reply = next.second
                 }
                 if (code == 503) throw SubsystemUnavailableException(code)
+                if (code == 429 && manyNewAccounts(reply)) throw NewAccountsLaterException()
                 if (code !in 200..299) throw refusedOrFailed("POST ${safeHostLabel(url)}", code)
                 failoverPool.recordSuccess(base, OperatorCapability.QUIL_ANCHOR)
                 okCount++
             } catch (t: Throwable) {
                 failoverPool.recordFailure(base, OperatorCapability.QUIL_ANCHOR, System.currentTimeMillis())
                 failCount++
-                if (lastErr !is RefusedException) lastErr = t
+                if (lastErr !is RefusedException && lastErr !is NewAccountsLaterException) lastErr = t
             }
         }
         // A server that did answer and didn't want it may know a newer record.

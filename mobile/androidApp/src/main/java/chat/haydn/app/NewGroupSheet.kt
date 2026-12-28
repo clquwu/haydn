@@ -1,5 +1,6 @@
 package chat.haydn.app
 
+import chat.haydn.shared.isNotes
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.padding
@@ -25,7 +26,7 @@ import chat.haydn.shared.DisplayNamePolicy
 import chat.haydn.shared.HaydnAppState
 
 internal fun HaydnAppState.groupContacts(): List<BetaConversation> = conversations.filter {
-    it.isLocalCoppiceBacked && !it.isGroup && !it.isReadOnlyArchive && !it.isLocked &&
+    it.isLocalCoppiceBacked && !it.isNotes && !it.isGroup && !it.isReadOnlyArchive && !it.isLocked &&
         it.trustStatus != BetaTrustStatus.KEY_CHANGED && it.peerAccountIdHex != meAccountIdHex
 }.distinctBy { it.peerAccountIdHex }.sortedBy { it.title.lowercase() }
 

@@ -97,6 +97,36 @@ internal fun AndroidHaydnBetaController.reopenRestoredSpaces() {
     controllerScope.launch { spaceHubUpkeep.restoring.withLock { askHubsOfRestoredSpaces() } }
 }
 
+/** The Space that somebody chose while setting up the account. Its server may not answer yet. */
+internal fun AndroidHaydnBetaController.joinWaitingSpace() {
+    val link = bundle.spaceToJoin.ifEmpty { return }
+    if (!state.value.isOnboarded || spaceHubUpkeep.restoring.isLocked) return
+    controllerScope.launch {
+        spaceHubUpkeep.restoring.withLock {
+            val invite = SpaceInviteLink.parse(link)
+            val hub = invite?.hubUrl.orEmpty()
+            val pauses = spaceHubUpkeep.restorePauses
+            // Somebody may have left it again, or be deleting the account.
+            if (bundle.spaceToJoin != link || state.value.accountDeletion != null || !pauses.isOver(hub, System.currentTimeMillis())) return@withLock
+            val done = invite == null || state.value.spaces.any { it.id == invite.spaceId } || try {
+                joinSpaceNow(invite.spaceId, invite.inviteCode, invite.hubUrl, invite.backupHubs)
+                true
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                isFinalAnswer(e)
+            }
+            if (done) {
+                pauses.end(hub)
+                serializedTx { if (bundle.spaceToJoin == link) commitBundle(bundle.copy(spaceToJoin = "")) }
+            } else pauses.failed(hub, System.currentTimeMillis(), offline = !state.value.relayConnected)
+        }
+    }
+}
+
+/** The Space is gone, moved or full, or doesn't take this invite. Asking again would change nothing. */
+internal fun isFinalAnswer(why: Exception): Boolean = why is NotDoneException || (why is SpaceHttpStatusException && why.statusCode in listOf(400, 403, 404, 507))
+
 /** The user asked for it, so the pause of its hub is over. */
 internal suspend fun AndroidHaydnBetaController.retryWaitingSpaceNow(spaceId: String) {
     val hub = state.value.waitingSpaces.firstOrNull { it.spaceId == spaceId }?.hubUrl ?: return

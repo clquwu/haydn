@@ -230,7 +230,7 @@ internal class BrowserChats {
 
     /** See [BrowserCompanion.chatsFor]. */
     fun of(state: HaydnAppState, nowMs: Long, reactions: Map<String, Map<String, Map<String, String>>>): List<Entry> {
-        entries = state.conversations.filter { !it.isLocked && !it.groupOnly }.associate { chat ->
+        entries = state.conversations.filter { !it.isLocked && !it.groupOnly && !it.isNotes }.associate { chat ->
             chat.id to (entries[chat.id]?.takeIf { it.isFor(chat, reactions[chat.id], nowMs) } ?: Entry(chat, reactions[chat.id], nowMs))
         }
         return entries.values.sortedByDescending { it.lastAtMs }

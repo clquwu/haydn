@@ -26,13 +26,12 @@ test('a message arrives after the app is swiped away, and its notification opens
   swipeAway(bob);
   await send(alice, 'Are you there?');
   await alice.screen.keyboard.hide();
-  await expect.poll(() => notifications(bob), { timeout: 20_000 }).toContain('You may have new messages');
-  // Nothing about who wrote or what.
-  expect(notifications(bob)).not.toMatch(/Alice|Are you there/);
+  await expect.poll(() => notifications(bob), { timeout: 20_000 }).toContain('Are you there?');
   adb(bob, 'shell', 'cmd statusbar expand-notifications');
-  await text(bob, 'You may have new messages').first().tap();
-  await openChat(bob, 'Alice');
-  await expect(text(bob, 'Are you there?')).toBeVisible();
+  await text(bob, 'Are you there?').first().tap();
+  // It opens the chat itself.
+  await expect(bob.screen.getByLabel('Attach photo or file')).toBeVisible({ timeout: 20_000 });
+  await expect(text(bob, 'Are you there?').last()).toBeVisible();
   expect(notifications(bob)).not.toContain('You may have new messages');
 });
 
@@ -61,7 +60,8 @@ test('a locked phone rings without showing who calls, and answers once unlocked'
     await alice.screen.getByLabel('Audio call').tap();
     await expect.poll(() => notifications(bob), { timeout: 20_000 }).toMatch(ringing);
     expect(notifications(bob)).not.toContain('Alice');
-    expect(adb(bob, 'shell', 'dumpsys power | grep mWakefulness=')).toContain('Awake');
+    // The screen comes on a moment after the ringing starts.
+    await expect.poll(() => adb(bob, 'shell', 'dumpsys power | grep mWakefulness='), { timeout: 5_000 }).toContain('Awake');
     await lockedCallButton(bob, /answer/i);
     if (!process.env.HAYDN_NO_PIN) adb(bob, 'shell', 'sleep 2; input text 1234; sleep 1; input keyevent KEYCODE_ENTER');
     await expect(text(alice, timer)).toBeVisible();

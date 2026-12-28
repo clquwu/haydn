@@ -1106,7 +1106,7 @@ internal class ArchiveSync(
 /** Null for a message that isn't backed up: files, notices, and what is hidden, disappearing or still being sent. */
 internal fun BetaMessage.toArchive(conversationId: String, disappearing: Set<String>): ArchivedTextMessage? {
     // Disappearing messages never leave this phone in a backup, not even as a quote.
-    if (hiddenLocally || isNotice || expiresAtMs != null) return null
+    if (hiddenLocally || isNotice || viewOnce || expiresAtMs != null) return null
     if (fromMe && (delivery == BetaDeliveryStatus.QUEUED_OFFLINE || delivery == BetaDeliveryStatus.SENDING)) return null
     // A copy of it can still turn out to be sent.
     if (delivery == BetaDeliveryStatus.QUARANTINED_REVOKED && copiesWaiting) return null
@@ -1148,6 +1148,12 @@ internal fun ArchivedTextMessage.toMessage(timeLabel: String) = BetaMessage(
 private fun List<BetaMessage>.lastEdited() = sortedByDescending { it.editedAtMs ?: 0L }.distinctBy { it.eventIdHex }
 
 internal fun List<BetaConversation>.withArchived(messages: List<BetaMessage>, conversationId: String): List<BetaConversation> {
+    if (conversationId == NOTES_CHAT) {
+        // It goes on here, and has nobody who could send it again.
+        val notes = firstOrNull { it.isNotes } ?: notesChat()
+        val merged = notes.copy(messages = (notes.messages + messages).lastEdited().sortedBy { it.createdAtMs })
+        return if (notes in this) map { if (it.isNotes) merged else it } else this + merged
+    }
     val known = firstOrNull { it.id == conversationId }
     if (known != null) {
         if (!known.isReadOnlyArchive || known.isLocalCoppiceBacked) return this

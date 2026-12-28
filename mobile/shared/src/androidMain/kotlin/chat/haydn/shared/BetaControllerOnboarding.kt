@@ -74,6 +74,7 @@ internal suspend fun AndroidHaydnBetaController.completeOnboardingInternal(
     revokeOtherDevicesOnRestore: Boolean,
     forceResetCorruptedStorage: Boolean,
     publicUsername: String?,
+    spaceToJoin: String?,
 ): Result<Unit> = serializedTx {
     runCatching {
         // Audit H-04: prohibit silently overwriting an already-READY onboarded account!
@@ -586,6 +587,7 @@ internal suspend fun AndroidHaydnBetaController.completeOnboardingInternal(
                 pendingHandlePublications = onboardingPublications(chosenHandle, cleanName, effectiveRelayUrls),
                 handleDiscoveryReconciled = (restoreWords == null),
                 archiveManifestSlotIdHex = backupSubkeys.archiveManifestSlotIdHex,
+                spaceToJoin = spaceToJoin.orEmpty(),
             ).let { if (restoreWords != null) it.withNothingRestoredYet() else it }
                 .let { if (restoreWords != null && revokeOtherDevicesOnRestore) it.withOtherDevicesRemoved() else it },
         )

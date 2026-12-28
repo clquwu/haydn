@@ -23,13 +23,15 @@ data class MessageChange(
     val text: String? = null,
     /** It wasn't among the older messages either. */
     val looked: Boolean = false,
+    /** It could be viewed once, and was. */
+    val opened: Boolean = false,
 ) {
     fun isAbout(message: BetaMessage) = !message.isNotice && message.fromMe == mine && sentId(message.eventIdHex) == target &&
-        (sender == null || message.senderAccount == sender)
+        (sender == null || message.senderAccount == sender) && (!opened || message.viewOnce)
 
     fun of(message: BetaMessage): BetaMessage = when {
         message.isDeleted -> message
-        text == null -> message.withoutContent()
+        text == null -> message.withoutContent().copy(viewOnce = opened)
         !message.hasEditableText || atMs <= (message.editedAtMs ?: 0L) -> message
         else -> message.copy(text = text, editedAtMs = atMs)
     }
@@ -49,12 +51,24 @@ private const val CLOCKS_DIFFER_MS = 24 * 3_600_000L
 
 /** A photo or voice note has no text that could be another one. */
 val BetaMessage.hasEditableText: Boolean
-    get() = !isDeleted && !isNotice && !text.isNullOrBlank() && fileName == null && voiceDurationMs == null && !isPreEnrollmentPlaintextIntro
+    get() = !isDeleted && !isNotice && !viewOnce && !text.isNullOrBlank() && fileName == null && voiceDurationMs == null && !isPreEnrollmentPlaintextIntro
 
 /** Somebody else may have it, so there is something to delete for everyone. */
 val BetaMessage.canBeDeletedForEveryone: Boolean
     get() = fromMe && !isDeleted && !isNotice && !isPreEnrollmentPlaintextIntro &&
         delivery != BetaDeliveryStatus.FAILED && delivery != BetaDeliveryStatus.QUARANTINED_REVOKED
+
+/** What a sender keeps of a photo that can be viewed once: that there was one. */
+internal fun BetaMessage.asSentOnce() = copy(
+    viewOnce = true, text = null, fileName = null, fileMimeType = null, fileSizeLabel = null, isSmallPhoto = false,
+    fileObjectIdHex = null, fileKeyHex = null, fileSha256Hex = null, mediaMirrors = emptyList(),
+)
+
+/** The same on the phone that can open it. */
+internal fun BetaMessage.asOnceFrom(photo: EventKind.FileCard) = copy(
+    viewOnce = true, text = photo.caption, fileObjectIdHex = photo.objectRef.objectId, fileKeyHex = photo.objectRef.keyHex,
+    fileSha256Hex = photo.objectRef.ciphertextSha256Hex, mediaMirrors = photo.objectRef.mirrors,
+)
 
 internal fun BetaMessage.withoutContent() = BetaMessage(
     eventIdHex = eventIdHex, coppiceMessageIdHex = coppiceMessageIdHex, coppiceCursor = coppiceCursor, outboxSequence = outboxSequence,
@@ -306,7 +320,11 @@ internal suspend fun AndroidHaydnBetaController.deleteMessageLocked(conversation
         val event = HaydnEvent(eventIdHex = PlatformCrypto.randomBytes(16).toHexLower(), createdAtMs = nowMs, kind = EventKind.Delete(target))
         sendChange(conversationId, event, MessageChange(target, mine = true, atMs = nowMs))
     }
-    for (id in listOfNotNull(message.voiceObjectIdHex, message.fileObjectIdHex)) stateStore.mediaCache.forget("file:$id")
+    for (id in listOfNotNull(message.voiceObjectIdHex, message.fileObjectIdHex)) {
+        stateStore.mediaCache.forget("file:$id")
+        stateStore.directFiles.forget("file:$id")
+        stateStore.noteFiles.forget("file:$id")
+    }
 }
 
 /** True if no server has the message yet. Then nobody has to hear of it, and it is gone here too. */
@@ -339,7 +357,8 @@ private fun AndroidHaydnBetaController.takeBackUnsent(conversationId: String, ta
 
 private suspend fun AndroidHaydnBetaController.sendChange(conversationId: String, event: HaydnEvent, change: MessageChange) {
     val change = { b: PersistedBetaBundle -> b.withWaitingChange(conversationId, change).withChangesMade(conversationId) }
-    if (conversationId in bundle.smallGroups) sendGroupInnerEvent(conversationId, event, alongside = change).getOrThrow()
+    if (conversationId == NOTES_CHAT) commitBundle(change(bundle))
+    else if (conversationId in bundle.smallGroups) sendGroupInnerEvent(conversationId, event, alongside = change).getOrThrow()
     else sendQuietly(conversationId, event, change)
     // From here on the others will hear of it, whatever happens to the older messages on this phone.
     runCatching { settleChanges() }
@@ -369,4 +388,39 @@ internal suspend fun AndroidHaydnBetaController.sendQuietly(
     if (!next.enrollmentComplete || isConversationFenced(chat)) return
     val account = bundle.appState.meAccountIdHex
     sendInBackground(chat, account)
+}
+
+internal suspend fun AndroidHaydnBetaController.openPhotoOnce(conversationId: String, eventIdHex: String): Result<ByteArray> = runCatching {
+    val chat = bundle.appState.conversations.firstOrNull { it.id == conversationId } ?: error("Chat not found.")
+    fun find() = (bundle.appState.conversations.firstOrNull { it.id == conversationId }?.messages.orEmpty() + hydratedOlderMessages[conversationId].orEmpty())
+        .firstOrNull { it.eventIdHex == eventIdHex && it.viewOnce && !it.fromMe && !it.isDeleted && !it.isExpired(PlatformCrypto.nowEpochMillis()) }
+    val message = requireNotNull(find()) { HaydnErrorCopy.PHOTO_GONE }
+    val photo = downloadAndDecryptMedia(
+        chat.coppiceGroupIdHex, message.fileObjectIdHex.orEmpty(), message.fileKeyHex.orEmpty(), message.fileSha256Hex.orEmpty(), message.mediaMirrors,
+    ).getOrThrow()
+    try {
+        // First it is gone, then it shows. Otherwise closing the app at the right moment would keep it.
+        serializedTx {
+            requireNotNull(find()) { HaydnErrorCopy.PHOTO_GONE }
+            val nowMs = PlatformCrypto.nowEpochMillis()
+            val target = sentId(eventIdHex)
+            val opened = MessageChange(target, sender = message.senderAccount.takeIf { conversationId in bundle.smallGroups }, atMs = nowMs, opened = true)
+            val change = { b: PersistedBetaBundle -> b.withWaitingChange(conversationId, opened).withChangesMade(conversationId) }
+            val word = HaydnEvent(eventIdHex = PlatformCrypto.randomBytes(16).toHexLower(), createdAtMs = nowMs, kind = EventKind.Opened(target))
+            // In a group, nobody hears who opened it. A chat that is read-only can't tell either.
+            val told = conversationId !in bundle.smallGroups && runCatching { sendQuietly(conversationId, word, change) }.isSuccess
+            if (!told) commitBundle(change(bundle))
+            settleChanges()
+            check(find() == null) { "Couldn’t open the photo. Try again." }
+            message.fileObjectIdHex?.let {
+                stateStore.mediaCache.forget("file:$it")
+                stateStore.directFiles.forget("file:$it")
+            }
+            runCatching { deleteRowsLocked() }
+        }
+        photo
+    } catch (e: Throwable) {
+        photo.fill(0)
+        throw e
+    }
 }

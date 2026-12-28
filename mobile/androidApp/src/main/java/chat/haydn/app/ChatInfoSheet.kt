@@ -103,7 +103,7 @@ internal fun ChatInfoSheet(
                 DeviceChangedCard(name, onNewChat)
             } else if (fixture.privacyClaims && !fixture.isReadOnlyArchive) {
                 SheetHint(
-                    if (fixture.hasPreEnrollmentPlaintextIntro) fixture.openingNote()
+                    if (fixture.isNotes || fixture.hasPreEnrollmentPlaintextIntro) fixture.openingNote()
                     else "New messages are protected automatically.",
                 )
             }

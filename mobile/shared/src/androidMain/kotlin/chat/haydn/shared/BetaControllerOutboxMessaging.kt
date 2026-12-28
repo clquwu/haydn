@@ -196,6 +196,7 @@ internal suspend fun AndroidHaydnBetaController.sendEventInternal(
     // Audit R8-H02 / Neon R9-M02 / Codex R9-M01: centralized proactive local + cross-chat outbox retirement
     // BEFORE checking capacity, surfacing cleanup failures if capacity remains blocked!
     val meta = prepareOutboxAdmission(conversationId, candidateDraftB64Len = encodedB64.length)
+    typing.sent(conversationId)
     val convo = bundle.appState.conversations.first { it.id == conversationId }
 
     val seq = meta.nextOutboxSequence
@@ -384,9 +385,10 @@ internal fun PersistedBetaBundle.withWaitingShown(conversationId: String): Persi
 }
 
 /** These are worth nothing once a long queue is through, and their order doesn't matter. */
-internal val HaydnEvent.isForCall: Boolean
+internal val HaydnEvent.isForConnecting: Boolean
     get() = when (val k = kind) {
         is EventKind.CallOffer, is EventKind.CallAnswer, is EventKind.CallIce, is EventKind.CallEnd -> true
+        is EventKind.FileOffer, is EventKind.FileAnswer -> true
         is EventKind.GroupSync -> k.action == "call" || k.action == "call_join"
         else -> false
     }
@@ -427,7 +429,7 @@ internal suspend fun AndroidHaydnBetaController.enqueueAndTransmitControlEvent(
         ),
     )
     if (now && nextMeta.enrollmentComplete && !isConversationFenced(freshMeta.groupIdHex)) {
-        sendWaiting(freshMeta.groupIdHex, only = seq.takeIf { event.isForCall }, saveNow = saveNow)
+        sendWaiting(freshMeta.groupIdHex, only = seq.takeIf { event.isForConnecting }, saveNow = saveNow)
         val delivery = when (bundle.outboxDrafts[freshMeta.groupIdHex]?.firstOrNull { it.sequence == seq }?.status) {
             "uploaded" -> BetaDeliveryStatus.SENT_TO_RELAY
             "quarantined" -> BetaDeliveryStatus.QUARANTINED_REVOKED
@@ -1005,7 +1007,13 @@ internal suspend fun AndroidHaydnBetaController.pollConversationMessages(meta: C
         val msgCursor = m.optLong("cursor", 0L).takeIf { it > 0L }
         val isHidden = decoded.eventIdHex in liveMeta.hiddenEventIds
 
+        if (kotlin.math.abs(nowMs - decoded.createdAtMs) < 60_000L) {
+            directFiles.tries.heard(convo.id)
+            typing.heard(convo.id, SystemClock.elapsedRealtime())
+        }
         when (val k = decoded.kind) {
+            is EventKind.FileOffer -> onFileOffer(convo.id, k, decoded.createdAtMs)
+            is EventKind.FileAnswer -> directFiles.answered(convo.id, k.transferIdHex, k.sdp)
             is EventKind.Text -> {
                 val quoted = mutableMsgs.quoted(k.replyToHex) ?: bundle.quotedMessage(convo.id, k.replyToHex, hydratedOlderMessages, nowMs)
                 mutableMsgs.add(
@@ -1066,6 +1074,19 @@ internal suspend fun AndroidHaydnBetaController.pollConversationMessages(meta: C
                     newUnnotifiedMsgKeys += "msg|${convo.id}|${decoded.eventIdHex}"
                 }
             }
+            is EventKind.ViewOnce -> {
+                mutableMsgs.add(
+                    BetaMessage(
+                        eventIdHex = decoded.eventIdHex, coppiceMessageIdHex = m.optString("id", ""), coppiceCursor = msgCursor, fromMe = false,
+                        senderName = peerName, createdAtMs = safeTs, timeLabel = formatTime(safeTs), hiddenLocally = isHidden, expiresAtMs = expiresAt,
+                    ).asOnceFrom(k.photo),
+                )
+                receivedUserMessage = true
+                if (!isHidden && foregroundThreadConversationId != convo.id) {
+                    newUnread++
+                    newUnnotifiedMsgKeys += "msg|${convo.id}|${decoded.eventIdHex}"
+                }
+            }
             is EventKind.FileCard -> {
                 mutableMsgs.add(
                     BetaMessage(
@@ -1074,6 +1095,7 @@ internal suspend fun AndroidHaydnBetaController.pollConversationMessages(meta: C
                         coppiceCursor = msgCursor,
                         fromMe = false,
                         senderName = peerName,
+                        text = k.caption,
                         fileName = safeAttachmentName(k.displayName),
                         fileMimeType = k.mimeType,
                         fileSizeLabel = sizeLabel(k.sizeBytes),
@@ -1154,9 +1176,11 @@ internal suspend fun AndroidHaydnBetaController.pollConversationMessages(meta: C
             is EventKind.ReadReceipt -> if (bundle.appState.readReceiptsEnabled) {
                 timed = timed.withReadByPeer(k.upToIdHex, safeTs, mutableMsgs, hydratedOlderMessages[convo.id].orEmpty())
             }
+            is EventKind.Typing -> onTyping(convo.id, decoded.createdAtMs, nowMs, liveMeta.isOnQuilibrium())
             is EventKind.MutedGroups -> quietGroups = k.groups
             is EventKind.Edit -> changes += MessageChange(k.targetIdHex, atMs = decoded.createdAtMs, text = k.body)
             is EventKind.Delete -> changes += MessageChange(k.targetIdHex, atMs = decoded.createdAtMs)
+            is EventKind.Opened -> changes += MessageChange(k.targetIdHex, mine = true, atMs = decoded.createdAtMs, opened = true)
             is EventKind.Profile -> {
                 k.pictureBytes()?.let { newPicture = it }
                 DisplayNamePolicy.clean(k.displayName)?.takeIf { it != peerName }?.let { name ->
@@ -1215,6 +1239,7 @@ internal suspend fun AndroidHaydnBetaController.pollConversationMessages(meta: C
     val hasConfirmedOutgoing = mutableMsgs.any {
         it.fromMe && (it.delivery == BetaDeliveryStatus.SENT_TO_RELAY || it.delivery == BetaDeliveryStatus.DELIVERED_TO_DEVICE)
     }
+    if (receivedUserMessage) typing.end(convo.id)
     val triggerNudge = receivedUserMessage && hasConfirmedOutgoing && !bundle.appState.wordsSaved
     // Audit Neon R12-L02: if owner decrypted any authentic peer message, joiner is confirmed active!
     val finalUpdatedMeta = if (updatedMeta.isOwner && decryptedPeerMessage && !updatedMeta.joinerFinalizedAcked) {

@@ -1,5 +1,6 @@
 package chat.haydn.app
 
+import android.content.Context
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.input.TextFieldState
@@ -13,6 +14,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import chat.haydn.shared.*
+import java.io.File
 import kotlinx.coroutines.launch
 
 /** What the user has to know about their Spaces: one was deleted, or its owner moved it to another server. */
@@ -147,4 +149,10 @@ internal fun SpaceHubList(space: BetaSpace, controller: HaydnBetaController, act
     })
     FilledTonalButton({ if (address != null) change(hubs + address, "Hub added.") }, SheetControl,
         enabled = address != null && address !in hubs && !action.busy) { Text("Add backup hub") }
+}
+
+/** Haydn's own Space. Tests name another one, so that they never go to the real one. */
+internal fun haydnSpaceLink(context: Context): String {
+    val link = if (BuildConfig.DEBUG) runCatching { File(context.filesDir, "haydn-space").readText().trim() }.getOrDefault("") else BuildConfig.HAYDN_SPACE
+    return link.takeIf { SpaceInviteLink.parse(it) != null }.orEmpty()
 }

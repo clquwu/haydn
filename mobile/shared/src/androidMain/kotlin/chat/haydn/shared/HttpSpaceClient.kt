@@ -281,7 +281,8 @@ class HttpSpaceClient(
                 tokensByHub.keys.removeIf { it.startsWith(hubPrefix) }
             }
             if (code !in 200..299) {
-                val work = if (code == 428) runCatching { JSONObject(resp.decodeToString()).getInt("work") }.getOrNull() else null
+                if (code == 429 && manyNewAccounts(resp)) throw NotDoneException(HaydnErrorCopy.MANY_NEW_ACCOUNTS)
+                val work = if (code == 428) workAsked(resp) else null
                 throw SpaceHttpStatusException(code, "Space node HTTP $code", work)
             }
             return resp
@@ -332,14 +333,15 @@ class HttpSpaceClient(
             val proof = proofSigner("POST", originAuthority(hub), "/v1/session", bodyBytes)
             return requestJsonBytes("POST", "$hub/v1/session$query", bodyBytes, token = null, proofHeader = proof)
         }
-        val raw = try {
-            signIn("")
+        fun signInWorking(query: String, rounds: Int): String = try {
+            signIn(query)
         } catch (e: SpaceHttpStatusException) {
-            // New here.
-            val bits = e.work ?: throw e
+            // New here. It can ask again, for more, when many others came meanwhile.
+            val bits = e.work?.takeIf { rounds > 0 } ?: throw e
             val work = runBlocking { AccountWork.compute(accountIdHex, bits) } ?: throw IOException("This hub asks for too much computing")
-            signIn("?work=$work")
+            signInWorking("?work=$work", rounds - 1)
         }
+        val raw = signInWorking("", AccountWork.MOST_ROUNDS)
         val answer = json.parseToJsonElement(raw).jsonObject
         return answer.getValue("token").jsonPrimitive.content to answer.getValue("expires_at_ms").jsonPrimitive.long
     }

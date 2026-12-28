@@ -98,7 +98,7 @@ private fun PersistedBetaBundle.directorySources(): List<Any> = listOf(
 internal fun PersistedBetaBundle.directorySnapshot(): Pair<RecoveryDirectoryPayload, String> {
     val app = appState
     val now = PlatformCrypto.nowEpochMillis()
-    val contacts = app.conversations.filterNot { it.groupOnly }.map { chat ->
+    val contacts = app.conversations.filterNot { it.groupOnly || it.isNotes }.map { chat ->
         val meta = conversationMeta[chat.id]
         RecoveryContactEntry(
             conversationId = chat.id,

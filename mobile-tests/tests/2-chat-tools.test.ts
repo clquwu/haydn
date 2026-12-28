@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { APP, expect, test, type Phone } from './support/phones';
-import { adb, fill, openActions, openChat, openFiles, openTab, pushFile, pushFixture, send, setOffline, tapNewestPhoto,
+import { adb, fill, openActions, openChat, openFiles, openTab, pushFile, pushFixture, send, setOffline, sendNewestPhoto,
   text, tapAction } from './support/haydn';
 
 // Needs the chat between Alice and Bob from 1-chat.test.ts.
@@ -89,7 +89,7 @@ test('messages and a photo get through a very slow network', async ({ phones: { 
   const before = await photos.count();
   await alice.screen.getByLabel('Attach photo or file').tap();
   await text(alice, 'Photo').tap();
-  await tapNewestPhoto(alice);
+  await sendNewestPhoto(alice);
   await expect(photos).toHaveCount(before + 1, { timeout: 120_000 });
   setNetwork(alice, 'full', 'none');
 });

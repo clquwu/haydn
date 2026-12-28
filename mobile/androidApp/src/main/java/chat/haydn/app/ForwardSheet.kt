@@ -31,14 +31,17 @@ import chat.haydn.shared.HaydnEvent
 import kotlinx.coroutines.CancellationException
 
 /** Something another app gave to Haydn. */
-internal class SharedIn(val text: String?, val file: Uri?)
+internal class SharedIn(val text: String?, val files: List<Uri>)
 
 /** Null for anything that Haydn can't send. The text is cut to what fits into one message. */
 internal fun sharedIn(intent: Intent?): SharedIn? {
-    if (intent?.action != Intent.ACTION_SEND) return null
-    val file = IntentCompat.getParcelableExtra(intent, Intent.EXTRA_STREAM, Uri::class.java)?.takeIf { it.scheme == "content" }
+    val files = when (intent?.action) {
+        Intent.ACTION_SEND -> listOfNotNull(IntentCompat.getParcelableExtra(intent, Intent.EXTRA_STREAM, Uri::class.java))
+        Intent.ACTION_SEND_MULTIPLE -> IntentCompat.getParcelableArrayListExtra(intent, Intent.EXTRA_STREAM, Uri::class.java).orEmpty()
+        else -> return null
+    }.filter { it.scheme == "content" }
     val text = intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()?.trim()?.fitting(HaydnEvent.MAX_TEXT_BODY_BYTES / 4)?.ifEmpty { null }
-    return if (file == null && text == null) null else SharedIn(text, file)
+    return if (files.isEmpty() && text == null) null else SharedIn(text, files)
 }
 
 /** At most this many characters, without half an emoji at the end. */
@@ -87,7 +90,7 @@ internal fun ChatPickerSheet(
 }
 
 /** What is left of [message] to send on, or null for a line about the chat itself or a file that is gone. */
-internal fun BetaMessage.canBeForwarded(): Boolean = !isNotice && !hiddenLocally && !isDeleted && when {
+internal fun BetaMessage.canBeForwarded(): Boolean = !isNotice && !hiddenLocally && !isDeleted && !viewOnce && when {
     voiceDurationMs != null -> !voiceObjectIdHex.isNullOrBlank() && !voiceKeyHex.isNullOrBlank() && !voiceSha256Hex.isNullOrBlank()
     fileName != null -> !fileObjectIdHex.isNullOrBlank() && !fileKeyHex.isNullOrBlank() && !fileSha256Hex.isNullOrBlank()
     else -> !text.isNullOrBlank()
@@ -112,7 +115,7 @@ internal suspend fun HaydnBetaController.forward(from: BetaConversation, message
             // Whoever sends the bytes may clear them.
             val sent = when {
                 voice != null -> sendVoiceNote(chat, bytes!!.copyOf(), voice, emptyList(), message.voiceCaption)
-                file != null -> sendFile(chat, file, message.fileMimeType ?: "application/octet-stream", bytes!!.copyOf())
+                file != null -> sendFile(chat, file, message.fileMimeType ?: "application/octet-stream", bytes!!.copyOf(), message.text.orEmpty())
                 else -> sendText(chat, message.text.orEmpty())
             }
             sent.exceptionOrNull()?.let { if (it is CancellationException) throw it }

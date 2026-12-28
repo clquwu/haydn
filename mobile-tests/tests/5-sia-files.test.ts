@@ -1,7 +1,7 @@
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { join } from 'node:path';
 import { APP as app, expect, test, type Phone } from './support/phones';
-import { adb, openChat, pushFixture, send, servers, settingsRow, tapNewestPhoto, text } from './support/haydn';
+import { adb, openChat, pushFixture, send, servers, settingsRow, sendNewestPhoto, text } from './support/haydn';
 
 // Files straight from the Sia nodes, with a small Sia on this computer. Needs the chat between Alice and Bob from
 // 1-chat.test.ts. The real Sia is never used.
@@ -33,7 +33,7 @@ async function sendWhileBobIsAway(alice: Phone, bob: Phone) {
   await alice.screen.keyboard.hide();
   await alice.screen.getByLabel('Attach photo or file').tap();
   await text(alice, 'Photo').tap();
-  await tapNewestPhoto(alice);
+  await sendNewestPhoto(alice);
   await expect.poll(files, { timeout: 30_000 }).toBeGreaterThan(before);
   // Files wait 15 minutes for others, and once a minute the server looks for some.
   both('UPDATE files SET expires_at_ms = expires_at_ms - 1600000 WHERE sia < 3');

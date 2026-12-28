@@ -68,6 +68,8 @@ class ChannelFiles(
     val receiveGif: (suspend (Uri) -> Unit)? = null,
     /** Above the text field, while something is recorded or on its way. */
     val footer: @Composable () -> Unit = {},
+    /** Some of that goes with the next message. */
+    val waiting: Boolean = false,
 )
 
 /** The voice note that plays, if any. */

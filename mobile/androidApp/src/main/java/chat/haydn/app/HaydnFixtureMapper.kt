@@ -1,5 +1,6 @@
 package chat.haydn.app
 
+import chat.haydn.shared.isNotes
 import chat.haydn.shared.BetaConversation
 import chat.haydn.shared.BetaDeliveryStatus
 import chat.haydn.shared.BetaMessage
@@ -128,6 +129,7 @@ object HaydnFixtureMapper {
             isReadOnlyArchive = active?.isReadOnlyArchive == true,
             archiveNote = active?.archiveDividerNote?.takeIf { it == HaydnErrorCopy.CONTACT_DELETED || it == HaydnErrorCopy.GROUP_OWNER_LOST },
             isEnrolling = active?.isLocalCoppiceBacked == false,
+            isNotes = active?.isNotes == true,
             hasPreEnrollmentPlaintextIntro = thread.hasPreEnrollmentPlaintextIntro,
         )
     }
@@ -148,8 +150,8 @@ object HaydnFixtureMapper {
         val lastVoiceDur = last?.voiceDurationMs
         val preview = when {
             isReadOnlyArchive -> archiveDividerNote ?: "Archived · Read only"
-            last == null -> "Say hello"
-            last.isDeleted -> last.summary().orEmpty()
+            last == null -> if (isNotes) "Write something to keep" else "Say hello"
+            last.isDeleted || last.viewOnce -> last.summary().orEmpty()
             lastVoiceDur != null -> "Voice note (${voiceSeconds(lastVoiceDur)}s)"
             last.fileName != null -> last.imageLabel() ?: "File: ${last.fileName}"
             else -> last.text.orEmpty()
@@ -163,7 +165,7 @@ object HaydnFixtureMapper {
             account = peerAccountIdHex.takeUnless { isGroup },
             trust = toTrustState(),
             previewText = preview,
-            previewSender = if (isReadOnlyArchive || last?.isNotice == true) null else if (last?.fromMe == true) "You" else if (isGroup) last?.senderName else null,
+            previewSender = if (isReadOnlyArchive || last?.isNotice == true || isNotes) null else if (last?.fromMe == true) "You" else if (isGroup) last?.senderName else null,
             timeLabel = last?.let { clockTimeOf(it.createdAtMs) }.orEmpty(),
             unreadCount = unreadCount,
             tailState = last?.takeUnless { isReadOnlyArchive || it.isNotice }?.toDeliveryState(this),
@@ -209,7 +211,7 @@ object HaydnFixtureMapper {
             val isFirst = prev == null || prev.isNotice || !prev.isBySameAs(msg) || days[idx - 1] != days[idx]
             val isLast = next == null || next.isNotice || !next.isBySameAs(msg) || days[idx + 1] != days[idx]
 
-            val renderedText = if (msg.isDeleted) msg.summary() else buildString {
+            val renderedText = if (msg.isDeleted || msg.viewOnce) msg.summary() else buildString {
                 if (msg.voiceDurationMs == null && !msg.text.isNullOrBlank()) {
                     // Keep the pre-enrollment disclosure alongside the original hello.
                     if (msg.isPreEnrollmentPlaintextIntro) {
@@ -240,6 +242,7 @@ object HaydnFixtureMapper {
                 voiceCaption = msg.voiceCaption?.takeIf { it.isNotBlank() },
                 edited = msg.editedAtMs != null,
                 deleted = msg.isDeleted,
+                viewOnce = msg.viewOnce && !msg.isDeleted,
                 senderAccount = if (msg.fromMe) null else msg.senderAccount ?: chat?.peerAccountIdHex?.takeUnless { chat.isGroup },
             )
         }

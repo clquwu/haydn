@@ -525,9 +525,14 @@ private fun AndroidHaydnBetaController.reportSync(sync: SyncRound) {
     val syncLabel = if (uniqueIssues.isEmpty()) {
         syncedLabel()
     } else {
-        "Sync incomplete · ${uniqueIssues.first()}"
+        "Sync incomplete · ${uniqueIssues.first().let { if (it == HaydnErrorCopy.MANY_NEW_ACCOUNTS) "confirming your account" else it }}"
     }
-    val syncErr = if (uniqueIssues.isEmpty()) null else "Sync issues: ${uniqueIssues.joinToString(", ")}"
+    val syncErr = when {
+        uniqueIssues.isEmpty() -> null
+        // This one is also shown where people make invites, because those don't work before.
+        HaydnErrorCopy.MANY_NEW_ACCOUNTS in uniqueIssues -> HaydnErrorCopy.MANY_NEW_ACCOUNTS
+        else -> "Sync issues: ${uniqueIssues.joinToString(", ")}"
+    }
     if (syncErr != bundle.appState.lastError) {
         commitBundle(bundle.copy(appState = bundle.appState.copy(lastSyncLabel = syncLabel, lastError = syncErr)))
     } else {
@@ -547,7 +552,11 @@ private suspend fun AndroidHaydnBetaController.publishStatement(
     if (!pendingPub.isNullOrBlank()) {
         val expectedMeta = verifyStatementJsonAndMeta(app.meAccountIdHex, pendingPub, previousJson = null)
         val requireAll = relay.operatorUrls.size >= 2
-        val pubOutcome = runCatching {
+        if (PlatformCrypto.nowEpochMillis() < newAccountAgainAtMs) {
+            syncIssues += HaydnErrorCopy.MANY_NEW_ACCOUNTS
+            return
+        }
+        val published = runCatching {
             // Audit Codex R11-L03: check current remote head FIRST so a superseded revision reconciles
             // cleanly instead of repeatedly posting a stale revision into 409 Conflict!
             when (
@@ -602,9 +611,13 @@ private suspend fun AndroidHaydnBetaController.publishStatement(
                 }
                 else -> false
             }
-        }.getOrDefault(false)
-        if (pubOutcome) {
+        }
+        if (published.getOrDefault(false)) {
             commitBundle(bundle.copy(pendingStatementPublicationJson = null))
+        } else if (published.exceptionOrNull() is NewAccountsLaterException) {
+            // The wait is longer than this, but the phone can be in another network by then.
+            newAccountAgainAtMs = PlatformCrypto.nowEpochMillis() + 5 * 60_000L
+            syncIssues += HaydnErrorCopy.MANY_NEW_ACCOUNTS
         } else {
             syncIssues += "confirming your account"
         }

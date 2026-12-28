@@ -43,6 +43,8 @@ pub struct Synced {
     pub alerts: BTreeSet<String>,
     /// Chats that no node could be read for.
     pub unread: BTreeSet<String>,
+    /// For each letterbox that goes one way, how many of its nodes were read. A single one could hide what lies there.
+    pub read_from: BTreeMap<String, usize>,
     /// Chats with something for [`Delivery::send`].
     pub to_send: BTreeSet<String>,
     /// Chats with messages that the other phone didn't confirm yet.
@@ -187,19 +189,22 @@ impl Delivery {
                 (index, current, found)
             });
         }
-        let (mut read, mut failed) = (BTreeSet::new(), BTreeSet::new());
+        let (mut read, mut failed) = (BTreeMap::<usize, usize>::new(), BTreeSet::new());
         while let Some(done) = running.join_next().await {
             let (index, current, found) = done.map_err(|_| Error::Other("reading was cut off"))?;
             // Something that one chat's store refuses must not hold up the others.
             match found {
-                Ok(found) if found.answered && current => _ = read.insert(index),
+                Ok(found) if found.answered && current => *read.entry(index).or_default() += 1,
                 Ok(_) => (),
                 Err(_) => _ = failed.insert(index),
             }
         }
         for (index, work) in work.iter().enumerate() {
-            if !read.contains(&index) || failed.contains(&index) {
+            let nodes = read.get(&index).copied().unwrap_or(0);
+            if nodes == 0 || failed.contains(&index) {
                 synced.unread.insert(work.chat.group.clone());
+            } else if work.chat.one_way {
+                synced.read_from.insert(work.chat.group.clone(), nodes);
             }
         }
         Ok(())

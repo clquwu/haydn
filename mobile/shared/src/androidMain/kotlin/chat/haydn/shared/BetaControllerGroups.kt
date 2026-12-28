@@ -447,12 +447,20 @@ internal suspend fun AndroidHaydnBetaController.handleIncomingGroupSync(
                     )
                     show(msg)
                 }
+                is EventKind.ViewOnce -> {
+                    val messageId = newId() ?: return
+                    show(
+                        BetaMessage(eventIdHex = messageId, fromMe = false, senderName = senderLabel, createdAtMs = safeTs, timeLabel = formatTime(safeTs), expiresAtMs = expiresAt)
+                            .asOnceFrom(k.photo),
+                    )
+                }
                 is EventKind.FileCard -> {
                     val messageId = newId() ?: return
                     val msg = BetaMessage(
                         eventIdHex = messageId,
                         fromMe = false,
                         senderName = senderLabel,
+                        text = k.caption,
                         fileName = safeAttachmentName(k.displayName),
                         fileMimeType = k.mimeType,
                         fileSizeLabel = sizeLabel(k.sizeBytes),

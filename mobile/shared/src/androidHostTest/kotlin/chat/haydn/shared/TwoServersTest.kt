@@ -271,7 +271,7 @@ class NewerAppTest {
 
     @Test
     fun aKindThatCameLaterIsNamedOnlyWhenItMatters() {
-        val quiet = read("""{"version":1,$head,"kind":{"type":"typing"}}""")
+        val quiet = read("""{"version":1,$head,"kind":{"type":"mood"}}""")
         assertEquals(EventKind.Unknown to false, quiet.kind to quiet.important)
         val poll = read("""{"version":1,$head,"important":true,"kind":{"type":"poll","question":"Pizza?"}}""")
         assertEquals(EventKind.Unknown to true, poll.kind to poll.important)

@@ -25,7 +25,7 @@ import kotlinx.coroutines.launch
 
 /** Another text for one of the user's own messages. [message] is null once it is gone. */
 @Composable
-internal fun EditMessageSheet(message: BetaMessage?, onDismiss: () -> Unit, save: suspend (String) -> Result<Unit>) {
+internal fun EditMessageSheet(message: BetaMessage?, onlyMine: Boolean, onDismiss: () -> Unit, save: suspend (String) -> Result<Unit>) {
     if (message == null) {
         LaunchedEffect(Unit) { onDismiss() }
         return
@@ -55,16 +55,16 @@ internal fun EditMessageSheet(message: BetaMessage?, onDismiss: () -> Unit, save
         SheetTextField(
             field, "Message", enabled = !busy, isError = note != null, supportingText = note?.let { { Text(it) } },
         )
-        SheetHint("Everyone in this chat sees that you edited it. Somebody may have read the first version.")
+        if (!onlyMine) SheetHint("Everyone in this chat sees that you edited it. Somebody may have read the first version.")
     }
 }
 
 @Composable
-internal fun DeleteMessageDialog(onDismiss: () -> Unit, onDelete: () -> Unit) {
+internal fun DeleteMessageDialog(onlyMine: Boolean, onDismiss: () -> Unit, onDelete: () -> Unit) {
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Delete for everyone?") },
-        text = { Text("The message is deleted from every phone in this chat once it is online. Everyone sees that a message was deleted, and somebody may have read it already.") },
+        title = { Text(if (onlyMine) "Delete this note?" else "Delete for everyone?") },
+        text = { Text(if (onlyMine) "It can’t be brought back." else "The message is deleted from every phone in this chat once it is online. Everyone sees that a message was deleted, and somebody may have read it already.") },
         confirmButton = {
             TextButton(
                 onDelete, Modifier.heightIn(min = 48.dp),

@@ -95,6 +95,7 @@ class AndroidHaydnBetaController(
     internal val p0Engine = AndroidCoppiceEngine(appContext)
     internal val callSm = CallStateMachine()
     internal val groupCall = GroupCallPeers()
+    internal val directFiles = DirectFiles(appContext)
     internal val webRtcEngine: AndroidWebRtcEngine by lazy {
         AndroidWebRtcEngine(
             appContext = appContext,
@@ -328,6 +329,8 @@ class AndroidHaydnBetaController(
     internal var cachedAccount: CoppiceAccount? = null
     internal val cachedKeyStores = mutableMapOf<String, CoppiceKeyStore>()
     internal var lastFullHousekeepingAtMs: Long = 0L
+    /** A server made this network wait with new accounts. */
+    internal var newAccountAgainAtMs: Long = 0L
     internal val changeMemory = ChangeMemory()
     internal val holdTimes = HoldTimes()
     internal val quilibrium = QuilibriumDelivery(File(appContext.noBackupFilesDir, "haydn-quilibrium"), { bundle.appState.socks5ProxyAddress }) {
@@ -1007,6 +1010,8 @@ class AndroidHaydnBetaController(
         clearCachedKeyStores()
         verifiedStatementCache.clear()
         lastFullHousekeepingAtMs = 0L
+        newAccountAgainAtMs = 0L
+        typing.clear()
         closeCachedAccount()
 
         try {
@@ -1148,6 +1153,7 @@ class AndroidHaydnBetaController(
         revokeOtherDevicesOnRestore: Boolean,
         forceResetCorruptedStorage: Boolean,
         publicUsername: String?,
+        spaceToJoin: String?,
     ): Result<Unit> = controllerScope.async {
         // Not in the screen's scope: closing it after the account is saved would drop the request without a word.
         completeOnboardingInternal(
@@ -1160,6 +1166,8 @@ class AndroidHaydnBetaController(
             revokeOtherDevicesOnRestore = revokeOtherDevicesOnRestore,
             forceResetCorruptedStorage = forceResetCorruptedStorage,
             publicUsername = publicUsername,
+            // Restored accounts come back into the Spaces that they were in.
+            spaceToJoin = spaceToJoin.takeIf { restoreWords == null },
         )
     }.await()
 
@@ -1400,6 +1408,8 @@ class AndroidHaydnBetaController(
         askBeforeFiles: Boolean?,
         messagesOverQuilibrium: Boolean?,
         hideFromSia: Boolean?,
+        typingIndicatorEnabled: Boolean?,
+        messagesInAlerts: Boolean?,
     ) {
         val mustDropDirectVoice = serializedTx {
             val cur = bundle.appState
@@ -1423,6 +1433,8 @@ class AndroidHaydnBetaController(
                         askBeforeFiles = askBeforeFiles ?: cur.askBeforeFiles,
                         messagesOverQuilibrium = messagesOverQuilibrium ?: cur.messagesOverQuilibrium,
                         hideFromSia = hideFromSia ?: cur.hideFromSia,
+                        typingIndicatorEnabled = typingIndicatorEnabled ?: cur.typingIndicatorEnabled,
+                        messagesInAlerts = messagesInAlerts ?: cur.messagesInAlerts,
                     ),
                 ).let { if (readReceiptsEnabled == false) it.withoutReadReceipts() else it },
             )
@@ -2323,6 +2335,8 @@ class AndroidHaydnBetaController(
         }
     }
 
+    override suspend fun openNotes(): Result<Unit> = openNotesNow()
+
     override suspend fun createSmallGroup(
         title: String,
         memberConversationIds: List<String>,
@@ -2343,6 +2357,7 @@ class AndroidHaydnBetaController(
     ): Result<Unit> {
         val clean = body.trim()
         if (clean.isEmpty()) return Result.success(Unit)
+        if (conversationId == NOTES_CHAT) return addNoteLocked(clean, replyToEventIdHex)
         val now = PlatformCrypto.nowEpochMillis()
         val expiresAt = disappearingDeadline(conversationId, now)
         val event = HaydnEvent(
@@ -2406,6 +2421,10 @@ class AndroidHaydnBetaController(
         emoji: String?,
     ): Result<Unit> = urgentTx {
         runCatching {
+            if (conversationId == NOTES_CHAT) {
+                commitBundle(bundle.withReaction(conversationId, targetEventIdHex, bundle.appState.meAccountIdHex, emoji, hydratedOlderMessages))
+                return@runCatching
+            }
             val event = HaydnEvent(
                 eventIdHex = PlatformCrypto.randomBytes(16).toHexLower(),
                 createdAtMs = PlatformCrypto.nowEpochMillis(),
@@ -2464,6 +2483,12 @@ class AndroidHaydnBetaController(
                 requireGroupForFile(conversationId)
                 require(audioBytes.size <= 7 * 1024 * 1024) { HaydnErrorCopy.LONG_RECORDING }
                 val safeDurationMs = durationMs.coerceAtLeast(500)
+                if (conversationId == NOTES_CHAT) {
+                    addNoteFile(account, audioBytes) { file ->
+                        copy(voiceDurationMs = safeDurationMs, voiceObjectIdHex = file.objectId, voiceKeyHex = file.keyHex, voiceSha256Hex = file.ciphertextSha256Hex, voiceCaption = caption)
+                    }
+                    return@runCatching
+                }
                 val safeWaveform = waveform.ifEmpty { listOf(20, 45, 70, 50, 35) }.take(256)
                 val nowPre = PlatformCrypto.nowEpochMillis()
                 val eventId = PlatformCrypto.randomBytes(16).toHexLower()
@@ -2493,7 +2518,7 @@ class AndroidHaydnBetaController(
                 if (!isSmallGroup) {
                     urgentTx {
                         prepareOutboxAdmission(conversationId, candidateDraftB64Len = protoEncodedB64Len)
-                        ensureConversationAuthorizedForSend(conversationId)
+                        ensureAuthorizedForCall(conversationId)
                     }
                 }
 
@@ -2512,7 +2537,8 @@ class AndroidHaydnBetaController(
                 val shaHex = PlatformCrypto.sha256(ciphertext).toHexLower()
 
                 // Not inside serializedTx: a large upload would hold up every message and call.
-                val stored = relayClient().putEncryptedBlob(
+                val direct = sendDirectly(conversationId, objectId, ciphertext, shaHex)
+                val stored = if (direct) StoredFile(emptyList()) else relayClient().putEncryptedBlob(
                     objectIdHex = objectId,
                     ciphertext = ciphertext,
                     proofForOp = proofSigner("PUT", "/v1/blobs/$objectId", ciphertext),
@@ -2520,7 +2546,7 @@ class AndroidHaydnBetaController(
                     recipients = bundle.mediaRecipients(conversationId),
                 )
                 // The sender's own chat shows it without downloading it again.
-                stateStore.mediaCache.put("file:$objectId", ciphertext, cacheTurn)
+                if (!direct) stateStore.mediaCache.put("file:$objectId", ciphertext, cacheTurn)
                 // Audit Neon R8-M04 / R8-M13 / Codex R9-M14: apply explicit shareable media-mirror eligibility policy!
                 val wireMirrors = stored.servers.filter { isShareableMediaMirrorUrl(it, allowDebugLoopback = isDebuggableBuild()) }
 
@@ -2607,7 +2633,11 @@ class AndroidHaydnBetaController(
         displayName: String,
         mimeType: String,
         rawBytes: ByteArray,
+        caption: String,
+        viewOnce: Boolean,
     ): Result<Unit> = withContext(Dispatchers.Default) {
+        val words = caption.trim().ifEmpty { null }
+        require(!viewOnce || (SpaceChat.of(conversationId) == null && conversationId != NOTES_CHAT)) { "Not in this chat." }
         SpaceChat.of(conversationId)?.let { return@withContext sendSpaceFile(it, displayName, mimeType, rawBytes) }
         // Audit R4-M15 / Neon L-04 / R5-M12: zeroize plaintext attachment bytes on ALL exit paths,
         // sanitize filename BEFORE upload, and validate declared image MIME + magic bytes together!
@@ -2623,6 +2653,17 @@ class AndroidHaydnBetaController(
                 require(rawBytes.size <= MAX_FILE_BYTES) { HaydnErrorCopy.LARGE_FILE }
                 val (safeName, safeMime, sanitizedBytes) = fileToSend(displayName, mimeType, rawBytes)
                 val sanitizedSize = sanitizedBytes.size.toLong()
+                if (conversationId == NOTES_CHAT) {
+                    require(sanitizedSize > 0L) { HaydnErrorCopy.EMPTY_FILE }
+                    addNoteFile(account, sanitizedBytes) { file ->
+                        copy(
+                            text = words, fileName = safeName, fileMimeType = safeMime, fileSizeLabel = sizeLabel(sanitizedSize),
+                            isSmallPhoto = safeMime.startsWith("image/"),
+                            fileObjectIdHex = file.objectId, fileKeyHex = file.keyHex, fileSha256Hex = file.ciphertextSha256Hex,
+                        )
+                    }
+                    return@runCatching
+                }
                 val eventId = PlatformCrypto.randomBytes(16).toHexLower()
                 try {
                     require(sanitizedSize > 0L) { HaydnErrorCopy.EMPTY_FILE }
@@ -2647,13 +2688,14 @@ class AndroidHaydnBetaController(
                                 expiresAtMs = nowPre + 7L * 24 * 60 * 60 * 1000,
                                 mirrors = worstCaseMirrors,
                             ),
+                            caption = words,
                         ),
                     )
                     val protoEncodedB64Len = Base64.encodeToString(protoEvent.encode(), Base64.NO_WRAP).length + 256
                     if (conversationId !in bundle.smallGroups) {
                         urgentTx {
                             prepareOutboxAdmission(conversationId, candidateDraftB64Len = protoEncodedB64Len)
-                            ensureConversationAuthorizedForSend(conversationId)
+                            ensureAuthorizedForCall(conversationId)
                         }
                     }
                 } catch (t: Throwable) {
@@ -2664,7 +2706,7 @@ class AndroidHaydnBetaController(
                 val mediaKey = PlatformCrypto.randomBytes(32)
                 val mediaKeyHex = mediaKey.toHexLower()
                 // Without a preview the others just load the whole photo.
-                val preview = if (safeMime.startsWith("image/") && !isGifFile(safeName, safeMime)) {
+                val preview = if (!viewOnce && safeMime.startsWith("image/") && !isGifFile(safeName, safeMime)) {
                     runCatching { sealPreview(conversationId, mediaKey, sanitizedBytes) }.getOrNull()
                 } else null
                 val objectId = preview?.photoIdHex ?: PlatformCrypto.randomBytes(32).toHexLower()
@@ -2682,7 +2724,9 @@ class AndroidHaydnBetaController(
 
                 // Not inside serializedTx: a large upload would hold up every message and call.
                 val recipients = bundle.mediaRecipients(conversationId)
-                val (stored, previewStored) = coroutineScope {
+                // The other phone then has the whole photo, and needs no preview.
+                val direct = sendDirectly(conversationId, objectId, ciphertext, shaHex)
+                val (stored, previewStored) = if (direct) StoredFile(emptyList()) to false else coroutineScope {
                     val previewStored = async {
                         preview != null && runCatching {
                             relayClient().putEncryptedBlob(
@@ -2705,7 +2749,8 @@ class AndroidHaydnBetaController(
                 }
                 val noPreview = !previewStored && safeMime.startsWith("image/") && !isGifFile(safeName, safeMime)
                 // The sender's own chat shows it without downloading it again.
-                stateStore.mediaCache.put("file:$objectId", ciphertext, cacheTurn)
+                if (viewOnce) stateStore.directFiles.forget("file:$objectId")
+                else if (!direct) stateStore.mediaCache.put("file:$objectId", ciphertext, cacheTurn)
                 // Audit Neon R8-M04 / R8-M13 / Codex R9-M14: apply explicit shareable media-mirror eligibility policy!
                 val wireMirrors = stored.servers.filter { isShareableMediaMirrorUrl(it, allowDebugLoopback = isDebuggableBuild()) }
 
@@ -2731,7 +2776,9 @@ class AndroidHaydnBetaController(
                                 mirrors = wireMirrors,
                             ),
                             noPreview = noPreview,
-                        ),
+                            caption = words,
+                        ).let { if (viewOnce) EventKind.ViewOnce(it) else it },
+                        important = viewOnce,
                     )
                     if (conversationId in bundle.smallGroups) {
                         sendGroupInnerEvent(
@@ -2744,6 +2791,7 @@ class AndroidHaydnBetaController(
                                     eventIdHex = eventId,
                                     fromMe = true,
                                     senderName = null,
+                                    text = words,
                                     fileName = safeName,
                                     fileMimeType = safeMime,
                                     fileSizeLabel = sizeLabel,
@@ -2756,7 +2804,7 @@ class AndroidHaydnBetaController(
                                     timeLabel = formatTime(now),
                                     expiresAtMs = expiresAt,
                                     delivery = delivery,
-                                )
+                                ).let { if (viewOnce) it.asSentOnce() else it }
                             },
                         ).getOrThrow()
                     } else {
@@ -2770,6 +2818,7 @@ class AndroidHaydnBetaController(
                                     outboxSequence = seq,
                                     fromMe = true,
                                     senderName = null,
+                                    text = words,
                                     fileName = safeName,
                                     fileMimeType = safeMime,
                                     fileSizeLabel = sizeLabel,
@@ -2782,7 +2831,7 @@ class AndroidHaydnBetaController(
                                     timeLabel = formatTime(now),
                                     expiresAtMs = expiresAt,
                                     delivery = delivery,
-                                )
+                                ).let { if (viewOnce) it.asSentOnce() else it }
                             },
                         ).getOrThrow()
                     }
@@ -2793,7 +2842,7 @@ class AndroidHaydnBetaController(
         }
     }
 
-    private fun mediaAad(conversationId: String, objectIdHex: String) = "haydn.media.v1|$conversationId|$objectIdHex".toByteArray(Charsets.UTF_8)
+    internal fun mediaAad(conversationId: String, objectIdHex: String) = "haydn.media.v1|$conversationId|$objectIdHex".toByteArray(Charsets.UTF_8)
 
     private class SealedPreview(val idHex: String, val sealed: ByteArray, val photoIdHex: String)
 
@@ -2810,6 +2859,8 @@ class AndroidHaydnBetaController(
         }
         return SealedPreview(address.idHex, sealed, PreviewAddress.photoIdHex(photoKey, sealed))
     }
+
+    override suspend fun openOnce(conversationId: String, eventIdHex: String): Result<ByteArray> = withContext(Dispatchers.Default) { openPhotoOnce(conversationId, eventIdHex) }
 
     override suspend fun loadPhoto(
         groupIdHex: String,
@@ -2833,7 +2884,7 @@ class AndroidHaydnBetaController(
             val name = "file:${address.idHex}"
             val kept = withContext(Dispatchers.IO) { cache.get(name) }
             // Nothing to save when the whole photo is here already.
-            if (kept == null && withContext(Dispatchers.IO) { cache.has("file:$photoIdHex") }) return null
+            if (kept == null && withContext(Dispatchers.IO) { cache.has("file:$photoIdHex") || stateStore.directFiles.has("file:$photoIdHex") }) return null
             val sealed = kept ?: (relayClient().getEncryptedBlobChecked(address.idHex, servers, null) as? MediaDownloadResult.Ok)?.bytes ?: return null
             if (PreviewAddress.photoIdHex(photoKey, sealed) != photoIdHex) return null
             val padded = PlatformCrypto.aes256GcmDecrypt(address.key, sealed, mediaAad(groupIdHex, address.idHex))
@@ -2896,7 +2947,7 @@ class AndroidHaydnBetaController(
                 "Missing or invalid media SHA-256 commitment. Refusing unauthenticated blob."
             }
             val cacheTurn = stateStore.mediaCache.turn
-            val cached = withContext(Dispatchers.IO) { stateStore.mediaCache.get("file:$objectIdHex") }
+            val cached = withContext(Dispatchers.IO) { stateStore.keptFile(objectIdHex) }
                 ?.takeIf { PlatformCrypto.sha256(it).toHexLower() == expectedShaLower }
             val ciphertext = cached ?: fromSia(objectIdHex, expectedShaLower, mirrorOperators, allowed = { bundle.appState.readsFromSia }) ?: when (
                 val res = relayClient().getEncryptedBlobChecked(
@@ -3101,6 +3152,16 @@ class AndroidHaydnBetaController(
         val found = findAddressServer(relayClient().knownCallServers(), public ?: serverList?.addressServers.orEmpty().map { it.address }, app.meAccountIdHex)
         if (testBuild) android.util.Log.i("HaydnCalls", "finds its address: ${if (found == null) "nowhere" else if (public?.contains(found) == true) "public" else "own"}")
         return listOfNotNull(found)
+    }
+
+    /** The same for a file, which never goes through a server for calls. Null if this network lets no phone connect directly. */
+    internal suspend fun addressServersForFiles(withoutServers: Boolean): List<String>? {
+        // Two emulators only reach each other at an address that the test's own server tells them.
+        if (testBuild) testLines("address-servers")?.let { return it }
+        if (withoutServers) return addressServersFor(emptyList())
+        val turnServers = runCatching { relayClient().fetchAllTurnCredentials(state.value.meAccountIdHex, proofSigner("GET", "/v1/turn/credentials")) }
+            .onFailure { if (it is CancellationException) throw it }.getOrDefault(emptyList())
+        return if (turnServers.needTcp()) null else addressServersFor(turnServers)
     }
 
     override suspend fun answerIncomingCall(callIdHex: String, withVideo: Boolean): Result<ActiveCallState> =
@@ -3332,6 +3393,8 @@ class AndroidHaydnBetaController(
         }
     }
 
+    internal val typing = Typing()
+
     /** Messages there don't alert while the phone is locked. Read together with [wakeChannels]. */
     @Volatile
     var quietWakeChannels: Set<String> = emptySet()
@@ -3497,6 +3560,7 @@ class AndroidHaydnBetaController(
             fun addHits(messages: List<BetaMessage>) {
                 for (m in messages) {
                     if (m.hiddenLocally || m.isExpired(nowMs)) continue
+                    if (m.viewOnce) continue
                     val text = m.text ?: m.voiceCaption ?: m.fileName ?: continue
                     if (text.lowercase().contains(needle) && seenKeys.add(chat.id to m.eventIdHex)) {
                         hits += LocalSearchHit(
@@ -3706,6 +3770,12 @@ class AndroidHaydnBetaController(
                     hiddenLocally = isHidden,
                     expiresAtMs = expiresAt,
                 )
+                // Whether it was opened isn't known here, so it counts as that.
+                is EventKind.ViewOnce -> out += BetaMessage(
+                    eventIdHex = decoded.eventIdHex, coppiceMessageIdHex = coppiceId, coppiceCursor = msgCursor, fromMe = fromMe, senderName = senderLabel,
+                    createdAtMs = safeTs, timeLabel = formatTime(safeTs), delivery = if (fromMe) BetaDeliveryStatus.SENT_TO_RELAY else null,
+                    hiddenLocally = isHidden, expiresAtMs = expiresAt, isDeleted = true, viewOnce = true,
+                )
                 is EventKind.FileCard -> out += BetaMessage(
                     eventIdHex = decoded.eventIdHex,
                     coppiceMessageIdHex = coppiceId,
@@ -3713,6 +3783,7 @@ class AndroidHaydnBetaController(
                     fromMe = fromMe,
                     senderName = senderLabel,
                     reactions = indexedReactions,
+                    text = k.caption,
                     fileName = safeAttachmentName(k.displayName),
                     fileMimeType = k.mimeType,
                     fileSizeLabel = sizeLabel(k.sizeBytes),
@@ -3809,6 +3880,7 @@ class AndroidHaydnBetaController(
         runCatching { connectGroupMembers() }
         keepSpaceHubsInStep()
         reopenRestoredSpaces()
+        joinWaitingSpace()
         sendAllWaitingPosts()
     }
 

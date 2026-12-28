@@ -31,6 +31,14 @@ internal class Drafts : ViewModel() {
     private val texts = HashMap<Place, TextFieldState>()
     private val sending = mutableStateListOf<TextFieldState>()
 
+    private val photos = HashMap<Place, ChosenPhotos>()
+
+    /** Chosen for the next message in this chat or channel. */
+    fun photosIn(account: String, chat: String) = photos.getOrPut(Place(account, null, chat)) { ChosenPhotos() }
+
+    /** A photo that was opened once, for as long as it is on the screen. Turning the phone doesn't take it away. */
+    var openedOnce by mutableStateOf<OpenedOnce?>(null)
+
     private var reply by mutableStateOf<Pair<Place, String>?>(null)
 
     /** The message that the next one in this chat answers. */
@@ -62,11 +70,14 @@ internal class Drafts : ViewModel() {
         val chats = state.conversations.map { Place(account, null, it.id) }
         val channels = state.spaces.flatMap { space -> space.manifest.channels.map { Place(account, space.id, it.channelId) } }
         texts.keys.retainAll((chats + channels).toSet())
+        photos.keys.retainAll { it.account == account && (it in chats || SpaceChat.of(it.chat) != null) }
     }
 
     /** One that is being sent stays until that worked. */
     fun clear() {
         texts.values.retainAll { it in sending }
+        photos.clear()
+        openedOnce = null
         reply = null
     }
 

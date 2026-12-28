@@ -1,5 +1,5 @@
 import { APP, expect, test } from './support/phones';
-import { adb, arrivesBelow, openActions, openChannel, openChat, openTab, pushFixture, send, text } from './support/haydn';
+import { adb, arrivesBelow, openActions, openChannel, openChat, openTab, pushFixture, send, text, sendNewestPhoto } from './support/haydn';
 
 // Run by hand: 1-chat and 4-groups-spaces with an older version, then install this one over it without clearing anything, then this.
 const tag = Date.now().toString(36).slice(-4);
@@ -21,7 +21,7 @@ test('chats, groups and Spaces of an older version go on', async ({ phones: { al
   await bob.screen.keyboard.hide();
   await bob.screen.getByLabel('Attach photo or file').tap();
   await text(bob, 'Photo').tap();
-  await text(bob, /^(Photo|GIF|Animated).* taken on/i).first().tap();
+  await sendNewestPhoto(bob);
   await arrivesBelow(alice, alice.screen.getByLabel('Photo', { exact: true }), `New version ${tag}`, 60_000);
 
   await alice.screen.keyboard.hide();

@@ -52,6 +52,33 @@ class MessageChangesTest {
     }
 
     @Test
+    fun nothingIsLeftOfAPhotoThatWasViewedOnce() {
+        val photo = EventKind.FileCard(
+            displayName = "p.jpg", mimeType = "image/jpeg", sizeBytes = 9, caption = "Only for you",
+            objectRef = EncryptedMediaRef(transport = "sia", objectId = "0b", keyHex = "0c", ciphertextSha256Hex = "0d", expiresAtMs = 9),
+        )
+        val waiting = message("a", text = null).asOnceFrom(photo)
+        assertEquals("View-once photo", waiting.summary())
+        assertEquals(null, waiting.toArchive("c", emptySet()))
+        val opened = MessageChange("a", atMs = 2_000, opened = true)
+        val after = bundle(chat("c", waiting)).change(opened)
+        val gone = after.messages().single()
+        assertEquals("Photo opened", gone.summary())
+        assertEquals(listOf(null, null, null, null), listOf(gone.text, gone.fileObjectIdHex, gone.fileKeyHex, gone.fileSha256Hex))
+        assertEquals(listOf(RowsToDelete("a", mine = false, sentAtMs = 1_000)), after.rowsToDelete["c"])
+        // It can't be used to delete any other message.
+        assertEquals("Text of b", bundle(chat("c", message("b"))).change(opened.copy(target = "b")).messages().single().text)
+    }
+
+    @Test
+    fun aSenderKeepsNothingOfAPhotoToViewOnce() {
+        val sent = message("a", mine = true, text = "words").copy(fileName = "p.jpg", fileMimeType = "image/jpeg", fileObjectIdHex = "0b", fileKeyHex = "0c").asSentOnce()
+        assertEquals(message("a", mine = true, text = null).copy(viewOnce = true), sent)
+        val after = bundle(chat("c", sent)).change(MessageChange("a", mine = true, atMs = 2_000, opened = true))
+        assertEquals("Photo opened", after.messages().single().summary())
+    }
+
+    @Test
     fun nobodyChangesTheMessageOfSomebodyElse() {
         val mine = bundle(chat("c", message("a", mine = true)))
         assertEquals(mine.messages(), mine.change(MessageChange("a", atMs = 2_000)).messages())

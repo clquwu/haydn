@@ -9,6 +9,7 @@ object HaydnErrorCopy {
     internal const val OLD_HUB = "This Space’s server is too old to change who can post. Everything else was saved."
     internal const val SERVER_ADDRESS = "Enter a server address starting with https://"
     internal const val SETUP_PENDING = "Waiting for the servers to confirm your account. Connect to the internet and try again."
+    internal const val MANY_NEW_ACCOUNTS = "Too many new accounts came from your internet connection, so a server makes you wait. Haydn tries again by itself. On another network it may work right away."
     internal const val ACCOUNT_UNAVAILABLE = "Couldn’t open your saved account. Unlock your phone and try again, or restore with your 24 recovery words."
     const val NEEDS_SCREEN_LOCK = "Set up a screen lock on this phone first. Without one, this version of Android can’t protect your account."
     const val KEY_ERASED = "Android erased Haydn’s key when this phone’s screen lock was removed. Set up a screen lock again, then restore with your 24 recovery words."
@@ -59,6 +60,7 @@ object HaydnErrorCopy {
     internal const val GROUP_UNKNOWN = "Couldn’t check if the group was created. Restart Haydn and look for it before you try again."
 
     internal const val EMPTY_RECORDING = "This voice note is empty. Record it again."
+    internal const val UNREADABLE_VIDEO = "Haydn can’t remove hidden details, such as the location, from this kind of video. Convert it to MP4 and try again."
     internal const val LONG_RECORDING = "This voice note is too large. Try a shorter recording."
     internal const val EMPTY_FILE = "This file is empty. Choose another file."
     internal const val LARGE_FILE = "Choose a file up to 7 MB for this beta."
@@ -70,8 +72,8 @@ object HaydnErrorCopy {
         val message = error.message.orEmpty()
         return when {
             message == EMPTY_RECORDING || message == LONG_RECORDING || message == EMPTY_FILE ||
-                message == LARGE_FILE || message == ARCHIVED || message == CONTACT_DELETED ||
-                message == SENDING_PAUSED -> message
+                message == LARGE_FILE || message == UNREADABLE_VIDEO || message == ARCHIVED || message == CONTACT_DELETED ||
+                message == SENDING_PAUSED || message == PHONE_FULL -> message
             message.startsWith(FULL_QUEUE) -> FULL_QUEUE
             message.startsWith("text body must be") -> "This message is too long. Send it in shorter parts."
             message == "voice note duration out of bounds" -> "Record a voice note up to 30 minutes long."
@@ -82,11 +84,13 @@ object HaydnErrorCopy {
         }
     }
 
+    internal const val PHONE_FULL = "There isn’t enough free space on this phone."
+    internal const val PHOTO_GONE = "This photo is no longer here."
     internal const val FILE_EXPIRED = "This file is no longer available. Servers only keep files for a while, usually 7 days."
     internal const val FILE_UNAVAILABLE = "Can’t reach the file server. Try again later."
 
     fun download(error: Throwable): String = when (val message = error.message) {
-        FILE_EXPIRED, FILE_UNAVAILABLE, SPACE_FILE_GONE -> message
+        FILE_EXPIRED, FILE_UNAVAILABLE, SPACE_FILE_GONE, PHOTO_GONE -> message
         else -> "Couldn’t verify or open this file. Ask the sender to send it again."
     }
 }

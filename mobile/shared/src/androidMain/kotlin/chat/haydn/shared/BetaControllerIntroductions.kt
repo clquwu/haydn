@@ -112,7 +112,7 @@ internal suspend fun AndroidHaydnBetaController.ensureConversationAuthorizedForS
     return ensureConversationLocallySendable(conversationId)
 }
 
-/** The same for a call in a private chat, which goes on without servers where messages do. */
+/** The same for calls and files in a private chat, which go on without servers where messages do. */
 internal suspend fun AndroidHaydnBetaController.ensureAuthorizedForCall(conversationId: String): ConversationCryptoMeta {
     val meta = ensureConversationLocallySendable(conversationId)
     if (!areAccountsChecked(meta)) throw IOException("Can't check the accounts of this chat now")

@@ -1,5 +1,5 @@
 import { APP, expect, test, type Phone } from './support/phones';
-import { adb, arrivesBelow, enterPin, field, fill, joinSpace, notifications, openActions, openChannel, openChat, openFiles, openTab, pushFixture, send, tapAdd, tapNewestPhoto, text, settingsRow } from './support/haydn';
+import { adb, arrivesBelow, enterPin, field, fill, joinSpace, notifications, openActions, openChannel, openChat, openFiles, openTab, pushFixture, send, tapAdd, sendNewestPhoto, text, settingsRow } from './support/haydn';
 
 // Needs the chat from 1-chat.test.ts and the group from 4-groups-spaces.test.ts. Things that work alone, used together.
 const HUB = process.env.HAYDN_HUB_URL ?? 'http://10.0.2.2:8788';
@@ -52,7 +52,7 @@ test('photos, files, answers and reactions disappear too', async ({ phones: { al
     pushFixture(alice, 'photo.png', `/sdcard/Pictures/gone-${tag}.png`);
     await alice.screen.getByLabel('Attach photo or file').tap();
     await text(alice, 'Photo').tap();
-    await tapNewestPhoto(alice);
+    await sendNewestPhoto(alice);
     await arrivesBelow(bob, bob.screen.getByLabel('Photo', { exact: true }), name);
     clocks([alice, bob], 61);
     for (const phone of [alice, bob]) {

@@ -34,7 +34,7 @@ fun BetaMessage.imageLabel(): String? = when {
 }
 
 /** What a quote of this message says. */
-fun BetaMessage.summary(): String? = if (isDeleted) "Message deleted" else
+fun BetaMessage.summary(): String? = if (viewOnce) (if (isDeleted) "Photo opened" else "View-once photo") else if (isDeleted) "Message deleted" else
     text?.takeIf { it.isNotBlank() } ?: imageLabel() ?: when {
         voiceDurationMs != null -> "Voice note"
         else -> fileName?.takeIf { it.isNotBlank() }

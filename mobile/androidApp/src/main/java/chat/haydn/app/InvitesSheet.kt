@@ -2,6 +2,7 @@
 
 package chat.haydn.app
 
+import androidx.compose.material.icons.rounded.EditNote
 import android.content.ClipData
 import android.widget.Toast
 import android.os.Build
@@ -118,6 +119,7 @@ internal fun InvitesAndRequestsSheet(
     onClearError: () -> Unit,
     onDismiss: () -> Unit,
     onCreateInvite: () -> Unit,
+    onOpenNotes: () -> Unit,
     onCreateGroup: (String, List<String>) -> Unit,
     onShareInviteLink: (String) -> Unit,
     onAcceptRequest: (PendingInviteRequest) -> Unit,
@@ -231,6 +233,11 @@ internal fun InvitesAndRequestsSheet(
                     Icon(Icons.Rounded.GroupAdd, null)
                     Spacer(Modifier.width(8.dp))
                     Text("New group")
+                }
+                OutlinedButton(onOpenNotes, SheetControl, enabled = !busy) {
+                    Icon(Icons.Rounded.EditNote, null)
+                    Spacer(Modifier.width(8.dp))
+                    Text("Note to self")
                 }
             }
 

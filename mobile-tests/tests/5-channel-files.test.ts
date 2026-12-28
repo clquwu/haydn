@@ -1,5 +1,5 @@
 import { APP, expect, test, type Phone } from './support/phones';
-import { adb, allow, arrivesBelow, offers, openActions, openChannel, openChat, openFiles, openTab, pushFixture, send, setOffline, tapAction, tapNewestPhoto, text } from './support/haydn';
+import { adb, allow, arrivesBelow, offers, openActions, openChannel, openChat, openFiles, openTab, pushFixture, send, setOffline, tapAction, sendNewestPhoto, text } from './support/haydn';
 
 // Needs the Space from 4-groups-spaces.test.ts, which Alice owns and Bob has joined.
 const tag = Date.now().toString(36).slice(-4);
@@ -30,7 +30,7 @@ async function sendPhoto(phone: Phone, name: string) {
   pushFixture(phone, 'photo.png', `/sdcard/Pictures/${name}`);
   await phone.screen.getByLabel('Attach photo or file').tap();
   await text(phone, 'Photo').first().tap();
-  await tapNewestPhoto(phone, name);
+  await sendNewestPhoto(phone, name);
 }
 
 async function holdPhoto(phone: Phone) {

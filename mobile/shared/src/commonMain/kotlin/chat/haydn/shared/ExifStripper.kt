@@ -190,6 +190,7 @@ object ExifStripper {
                 "Unsupported image format for metadata stripping. Convert to JPEG, PNG, or WebP first.",
             )
         }
+        if (VideoCleaner.isVideo(bytes, lowerMime, lowerExt)) return VideoCleaner.clean(bytes)
         return bytes
     }
 

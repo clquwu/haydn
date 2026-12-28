@@ -355,9 +355,9 @@ class HaydnComprehensiveUnitTest {
         assertTrue(serverRow.visibility.startsWith("Preview messages aren’t encrypted."))
         assertFalse(serverRow.visibility.contains("can’t read"))
         val hiddenIp = defaultState.copy(hideIpFromContacts = true).privacyTransparencyRows().first { it.observer == "Your IP address with contacts" }
-        assertTrue(hiddenIp.visibility.contains("group audio calls", ignoreCase = true))
+        assertTrue(hiddenIp.visibility.contains("voice notes and calls go through a server", ignoreCase = true))
         assertTrue(hiddenIp.visibility.contains("instead of exposing your IP", ignoreCase = true))
-        assertTrue(previewRows.last().visibility.contains("Others can still see it."))
+        assertTrue(previewRows.single { it.observer == "Hiding & disappearing messages" }.visibility.contains("Others can still see it."))
 
         val liveState = defaultState.copy(
             isOnboarded = true,
@@ -373,7 +373,8 @@ class HaydnComprehensiveUnitTest {
         )
         val ipRow = liveRows.first { it.observer.contains("IP address", ignoreCase = true) }
         assertTrue(ipRow.visibility.contains("calls connect directly", ignoreCase = true))
-        assertTrue(ipRow.visibility.contains("Messages, files and voice notes never show it", ignoreCase = true))
+        assertTrue(ipRow.visibility.contains("files go straight from phone to phone", ignoreCase = true))
+        assertTrue(ipRow.visibility.contains("Messages never show it", ignoreCase = true))
         val userRow = liveRows.first { it.observer == "Finding you by username" }
         assertTrue(userRow.visibility.contains("@alex", ignoreCase = true))
     }

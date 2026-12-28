@@ -156,7 +156,10 @@ internal fun SpacesScreenHost(
                 goTo = message
             }, chatVisible = { visible = it },
             search = feed.search, searchEverywhere = feed.everywhere, setSearchEverywhere = feed.setEverywhere,
-            send = feed.send, draft = sid?.let { { id -> drafts.inSpace(appState.meAccountIdHex, it, id) } },
+            send = { body, sent ->
+                val words = { if (body.isNotBlank()) feed.send(body, sent) }
+                if (fileChat != null && files.photosWait(fileChat)) files.sendPhotos(fileChat, words) else words()
+            }, draft = sid?.let { { id -> drafts.inSpace(appState.meAccountIdHex, it, id) } },
             channel = feed.actions?.withBar(messageBar), files = channelFiles,
             joinVoice = joinVoice, mute = controller::toggleSpaceVoiceMute, speaker = controller::toggleSpaceVoiceSpeaker,
             leaveVoice = {

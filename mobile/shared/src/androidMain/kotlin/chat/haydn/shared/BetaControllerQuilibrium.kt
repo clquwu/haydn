@@ -261,17 +261,17 @@ internal suspend fun AndroidHaydnBetaController.syncQuilibrium(news: News?) {
 /** The chats that bring what the members of the group on the screen write. */
 private fun AndroidHaydnBetaController.chatsOfOpenGroup(): Set<String> = chatsOfGroup(foregroundThreadConversationId)
 
-/** Where the others in the current call answer or hang up. */
+/** Where the others in the current call answer or hang up, or somebody takes a file. */
 private fun AndroidHaydnBetaController.chatsOfCall(): Set<String> {
     val call = activeCall.value
-    if (call.phase == CallPhase.IDLE || call.phase == CallPhase.ENDED) return emptySet()
-    return chatsOfGroup(call.conversationId) + call.conversationId
+    if (call.phase == CallPhase.IDLE || call.phase == CallPhase.ENDED) return setOfNotNull(directFiles.chatOnNodes)
+    return setOfNotNull(directFiles.chatOnNodes) + chatsOfGroup(call.conversationId) + call.conversationId
 }
 
 /** Whether this sync leaves the servers out, see [SyncPollingPolicy.onlyReadsCall]. */
 internal fun AndroidHaydnBetaController.onlyReadsCall(): Boolean {
     val now = android.os.SystemClock.elapsedRealtime()
-    val only = SyncPollingPolicy.onlyReadsCall(activeCall.value.phase, state.value.relayConnected, now - quilibriumMemory.serversAskedAtMs) &&
+    val only = (directFiles.chatOnNodes != null || SyncPollingPolicy.onlyReadsCall(activeCall.value.phase, state.value.relayConnected, now - quilibriumMemory.serversAskedAtMs)) &&
         chatsOfCall().any { chat -> bundle.conversationMeta[chat]?.let { goesOnWithoutServers(it) } == true }
     if (!only) quilibriumMemory.serversAskedAtMs = now
     return only
@@ -373,10 +373,34 @@ internal fun ConversationCryptoMeta.usesQuilibriumFor(request: ByteArray): Boole
 internal fun ByteArray.isRegistration(): Boolean = getOrNull(4) == REGISTER
 
 /**
- * Only Haydn's servers can say that somebody removed a device. While all of them are down, a chat over Quilibrium goes on
- * for this long after they last said that nobody did. After that it waits, like any other chat.
+ * How long a chat over Quilibrium goes on while no server of Haydn answers. Somebody could have removed a device meanwhile,
+ * and this phone must not write to it for long.
+ *
+ * For a day, what the servers last said is enough. After that, nodes have to say it: whoever removes a device leaves a
+ * letter for each contact there, see [syncAccountNews]. Nodes forget letters after a week, so the looks must not be further
+ * apart than that. If they are, or nothing can be read, the chat waits like any other.
  */
-private const val GO_ON_WITHOUT_SERVERS_MS = 24L * 3_600_000L
+internal object WithoutServers {
+    private const val HOUR_MS = 3_600_000L
+    const val SERVERS_COUNT_MS = 24 * HOUR_MS
+    const val NODES_COUNT_MS = 6 * HOUR_MS
+    /** Nodes keep letters for 7 days. The rest is for clocks that are wrong and letters that were late. */
+    const val MOST_BETWEEN_LOOKS_MS = 5 * 24 * HOUR_MS
+    /** A phone tells its contacts for this long. It also ends what somebody could do who blocks the servers and runs the nodes. */
+    const val LONGEST_MS = 30 * 24 * HOUR_MS
+
+    fun goesOn(serversSaidAt: Long?, nodesSaidAt: Long?, now: Long): Boolean {
+        if (serversSaidAt == null) return false
+        if (now - serversSaidAt in 0 until SERVERS_COUNT_MS) return true
+        return now - serversSaidAt in 0 until LONGEST_MS && nodesSaidAt != null && nodesSaidAt >= serversSaidAt && now - nodesSaidAt in 0 until NODES_COUNT_MS
+    }
+
+    /** Whether a look at the nodes now shows everything since the servers last answered. */
+    fun showsAll(serversSaidAt: Long?, nodesSaidAt: Long?, now: Long): Boolean {
+        if (serversSaidAt == null || now - serversSaidAt !in 0 until LONGEST_MS) return false
+        return now - maxOf(serversSaidAt, nodesSaidAt ?: 0L) in 0 until MOST_BETWEEN_LOOKS_MS
+    }
+}
 /** Saved this often, so it is still known after a restart. */
 private const val SAVE_CHECKS_AFTER_MS = 30 * 60_000L
 
@@ -403,11 +427,29 @@ internal fun AndroidHaydnBetaController.goesOnWithoutServers(
     meta: ConversationCryptoMeta, isSilent: (String) -> Boolean = serverOutages::isSilent,
 ): Boolean {
     val checkedAt = bundle.accountsCheckedAtMs[meta.groupIdHex] ?: return false
+    val newsReadAt = bundle.newsReadAtMs[meta.peerAccountIdHex].takeIf { isNewsSecret(meta.quilibrium.news) }
     return meta.enrollmentComplete && meta.isOnQuilibrium() && !isConversationFenced(meta.groupIdHex) &&
-        PlatformCrypto.nowEpochMillis() - checkedAt in 0 until GO_ON_WITHOUT_SERVERS_MS &&
+        WithoutServers.goesOn(checkedAt, newsReadAt, PlatformCrypto.nowEpochMillis()) &&
         // One that answers, whatever it says, has to be heard.
         (bundle.appState.relayUrls + meta.originOperatorUrl + meta.secondOperatorUrl).filter { it.isNotBlank() }
             .all { isSilent(OhttpRoutingPolicy.normalizeOrigin(it)) }
+}
+
+/** Nodes just showed no change of the account of [contact], and no server answers. */
+internal fun AndroidHaydnBetaController.noteNewsRead(contact: String) {
+    val now = PlatformCrypto.nowEpochMillis()
+    val before = bundle.newsReadAtMs[contact]
+    val checkedAt = bundle.conversationMeta.values.filter { it.peerAccountIdHex == contact }.mapNotNull { bundle.accountsCheckedAtMs[it.groupIdHex] }.maxOrNull()
+    if (!WithoutServers.showsAll(checkedAt, before, now) || (before != null && now - before in 0 until SAVE_CHECKS_AFTER_MS)) return
+    val contacts = bundle.conversationMeta.values.mapTo(HashSet()) { it.peerAccountIdHex }
+    commitBundle(bundle.copy(newsReadAtMs = bundle.newsReadAtMs.filterKeys { it in contacts } + (contact to now)))
+}
+
+/** Something changed that only a server can explain, so nothing goes there before one did. */
+internal fun AndroidHaydnBetaController.waitForServers(contact: String) {
+    val chats = bundle.conversationMeta.values.filter { it.peerAccountIdHex == contact }.mapTo(HashSet()) { it.groupIdHex }
+    if (contact !in bundle.newsReadAtMs && chats.none { it in bundle.accountsCheckedAtMs }) return
+    commitBundle(bundle.copy(newsReadAtMs = bundle.newsReadAtMs - contact, accountsCheckedAtMs = bundle.accountsCheckedAtMs - chats))
 }
 
 /** The chats that go on while no server answers. */

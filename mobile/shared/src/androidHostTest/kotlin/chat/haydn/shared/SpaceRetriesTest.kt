@@ -750,4 +750,12 @@ class SpaceRetriesTest {
         assertEquals(400, spaceSearchTerm("é".repeat(200)).encodeToByteArray().size)
         assertFailsWith<NotDoneException> { spaceSearchTerm("é".repeat(200) + "a") }
     }
+
+    @Test
+    fun aNewAccountStopsAskingForItsSpaceOnlyAfterAClearAnswer() {
+        for (code in listOf(400, 403, 404, 507)) assertTrue(isFinalAnswer(SpaceHttpStatusException(code, "no")), "$code")
+        for (code in listOf(429, 500, 503)) assertFalse(isFinalAnswer(SpaceHttpStatusException(code, "later")), "$code")
+        assertTrue(isFinalAnswer(NotDoneException(HaydnErrorCopy.SPACE_DELETED)))
+        assertFalse(isFinalAnswer(java.io.IOException("offline")))
+    }
 }

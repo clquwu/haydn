@@ -49,6 +49,8 @@ internal data class QuilibriumRound(
     val alerts: Set<String> = emptySet(),
     /** No node could be read. */
     val unread: Set<String> = emptySet(),
+    /** How many nodes a letterbox that goes one way was read from. */
+    @SerialName("read_from") val readFrom: Map<String, Int> = emptyMap(),
     /** Something waits to be sent. */
     @SerialName("to_send") val toSend: Set<String> = emptySet(),
     /** The other phone may not have some messages yet. */

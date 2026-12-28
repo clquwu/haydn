@@ -1,6 +1,6 @@
 # Haydn — Feature & Roadmap Tracker
 
-> Last updated: 2026-12-23. What nobody has tried on real screens yet: [UNTESTED.md](UNTESTED.md)
+> Last updated: 2026-12-28. What nobody has tried on real screens yet: [UNTESTED.md](UNTESTED.md)
 
 A living checklist of what is built, verified, and live in Haydn today, and what is queued next.
 
@@ -21,6 +21,11 @@ A living checklist of what is built, verified, and live in Haydn today, and what
 - [x] **Unlinkable capability-token enrollment mailboxes:** New chats mint opaque `cap-<64hex>` channels registered via `POST /v1/mailbox/caps` and authenticated strictly via `X-Haydn-Mailbox-Cap` (zero account IDs or group IDs on mailbox POST/GET).
 - [x] **New display names reach everybody you already chat with**, encrypted in each chat, with a small note there. Spaces keep the old one.
 - [x] **Disappearing messages:** Off, 1 hour, 1 day or 7 days per chat, in private chats and groups. Everyone sees the change. Each phone deletes the message, quotes of it and its SDK row on time, also offline, and backups skip it. The encrypted file on the relay still lasts up to 7 days, but its key is gone.
+- [x] **Answers from an alert:** the alert of an unlocked phone shows the message, and it can be answered or marked as read there. On a locked phone, or with “Messages in alerts” off, it says nothing.
+- [x] **Typing indicator:** only to somebody who was in the chat a moment ago, with a switch, on by default.
+- [x] **Several photos and words:** up to 10 photos go together, words come in the same bubble as their photo.
+- [x] **View once:** a photo opens one time, in a window that can't be captured. It is gone from the phone before it is shown, and never in a backup.
+- [x] **Notes to self:** text, photos, files and voice notes that stay on this phone. Text is in the message backup.
 - [x] **Unified Inbox search:** Searches chats, local message history (paginated + jump-to-message), and offers 1-tap `@username` / invite-link start-chat shortcuts.
 
 ### 2. Multi-Device & Seed-Free Browser Linking (`AGENTS.md §2.6`)
@@ -70,6 +75,7 @@ Everywhere:
 - [x] Copy the text of a message
 - [x] Forward a message, and share into Haydn from other apps
 - [x] Profile pictures: made small on the phone and sent encrypted in each chat. In Spaces only if somebody wants that, because the hub sees them
+- [x] Files and voice notes straight from phone to phone in chats between two people, while both phones are there. Otherwise, or while somebody hides their IP address, over the servers
 - [ ] Files straight from Sia to the phone, with a "Hide from Sia nodes" switch, off from the start, that fetches them through our server. Built on 28 December 2026 and tested with a local stand-in. The live servers don't give phones the tickets for it until that is approved
 - [x] Bold, italic and code in messages
 

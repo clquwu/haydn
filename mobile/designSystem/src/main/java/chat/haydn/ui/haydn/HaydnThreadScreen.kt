@@ -49,6 +49,7 @@ import androidx.compose.material.icons.rounded.DoneAll
 import androidx.compose.material.icons.rounded.Gif
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.LooksOne
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Pause
@@ -76,6 +77,7 @@ import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.TextLayoutResult
@@ -124,6 +126,8 @@ fun HaydnThreadScreen(
     /** Where the draft is kept. Without it, it is gone with the screen. */
     draftState: TextFieldState? = null,
     sendEnabled: Boolean = true,
+    /** Something above the text field goes with the message, so there may be no text. */
+    hasAttachment: Boolean = false,
     showPrivacyBanner: Boolean = true,
     onBack: (() -> Unit)? = null,
     onOpenDevices: (() -> Unit)? = null,
@@ -151,6 +155,8 @@ fun HaydnThreadScreen(
     onReplyToMessage: ((String) -> Unit)? = null,
     imageContent: (@Composable (ChatMessage) -> Unit)? = null,
     onReceiveGifUri: (suspend (Uri) -> Unit)? = null,
+    /** Opens a photo that can be viewed once. */
+    onOpenOnce: ((String) -> Unit)? = null,
     composerFooter: (@Composable () -> Unit)? = null,
 ) {
     HaydnTheme(darkTheme = darkTheme, colorSchemeOverride = colorSchemeOverride) {
@@ -344,12 +350,15 @@ fun HaydnThreadScreen(
                                                         message.timeLabel.takeIf { !message.fromMe && message.isLastInRun && it.isNotBlank() },
                                                     ).joinToString(" · ").ifEmpty { null }
                                                     if (inlineImage) {
-                                                        message.text?.let { MessageText(it, Modifier.padding(8.dp), style = type.bodyMedium) }
                                                         imageContent(message)
+                                                        message.text?.let { MessageText(it, Modifier.padding(horizontal = 8.dp, vertical = 4.dp), style = type.bodyLarge) }
                                                         if (time != null) Text(
                                                             time, Modifier.align(Alignment.End).padding(end = 8.dp),
                                                             style = type.labelMedium, color = colors.onSurfaceVariant,
                                                         )
+                                                    } else if (message.viewOnce) {
+                                                        ViewOncePhoto(message.text.orEmpty(), onOpen = if (message.fromMe || onOpenOnce == null) null else ({ onOpenOnce(message.id) }), hold = open)
+                                                        if (time != null) Text(time, Modifier.align(Alignment.End), style = type.labelMedium, color = colors.onSurfaceVariant)
                                                     } else if (message.voiceDurationSecs != null) {
                                                         message.text?.let { MessageText(it, style = type.bodyMedium) }
                                                         VoiceNote(
@@ -440,6 +449,7 @@ fun HaydnThreadScreen(
                 draftKey = draftKey,
                 draftState = draftState,
                 sendEnabled = sendEnabled,
+                hasAttachment = hasAttachment,
                 onSendMessage = onSendMessage,
                 onSendMessageConfirmed = onSendMessageConfirmed,
                 onAttachFile = onAttachFile,
@@ -517,6 +527,24 @@ private fun DeliveryReceipt(delivery: DeliveryState, time: String, keyChanged: B
 }
 
 /** Only colors and sides show who wrote a message, so a screen reader says it. */
+/** Nothing of the photo shows before it is opened. */
+@Composable
+private fun ViewOncePhoto(label: String, onOpen: (() -> Unit)?, hold: (() -> Unit)?) {
+    Row(
+        // Holding it must never open it, because it only opens once.
+        if (onOpen == null) Modifier else Modifier.clip(RoundedCornerShape(12.dp))
+            .messageActions("Message options", hold ?: {}, reply = null, tapLabel = "Open the photo once", tap = onOpen)
+            .semantics { role = Role.Button }.heightIn(min = 48.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(Icons.Rounded.LooksOne, null, tint = MaterialTheme.colorScheme.primary)
+        Column {
+            Text(label, style = MaterialTheme.typography.bodyLarge)
+            if (onOpen != null) Text("Tap to open", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+    }
+}
+
 internal fun ChatMessage.sender(chat: String): String =
     if (fromMe) "You" else senderName?.trim()?.takeIf { it.isNotEmpty() } ?: chat
 
@@ -789,6 +817,7 @@ internal fun HaydnFloatingComposer(
     textOnly: Boolean = false,
     draftState: TextFieldState? = null,
     sendEnabled: Boolean = true,
+    hasAttachment: Boolean = false,
     onSendMessage: ((String) -> Unit)? = null,
     onSendMessageConfirmed: ((String, () -> Unit) -> Unit)? = null,
     onAttachFile: (() -> Unit)? = null,
@@ -800,16 +829,16 @@ internal fun HaydnFloatingComposer(
     // Audit R4-M17: key composer draft by active conversation and clear ONLY after durable enqueue confirms!
     // A draft can contain an invite or other private text. Keep it out of saved instance state.
     val state = draftState ?: remember(draftKey) { TextFieldState() }
-    val hint = if (LocalDensity.current.fontScale > 1.3f) "Message" else placeholder
+    val hint = if (hasAttachment) "Add a message" else if (LocalDensity.current.fontScale > 1.3f) "Message" else placeholder
     val hasDraft = state.text.isNotEmpty()
-    val hasMessage = state.text.isNotBlank()
+    val hasMessage = hasAttachment || state.text.isNotBlank()
     val showSend = textOnly || hasMessage
     val canSend = sendEnabled && hasMessage
     val motion = MaterialTheme.motionScheme
     fun submit() {
         val submittedRaw = state.text.toString()
         val draft = submittedRaw.trim()
-        if (!sendEnabled || draft.isEmpty()) return
+        if (!sendEnabled || !hasMessage) return
         if (onSendMessageConfirmed != null) {
             // Audit R8-M15: do not clear edits made while this send was in flight.
             onSendMessageConfirmed(draft) {

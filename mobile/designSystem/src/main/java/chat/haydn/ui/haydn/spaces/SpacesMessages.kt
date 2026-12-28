@@ -196,7 +196,7 @@ internal fun ColumnScope.ChannelChat(
         files?.footer?.invoke()
         HaydnFloatingComposer(
             placeholder = "Message #${channel.name}", draftKey = channel.id, textOnly = files == null, draftState = draft,
-            sendEnabled = !sending, onSendMessageConfirmed = actions.send,
+            sendEnabled = !sending, hasAttachment = files?.waiting == true, onSendMessageConfirmed = actions.send,
             onAttachFile = files?.attach, onOpenGifPicker = files?.gifs, onRecordVoiceNote = files?.record, onReceiveGifUri = files?.receiveGif,
         )
     } else if (channel.canReadHosted && channel.readOnly && !searching) {
