@@ -686,10 +686,13 @@ internal suspend fun AndroidHaydnBetaController.resumePendingRestoreTransaction(
  * (reconciling any `pendingOwnAccountStatements` from an interrupted refresh!).
  */
 internal fun AndroidHaydnBetaController.reopenExistingAccountStatus(loaded: PersistedBetaBundle): PersistedBetaBundle {
-    val app = loaded.appState
-    if (app.meAccountIdHex.isEmpty()) return loaded
+    if (loaded.appState.meAccountIdHex.isEmpty()) return loaded
     val ns = loaded.activeAccountNamespace.ifBlank { "haydn.beta.account.v1" }
-    if (cachedAccountNs == ns) closeCachedAccount()
+    return withAccountClosed(ns) { checkAccount(loaded, ns) }
+}
+
+private fun AndroidHaydnBetaController.checkAccount(loaded: PersistedBetaBundle, ns: String): PersistedBetaBundle {
+    val app = loaded.appState
     val cfg = JSONObject()
         .put("version", 1)
         .put("path", accountLeasePath(ns).absolutePath)

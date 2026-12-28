@@ -227,7 +227,7 @@ internal suspend fun AndroidHaydnBetaController.sendEventInternal(
             queuedMsg = queuedMsg,
             expectedAccountIdHex = expectedAccountIdHex,
         )
-        if (asyncTransmit) controllerScope.launch { serializedTx { runCatching { transmit() } } } else transmit()
+        if (asyncTransmit) controllerScope.launch { urgentTx { runCatching { transmit() } } } else transmit()
     }
 }
 

@@ -51,6 +51,8 @@ Already covered on two phones: setup, invites, text, reply, reaction, offline se
 - [x] iPhone photos (HEIC)
 - [x] Files close to 7 MB
 - [x] Slow networks, and networks that drop again and again
+- [x] A connection of only 64 and 32 kbit/s for both phones together: a message arrives after about 10 and 17 seconds. The emulator’s own slow network can’t be used for this: with several requests at once, it stops for many seconds
+- [x] Opening the app while the servers take connections but don’t answer: the account stays open (N)
 - [x] Changing between Wi-Fi and mobile data
 - [x] A disappearing timer reaching a phone that was offline past the deadline
 - [x] Disappearing messages: text, a photo, a reply and a reaction, also in a group, are gone from both phones and stay gone

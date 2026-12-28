@@ -200,8 +200,8 @@ private class FullSync(val accountIdHex: String, val hasNews: Boolean) {
  * connection.
  */
 private suspend fun AndroidHaydnBetaController.beginFullSync(news: News?): Result<SyncRound?> = runCatching {
+    val issue = runCatching { checkServers() }.exceptionOrNull()?.let { "checking the server connection" }
     val sync = serializedTx {
-        val issue = runCatching { if (!wereAllHealthyJustNow()) checkRelayHealthInternal() }.exceptionOrNull()?.let { "checking the server connection" }
         noteServersThatAreDown()
         FullSync(bundle.appState.meAccountIdHex, news?.account.orEmpty().any { (name, mark) -> changeMemory.watch.hasNews(name, mark) })
             .apply { issue?.let { issues += it } }
@@ -209,9 +209,20 @@ private suspend fun AndroidHaydnBetaController.beginFullSync(news: News?): Resul
             .takeIf { bundle.appState.relayConnected }
     } ?: return@runCatching null
     for (step in accountSteps) {
-        // Another account can have been restored between two steps.
-        val goesOn = serializedTx { (bundle.appState.isOnboarded && bundle.appState.meAccountIdHex == sync.accountIdHex).also { if (it) step(sync) } }
-        if (!goesOn) return@runCatching null
+        var triesLeft = 3
+        do {
+            var finished = true
+            val issuesBefore = sync.issues.size
+            // Another account can have been restored between two steps.
+            val goesOn = serializedTx {
+                (bundle.appState.isOnboarded && bundle.appState.meAccountIdHex == sync.accountIdHex).also {
+                    if (it) finished = givingWay.during { step(sync) }
+                }
+            }
+            if (!goesOn) return@runCatching null
+            // Only the user's message was in the way, not a server.
+            if (!finished) while (sync.issues.size > issuesBefore) sync.issues.removeAt(sync.issues.lastIndex)
+        } while (!finished && --triesLeft > 0)
     }
     SyncRound(sync.accountIdHex, sync.issues, sync.ownFresh)
 }

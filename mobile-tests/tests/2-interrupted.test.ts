@@ -10,7 +10,7 @@ const timer = /^\d\d:\d\d$/;
 test.beforeEach(async ({ phones: { alice, bob } }) => {
   for (const [phone, other] of [[alice, 'Bob'], [bob, 'Alice']] as const) { await openTab(phone, 'Chats'); await openChat(phone, other); await phone.screen.keyboard.hide(); }
 });
-test.afterAll(({ phones: { alice, bob } }) => { for (const phone of [alice, bob]) setOffline(phone, false); servers('resume', 'relay'); });
+test.afterAll(({ phones: { alice, bob } }) => { for (const phone of [alice, bob]) setOffline(phone, false); servers('resume', 'relay'); servers('resume', 'relay2'); });
 
 test('a voice note that could not be sent is still there to try again', async ({ phones: { alice, bob } }) => {
   test.setTimeout(240_000);
@@ -98,4 +98,27 @@ test('a download that fails leaves the file that was there', async ({ phones: { 
   await save();
   await expect.poll(() => adb(bob, 'shell', `cat /sdcard/Download/${name.replace('.txt', '')}*`), { timeout: 40_000 }).toContain('Haydn two-phone test file');
   for (const phone of [alice, bob]) adb(phone, 'shell', `rm /sdcard/Download/${name.replace('.txt', '')}*`);
+});
+
+test('silent servers don’t get in the way of opening the app', async ({ phones: { alice } }) => {
+  test.setTimeout(180_000);
+  // They take connections and never answer, like a very slow network.
+  servers('pause', 'relay');
+  servers('pause', 'relay2');
+  try {
+    for (const time of [1, 2, 3]) {
+      adb(alice, 'shell', 'am', 'force-stop', APP);
+      await alice.launchApp(APP);
+      await openChat(alice, 'Bob');
+      await send(alice, `Opened ${time} ${tag}`);
+      // The screen and the service both open the account. The second one must not end what the first one opened.
+      for (let i = 0; i < 8; i++) {
+        await wait(2);
+        await expect(text(alice, `Opened ${time} ${tag}`)).toBeVisible({ timeout: 1_000 });
+      }
+    }
+  } finally {
+    servers('resume', 'relay');
+    servers('resume', 'relay2');
+  }
 });

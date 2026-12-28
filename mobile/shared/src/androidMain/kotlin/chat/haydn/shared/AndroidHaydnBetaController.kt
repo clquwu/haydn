@@ -216,8 +216,26 @@ class AndroidHaydnBetaController(
             }
         }
 
+    internal val givingWay = GivingWay()
+
+    /** For what the user does, and for calls. With a slow connection, checking the account takes long, and stops for this. */
+    internal suspend inline fun <T> urgentTx(crossinline block: suspend () -> T): T {
+        val request = givingWay.request()
+        try {
+            return serializedTx {
+                request.end()
+                block()
+            }
+        } finally {
+            request.end()
+        }
+    }
+
     /** One sync at a time. Always taken before [txMutex], never while holding it. */
     internal val syncMutex = Mutex()
+
+    /** One check of the servers at a time, see [checkServers]. */
+    internal val serverCheck = Mutex()
 
     internal var bundle: PersistedBetaBundle = PersistedBetaBundle()
     internal var usernamesLeftBehindAskedAtMs = 0L
@@ -643,7 +661,7 @@ class AndroidHaydnBetaController(
         keyring = serverKeyring,
         outages = serverOutages,
         ticketServers = ticketServers,
-        givesWay = if (givesWay) ({ waitingTurns.get() > 0 }) else null,
+        givesWay = if (givesWay) ({ waitingTurns.get() > 0 }) else givingWay::mustStop,
         // Only for servers on the signed list. Nobody else learns that somebody uses a server of their own.
         spareForwarders = { target -> serverList?.takeIf { it.identityOf(target) != null }?.let { list -> spareServers + list.servers.map { it.address } }.orEmpty() },
     )
@@ -967,7 +985,17 @@ class AndroidHaydnBetaController(
         }
     }
 
-    override suspend fun initialize(): Unit = serializedTx {
+    /** The screen, the service and the background check can all ask for this at the same time. */
+    override suspend fun initialize() {
+        serializedTx { if (_state.value.storageInitState != StorageInitState.READY) openAccount() }
+        // Not in the way of the first screen. With a bad connection this takes long.
+        if (_state.value.storageInitState == StorageInitState.READY) controllerScope.launch { runCatching { checkServers() } }
+    }
+
+    /** Also after the account was erased. */
+    internal suspend fun openAgain() = serializedTx { openAccount() }
+
+    private suspend fun openAccount() {
         // Audit M-05: sweep any orphaned plaintext voice drafts left from a prior crash
         File(appContext.noBackupFilesDir, "haydn-voice-drafts")
             .listFiles()
@@ -1012,7 +1040,7 @@ class AndroidHaydnBetaController(
                 )
                 bundle = PersistedBetaBundle(appState = pendingApp)
                 _state.value = pendingApp
-                return@serializedTx
+                return
             }
 
             var loaded = stateStore.load()
@@ -1073,7 +1101,6 @@ class AndroidHaydnBetaController(
                     bundle = readyBundle
                     publishUiState(readyBundle)
                 }
-                runCatching { checkRelayHealthInternal() }
             } else if (hasState) {
                 // Audit H-07 & R2-H07: existing protected state without onboarded projection -> fail closed!
                 bundle = PersistedBetaBundle()
@@ -1685,7 +1712,7 @@ class AndroidHaydnBetaController(
     }
 
     override suspend fun acceptContactRequest(request: PendingInviteRequest): Result<String> =
-        serializedTx { runCatching { acceptInviteRequest(request.token) } }
+        urgentTx { runCatching { acceptInviteRequest(request.token) } }
 
     internal suspend fun acceptInviteRequest(token: String): String {
         // Audit R5-H06: if a durable PendingOwnerDecision already exists for this invite token, replay it
@@ -2305,7 +2332,7 @@ class AndroidHaydnBetaController(
         conversationId: String,
         body: String,
         replyToEventIdHex: String?,
-    ): Result<Unit> = serializedTx { sendTextLocked(conversationId, body, replyToEventIdHex) }
+    ): Result<Unit> = urgentTx { sendTextLocked(conversationId, body, replyToEventIdHex) }
 
     /** [eventId] lets a linked browser repeat a request without sending the message twice. */
     internal suspend fun sendTextLocked(
@@ -2377,7 +2404,7 @@ class AndroidHaydnBetaController(
         conversationId: String,
         targetEventIdHex: String,
         emoji: String?,
-    ): Result<Unit> = serializedTx {
+    ): Result<Unit> = urgentTx {
         runCatching {
             val event = HaydnEvent(
                 eventIdHex = PlatformCrypto.randomBytes(16).toHexLower(),
@@ -2399,7 +2426,7 @@ class AndroidHaydnBetaController(
 
     internal fun sendInBackground(chat: String, account: String) {
         controllerScope.launch {
-            serializedTx {
+            urgentTx {
                 runCatching {
                     if (bundle.appState.meAccountIdHex != account) return@runCatching
                     val meta = bundle.conversationMeta[chat] ?: return@runCatching
@@ -2412,10 +2439,10 @@ class AndroidHaydnBetaController(
     }
 
     override suspend fun editMessage(conversationId: String, eventIdHex: String, text: String): Result<Unit> =
-        serializedTx { editMessageLocked(conversationId, eventIdHex, text) }
+        urgentTx { editMessageLocked(conversationId, eventIdHex, text) }
 
     override suspend fun deleteForEveryone(conversationId: String, eventIdHex: String): Result<Unit> =
-        serializedTx { deleteMessageLocked(conversationId, eventIdHex) }
+        urgentTx { deleteMessageLocked(conversationId, eventIdHex) }
 
     override suspend fun sendVoiceNote(
         conversationId: String,
@@ -2464,7 +2491,7 @@ class AndroidHaydnBetaController(
                 val isSmallGroup = conversationId in bundle.smallGroups
                 val protoEncodedB64Len = Base64.encodeToString(protoEvent.encode(), Base64.NO_WRAP).length + 256
                 if (!isSmallGroup) {
-                    serializedTx {
+                    urgentTx {
                         prepareOutboxAdmission(conversationId, candidateDraftB64Len = protoEncodedB64Len)
                         ensureConversationAuthorizedForSend(conversationId)
                     }
@@ -2497,7 +2524,7 @@ class AndroidHaydnBetaController(
                 // Audit Neon R8-M04 / R8-M13 / Codex R9-M14: apply explicit shareable media-mirror eligibility policy!
                 val wireMirrors = stored.servers.filter { isShareableMediaMirrorUrl(it, allowDebugLoopback = isDebuggableBuild()) }
 
-                serializedTx {
+                urgentTx {
                     check(bundle.appState.meAccountIdHex == account) { "The account changed." }
                     val now = PlatformCrypto.nowEpochMillis()
                     val expiresAt = disappearingDeadline(conversationId, now)
@@ -2624,7 +2651,7 @@ class AndroidHaydnBetaController(
                     )
                     val protoEncodedB64Len = Base64.encodeToString(protoEvent.encode(), Base64.NO_WRAP).length + 256
                     if (conversationId !in bundle.smallGroups) {
-                        serializedTx {
+                        urgentTx {
                             prepareOutboxAdmission(conversationId, candidateDraftB64Len = protoEncodedB64Len)
                             ensureConversationAuthorizedForSend(conversationId)
                         }
@@ -2682,7 +2709,7 @@ class AndroidHaydnBetaController(
                 // Audit Neon R8-M04 / R8-M13 / Codex R9-M14: apply explicit shareable media-mirror eligibility policy!
                 val wireMirrors = stored.servers.filter { isShareableMediaMirrorUrl(it, allowDebugLoopback = isDebuggableBuild()) }
 
-                serializedTx {
+                urgentTx {
                     check(bundle.appState.meAccountIdHex == account) { "The account changed." }
                     val now = PlatformCrypto.nowEpochMillis()
                     val sizeLabel = sizeLabel(sanitizedSize)
@@ -2943,7 +2970,7 @@ class AndroidHaydnBetaController(
         spaceVoiceController.silence()
         // Not while holding the data lock: joining a voice channel holds its own lock while waiting for that one.
         controllerScope.launch { spaceVoiceController.leave() }
-        return controllerScope.async { serializedTx { block() } }.await()
+        return controllerScope.async { urgentTx { block() } }.await()
     }
 
     override suspend fun startCall(conversationId: String, video: Boolean): Result<ActiveCallState> =
@@ -3171,7 +3198,7 @@ class AndroidHaydnBetaController(
         // offer or answer of this call and before the offer of the next one.
         val telling = controllerScope.launch {
             try {
-                serializedTx { tellCallEnded(cur, reason) }
+                urgentTx { tellCallEnded(cur, reason) }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
@@ -4279,6 +4306,12 @@ class AndroidHaydnBetaController(
                 ?: throw IOException("Owner RPC session unavailable. Refusing FFI reentry.")
             relay.forwardOwnerRpcBlocking(meta.groupIdHex, req, tok, strictOp ?: base)
         }
+    }
+
+    /** Its store can only be open once. Whoever needs the account meanwhile waits, instead of making [block] fail. */
+    internal fun <T> withAccountClosed(ns: String, block: () -> T): T = synchronized(accountLock) {
+        if (cachedAccountNs == ns) closeCachedAccount()
+        block()
     }
 
     internal fun <T> withAccount(block: (CoppiceAccount) -> T): T = synchronized(accountLock) {

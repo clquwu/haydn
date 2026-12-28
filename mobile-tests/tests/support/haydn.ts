@@ -146,6 +146,11 @@ const SCREEN_BOTTOM = 2_150;
 /** A row of the settings, once the list has stopped moving. */
 export async function settingsRow(phone: Phone, title: string | RegExp): Promise<Locator> {
   await openTab(phone, 'You');
+  return rowInSheet(phone, title);
+}
+
+/** The same in a sheet that is open. */
+export async function rowInSheet(phone: Phone, title: string | RegExp): Promise<Locator> {
   const row = text(phone, title).first();
   const place = async () => await row.isVisible() ? (await row.boundingBox().catch(() => null))?.y : undefined;
   let before: number | undefined;

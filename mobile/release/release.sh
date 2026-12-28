@@ -138,6 +138,7 @@ P
 fi
 list_keys='' keys=0 signed=0
 for key in $LIST_KEYS; do
+  [ -r "$key" ] || fail "LIST_KEYS names $key, and there is no such file that can be read"
   public_key=$(sed '/^-/d' "$key" | tr -d '\n')
   case $public_key in "$p256"*) ;; *) fail "LIST_KEYS names a key that isn't for P-256. Phones would refuse its signatures: $key" ;; esac
   # The same key twice would let one person decide alone.

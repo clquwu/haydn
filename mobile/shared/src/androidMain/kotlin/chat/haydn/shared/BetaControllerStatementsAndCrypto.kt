@@ -364,8 +364,35 @@ internal class AllHealthy(private val servers: List<String>, private val network
 internal fun AndroidHaydnBetaController.wereAllHealthyJustNow(): Boolean =
     bundle.appState.relayConnected && allHealthy?.stillCounts(relayClient().operatorUrls, NetworkWatch.returns.value, System.nanoTime()) == true
 
-internal suspend fun AndroidHaydnBetaController.checkRelayHealthInternal() {
+/** What a check of the servers of [relay] found. */
+internal class ServerHealth(
+    /** The settings that it was asked with. */
+    val askedWith: List<Any>,
+    val connected: Boolean,
+    val label: String,
+    val attestation: RelayAttestationStatus,
+    val attestationSummary: String,
+    val all: AllHealthy?,
+)
+
+/** Everything else goes on while the servers are asked. A silent one can take many seconds. */
+internal suspend fun AndroidHaydnBetaController.checkServers() = withContext(singleWriter) {
+    serverCheck.withLock {
+        if (wereAllHealthyJustNow()) return@withLock
+        val health = askServers()
+        // The user can have changed the servers or the proxy meanwhile. That comes with its own check.
+        serializedTx { if (bundle.appState.serverSettings() == health.askedWith) noteHealth(health) }
+    }
+}
+
+private fun HaydnAppState.serverSettings(): List<Any> = listOf(meAccountIdHex, relayUrls, socks5ProxyAddress, ohttpGatewayUrl, pinnedTeeMeasurements)
+
+/** The same for somebody who has the turn already. */
+internal suspend fun AndroidHaydnBetaController.checkRelayHealthInternal() = noteHealth(askServers())
+
+private suspend fun AndroidHaydnBetaController.askServers(): ServerHealth {
     allHealthy = null
+    val askedWith = bundle.appState.serverSettings()
     val networkReturns = NetworkWatch.returns.value
     val relay = relayClient()
     var healthyCount = 0
@@ -413,23 +440,19 @@ internal suspend fun AndroidHaydnBetaController.checkRelayHealthInternal() {
         healthyCount < total -> "$firstOp · Only $healthyCount of $total servers connected"
         else -> "$firstOp · Connected ($healthyCount of $total)"
     }
-    if (connected != bundle.appState.relayConnected ||
-        label != bundle.appState.relayOperatorLabel ||
-        attStatus != bundle.appState.relayAttestationStatus ||
-        attSummary != bundle.appState.relayAttestationSummary
-    ) {
-        commitBundle(
-            bundle.copy(
-                appState = bundle.appState.copy(
-                    relayConnected = connected,
-                    relayOperatorLabel = label,
-                    relayAttestationStatus = attStatus,
-                    relayAttestationSummary = attSummary,
-                ),
-            ),
-        )
-    }
-    if (total > 0 && healthyCount == total) allHealthy = AllHealthy(relay.operatorUrls, networkReturns, System.nanoTime())
+    val all = if (total > 0 && healthyCount == total) AllHealthy(relay.operatorUrls, networkReturns, System.nanoTime()) else null
+    return ServerHealth(askedWith, connected, label, attStatus, attSummary, all)
+}
+
+private fun AndroidHaydnBetaController.noteHealth(health: ServerHealth) {
+    val next = bundle.appState.copy(
+        relayConnected = health.connected,
+        relayOperatorLabel = health.label,
+        relayAttestationStatus = health.attestation,
+        relayAttestationSummary = health.attestationSummary,
+    )
+    if (next != bundle.appState) commitBundle(bundle.copy(appState = next))
+    allHealthy = health.all
 }
 
 internal fun AndroidHaydnBetaController.bindGroupOffer(statementJson: String, groupIdHex: String, offerHex: String): String =

@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { APP, expect, serial, test, type Phone } from './support/phones';
-import { adb, openChannel, openChat, openTab, pushFixture, send, tapNewestPhoto, text } from './support/haydn';
+import { adb, openChannel, openChat, openTab, pushFixture, rowInSheet, send, tapNewestPhoto, text } from './support/haydn';
 
 // Needs the chat between Alice and Bob from 1-chat.test.ts and the Space from 4-groups-spaces.test.ts.
 const tag = Date.now().toString(36).slice(-4);
@@ -87,9 +87,12 @@ test('a Space only shows my picture if I want that', async ({ phones: { alice, b
 
   await alice.screen.keyboard.hide();
   await alice.screen.getByLabel('Space info and members').tap();
-  await text(alice, 'Show my profile picture here').tap();
-  await expect.poll(() => alice.screen.getByRole('switch').first().isChecked(), { timeout: 20_000 }).toBe(true);
-  adb(alice, 'shell', 'input keyevent KEYCODE_BACK');
+  await (await rowInSheet(alice, 'Show my profile picture here')).tap();
+  // The sheet stays open while it saves.
+  const close = alice.screen.getByLabel('Close Space info');
+  await expect.poll(async () => { if (await close.isVisible()) await close.tap(); return close.isVisible(); }, { timeout: 30_000 }).toBe(false);
+  // Android 15 doesn't tell the test tool about switches. Her own messages show it too, once it is saved.
+  await expectPhoto(alice, () => text(alice, 'Alice').last(), true);
   // Bob's phone asks again when he opens the Space.
   adb(bob, 'shell', 'am', 'force-stop', APP);
   await bob.launchApp(APP);

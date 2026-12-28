@@ -2259,7 +2259,7 @@ class HttpRelayClient(
             extraHeaders.forEach { (k, v) -> setRequestProperty(k, v) }
         }
         val sentAtMs = System.currentTimeMillis()
-        val turn = givesWay?.let { Turn(conn, it) }
+        val turn = givesWay?.takeIf { !isFile(url) }?.let { Turn(conn, it) }
         val deadline = Deadline(conn, if (isFile(url)) LONGEST_FILE_MS else longestMs)
         return try {
             val code = conn.responseCode
@@ -2344,7 +2344,7 @@ class HttpRelayClient(
             }
         }
         val sentAtMs = System.currentTimeMillis()
-        val turn = givesWay?.let { Turn(conn, it) }
+        val turn = givesWay?.takeIf { held == null && !isFile }?.let { Turn(conn, it) }
         val deadline = Deadline(conn, if (isFile) LONGEST_FILE_MS else longestMs + (held?.readTimeoutMs ?: 0))
         return try {
             held?.started(conn)

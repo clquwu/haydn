@@ -103,7 +103,7 @@ internal suspend fun AndroidHaydnBetaController.startOverNow() = syncMutex.withL
         check(state.value.storageInitState == StorageInitState.LOCKED_OR_CORRUPTED) { "This account can be opened" }
         eraseEverythingLocked()
     }
-    initialize()
+    openAgain()
 }
 
 /** A server may have deleted the account although its answer got lost. Then there is no way back. */
@@ -254,7 +254,7 @@ internal suspend fun AndroidHaydnBetaController.eraseThisPhoneNow() {
         if (!erasure.unfinished) commitBundle(bundle.copy(appState = bundle.appState.copy(accountDeletion = bundle.appState.accountDeletion?.copy(erasing = true))))
         eraseEverythingLocked()
     }
-    initialize()
+    openAgain()
 }
 
 /**
