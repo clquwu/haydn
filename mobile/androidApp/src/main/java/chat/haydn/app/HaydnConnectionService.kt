@@ -135,10 +135,10 @@ class HaydnConnectionService : Service() {
     private val nothingToCheck = MutableStateFlow(false)
 
     /** Locking and unlocking the phone changes how to check, so neither waits for the next turn. */
-    private val lockChanges = MutableStateFlow(0)
+    private val lockChanges = MutableStateFlow(LockChanges())
     private val lockReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
-            lockChanges.value++
+            lockChanges.value = lockChanges.value.after(unlocked = intent.action == Intent.ACTION_USER_PRESENT)
             if (intent.action == Intent.ACTION_USER_PRESENT) HaydnAppControllerHolder.get(context).useBegins()
         }
     }
@@ -316,14 +316,16 @@ class HaydnConnectionService : Service() {
             deviceLocked.value = locked
             val noChats = locked && channels.isEmpty()
             nothingToCheck.value = noChats && !controller.watchesSpaces
-            fun interruptions(phase: CallPhase) = merge(
+            fun interruptions(phase: CallPhase, lock: Flow<LockChanges> = lockChanges.filter { it != lockChange }) = merge(
                 controller.activeCall.filter { it.phase.ongoing && it.phase != phase },
-                lockChanges.filter { it != lockChange },
+                lock,
                 NetworkWatch.returns.filter { it != returns },
                 appInFront.filter { it },
             )
             if (locked && !controller.activeCall.value.phase.ongoing && !lockedCall.value && channels.isNotEmpty()) {
-                watchWhileLocked(controller, channels, readUpTo, merge(interruptions(CallPhase.IDLE), lockedCall.filter { it }))
+                // While the phone stays locked, a new start would only send all questions again, and together.
+                val unlocked = lockChanges.filter { change -> change.endsLockedWatch(lockChange) { keyguard.isDeviceLocked } }
+                watchWhileLocked(controller, channels, readUpTo, merge(interruptions(CallPhase.IDLE, unlocked), lockedCall.filter { it }))
                 continue
             }
             val reached = try {
@@ -768,4 +770,13 @@ internal class QuickAnswers {
         inARow = if (nowMs - askedAtMs < 1_000L) inARow + 1 else 0
         return if (inARow <= 3) 0L else (50L shl minOf(inARow - 3, 12)).coerceAtMost(mostMs)
     }
+}
+
+/** How often the phone was unlocked or its screen went off, and how often it was unlocked. */
+internal data class LockChanges(val all: Int = 0, val unlocks: Int = 0) {
+    fun after(unlocked: Boolean) = LockChanges(all + 1, if (unlocked) unlocks + 1 else unlocks)
+
+    /** Whether a locked phone's questions from [seen] have to end. A screen that only lit up and went dark again changes nothing. */
+    fun endsLockedWatch(seen: LockChanges, isLocked: () -> Boolean): Boolean =
+        unlocks != seen.unlocks || all != seen.all && !isLocked()
 }

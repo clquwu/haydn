@@ -359,4 +359,14 @@ class DeviceAndNetworkTest {
         repeat(100) { quick() }
         assertEquals(1_500L, quick())
     }
+
+    @Test
+    fun aGlanceAtTheLockedPhoneEndsNoQuestions() {
+        val seen = LockChanges().after(unlocked = true)
+        val glances = seen.after(unlocked = false).after(unlocked = false)
+        assertFalse(glances.endsLockedWatch(seen) { true })
+        assertTrue("it isn't locked any more", glances.endsLockedWatch(seen) { false })
+        assertTrue("unlocked, and dark again before anybody looked", seen.after(true).after(false).endsLockedWatch(seen) { true })
+        assertFalse("nothing happened", seen.endsLockedWatch(seen) { false })
+    }
 }
