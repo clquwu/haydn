@@ -30,7 +30,7 @@ internal suspend fun AndroidHaydnBetaController.setSpaceHubUrlsLocked(urls: List
 /** Haydn's usual servers take every Space, so they aren't asked. */
 internal suspend fun AndroidHaydnBetaController.whoCreatesSpacesNow(hub: String): SpaceCreators? {
     if (hub in SpaceHubFailoverPolicy.orderedCandidateHubs(serverList?.spaceStarters().orEmpty(), emptyList())) return null
-    return quietly { HttpSpaceClient(me = "", proxy = { WayOut.now?.proxy.orEmpty() }).whoCreates(hub) }
+    return quietly { HttpSpaceClient(me = "", proxy = { WayOut.current().proxy }).whoCreates(hub) }
 }
 
 /** In words for the user, if a server didn't take a Space because of the code for it. */

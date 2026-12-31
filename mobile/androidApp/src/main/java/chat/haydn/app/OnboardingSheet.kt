@@ -123,6 +123,8 @@ fun HaydnOnboardingScreen(
     initialInviteToken: String?,
     invitePreview: InvitePreview?,
     defaultRelayUrl: String,
+    proxy: String,
+    onProxy: suspend (String) -> Unit,
     /** Haydn's own Space, or empty. */
     haydnSpace: String,
     storageLockedOrCorrupted: Boolean,
@@ -181,6 +183,9 @@ fun HaydnOnboardingScreen(
     var revokeOtherDevices by remember { mutableStateOf(true) }
     var joinsHaydnSpace by remember { mutableStateOf(true) }
     var showNetwork by remember { mutableStateOf(false) }
+    val proxyField = remember(showNetwork) { TextFieldState(proxy) }
+    val input = remember(proxyField.text) { NetworkPrivacyInput(proxyField.text.toString()) }
+    val saving = rememberEditorAction()
 
     fun forgetBackup() {
         restoreWordsInput.clearText()
@@ -470,15 +475,24 @@ fun HaydnOnboardingScreen(
                 }
             }
         }
-        if (showNetwork) EditorSheet("Network settings", busy = false, onDismiss = { showNetwork = false }) {
+        if (showNetwork) EditorSheet("Network settings", busy = saving.busy, onDismiss = { showNetwork = false }) {
             Text("Haydn uses these servers for your account. Only use others if you trust whoever runs them. A server that we didn’t check can’t read your private chats. But it may keep a record of your IP address, of when you write, and of how much, and it can lose or hold back messages.", color = muted, style = MaterialTheme.typography.bodyMedium)
             SheetTextField(
                 state = relayUrl,
                 label = "Server addresses (comma-separated)",
                 singleLine = true,
+                enabled = !saving.busy,
                 keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, keyboardType = KeyboardType.Uri),
             )
-            Button({ showNetwork = false }, SheetControl) { Text("Done") }
+            ProxyField(proxyField, input, enabled = !saving.busy)
+            saving.Feedback()
+            Button({
+                saving.run("Saving…", "Couldn’t save network settings. Check the address and try again.") {
+                    onProxy(input.socks)
+                    showNetwork = false
+                    null
+                }
+            }, SheetControl, enabled = !input.invalidProxy && !saving.busy) { Text("Done") }
         }
     }
 }

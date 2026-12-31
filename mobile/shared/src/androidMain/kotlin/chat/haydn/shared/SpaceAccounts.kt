@@ -69,7 +69,7 @@ internal fun AndroidHaydnBetaController.spaceClient(spaceId: String): HttpSpaceC
 
 internal fun AndroidHaydnBetaController.spaceClientOf(keys: ChatAccount): HttpSpaceClient = HttpSpaceClient(
     me = keys.accountIdHex,
-    proxy = { WayOut.now?.proxy.orEmpty() },
+    proxy = { WayOut.current().proxy },
     statementJsonProvider = { keys.statementJson },
     proofSigner = { method, originAuthority, routeTarget, body -> signHttpRequestProof(method, originScopedTarget(originAuthority, routeTarget), body, keys) },
     tokensByHub = spaceSessionTokens,

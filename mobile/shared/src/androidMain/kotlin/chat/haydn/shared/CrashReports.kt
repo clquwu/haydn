@@ -9,13 +9,10 @@ import android.os.Looper
 import android.os.StatFs
 import android.os.SystemClock
 import android.annotation.TargetApi
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
-import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import java.io.File
@@ -40,7 +37,6 @@ class CrashReports(context: Context, private val version: String, private val bu
     // Two processes work here. Each of these is only written by one: the app itself, and the one that asks and sends.
     private val noted = File(folder, "noted")
     private val answered = File(folder, "answered")
-    private val proxy = File(folder, "proxy")
     private val choices = File(folder, "choice")
     /** Room to write a report when there is none left. */
     @Volatile private var spare: ByteArray? = ByteArray(256 * 1024)
@@ -87,12 +83,6 @@ class CrashReports(context: Context, private val version: String, private val bu
     /** Only in the app's own process. */
     @Volatile private var whenItFails: (() -> Boolean)? = null
     private var watches = false
-
-    /** Reports go the same way as everything else. */
-    fun useProxy(address: String) {
-        if (address == runCatching { proxy.readText() }.getOrDefault("")) return
-        write(proxy, address)
-    }
 
     /** Call this first in the app's own process, before anything that can fail. [failed] is called when it did, and returns true if the person was told. */
     @Synchronized
@@ -247,7 +237,7 @@ class CrashReports(context: Context, private val version: String, private val bu
         val body = report.encoded().encodeToByteArray()
         val digest = MessageDigest.getInstance("SHA-256").run { update("haydn-crash-report-v1".encodeToByteArray()); digest(body) }
         val number = AccountWork.compute(digest.toHexString(), WORK_BITS) ?: return true
-        val way = runCatching { proxy.readText() }.getOrDefault("")
+        val way = SavedProxy(folder).read() ?: return false
         val list = KnownServers.newest(app, builtInList, listKeys)
         val choice = ServerChoice(list)
         for (other in choice.forwarders(server, others) { false }) {
@@ -296,11 +286,6 @@ internal fun CrashReport.Companion.places(calls: List<StackTraceElement>): List<
 
 /** Calls also go on while the app is closed. */
 fun AndroidHaydnBetaController.noteFor(reports: CrashReports) {
-    controllerScope.launch {
-        // Before it is read, the state only has what a new account would have.
-        state.filter { it.storageInitState == StorageInitState.READY }.map { it.socks5ProxyAddress }.distinctUntilChanged()
-            .collect { withContext(Dispatchers.IO) { runCatching { reports.useProxy(it) } } }
-    }
     controllerScope.launch {
         activeCall.map { it.phase }.distinctUntilChanged().collect { phase ->
             CrashTrail.inCall(phase != CallPhase.IDLE && phase != CallPhase.ENDED)

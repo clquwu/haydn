@@ -582,6 +582,7 @@ internal suspend fun AndroidHaydnBetaController.resumePendingRestoreTransaction(
                     isOnboarded = true,
                     meName = cleanName,
                     relayUrls = tx.relayUrls,
+                    socks5ProxyAddress = WayOut.current().proxy,
                 ),
             ),
         )
@@ -601,7 +602,7 @@ internal suspend fun AndroidHaydnBetaController.resumePendingRestoreTransaction(
                 generation = 1L,
                 activeAccountNamespace = tx.stagedNamespace,
                 appState = newAccountState(
-                    cleanName, chosenHandle, tx.accountIdHex, tx.deviceIdHex, tx.relayUrls, restored = !tx.isFreshCreate, serverList,
+                    cleanName, chosenHandle, tx.accountIdHex, tx.deviceIdHex, tx.relayUrls, restored = !tx.isFreshCreate, serverList, WayOut.current().proxy,
                 ).copy(requestNotSent = tx.withInvite),
                 myLatestStatementJson = tx.statementJson,
                 // Audit Neon R9-H01 / Codex R9-H03: check independent `publicationConfirmed` flag (NEVER `phase < CONFIRMED`)!

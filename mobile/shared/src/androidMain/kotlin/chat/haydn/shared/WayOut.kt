@@ -31,6 +31,9 @@ internal object WayOut {
     @Volatile var now: Way? = null
         internal set
 
+    /** The settings that count. Without them nothing may go out, because there could be a proxy. */
+    fun current(): Way = now ?: throw IOException(HaydnErrorCopy.PROXY_UNKNOWN)
+
     /** Told at once when another proxy counts, for what opens its connections outside of this. */
     @Volatile var proxyChanged: () -> Unit = {}
 

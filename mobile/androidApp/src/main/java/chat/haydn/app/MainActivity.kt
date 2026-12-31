@@ -1726,6 +1726,8 @@ private fun HaydnBetaApp(
             invitePreview = matchedInvitePreview,
             // Audit Codex R10-H03: preserve FULL multi-operator relayUrls list (NEVER truncate via firstOrNull()!)
             defaultRelayUrl = state.relayUrls.joinToString(", ").ifBlank { "http://127.0.0.1:8787" },
+            proxy = state.socks5ProxyAddress,
+            onProxy = { controller.updateNetworkPrivacyConfig(it).getOrThrow() },
             haydnSpace = remember { haydnSpaceLink(context) },
             storageLockedOrCorrupted = state.storageInitState == StorageInitState.LOCKED_OR_CORRUPTED,
             waitsForUnlock = state.storageInitState == StorageInitState.WAITS_FOR_UNLOCK,

@@ -237,12 +237,13 @@ class AndroidHaydnBetaController(
     /** One check of the servers at a time, see [checkServers]. */
     internal val serverCheck = Mutex()
 
+    internal val savedProxy = SavedProxy(File(appContext.noBackupFilesDir, "haydn-crash"))
+
     @Volatile
     internal var bundle: PersistedBetaBundle = PersistedBetaBundle()
         set(value) {
             field = value
-            // An account that can't be read right now still has its settings.
-            if (value.appState.storageInitState !in setOf(StorageInitState.LOCKED_OR_CORRUPTED, StorageInitState.WAITS_FOR_UNLOCK) || WayOut.now == null) {
+            if (value.appState.storageInitState == StorageInitState.READY) {
                 WayOut.use(Way(value.appState.socks5ProxyAddress.trim()))
             }
         }
@@ -427,7 +428,7 @@ class AndroidHaydnBetaController(
     private suspend fun askOnLine(server: String, question: ChangeQuestion): ChangeReply =
         relayClientForChat(server).askOnLine(question, server).also { recordWatch.heard(server); ownWatch.heard(server) }
 
-    internal val quilibrium = QuilibriumDelivery(File(appContext.noBackupFilesDir, "haydn-quilibrium"), { WayOut.now?.proxy.orEmpty() }) {
+    internal val quilibrium = QuilibriumDelivery(File(appContext.noBackupFilesDir, "haydn-quilibrium"), { WayOut.current().proxy }) {
         bundle.chatsStartingOnNodes().mapValues { it.value.secret } +
             bundle.conversationMeta.mapNotNull { (group, meta) -> meta.quilibrium.route?.let { group to it.secret } }
     }.also {
@@ -702,7 +703,7 @@ class AndroidHaydnBetaController(
      */
     internal fun relayClientFor(urls: List<String>, through: List<String> = urls, givesWay: Boolean = false, gateway: String = "", holdsUpNobody: Boolean = false) = HttpRelayClient(
         operatorUrls = urls,
-        liveWay = { (WayOut.now ?: Way()).copy(gateway = gateway) },
+        liveWay = { WayOut.current().copy(gateway = gateway) },
         routingUrls = through,
         otherChatServers = bundle.chatServers() + bundle.boxesByServer().keys,
         keyring = serverKeyring,
@@ -1090,7 +1091,8 @@ class AndroidHaydnBetaController(
             var restoreStillPending = false
             var restoreErrorMsg: String? = null
             if (pendingRestore != null) {
-                val resumeRes = runCatching { resumePendingRestoreTransaction(pendingRestore) }
+                (savedProxy.read() ?: pendingRestore.socks5ProxyAddress)?.let { WayOut.use(Way(it)) }
+                val resumeRes = runCatching { WayOut.current(); resumePendingRestoreTransaction(pendingRestore) }
                 val resumed = resumeRes.getOrDefault(false)
                 resumeRes.exceptionOrNull()?.let {
                     if (it.saysKeysWait() || stateStore.keysWait()) throw it
@@ -1102,6 +1104,7 @@ class AndroidHaydnBetaController(
             if (restoreStillPending) {
                 // Audit Codex R9-H01 / R11-M02: keep unresolved transactions visible & exclusive AND keep
                 // bundle.appState.relayUrls synchronized with pendingRestore.relayUrls!
+                if (WayOut.now == null) savedProxy.read()?.let { WayOut.use(Way(it)) }
                 val hasState = stateStore.hasExistingEncryptedState()
                 val txRelays = pendingRestore?.relayUrls?.takeIf { it.isNotEmpty() } ?: HaydnAppState().relayUrls
                 val pendingApp = HaydnAppState(
@@ -1111,6 +1114,7 @@ class AndroidHaydnBetaController(
                     accountLost = hasState && (pendingRestore?.wasLockedOrCorrupted == true ||
                         (stateStore.loadResult() as? BundleLoadResult.Unreadable)?.cause?.leavesAccountWhole() == false),
                     relayUrls = txRelays,
+                    socks5ProxyAddress = WayOut.now?.proxy.orEmpty(),
                     lastError = restoreErrorMsg ?: HaydnErrorCopy.SETUP_PENDING,
                 )
                 bundle = PersistedBetaBundle(appState = pendingApp)
@@ -1165,14 +1169,17 @@ class AndroidHaydnBetaController(
                     bundle = readyBundle
                     publishUiState(readyBundle)
                 }
+                runCatching { savedProxy.write(bundle.appState.socks5ProxyAddress.trim()) }
                 leaveServersOffTheList()
             } else if (hasState) {
                 // Audit H-07 & R2-H07: existing protected state without onboarded projection -> fail closed!
+                if (WayOut.now == null) savedProxy.read()?.let { WayOut.use(Way(it)) }
                 bundle = PersistedBetaBundle()
                 serverKeyring.clear()
                 _state.value = HaydnAppState(
                     storageInitState = StorageInitState.LOCKED_OR_CORRUPTED,
                     accountLost = true,
+                    socks5ProxyAddress = WayOut.now?.proxy.orEmpty(),
                     lastError = HaydnErrorCopy.ACCOUNT_UNAVAILABLE,
                 )
             } else {
@@ -1181,10 +1188,13 @@ class AndroidHaydnBetaController(
                 } else {
                     loaded.appState.relayUrls
                 }
+                val proxy = savedProxy.read().orEmpty()
+                WayOut.use(Way(proxy))
                 bundle = loaded.copy(
                     appState = loaded.appState.copy(
                         storageInitState = StorageInitState.FRESH,
                         relayUrls = smartDefaultRelays,
+                        socks5ProxyAddress = proxy,
                         hasPendingRestore = false,
                         lastError = restoreErrorMsg,
                     ).withServersFrom(serverList),
@@ -1193,13 +1203,16 @@ class AndroidHaydnBetaController(
             }
         } catch (t: Throwable) {
             // Audit H-07 & H-04: NEVER retain an unvalidated bundle or treat locked/corrupted Keystore as fresh!
+            if (WayOut.now == null) savedProxy.read()?.let { WayOut.use(Way(it)) }
+            val proxy = WayOut.now?.proxy.orEmpty()
             bundle = PersistedBetaBundle()
             serverKeyring.clear()
             _state.value = if (t.saysKeysWait() || isPhoneLocked() || stateStore.keysWait()) {
-                HaydnAppState(storageInitState = StorageInitState.WAITS_FOR_UNLOCK, lastError = HaydnErrorCopy.UNLOCK_ONCE)
+                HaydnAppState(storageInitState = StorageInitState.WAITS_FOR_UNLOCK, socks5ProxyAddress = proxy, lastError = HaydnErrorCopy.UNLOCK_ONCE)
             } else HaydnAppState(
                 storageInitState = StorageInitState.LOCKED_OR_CORRUPTED,
                 accountLost = !t.leavesAccountWhole(),
+                socks5ProxyAddress = proxy,
                 lastError = if (t is OldAccountException) t.userMessage else HaydnErrorCopy.ACCOUNT_UNAVAILABLE,
             )
         }
@@ -1343,6 +1356,18 @@ class AndroidHaydnBetaController(
                 require(parseSocks5Address(cleanSocks) != null) {
                     "SOCKS5 proxy must be in host:port format (for example 127.0.0.1:9050)."
                 }
+            }
+            // First, so that no start in between goes around it.
+            savedProxy.write(cleanSocks)
+            if (!cur.isOnboarded || cur.storageInitState != StorageInitState.READY) {
+                // The state is never written before the setup is done.
+                WayOut.use(Way(cleanSocks))
+                bundle = bundle.copy(appState = cur.copy(socks5ProxyAddress = cleanSocks))
+                _state.value = _state.value.run {
+                    copy(socks5ProxyAddress = cleanSocks, lastError = lastError.takeIf { it != HaydnErrorCopy.PROXY_UNKNOWN })
+                }
+                WayOut.awaitOnlyNew()
+                return@runCatching
             }
             cachedRelayClient = null
             commitBundle(

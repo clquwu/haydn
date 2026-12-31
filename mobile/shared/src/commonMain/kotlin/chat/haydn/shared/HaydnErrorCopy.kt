@@ -57,12 +57,13 @@ object HaydnErrorCopy {
     internal const val ACCOUNT_NOT_FOUND_YET = "Some servers didn’t answer, and the others don’t know this account. Try again later, or enter the servers you used before under Network settings."
 
     internal const val ACCOUNT_DELETED = "This account was deleted. It can’t be restored."
+    const val PROXY_UNKNOWN = "Haydn doesn’t know if you used a proxy. Open Network settings at the top, check them and tap Done."
     const val CONTACT_DELETED = "This person deleted their account."
     const val GROUP_OWNER_LOST = "The person who made this group has a new phone. The group goes on once your chat with them is set up again."
 
     fun account(error: Throwable, restoring: Boolean): String = when (val message = error.message) {
         SERVER_ADDRESS, SETUP_PENDING, NEEDS_SCREEN_LOCK, ACCOUNT_UNAVAILABLE, UNLOCK_ONCE, OLD_ACCOUNT, ACCOUNT_NOT_ON_SERVERS, ACCOUNT_FORGOTTEN, ACCOUNT_NOT_FOUND_YET, RESTORED_ELSEWHERE, DEVICE_REMOVED,
-        ALREADY_OPEN, STILL_OPENING, STILL_ERASING, CHECK_WORDS, ACCOUNT_DELETED, OTHER_ACCOUNT, CONFLICTING_RECORDS, CHECK_CONNECTION,
+        ALREADY_OPEN, STILL_OPENING, STILL_ERASING, CHECK_WORDS, ACCOUNT_DELETED, OTHER_ACCOUNT, CONFLICTING_RECORDS, CHECK_CONNECTION, PROXY_UNKNOWN,
         HandlePolicy.FORMAT_ERROR, "Enter a display name", "Enter a shorter display name" -> message
         else -> if (restoring) {
             "Couldn’t finish restoring your account. Check your connection and try again."

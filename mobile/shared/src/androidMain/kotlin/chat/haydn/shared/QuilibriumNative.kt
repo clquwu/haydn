@@ -84,9 +84,10 @@ internal class QuilibriumDelivery(private val folder: File, private val proxy: (
             lock.read { if (handle != 0L) return work(handle) }
             lock.write {
                 if (handle == 0L) {
+                    val way = proxy()
                     if (!folder.isDirectory && !folder.mkdirs()) throw IOException("No space for Quilibrium")
                     val open = QuilibriumNative.open(folder.absolutePath, json.encodeToString(secrets()))
-                    QuilibriumNative.setProxy(open, proxy())
+                    QuilibriumNative.setProxy(open, way)
                     handle = open
                 }
             }

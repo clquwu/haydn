@@ -21,6 +21,7 @@ internal fun newAccountState(
     relayUrls: List<String>,
     restored: Boolean,
     list: ServerList?,
+    proxy: String,
 ) = HaydnAppState(
     storageInitState = StorageInitState.READY,
     isOnboarded = true,
@@ -31,6 +32,7 @@ internal fun newAccountState(
     meDeviceIdHex = deviceIdHex,
     wordsSaved = restored,
     relayUrls = relayUrls,
+    socks5ProxyAddress = proxy,
     lastSyncLabel = if (restored) "Account restored" else "Account ready",
 ).withServersFrom(list)
 
@@ -86,6 +88,8 @@ internal suspend fun AndroidHaydnBetaController.completeOnboardingInternal(
         if (_state.value.storageInitState == StorageInitState.WAITS_FOR_UNLOCK) error(HaydnErrorCopy.UNLOCK_ONCE)
         // The next start would erase the new account too.
         if (erasure.unfinished) error(HaydnErrorCopy.STILL_ERASING)
+        val proxy = WayOut.current().proxy
+        savedProxy.write(proxy)
         val wasLockedOrCorrupted = _state.value.storageInitState == StorageInitState.LOCKED_OR_CORRUPTED
         // Audit H-07: block accidental destructive account replacement when storage is locked/corrupted
         if (wasLockedOrCorrupted &&
@@ -153,6 +157,7 @@ internal suspend fun AndroidHaydnBetaController.completeOnboardingInternal(
                     appState = reconciled.appState.copy(
                         storageInitState = StorageInitState.READY,
                         hasPendingRestore = false,
+                        socks5ProxyAddress = proxy,
                         lastError = null,
                     ),
                 )
@@ -204,6 +209,7 @@ internal suspend fun AndroidHaydnBetaController.completeOnboardingInternal(
                                 displayName = cleanName,
                                 withInvite = false,
                                 relayUrls = resolvedTargetRelays,
+                                socks5ProxyAddress = proxy,
                                 previousRelayUrls = preservedDonors,
                                 wasLockedOrCorrupted = existingPendingTx.wasLockedOrCorrupted || wasLockedOrCorrupted,
                             ),
@@ -464,6 +470,7 @@ internal suspend fun AndroidHaydnBetaController.completeOnboardingInternal(
                             expectedRevision = expectedMeta.revision,
                             expectedDigestHex = expectedMeta.digestHex,
                             relayUrls = effectiveRelayUrls,
+                            socks5ProxyAddress = proxy,
                             previousRelayUrls = replacementParentTx?.let {
                                 (it.agreedOperatorUrls + it.previousRelayUrls).distinct()
                             } ?: emptyList(),
@@ -583,7 +590,7 @@ internal suspend fun AndroidHaydnBetaController.completeOnboardingInternal(
         // Audit H-04: construct a BRAND-NEW account-scoped PersistedBetaBundle (NEVER retain prior account data!)
         // The request counts as not sent until it is saved, because the app can be ended before.
         val freshApp = newAccountState(
-            cleanName, chosenHandle, derived.accountIdHex, deviceId, effectiveRelayUrls, restored = restoreWords != null, serverList,
+            cleanName, chosenHandle, derived.accountIdHex, deviceId, effectiveRelayUrls, restored = restoreWords != null, serverList, proxy,
         ).copy(requestNotSent = !inviteToken.isNullOrBlank())
         val freshBundle = syncHandleDiscoveryFields(
             PersistedBetaBundle(

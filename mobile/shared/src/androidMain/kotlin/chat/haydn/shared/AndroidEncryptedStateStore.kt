@@ -158,6 +158,8 @@ data class PendingRestoreTransaction(
     val expectedRevision: Long,
     val expectedDigestHex: String,
     val relayUrls: List<String>,
+    /** Null in one from before this was saved. */
+    val socks5ProxyAddress: String? = null,
     /** Audit Codex R9-M08: prior donor operator URLs preserved when restore relay URLs change mid-transaction. */
     val previousRelayUrls: List<String> = emptyList(),
     val revokeOtherDevices: Boolean,
