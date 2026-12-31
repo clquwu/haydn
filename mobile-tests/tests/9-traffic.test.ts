@@ -31,18 +31,22 @@ test.beforeAll(async () => {
 });
 test.afterAll(() => void server?.close());
 
-/** Requests in half a minute, most frequent first. */
-async function count(what: string, seconds = 30): Promise<number> {
+/** Requests in the given window, most frequent first. If [match] is given, returns only matching requests. */
+async function count(what: string, seconds = 30, match?: (line: string) => boolean): Promise<number> {
   seen = [];
   await new Promise((done) => setTimeout(done, seconds * 1000));
+  return summarize(what, seconds, match);
+}
+
+function summarize(what: string, seconds: number, match?: (line: string) => boolean): number {
   const kinds = new Map<string, number>();
   for (const line of seen) kinds.set(line, (kinds.get(line) ?? 0) + 1);
   console.log(`${what}: ${seen.length} in ${seconds} s\n${[...kinds].sort((a, b) => b[1] - a[1]).map(([kind, n]) => `  ${n} ${kind}`).join('\n')}`);
-  return seen.length;
+  return match ? seen.filter(match).length : seen.length;
 }
 
 test('a phone with nothing to do asks for little', async ({ phones: { alice, bob } }) => {
-  test.setTimeout(720_000);
+  test.setTimeout(1_200_000);
   const relay = `http://10.0.2.2:${PORT}`;
   await createAccount(alice, 'Alice', undefined, relay);
   await alice.screen.getByLabel('New chat').tap();
@@ -71,13 +75,34 @@ test('a phone with nothing to do asks for little', async ({ phones: { alice, bob
   lock(alice);
   let locked = 0;
   let locksAsks = 0;
+  let glances = 0;
   try {
     await new Promise((done) => setTimeout(done, 15_000));
     locked = await count('The phone is locked', 60);
     locksAsks = waiting;
+    // Glances: wake and sleep the locked screen six times, five seconds apart.
+    seen = [];
+    for (let i = 0; i < 6; i++) {
+      adb(alice, 'shell', 'input', 'keyevent', 'KEYCODE_WAKEUP');
+      await new Promise((done) => setTimeout(done, 1_000));
+      adb(alice, 'shell', 'input', 'keyevent', 'KEYCODE_SLEEP');
+      await new Promise((done) => setTimeout(done, 4_000));
+    }
+    glances = summarize('Glances while locked', 30);
   } finally {
     await unlock(alice);
   }
+
+  // Open invite: create another invite, background the app, wait 3 min, then count inbox polls for 5 min.
+  await alice.launchApp('chat.haydn.app');
+  await openTab(alice, 'Chats');
+  await alice.screen.getByLabel('New chat').tap();
+  await text(alice, 'Create one-time invite').tap();
+  await inviteLink(alice);
+  await alice.screen.pressButton('HOME');
+  await new Promise((done) => setTimeout(done, 180_000));
+  const openInvitePolls = await count('Open invite in background', 300, (line) => line.startsWith('GET /v1/invites/inbox/'));
+
   expect(Math.max(chat, list)).toBeLessThan(Number(process.env.HAYDN_MOST ?? 45));
   // A phone that stopped would ask for nothing.
   expect(closed + stillAsks).toBeGreaterThan(0);
@@ -85,4 +110,6 @@ test('a phone with nothing to do asks for little', async ({ phones: { alice, bob
   // Asking every five seconds would be 12 times or more.
   expect(closed).toBeLessThan(40);
   expect(locked).toBeLessThan(5);
+  expect(glances).toBeLessThan(4);
+  expect(openInvitePolls).toBeLessThanOrEqual(1);
 });
