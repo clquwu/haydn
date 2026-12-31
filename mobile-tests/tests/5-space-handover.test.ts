@@ -98,7 +98,7 @@ test('a Space on two servers has two people', async ({ phones: { alice, bob } })
 });
 
 test('a Space given away while a server is off belongs to the new owner there too, once it is back', async ({ phones: { alice, bob } }) => {
-  test.setTimeout(900_000);
+  test.setTimeout(1_200_000);
   servers('stop', 'space2');
   await give(alice, 'Bob');
   servers('servers');
@@ -118,7 +118,11 @@ test('a Space given away while a server is off belongs to the new owner there to
   await shows(alice, `Knows ${tag}`);
   await give(bob, 'Alice');
   await openChannel(alice, 'general');
-  await expect.poll(() => mayRename(alice), { timeout: 120_000, intervals: [5_000] }).toBe(true);
+  try {
+    await expect.poll(() => mayRename(alice), { timeout: 120_000, intervals: [5_000] }).toBe(true);
+    // Her phone brings the name to the first server.
+    await shows(alice, `Knows ${tag}`, 300_000);
+  } catch (e) { console.log(`HANDOVER ${both()}`); throw e; }
 });
 
 test('the new owner changes settings on both servers, the old one can’t', async ({ phones: { alice, bob } }) => {
