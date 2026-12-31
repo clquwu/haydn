@@ -11,6 +11,7 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import chat.haydn.shared.HaydnBetaController
+import chat.haydn.shared.MOST_ICON_PIXELS
 import chat.haydn.shared.decodePhoto
 import chat.haydn.ui.haydn.LocalPictures
 import chat.haydn.shared.BetaSpace
@@ -62,7 +63,7 @@ internal fun ProvidePictures(controller: HaydnBetaController, content: @Composab
                 var shown by remember(id) { mutableStateOf(loaded[id]) }
                 LaunchedEffect(id) {
                     if (shown == null) shown = controller.profilePicture(id)?.let { bytes ->
-                        withContext(Dispatchers.Default) { decodePhoto(bytes, side = 192)?.asImageBitmap() }
+                        withContext(Dispatchers.Default) { decodePhoto(bytes, side = 192, mostPixels = MOST_ICON_PIXELS)?.asImageBitmap() }
                     }?.also { loaded.put(id, it) }
                 }
                 shown
@@ -84,7 +85,7 @@ internal fun ProvideSpacePictures(space: BetaSpace?, mine: String?, controller: 
     LaunchedEffect(shown) {
         if (id == null) return@LaunchedEffect
         loadSpacePictures(wanted, { HaydnConnectionService.appInFront.first { it } }, { controller.spacePictures(id, it) }) { account, picture ->
-            withContext(Dispatchers.Default) { decodePhoto(picture, side = 192)?.asImageBitmap() }?.let { shown[account] = it }
+            withContext(Dispatchers.Default) { decodePhoto(picture, side = 192, mostPixels = MOST_ICON_PIXELS)?.asImageBitmap() }?.let { shown[account] = it }
         }
     }
     val of: @Composable (String) -> ImageBitmap? = remember(shown) {

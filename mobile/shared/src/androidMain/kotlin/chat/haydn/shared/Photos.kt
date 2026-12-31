@@ -12,20 +12,19 @@ import java.io.ByteArrayOutputStream
 import java.io.InputStream
 import java.nio.ByteBuffer
 
-private const val MAX_PIXELS = 220_000_000L
-/** Android has a GIF or a moving WebP in its memory in full size, however small it is shown. 140 bytes took a gigabyte on Android 16. */
-private const val MAX_MOVING_PIXELS = 24_000_000L
+/** For faces and icons of Spaces. Haydn itself makes them with 256 pixels on a side or less. */
+const val MOST_ICON_PIXELS = 1_000_000L
 private const val LARGE_SIDE = 4096
 
 /** Decodes a photo the right way up, no larger than [side]. */
-fun decodePhoto(bytes: ByteArray, size: Int = bytes.size, side: Int): Bitmap? =
+fun decodePhoto(bytes: ByteArray, size: Int = bytes.size, side: Int, mostPixels: Long = Long.MAX_VALUE, isOwn: Boolean = false): Bitmap? =
     if (!PhotoLimits.allows(bytes, size)) null
-    else decodePhoto(ImageDecoder.createSource(ByteBuffer.wrap(bytes, 0, size)), side) { ByteArrayInputStream(bytes, 0, size) }
+    else decodePhoto(ImageDecoder.createSource(ByteBuffer.wrap(bytes, 0, size)), side, mostPixels, isOwn) { ByteArrayInputStream(bytes, 0, size) }
 
-private fun decodePhoto(source: ImageDecoder.Source, side: Int, open: () -> InputStream): Bitmap? = runCatching {
+private fun decodePhoto(source: ImageDecoder.Source, side: Int, mostPixels: Long = Long.MAX_VALUE, isOwn: Boolean = false, open: () -> InputStream): Bitmap? = runCatching {
     ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
         val (width, height) = info.size.width to info.size.height
-        require(width.toLong() * height <= if (info.isAnimated || info.mimeType == "image/gif") MAX_MOVING_PIXELS else MAX_PIXELS)
+        require(width.toLong() * height <= minOf(mostPixels, PhotoLimits.mostPoints(info.mimeType, info.isAnimated, isOwn)))
         decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
         val longest = maxOf(width, height)
         val part = partFor(longest, side)
@@ -34,7 +33,7 @@ private fun decodePhoto(source: ImageDecoder.Source, side: Int, open: () -> Inpu
             decoder.setTargetSize((width.toLong() * side / longest).toInt().coerceAtLeast(1), (height.toLong() * side / longest).toInt().coerceAtLeast(1))
         }
     }
-}.getOrNull() ?: if (Build.VERSION.SDK_INT < 29) decodeSideways(side, open) else null
+}.getOrNull() ?: if (Build.VERSION.SDK_INT < 29) decodeSideways(side, mostPixels, open) else null
 
 /** 2 for half the size, 3 for a third, if that comes close to [side]. Android then never has the photo in a larger size in its memory. */
 private fun partFor(longest: Int, side: Int): Int {
@@ -43,7 +42,7 @@ private fun partFor(longest: Int, side: Int): Int {
 }
 
 /** Android 9 can't make a JPEG smaller that is saved sideways, and phones save most photos like that. */
-private fun decodeSideways(side: Int, open: () -> InputStream): Bitmap? = runCatching {
+private fun decodeSideways(side: Int, mostPixels: Long, open: () -> InputStream): Bitmap? = runCatching {
     val head = ByteArray(256 * 1024)
     val read = open().use { stream ->
         var at = 0
@@ -55,7 +54,7 @@ private fun decodeSideways(side: Int, open: () -> InputStream): Bitmap? = runCat
     val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
     open().use { BitmapFactory.decodeStream(it, null, options) }
     val longest = maxOf(options.outWidth, options.outHeight)
-    require(longest > 0 && options.outWidth.toLong() * options.outHeight <= MAX_PIXELS)
+    require(longest > 0 && options.outWidth.toLong() * options.outHeight <= minOf(mostPixels, PhotoLimits.MOST_STILL_POINTS))
     options.inJustDecodeBounds = false
     // It only knows 2, 4, 8 and so on.
     options.inSampleSize = Integer.highestOneBit(partFor(longest, side).takeIf { it.countOneBits() == 1 && it > 1 } ?: (longest / side)).coerceAtLeast(1)
@@ -81,7 +80,7 @@ fun photoThatFits(resolver: ContentResolver, photo: Uri, maxBytes: Int): ByteArr
     toJpeg(ImageDecoder.createSource(resolver, photo), maxBytes) { requireNotNull(resolver.openInputStream(photo)) }
 
 private fun toJpeg(source: ImageDecoder.Source, maxBytes: Int, open: () -> InputStream): ByteArray {
-    val bitmap = requireNotNull(decodePhoto(source, LARGE_SIDE, open)) { "This image can't be read." }
+    val bitmap = requireNotNull(decodePhoto(source, LARGE_SIDE, isOwn = true, open = open)) { "This image can't be read." }
     return try {
         requireNotNull(listOf(90, 80, 65).firstNotNullOfOrNull { quality -> bitmap.compressed(Bitmap.CompressFormat.JPEG, quality).takeIf { it.size <= maxBytes } }) { HaydnErrorCopy.LARGE_FILE }
     } finally {
@@ -101,7 +100,7 @@ fun squareIcon(picture: ByteArray): ByteArray = smallSquare(picture, listOf(ICON
 fun profilePicture(picture: ByteArray): ByteArray = smallSquare(picture, listOf(192, 160, 128, 96), EventKind.Profile.MAX_PICTURE_BYTES)
 
 private fun smallSquare(picture: ByteArray, sides: List<Int>, mostBytes: Int): ByteArray {
-    val whole = requireNotNull(decodePhoto(picture, side = 1024)) { "This image can't be read." }
+    val whole = requireNotNull(decodePhoto(picture, side = 1024, isOwn = true)) { "This image can't be read." }
     val side = minOf(whole.width, whole.height)
     val square = Bitmap.createBitmap(whole, (whole.width - side) / 2, (whole.height - side) / 2, side, side)
     @Suppress("DEPRECATION")

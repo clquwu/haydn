@@ -94,8 +94,8 @@ internal fun BetaConversation.withGroup(b: PersistedBetaBundle, mayContact: (Str
 internal fun GroupSecrets.wakeChannel(): String? = current.firstOrNull()?.let { wakeChannel(it.box.id, "group") }
 
 /** Where to tell of something new, and on which servers. Phones that don't know the newest boxes listen at those before. */
-internal fun GroupSecrets.channelsToWake(nowMs: Long): Map<String, List<String>> =
-    boxesToWake(nowMs).associate { boxes -> wakeChannel(boxes.first().id, "group") to boxes.map { clean(it.server) }.distinct() }
+internal fun GroupSecrets.channelsToWake(nowMs: Long, mayContact: (String) -> Boolean): Map<String, List<String>> =
+    boxesToWake(nowMs).associate { boxes -> wakeChannel(boxes.first().id, "group") to boxes.map { clean(it.server) }.distinct().filter(mayContact) }
 
 // --- Proving whose key it is ---
 
@@ -273,7 +273,7 @@ internal fun PersistedBetaBundle.withPostsSettled(group: String): PersistedBetaB
 private fun AndroidHaydnBetaController.wakeGroup(group: String, kind: WakeKind) {
     val secrets = bundle.smallGroups[group]?.shared ?: return
     val relay = relayClient()
-    for ((channel, servers) in secrets.channelsToWake(PlatformCrypto.nowEpochMillis())) {
+    for ((channel, servers) in secrets.channelsToWake(PlatformCrypto.nowEpochMillis(), ::mayContact)) {
         // This phone listens there too, and has nothing to tell its user.
         readUpTo = readUpTo.withRead(channel, android.os.SystemClock.elapsedRealtime() + OWN_WAKE_MS)
         for (server in servers) controllerScope.launch { tellUntilHeard({ kind }) { relay.postWake(channel, it, server) } }

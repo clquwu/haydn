@@ -491,7 +491,7 @@ private suspend fun loadAttachment(
         // Converted before the user confirms the name and the size.
         val smaller = runCatching { if (bytes == null) photoThatFits(resolver, uri, most) else heifToJpeg(bytes, most) }
             .getOrNull() ?: throw AttachmentReadError("Couldn’t read that photo.")
-        val preview = decodePhoto(smaller, side = 512) ?: throw AttachmentReadError("Couldn’t read that photo.")
+        val preview = decodePhoto(smaller, side = 512, isOwn = true) ?: throw AttachmentReadError("Couldn’t read that photo.")
         val hadPlace = if (bytes != null) ExifStripper.hasPlace(bytes) else runCatching {
             resolver.openInputStream(uri)?.use { ExifInterface(it).getLatLong(FloatArray(2)) }
         }.getOrNull() == true
@@ -499,7 +499,7 @@ private suspend fun loadAttachment(
     }
     if (bytes.isEmpty()) throw AttachmentReadError("That file is empty. Choose another file.")
     val preview = if (!keyboardGif && mime.startsWith("image/")) {
-        decodePhoto(bytes, side = 512) ?: run {
+        decodePhoto(bytes, side = 512, isOwn = true) ?: run {
             bytes.fill(0)
             // Sending would refuse it too, because Haydn can't remove what may be hidden in it.
             throw AttachmentReadError(if (isInlinePhotoType(mime)) "Couldn’t read that photo." else "Haydn can’t send this kind of picture. Choose a JPEG, PNG, WebP or GIF.")

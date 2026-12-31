@@ -16,7 +16,7 @@ suspend fun smallerPhoto(photo: ByteArray, mimeType: String): SmallerPhoto? = wi
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
     BitmapFactory.decodeByteArray(photo, 0, photo.size, bounds)
     if (!canBeSmaller(photo, mimeType, bounds.outWidth, bounds.outHeight)) return@withContext null
-    val bitmap = decodePhoto(photo, side = SMALLER_PHOTO_SIDE) ?: return@withContext null
+    val bitmap = decodePhoto(photo, side = SMALLER_PHOTO_SIDE, isOwn = true) ?: return@withContext null
     try {
         // Otherwise newer phones add a second picture for bright screens.
         if (Build.VERSION.SDK_INT >= 34) bitmap.gainmap = null

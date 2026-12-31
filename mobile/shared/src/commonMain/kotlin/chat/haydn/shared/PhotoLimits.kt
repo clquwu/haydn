@@ -12,8 +12,17 @@ internal object PhotoLimits {
     const val MOST_POINTS = 64_000_000L
     /** For a PNG with 16 bits for each color. 64 million points took 717 MB on Android 9. */
     const val MOST_DEEP_POINTS = 24_000_000L
+    /** For a photo that is decoded piece by piece. */
+    const val MOST_STILL_POINTS = 220_000_000L
     /** Points times steps. */
     const val MOST_WORK = 1_600_000_000L
+
+    /** Other kinds than JPEG and PNG are in memory in full size, however small they are shown. Only the user's own may be larger. */
+    fun mostPoints(mimeType: String, isMoving: Boolean, isOwn: Boolean): Long = when {
+        isMoving || mimeType == "image/gif" -> MOST_DEEP_POINTS
+        isOwn || mimeType == "image/jpeg" || mimeType == "image/png" -> MOST_STILL_POINTS
+        else -> MOST_DEEP_POINTS
+    }
 
     private val PNG = byteArrayOf(0x89.toByte(), 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a)
 

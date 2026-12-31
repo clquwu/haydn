@@ -31,7 +31,7 @@ internal fun rememberSpaceIcons(spaces: List<BetaSpace>, controller: HaydnBetaCo
         icons = icons.filterKeys { id -> wanted.any { it.second == id } }
         for ((space, id) in wanted) if (id !in icons) {
             val picture = controller.spaceIcon(space) ?: continue
-            val icon = withContext(Dispatchers.Default) { decodePhoto(picture, side = 256)?.asImageBitmap() } ?: continue
+            val icon = withContext(Dispatchers.Default) { decodePhoto(picture, side = 256, mostPixels = MOST_ICON_PIXELS)?.asImageBitmap() } ?: continue
             icons = icons + (id to icon)
         }
     }
@@ -47,7 +47,7 @@ internal fun SpaceLook(space: BetaSpace, controller: HaydnBetaController, action
     var chosen by remember(manifest.icon) { mutableStateOf<ByteArray?>(null) }
     val shown by produceState<ImageBitmap?>(null, manifest.icon, chosen) {
         val bytes = chosen ?: controller.spaceIcon(space.id)
-        value = bytes?.takeIf { it.isNotEmpty() }?.let { withContext(Dispatchers.Default) { decodePhoto(it, side = 256)?.asImageBitmap() } }
+        value = bytes?.takeIf { it.isNotEmpty() }?.let { withContext(Dispatchers.Default) { decodePhoto(it, side = 256, mostPixels = MOST_ICON_PIXELS)?.asImageBitmap() } }
     }
     val pick = rememberPicturePicker(action, ::squareIcon) { chosen = it }
     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
