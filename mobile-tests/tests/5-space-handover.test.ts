@@ -18,6 +18,10 @@ const both = () => ['space', 'space2'].map((hub) => {
   return `${hub}: ${JSON.stringify({ name: manifest?.name, revision: manifest?.manifest_revision, owner: manifest?.founder_account_hex, admins: manifest?.admin_accounts, members, changes })}`;
 }).join('\nHANDOVER ');
 
+/** Who owns the Space, as one of the two servers has written it down. */
+const ownerOn = (hub: 'space' | 'space2'): string =>
+  JSON.parse(readFileSync(join(__dirname, '../.run', `${hub}-data/spaces`, id, 'meta.json'), 'utf8')).manifest.founder_account_hex;
+
 test.describe.configure({ mode: 'serial' });
 test.afterAll(() => servers('servers'));
 
@@ -186,6 +190,67 @@ test('giving a Space away goes on after the app was closed in the middle', async
     return;
   }
   throw new Error('The Space was never given away');
+});
+
+test('a first server that was off hears of the new owner from the old one', async ({ phones: { alice, bob } }) => {
+  test.setTimeout(800_000);
+  const beforeOwner = ownerOn('space');
+  try {
+    adb(bob, 'shell', 'am', 'force-stop', APP);
+    servers('stop', 'space');
+    await give(alice, 'Bob');
+    const nextOwner = ownerOn('space2');
+    expect(nextOwner).not.toBe(beforeOwner);
+    // Restart Alice so the handover note has to come from disk.
+    adb(alice, 'shell', 'am', 'force-stop', APP);
+    await alice.launchApp(APP);
+    await openTab(alice, 'Spaces');
+    await openChannel(alice, 'general');
+    servers('servers');
+    const back = Date.now();
+    await expect.poll(() => ownerOn('space'), { timeout: 300_000, intervals: [5_000] }).toBe(nextOwner);
+    console.log(`HANDOVER the first server heard of the new owner from the old one ${Math.round((Date.now() - back) / 1_000)} s after it was back`);
+    await bob.launchApp(APP);
+    await openTab(bob, 'Spaces');
+    await openChannel(bob, 'general');
+    await expect.poll(() => mayRename(bob), { timeout: 120_000, intervals: [5_000] }).toBe(true);
+    await rename(bob, `First ${tag}`);
+    await shows(alice, `First ${tag}`);
+  } catch (e) {
+    console.log(`HANDOVER ${both()}`);
+    throw e;
+  } finally {
+    servers('servers');
+  }
+});
+
+test('a first server that was off hears of the new owner from the new one', async ({ phones: { alice, bob } }) => {
+  test.setTimeout(800_000);
+  const beforeOwner = ownerOn('space');
+  try {
+    servers('stop', 'space');
+    await give(bob, 'Alice');
+    const nextOwner = ownerOn('space2');
+    expect(nextOwner).not.toBe(beforeOwner);
+    // Stop Bob before the first server comes back, so Alice's phone has to bring the proof.
+    adb(bob, 'shell', 'am', 'force-stop', APP);
+    await openChannel(alice, 'general');
+    await expect.poll(() => mayRename(alice), { timeout: 120_000, intervals: [5_000] }).toBe(true);
+    servers('servers');
+    const back = Date.now();
+    await expect.poll(() => ownerOn('space'), { timeout: 300_000, intervals: [5_000] }).toBe(nextOwner);
+    console.log(`HANDOVER the first server heard of the new owner from the new one ${Math.round((Date.now() - back) / 1_000)} s after it was back`);
+    await rename(alice, `Back ${tag}`);
+    await bob.launchApp(APP);
+    await openTab(bob, 'Spaces');
+    await openChannel(bob, 'general');
+    await shows(bob, `Back ${tag}`);
+  } catch (e) {
+    console.log(`HANDOVER ${both()}`);
+    throw e;
+  } finally {
+    servers('servers');
+  }
 });
 
 test('the Space is deleted for both, with one server off', async ({ phones: { alice, bob } }) => {
