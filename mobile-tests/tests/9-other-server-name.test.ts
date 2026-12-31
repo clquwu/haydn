@@ -7,10 +7,12 @@ test.beforeAll(({ phones: { alice, bob } }) => startOver(alice, bob));
 // Alice and Bob have no server in common.
 const name = `bob_${Date.now().toString(36).slice(-6)}`;
 const THEIRS = '10.0.2.2:8791';
+// Over https the app adds the other server from the signed list, so they would have both in common. See 9-one-listed-server.
+test.skip(!!process.env.HAYDN_LOCAL_HTTPS, 'needs servers that are on no list');
 
 test('somebody on another server can be found by username', async ({ phones: { alice, bob } }) => {
   test.setTimeout(240_000);
-  await createAccount(alice, 'Alice', undefined, 'http://10.0.2.2:8787');
+  await createAccount(alice, 'Alice', undefined, `http://10.0.2.2:8787`);
   await createAccount(bob, 'Bob', undefined, `http://${THEIRS}`);
   await openTab(bob, 'You');
   await text(bob, 'Username').first().tap();

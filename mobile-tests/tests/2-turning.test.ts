@@ -1,3 +1,4 @@
+import { talks } from './support/calls';
 import { expect, test, type Phone } from './support/phones';
 import { adb, arrivesBelow, openChat, openFiles, openTab, pushFixture, send, sendNewestPhoto, text } from './support/haydn';
 
@@ -83,14 +84,13 @@ test('chat info stays open while the phone is turned and its look changes', asyn
 });
 
 test('a call goes on when the phone changes between light and dark', async ({ phones: { alice, bob } }) => {
-  const timer = /^\d\d:\d\d$/;
   await alice.screen.getByLabel('Audio call').tap();
   await bob.screen.getByLabel('Answer with audio').tap();
-  for (const phone of [alice, bob]) await expect(text(phone, timer)).toBeVisible();
+  for (const phone of [alice, bob]) await talks(phone);
   for (const dark of [true, false]) {
     for (const phone of [alice, bob]) setDark(phone, dark);
     await wait(3);
-    for (const phone of [alice, bob]) await expect(text(phone, timer)).toBeVisible();
+    for (const phone of [alice, bob]) await talks(phone);
   }
   await alice.screen.getByLabel('End call').tap();
   for (const phone of [alice, bob]) await expect(phone.screen.getByLabel('Attach photo or file')).toBeVisible();
@@ -109,7 +109,7 @@ test('everything needed can be reached with the largest text', async ({ phones: 
   }
   await alice.screen.getByLabel('Audio call').tap();
   await bob.screen.getByLabel('Answer with audio').tap();
-  await expect(text(alice, /^\d\d:\d\d$/)).toBeVisible();
+  await talks(alice);
   for (const label of ['Mute microphone', 'Turn speaker on', 'End call']) await expect(alice.screen.getByLabel(label)).toBeVisible();
   await alice.screen.getByLabel('End call').tap();
   for (const tab of ['Chats', 'Spaces', 'You'] as const) await openTab(alice, tab);

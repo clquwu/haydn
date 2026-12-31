@@ -1,8 +1,8 @@
+import { talks } from './support/calls';
 import { APP, expect, test, type Phone } from './support/phones';
-import { adb, fill, lock, openChannel, openChat, openTab, send, text, unlock } from './support/haydn';
+import { adb, fill, lock, openChannel, openChat, openTab, send, settingsRow, text, unlock } from './support/haydn';
 
 // Needs the chat from 1-chat.test.ts and the Space from 4-groups-spaces.test.ts.
-const timer = /^\d\d:\d\d$/;
 const tag = Date.now().toString(36).slice(-4);
 const wait = (seconds: number) => new Promise((done) => setTimeout(done, seconds * 1_000));
 const crashes = (phone: Phone) => adb(phone, 'shell', 'logcat -d -s AndroidRuntime:E').split('\n').filter((line) => line.includes('FATAL')).length;
@@ -24,8 +24,8 @@ test('a call takes the microphone from a voice channel', async ({ phones: { alic
 
   await bob.screen.getByLabel('Audio call').tap();
   await alice.screen.getByLabel('Answer with audio').tap();
-  await expect(text(alice, timer)).toBeVisible();
-  await expect(text(bob, timer)).toBeVisible();
+  await talks(alice);
+  await talks(bob);
   // Leaving the channel must not take the call's sound with it.
   await wait(8);
   // Android 9 only says it in its list of changes.
@@ -64,7 +64,8 @@ test('locking the phone during a call that nobody answers keeps the missed call'
   lock(bob);
   try { await wait(55); } finally { await unlock(bob); }
   expect(crashes(bob)).toBe(before);
-  if (await alice.screen.getByLabel('End call').isVisible()) await alice.screen.getByLabel('End call').tap();
+  // It can end by itself in between.
+  if (await alice.screen.getByLabel('End call').isVisible()) await alice.screen.getByLabel('End call').tap({ timeout: 2_000 }).catch(() => {});
   adb(bob, 'shell', 'am start -n chat.haydn.app/.MainActivity');
   await openTab(bob, 'Chats');
   await expect(text(bob, /Missed audio call/).first()).toBeVisible();
@@ -126,4 +127,21 @@ test('nothing goes around a proxy that is down', async ({ phones: { alice, bob }
     await setProxy('');
   }
   await expect(text(bob, `Through the proxy ${tag}`)).toBeVisible({ timeout: 45_000 });
+});
+
+test('hiding the IP address ends a voice channel, where the others see it', async ({ phones: { alice, bob } }) => {
+  test.setTimeout(150_000);
+  const hide = async () => { await (await settingsRow(alice, 'Hide my IP address from contacts')).tap(); };
+  for (const phone of [alice, bob]) await joinVoice(phone);
+  await expect(alice.screen.getByLabel('Leave voice channel')).toBeVisible({ timeout: 45_000 });
+  await hide();
+  try {
+    await openTab(alice, 'Spaces');
+    await expect(alice.screen.getByLabel('Leave voice channel')).not.toBeVisible();
+    // Bob is still in it.
+    await expect(bob.screen.getByLabel('Leave voice channel')).toBeVisible();
+  } finally {
+    await hide();
+  }
+  await bob.screen.getByLabel('Leave voice channel').tap();
 });

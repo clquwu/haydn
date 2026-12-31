@@ -1,8 +1,8 @@
+import { talks } from './support/calls';
 import { expect, test, type Phone } from './support/phones';
 import { adb, arrivesBelow, openChat, send, servers, setOffline, text } from './support/haydn';
 
 // Needs the chat between Alice and Bob from 1-chat.test.ts, and `turnserver` (brew install coturn).
-const timer = /^\d\d:\d\d$/;
 const tag = Date.now().toString(36).slice(-4);
 const wait = (seconds: number) => new Promise((done) => setTimeout(done, seconds * 1_000));
 const composer = (phone: Phone) => phone.screen.getByLabel('Attach photo or file');
@@ -10,7 +10,7 @@ const composer = (phone: Phone) => phone.screen.getByLabel('Attach photo or file
 async function connect(from: Phone, to: Phone, kind: 'Audio' | 'Video') {
   await from.screen.getByLabel(`${kind} call`).tap();
   await to.screen.getByLabel(`Answer with ${kind.toLowerCase()}`).tap();
-  for (const phone of [from, to]) await expect(text(phone, timer)).toBeVisible();
+  for (const phone of [from, to]) await talks(phone);
 }
 
 test.beforeEach(async ({ phones: { alice, bob } }) => {
@@ -37,7 +37,7 @@ test('cameras can be turned off, on and around during a video call', async ({ ph
   }
   await expect(text(bob, /video call/i).first()).toBeVisible();
   await wait(3);
-  for (const phone of [alice, bob]) await expect(text(phone, timer)).toBeVisible();
+  for (const phone of [alice, bob]) await talks(phone);
   await bob.screen.getByLabel('End call').tap();
   for (const phone of [alice, bob]) await expect(composer(phone)).toBeVisible();
 });
@@ -51,7 +51,7 @@ test('turning the phone during a video call changes nothing else', async ({ phon
       await wait(2);
       await expect(alice.screen.getByLabel('End call')).toBeVisible();
       await expect(alice.screen.getByLabel('Turn video off')).toBeVisible();
-      for (const phone of [alice, bob]) await expect(text(phone, timer)).toBeVisible();
+      for (const phone of [alice, bob]) await talks(phone);
     }
   } finally {
     adb(alice, 'shell', 'settings put system user_rotation 0');
@@ -99,7 +99,7 @@ test('a call stops a recording, which waits to be sent', async ({ phones: { alic
   await expect(text(alice, /^Recording · ([3-9]|\d\d)s/)).toBeVisible();
   await bob.screen.getByLabel('Audio call').tap();
   await alice.screen.getByLabel('Answer with audio').tap();
-  for (const phone of [alice, bob]) await expect(text(phone, timer)).toBeVisible();
+  for (const phone of [alice, bob]) await talks(phone);
   await bob.screen.getByLabel('End call').tap();
   await expect(text(alice, /^Review voice note · /)).toBeVisible();
 

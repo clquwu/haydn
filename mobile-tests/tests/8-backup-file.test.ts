@@ -1,5 +1,5 @@
 import { APP, expect, test, type Phone } from './support/phones';
-import { adb, allow, enterPin, field, fill, openTab, setupStep, text, useServers } from './support/haydn';
+import { adb, allow, enterPin, field, fill, openTab, setupStep, skipLockStep, text, useServers } from './support/haydn';
 
 // Needs the chat from 1-chat.test.ts. Bob's words must not be marked as saved yet, or the file asks for them. It replaces Bob's phone.
 const RELAY = process.env.HAYDN_RELAY_URL ?? 'http://10.0.2.2:8787';
@@ -18,7 +18,7 @@ test('an account can be moved with a backup file, and its messages come back', a
   await openTab(bob, 'You');
 
   await (await scrollTo(bob, 'Back up messages now')).tap();
-  await enterPin(bob, () => text(bob, /^Backed up \d+ new message|^Message backup is up to date/).isVisible());
+  await expect(text(bob, /^Backed up \d+ new message|^Message backup is up to date/)).toBeVisible({ timeout: 40_000 });
 
   await bob.screen.swipe('down');
   await (await scrollTo(bob, 'Encrypted key backup')).tap();
@@ -72,17 +72,17 @@ test('an account can be moved with a backup file, and its messages come back', a
   await fill(bob.screen.getByRole('textfield').last(), 'wrong password 123');
   await bob.screen.keyboard.hide();
   await text(bob, 'Unlock backup').tap();
-  await enterPin(bob, () => text(bob, /^Couldn’t unlock the backup/).isVisible());
+  await expect(text(bob, /^Couldn’t unlock the backup/)).toBeVisible({ timeout: 40_000 });
   await fill(bob.screen.getByRole('textfield').last(), password);
   await bob.screen.keyboard.hide();
   await text(bob, 'Unlock backup').tap();
-  await enterPin(bob, () => text(bob, 'Backup unlocked.').isVisible());
+  await expect(text(bob, 'Backup unlocked.')).toBeVisible({ timeout: 40_000 });
   adb(bob, 'shell', `rm ${file}`);
 
   await setupStep(bob, 'Continue', 'Almost there');
   await expect.poll(() => field(bob, 0).getText()).toContain('Bob');
   await (await scrollTo(bob, 'Restore Haydn account')).tap();
-  await enterPin(bob, () => bob.screen.getByLabel('New chat').isVisible());
+  await skipLockStep(bob);
   await text(bob, 'Alice').last().tap();
   await expect(text(bob, 'Archived · Read only')).toBeVisible();
   // The other tests have added a lot below it since.

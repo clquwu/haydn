@@ -1,33 +1,19 @@
 import { expect, test, type Phone } from './support/phones';
-import { adb, openChannel, openTab, send, text } from './support/haydn';
+import { adb, closeSpaceSheet, openChannel, openTab, send, tapInSheet, text } from './support/haydn';
 
 // Needs the Space from 4-groups-spaces.test.ts, which Alice owns and Bob has joined.
-const SCREEN_BOTTOM = 2200;
 const tag = Date.now().toString(36).slice(-4);
 
 async function tap(phone: Phone, label: string | RegExp, last = false) {
   // The button in the question that asks again. Until that is open, this would tap the first one once more.
   if (last) await expect(text(phone, 'Cancel')).toBeVisible();
-  const found = last ? text(phone, label).last() : text(phone, label).first();
-  await found.scrollIntoViewIfNeeded();
-  // A tap on the last strip of the screen goes to Android's own bar.
-  const box = await found.boundingBox();
-  if (box && box.y + box.height > SCREEN_BOTTOM) await phone.screen.swipe('up');
-  await found.tap();
+  await tapInSheet(phone, last ? text(phone, label).last() : text(phone, label).first());
 }
 
 async function openInfo(phone: Phone, section: string) {
   await phone.screen.keyboard.hide();
   await phone.screen.getByLabel('Space info and members').tap();
   await tap(phone, section);
-}
-
-async function closeSheet(phone: Phone) {
-  await phone.screen.keyboard.hide();
-  // A sheet stays open while something is being saved, and ignores the back button.
-  await expect(phone.screen.getByLabel('Close Space info')).toBeEnabled();
-  adb(phone, 'shell', 'input keyevent KEYCODE_BACK');
-  await expect(phone.screen.getByLabel('Drag handle')).not.toBeVisible();
 }
 
 test.beforeAll(async ({ phones: { alice, bob } }) => {
@@ -75,9 +61,7 @@ test('a moderator can move people on and off the stage', async ({ phones: { alic
   await openInfo(alice, 'Audio stage');
   await openInfo(bob, 'Audio stage');
   const press = async (label: string) => {
-    const button = alice.screen.getByLabel(label);
-    await button.scrollIntoViewIfNeeded();
-    await button.tap();
+    await tapInSheet(alice, alice.screen.getByLabel(label));
   };
   await press('Move to audience, Bob');
   await tap(bob, 'Raise hand');
@@ -89,7 +73,7 @@ test('a moderator can move people on and off the stage', async ({ phones: { alic
   await expect(alice.screen.getByLabel('Unmute Bob')).toBeVisible();
   await press('Unmute Bob');
   for (const phone of [alice, bob]) {
-    await closeSheet(phone);
+    await closeSpaceSheet(phone);
     const channels = phone.screen.getByLabel('Show channels or swipe right');
     if (await channels.isVisible()) await channels.tap();
     await phone.screen.getByLabel('Leave voice channel').tap();
@@ -105,7 +89,7 @@ test('a Space can be handed to another owner and back', async ({ phones: { alice
     await tap(from, 'Transfer ownership');
     await tap(from, 'Transfer ownership', true);
     await expect(text(from, 'Ownership transferred.')).toBeVisible();
-    await closeSheet(from);
+    await closeSpaceSheet(from);
     // The new owner's phone has to notice by itself.
     await openChannel(to, 'general');
     await new Promise((done) => setTimeout(done, 22_000));

@@ -56,7 +56,7 @@ test('a copied link can be pasted, and fills in the form', async ({ phones: { al
   await joinForm(bob);
   await fill(field(bob, 0), `haydn://space/${id}?code=${code}&hub=${encodeURIComponent(HUB)}`);
   await expect.poll(() => field(bob, 1).getText()).toContain(code);
-  await expect.poll(() => field(bob, 2).getText()).toContain(HUB);
+  await expect.poll(() => field(bob, 3).getText()).toContain(HUB);
   await bob.screen.keyboard.hide();
   await text(bob, 'Join Space').last().tap();
   await expect(text(bob, '2 members')).toBeVisible();
@@ -77,15 +77,15 @@ test('broken links and wrong codes don’t let anybody in, and typing the ID and
   await expect(text(bob, 'Check the link or enter the Space ID and invite code.')).toBeVisible();
   await fill(field(bob, 0), id);
   await fill(field(bob, 1), code.replace(/./g, 'a'));
-  await fill(field(bob, 2), HUB);
+  await fill(field(bob, 3), HUB);
   await bob.screen.keyboard.hide();
   await text(bob, 'Join Space').last().tap();
   await expect(text(bob, /^(Check the hub address and Space details|.*invite)/i).last()).toBeVisible();
   await expect(text(bob, 'Space ID or invite link')).toBeVisible();
-  await fill(field(bob, 2), 'not an address');
+  await fill(field(bob, 3), 'not an address');
   await bob.screen.keyboard.hide();
   await expect(text(bob, 'Use an HTTPS address or a local test hub.')).toBeVisible();
-  await fill(field(bob, 2), HUB);
+  await fill(field(bob, 3), HUB);
   await fill(field(bob, 1), code);
   await bob.screen.keyboard.hide();
   await text(bob, 'Join Space').last().tap();

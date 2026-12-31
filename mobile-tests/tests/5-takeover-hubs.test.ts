@@ -1,10 +1,10 @@
 import { spawnSync } from 'node:child_process';
 import { join } from 'node:path';
 import { expect, test, type Phone } from './support/phones';
-import { adb, fill, joinSpace, openChannel, openTab, send, servers, tapAdd, text } from './support/haydn';
+import { adb, addBackupHub, fill, joinSpace, openChannel, openTab, send, servers, tapAdd, tapInSheet, text } from './support/haydn';
 
 // Needs Alice and Bob from 1-chat.test.ts and the Space from 4-groups-spaces.test.ts. Makes a Space of its own on both hubs.
-const hubs = ['http://10.0.2.2:8788', 'http://10.0.2.2:8789'];
+const hubs = [process.env.HAYDN_HUB_URL ?? 'http://10.0.2.2:8788', process.env.HAYDN_HUB2_URL ?? 'http://10.0.2.2:8789'];
 const tag = Date.now().toString(36).slice(-4);
 const name = `Owners ${tag}`;
 let id = '';
@@ -12,13 +12,11 @@ const stored = (hub: 'space' | 'space2', words: string) =>
   spawnSync('grep', ['-rq', words, join(__dirname, `../.run/${hub}-data/spaces`, id)]).status === 0;
 
 test.describe.configure({ mode: 'serial' });
-test.skip(!!process.env.HAYDN_HUB_URL, 'Needs both local servers.');
+test.skip(!!process.env.HAYDN_HUB_URL && !process.env.HAYDN_LOCAL_HTTPS, 'Needs both local servers.');
 test.afterAll(() => { for (const hub of ['space', 'space2']) servers('resume', hub); });
 
 async function tap(phone: Phone, label: string, last = false) {
-  const found = last ? text(phone, label).last() : text(phone, label).first();
-  for (let i = 0; i < 10 && !(await found.isVisible()); i++) await phone.screen.swipe('up');
-  await found.tap();
+  await tapInSheet(phone, last ? text(phone, label).last() : text(phone, label).first());
 }
 async function closeSheet(phone: Phone) {
   await phone.screen.keyboard.hide();
@@ -41,7 +39,7 @@ async function rename(phone: Phone, topic: string) {
 }
 
 test('a new owner takes over on both hubs', async ({ phones: { alice, bob } }) => {
-  test.setTimeout(300_000);
+  test.setTimeout(360_000);
   await openTab(alice, 'Spaces');
   await tapAdd(alice);
   await text(alice, 'Create Space').first().tap();
@@ -56,19 +54,14 @@ test('a new owner takes over on both hubs', async ({ phones: { alice, bob } }) =
   if (!(await text(alice, '2 hubs').isVisible())) {
     await alice.screen.getByLabel('Space info and members').first().tap();
     await tap(alice, 'Hub settings');
-    const add = text(alice, 'Add backup hub');
-    for (let i = 0; i < 8 && !(await add.isVisible()); i++) await alice.screen.swipe('up');
-    const fields = alice.screen.getByRole('textfield');
-    await fill(fields.nth((await fields.count()) - 2), hubs[1]);
-    await alice.screen.keyboard.hide();
-    await tap(alice, 'Add backup hub');
-    await expect(text(alice, 'Hub added.')).toBeVisible({ timeout: 30_000 });
+    await addBackupHub(alice, hubs[1]);
     await closeSheet(alice);
   }
   await joinSpace(bob, name, `haydn://space/${id}?code=${code}&hub=${encodeURIComponent(hubs[0])}&hub2=${encodeURIComponent(hubs[1])}`);
   for (const phone of [alice, bob]) await openChannel(phone, 'general');
   await send(alice, `Mine for now ${tag}`);
-  await expect.poll(() => stored('space2', `Mine for now ${tag}`), { timeout: 90_000 }).toBe(true);
+  // Copied a minute after the last copy, by a phone that looks for changes every 20 seconds.
+  await expect.poll(() => stored('space2', `Mine for now ${tag}`), { timeout: 120_000 }).toBe(true);
 
   await alice.screen.keyboard.hide();
   await alice.screen.getByLabel('Space info and members').tap();
@@ -79,7 +72,7 @@ test('a new owner takes over on both hubs', async ({ phones: { alice, bob } }) =
   await expect(text(alice, 'Ownership transferred.')).toBeVisible();
   await closeSheet(alice);
   await send(bob, `Mine now ${tag}`);
-  await expect.poll(() => stored('space2', `Mine now ${tag}`), { timeout: 90_000 }).toBe(true);
+  await expect.poll(() => stored('space2', `Mine now ${tag}`), { timeout: 120_000 }).toBe(true);
 
   // Only the second hub answers, and it has to know who the owner is.
   servers('pause', 'space');

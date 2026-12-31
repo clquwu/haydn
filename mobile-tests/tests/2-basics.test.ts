@@ -1,3 +1,4 @@
+import { writeFileSync } from 'node:fs';
 import { APP, expect, test, type Phone } from './support/phones';
 import { adb, allow, arrivesBelow, notifications, openActions, openChat, openTab, pushFixture, send, tapAction, sendNewestPhoto, text } from './support/haydn';
 
@@ -56,6 +57,9 @@ test('the text of a message can be copied', async ({ phones: { alice, bob } }) =
   await send(alice, `Copy me ${tag}`);
   await openActions(bob, `Copy me ${tag}`);
   await tapAction(bob, 'Copy text');
+  // Its preview is on top of the app, where the test tool can't look, so this is for the eye: it must not show the text.
+  await new Promise((next) => setTimeout(next, 1_200));
+  writeFileSync(test.info().outputPath('copied.png'), await bob.screen.screenshot());
   // Android shows what was copied above the composer for some seconds.
   await new Promise((next) => setTimeout(next, 8_000));
   await composer(bob).tap();

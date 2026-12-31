@@ -110,6 +110,8 @@ test('a GIF from the server can be sent to a channel', async ({ phones: { alice,
   await alice.screen.getByLabel('GIFs').tap();
   await text(alice, 'Trending').first().tap();
   await expect(alice.screen.getByLabel('Favorite GIF').nth(1)).toBeVisible();
+  // Without a preview there is nothing to tap yet.
+  await expect(alice.screen.getByLabel('Loading GIF')).toHaveCount(0, { timeout: 20_000 });
   // The star is in the corner of its GIF. The titles are different on every server.
   const star = (await alice.screen.getByLabel('Favorite GIF').first().boundingBox())!;
   await alice.screen.tap(star.x - 20, star.y + star.height + 20);
@@ -138,6 +140,9 @@ test('a photo chosen without a network waits and is sent later', async ({ phones
 test('a photo in a private vault shows there too', async ({ phones: { alice, bob } }) => {
   await openChannel(alice, 'core-vault');
   await openChannel(bob, 'core-vault');
+  // Somebody who left the Space and came back decides again.
+  await expect(text(bob, /^(Private vault · Encrypted|Use this group)$/).first()).toBeVisible();
+  if (await text(bob, 'Use this group').isVisible()) await text(bob, 'Use this group').tap();
   const before = await line(alice, bob, 'Vault photo');
   await sendPhoto(alice, `haydn-vault-${tag}.png`);
   await arrivesBelow(bob, photos(bob), before);

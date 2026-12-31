@@ -1,5 +1,7 @@
-import { APP, expect, type Phone } from './phones';
-import { adb, allow, enterPin, field, fill, setupStep, text, useServers, settingsRow } from './haydn';
+import { execFileSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
+import { APP, expect, serial, type Phone } from './phones';
+import { adb, allow, enterPin, field, fill, openTab, settingsRow, setupStep, skipLockStep, tapInSheet, text, useServers } from './haydn';
 
 /** Reads the 24 words in the settings, as their owner would. */
 export async function readWords(phone: Phone) {
@@ -25,17 +27,32 @@ export async function readWords(phone: Phone) {
   return words.join(' ');
 }
 
-/** What a lost phone leaves: Haydn is empty and nothing of the account is on it. */
-export function emptyPhone(phone: Phone) {
+/** Otherwise the message backup only runs every 4 to 8 hours, after the very first messages. */
+export async function backUp(phone: Phone) {
+  await openTab(phone, 'You');
+  await tapInSheet(phone, text(phone, 'Back up messages now'));
+  await expect(text(phone, /^Backed up \d+ new message|^Message backup is up to date/)).toBeVisible({ timeout: 40_000 });
+}
+
+/**
+ * What a lost phone leaves: Haydn is empty and nothing of the account is on it. What Haydn otherwise does hours after the setup,
+ * like opening Spaces from a backup, the test build then does `soon`.
+ */
+export function emptyPhone(phone: Phone, soon = true) {
   adb(phone, 'shell', 'pm', 'clear', APP);
+  if (soon) adb(phone, 'shell', `run-as ${APP} sh -c 'mkdir -p files; touch files/records-soon'`);
+  // The signed list of servers, which a real app comes with. Only with tests over https.
+  if (process.env.HAYDN_LIST_XML) {
+    execFileSync('adb', ['-s', serial(phone), 'shell', `run-as ${APP} sh -c 'mkdir -p shared_prefs && cat > shared_prefs/haydn_server_list.xml'`], { input: readFileSync(process.env.HAYDN_LIST_XML) });
+  }
   allow(phone);
 }
 
 export async function restoreFrom(phone: Phone, name: string, words: string, relays: string, cutOff = false, removeOthers = true,
-  { open = true, until }: { open?: boolean; until?: RegExp } = {}) {
+  { open = true, until, by = 'I already have an account' }: { open?: boolean; until?: RegExp; by?: string } = {}) {
   if (open) await phone.launchApp(APP);
   await useServers(phone, relays);
-  await setupStep(phone, 'I already have an account', 'Welcome back');
+  await setupStep(phone, by, 'Welcome back');
   await fill(phone.screen.getByRole('textfield').last(), words);
   await setupStep(phone, 'Continue', 'Almost there');
   await fill(field(phone, 0), name);
@@ -48,14 +65,13 @@ export async function restoreFrom(phone: Phone, name: string, words: string, rel
   await text(phone, 'Restore Haydn account').scrollIntoViewIfNeeded();
   await text(phone, 'Restore Haydn account').tap();
   if (cutOff) {
-    // Right after the PIN, while the servers are being asked.
-    await expect.poll(() => adb(phone, 'shell', 'dumpsys window | grep mCurrentFocus'), { timeout: 30_000 }).toMatch(/ConfirmLock|ConfirmDeviceCredential|BiometricPrompt|Credential/);
-    adb(phone, 'shell', 'input text 1234; input keyevent KEYCODE_ENTER; sleep 1');
-    adb(phone, 'shell', 'am', 'force-stop', APP);
+    // While the servers are being asked.
+    adb(phone, 'shell', `sleep 1; am force-stop ${APP}`);
     return;
   }
   // An opened invite comes up right away and covers the chats.
-  await enterPin(phone, () => (until ? text(phone, until).first() : phone.screen.getByLabel('New chat')).isVisible());
+  // Whoever has the words can use them on any phone, so Haydn doesn't ask for the PIN.
+  await skipLockStep(phone, until ? text(phone, until).first() : undefined);
 }
 
 function collectWords(nodes: any[], found: Record<string, string>) {

@@ -1,9 +1,9 @@
+import { talks } from './support/calls';
 import { APP, expect, test, type Phone } from './support/phones';
 import { adb, lock, notifications, openChat, openTab, send, settingsRow, text, unlock } from './support/haydn';
 
 // Needs the chat between Alice and Bob from 1-chat.test.ts. The privacy switches of the settings that no other test uses.
 const tag = Date.now().toString(36).slice(-4);
-const timer = /^\d\d:\d\d$/;
 const wait = (seconds: number) => new Promise((done) => setTimeout(done, seconds * 1_000));
 const back = async (phone: Phone) => { adb(phone, 'shell', 'input keyevent KEYCODE_BACK'); await wait(1); };
 
@@ -41,11 +41,11 @@ test('a call connects with and without the hidden address, and says which', asyn
     await alice.screen.getByLabel('Audio call').tap();
     await bob.screen.getByLabel('Answer with audio').tap();
     for (const phone of [alice, bob]) {
-      await expect(text(phone, timer)).toBeVisible();
+      await talks(phone);
       await expect(text(phone, new RegExp(says))).toBeVisible();
     }
     await wait(5);
-    for (const phone of [alice, bob]) await expect(text(phone, timer)).toBeVisible();
+    for (const phone of [alice, bob]) await talks(phone);
     await alice.screen.getByLabel('End call').tap();
     await wait(3);
   };
@@ -69,7 +69,7 @@ test('during a call, the other person’s name is on the lock screen only when t
     await alice.screen.keyboard.hide();
     await alice.screen.getByLabel('Audio call').tap();
     await bob.screen.getByLabel('Answer with audio').tap();
-    await expect(text(bob, timer)).toBeVisible();
+    await talks(bob);
     lock(bob);
     try {
       await wait(4);

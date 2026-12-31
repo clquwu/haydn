@@ -1,18 +1,12 @@
 import { expect, test, type Phone } from './support/phones';
-import { adb, fill, openActions, openChannel, openTab, send, text, tapAction } from './support/haydn';
+import { adb, fill, openActions, openChannel, openTab, send, tapInSheet, text, tapAction } from './support/haydn';
 
 // Needs the Space from 4-groups-spaces.test.ts, which Alice owns and Bob has joined.
 const tag = Date.now().toString(36).slice(-4);
 const wait = (seconds: number) => new Promise((done) => setTimeout(done, seconds * 1_000));
 
 async function tap(phone: Phone, label: string | RegExp, last = false) {
-  const found = last ? text(phone, label).last() : text(phone, label).first();
-  if (!(await found.isVisible())) {
-    await found.scrollIntoViewIfNeeded();
-    // A tap while it still moves only stops it.
-    await wait(1);
-  }
-  await found.tap();
+  await tapInSheet(phone, last ? text(phone, label).last() : text(phone, label).first());
 }
 async function openInfo(phone: Phone, section: string) {
   await phone.screen.keyboard.hide();
@@ -151,15 +145,4 @@ test('a post that slow mode refused can be sent again or deleted', async ({ phon
   await send(bob, `Fast 2 ${tag}`);
   await expect(text(alice, `Fast 2 ${tag}`)).toBeVisible();
   await expect(text(alice, `Slow 3 ${tag}`)).not.toBeVisible();
-});
-
-test('the owner can copy the Space to its backup server and sign its settings', async ({ phones: { alice } }) => {
-  test.setTimeout(120_000);
-  await openInfo(alice, 'Sync backup hubs');
-  await expect(text(alice, /^\d+ backup hubs? synced\.$|^Could not sync backup hubs\.$/)).toBeVisible({ timeout: 45_000 });
-  await tap(alice, 'Quilibrium anchor');
-  await tap(alice, 'Save signed checkpoint');
-  // The test server only keeps it. Nothing is sent anywhere.
-  await expect(text(alice, /^Its server says: signed by an admin/)).toBeVisible({ timeout: 45_000 });
-  await closeSheet(alice);
 });

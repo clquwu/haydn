@@ -1,5 +1,5 @@
 import { APP, expect, type Phone } from './support/phones';
-import { adb, createAccount, fill, openActions, openChat, openTab, pushFixture, inviteLink, send, text } from './support/haydn';
+import { adb, createAccount, fill, openActions, openChat, openTab, pushFixture, inviteLink, send, settingsRow, text } from './support/haydn';
 import { startOver, test } from './support/three';
 
 startOver();
@@ -72,8 +72,7 @@ test('the chat still works after a restart, and the server list can still be cha
   await bob.terminateApp(APP);
   await bob.launchApp(APP);
   await openTab(bob, 'You');
-  await text(bob, 'Server addresses').scrollIntoViewIfNeeded();
-  await text(bob, 'Server addresses').first().tap();
+  await (await settingsRow(bob, 'Server addresses')).tap();
   // Alice's server was not added to Bob's own list. He can add it, and remove it again while the chat still uses it.
   for (const [list, status] of [[`${THEIRS}, ${HERS}`, /\(2 of 2\)/], [THEIRS, /\(1 of 1\)/]] as const) {
     await fill(bob.screen.getByRole('textfield').last(), list);

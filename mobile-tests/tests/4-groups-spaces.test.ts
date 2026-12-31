@@ -1,3 +1,4 @@
+import { talks } from './support/calls';
 import { expect, test } from './support/phones';
 import { fill, openChannel, openChat, openTab, send, servers, text, tapAdd } from './support/haydn';
 
@@ -15,7 +16,7 @@ test('a group chat works in both directions', async ({ phones: { alice, bob } })
   await fill(alice.screen.getByRole('textfield').first(), group);
   await alice.screen.keyboard.hide();
   await text(alice, 'Bob').last().tap();
-  await expect(text(alice, '1 of 7 selected')).toBeVisible();
+  await expect(text(alice, /^1 (of 7 )?selected$/)).toBeVisible();
   await text(alice, 'Create group').last().tap();
   await text(bob, group).first().tap();
   await send(alice, 'Hello group');
@@ -27,10 +28,11 @@ test('a group chat works in both directions', async ({ phones: { alice, bob } })
 test('a group audio call connects', async ({ phones: { alice, bob } }) => {
   await alice.screen.getByLabel('Audio call').tap();
   await bob.screen.getByLabel('Answer with audio').tap();
-  await expect(text(alice, /^\d\d:\d\d$/)).toBeVisible();
-  await expect(text(bob, /^\d\d:\d\d$/)).toBeVisible();
+  await talks(alice);
+  await talks(bob);
   await alice.screen.getByLabel('End call').tap();
-  if (await bob.screen.getByLabel('End call').isVisible()) await bob.screen.getByLabel('End call').tap();
+  // It can end by itself in between.
+  if (await bob.screen.getByLabel('End call').isVisible()) await bob.screen.getByLabel('End call').tap({ timeout: 2_000 }).catch(() => {});
   await expect(bob.screen.getByLabel('Attach photo or file')).toBeVisible();
 });
 
@@ -119,7 +121,7 @@ test('two people can talk in a voice channel', async ({ phones: { alice, bob } }
 });
 
 test('a Space server that stops answering does not hold up chats', async ({ phones: { alice, bob } }) => {
-  test.skip(!!process.env.HAYDN_HUB_URL, 'Only the local server can be paused.');
+  test.skip(!!process.env.HAYDN_HUB_URL && !process.env.HAYDN_LOCAL_HTTPS, 'Only the local server can be paused.');
   await openTab(bob, 'Chats');
   await openChat(bob, group);
   await openTab(alice, 'Spaces');

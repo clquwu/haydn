@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { APP, expect, test } from './support/phones';
-import { adb, fill, openTab, text } from './support/haydn';
+import { adb, fill, openTab, settingsRow, text } from './support/haydn';
 
 // Needs an account on Bob's phone, an app built with `haydn.listKeys` (a.pub,b.pub,c.pub in HAYDN_LIST_KEYS), and a relay at
 // HAYDN_LIST_SERVER that serves the folder HAYDN_RELEASES. The list itself is made with release/list.sh from haydn-nodes.
@@ -21,8 +21,10 @@ test('servers from the signed list can be added with one tap', async ({ phones: 
   writeFileSync(file('list.json'), JSON.stringify({
     version: Math.floor(Date.now() / 1000), made_at_ms: Date.now(),
     servers: [
-      { address: HERE, operator: 'Test club', country: 'France', identity: '0a'.repeat(32) },
-      { address: OTHER, operator: 'Another club', country: 'Austria', identity: '0b'.repeat(32) },
+      { address: HERE, operator: 'Test club', country: 'France', identity: '0a'.repeat(32), known: true },
+      // Nothing listens there.
+      { address: 'http://10.0.2.2:8799', operator: 'Club in between', country: 'Spain', identity: '0c'.repeat(32), job: 'passes_on' },
+      { address: OTHER, operator: 'Another club', country: 'Austria', identity: '0b'.repeat(32), job: 'keeps' },
     ],
   }));
   const signatures = ['a', 'c'].map((name) => {
@@ -33,8 +35,7 @@ test('servers from the signed list can be added with one tap', async ({ phones: 
 
   const openServers = async () => {
     await openTab(bob, 'You');
-    await text(bob, 'Server addresses').scrollIntoViewIfNeeded();
-    await text(bob, 'Server addresses').first().tap();
+    await (await settingsRow(bob, 'Server addresses')).tap();
   };
   await openServers();
   await fill(bob.screen.getByRole('textfield').last(), `${FIRST}, ${HERE}`);
@@ -49,9 +50,15 @@ test('servers from the signed list can be added with one tap', async ({ phones: 
   adb(bob, 'shell', 'run-as', APP, 'rm', '-f', 'shared_prefs/haydn_server_list.xml');
   await bob.launchApp(APP);
   await openServers();
-  await text(bob, 'Other servers').scrollIntoViewIfNeeded();
-  await expect(text(bob, 'Run by Another club · Austria')).toBeVisible();
-  await expect(text(bob, /Not on the server list: 10\.0\.2\.2:8787\./)).toBeVisible();
+  const shows = async (line: string | RegExp) => {
+    await text(bob, line).scrollIntoViewIfNeeded();
+    await expect(text(bob, line)).toBeVisible();
+  };
+  await shows(/Not on the server list: 10\.0\.2\.2:8787\./);
+  await shows('Other servers');
+  await shows('Run by Another club · Austria');
+  await shows('Run by Club in between · Spain · Hides your IP address from the servers above');
+  await expect(bob.screen.getByLabel('Add 10.0.2.2:8799')).not.toBeVisible();
   await bob.screen.getByLabel('Add 10.0.2.2:8791').scrollIntoViewIfNeeded();
   await bob.screen.getByLabel('Add 10.0.2.2:8791').tap();
   await expect(text(bob, /\(3 of 3\)/).first()).toBeVisible({ timeout: 20_000 });

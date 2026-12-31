@@ -4,10 +4,10 @@ import { expect, test, type Phone } from './support/phones';
 import { createAccount, enterPin, fill, joinSpace, openChannel, openChat, openTab, inviteLink, send, servers, text, tapAdd } from './support/haydn';
 
 // Needs Alice and Bob, with any history. Deletes Bob's account and gives his phone a new one, for the tests after this.
-const HUB = 'http://10.0.2.2:8788';
+const HUB = process.env.HAYDN_HUB_URL ?? 'http://10.0.2.2:8788';
 // An account that knows this hub too makes Spaces on both. A phone asks about a hub that the link doesn't name.
-const BACKUP = 'http://10.0.2.2:8789';
-const RELAY = 'http://10.0.2.2:8787';
+const BACKUP = process.env.HAYDN_HUB2_URL ?? 'http://10.0.2.2:8789';
+const RELAY = (process.env.HAYDN_RELAY_URL ?? 'http://10.0.2.2:8787').split(',')[0];
 const tag = Date.now().toString(36).slice(-4);
 const shared = `Garden ${tag}`;
 const his = `Bobs ${tag}`;

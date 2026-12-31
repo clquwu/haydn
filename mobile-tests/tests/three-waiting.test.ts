@@ -83,7 +83,7 @@ test('a vault made again for somebody else is not offered to who was in the firs
 });
 
 test('long messages waiting for somebody with a new phone do not hold up the others', async ({ phones: { alice, bob }, carol }) => {
-  test.setTimeout(600_000);
+  test.setTimeout(900_000);
   const words = await readWords(bob);
   await wait(12);
   await openTab(alice, 'Chats');
@@ -102,6 +102,11 @@ test('long messages waiting for somebody with a new phone do not hold up the oth
   await send(alice, `Carol gets this ${tag}`);
   await openTab(carol, 'Chats');
   await expect(text(carol, new RegExp(`Carol gets this ${tag}`)).first()).toBeVisible({ timeout: 60_000 });
+  // What waited goes to the new phone once the chat goes on there.
   await openTab(alice, 'Chats');
-  await expect(text(alice, /Device changed/).first()).toBeVisible({ timeout: 120_000 });
+  await openChat(alice, 'Bob');
+  await expect(text(alice, 'Bob set up Haydn on a new phone.')).toBeVisible({ timeout: 300_000 });
+  await openTab(bob, 'Chats');
+  await openChat(bob, 'Alice');
+  await expect(text(bob, new RegExp(`^Waiting 25 ${tag}`))).toBeVisible({ timeout: 180_000 });
 });

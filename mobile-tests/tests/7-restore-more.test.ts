@@ -1,10 +1,10 @@
 import { expect, test } from './support/phones';
-import { fill, inviteLink, openChannel, openTab, send, servers, text } from './support/haydn';
+import { fill, openChannel, openTab, send, servers, text } from './support/haydn';
 import { emptyPhone, readWords, restoreFrom } from './support/restore';
 
 // Needs the chat from 1-chat.test.ts and the Space from 4-groups-spaces.test.ts. It replaces Bob's phone.
 test.describe.configure({ mode: 'serial' });
-test.skip(!!process.env.HAYDN_HUB_URL, 'Only the local servers can be paused.');
+test.skip(!!process.env.HAYDN_HUB_URL && !process.env.HAYDN_LOCAL_HTTPS, 'Only the local servers can be paused.');
 test.afterAll(() => servers('resume', 'space'));
 
 const RELAY = process.env.HAYDN_RELAY_URL ?? 'http://10.0.2.2:8787';
@@ -35,7 +35,7 @@ test('a restore while the Space server is off brings the Space back later, and t
   await expect(text(bob, new RegExp(`@${username}`)).first()).toBeVisible();
   const words = await readWords(bob);
   // The recovery directory uploads on the next sync, and nothing on screen says when.
-  await new Promise((done) => setTimeout(done, 12_000));
+  await new Promise((done) => setTimeout(done, 75_000));
 
   emptyPhone(bob);
   servers('pause', 'space');
@@ -49,7 +49,7 @@ test('a restore while the Space server is off brings the Space back later, and t
   await text(bob, 'Add').or(text(bob, /^Spaces from your backup/)).first().tap({ timeout: 60_000 });
   await waiting.tap({ timeout: 60_000 });
   await text(bob, 'Try again').first().tap();
-  await expect(text(bob, 'The server still doesn’t answer. Haydn tries again later.')).toBeVisible({ timeout: 60_000 });
+  await expect(text(bob, /Haydn tries again later\.$/).last()).toBeVisible({ timeout: 60_000 });
   servers('resume', 'space');
   await expect.poll(async () => {
     if (await text(bob, 'Try again').first().isVisible()) await text(bob, 'Try again').first().tap().catch(() => {});
@@ -64,36 +64,30 @@ test('a restore while the Space server is off brings the Space back later, and t
   await expect(text(alice, `Restored ${tag}`)).toBeVisible({ timeout: 60_000 });
 });
 
-test('after "Device changed", a new chat replaces the old one', async ({ phones: { alice, bob } }) => {
-  test.setTimeout(240_000);
+test('the chat goes on with the new phone without a tap', async ({ phones: { alice, bob } }) => {
+  test.setTimeout(480_000);
   await openTab(alice, 'Chats');
   await text(alice, 'Bob').first().tap();
-  await expect(text(alice, 'Device changed. Sending paused')).toBeVisible({ timeout: 90_000 });
-  await alice.screen.getByLabel('Chat info').tap();
-  await text(alice, 'Start a new chat').scrollIntoViewIfNeeded();
-  await text(alice, 'Start a new chat').first().tap();
-  if (await text(alice, 'Create one-time invite').isVisible()) await text(alice, 'Create one-time invite').tap();
-  const link = await inviteLink(alice);
-  await openTab(bob, 'Chats');
-  await bob.openUrl(link);
-  await text(bob, /^Send (private )?request$/).tap();
-  await text(alice, /^(Requests \(1\)|1 contact request)$/).first().tap({ timeout: 60_000 });
-  await text(alice, 'Accept').tap();
-  await expect(text(alice, 'Only people in this chat can read messages')).toBeVisible();
+  await expect(text(alice, 'Bob set up Haydn on a new phone.').last()).toBeVisible({ timeout: 300_000 });
   await send(alice, `Welcome back ${tag}`);
   await openTab(bob, 'Chats');
-  await text(bob, `Welcome back ${tag}`).first().tap({ timeout: 60_000 });
+  await text(bob, 'Alice').first().tap();
+  await expect(text(bob, `Welcome back ${tag}`)).toBeVisible({ timeout: 60_000 });
   await send(bob, `Same person ${tag}`);
   await expect(text(alice, `Same person ${tag}`)).toBeVisible();
 });
 
-test('a group whose owner lost the phone can only be read, and says why', async ({ phones: { alice, bob } }) => {
-  test.setTimeout(150_000);
-  await openTab(alice, 'Chats');
-  await text(alice, group).first().tap();
+test('a group goes on once its maker has a new phone', async ({ phones: { alice, bob } }) => {
+  test.setTimeout(480_000);
+  for (const phone of [alice, bob]) {
+    await openTab(phone, 'Chats');
+    await text(phone, group).first().tap();
+  }
   await expect(text(alice, `From the owner ${tag}`)).toBeVisible();
-  await alice.screen.keyboard.hide();
-  // The owner's new phone doesn't have the group, so nobody could answer.
-  await expect(text(alice, /^Group owner is no longer active/)).toBeVisible();
-  await expect(alice.screen.getByLabel('Attach photo or file')).not.toBeVisible();
+  await expect(text(alice, 'Bob set up Haydn on a new phone. This group goes on there.')).toBeVisible({ timeout: 300_000 });
+  await expect(text(bob, /^You set up Haydn on a new phone\. In this group/)).toBeVisible();
+  await send(bob, `Still mine ${tag}`);
+  await expect(text(alice, `Still mine ${tag}`)).toBeVisible({ timeout: 60_000 });
+  await send(alice, `Still in it ${tag}`);
+  await expect(text(bob, `Still in it ${tag}`)).toBeVisible({ timeout: 60_000 });
 });

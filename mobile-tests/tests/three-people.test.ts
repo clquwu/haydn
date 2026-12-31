@@ -1,4 +1,5 @@
-import { expect, type Phone } from './support/phones';
+import { expect } from './support/phones';
+import { talks } from './support/calls';
 import { createAccount, fill, openTab, send, text } from './support/haydn';
 import { befriend, startOver, test } from './support/three';
 
@@ -17,7 +18,7 @@ test('three people can chat in a group', async ({ phones: { alice, bob }, carol 
   await alice.screen.keyboard.hide();
   await text(alice, 'Bob').last().tap();
   await text(alice, 'Carol').last().tap();
-  await expect(text(alice, '2 of 7 selected')).toBeVisible();
+  await expect(text(alice, /^2 (of 7 )?selected$/)).toBeVisible();
   await text(alice, 'Create group').last().tap();
   for (const phone of [bob, carol]) await text(phone, 'Three of us').first().tap();
 
@@ -31,18 +32,21 @@ test('three people can chat in a group', async ({ phones: { alice, bob }, carol 
 
 test('three people can talk in a group call', async ({ phones: { alice, bob }, carol }) => {
   test.setTimeout(150_000);
-  const connected = (phone: Phone) => text(phone, /^\d\d:\d\d$/);
   await alice.screen.getByLabel('Audio call').tap();
   await bob.screen.getByLabel('Answer with audio').tap();
   await carol.screen.getByLabel('Answer with audio').tap();
-  for (const phone of [alice, bob, carol]) await expect(connected(phone)).toBeVisible();
+  for (const phone of [alice, bob, carol]) await talks(phone);
 
   // One person leaving does not end it for the others.
   await bob.screen.getByLabel('End call').tap();
   await expect(bob.screen.getByLabel('Attach photo or file')).toBeVisible();
   await new Promise((done) => setTimeout(done, 5_000));
-  for (const phone of [alice, carol]) await expect(connected(phone)).toBeVisible();
+  for (const phone of [alice, carol]) {
+    await expect(phone.screen.getByLabel('End call')).toBeVisible();
+    await talks(phone);
+  }
   await alice.screen.getByLabel('End call').tap();
-  if (await carol.screen.getByLabel('End call').isVisible()) await carol.screen.getByLabel('End call').tap();
+  // It can end by itself in between.
+  if (await carol.screen.getByLabel('End call').isVisible()) await carol.screen.getByLabel('End call').tap({ timeout: 2_000 }).catch(() => {});
   await expect(carol.screen.getByLabel('Attach photo or file')).toBeVisible();
 });

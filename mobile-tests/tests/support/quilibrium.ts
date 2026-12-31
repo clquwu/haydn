@@ -1,5 +1,6 @@
 import { APP, expect, type Phone } from './phones';
 import { adb, openTab, send, settingsRow, text } from './haydn';
+import { keepIfSlow } from './slow';
 
 export const TITLE = 'Send messages over Quilibrium';
 export const wait = (seconds: number) => new Promise((done) => setTimeout(done, seconds * 1_000));
@@ -32,7 +33,9 @@ export async function turn(phone: Phone, on: boolean) {
 
 export async function talk(from: Phone, to: Phone, message: string, timeout = 30_000) {
   await send(from, message);
+  const sent = Date.now();
   await expect(text(to, message).last()).toBeVisible({ timeout });
+  keepIfSlow(message, Date.now() - sent, { from, to });
 }
 
 /** Sends until it goes over the nodes, which both phones first have to agree on. */

@@ -1,0 +1,94 @@
+# The sets of phone tests: NAME [MODE...] TEST...   One line runs with `set.sh NAME`, several with `sets.sh NAME...`.
+# The modes are explained in set.sh. A test is the beginning of a file name in tests/. The order in a line matters: most files need
+# the chat of 1-chat, many the group and the Space of 4-groups-spaces, and some leave the phones empty.
+
+# Setting up and accounts
+begin 9-new-chat-first-minutes 9-other-server-name
+lockstep 0-lock-step
+setup HAYDN_ACCOUNT_WORK=5 0-invite-turned 0-setup-turned 0-setup-paste 1-
+takeback https 2-take-back-invite
+onelisted https 9-one-listed-server
+manychats https 9-many-chats
+over https 1- 9-start-over
+names https 1- 7-username-restore
+account https 1- 7-account
+safety https 1- 5-safety 7-words-saved
+delete1 https 1- 4-groups 8-delete-account
+asked https 9-who-is-asked
+
+# Chats, photos and files
+chats1 https 1- 2-attachments 2-photo-size 2-photos-and-typing 2-view-once 5-videos 5-videos-turned 5-parts 2-finding
+chats2 https 1- 2-basics 2-notes 2-odd-files 2-look 2-more-chats 2-chat-tools
+chats3 https 1- 2-gifs 2-gif-server 2-heavy 2-interrupted 2-read 2-replies 5-gif-keyboard
+files1 https 1- 5-direct-files 5-file-room
+files2 https 1- 5-lost-files 5-large-files
+files3 https 1- 5-hide-in-the-middle 5-mobile-data 7-closed-in-the-middle
+photos https 1- 9-harmful-photos 9-many-photos 9-slow-photo
+nolock https 9-restore-without-lock
+last https 1- 9-blocking 9-saved-later 9-no-screen-lock
+rest https 1- 5-proxy 5-switches 5-restarted-phone
+screens https 1- 4-groups 2-photo-view 2-pictures 2-sizes 2-turning 2-review-turned 5-accessibility 5-sheets
+restart https HAYDN_RESTARTS=48 HAYDN_ACCOUNT_WORK=5 1- 5-restart-many
+
+# Calls and groups
+calls https 1- 3-answer-alert 3-calls 3-closed-app 3-declined-locked 3-deep-sleep 3-more-calls
+groups https 1- 4-groups 5-disappearing 5-edit-delete 5-group-video 5-alerts 7-long-chat 7-lost-messages
+muted https 1- 4-groups 9-muted
+manygroups https 1- 5-many-groups
+sizes https 1- 5-group-size
+who https 1- 4-groups 9-who-in-groups 9-who-calls
+again https 1- 9-group-again
+archived https 1- 4-groups 9-archived-maker
+
+# Backup and restore
+backup https 1- 8-backup-errors 8-backup-file
+gap https 1- 7-gap
+goeson https 9-goes-on
+back1 https 1- 4-groups 7-restore-more
+back list 9-comes-back
+
+# Servers that are down, taken away or changed
+upload 9-upload-choice
+choice list 9-server-choice
+serverlist listserver 1- 9-server-list
+offlist list 9-off-the-list
+downrest 1- 9-server-down-restore
+lost 1- lost-servers
+namedown https 9-username-server-down
+forwarding https 9-forwarding
+servers 1- 9-second-server 9-two-relays 9-locked-second 9-asked-server 9-lost-file-two-servers
+network 1- 2-server-and-network 9-traffic
+more https 1- 9-three-servers-more
+
+# Over Quilibrium
+noservers quil 1- 5-calls-without-servers
+quil quil 1- 5-quilibrium.test 9-new-chat.test 9-account-news
+weeks quil 1- 9-weeks-without-servers
+
+# Three phones
+three2 https third 1- 4-groups three-devices three-servers three-split three-restore
+three3 https third three-people three-requests three-username three-group-changes three-picture three-lost-file three-declined
+deletechat https third three-delete-chat
+mutedthree https third three-muted
+goeson3 https third three-goes-on
+attack third attack three-attacks
+three1b third 1- 4-groups three-permissions three-bans three-vaults three-waiting three-more
+
+# Spaces
+spaceadmin https 1- 4-groups 5-space-admin 5-space-first-hubs
+spaceacc https 1- 5-space-accounts
+spacelater https 1- 7-spaces-later
+haydnspace 9-haydn-space
+spaces1 https 1- 4-groups 4-space-tools 5-moderation 5-permissions 5-private-channel
+spacewait 1- 4-groups 5-spaces-wait
+spaces2 https 1- 4-groups 5-channel-files 5-channel-kinds 5-space-files 5-channel-keeps 5-profile-picture 5-long-messages
+spaces3 https 1- 4-groups 5-space-links 5-space-look 5-space-owner 5-vaults 5-spaces-live 5-late-voice 5-spaces-more
+keylock https 1- 4-groups 9-keys-at-lock
+mixed https 1- 4-groups 5-lock-and-voice 5-lock-more 5-mentions 5-mixed 5-mistakes 5-refused 5-other-phones 5-fold
+handover 1- 5-space-handover
+spacelost 1- 5-space-lost
+manyspaces 9-many-spaces
+handed 1- 4-groups 7-handed-over
+forget 1- 4-groups 7-forget-space
+hubs1 1- 4-groups 5-space-delete 5-takeover-hubs 5-space-return
+hubs2 1- 4-groups 9-two-hubs 9-three-hubs 9-damaged-hub 9-large-space

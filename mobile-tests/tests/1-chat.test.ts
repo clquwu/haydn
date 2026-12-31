@@ -1,5 +1,6 @@
 import { APP, expect, test } from './support/phones';
 import { createAccount, openChat, inviteLink, send, startOver, setOffline, text } from './support/haydn';
+import { keepIfSlow } from './support/slow';
 
 // One conversation from first launch onwards. Start from `scripts/two-phones.sh up` or `reset`.
 test.describe.configure({ mode: 'serial' });
@@ -78,8 +79,10 @@ test('the chat survives a restart', async ({ phones: { alice, bob } }) => {
   await openChat(alice, 'Bob');
   await bob.terminateApp(APP);
   await send(alice, 'While you were closed');
+  const opened = Date.now();
   await bob.launchApp(APP);
   await expect(text(bob, /While you were closed/)).toBeVisible();
+  keepIfSlow('after a restart', Date.now() - opened, { alice, bob });
   await text(bob, 'Alice').tap();
   await expect(text(bob, 'Written offline')).toBeVisible();
   await send(bob, 'Back again');

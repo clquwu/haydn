@@ -5,12 +5,13 @@ import { emptyPhone, readWords, restoreFrom } from './support/restore';
 // Needs the chat from 1-chat.test.ts and the Space from 4-groups-spaces.test.ts. It replaces Bob's phone.
 const RELAY = process.env.HAYDN_RELAY_URL ?? 'http://10.0.2.2:8787';
 const wait = (seconds: number) => new Promise((done) => setTimeout(done, seconds * 1_000));
-test.skip(!!process.env.HAYDN_HUB_URL, 'Only the local servers can be paused.');
+test.skip(!!process.env.HAYDN_HUB_URL && !process.env.HAYDN_LOCAL_HTTPS, 'Only the local servers can be paused.');
 test.afterAll(() => servers('resume', 'space'));
 
 test('a Space from a backup whose server is gone can be removed, and stays away', async ({ phones: { bob } }) => {
-  test.setTimeout(360_000);
-  await wait(12);
+  test.setTimeout(420_000);
+  // The list of Spaces is saved up to 50 s after a change.
+  await wait(75);
   const words = await readWords(bob);
   emptyPhone(bob);
   servers('pause', 'space');

@@ -1,10 +1,10 @@
+import { talks } from './support/calls';
 import { APP, expect, test, type Phone } from './support/phones';
 import { adb, arrivesBelow, enterPin, field, fill, joinSpace, notifications, openActions, openChannel, openChat, openFiles, openTab, pushFixture, send, tapAdd, sendNewestPhoto, text, settingsRow } from './support/haydn';
 
 // Needs the chat from 1-chat.test.ts and the group from 4-groups-spaces.test.ts. Things that work alone, used together.
 const HUB = process.env.HAYDN_HUB_URL ?? 'http://10.0.2.2:8788';
 const tag = Date.now().toString(36).slice(-4);
-const timer = /^\d\d:\d\d$/;
 const wait = (seconds: number) => new Promise((done) => setTimeout(done, seconds * 1_000));
 const open = (phone: Phone) => adb(phone, 'shell', `am start -n ${APP}/.MainActivity`);
 const inside = async (phone: Phone) => await phone.screen.getByLabel('New chat').isVisible() || await phone.screen.getByLabel('Attach photo or file').isVisible();
@@ -100,14 +100,15 @@ test('while Haydn is locked, nothing counts as read, and a call waits behind the
     open(bob);
     await enterPin(bob, () => bob.screen.getByLabel('Answer with audio').isVisible());
     await bob.screen.getByLabel('Answer with audio').tap();
-    for (const phone of [alice, bob]) await expect(text(phone, timer)).toBeVisible();
+    for (const phone of [alice, bob]) await talks(phone);
     await alice.screen.getByLabel('End call').tap();
     await wait(2);
   } finally {
     // The tests after this one need Haydn open.
     open(bob);
     await wait(2);
-    if (await bob.screen.getByLabel('End call').isVisible()) await bob.screen.getByLabel('End call').tap();
+    // It can end by itself in between.
+  if (await bob.screen.getByLabel('End call').isVisible()) await bob.screen.getByLabel('End call').tap({ timeout: 2_000 }).catch(() => {});
     await enterPin(bob, () => inside(bob));
     await turn();
   }

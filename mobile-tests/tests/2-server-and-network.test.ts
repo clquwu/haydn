@@ -1,5 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { join } from 'node:path';
+import { talks } from './support/calls';
 import { APP, expect, test } from './support/phones';
 import { adb, inviteLink, openActions, openChat, openFiles, openTab, pushFixture, send, text } from './support/haydn';
 
@@ -72,19 +73,18 @@ test('messages go on when the phone changes between Wi-Fi and mobile data', asyn
 
 test('a call goes on when the phone changes to mobile data', async ({ phones: { alice, bob } }) => {
   test.setTimeout(150_000);
-  const timer = /^\d\d:\d\d$/;
   await alice.screen.getByLabel('Audio call').tap();
   await bob.screen.getByLabel('Answer with audio').tap();
-  for (const phone of [alice, bob]) await expect(text(phone, timer)).toBeVisible();
+  for (const phone of [alice, bob]) await talks(phone);
   try {
     adb(bob, 'shell', 'svc wifi disable');
     await wait(25);
-    for (const phone of [alice, bob]) await expect(text(phone, timer)).toBeVisible();
+    for (const phone of [alice, bob]) await talks(phone);
   } finally {
     adb(bob, 'shell', 'svc wifi enable');
   }
   await wait(10);
-  for (const phone of [alice, bob]) await expect(text(phone, timer)).toBeVisible();
+  for (const phone of [alice, bob]) await talks(phone);
   await alice.screen.getByLabel('End call').tap();
   for (const phone of [alice, bob]) await expect(phone.screen.getByLabel('Attach photo or file')).toBeVisible();
 });

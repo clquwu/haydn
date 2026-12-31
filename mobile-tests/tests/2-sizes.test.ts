@@ -1,6 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { talks } from './support/calls';
 import { APP, expect, serial, test, type Phone } from './support/phones';
 import { adb, openChat, openTab, send, text } from './support/haydn';
 
@@ -42,7 +43,7 @@ for (const [name, change] of [
     await expect(alice.screen.getByLabel('Answer with video')).toBeVisible();
     await shoot(alice, `${name}-ringing`);
     await alice.screen.getByLabel('Answer with video').tap();
-    await expect(text(alice, /^\d\d:\d\d$/)).toBeVisible({ timeout: 45_000 });
+    await talks(alice, 45_000);
     await shoot(alice, `${name}-call`);
     await alice.screen.getByLabel('End call').tap();
     await expect(bob.screen.getByLabel('End call')).not.toBeVisible();

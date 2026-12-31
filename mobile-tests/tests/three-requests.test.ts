@@ -1,3 +1,4 @@
+import { talks } from './support/calls';
 import { expect, type Phone } from './support/phones';
 import { APP } from './support/phones';
 import { adb, createAccount, field, fill, openChat, openTab, inviteLink, send, settingsRow, text } from './support/haydn';
@@ -110,17 +111,16 @@ test('an invite link works for one person only', async ({ phones: { alice, bob }
 
 test('someone who calls during a call is listed as missed, and the call goes on', async ({ phones: { alice, bob }, carol }) => {
   test.setTimeout(120_000);
-  const timer = /^\d\d:\d\d$/;
   await openChat(alice, 'Bob');
   await openChat(bob, 'Alice');
   await alice.screen.getByLabel('Audio call').tap();
   await bob.screen.getByLabel('Answer with audio').tap();
-  await expect(text(bob, timer)).toBeVisible();
+  await talks(bob);
   await openChat(carol, 'Bob');
   await carol.screen.getByLabel('Audio call').tap();
   await new Promise((done) => setTimeout(done, 8_000));
-  await expect(text(bob, timer)).toBeVisible();
-  await expect(text(alice, timer)).toBeVisible();
+  await talks(bob);
+  await talks(alice);
   await carol.screen.getByLabel('End call').tap();
   await alice.screen.getByLabel('End call').tap();
   await expect(bob.screen.getByLabel('Attach photo or file')).toBeVisible();

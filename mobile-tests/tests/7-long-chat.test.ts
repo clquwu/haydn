@@ -1,6 +1,6 @@
 import { APP, expect, test, type Phone } from './support/phones';
-import { adb, createAccount, enterPin, fill, inviteLink, openChat, openTab, send, startOver, text } from './support/haydn';
-import { emptyPhone, readWords, restoreFrom } from './support/restore';
+import { adb, createAccount, fill, inviteLink, lock, openActions, openChat, openTab, send, startOver, tapAction, text, unlock } from './support/haydn';
+import { backUp, emptyPhone, readWords, restoreFrom } from './support/restore';
 
 // Starts over with two new accounts. More messages than Haydn keeps in one piece, so older ones are stored in pages. Takes about 20 minutes.
 const RELAY = process.env.HAYDN_RELAY_URL ?? 'http://10.0.2.2:8787';
@@ -23,6 +23,17 @@ async function readBack(phone: Phone) {
     await phone.screen.swipe('down');
   }
   throw new Error(`The first message was not found, only ${seen.size} others, the oldest is ${Math.min(...seen)}`);
+}
+
+/** Opens the chat at this message. */
+async function jumpTo(phone: Phone, message: string) {
+  await openTab(phone, 'Chats');
+  await text(phone, 'Search chats & messages').tap();
+  await fill(phone.screen.getByRole('textfield').last(), message);
+  await expect.poll(() => text(phone, message).count(), { timeout: 30_000 }).toBeGreaterThan(1);
+  await text(phone, message).last().tap();
+  await expect(phone.screen.getByLabel('Attach photo or file')).toBeVisible();
+  await expect(text(phone, message)).toBeVisible();
 }
 
 test('a chat of 800 messages can be read back to the first one', async ({ phones: { alice, bob } }) => {
@@ -53,25 +64,48 @@ test('a chat of 800 messages can be read back to the first one', async ({ phones
   console.log(`${seen.size} seen`);
   // A quick swipe can skip some.
   for (let n = 50; n < MANY; n += 50) expect([...seen].some((s) => Math.abs(s - n) < 25), `lines around ${n}`).toBe(true);
+  // A locked phone forgets the key of the older ones, and opens it again.
+  await openTab(bob, 'Chats');
+  lock(bob);
+  await wait(20);
+  await unlock(bob);
+  adb(bob, 'shell', `am start -n ${APP}/.MainActivity`);
+  await openTab(bob, 'Chats');
+  await openChat(bob, 'Alice');
+  const again = await readBack(bob);
+  for (let n = 50; n < MANY; n += 50) expect([...again].some((s) => Math.abs(s - n) < 25), `lines around ${n} after locking`).toBe(true);
 });
 
 test('the search finds the first of 800 messages', async ({ phones: { bob } }) => {
+  await jumpTo(bob, line(1));
+});
+
+test('one of the oldest messages can still be edited and deleted, also where it is not loaded', async ({ phones: { alice, bob } }) => {
+  test.setTimeout(300_000);
+  // Bob's phone only has the newest messages in memory now.
+  adb(bob, 'shell', 'am', 'force-stop', APP);
+  await bob.launchApp(APP);
   await openTab(bob, 'Chats');
-  await text(bob, 'Search chats & messages').tap();
-  await fill(bob.screen.getByRole('textfield').last(), line(1));
-  await expect.poll(() => text(bob, line(1)).count(), { timeout: 30_000 }).toBeGreaterThan(1);
-  await text(bob, line(1)).last().tap();
-  await expect(bob.screen.getByLabel('Attach photo or file')).toBeVisible();
-  await expect(text(bob, line(1))).toBeVisible();
+  await jumpTo(alice, line(5));
+  await openActions(alice, line(5));
+  await tapAction(alice, 'Edit message');
+  await fill(alice.screen.getByRole('textfield').last(), `Changed later ${tag}`);
+  await alice.screen.keyboard.hide();
+  await text(alice, 'Save changes').tap();
+  await expect(text(alice, `Changed later ${tag}`)).toBeVisible();
+  await openActions(alice, line(6));
+  await tapAction(alice, 'Delete message');
+  await text(alice, 'Delete').last().tap();
+  await expect(text(alice, line(6))).not.toBeVisible();
+  await wait(10);
+  await jumpTo(bob, `Changed later ${tag}`);
+  await expect(text(bob, 'Message deleted')).toBeVisible();
+  for (const n of [5, 6]) await expect(text(bob, line(n))).toHaveCount(0);
 });
 
 test('all 800 messages come back after a restore', async ({ phones: { bob } }) => {
   test.setTimeout(900_000);
-  await openTab(bob, 'You');
-  const button = text(bob, 'Back up messages now');
-  for (let i = 0; i < 6 && !(await button.isVisible()); i++) await bob.screen.swipe('up');
-  await button.tap();
-  await enterPin(bob, () => text(bob, /^Backed up \d+ new message|^Message backup is up to date/).isVisible());
+  await backUp(bob);
   words = await readWords(bob);
   await wait(15);
   emptyPhone(bob);
@@ -82,4 +116,7 @@ test('all 800 messages come back after a restore', async ({ phones: { bob } }) =
   const seen = await readBack(bob);
   console.log(`${seen.size} seen after the restore`);
   for (let n = 50; n < MANY; n += 50) expect([...seen].some((s) => Math.abs(s - n) < 25), `lines around ${n}`).toBe(true);
+  // Also with what was changed long after it was written.
+  expect(seen.has(5) || seen.has(6)).toBe(false);
+  await jumpTo(bob, `Changed later ${tag}`);
 });

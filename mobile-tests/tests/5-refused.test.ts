@@ -1,3 +1,4 @@
+import { talks } from './support/calls';
 import { APP, expect, test, type Phone } from './support/phones';
 import { adb, allow, notifications, openChat, openTab, send, text } from './support/haydn';
 
@@ -69,7 +70,7 @@ test('without the microphone or camera no call starts and nobody rings', async (
   await expect(alice.screen.getByLabel('Answer with audio')).toBeVisible();
   allow(alice);
   await alice.screen.getByLabel('Answer with audio').tap();
-  await expect(text(alice, /^\d\d:\d\d$/)).toBeVisible();
+  await talks(alice);
   await bob.screen.getByLabel('End call').tap();
 });
 

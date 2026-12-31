@@ -1,6 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { talks } from './support/calls';
 import { expect, serial, test, type Phone } from './support/phones';
 import { adb, openChat, openTab, text } from './support/haydn';
 
@@ -27,7 +28,7 @@ test('a video call looks right however either phone is held', async ({ phones: {
   await alice.screen.getByLabel('Video call').tap();
   await bob.screen.getByLabel('Answer with video').tap();
   try {
-    await expect(text(alice, /^\d\d:\d\d$/)).toBeVisible();
+    await talks(alice);
     await shoot(alice, 'call-upright-alice');
     await shoot(bob, 'call-upright-bob');
     for (const to of [1, 3]) {

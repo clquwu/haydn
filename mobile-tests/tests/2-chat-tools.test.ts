@@ -2,6 +2,7 @@ import { randomBytes } from 'node:crypto';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { talks } from './support/calls';
 import { APP, expect, test, type Phone } from './support/phones';
 import { adb, fill, openActions, openChat, openFiles, openTab, pushFile, pushFixture, send, setOffline, sendNewestPhoto,
   text, tapAction } from './support/haydn';
@@ -107,43 +108,33 @@ test('messages survive the network dropping again and again', async ({ phones: {
   }
 });
 
-test('a file just under the 7 MB limit arrives, and a larger one is refused', async ({ phones: { alice, bob } }) => {
+test('a file just under 7 MB arrives in one piece', async ({ phones: { alice, bob } }) => {
   test.setTimeout(180_000);
+  // Larger ones go in pieces, see 5-large-files.test.ts.
   const folder = mkdtempSync(join(tmpdir(), 'haydn-'));
-  const names = [`big-${tag}.bin`, `toobig-${tag}.bin`];
+  const name = `big-${tag}.bin`;
   try {
-    for (const [name, bytes] of [[names[0], 6_900_000], [names[1], 7_600_000]] as const) {
-      writeFileSync(join(folder, name), randomBytes(bytes));
-      pushFile(alice, join(folder, name), `/sdcard/Download/${name}`);
-      await alice.screen.keyboard.hide();
-      await alice.screen.getByLabel('Attach photo or file').tap();
-      await openFiles(alice);
-      await text(alice, name).first().tap();
-      if (name.startsWith('toobig')) {
-        // The reason appears in a short Android message, which the tests can't read.
-        await expect(alice.screen.getByLabel('Attach photo or file')).toBeVisible();
-        await new Promise((done) => setTimeout(done, 5_000));
-        await expect(text(alice, 'Send file?')).not.toBeVisible();
-        await expect(text(alice, name)).not.toBeVisible();
-      } else {
-        await expect(text(alice, 'Send file?')).toBeVisible();
-        await text(alice, 'Send').tap();
-        await expect(text(bob, name).last()).toBeVisible({ timeout: 90_000 });
-      }
-    }
+    writeFileSync(join(folder, name), randomBytes(6_900_000));
+    pushFile(alice, join(folder, name), `/sdcard/Download/${name}`);
+    await alice.screen.keyboard.hide();
+    await alice.screen.getByLabel('Attach photo or file').tap();
+    await openFiles(alice);
+    await text(alice, name).first().tap();
+    await expect(text(alice, 'Send file?')).toBeVisible();
+    await text(alice, 'Send').tap();
+    await expect(text(bob, name).last()).toBeVisible({ timeout: 90_000 });
   } finally {
     rmSync(folder, { recursive: true });
-    adb(alice, 'shell', 'rm', '-f', ...names.map((name) => `/sdcard/Download/${name}`));
+    adb(alice, 'shell', 'rm', '-f', `/sdcard/Download/${name}`);
   }
 });
 
 test('a call can be muted, put on speaker, and survives a short loss of network', async ({ phones: { alice, bob } }) => {
   test.setTimeout(150_000);
-  const timer = /^\d\d:\d\d$/;
   await alice.screen.keyboard.hide();
   await alice.screen.getByLabel('Video call').tap();
   await bob.screen.getByLabel('Answer with video').tap();
-  await expect(text(alice, timer)).toBeVisible();
+  await talks(alice);
   for (const [off, on] of [['Mute microphone', 'Unmute microphone'], ['Turn video off', 'Turn video on']]) {
     await alice.screen.getByLabel(off).tap();
     await alice.screen.getByLabel(on).tap();

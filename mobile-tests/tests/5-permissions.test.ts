@@ -1,5 +1,5 @@
 import { expect, test, type Phone } from './support/phones';
-import { adb, fill, offers, openActions, openChannel, openTab, send, text, tapAction } from './support/haydn';
+import { adb, fillInSheet, offers, openActions, openChannel, openTab, send, tapAction, tapInSheet, text } from './support/haydn';
 
 // Needs the Space from 4-groups-spaces.test.ts, which Alice owns and Bob has joined, without a role.
 const tag = Date.now().toString(36).slice(-4);
@@ -13,9 +13,7 @@ async function openInfo(phone: Phone, section?: string) {
 }
 
 async function tap(phone: Phone, label: string | RegExp, last = false) {
-  const found = last ? text(phone, label).last() : text(phone, label).first();
-  await found.scrollIntoViewIfNeeded();
-  await found.tap();
+  await tapInSheet(phone, last ? text(phone, label).last() : text(phone, label).first());
 }
 
 async function closeSheet(phone: Phone) {
@@ -71,7 +69,6 @@ test('a member without a role can read and post, and nothing else', async ({ pho
   // He sees who is there, but has no buttons for them.
   await openInfo(bob, 'Members');
   await expect(text(bob, 'Channel settings')).not.toBeVisible();
-  await expect(text(bob, 'Sync backup hubs')).not.toBeVisible();
   await tap(bob, 'Alice');
   for (const label of ['Kick member', 'Ban member', 'Save roles', 'Transfer ownership']) await expect(text(bob, label)).not.toBeVisible();
   await closeSheet(bob);
@@ -92,7 +89,7 @@ test('a moderator can do their work, but nothing to the owner', async ({ phones:
   await expect(text(alice, `News ${tag}`)).not.toBeVisible();
   await showChannels(bob);
   await canCreate(bob).tap();
-  await fill(bob.screen.getByRole('textfield').first(), `mod-${tag}`);
+  await fillInSheet(bob, bob.screen.getByRole('textfield').first(), `mod-${tag}`);
   await bob.screen.keyboard.hide();
   await tap(bob, 'Create Channel', true);
   await showChannels(alice);
@@ -108,7 +105,7 @@ test('permissions that are taken away are gone at once, also in an open sheet', 
   test.setTimeout(240_000);
   await showChannels(bob);
   await canCreate(bob).tap();
-  await fill(bob.screen.getByRole('textfield').first(), `late-${tag}`);
+  await fillInSheet(bob, bob.screen.getByRole('textfield').first(), `late-${tag}`);
   await openChannel(alice, 'general');
   await changeRoles(alice, 'Moderator');
   await expect(text(bob, 'Create Channel')).not.toBeVisible({ timeout: 45_000 });
@@ -121,7 +118,7 @@ test('a role for channels only gives nothing else', async ({ phones: { alice, bo
   test.setTimeout(240_000);
   await openChannel(alice, 'general');
   await openInfo(alice, 'Roles');
-  await fill(alice.screen.getByRole('textfield').first(), `Builder ${tag}`);
+  await fillInSheet(alice, alice.screen.getByRole('textfield').first(), `Builder ${tag}`);
   await alice.screen.keyboard.hide();
   await tap(alice, 'Manage channels');
   await tap(alice, 'Create role');
@@ -153,7 +150,7 @@ test('a role can be changed and deleted, a channel shows its topic, and Alice ch
   const role = `Helper ${tag}`;
   await openInfo(alice, 'Roles');
   await tap(alice, `Builder ${tag}`);
-  await fill(alice.screen.getByRole('textfield').first(), role);
+  await fillInSheet(alice, alice.screen.getByRole('textfield').first(), role);
   await alice.screen.keyboard.hide();
   await tap(alice, 'Save role');
   await expect(text(alice, 'Role saved.')).toBeVisible();
@@ -162,7 +159,7 @@ test('a role can be changed and deleted, a channel shows its topic, and Alice ch
   const topic = `About ${tag}. Everything that has no channel of its own goes here, also questions, links and pictures of cats`;
   await openInfo(alice, 'Channel settings');
   await tap(alice, '#general');
-  await fill(alice.screen.getByRole('textfield').nth(1), topic);
+  await fillInSheet(alice, alice.screen.getByRole('textfield').nth(1), topic);
   await alice.screen.keyboard.hide();
   await tap(alice, 'Moderators');
   await tap(alice, 'Save channel');

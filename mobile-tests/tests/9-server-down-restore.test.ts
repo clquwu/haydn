@@ -23,7 +23,7 @@ test.beforeAll(async ({ phones: { alice, bob } }) => {
 test.afterAll(stopAll);
 
 test('a username changed while a server is down is the same on both later', async ({ phones: { alice, bob } }) => {
-  test.setTimeout(300_000);
+  test.setTimeout(420_000);
   await createAccount(alice, 'Alice', undefined, both);
   await alice.screen.getByLabel('New chat').tap();
   await text(alice, 'Create one-time invite').tap();
@@ -53,11 +53,12 @@ test('a username changed while a server is down is the same on both later', asyn
   await expect.poll(() => `${names(ONE)} ${names(TWO)}`, { timeout: 120_000 }).toBe(`new_${tag} new_${tag}`);
   await expect(text(bob, `Active: @new_${tag}`).first()).toBeVisible({ timeout: 60_000 });
   words = await readWords(bob);
-  await new Promise((done) => setTimeout(done, 15_000));
+  // The contact list is saved up to 50 s after a change.
+  await new Promise((done) => setTimeout(done, 75_000));
 });
 
 test('a restore that is cut off while a server is down can be started again', async ({ phones: { bob } }) => {
-  test.setTimeout(300_000);
+  test.setTimeout(420_000);
   emptyPhone(bob);
   await stop(ONE);
   await restoreFrom(bob, 'Bob', words, both, true);
@@ -72,10 +73,11 @@ test('a restore that is cut off while a server is down can be started again', as
 });
 
 test('a second restore with both servers finds everything', async ({ phones: { alice, bob } }) => {
-  test.setTimeout(300_000);
+  test.setTimeout(420_000);
   await start(ONE, TWO);
   await openTab(bob, 'Chats');
-  await new Promise((done) => setTimeout(done, 30_000));
+  // The contact list is saved up to 50 s after a change.
+  await new Promise((done) => setTimeout(done, 75_000));
   emptyPhone(bob);
   await restoreFrom(bob, 'Bob', words, both);
   await expect(text(bob, 'Alice').first()).toBeVisible({ timeout: 60_000 });

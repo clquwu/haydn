@@ -1,7 +1,7 @@
 import { expect, type Phone } from './support/phones';
-import { createAccount, enterPin, inviteLink, openActions, openTab, send, text, tapAction } from './support/haydn';
+import { createAccount, inviteLink, openActions, openTab, send, text, tapAction } from './support/haydn';
 import { address, localServers } from './support/local-servers';
-import { emptyPhone, readWords, restoreFrom } from './support/restore';
+import { backUp, emptyPhone, readWords, restoreFrom } from './support/restore';
 import { startOver, test } from './support/three';
 
 startOver();
@@ -19,18 +19,6 @@ test.beforeAll(async ({ phones: { alice, bob }, carol }) => {
   for (const phone of [alice, bob, carol]) for (const port of [ONE, TWO]) allow(phone, port);
 });
 test.afterAll(stopAll);
-
-async function backUp(phone: Phone) {
-  await openTab(phone, 'You');
-  const button = text(phone, 'Back up messages now');
-  for (let i = 0; i < 6 && !(await button.isVisible()); i++) await phone.screen.swipe('up');
-  // A tap while the page still scrolls only stops it, and one at the very edge lands on Android's own bar.
-  await wait(1);
-  if (((await button.boundingBox())?.y ?? 0) > 2_000) await phone.screen.swipe('up');
-  await wait(1);
-  await button.tap();
-  await enterPin(phone, () => text(phone, /^Backed up \d+ new message|^Message backup is up to date/).isVisible());
-}
 
 test('two phones of one account write while each reaches another server', async ({ phones: { alice, bob }, carol }) => {
   test.setTimeout(600_000);

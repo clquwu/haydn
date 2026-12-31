@@ -1,3 +1,4 @@
+import { talks } from './support/calls';
 import { APP, expect, test, type Phone } from './support/phones';
 import { adb, arrivesBelow, lock, lockedCallButton, notifications, openActions, openChat, openFiles, openTab, pushFixture, send, servers,
   setOffline, text, unlock } from './support/haydn';
@@ -5,7 +6,6 @@ import { adb, arrivesBelow, lock, lockedCallButton, notifications, openActions, 
 // Needs the chat from 1-chat.test.ts, and `turnserver` (brew install coturn).
 const tag = Date.now().toString(36).slice(-4);
 const wait = (seconds: number) => new Promise((done) => setTimeout(done, seconds * 1_000));
-const timer = /^\d\d:\d\d$/;
 
 test.beforeEach(async ({ phones: { alice, bob } }) => {
   for (const [phone, other] of [[alice, 'Bob'], [bob, 'Alice']] as const) { await openTab(phone, 'Chats'); await openChat(phone, other); await phone.screen.keyboard.hide(); }
@@ -20,6 +20,9 @@ test('a voice note that could not be sent is still there to try again', async ({
   await alice.screen.getByLabel('Record a voice note').tap();
   await expect(text(alice, /^Recording · ([3-9]|\d\d)s/)).toBeVisible();
   await alice.screen.getByLabel('Review recording').tap();
+  await expect(text(alice, /^Review voice note · /)).toBeVisible();
+  // Android can only record into a file. It is gone again once the recording stops.
+  expect(adb(alice, 'shell', `run-as ${APP} sh -c 'ls no_backup/haydn-voice-drafts 2>/dev/null || true'`).trim()).toBe('');
   setOffline(alice, true);
   try {
     await alice.screen.getByLabel('Send voice note').tap();
@@ -52,7 +55,7 @@ test('answering from the lock screen keeps a recording for later', async ({ phon
     await expect.poll(() => notifications(alice), { timeout: 25_000 }).toContain('Incoming call');
     await lockedCallButton(alice, /answer/i);
     adb(alice, 'shell', 'sleep 2; input text 1234; sleep 1; input keyevent KEYCODE_ENTER');
-    for (const phone of [alice, bob]) await expect(text(phone, timer)).toBeVisible();
+    for (const phone of [alice, bob]) await talks(phone);
     await wait(3);
     await bob.screen.getByLabel('End call').tap();
   } finally {

@@ -60,7 +60,16 @@ export async function createAccount(phone: Phone, name: string, invite?: { hello
     await phone.screen.keyboard.hide();
   }
   await text(phone, invite ? 'Finish & send hello' : 'Finish').tap();
-  await expect(phone.screen.getByLabel('New chat')).toBeVisible();
+  await skipLockStep(phone);
+}
+
+/** The last step of the setup and of a restore, on a phone with a screen lock. */
+export async function skipLockStep(phone: Phone, done = phone.screen.getByLabel('New chat'), timeout = 40_000) {
+  await expect.poll(async () => {
+    if (await done.isVisible()) return true;
+    if (await text(phone, 'Lock Haydn too?').isVisible()) await text(phone, 'Not now').tap({ timeout: 2_000 }).catch(() => {});
+    return done.isVisible();
+  }, { timeout }).toBe(true);
 }
 
 /** Reads the invite that a phone shows. Haydn blocks screenshots there, so copy the link and paste it in the next tab. */
@@ -165,6 +174,59 @@ export async function rowInSheet(phone: Phone, title: string | RegExp): Promise<
   return row;
 }
 
+/** Taps something in a sheet. It can be below the visible part, half behind its edge, or still moving. */
+export async function tapInSheet(phone: Phone, what: Locator) {
+  await liftInSheet(phone, what);
+  await what.tap();
+}
+
+/** The same for a field. At the lower edge it counts as visible, but a tap there ends up on the bar of the phone. */
+export async function fillInSheet(phone: Phone, field: Locator, value: string) {
+  await liftInSheet(phone, field);
+  await fill(field, value);
+}
+
+/** For the owner of a Space, with its hub settings open. The field for it is the last one there. */
+export async function addBackupHub(phone: Phone, hub: string) {
+  const add = text(phone, 'Add backup hub');
+  for (let i = 0; i < 8 && !(await add.isVisible()); i++) await phone.screen.swipe('up');
+  // One from the signed list of servers can be there from the start.
+  if (await text(phone, `Backup · ${hub}`).isVisible()) return;
+  await fill(phone.screen.getByRole('textfield').last(), hub);
+  await phone.screen.keyboard.hide();
+  await tapInSheet(phone, add);
+  await expect(text(phone, 'Hub added.')).toBeVisible({ timeout: 30_000 });
+  // It is empty again, or gone with the third hub.
+  await expect.poll(async () => (await phone.screen.getByRole('textfield').last().getText().catch(() => '')).includes(hub), { timeout: 30_000 }).toBe(false);
+}
+
+async function liftInSheet(phone: Phone, what: Locator) {
+  if (!(await what.isVisible())) await what.scrollIntoViewIfNeeded({ maxSwipes: 12 }).catch(() => what.scrollIntoViewIfNeeded({ direction: 'down' }));
+  let before: number | undefined;
+  for (let swipes = 0; swipes < 4;) {
+    const box = await what.boundingBox().catch(() => null);
+    if (!box) { await what.scrollIntoViewIfNeeded({ direction: 'down' }); before = undefined; swipes++; continue; }
+    if (box.y === before) {
+      if (box.y + box.height <= SCREEN_BOTTOM) break;
+      await phone.screen.swipe('up');
+      swipes++;
+    }
+    before = box.y;
+    await new Promise((done) => setTimeout(done, 300));
+  }
+}
+
+/** Closes the sheet of a Space. One that is still saving ignores the back button, and its own button can be scrolled out of sight. */
+export async function closeSpaceSheet(phone: Phone) {
+  await phone.screen.keyboard.hide();
+  const sheet = phone.screen.getByLabel('Drag handle');
+  await expect.poll(async () => {
+    if (await sheet.isVisible()) adb(phone, 'shell', 'input keyevent KEYCODE_BACK');
+    await new Promise((done) => setTimeout(done, 700));
+    return sheet.isVisible();
+  }, { timeout: 30_000 }).toBe(false);
+}
+
 /** Waits for one of `what` below the message `before`. Counting doesn't work: a long chat only has what is on the screen. */
 export async function arrivesBelow(phone: Phone, what: Locator, before: string, timeout = 30_000) {
   await expect.poll(async () => {
@@ -232,8 +294,9 @@ export async function tapAdd(phone: Phone) {
   const [width, height] = /(\d+)x(\d+)\s*$/.exec(adb(phone, 'shell', 'wm size').trim())!.slice(1).map(Number);
   const y = Math.round(height * 0.063);
   for (let i = 0; i < 10; i++) {
-    // Half of it can be on the screen, where a tap in its middle goes beside it.
-    if (await add.isVisible()) {
+    // Half of it can be on the screen, where a tap in its middle goes beside it and Android refuses one past the edge.
+    const box = await add.boundingBox().catch(() => null);
+    if (box && box.x + box.width / 2 < width - 20) {
       await add.tap();
       await new Promise((done) => setTimeout(done, 1_000));
       if (await text(phone, 'Create Space').first().isVisible()) return;
@@ -254,6 +317,19 @@ export async function openChannel(phone: Phone, name: string) {
   // Android can't read a screen that is losing parts of itself, and the test tool then gives up instead of looking again.
   await new Promise((done) => setTimeout(done, 700));
   await expect.poll(() => channels.isVisible().catch(() => false), { timeout: 20_000 }).toBe(true);
+}
+
+/**
+ * Opens a channel of the Space from 4-groups-spaces.test.ts. Other tests leave Spaces of their own, which have a "general" too, and
+ * then two phones can look at different ones.
+ */
+export async function openClub(phone: Phone, channel = 'general') {
+  await openTab(phone, 'Spaces');
+  await phone.screen.keyboard.hide();
+  const channels = phone.screen.getByLabel('Show channels or swipe right');
+  if (await channels.isVisible()) await channels.tap();
+  await text(phone, /^Club /).first().tap();
+  await openChannel(phone, channel);
 }
 
 /** The titles and texts of the notifications Haydn is showing. The test tool can't see the banner itself. */

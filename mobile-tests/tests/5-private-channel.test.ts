@@ -1,5 +1,5 @@
 import { expect, test, type Phone } from './support/phones';
-import { adb, fill, openChannel, openTab, send, text } from './support/haydn';
+import { adb, fillInSheet, openChannel, openTab, send, tapInSheet, text } from './support/haydn';
 
 // Needs the Space that Alice made in 4-groups-spaces.test.ts and Bob joined.
 const tag = Date.now().toString(36).slice(-4);
@@ -7,9 +7,7 @@ const [role, desk] = [`Crew ${tag}`, `desk-${tag}`];
 test.describe.configure({ mode: 'serial' });
 
 async function tap(phone: Phone, label: string, last = false) {
-  const found = last ? text(phone, label).last() : text(phone, label).first();
-  await found.scrollIntoViewIfNeeded();
-  await found.tap();
+  await tapInSheet(phone, last ? text(phone, label).last() : text(phone, label).first());
 }
 
 async function openInfo(phone: Phone, section: string) {
@@ -51,7 +49,7 @@ test.beforeAll(async ({ phones: { alice, bob } }) => {
 test('a channel for one role opens and closes with it', async ({ phones: { alice, bob } }) => {
   test.setTimeout(300_000);
   await openInfo(alice, 'Roles');
-  await fill(alice.screen.getByRole('textfield').first(), role);
+  await fillInSheet(alice, alice.screen.getByRole('textfield').first(), role);
   await alice.screen.keyboard.hide();
   await tap(alice, 'Create role');
   await expect(text(alice, 'Role created. Open Members to assign it.')).toBeVisible();
@@ -59,7 +57,7 @@ test('a channel for one role opens and closes with it', async ({ phones: { alice
 
   await showChannels(alice);
   await alice.screen.getByLabel('Create channel').tap();
-  await fill(alice.screen.getByRole('textfield').first(), desk);
+  await fillInSheet(alice, alice.screen.getByRole('textfield').first(), desk);
   await alice.screen.keyboard.hide();
   await tap(alice, role);
   await expect(text(alice, /^Only people with these roles, and admins/)).toBeVisible();

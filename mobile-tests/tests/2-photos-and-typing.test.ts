@@ -40,8 +40,12 @@ test('several photos go at once, and one can be taken back before', async ({ pho
   await text(alice, 'Photo').tap();
   const newest = text(alice, /^((Photo|GIF|Animated).* taken on|many\d)/i);
   await expect(newest.first()).toBeVisible();
-  for (const n of [0, 1, 2]) await newest.nth(n).tap();
-  await text(alice, /^(Add|Done|Select)( \(\d+\))?$/i).tap();
+  // The file list of an older Android takes the first one at once, unless it is held.
+  if (Number(adb(alice, 'shell', 'getprop ro.build.version.sdk')) < 33) await newest.nth(0).longPress();
+  else await newest.nth(0).tap();
+  for (const n of [1, 2]) await newest.nth(n).tap();
+  // There, "Done" belongs to the arrow that goes back.
+  await text(alice, Number(adb(alice, 'shell', 'getprop ro.build.version.sdk')) < 33 ? /^Open$/i : /^(Add|Done)( \(\d+\))?$/).tap();
   await expect(alice.screen.getByLabel('Photo 3 of 3')).toBeVisible();
   await alice.screen.getByLabel('Remove photo 2').tap();
   await expect(alice.screen.getByLabel('Photo 2 of 2')).toBeVisible();

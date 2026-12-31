@@ -62,8 +62,8 @@ export class RealPhone {
     this.shell(`input tap ${node.x} ${node.y}`);
   }
 
-  /** Into the field with this label, or with this number among those on the screen. */
-  async type(field: number | string, value: string) {
+  /** Into the field with this label, or with this number among those on the screen. [instead] of what is there already. */
+  async type(field: number | string, value: string, instead = false) {
     if (typeof field === 'string') await this.scrollTo(field);
     const at = () => {
       const all = this.nodes().filter((n) => n.field || n.label === field);
@@ -80,6 +80,11 @@ export class RealPhone {
       await wait(1);
       return at()?.focused ?? false;
     }, { timeout: 30_000 }).toBe(true);
+    if (instead) {
+      // Control and A, then delete.
+      this.shell('input keycombination 113 29; input keyevent KEYCODE_DEL');
+      await wait(0.5);
+    }
     if (!/^[\w ,.:/?!'-]*$/.test(value)) throw new Error('This text can’t be typed');
     // Some keyboards put a space late, so that it lands in the next word.
     this.shell(value.split(' ').map((word) => `input text '${word.replace(/'/g, `'\\''`)}'`).join('; sleep 0.3; input keyevent KEYCODE_SPACE; sleep 0.3; '));
@@ -109,6 +114,12 @@ export class RealPhone {
   startOver() {
     this.shell(`pm clear ${REAL_APP}`);
     for (const p of ['POST_NOTIFICATIONS', 'RECORD_AUDIO', 'CAMERA']) this.shell(`pm grant ${REAL_APP} android.permission.${p}`);
+  }
+
+  /** Leaves a note for the test copy, or takes it away with null. Only a test build reads these. */
+  leave(name: string, value: string | null) {
+    const file = `/sdcard/Android/data/${REAL_APP}/files/${name}`;
+    this.shell(value === null ? `rm -f ${file}` : `mkdir -p ${file.replace(/\/[^/]*$/, '')}; echo '${value}' > ${file}`);
   }
 
   async send(message: string) {

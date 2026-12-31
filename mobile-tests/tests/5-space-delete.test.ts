@@ -2,11 +2,12 @@ import { spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { APP, expect, test, type Phone } from './support/phones';
-import { adb, fill, joinSpace, openActions, openChannel, openChat, openTab, send, servers, text, tapAdd } from './support/haydn';
+import { adb, addBackupHub, fill, joinSpace, openActions, openChannel, openChat, openTab, send, servers, tapAdd, tapInSheet, text } from './support/haydn';
 
 // Needs Alice and Bob from 1-chat.test.ts and the Space from 4-groups-spaces.test.ts. Makes Spaces of its own.
-const FIRST = 'http://10.0.2.2:8788';
-const SECOND = 'http://10.0.2.2:8789';
+// Bob is only asked about the second hub if no Space of an earlier test, like 5-takeover-hubs, is on it.
+const FIRST = process.env.HAYDN_HUB_URL ?? 'http://10.0.2.2:8788';
+const SECOND = process.env.HAYDN_HUB2_URL ?? 'http://10.0.2.2:8789';
 const tag = Date.now().toString(36).slice(-4);
 const club = `Leaving ${tag}`;
 
@@ -20,9 +21,7 @@ test.afterAll(() => servers('servers'));
 
 /** Taps something in the open sheet that may be below the visible part. */
 async function tap(phone: Phone, label: string, last = false) {
-  const found = last ? text(phone, label).last() : text(phone, label).first();
-  for (let i = 0; i < 8 && !(await found.isVisible()); i++) await phone.screen.swipe('up');
-  await found.tap();
+  await tapInSheet(phone, last ? text(phone, label).last() : text(phone, label).first());
 }
 
 async function openHubSettings(phone: Phone) {
@@ -62,13 +61,7 @@ async function createSpace(phone: Phone, name: string, hub = FIRST) {
 /** The owner's hub settings: the last field holds the hubs for all Spaces, the one above it adds a hub to this Space. */
 async function addSecondHub(phone: Phone) {
   await openHubSettings(phone);
-  const button = text(phone, 'Add backup hub');
-  for (let i = 0; i < 8 && !(await button.isVisible()); i++) await phone.screen.swipe('up');
-  const fields = phone.screen.getByRole('textfield');
-  await fill(fields.nth((await fields.count()) - 2), SECOND);
-  await phone.screen.keyboard.hide();
-  await tap(phone, 'Add backup hub');
-  await expect(text(phone, 'Hub added.')).toBeVisible({ timeout: 30_000 });
+  await addBackupHub(phone, SECOND);
 }
 
 let id = '';
@@ -116,7 +109,7 @@ test('a deleted Space disappears for everybody', async ({ phones: { alice, bob }
   await alice.screen.getByLabel('Space info and members').first().tap();
   await confirm(alice, 'Delete Space');
   await expect(text(alice, `“${club}” was deleted`)).toBeVisible({ timeout: 30_000 });
-  await expect(text(alice, 'All of its servers have deleted it.')).toBeVisible();
+  await expect(text(alice, /^All of its servers (say they|have) deleted it\.$/)).toBeVisible();
   await text(alice, 'OK').tap();
   await expect(text(bob, `“${club}” was deleted`)).toBeVisible({ timeout: 60_000 });
   await expect(text(bob, 'Its owner deleted it, so nobody can open it any more.')).toBeVisible();

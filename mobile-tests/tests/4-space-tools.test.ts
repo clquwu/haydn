@@ -1,5 +1,5 @@
 import { expect, test, type Phone } from './support/phones';
-import { adb, fill, offers, openActions, openChannel, openTab, send, text, tapAction } from './support/haydn';
+import { adb, fill, offers, openActions, openChannel, openTab, send, tapAction, tapInSheet, text } from './support/haydn';
 
 // Needs the Space from 4-groups-spaces.test.ts, which Alice owns and Bob has joined.
 const tag = Date.now().toString(36).slice(-4);
@@ -14,9 +14,7 @@ async function openInfo(phone: Phone, section?: string) {
 
 /** Taps something in a sheet that may be below the visible part. */
 async function tap(phone: Phone, label: string | RegExp, last = false) {
-  const found = last ? text(phone, label).last() : text(phone, label).first();
-  await found.scrollIntoViewIfNeeded();
-  await found.tap();
+  await tapInSheet(phone, last ? text(phone, label).last() : text(phone, label).first());
 }
 
 /** A sheet can be scrolled past its own close button, so this uses Back. */
@@ -80,7 +78,7 @@ test('a channel can be created, slowed down, renamed and deleted', async ({ phon
   await openChannel(bob, channel);
 
   await openInfo(alice, 'Channel settings');
-  await tap(alice, '60s');
+  await tap(alice, /^1\smin$/);
   await tap(alice, 'Save channel');
   await expect(text(alice, 'Channel settings saved.')).toBeVisible();
   await closeSheet(alice);
@@ -149,6 +147,7 @@ test('a new invite code, removing, banning and leaving work', async ({ phones: {
   await expect(text(bob, '2 members')).toBeVisible();
 
   await removeBob(alice, 'Ban member', 'Member banned.', false);
+  await expect(text(bob, 'Welcome everyone')).not.toBeVisible({ timeout: 45_000 });
   await join(bob, id, code);
   await expect(text(bob, 'Check the hub address and Space details.')).toBeVisible();
   await alice.screen.getByLabel('Unban Bob').scrollIntoViewIfNeeded();

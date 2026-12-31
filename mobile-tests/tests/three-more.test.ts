@@ -1,3 +1,4 @@
+import { talks } from './support/calls';
 import { expect, type Phone } from './support/phones';
 import { adb, createAccount, fill, joinSpace, lock, notifications, openActions, openChannel, openChat, openTab, pushFixture, send, setOffline, text, unlock } from './support/haydn';
 import { befriend, startOver, test } from './support/three';
@@ -5,7 +6,6 @@ import { befriend, startOver, test } from './support/three';
 startOver();
 
 const HUB = process.env.HAYDN_HUB_URL ?? 'http://10.0.2.2:8788';
-const timer = /^\d\d:\d\d$/;
 const tag = Date.now().toString(36).slice(-4);
 
 test('three people can react and share files in a group, also after one of them was away', async ({ phones: { alice, bob }, carol }) => {
@@ -64,7 +64,7 @@ test('a third person who calls a locked phone rings once the first call is over'
   for (const phone of [bob, carol]) await phone.screen.keyboard.hide();
   await bob.screen.getByLabel('Audio call').tap();
   await alice.screen.getByLabel('Answer with audio').tap();
-  for (const phone of [alice, bob]) await expect(text(phone, timer)).toBeVisible();
+  for (const phone of [alice, bob]) await talks(phone);
   lock(alice);
   try {
     await carol.screen.getByLabel('Audio call').tap();
@@ -72,7 +72,7 @@ test('a third person who calls a locked phone rings once the first call is over'
     // No second ringtone, and the first call goes on.
     expect(notifications(alice)).toContain('Call in progress');
     expect(notifications(alice)).not.toMatch(/Incoming/);
-    await expect(text(bob, timer)).toBeVisible();
+    await talks(bob);
     await bob.screen.getByLabel('End call').tap();
     await expect.poll(() => notifications(alice), { timeout: 20_000 }).toMatch(/Incoming/);
     await carol.screen.getByLabel('End call').tap();

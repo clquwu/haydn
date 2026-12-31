@@ -1,19 +1,19 @@
 import { APP, expect, test, type Phone } from './support/phones';
-import { adb, createAccount, field, fill, openTab, RELAY, servers, setupStep, startOver, tapAdd, text, useServers } from './support/haydn';
+import { adb, createAccount, field, fill, openTab, RELAY, servers, setupStep, skipLockStep, startOver, tapAdd, text, useServers } from './support/haydn';
 import { emptyPhone } from './support/restore';
 
 test.describe.configure({ mode: 'serial' });
-test.skip(!!process.env.HAYDN_HUB_URL, 'Needs local servers.');
+test.skip(!!process.env.HAYDN_HUB_URL && !process.env.HAYDN_LOCAL_HTTPS, 'Needs local servers.');
 
 // New accounts join Haydn's own Space, unless they turn that off. Here it is one that Alice makes. Empties both phones.
-const HUB = 'http://10.0.2.2:8788';
+const HUB = process.env.HAYDN_HUB_URL ?? 'http://10.0.2.2:8788';
 const tag = Date.now().toString(36).slice(-4);
 const space = `Haydn ${tag}`;
 let link = '';
 
 /** Bob sets up a new account up to the last step. */
-async function setUp(bob: Phone, name: string) {
-  emptyPhone(bob);
+async function setUp(bob: Phone, name: string, soon = true) {
+  emptyPhone(bob, soon);
   adb(bob, 'shell', `run-as ${APP} sh -c 'mkdir -p files; echo "${link}" > files/haydn-space'`);
   await bob.launchApp(APP);
   await useServers(bob, RELAY);
@@ -26,7 +26,7 @@ async function setUp(bob: Phone, name: string) {
 
 async function finish(bob: Phone) {
   await text(bob, 'Finish').tap();
-  await expect(bob.screen.getByLabel('New chat')).toBeVisible();
+  await skipLockStep(bob);
   await openTab(bob, 'Spaces');
 }
 
@@ -53,6 +53,22 @@ test('a new account is in the Haydn Space', async ({ phones: { alice, bob } }) =
   await finish(bob);
   await expect(text(bob, space).first()).toBeVisible({ timeout: 30_000 });
   await expect(text(bob, '2 members')).toBeVisible();
+});
+
+test('it joins hours after the setup, or when asked to', async ({ phones: { bob } }) => {
+  test.setTimeout(240_000);
+  await setUp(bob, 'Later', false);
+  await finish(bob);
+  const later = text(bob, 'You’ll join the Haydn Space within a few hours.');
+  await expect(later).toBeVisible({ timeout: 30_000 });
+  adb(bob, 'shell', `am force-stop ${APP}`);
+  await bob.launchApp(APP);
+  await openTab(bob, 'Spaces');
+  await expect(later).toBeVisible({ timeout: 30_000 });
+  await expect(text(bob, space)).not.toBeVisible();
+  await text(bob, 'Join now').tap();
+  await expect(text(bob, space).first()).toBeVisible({ timeout: 60_000 });
+  await expect(later).not.toBeVisible();
 });
 
 test('nobody has to', async ({ phones: { bob } }) => {

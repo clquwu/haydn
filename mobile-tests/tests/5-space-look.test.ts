@@ -1,14 +1,12 @@
 import { APP, expect, test, type Phone } from './support/phones';
-import { adb, fill, openChannel, openTab, pushFixture, tapNewestPhoto, text } from './support/haydn';
+import { adb, fill, openChannel, openTab, pushFixture, tapInSheet, tapNewestPhoto, text } from './support/haydn';
 
 // Needs the Space from 4-groups-spaces.test.ts, which Alice owns and Bob has joined.
 const tag = Date.now().toString(36).slice(-4);
 test.describe.configure({ mode: 'serial' });
 
 async function tap(phone: Phone, label: string | RegExp, last = false) {
-  const found = last ? text(phone, label).last() : text(phone, label).first();
-  await found.scrollIntoViewIfNeeded();
-  await found.tap();
+  await tapInSheet(phone, last ? text(phone, label).last() : text(phone, label).first());
 }
 
 async function openInfo(phone: Phone, section: string) {

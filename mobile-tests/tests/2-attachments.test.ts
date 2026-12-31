@@ -43,12 +43,17 @@ test('a photo and a file can be sent and saved', async ({ phones: { alice, bob }
   pushFixture(alice, 'photo.png', '/sdcard/Pictures/haydn-photo.png');
   pushFixture(alice, 'notes.txt', `/sdcard/Download/${notes}`);
 
+  await send(alice, `Photo next ${tag}`);
+  await expect(text(bob, `Photo next ${tag}`)).toBeVisible();
+  await alice.screen.keyboard.hide();
   await alice.screen.getByLabel('Attach photo or file').tap();
   await text(alice, 'Photo').tap();
   await sendNewestPhoto(alice);
   // It doesn't say where it was taken, so nothing is asked.
-  await expect(bob.screen.getByLabel('Photo', { exact: true }).last()).toBeVisible();
+  await arrivesBelow(bob, bob.screen.getByLabel('Photo', { exact: true }), `Photo next ${tag}`);
 
+  // The keyboard can come back with the chat, and a tap would miss the button while it moves.
+  await alice.screen.keyboard.hide();
   await alice.screen.getByLabel('Attach photo or file').tap();
   await openFiles(alice);
   await text(alice, notes).first().tap();

@@ -1,14 +1,12 @@
 import { expect, test, type Phone } from './support/phones';
-import { adb, fill, openActions, openChannel, openTab, send, tapAction, text } from './support/haydn';
+import { adb, fill, openActions, openChannel, openTab, send, tapAction, tapInSheet, text } from './support/haydn';
 
 // Needs the Space from 4-groups-spaces.test.ts, which Alice owns and Bob has joined, without a role.
 const tag = Date.now().toString(36).slice(-4);
 test.describe.configure({ mode: 'serial' });
 
 async function tap(phone: Phone, label: string | RegExp, last = false) {
-  const found = last ? text(phone, label).last() : text(phone, label).first();
-  await found.scrollIntoViewIfNeeded();
-  await found.tap();
+  await tapInSheet(phone, last ? text(phone, label).last() : text(phone, label).first());
 }
 
 async function openInfo(phone: Phone, section: string) {
@@ -72,8 +70,11 @@ test('a reported message reaches the moderators, who can delete it', async ({ ph
   await expect(text(bob, 'Report message?')).not.toBeVisible();
 
   await openInfo(alice, 'Reports');
-  await expect(text(alice, `Something bad ${tag}`).last()).toBeVisible();
-  await expect(text(alice, new RegExp(`Rude ${tag}`))).toBeVisible();
+  // On a small screen they are further down.
+  for (const line of [text(alice, `Something bad ${tag}`).last(), text(alice, new RegExp(`Rude ${tag}`)).first()]) {
+    await line.scrollIntoViewIfNeeded();
+    await expect(line).toBeVisible();
+  }
   await tap(alice, 'Delete reported message');
   await expect(text(alice, 'Message deleted.')).toBeVisible();
   await expect(text(alice, 'Nothing was reported.')).toBeVisible();

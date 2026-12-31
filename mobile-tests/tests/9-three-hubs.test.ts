@@ -3,10 +3,10 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, test, type Phone } from './support/phones';
-import { fill, joinSpace, openChannel, openTab, send, servers, tapAdd, text } from './support/haydn';
+import { addBackupHub, fill, joinSpace, openChannel, openTab, send, servers, tapAdd, text } from './support/haydn';
 
-// Needs the Space from 4-groups-spaces.test.ts, to reach its hub settings. The third hub is this test's own.
-const hubs = ['http://10.0.2.2:8788', 'http://10.0.2.2:8789', 'http://10.0.2.2:8798'];
+// Needs the accounts from 1-*.test.ts. The third hub is this test's own.
+const hubs = [process.env.HAYDN_HUB_URL ?? 'http://10.0.2.2:8788', process.env.HAYDN_HUB2_URL ?? 'http://10.0.2.2:8789', 'http://10.0.2.2:8798'];
 const tag = Date.now().toString(36).slice(-4);
 const space = `Three hubs ${tag}`;
 const folder = mkdtempSync(join(tmpdir(), 'haydn-third-hub-'));
@@ -36,14 +36,6 @@ test.afterAll(() => {
 test('what is written on the second and third hub is there once the first is back', async ({ phones: { alice, bob } }) => {
   test.setTimeout(600_000);
   await openTab(alice, 'Spaces');
-  await alice.screen.getByLabel('Space info and members').first().tap();
-  await tapBelow(alice, 'Hub settings');
-  const save = text(alice, 'Save hub addresses');
-  for (let i = 0; i < 4 && !(await save.isVisible()); i++) await alice.screen.swipe('up');
-  await fill(alice.screen.getByRole('textfield').last(), hubs.join('\n'));
-  await alice.screen.keyboard.hide();
-  await save.tap();
-  for (let i = 0; i < 3 && await alice.screen.getByLabel('Drag handle').isVisible(); i++) { await alice.screen.pressButton('BACK'); await wait(1); }
   await tapAdd(alice);
   await text(alice, 'Create Space').first().tap();
   await fill(alice.screen.getByRole('textfield').first(), space);
@@ -54,6 +46,11 @@ test('what is written on the second and third hub is there once the first is bac
   id = await text(alice, /^sp-[0-9a-f]{32}$/).getText();
   const code = await text(alice, /^[0-9a-f]{24}$/).getText();
   await alice.screen.getByLabel('Close Invite people').tap();
+  await openChannel(alice, 'general');
+  await alice.screen.getByLabel('Space info and members').first().tap();
+  await tapBelow(alice, 'Hub settings');
+  for (const hub of hubs.slice(1)) await addBackupHub(alice, hub);
+  await alice.screen.pressButton('BACK');
   await expect(text(alice, '3 hubs')).toBeVisible({ timeout: 30_000 });
   await joinSpace(bob, space, `haydn://space/${id}?code=${code}&hub=${encodeURIComponent(hubs[0])}&hub2=${encodeURIComponent(hubs[1])}&hub3=${encodeURIComponent(hubs[2])}`);
   for (const phone of [alice, bob]) await openChannel(phone, 'general');

@@ -1,3 +1,4 @@
+import { talks } from './support/calls';
 import { APP, expect, test, type Phone } from './support/phones';
 import { adb, fill, openChannel, openChat, openTab, send, text } from './support/haydn';
 
@@ -48,10 +49,10 @@ test('a video call goes on when the phone is folded', async ({ phones: { alice, 
   for (const phone of [alice, bob]) await phone.screen.keyboard.hide();
   await alice.screen.getByLabel('Video call').tap();
   await bob.screen.getByLabel('Answer with video').tap({ timeout: 45_000 });
-  for (const phone of [alice, bob]) await expect(text(phone, /^\d\d:\d\d$/)).toBeVisible({ timeout: 45_000 });
+  for (const phone of [alice, bob]) await talks(phone, 45_000);
   await fold(alice, async () => {
     for (const label of ['End call', 'Turn video off', 'Mute microphone']) await expect(alice.screen.getByLabel(label)).toBeVisible();
-    for (const phone of [alice, bob]) await expect(text(phone, /^\d\d:\d\d$/)).toBeVisible();
+    for (const phone of [alice, bob]) await talks(phone);
   });
   await alice.screen.getByLabel('End call').tap();
   await expect(bob.screen.getByLabel('Attach photo or file')).toBeVisible();

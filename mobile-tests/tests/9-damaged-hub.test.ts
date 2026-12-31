@@ -2,10 +2,10 @@ import { spawnSync } from 'node:child_process';
 import { chmodSync } from 'node:fs';
 import { join } from 'node:path';
 import { APP, expect, test, type Phone } from './support/phones';
-import { adb, fill, joinSpace, openChannel, openTab, send, servers, tapAdd, text } from './support/haydn';
+import { adb, addBackupHub, fill, joinSpace, openChannel, openTab, send, servers, tapAdd, text } from './support/haydn';
 
-// Needs the Space from 4-groups-spaces.test.ts, to reach its hub settings.
-const hubs = ['http://10.0.2.2:8788', 'http://10.0.2.2:8789'];
+// Needs the accounts from 1-*.test.ts.
+const hubs = [process.env.HAYDN_HUB_URL ?? 'http://10.0.2.2:8788', process.env.HAYDN_HUB2_URL ?? 'http://10.0.2.2:8789'];
 const tag = Date.now().toString(36).slice(-4);
 const run = join(__dirname, '../.run');
 const wait = (seconds: number) => new Promise((done) => setTimeout(done, seconds * 1_000));
@@ -30,19 +30,6 @@ async function closeSheets(phone: Phone) {
   for (let i = 0; i < 3 && await phone.screen.getByLabel('Drag handle').isVisible(); i++) { await phone.screen.pressButton('BACK'); await wait(1); }
 }
 
-async function saveHubs(phone: Phone, addresses: string[]) {
-  const channels = phone.screen.getByLabel('Show channels or swipe right');
-  if (await channels.isVisible()) await channels.tap();
-  await phone.screen.getByLabel('Space info and members').first().tap();
-  await tapBelow(phone, 'Hub settings');
-  const save = text(phone, 'Save hub addresses');
-  for (let i = 0; i < 4 && !(await save.isVisible()); i++) await phone.screen.swipe('up');
-  await fill(phone.screen.getByRole('textfield').last(), addresses.join('\n'));
-  await phone.screen.keyboard.hide();
-  await save.tap();
-  for (let i = 0; i < 3 && await phone.screen.getByLabel('Drag handle').isVisible(); i++) { await phone.screen.pressButton('BACK'); await wait(1); }
-}
-
 /** As a disk error would: the first server starts, but can't open the messages of #general. */
 function damage(on: boolean) {
   servers('stop', 'space');
@@ -63,6 +50,10 @@ async function newSpace(alice: Phone, bob: Phone, space: string) {
   id = await text(alice, /^sp-[0-9a-f]{32}$/).getText();
   const code = await text(alice, /^[0-9a-f]{24}$/).getText();
   await alice.screen.getByLabel('Close Invite people').tap();
+  await openChannel(alice, 'general');
+  await openHubSettings(alice);
+  await addBackupHub(alice, hubs[1]);
+  await closeSheets(alice);
   await joinSpace(bob, space, `haydn://space/${id}?code=${code}&hub=${encodeURIComponent(hubs[0])}&hub2=${encodeURIComponent(hubs[1])}`);
   for (const phone of [alice, bob]) await openChannel(phone, 'general');
   await send(alice, `Before ${tag}`);
@@ -74,7 +65,6 @@ async function newSpace(alice: Phone, bob: Phone, space: string) {
 test('a Space whose first server lost a channel goes on, and nothing gets lost when the other server is removed', async ({ phones: { alice, bob } }) => {
   test.setTimeout(1_200_000);
   await openTab(alice, 'Spaces');
-  await saveHubs(alice, hubs);
   await newSpace(alice, bob, `Damaged ${tag}`);
 
   // Only the second server gets this one, and the first one comes back unable to read or take anything in the channel.
@@ -116,7 +106,6 @@ test('a Space whose first server lost a channel goes on, and nothing gets lost w
 test('the owner moves a Space away from a server that lost a channel', async ({ phones: { alice, bob } }) => {
   test.setTimeout(600_000);
   await openTab(alice, 'Spaces');
-  await saveHubs(alice, hubs);
   await newSpace(alice, bob, `Moving ${tag}`);
   damage(true);
   await wait(10);

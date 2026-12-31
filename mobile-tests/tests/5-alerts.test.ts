@@ -5,9 +5,12 @@ import { adb, lock, openChat, openTab, send, text, unlock } from './support/hayd
 const tag = Date.now().toString(36).slice(-4);
 const wait = (seconds: number) => new Promise((done) => setTimeout(done, seconds * 1_000));
 
-/** How often Haydn alerted about messages since [since], by the phone's clock in seconds. Each time it posts this notification it does. */
+/**
+ * How often Haydn alerted about messages since [since], by the phone's clock in seconds. Once it can read a message, it
+ * shows what it says without alerting again. Android 16 then notes 1024 as the reason for staying quiet.
+ */
 const alerts = (phone: Phone, since: number) => adb(phone, 'shell', 'logcat -b events -v epoch -d').split('\n')
-  .filter((line) => line.includes('notification_enqueue') && line.includes('channel=haydn_generic_alerts') && Number(line.trim().split(/\s+/)[0]) > since).length;
+  .filter((line) => /notification_alert: \[0\|chat\.haydn\.app\|100[13]\|/.test(line) && !/,1024\]\s*$/.test(line) && Number(line.trim().split(/\s+/)[0]) > since).length;
 
 test('a message alerts once, also after unlocking, and the next one alerts again', async ({ phones: { alice, bob } }) => {
   test.setTimeout(200_000);

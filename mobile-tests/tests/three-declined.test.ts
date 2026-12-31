@@ -1,10 +1,10 @@
+import { talks } from './support/calls';
 import { APP, expect } from './support/phones';
 import { adb, createAccount, lock, lockedCallButton, notifications, openChat, openTab, text, unlock } from './support/haydn';
 import { befriend, startOver, test } from './support/three';
 
 startOver();
 
-const timer = /^\d\d:\d\d$/;
 
 test('declining on the lock screen does not decline who calls right after', async ({ phones: { alice, bob }, carol }) => {
   test.setTimeout(400_000);
@@ -27,7 +27,7 @@ test('declining on the lock screen does not decline who calls right after', asyn
   }
   adb(alice, 'shell', `am start -n ${APP}/.MainActivity`);
   await alice.screen.getByLabel('Answer with audio').tap({ timeout: 30_000 });
-  for (const phone of [alice, carol]) await expect(text(phone, timer)).toBeVisible({ timeout: 30_000 });
+  for (const phone of [alice, carol]) await talks(phone, 30_000);
   // Bob hears that he was turned away, and nobody connects him.
   await expect(bob.screen.getByLabel('Attach photo or file')).toBeVisible({ timeout: 60_000 });
   await carol.screen.getByLabel('End call').tap();

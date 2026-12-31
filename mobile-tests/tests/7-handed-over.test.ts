@@ -1,5 +1,5 @@
 import { expect, test, type Phone } from './support/phones';
-import { adb, fill, joinSpace, openChannel, openTab, send, text, tapAdd } from './support/haydn';
+import { adb, fill, joinSpace, openChannel, openTab, send, tapAdd, tapInSheet, text } from './support/haydn';
 
 // Needs Alice and Bob from 1-chat.test.ts. Bob starts to delete his account and then keeps it.
 const HUB = process.env.HAYDN_HUB_URL ?? 'http://10.0.2.2:8788';
@@ -7,9 +7,7 @@ const tag = Date.now().toString(36).slice(-4);
 const space = `Handed ${tag}`;
 
 async function tap(phone: Phone, label: string | RegExp, last = false) {
-  const found = last ? text(phone, label).last() : text(phone, label).first();
-  for (let i = 0; i < 12 && !(await found.isVisible()); i++) await phone.screen.swipe('up');
-  await found.tap();
+  await tapInSheet(phone, last ? text(phone, label).last() : text(phone, label).first());
 }
 
 test('a Space handed over while an account is being deleted is not deleted without asking', async ({ phones: { alice, bob } }) => {

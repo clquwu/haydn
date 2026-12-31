@@ -1,3 +1,4 @@
+import { talks } from './support/calls';
 import { APP, expect, test } from './support/phones';
 import { adb, arrivesBelow, lock, lockedCallButton, notifications, openChat, openTab, send, text, unlock } from './support/haydn';
 
@@ -40,16 +41,16 @@ test('a video call goes on when the phone changes between light and dark', async
   for (const [phone, other] of [[alice, 'Bob'], [bob, 'Alice']] as const) { await openTab(phone, 'Chats'); await openChat(phone, other); await phone.screen.keyboard.hide(); }
   await alice.screen.getByLabel('Video call').tap();
   await bob.screen.getByLabel('Answer with video').tap();
-  for (const phone of [alice, bob]) await expect(text(phone, /^\d\d:\d\d$/)).toBeVisible({ timeout: 45_000 });
+  for (const phone of [alice, bob]) await talks(phone, 45_000);
   try {
     adb(alice, 'shell', 'cmd uimode night yes');
     await new Promise((done) => setTimeout(done, 3_000));
-    for (const phone of [alice, bob]) await expect(text(phone, /^\d\d:\d\d$/)).toBeVisible();
+    for (const phone of [alice, bob]) await talks(phone);
   } finally {
     adb(alice, 'shell', 'cmd uimode night no');
   }
   await new Promise((done) => setTimeout(done, 3_000));
-  for (const phone of [alice, bob]) await expect(text(phone, /^\d\d:\d\d$/)).toBeVisible();
+  for (const phone of [alice, bob]) await talks(phone);
   await alice.screen.getByLabel('End call').tap();
   await expect(bob.screen.getByLabel('End call')).not.toBeVisible();
 });
@@ -64,10 +65,10 @@ test('a call answered on the lock screen connects when the phone is turned befor
     await expect.poll(() => notifications(alice), { timeout: 25_000 }).toContain('Incoming call');
     await lockedCallButton(alice, /Answer/i);
     adb(alice, 'shell', 'sleep 2; settings put system accelerometer_rotation 0; settings put system user_rotation 1; sleep 3; input text 1234; sleep 1; input keyevent KEYCODE_ENTER');
-    for (const phone of [alice, bob]) await expect(text(phone, /^\d\d:\d\d$/)).toBeVisible({ timeout: 45_000 });
+    for (const phone of [alice, bob]) await talks(phone, 45_000);
     adb(alice, 'shell', 'settings put system user_rotation 0');
     await new Promise((done) => setTimeout(done, 3_000));
-    for (const phone of [alice, bob]) await expect(text(phone, /^\d\d:\d\d$/)).toBeVisible();
+    for (const phone of [alice, bob]) await talks(phone);
     await bob.screen.getByLabel('End call').tap();
   } finally {
     adb(alice, 'shell', 'settings put system user_rotation 0');

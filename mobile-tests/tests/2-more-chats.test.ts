@@ -1,9 +1,9 @@
-import { randomBytes } from 'node:crypto';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { APP, expect, test, type Phone } from './support/phones';
 import { adb, arrivesBelow, fill, openChat, openTab, pushFixture, pushFile, send, sendNewestPhoto, text } from './support/haydn';
+import { noisyPng } from './support/noise';
 
 // Needs the chat between Alice and Bob from 1-chat.test.ts.
 const tag = Date.now().toString(36).slice(-4);
@@ -66,7 +66,7 @@ test('a photo over 7 MB still arrives, made smaller', async ({ phones: { alice, 
   const folder = mkdtempSync(join(tmpdir(), 'haydn-'));
   try {
     const file = join(folder, 'large.png');
-    writeFileSync(file, noisyPng(1700));
+    writeFileSync(file, noisyPng(1700, 1700));
     pushFile(alice, file, `/sdcard/Pictures/large-${tag}.png`);
   } finally {
     rmSync(folder, { recursive: true });
@@ -95,22 +95,3 @@ test('a chat shows the time of the zone the phone is in', async ({ phones: { ali
     adb(alice, 'shell', `settings put global auto_time_zone ${auto}`);
   }
 });
-
-/** A picture that can't be made smaller without changing it. */
-function noisyPng(size: number) {
-  const { crc32, deflateSync } = require('node:zlib') as typeof import('node:zlib');
-  const chunk = (type: string, data: Buffer) => {
-    const body = Buffer.concat([Buffer.from(type, 'latin1'), data]);
-    const [length, check] = [Buffer.alloc(4), Buffer.alloc(4)];
-    length.writeUInt32BE(data.length);
-    check.writeUInt32BE(crc32(body));
-    return Buffer.concat([length, body, check]);
-  };
-  const head = Buffer.alloc(13);
-  head.writeUInt32BE(size, 0);
-  head.writeUInt32BE(size, 4);
-  head.set([8, 2, 0, 0, 0], 8);
-  const rows = randomBytes(size * (size * 3 + 1));
-  for (let row = 0; row < size; row++) rows[row * (size * 3 + 1)] = 0;
-  return Buffer.concat([Buffer.from('89504e470d0a1a0a', 'hex'), chunk('IHDR', head), chunk('IDAT', deflateSync(rows)), chunk('IEND', Buffer.alloc(0))]);
-}

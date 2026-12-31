@@ -1,4 +1,5 @@
 import { connect, createServer, type Socket } from 'node:net';
+import { talks } from './support/calls';
 import { expect, test } from './support/phones';
 import { arrivesBelow, fill, openChat, openTab, pushFixture, send, text, sendNewestPhoto } from './support/haydn';
 
@@ -89,7 +90,7 @@ test('messages and files go through a proxy, and nothing goes around it', async 
     ports.length = 0;
     await alice.screen.getByLabel('Audio call').tap();
     await bob.screen.getByLabel('Answer with audio').tap();
-    for (const phone of [alice, bob]) await expect(text(phone, /^\d\d:\d\d$/)).toBeVisible({ timeout: 45_000 });
+    for (const phone of [alice, bob]) await talks(phone, 45_000);
     await expect(text(alice, /Direct connections allowed/)).not.toBeVisible();
     expect(ports).toContain(3478);
     await alice.screen.getByLabel('End call').tap();

@@ -1,5 +1,5 @@
 import { expect, test } from './support/phones';
-import { fill, openTab, servers, text } from './support/haydn';
+import { fill, openTab, servers, settingsRow, text } from './support/haydn';
 import { address, localServers } from './support/local-servers';
 
 // Needs Alice from 7-account.test.ts, whose account has had more than one phone: a new server only takes an account with its
@@ -21,8 +21,7 @@ test('an account moves to a new server after its only one is gone', async ({ pho
   allow(alice, NEW);
 
   await openTab(alice, 'You');
-  await text(alice, 'Server addresses').scrollIntoViewIfNeeded();
-  await text(alice, 'Server addresses').first().tap();
+  await (await settingsRow(alice, 'Server addresses')).tap();
   await fill(alice.screen.getByRole('textfield').last(), address(NEW));
   await alice.screen.keyboard.hide();
   await text(alice, 'Save servers').scrollIntoViewIfNeeded();

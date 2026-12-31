@@ -8,7 +8,7 @@ const username = `found_${Date.now().toString(36).slice(-4)}`;
 test.beforeAll(({ phones: { alice, bob } }) => startOver(alice, bob));
 
 test('a request to a username reaches the phone the account was restored on', async ({ phones: { alice, bob } }) => {
-  test.setTimeout(420_000);
+  test.setTimeout(480_000);
   await createAccount(bob, 'Bob');
   await openTab(bob, 'You');
   await text(bob, 'Username').first().tap();
@@ -17,7 +17,8 @@ test('a request to a username reaches the phone the account was restored on', as
   await text(bob, /^Publish/).last().tap();
   await expect(text(bob, `Active: @${username}`).first()).toBeVisible();
   const words = await readWords(bob);
-  await new Promise((done) => setTimeout(done, 12_000));
+  // The contact list is saved up to 50 s after a change.
+  await new Promise((done) => setTimeout(done, 75_000));
   emptyPhone(bob);
   await restoreFrom(bob, 'Bob', words, RELAY);
   await openTab(bob, 'You');

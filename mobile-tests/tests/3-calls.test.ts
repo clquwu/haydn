@@ -1,16 +1,16 @@
+import { talks } from './support/calls';
 import { expect, test, type Phone } from './support/phones';
 import { openChat, text } from './support/haydn';
 
 // Needs the chat between Alice and Bob from 1-chat.test.ts, and `turnserver` (brew install coturn).
-const timer = /^\d\d:\d\d$/;
 
 async function call(from: Phone, to: Phone, kind: 'Audio' | 'Video') {
   await from.screen.getByLabel(`${kind} call`).tap();
   await expect(text(to, 'Incoming call')).toBeVisible();
   await to.screen.getByLabel(`Answer with ${kind.toLowerCase()}`).tap();
   // The timer only starts once media can flow between the phones.
-  await expect(text(from, timer)).toBeVisible();
-  await expect(text(to, timer)).toBeVisible();
+  await talks(from);
+  await talks(to);
 }
 
 async function hangUp(from: Phone, to: Phone) {

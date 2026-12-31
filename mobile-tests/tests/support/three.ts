@@ -1,6 +1,5 @@
 import { writeFileSync } from 'node:fs';
-import { android } from 'mobilewright';
-import { APP, expect, test as twoPhones, textsOn, type Phone } from './phones';
+import { APP, appLogOn, expect, launch, test as twoPhones, textsOn, type Phone } from './phones';
 import { createAccount, openTab, inviteLink, servers, text } from './haydn';
 
 // A third phone is needed: `export HAYDN_PHONE_C=haydn_c`, then `scripts/two-phones.sh third` and the tests in the same shell.
@@ -8,12 +7,14 @@ const third = process.env.HAYDN_PHONE_C;
 export const test = twoPhones.extend<{ thirdShot: void }, { carol: Phone }>({
   // After `phones`, whose first connection starts the server all three share.
   carol: [async ({ phones: _ }, use) => {
-    const carol = await android.launch({ deviceId: third!, bundleId: APP, animations: 'off', actionTimeout: 15_000, expectTimeout: 30_000 });
+    const carol = await launch(third!);
     try { await use(carol); } finally { await carol.close(); }
   }, { scope: 'worker', timeout: 120_000 }],
   thirdShot: [async ({ carol }, use, testInfo) => {
     await use();
-    if (testInfo.status !== testInfo.expectedStatus) writeFileSync(testInfo.outputPath('carol.txt'), textsOn(carol));
+    if (testInfo.status === testInfo.expectedStatus) return;
+    writeFileSync(testInfo.outputPath('carol.txt'), textsOn(carol));
+    writeFileSync(testInfo.outputPath('carol.log.txt'), appLogOn(carol));
   }, { auto: true }],
 });
 

@@ -2,9 +2,10 @@ import { randomBytes } from 'node:crypto';
 import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { talks } from './support/calls';
 import { APP, expect, test, type Phone } from './support/phones';
 import { addressServer } from './support/address-server';
-import { adb, openChat, openFiles, openTab, pushFile, servers, settingsRow, text } from './support/haydn';
+import { adb, fill, openActions, openChat, openFiles, openTab, pushFile, servers, settingsRow, tapAction, text } from './support/haydn';
 import { goesOverNodes, open, writeNodes } from './support/quilibrium';
 
 // Needs the chat from 1-chat.test.ts and private Quilibrium nodes on this computer, see 5-quilibrium.test.ts. The server
@@ -13,8 +14,8 @@ import { goesOverNodes, open, writeNodes } from './support/quilibrium';
 const nodes = (process.env.HAYDN_QUIL_NODES ?? '').split(',').filter(Boolean);
 const PORT = 3490;
 const real = process.env.HAYDN_ADDRESS_SERVER;
-const timer = /^\d\d:\d\d$/;
 const tag = Date.now().toString(36).slice(-4);
+const group = `Hikers ${tag}`;
 const callLog = (phone: Phone) => adb(phone, 'logcat', '-d', '-s', 'HaydnCalls:*').toString();
 
 test.skip(!nodes.length || nodes.some((node) => !node.startsWith('10.0.2.2:')), 'no private nodes');
@@ -31,6 +32,14 @@ test.beforeAll(async ({ phones: { alice, bob } }) => {
     adb(phone, 'shell', `am force-stop ${APP}`);
     open(phone);
   }
+  await openTab(alice, 'Chats');
+  await alice.screen.getByLabel('New chat').tap();
+  await text(alice, 'New group').first().tap();
+  await fill(alice.screen.getByRole('textfield').first(), group);
+  await alice.screen.keyboard.hide();
+  await text(alice, 'Bob').last().tap();
+  await text(alice, 'Create group').last().tap();
+  await expect(alice.screen.getByLabel('Attach photo or file')).toBeVisible({ timeout: 60_000 });
   await openChat(alice, 'Bob');
   await openChat(bob, 'Alice');
   await goesOverNodes(alice, bob, tag, 120_000);
@@ -71,6 +80,50 @@ for (const [from, to, bytes] of [['alice', 'bob', 2_000_000], ['bob', 'alice', 2
   });
 }
 
+test('a file that is forwarded to two chats reaches one, and Alice reads which one did not get it', async ({ phones: { alice, bob } }) => {
+  test.setTimeout(240_000);
+  // Bob sent it before. A group needs a server for files, this chat doesn't.
+  const name = `no-server-bob-${tag}.bin`;
+  await openActions(alice, name);
+  await tapAction(alice, 'Forward message');
+  await expect(text(alice, 'Forward to')).toBeVisible();
+  await text(alice, 'Bob').last().tap();
+  await text(alice, group).last().tap();
+  await expect(text(alice, /^2 of 5 selected$/)).toBeVisible();
+  await text(alice, 'Forward').last().tap();
+  const problem = text(alice, new RegExp(`^${group}: Couldn.t send your file`));
+  await expect(problem).toBeVisible({ timeout: 120_000 });
+  await expect.poll(() => text(bob, name).count(), { timeout: 60_000 }).toBe(2);
+});
+
+test('on mobile data, a file of 3 MB comes after a tap, straight from the other phone', async ({ phones: { alice, bob } }) => {
+  test.setTimeout(300_000);
+  const network = adb(bob, 'shell', 'dumpsys wifi').match(/SSID: "([^"]+)"/)?.[1] ?? 'AndroidWifi';
+  const metered = (on: boolean) => {
+    // It answers with an error although it works.
+    adb(bob, 'shell', `cmd netpolicy set metered-network ${network} ${on} || true`);
+    expect(adb(bob, 'shell', 'cmd netpolicy list wifi-networks')).toContain(`${network};${on}`);
+  };
+  metered(true);
+  try {
+    for (const phone of [alice, bob]) adb(phone, 'logcat', '-c');
+    const name = `no-server-tap-${tag}.bin`;
+    const file = join(mkdtempSync(join(tmpdir(), 'haydn-')), name);
+    writeFileSync(file, randomBytes(3_000_000));
+    pushFile(alice, file, `/sdcard/Download/${name}`);
+    await alice.screen.getByLabel('Attach photo or file').tap();
+    await openFiles(alice);
+    await text(alice, name).first().tap();
+    await text(alice, 'Send').tap();
+    await expect(text(bob, name).last()).toBeVisible({ timeout: 90_000 });
+    await bob.screen.getByLabel('Get this file').last().tap({ timeout: 60_000 });
+    await expect(text(bob, /Tap to get it|Getting it|both online/)).toHaveCount(0, { timeout: 90_000 });
+    console.log(adb(bob, 'logcat', '-d', '-s', 'HaydnDirect:*', 'HaydnLarge:*').toString().split('\n').slice(-6).join('\n'));
+  } finally {
+    metered(false);
+  }
+});
+
 for (const [from, to, kind] of [['alice', 'bob', 'Audio'], ['bob', 'alice', 'Video']] as const) {
   test(`${from} calls ${to} with ${kind.toLowerCase()} while no server of Haydn answers`, async ({ phones }) => {
     test.setTimeout(240_000);
@@ -80,7 +133,7 @@ for (const [from, to, kind] of [['alice', 'bob', 'Audio'], ['bob', 'alice', 'Vid
     await expect(text(called, 'Incoming call')).toBeVisible({ timeout: 45_000 });
     await called.screen.getByLabel(`Answer with ${kind.toLowerCase()}`).tap();
     // The timer only starts once media can flow between the phones.
-    for (const phone of [caller, called]) await expect(text(phone, timer)).toBeVisible({ timeout: 45_000 });
+    for (const phone of [caller, called]) await talks(phone, 45_000);
     if (!real) expect(address.asked()).toBeGreaterThan(before);
     for (const phone of [caller, called]) expect(callLog(phone)).toContain('finds its address: public');
     await caller.screen.getByLabel('End call').tap();

@@ -1,9 +1,9 @@
 import { APP, expect, test, type Phone } from './support/phones';
-import { adb, fill, joinSpace, openChannel, openChat, openTab, send, servers, text } from './support/haydn';
+import { adb, addBackupHub, fill, joinSpace, openChannel, openChat, openTab, send, servers, tapInSheet, text } from './support/haydn';
 
 // Needs Alice and Bob from 1-chat.test.ts and the Space from 4-groups-spaces.test.ts. Makes a Space of its own.
-const FIRST = 'http://10.0.2.2:8788';
-const SECOND = 'http://10.0.2.2:8789';
+const FIRST = process.env.HAYDN_HUB_URL ?? 'http://10.0.2.2:8788';
+const SECOND = process.env.HAYDN_HUB2_URL ?? 'http://10.0.2.2:8789';
 const tag = Date.now().toString(36).slice(-4);
 const name = `More ${tag}`;
 const wait = (seconds: number) => new Promise((done) => setTimeout(done, seconds * 1_000));
@@ -11,13 +11,11 @@ let id = '';
 let code = '';
 
 test.describe.configure({ mode: 'serial' });
-test.skip(!!process.env.HAYDN_HUB_URL, 'Only the local servers can be paused.');
+test.skip(!!process.env.HAYDN_HUB_URL && !process.env.HAYDN_LOCAL_HTTPS, 'Only the local servers can be paused.');
 test.afterAll(() => { for (const server of ['relay', 'space', 'space2']) servers('resume', server); });
 
 async function tap(phone: Phone, label: string, last = false) {
-  const found = last ? text(phone, label).last() : text(phone, label).first();
-  for (let i = 0; i < 8 && !(await found.isVisible()); i++) await phone.screen.swipe('up');
-  await found.tap();
+  await tapInSheet(phone, last ? text(phone, label).last() : text(phone, label).first());
 }
 
 test('a vault goes on when Haydn is closed while it is being made', async ({ phones: { alice, bob } }) => {
@@ -71,13 +69,7 @@ test('a link still works when its first server is down', async ({ phones: { alic
   await openTab(alice, 'Spaces');
   await alice.screen.getByLabel('Space info and members').first().tap();
   await tap(alice, 'Hub settings');
-  const button = text(alice, 'Add backup hub');
-  for (let i = 0; i < 8 && !(await button.isVisible()); i++) await alice.screen.swipe('up');
-  const fields = alice.screen.getByRole('textfield');
-  await fill(fields.nth((await fields.count()) - 2), SECOND);
-  await alice.screen.keyboard.hide();
-  await button.tap();
-  await expect(text(alice, 'Hub added.')).toBeVisible({ timeout: 30_000 });
+  await addBackupHub(alice, SECOND);
   await alice.screen.keyboard.hide();
   adb(alice, 'shell', 'input keyevent KEYCODE_BACK');
   await wait(60);

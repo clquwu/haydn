@@ -1,5 +1,5 @@
 import { APP, expect, test, type Phone } from './support/phones';
-import { adb, lock, notifications, openChannel, openChat, openTab, send, setOffline, text, unlock } from './support/haydn';
+import { adb, lock, notifications, openChannel, openChat, openTab, send, setOffline, tapInSheet, text, unlock } from './support/haydn';
 
 // Needs the chat from 1-chat.test.ts and the Space from 4-groups-spaces.test.ts, which Alice owns and Bob is in.
 const tag = Date.now().toString(36).slice(-4);
@@ -21,9 +21,7 @@ async function joinVoice(...phones: Phone[]) {
 }
 
 async function tap(phone: Phone, label: string, last = false) {
-  const found = last ? text(phone, label).last() : text(phone, label).first();
-  await found.scrollIntoViewIfNeeded();
-  await found.tap();
+  await tapInSheet(phone, last ? text(phone, label).last() : text(phone, label).first());
 }
 
 async function openInfo(phone: Phone, section: string) {

@@ -1,9 +1,11 @@
 import { execFileSync } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { talks } from './support/calls';
 import { APP, expect, serial, test, textsOn, type Phone } from './support/phones';
-import { adb, arrivesBelow, lock, notifications, openActions, openChat, openTab, pushFixture, send, servers, setOffline, sendNewestPhoto, text, unlock } from './support/haydn';
+import { adb, arrivesBelow, lock, notifications, openActions, openChat, openFiles, openTab, pushFile, pushFixture, send, servers, setOffline, sendNewestPhoto, text, unlock } from './support/haydn';
 import { forgetLog, goesOverNodes, log, open, talk, turn, wait, writeNodes } from './support/quilibrium';
 
 // Needs the chat from 1-chat.test.ts and private Quilibrium nodes on this computer, never the public network:
@@ -35,6 +37,21 @@ function takenBy(phone: Phone): string[][] {
   } finally {
     rmSync(folder, { recursive: true });
   }
+}
+
+async function sendFile(phone: Phone, name: string, bytes: number) {
+  const folder = mkdtempSync(join(tmpdir(), 'haydn-'));
+  try {
+    writeFileSync(join(folder, name), randomBytes(bytes));
+    pushFile(phone, join(folder, name), `/sdcard/Download/${name}`);
+  } finally {
+    rmSync(folder, { recursive: true });
+  }
+  await phone.screen.keyboard.hide();
+  await phone.screen.getByLabel('Attach photo or file').tap();
+  await openFiles(phone);
+  await text(phone, name).first().tap();
+  await text(phone, 'Send').tap();
 }
 
 test.beforeAll(({ phones: { alice, bob } }) => {
@@ -134,6 +151,52 @@ test('the chat goes on while no server of Haydn answers', async ({ phones: { ali
     servers('servers');
   }
   await talk(bob, alice, `They are back ${tag}`, 60_000);
+});
+
+test('a file, a photo and a voice note that nobody can take wait, and go once a server answers', async ({ phones: { alice, bob } }) => {
+  test.setTimeout(600_000);
+  await openChat(alice, 'Bob');
+  await openChat(bob, 'Alice');
+  servers('stop', 'relay');
+  servers('stop', 'relay2');
+  const name = `waits-${tag}.bin`;
+  const waits = 'Sends when you’re both online';
+  try {
+    await wait(20);
+    // The other phone isn't there either.
+    adb(bob, 'shell', `am force-stop ${APP}`);
+    await sendFile(alice, name, 3_000_000);
+    await expect(text(alice, waits)).toHaveCount(1, { timeout: 120_000 });
+    // It is a message like any other, so it isn't also in the text field.
+    await expect(text(alice, /Couldn’t send your file/)).toHaveCount(0);
+
+    pushFixture(alice, 'photo.png', `/sdcard/Pictures/waits-${tag}.png`);
+    await alice.screen.keyboard.hide();
+    await alice.screen.getByLabel('Attach photo or file').tap();
+    await text(alice, 'Photo').tap();
+    await sendNewestPhoto(alice);
+    // The sender sees the photo itself, with the line below.
+    await expect(alice.screen.getByLabel('Photo', { exact: true }).last()).toBeVisible({ timeout: 120_000 });
+    await expect(text(alice, waits).last()).toBeVisible();
+
+    await alice.screen.getByLabel('Record a voice note').tap();
+    await wait(3);
+    await alice.screen.getByLabel('Send voice note').tap();
+    await expect(alice.screen.getByLabel('Play voice note').last()).toBeVisible({ timeout: 120_000 });
+    await expect(text(alice, waits).last()).toBeVisible();
+  } finally {
+    servers('servers');
+  }
+  open(bob);
+  await openChat(bob, 'Alice');
+  // All three come by themselves and then look as always.
+  await expect(bob.screen.getByLabel('Play voice note').last()).toBeVisible({ timeout: 90_000 });
+  await expect(text(bob, /both online|Getting it/)).toHaveCount(0, { timeout: 180_000 });
+  await bob.screen.getByLabel('Play voice note').last().tap();
+  await expect(bob.screen.getByLabel('Pause voice note')).toBeVisible({ timeout: 20_000 });
+  await expect(bob.screen.getByLabel('Photo', { exact: true }).last()).toBeVisible();
+  await expect(text(bob, name).last()).toBeVisible();
+  await expect(text(alice, waits)).toHaveCount(0, { timeout: 90_000 });
 });
 
 test('a locked phone hears of a message while no server of Haydn answers', async ({ phones: { alice, bob } }) => {
@@ -257,7 +320,7 @@ test('calls ring, connect and end', async ({ phones: { alice, bob } }) => {
     await alice.screen.getByLabel(`${kind} call`).tap();
     await expect(text(bob, 'Incoming call')).toBeVisible({ timeout: 30_000 });
     await bob.screen.getByLabel(`Answer with ${kind.toLowerCase()}`).tap();
-    for (const phone of [alice, bob]) await expect(text(phone, /^\d\d:\d\d$/)).toBeVisible({ timeout: 40_000 });
+    for (const phone of [alice, bob]) await talks(phone, 40_000);
     await alice.screen.getByLabel('End call').tap();
     for (const phone of [alice, bob]) await expect(phone.screen.getByLabel('Attach photo or file')).toBeVisible({ timeout: 30_000 });
   }
@@ -305,7 +368,7 @@ test('turned off while the other phone is away, nothing stays behind on the node
   await goesOverNodes(alice, bob, tag, 120_000);
 });
 
-test('a group goes over it too, and a locked phone still hears of a message', async ({ phones: { alice, bob } }) => {
+test('a group goes on over its servers, and a locked phone still hears of a message', async ({ phones: { alice, bob } }) => {
   test.setTimeout(240_000);
   await openTab(alice, 'Chats');
   await openTab(bob, 'Chats');
@@ -314,10 +377,9 @@ test('a group goes over it too, and a locked phone still hears of a message', as
   const name = textsOn(alice).match(/^Trip \w{4}$/m)![0];
   await openChat(alice, name);
   await openChat(bob, name);
-  [alice, bob].forEach(forgetLog);
   await talk(alice, bob, `To the group ${tag}`);
   await talk(bob, alice, `From the group ${tag}`);
-  for (const phone of [alice, bob]) expect(log(phone)).toContain('sent to nodes');
+  // Only while none of its servers answers it uses nodes, see three-group-nodes.test.ts.
   await openChat(alice, 'Bob');
   lock(bob);
   try {

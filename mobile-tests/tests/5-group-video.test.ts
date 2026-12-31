@@ -1,9 +1,9 @@
 import { execFileSync } from 'node:child_process';
+import { talks } from './support/calls';
 import { expect, serial, test, type Phone } from './support/phones';
 import { openTab, text } from './support/haydn';
 
 // Needs the group from 4-groups-spaces.test.ts, and `turnserver`.
-const timer = /^\d\d:\d\d$/;
 
 /** How many different colors the phone shows where [label] is. A video that never came is one flat area. */
 async function colors(phone: Phone, label: string) {
@@ -29,8 +29,8 @@ test('cameras can be turned on and off in a group call', async ({ phones: { alic
   await text(bob, /^Trip /).first().tap();
   await alice.screen.getByLabel('Audio call').tap();
   await bob.screen.getByLabel('Answer with audio').tap();
-  await expect(text(alice, timer)).toBeVisible();
-  await expect(text(bob, timer)).toBeVisible();
+  await talks(alice);
+  await talks(bob);
 
   await alice.screen.getByLabel('Turn video on').tap();
   await expect(alice.screen.getByLabel('Your camera')).toBeVisible();
@@ -50,6 +50,7 @@ test('cameras can be turned on and off in a group call', async ({ phones: { alic
   await expectPicture(bob, 'Video of Alice');
 
   await alice.screen.getByLabel('End call').tap();
-  if (await bob.screen.getByLabel('End call').isVisible()) await bob.screen.getByLabel('End call').tap();
+  // It can end by itself in between.
+  if (await bob.screen.getByLabel('End call').isVisible()) await bob.screen.getByLabel('End call').tap({ timeout: 2_000 }).catch(() => {});
   await expect(bob.screen.getByLabel('Attach photo or file')).toBeVisible();
 });

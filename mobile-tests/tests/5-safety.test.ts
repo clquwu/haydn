@@ -83,9 +83,9 @@ test('Haydn locks after 30 seconds away, and keeps no unsent text', async ({ pho
 
 test('the message backup can be made, turned off and turned on again', async ({ phones: { alice } }) => {
   test.setTimeout(180_000);
-  test.skip(!!process.env.HAYDN_RELAY_URL, 'Only the local server can be looked into.');
+  test.skip(!!process.env.HAYDN_RELAY_URL && !process.env.HAYDN_LOCAL_HTTPS, 'Only the local server can be looked into.');
   await (await openSetting(alice, 'Back up messages now')).tap();
-  await enterPin(alice, () => text(alice, /^Backed up \d+ new message|^Message backup is up to date/).isVisible());
+  await expect(text(alice, /^Backed up \d+ new message|^Message backup is up to date/)).toBeVisible({ timeout: 40_000 });
   const before = backups();
   expect(before).toBeGreaterThan(0);
   const backup = text(alice, /^(Encrypted message|Message) backup$/).first();
@@ -96,11 +96,11 @@ test('the message backup can be made, turned off and turned on again', async ({ 
   await enterPin(alice, async () => !(await text(alice, 'Back up messages now').isVisible()) && await backup.isVisible());
   await expect.poll(backups, { timeout: 30_000 }).toBe(before - 1);
   await backup.tap();
-  await enterPin(alice, () => text(alice, 'Back up messages now').isVisible());
+  await expect(text(alice, 'Back up messages now')).toBeVisible({ timeout: 40_000 });
   // Turning it on already sends everything again.
   await expect.poll(backups, { timeout: 30_000 }).toBe(before);
   await text(alice, 'Back up messages now').tap();
-  await enterPin(alice, () => text(alice, /^Backed up \d+ new message|^Message backup is up to date/).isVisible());
+  await expect(text(alice, /^Backed up \d+ new message|^Message backup is up to date/)).toBeVisible({ timeout: 40_000 });
 });
 
 test('a message that ran out of time while its phone was off never shows up', async ({ phones: { alice, bob } }) => {

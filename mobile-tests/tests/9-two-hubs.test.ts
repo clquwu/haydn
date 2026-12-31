@@ -1,10 +1,10 @@
 import { spawnSync } from 'node:child_process';
 import { join } from 'node:path';
 import { expect, test } from './support/phones';
-import { fill, joinSpace, openChannel, openTab, send, servers, text, tapAdd } from './support/haydn';
+import { addBackupHub, fill, joinSpace, openChannel, openTab, send, servers, tapInSheet, text, tapAdd } from './support/haydn';
 
-// Needs the Space from 4-groups-spaces.test.ts, to reach its hub settings.
-const hubs = ['http://10.0.2.2:8788', 'http://10.0.2.2:8789'];
+// Needs the accounts from 1-*.test.ts.
+const hubs = [process.env.HAYDN_HUB_URL ?? 'http://10.0.2.2:8788', process.env.HAYDN_HUB2_URL ?? 'http://10.0.2.2:8789'];
 const space = `Two hubs ${Date.now().toString(36).slice(-4)}`;
 const stored = (hub: 'space' | 'space2', message: string) =>
   spawnSync('grep', ['-rq', message, join(__dirname, `../.run/${hub}-data/spaces`, id)]).status === 0;
@@ -16,19 +16,6 @@ test.afterAll(() => { for (const name of ['space', 'space2']) servers('resume', 
 test('a Space keeps working when its first hub goes down', async ({ phones: { alice, bob } }) => {
   test.setTimeout(180_000);
   await openTab(alice, 'Spaces');
-  await alice.screen.getByLabel('Space info and members').first().tap();
-  await tapBelow(text(alice, 'Hub settings').first(), alice);
-  const save = text(alice, 'Save hub addresses');
-  for (let i = 0; i < 4 && !(await save.isVisible()); i++) await alice.screen.swipe('up');
-  await fill(alice.screen.getByRole('textfield').last(), hubs.join('\n'));
-  await alice.screen.keyboard.hide();
-  await save.tap();
-
-  // The sheet is scrolled down, so its close button is out of sight.
-  for (let i = 0; i < 3 && await alice.screen.getByLabel('Drag handle').isVisible(); i++) {
-    await alice.screen.pressButton('BACK');
-    await new Promise((done) => setTimeout(done, 1_000));
-  }
   await tapAdd(alice);
   await text(alice, 'Create Space').first().tap();
   await fill(alice.screen.getByRole('textfield').first(), space);
@@ -40,6 +27,13 @@ test('a Space keeps working when its first hub goes down', async ({ phones: { al
   id = await text(alice, /^sp-[0-9a-f]{32}$/).getText();
   const code = await text(alice, /^[0-9a-f]{24}$/).getText();
   await alice.screen.getByLabel('Close Invite people').tap();
+  await openChannel(alice, 'general');
+  await alice.screen.getByLabel('Space info and members').first().tap();
+  await tapInSheet(alice, text(alice, 'Hub settings'));
+  // The other one isn't on a list of servers, so nothing goes there by itself.
+  await text(alice, 'This Space has no backup hub yet.').scrollIntoViewIfNeeded();
+  await addBackupHub(alice, hubs[1]);
+  await alice.screen.pressButton('BACK');
   // Without the second hub in the link, Bob's phone would ask him before it uses that one.
   await joinSpace(bob, space, `haydn://space/${id}?code=${code}&hub=${encodeURIComponent(hubs[0])}&hub2=${encodeURIComponent(hubs[1])}`);
   await expect(text(alice, '2 hubs')).toBeVisible();
@@ -76,8 +70,3 @@ test('nothing sent meanwhile is lost when the first hub returns', async ({ phone
     }
   }
 });
-
-async function tapBelow(row: ReturnType<typeof text>, phone: Parameters<typeof send>[0]) {
-  for (let i = 0; i < 6 && !(await row.isVisible()); i++) await phone.screen.swipe('up');
-  await row.tap();
-}

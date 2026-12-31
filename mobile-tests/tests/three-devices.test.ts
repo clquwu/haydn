@@ -1,6 +1,6 @@
 import { expect } from './support/phones';
 import { createAccount, inviteLink, openChat, openTab, send, text } from './support/haydn';
-import { emptyPhone, readWords, restoreFrom } from './support/restore';
+import { backUp, emptyPhone, readWords, restoreFrom } from './support/restore';
 import { befriend, startOver, test } from './support/three';
 
 startOver();
@@ -44,8 +44,8 @@ test('an account on two phones keeps the chats of both', async ({ phones: { alic
 });
 
 test('a third phone restores what both had', async ({ carol, phones: { alice, bob } }) => {
-  test.setTimeout(300_000);
-  for (const phone of [alice, carol]) await openTab(phone, 'Chats');
+  test.setTimeout(600_000);
+  for (const phone of [alice, carol]) await backUp(phone);
   await wait(45);
   emptyPhone(carol);
   await restoreFrom(carol, 'Alice', words, RELAY);
@@ -53,6 +53,8 @@ test('a third phone restores what both had', async ({ carol, phones: { alice, bo
   await expect(text(carol, 'Bob')).toHaveCount(2, { timeout: 90_000 });
   // The other phones were removed, so the first one must not go on as if nothing happened.
   await openTab(alice, 'Chats');
+  await expect(text(alice, /^Your account was set up on another phone/)).toBeVisible({ timeout: 120_000 });
   await openTab(bob, 'Chats');
-  await expect(text(bob, /Device changed/).first()).toBeVisible({ timeout: 120_000 });
+  await text(bob, 'Alice').first().tap();
+  await expect(text(bob, 'Alice set up Haydn on a new phone.').last()).toBeVisible({ timeout: 300_000 });
 });
