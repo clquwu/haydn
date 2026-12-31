@@ -189,18 +189,34 @@ test('giving a Space away goes on after the app was closed in the middle', async
 });
 
 test('the Space is deleted for both, with one server off', async ({ phones: { alice, bob } }) => {
-  test.setTimeout(300_000);
+  test.setTimeout(1_200_000);
+  const there = () => existsSync(join(__dirname, '../.run/space2-data/spaces', id));
   servers('stop', 'space2');
   await openInfo(alice, 'Delete Space');
   await expect(text(alice, 'Cancel')).toBeVisible();
   await tap(alice, 'Delete Space', true);
   await expect(text(alice, `“Back ${tag}” was deleted`)).toBeVisible({ timeout: 90_000 });
+  await expect(text(alice, /haven’t confirmed it yet/)).toBeVisible();
   await text(alice, 'OK').tap();
-  await expect(text(bob, `“Back ${tag}” was deleted`)).toBeVisible({ timeout: 90_000 });
-  await text(bob, 'OK').tap();
-  servers('servers');
-  // The app asks the server that was off again soon after a start.
+  // One server alone can't end it for Bob. The other one is silent and could still have it, so the Space stays and its info says why.
+  await expect.poll(async () => {
+    await openInfo(bob);
+    const said = await expect(text(bob, /^The first server of this Space says that it was deleted/)).toBeVisible({ timeout: 5_000 }).then(() => true, () => false);
+    await closeSheet(bob);
+    return said;
+  }, { timeout: 150_000, intervals: [10_000] }).toBe(true);
+  await expect(text(bob, `“Back ${tag}” was deleted`)).not.toBeVisible();
+
   adb(alice, 'shell', 'am', 'force-stop', APP);
+  servers('servers');
+  expect(there()).toBe(true);
+  // The app asks the server that was off again soon after a start.
   await alice.launchApp(APP);
-  await expect.poll(() => existsSync(join(__dirname, '../.run/space2-data/spaces', id)), { timeout: 100_000 }).toBe(false);
+  try {
+    await expect.poll(there, { timeout: 100_000 }).toBe(false);
+  } catch (e) { console.log(`HANDOVER ${both()}`); throw e; }
+  // Bob's phone asks the others again after a minute, then after twice as long each time.
+  await expect(text(bob, `“Back ${tag}” was deleted`)).toBeVisible({ timeout: 600_000 });
+  await text(bob, 'OK').tap();
+  await expect(text(bob, `Back ${tag}`)).not.toBeVisible();
 });
