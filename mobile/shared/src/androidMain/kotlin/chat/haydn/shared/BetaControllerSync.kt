@@ -245,7 +245,9 @@ private suspend fun AndroidHaydnBetaController.beginSync(news: News?, mail: Map<
 }
 
 /** What a full sync, or a turn of [OwnClock], has to know from one step to the next. */
-internal class FullSync(val accountIdHex: String, val hasNews: Boolean) {
+internal class FullSync(val accountIdHex: String, val hasNews: Boolean, private val serversTell: Boolean = true) {
+    /** There is news about invites, or a server that can't say. */
+    val asksAll get() = hasNews || !serversTell
     val issues = mutableListOf<String>()
     var ownFresh = false
     /** Whether usernames and requests are looked at. That has to be signed. */
@@ -264,7 +266,7 @@ private suspend fun AndroidHaydnBetaController.beginFullSync(news: News?): Resul
     val sync = serializedTx {
         leaveServersOffTheList()
         noteServersThatAreDown()
-        FullSync(bundle.appState.meAccountIdHex, news?.account.orEmpty().any { (name, mark) -> changeMemory.watch.hasNews(name, mark) })
+        FullSync(bundle.appState.meAccountIdHex, news?.account.orEmpty().any { (name, mark) -> changeMemory.watch.hasNews(name, mark) }, news != null && news.silent.isEmpty())
             .apply { issue?.let { issues += it } }
             // Without any server, each of the steps would only wait in vain.
             .takeIf { bundle.appState.relayConnected }
@@ -294,7 +296,7 @@ private val accountSteps: List<suspend AndroidHaydnBetaController.(FullSync) -> 
     { checkNewContacts() },
     { checkArchivedMembers() },
     { sendHeldInviteRequests(it.issues) },
-    { advanceOutgoingInvites(relayClient(), bundle.appState, PlatformCrypto.nowEpochMillis(), it.issues) },
+    { advanceOutgoingInvites(relayClient(), bundle.appState, PlatformCrypto.nowEpochMillis(), it.issues, it.asksAll) },
     { advanceOutgoingHandles(relayClient(), bundle.appState, PlatformCrypto.nowEpochMillis(), it.issues, it.hasNews) },
     { runCatching { eraseUnusedChatAccounts() } },
 )
@@ -356,8 +358,11 @@ private const val OWN = "own|"
 
 /** Saved in the same turn, or a request answered in between would come back. */
 private suspend fun AndroidHaydnBetaController.lookForInviteRequests(sync: FullSync) {
-    dropExpiredInvites(PlatformCrypto.nowEpochMillis())
-    val (verified, all, failedOrigins) = checkInviteRequests(sync.issues)
+    val nowMs = PlatformCrypto.nowEpochMillis()
+    dropExpiredInvites(nowMs)
+    openInviteAskedAtMs.keys.retainAll(bundle.publishedInviteOffers.keys)
+    val toAsk = bundle.invitesToAskAbout(sync.asksAll, openInviteAskedAtMs, nowMs)
+    val (verified, all, failedOrigins, answers) = checkInviteRequests(sync.issues, toAsk)
     val again = bundle.publishedInviteOffers.filterValues { it.again.isNotEmpty() }.mapValues { it.value.again }
     val incoming = all.filter { verified[it.token]?.senderAccount !in bundle.blockedAccounts && it.token !in again }
     knowsInviteRequests = failedOrigins.isEmpty()
@@ -370,6 +375,8 @@ private suspend fun AndroidHaydnBetaController.lookForInviteRequests(sync: FullS
             appState = bundle.appState.copy(pendingRequests = incoming),
         ),
     )
+    // Only once it is saved, or a round that was cut off would lose a request.
+    openInviteAskedAtMs.heardOf(answers, incoming.mapTo(HashSet()) { it.token }, nowMs)
     // Nobody has to accept these: they are for chats that go on.
     for ((token, chat) in again) verified[token]?.let { asks ->
         runCatching { letBackIn(asks, chat) }.onFailure { if (it is CancellationException) throw it else sync.issues += "setting up a chat again" }
@@ -816,15 +823,17 @@ private data class InviteRequests(
     val verified: MutableMap<String, VerifiedIntroductionRecord>,
     val incoming: List<PendingInviteRequest>,
     val failedOrigins: Set<String>,
+    val answers: Map<String, List<PendingInviteRequest>?>,
 )
 
 private suspend fun AndroidHaydnBetaController.checkInviteRequests(
     syncIssues: MutableList<String>,
+    toAsk: Collection<PublishedInviteOfferMeta>,
 ): InviteRequests {
     // 1. Authenticated invite inbox + MANDATORY NTRU introduction verification (Audit R2-C01, R2-H01, Codex R11-M05)
     // Preserve cached per-origin invite requests whenever an operator fails during a partial refresh!
     val offers = bundle.publishedInviteOffers
-    val answers = askForInviteRequests(offers.values)
+    val answers = askForInviteRequests(toAsk)
     if (answers.values.any { it == null }) syncIssues += "checking invites"
     val inviteFailedOrigins = answers.filterValues { it == null }.keys.mapTo(HashSet()) { offers.getValue(it).originOperatorUrl }
     val incomingReqsRaw = answers.values.filterNotNull().flatten() + bundle.appState.pendingRequests.filter { answers[it.token] == null }
@@ -901,7 +910,7 @@ private suspend fun AndroidHaydnBetaController.checkInviteRequests(
             originOperatorUrl = record.originOperatorUrl,
         )
     }
-    return InviteRequests(verifiedMap, verifiedIncomingReqs, inviteFailedOrigins)
+    return InviteRequests(verifiedMap, verifiedIncomingReqs, inviteFailedOrigins, answers)
 }
 
 /** By invite, what is waiting for it, or null if its server didn't answer. */
@@ -1093,7 +1102,9 @@ private suspend fun AndroidHaydnBetaController.advanceOutgoingInvites(
     app: HaydnAppState,
     nowMs: Long,
     syncIssues: MutableList<String>,
+    asksAll: Boolean,
 ) {
+    sentInviteAskedAtMs.keys.retainAll(bundle.pendingOutgoingInvites.keys)
     // 4a. Retry any unsubmitted outgoing invite reservations idempotently (R7-H05), then advance decisions!
     for ((token, pinned) in bundle.pendingOutgoingInvites.toMap()) {
         fun dropIfOver() {
@@ -1163,6 +1174,10 @@ private suspend fun AndroidHaydnBetaController.advanceOutgoingInvites(
             }
         }
         val livePinned = bundle.pendingOutgoingInvites[token] ?: continue
+        // One that was only sent just now is always asked about.
+        if (pinned.submitted && !asksAll && !livePinned.isTimeToAsk(sentInviteAskedAtMs[token], nowMs)) continue
+        // Only an answer that leaves nothing to do counts, see below.
+        sentInviteAskedAtMs.remove(token)
         val decisionFetchRes = runCatching {
             val target = "/v1/invites/$token/decision"
             relay.fetchInviteDecision(
@@ -1181,6 +1196,7 @@ private suspend fun AndroidHaydnBetaController.advanceOutgoingInvites(
             // Relay retains accepted invite decisions for 30 days past acceptance; keep polling
             // submitted invites through expiresAtMs + 30d before pruning on authoritative 404!
             dropIfOver()
+            sentInviteAskedAtMs[token] = nowMs
             continue
         }
         if (decisionResp.status == "accepted" && !decisionResp.decisionPayload.isNullOrBlank()) {
@@ -1203,7 +1219,7 @@ private suspend fun AndroidHaydnBetaController.advanceOutgoingInvites(
             }.onFailure { syncIssues += "starting a chat from an invite" }
         } else if (decisionResp.status == "declined" || decisionResp.status == "expired") {
             commitBundle(bundle.copy(pendingOutgoingInvites = bundle.pendingOutgoingInvites - token))
-        }
+        } else sentInviteAskedAtMs[token] = nowMs
     }
 }
 

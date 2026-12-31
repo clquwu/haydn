@@ -58,4 +58,63 @@ class InvitesTest {
         assertEquals(bundle.openInvites(), again.openInvites())
         assertSame(again, again.withInviteTakenBack("again", now))
     }
+
+    private val minute = 60_000L
+    private fun request(token: String) = PendingInviteRequest(token, joinerAccount = "bob", status = "reserved", updatedAtMs = now)
+    private fun PersistedBetaBundle.asks(all: Boolean, asked: Map<String, Long>, at: Long = now + minute) =
+        invitesToAskAbout(all, asked, at).map { it.token }.toSet()
+    private val both = mapOf("old" to now, "new" to now)
+
+    @Test
+    fun anOpenInviteIsOnlyAskedAboutForAReason() {
+        assertEquals(setOf("old", "new"), bundle.asks(false, emptyMap()), "never asked, and no server has the third")
+        assertEquals(emptySet(), bundle.asks(false, both))
+        assertEquals(setOf("new"), bundle.asks(false, both - "new"))
+        assertEquals(setOf("old", "new"), bundle.asks(true, both))
+        assertEquals(emptySet(), bundle.asks(false, both, now + 15 * minute - 1))
+        assertEquals(setOf("old", "new"), bundle.asks(false, both, now + 15 * minute))
+        assertEquals(setOf("old", "new"), bundle.asks(false, both, now - 1), "the clock was set back")
+    }
+
+    @Test
+    fun aRequestAndARestartedServerAreNews() {
+        val watch = ChangeWatch()
+        fun mark(number: Long, since: String = "a") = ChangeMark("https://a.example", since, number)
+        repeat(2) { watch.looked("new", mark(1), finished = true) }
+        assertEquals(emptySet(), bundle.asks(watch.hasNews("new", mark(1)), both))
+        assertEquals(setOf("old", "new"), bundle.asks(watch.hasNews("new", mark(2)), both), "somebody used it")
+        assertEquals(setOf("old", "new"), bundle.asks(watch.hasNews("new", mark(1, since = "b")), both), "the server restarted")
+    }
+
+    @Test
+    fun aRequestThatIsKnownButNotShownIsAskedAboutAgain() {
+        val known = bundle.copy(verifiedIntroductions = mapOf("new" to VerifiedIntroductionRecord(
+            "new", "bob", "Bob", introText = "", receiptHex = "", offerSha256 = "", peer = ChatPeer(side = "bob", device = "phone"),
+        )))
+        assertEquals(setOf("new"), known.asks(false, both), "for example after unblocking")
+        assertEquals(emptySet(), known.copy(appState = known.appState.copy(pendingRequests = listOf(request("new")))).asks(false, both))
+    }
+
+    @Test
+    fun onlyAnAnswerThatLeavesNothingToDoCounts() {
+        val asked = mutableMapOf("failed" to 1L, "unopened" to 1L)
+        asked.heardOf(
+            mapOf("old" to emptyList(), "new" to listOf(request("new")), "failed" to null, "unopened" to listOf(request("unopened"))),
+            shown = setOf("new"), nowMs = now,
+        )
+        assertEquals(both, asked.toMap())
+    }
+
+    @Test
+    fun aSentRequestIsCheckedLessOftenTheOlderItIs() {
+        val sent = PendingOutgoingInvite("t", "", "", "", "", sealedIntroJson = "{}", submitted = true, expiresAtMs = now + day,
+            me = testMe, creatorReal = "", replyKeyHex = "", requestedAtMs = now)
+        assertTrue(sent.isTimeToAsk(null, now + 3 * day), "after a start")
+        assertTrue(sent.isTimeToAsk(now + minute, now + minute), "always in the first hour")
+        for ((age, pause) in listOf(120 * minute to 5 * minute, 2 * day to 30 * minute, 8 * day to 60 * minute)) {
+            val at = now + age
+            assertFalse(sent.isTimeToAsk(at, at + pause - 1), "$age")
+            assertTrue(sent.isTimeToAsk(at, at + pause) && sent.isTimeToAsk(at, at - 1), "$age")
+        }
+    }
 }

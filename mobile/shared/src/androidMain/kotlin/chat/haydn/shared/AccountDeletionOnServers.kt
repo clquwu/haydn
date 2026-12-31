@@ -341,6 +341,8 @@ internal fun AndroidHaydnBetaController.eraseEverythingLocked() = erasure.run {
     refusedChats.clear()
     closeRetryAtMs.clear()
     handleAskedAtMs.clear()
+    openInviteAskedAtMs.clear()
+    sentInviteAskedAtMs.clear()
     backupMemory = BackupMemory()
     lastFullHousekeepingAtMs = 0L
     forgetOwnAccount()

@@ -514,6 +514,9 @@ class AndroidHaydnBetaController(
     internal var backupMemory = BackupMemory()
     /** When the server was last asked about each request by username. */
     internal val handleAskedAtMs = mutableMapOf<String, Long>()
+    /** By invite, when it was last asked about with nothing left to do. Only touched inside [serializedTx]. */
+    internal val openInviteAskedAtMs = mutableMapOf<String, Long>()
+    internal val sentInviteAskedAtMs = mutableMapOf<String, Long>()
 
     internal fun closeOpenAccounts(): Unit = synchronized(accountLock) { sdkRoom.closeAllKept() }
 
@@ -1740,6 +1743,7 @@ class AndroidHaydnBetaController(
             creatorReal = creatorReal,
             replyKeyHex = replyKeyHex,
             again = again,
+            requestedAtMs = existingPending?.requestedAtMs ?: PlatformCrypto.nowEpochMillis(),
         )
         commitBundle(bundle.withoutSpare(me).copy(pendingOutgoingInvites = bundle.pendingOutgoingInvites + (token to prePinned)).requestSaved())
 

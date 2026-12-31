@@ -22,6 +22,29 @@ internal fun PersistedBetaBundle.withInviteTakenBack(token: String, nowMs: Long)
     )
 }
 
+/** A server says when somebody uses an invite. One that hides it is still asked this often. */
+private const val INVITE_LOOK_MS = 15 * 60_000L
+
+/** [askedAtMs]: when each invite was last asked about with nothing left to do. */
+internal fun PersistedBetaBundle.invitesToAskAbout(all: Boolean, askedAtMs: Map<String, Long>, nowMs: Long): List<PublishedInviteOfferMeta> {
+    val shown = appState.pendingRequests.mapTo(HashSet()) { it.token }
+    return publishedInviteOffers.values.filter { offer ->
+        val asked = askedAtMs[offer.token]
+        offer.originOperatorUrl.isNotEmpty() && (all || asked == null || nowMs - asked !in 0 until INVITE_LOOK_MS ||
+            // Its sender was unblocked, or accepting it failed.
+            offer.token in verifiedIntroductions && offer.token !in shown)
+    }
+}
+
+/** No answer, or a request that couldn't be opened or shown: the next round asks again. */
+internal fun MutableMap<String, Long>.heardOf(answers: Map<String, List<PendingInviteRequest>?>, shown: Set<String>, nowMs: Long) {
+    for ((token, requests) in answers) if (requests != null && requests.all { it.token in shown }) put(token, nowMs) else remove(token)
+}
+
+/** Whether to look for the answer, although no server said that there is one. */
+internal fun PendingOutgoingInvite.isTimeToAsk(askedAtMs: Long?, nowMs: Long): Boolean =
+    askedAtMs == null || nowMs - askedAtMs !in 0 until SyncPollingPolicy.answerPauseMs(nowMs - requestedAtMs)
+
 /** A server that doesn't answer now hears of it later. Until then it may still take a request, but nobody would see that here. */
 internal suspend fun AndroidHaydnBetaController.takeBackInviteLocked(token: String) {
     val next = bundle.withInviteTakenBack(token, PlatformCrypto.nowEpochMillis())

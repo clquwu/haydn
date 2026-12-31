@@ -73,6 +73,8 @@ data class PendingOutgoingInvite(
     val replyKeyHex: String,
     /** The old chat that goes on with it, see [lookForNewPhones]. */
     val again: String = "",
+    /** When the user asked. The invite itself can be days older. */
+    val requestedAtMs: Long = 0L,
 )
 
 @Serializable
