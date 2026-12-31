@@ -25,7 +25,7 @@ async function tapBelow(phone: Phone, label: string) {
 test.beforeAll(() => {
   third = spawn(join(process.env.HAYDN_BIN ?? join(__dirname, '../../../haydn-nodes/target/release'), 'haydn-space-node'), [
     '--listen', '127.0.0.1:8798', '--public-origin', hubs[2], '--data-dir', folder, '--operator', 'Haydn-Test-third',
-  ], { stdio: 'ignore' });
+  ], { stdio: 'ignore', env: { ...process.env, HAYDN_SPACES_CREATED_BY: 'everybody' } });
 });
 test.afterAll(() => {
   for (const name of ['space', 'space2']) servers('resume', name);

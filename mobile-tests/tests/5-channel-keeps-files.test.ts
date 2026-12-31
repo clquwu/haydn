@@ -31,7 +31,7 @@ async function startHub(roomMb: number) {
   await stopHub();
   hub = spawn(join(process.env.HAYDN_BIN ?? join(__dirname, '../../../haydn-nodes/target/release'), 'haydn-space-node'),
     ['--listen', `127.0.0.1:${PORT}`, '--public-origin', HUB, '--data-dir', data, '--operator', 'Haydn-Test-small'],
-    { stdio: 'ignore', env: { ...process.env, HAYDN_MAX_SPACE_MB: String(roomMb) } });
+    { stdio: 'ignore', env: { ...process.env, HAYDN_MAX_SPACE_MB: String(roomMb), HAYDN_SPACES_CREATED_BY: 'everybody' } });
   await expect.poll(() => fetch(`http://127.0.0.1:${PORT}/v1/health`).then(() => true, () => false), { timeout: 20_000 }).toBe(true);
 }
 async function stopHub() {

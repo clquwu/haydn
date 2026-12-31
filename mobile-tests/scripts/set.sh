@@ -81,7 +81,9 @@ if [ $mode_quil = yes ]; then
     [ -n "${HAYDN_QUIL_NODES:-}" ] && [ -n "${HAYDN_QUIL_PIDS:-}" ] || stop "HAYDN_QUIL_NODES and HAYDN_QUIL_PIDS are not set"
 fi
 for test in "$@"; do
-    npx mobilewright test --list "$test" 2>/dev/null | grep -qE "Total: [1-9]" || stop "no test is called $test"
+    # All of it first: when grep stops reading early, the list fails, and with pipefail the test would count as missing.
+    list="$(npx mobilewright test --list "$test" 2>/dev/null || true)"
+    grep -qE "Total: [1-9]" <<<"$list" || stop "no test is called $test"
 done
 
 say "SET $name: $*"

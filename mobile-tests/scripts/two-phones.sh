@@ -25,6 +25,8 @@ export HAYDN_MIN_FREE_DISK_MB="${HAYDN_MIN_FREE_DISK_MB:-300}"
 # A new account computes something first. With the usual 5 bits, one in twenty takes three times as long as the others, and every
 # time again, because each try begins with the same numbers. On an emulator that is over 15 seconds. HAYDN_ACCOUNT_WORK=5 asks for as much as real servers do.
 export HAYDN_ACCOUNT_WORK="${HAYDN_ACCOUNT_WORK:-3}"
+# Without it, only whoever runs a server can create Spaces there.
+export HAYDN_SPACES_CREATED_BY="${HAYDN_SPACES_CREATED_BY:-everybody}"
 adb="$ANDROID_HOME/platform-tools/adb"
 emulator="$ANDROID_HOME/emulator/emulator"
 image='system-images;android-36;google_apis_playstore;arm64-v8a'
