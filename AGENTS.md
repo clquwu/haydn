@@ -24,7 +24,7 @@ Haydn is a free, open-source (AGPL-3.0), post-quantum private messenger. Anybody
 
 ## 3. Encryption and security
 1. Accounts and message encryption come from our version of the Coppice SDK. Each fix in it also goes out as a public pull request.
-2. Four parts of our own are approved: the shared key for groups, sealed requests between servers, vouchers for files, and the lock on notes that wait on the phone to tell contacts about a new phone. Any other new encryption: explain in plain words why it is needed and what could go wrong, then ask. Build nothing before the yes.
+2. Five parts of our own are approved: the shared key for groups, sealed requests between servers, vouchers for files, the lock on notes that wait on the phone to tell contacts about a new phone, and the lock that lets only the 24 words open the account keys of chats and Spaces. Any other new encryption: explain in plain words why it is needed and what could go wrong, then ask. Build nothing before the yes.
 3. Only one part of the app writes to the SDK's protected storage.
 4. Security is checked in rounds over the code, with tests that try to break it, until nothing serious is left: the whole code before the first release, every 3 months and after large changes, and otherwise what changed and what it touches before each release.
 5. Fix every real bug that is found.
