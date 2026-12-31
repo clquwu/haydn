@@ -6,6 +6,7 @@
 begin 9-new-chat-first-minutes 9-other-server-name
 lockstep 0-lock-step
 setup HAYDN_ACCOUNT_WORK=5 0-invite-turned 0-setup-turned 0-setup-paste 1-
+proxysetup 5-proxy-setup
 takeback https 2-take-back-invite
 onelisted https 9-one-listed-server
 manychats https 9-many-chats

@@ -223,11 +223,28 @@ class NewAccountTest {
     fun aNewOrRestoredAccountUsesTheListedSpaceServers() {
         val list = ServerList(1, 1, listOf(ListedServer("https://a.example", "Haydn", identity = "0".repeat(64), spaces = "https://spaces.example")))
         for (restored in listOf(false, true)) {
-            val state = newAccountState("Ada B", null, "aa".repeat(32), "d", listOf("https://mine.example"), restored, list)
+            val state = newAccountState("Ada B", null, "aa".repeat(32), "d", listOf("https://mine.example"), restored, list, "127.0.0.1:9050")
             assertEquals(listOf("https://spaces.example"), state.spaceHubUrls)
             assertEquals(listOf("https://mine.example"), state.relayUrls)
+            assertEquals("127.0.0.1:9050", state.socks5ProxyAddress)
             assertEquals("ada.b" to restored, state.meHandle to state.wordsSaved)
         }
+    }
+}
+
+class MailboxDepthTest {
+    private fun nested(levels: Int): List<Any> {
+        var node: List<Any> = emptyList()
+        repeat(levels - 1) { node = listOf(node) }
+        return node
+    }
+
+    @Test
+    fun stopsAtThirtyTwoLevelsWithoutRecursing() {
+        val inside: (Any) -> List<Any> = { node -> (node as? List<*>).orEmpty().filterIsInstance<List<Any>>() }
+        assertFalse(isDeeperThan(32, nested(32), inside))
+        assertTrue(isDeeperThan(32, nested(33), inside))
+        assertTrue(isDeeperThan(32, nested(100_000), inside))
     }
 }
 

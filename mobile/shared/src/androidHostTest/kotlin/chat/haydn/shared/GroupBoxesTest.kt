@@ -450,7 +450,15 @@ class GroupBoxesTest {
     fun the_box_before_is_told_of_new_messages_on_its_own_servers() {
         val before = bundle(started()).posted().meta().shared
         val next = before.changed(group, me, roster("Trip", me to "Me", bob to "Bob"), listOf(box(3)), now, ::intro)
-        assertEquals(mapOf(next.wakeChannel()!! to listOf("https://relay3.example"), before.wakeChannel()!! to listOf("https://relay1.example", "https://relay2.example")), next.channelsToWake(now + 1))
+        assertEquals(mapOf(next.wakeChannel()!! to listOf("https://relay3.example"), before.wakeChannel()!! to listOf("https://relay1.example", "https://relay2.example")), next.channelsToWake(now + 1) { true })
+        assertEquals(
+            mapOf(next.wakeChannel()!! to listOf("https://relay3.example"), before.wakeChannel()!! to listOf("https://relay1.example")),
+            next.channelsToWake(now + 1) { it != "https://relay2.example" },
+        )
+        assertEquals(
+            mapOf(next.wakeChannel()!! to emptyList(), before.wakeChannel()!! to emptyList()),
+            next.channelsToWake(now + 1) { false },
+        )
     }
 
     @Test

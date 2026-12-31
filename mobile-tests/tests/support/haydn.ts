@@ -28,7 +28,7 @@ export async function useServers(phone: Phone, relays: string) {
     await new Promise((next) => setTimeout(next, 700));
     return open.isVisible();
   }, { timeout: 30_000 }).toBe(true);
-  await fill(phone.screen.getByRole('textfield').last(), relays);
+  await fill(phone.screen.getByRole('textfield').first(), relays);
   await phone.screen.keyboard.hide();
   await expect.poll(async () => {
     await text(phone, 'Done').tap({ timeout: 2_000 }).catch(() => {});

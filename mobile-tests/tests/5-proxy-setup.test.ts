@@ -1,0 +1,85 @@
+import { APP, expect, test, type Phone } from './support/phones';
+import { field, fill, openTab, RELAY, setupStep, skipLockStep, startOver, text } from './support/haydn';
+import { emptyPhone, readWords } from './support/restore';
+import { TestProxy } from './support/proxy';
+
+// Empties both phones. Sets a SOCKS5 proxy before account creation and restore, and verifies nothing goes around it.
+const PORT = 8795;
+const PROXY = `10.0.2.2:${PORT}`;
+const proxy = new TestProxy(PORT);
+
+test.describe.configure({ mode: 'serial' });
+test.beforeAll(async ({ phones: { alice, bob } }) => {
+  await proxy.listen();
+  startOver(alice, bob);
+});
+test.afterAll(() => proxy.stop());
+
+async function setNetwork(phone: Phone, relays: string, socks: string) {
+  const open = text(phone, 'Server addresses (comma-separated)');
+  await expect.poll(async () => {
+    if (!(await open.isVisible())) await phone.screen.getByLabel('Network settings').tap({ timeout: 2_000 }).catch(() => {});
+    await new Promise((next) => setTimeout(next, 700));
+    return open.isVisible();
+  }, { timeout: 30_000 }).toBe(true);
+  await fill(phone.screen.getByRole('textfield').first(), relays);
+  await fill(phone.screen.getByRole('textfield').last(), socks);
+  await phone.screen.keyboard.hide();
+  await expect.poll(async () => {
+    await text(phone, 'Done').tap({ timeout: 2_000 }).catch(() => {});
+    await new Promise((next) => setTimeout(next, 700));
+    return open.isVisible();
+  }, { timeout: 30_000 }).toBe(false);
+}
+
+async function expectSavedProxy(phone: Phone, value: string) {
+  await openTab(phone, 'You');
+  await text(phone, /^Network/).first().scrollIntoViewIfNeeded();
+  await text(phone, /^Network/).first().tap();
+  await expect.poll(async () => (await phone.screen.getByRole('textfield').first().getText()).trim()).toBe(value);
+  await phone.screen.getByLabel('Close sheet').first().tap();
+}
+
+test('setup sends requests through the proxy and keeps it afterwards', async ({ phones: { alice } }) => {
+  test.setTimeout(240_000);
+  proxy.reset();
+  await setNetwork(alice, RELAY, PROXY);
+  await setupStep(alice, 'Create account', 'What’s your name?');
+  await fill(field(alice, 0), 'Alice');
+  await setupStep(alice, 'Continue', 'Choose a username');
+  await setupStep(alice, 'Skip', 'Got an invite?');
+  await text(alice, 'Finish').tap();
+  await skipLockStep(alice);
+  expect(proxy.opened).toBeGreaterThan(0);
+  await expectSavedProxy(alice, PROXY);
+});
+
+test('restore sends requests through the proxy, keeps it, and stops when the proxy is off', async ({ phones: { alice } }) => {
+  test.setTimeout(400_000);
+  const words = await readWords(alice);
+  emptyPhone(alice);
+  await alice.launchApp(APP);
+
+  // With the proxy off, nothing reaches the servers during restore.
+  proxy.stop();
+  proxy.reset();
+  await setNetwork(alice, RELAY, PROXY);
+  await setupStep(alice, 'I already have an account', 'Welcome back');
+  await fill(alice.screen.getByRole('textfield').last(), words);
+  await setupStep(alice, 'Continue', 'Almost there');
+  await fill(field(alice, 0), 'Alice');
+  await alice.screen.keyboard.hide();
+  await text(alice, 'Restore Haydn account').scrollIntoViewIfNeeded();
+  await text(alice, 'Restore Haydn account').tap();
+  await new Promise((done) => setTimeout(done, 15_000));
+  await expect(alice.screen.getByLabel('New chat')).not.toBeVisible();
+  expect(proxy.opened).toBe(0);
+
+  // Once the proxy is back, restore succeeds through it and Settings still shows it.
+  await proxy.listen();
+  await text(alice, 'Restore Haydn account').scrollIntoViewIfNeeded();
+  await text(alice, 'Restore Haydn account').tap();
+  await skipLockStep(alice, alice.screen.getByLabel('New chat'), 60_000);
+  expect(proxy.opened).toBeGreaterThan(0);
+  await expectSavedProxy(alice, PROXY);
+});

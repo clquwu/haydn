@@ -165,7 +165,7 @@ async function listed(phone: Phone, ports: number[]) {
   await useList(phone, Math.floor(Date.now() / 1000), ports.map((port) => ({ address: address(port), operator: `Haydn ${port}`, known: true })));
   await phone.screen.getByLabel('Network settings').tap();
   await expect(text(phone, 'Server addresses (comma-separated)')).toBeVisible();
-  const servers = (await phone.screen.getByRole('textfield').last().getText()).trim();
+  const servers = (await phone.screen.getByRole('textfield').first().getText()).trim();
   await text(phone, 'Done').tap();
   return servers;
 }

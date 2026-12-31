@@ -207,4 +207,48 @@ class VouchersTest {
         val other = VoucherPurse(why = NoRoom.ACCOUNT_FULL).refused(VoucherKind.FILES, 10, 1000, VoucherAnswer(409, null), now).first
         assertEquals(now + 60_000 to null, other.noneUntilMs to other.why)
     }
+
+    @Test
+    fun `a broken voucher answer or bad hex throws an IOException`() = runBlocking {
+        val before = WayOut.now
+        WayOut.now = Way()
+        val server = java.net.ServerSocket(0, 10, java.net.InetAddress.getByName("127.0.0.1"))
+        val url = "http://127.0.0.1:${server.localPort}"
+        val client = HttpRelayClient(listOf(url), liveWay = { WayOut.current() }, longestMs = 2_000)
+        try {
+            fun answer(body: String) = kotlin.concurrent.thread(isDaemon = true) {
+                server.accept().use { socket ->
+                    val input = socket.getInputStream().bufferedReader()
+                    var contentLength = 0
+                    while (true) {
+                        val line = input.readLine() ?: break
+                        if (line.isEmpty()) break
+                        if (line.startsWith("Content-Length:", ignoreCase = true)) {
+                            contentLength = line.substringAfter(':').trim().toIntOrNull() ?: 0
+                        }
+                    }
+                    repeat(contentLength) { if (input.read() < 0) return@use }
+                    val bytes = body.encodeToByteArray()
+                    socket.getOutputStream().write("HTTP/1.1 200 OK\r\nContent-Length: ${bytes.size}\r\nConnection: close\r\n\r\n".encodeToByteArray() + bytes)
+                }
+            }
+            for (bad in listOf("{", """{"week":1}""")) {
+                val t = answer(bad)
+                assertFailsWith<IOException>(bad) { client.voucherOffer(url) }
+                t.join(5_000)
+            }
+            for (bad in listOf("{", """{"signed":[]}""")) {
+                val t = answer(bad)
+                assertFailsWith<IOException>(bad) {
+                    client.askForVouchers(url, VoucherKind.FILES, 1, emptyList()) { { "proof" } }
+                }
+                t.join(5_000)
+            }
+            assertFailsWith<IOException> { readVouchers { "zz".hexToBytes() } }
+            assertFailsWith<IOException> { readVouchers { "abc".hexToBytes() } }
+        } finally {
+            server.close()
+            WayOut.now = before
+        }
+    }
 }

@@ -2,6 +2,7 @@ package chat.haydn.shared
 
 import kotlin.random.Random
 import kotlin.test.Test
+import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
@@ -64,6 +65,18 @@ class PhotoLimitsTest {
         assertFalse(PhotoLimits.allows(png(8000, 7990, bits = 16, isStepwise = true)))
         assertFalse(PhotoLimits.allows(png(-1, -1, isStepwise = true)))
         for (end in 0..33) PhotoLimits.allows(png(0, 0, bits = 16, isStepwise = true).copyOf(end))
+        assertEquals(PhotoLimits.MOST_STILL_POINTS, PhotoLimits.mostPoints("image/jpeg", isMoving = false, isOwn = false))
+        assertEquals(PhotoLimits.MOST_STILL_POINTS, PhotoLimits.mostPoints("image/jpeg", isMoving = false, isOwn = true))
+        assertEquals(PhotoLimits.MOST_STILL_POINTS, PhotoLimits.mostPoints("image/png", isMoving = false, isOwn = false))
+        assertEquals(PhotoLimits.MOST_STILL_POINTS, PhotoLimits.mostPoints("image/png", isMoving = false, isOwn = true))
+        assertEquals(PhotoLimits.MOST_DEEP_POINTS, PhotoLimits.mostPoints("image/webp", isMoving = false, isOwn = false))
+        assertEquals(PhotoLimits.MOST_STILL_POINTS, PhotoLimits.mostPoints("image/webp", isMoving = false, isOwn = true))
+        assertEquals(PhotoLimits.MOST_DEEP_POINTS, PhotoLimits.mostPoints("image/heic", isMoving = false, isOwn = false))
+        assertEquals(PhotoLimits.MOST_STILL_POINTS, PhotoLimits.mostPoints("image/heic", isMoving = false, isOwn = true))
+        assertEquals(PhotoLimits.MOST_DEEP_POINTS, PhotoLimits.mostPoints("image/gif", isMoving = false, isOwn = false))
+        assertEquals(PhotoLimits.MOST_DEEP_POINTS, PhotoLimits.mostPoints("image/gif", isMoving = false, isOwn = true))
+        assertEquals(PhotoLimits.MOST_DEEP_POINTS, PhotoLimits.mostPoints("image/webp", isMoving = true, isOwn = false))
+        assertEquals(PhotoLimits.MOST_DEEP_POINTS, PhotoLimits.mostPoints("image/webp", isMoving = true, isOwn = true))
     }
 
     @Test

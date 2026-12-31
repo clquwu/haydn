@@ -70,7 +70,7 @@ class WayOutTest {
 
     private suspend fun until(what: () -> Boolean) = withTimeout(10_000) { while (!what()) delay(10) }
 
-    private fun relay(live: Boolean) = HttpRelayClient(listOf("http://${server.address}"), liveWay = if (live) ({ WayOut.now!! }) else null, longestMs = 1_500)
+    private fun relay(live: Boolean) = HttpRelayClient(listOf("http://${server.address}"), liveWay = if (live) ({ WayOut.current() }) else null, longestMs = 1_500)
 
     @Test fun aClientOfTheServersFollowsTheNewProxyOrOpensNothing() {
         val old = relay(live = false)
@@ -95,7 +95,7 @@ class WayOutTest {
 
     @Test fun aRequestThatWaitsEndsAndCountsAgainstNobody() = runBlocking {
         val outages = ServerOutages()
-        val relay = HttpRelayClient(listOf("http://${server.address}"), liveWay = { WayOut.now!! }, outages = outages)
+        val relay = HttpRelayClient(listOf("http://${server.address}"), liveWay = { WayOut.current() }, outages = outages)
         val asked = async(Dispatchers.IO) { runCatching { relay.health("http://${server.address}") } }
         until { server.links.size == 1 }
         WayOut.use(Way(proxy.address))
@@ -108,7 +108,7 @@ class WayOutTest {
 
     @Test fun anotherGatewayEndsRequestsToTheServersButNotToSpaces() = runBlocking {
         val relay = relay(live = true)
-        val space = HttpSpaceClient("me", proxy = { WayOut.now!!.proxy }, tokensByHub = java.util.concurrent.ConcurrentHashMap(mapOf("http://${server.address}|me" to ("token" to Long.MAX_VALUE))))
+        val space = HttpSpaceClient("me", proxy = { WayOut.current().proxy }, tokensByHub = java.util.concurrent.ConcurrentHashMap(mapOf("http://${server.address}|me" to ("token" to Long.MAX_VALUE))))
         val one = async(Dispatchers.IO) { runCatching { relay.health("http://${server.address}") } }
         until { server.links.size == 1 }
         val two = async(Dispatchers.IO) { runCatching { space.manifest("http://${server.address}", "s") } }
@@ -119,6 +119,15 @@ class WayOutTest {
         assertFalse(two.isCompleted)
         server.links[1].close()
         assertFalse(two.await().exceptionOrNull() is OldWayException)
+    }
+
+    @Test fun nothingOpensWhileTheProxyIsUnknown() {
+        WayOut.now = null
+        val relay = relay(live = true)
+        val space = HttpSpaceClient("me", proxy = { WayOut.current().proxy }, tokensByHub = java.util.concurrent.ConcurrentHashMap(mapOf("http://${server.address}|me" to ("token" to Long.MAX_VALUE))))
+        noneAtTheServer { relay.health("http://${server.address}") }
+        noneAtTheServer { space.manifest("http://${server.address}", "s") }
+        assertEquals(HaydnErrorCopy.PROXY_UNKNOWN, assertFailsWith<java.io.IOException> { WayOut.current() }.message)
     }
 
     @Test fun aClientOfASpaceAndItsFilesNeverGoAroundTheProxy() {
