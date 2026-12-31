@@ -1,10 +1,10 @@
 # Haydn — Pinned `coppice-client` & Identity Namespace
 
-**Date:** 2026-12-26  
+**Date:** 2026-12-31  
 **Upstream repository:** `https://github.com/QuilibriumNetwork/coppice-client`  
 **Our version:** branch `haydn` of `https://github.com/clquwu/coppice-client`, see below  
 **Submodule path:** `core/vendor/coppice-client`  
-**Pinned commit SHA:** `3a588983b8bf3a0e184d8c1f94c5efe1e9d85f77`  
+**Pinned commit SHA:** `aa214d96b61fe144b857123178cd452ae01c87c6`  
 **License:** `MIT OR Apache-2.0` (vendored liboqs algorithm sources unchanged)
 
 ## Our version
@@ -29,10 +29,10 @@ Upstream `d26be6f` plus all of our open pull requests, each merged as it is ther
 | [#21](https://github.com/QuilibriumNetwork/coppice-client/pull/21) | Owners can approve changes again after a wrong clock was corrected |
 | [#22](https://github.com/QuilibriumNetwork/coppice-client/pull/22) | 32 messages per round, and a page cut by its size isn't taken for the last |
 | [#23](https://github.com/QuilibriumNetwork/coppice-client/pull/23) | A server that takes no uploads doesn't stop new messages from being read |
+| [#24](https://github.com/QuilibriumNetwork/coppice-client/pull/24) | Upload records together where the host takes that |
+| [#25](https://github.com/QuilibriumNetwork/coppice-client/pull/25) | Let Android apps forget unwrapped sealed-store keys on lock |
 
 **A new fix** goes into its own branch and pull request for upstream, and is merged into `haydn`. **When upstream moves on**, merge its `master` into `haydn`. In both cases update the commit here and in `core/scripts/verify_coppice_pin.py`, in both repositories.
-
-The app also needs `forgetKeys`. Until our fork has it and the submodule points there, a fresh copy of this repository doesn't build.
 
 ## Engine Origin Verification
 Verified against `core/vendor/coppice-client/engine-origin.json` (LF checkout):

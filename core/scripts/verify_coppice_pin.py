@@ -5,7 +5,7 @@ import json
 import subprocess
 from pathlib import Path
 
-EXPECTED_COMMIT = "3a588983b8bf3a0e184d8c1f94c5efe1e9d85f77"
+EXPECTED_COMMIT = "aa214d96b61fe144b857123178cd452ae01c87c6"
 EXPECTED_CHANGES = {
     "build.rs", "src/archive.rs", "src/archive/objects_sqlite.rs", "src/client.rs",
     "src/client/pages.rs", "src/driver.rs", "src/lib.rs", "src/storage.rs",
