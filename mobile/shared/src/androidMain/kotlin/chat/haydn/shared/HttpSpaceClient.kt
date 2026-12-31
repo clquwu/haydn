@@ -139,12 +139,16 @@ private data class PartsLeft(val missing: List<Int>)
 /** One part of a Space from one hub for another. What the phone doesn't look at goes on as it came. */
 internal class SpaceExport(val raw: String, val head: Head) {
     @Serializable
+    data class Origin(val changes: JsonArray = JsonArray(emptyList()))
+
+    @Serializable
     data class Head(
         val manifest: SpaceManifestInfo,
         @SerialName("channel_events") val messages: Map<String, JsonArray> = emptyMap(),
         /** Damaged channels, whose messages are missing here. */
         val unreadable: List<String> = emptyList(),
         @SerialName("next_page") val nextPage: String = "",
+        val origin: Origin? = null,
     )
 }
 
@@ -923,18 +927,38 @@ class HttpSpaceClient(
     ): Pair<String, SpaceManifestInfo> =
         change(hubs, "${inSpace(spaceId)}/kick", JSONObject().put("account_id_hex", requireHexAccount(targetAccountIdHex, "targetAccountIdHex")).toString())
 
+    /** How many handovers the Space had, from the first hub where this account owns it. Null if it owns it on none that answers. */
+    internal suspend fun handoverStep(hubs: List<String>, spaceId: String): Int? {
+        var failed: IOException? = null
+        var answered = false
+        for (hub in hubs) {
+            try {
+                val head = withHubFailover(listOf(hub)) { exportReplicationSnapshot(it, spaceId, Long.MAX_VALUE, "").head }.second
+                if (head.manifest.founderAccountHex == me) return head.origin?.changes?.size ?: 0
+                answered = true
+            } catch (e: IOException) {
+                if ((e as? SpaceHttpStatusException)?.statusCode == 403) answered = true else failed = e
+            }
+        }
+        if (answered) return null
+        throw failed ?: IOException("No reachable Space hub configured")
+    }
+
     suspend fun transferOwner(
         hubs: List<String>,
         spaceId: String,
         newOwnerAccountHex: String,
+        step: Int?,
     ): Pair<String, SpaceManifestInfo> {
         val safeSpaceId = requireSafeId(spaceId, "spaceId")
         val safeOwner = requireHexAccount(newOwnerAccountHex, "newOwnerAccountHex")
         return withHubFailover(hubs) { hub ->
-            val req = buildJsonObject { put("new_owner_account_hex", safeOwner) }.toString().toByteArray(Charsets.UTF_8)
+            val req = buildJsonObject { put("new_owner_account_hex", safeOwner); put("step", step ?: 0) }.toString().toByteArray(Charsets.UTF_8)
             // Signed, so the Space's other hubs can check who the new owner is.
             val route = "/v1/spaces/$safeSpaceId/transfer-owner"
             try {
+                // Not the owner any more, so nothing is signed. An earlier try may have worked, see below.
+                if (step == null) throw SpaceHttpStatusException(403, "Not the owner of this Space")
                 json.decodeFromString<SpaceManifestInfo>(signed(hub, route, req))
             } catch (e: SpaceHttpStatusException) {
                 // An earlier try may have worked although its answer got lost. Then only the new owner could do it again.

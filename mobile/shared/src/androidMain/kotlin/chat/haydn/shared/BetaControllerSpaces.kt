@@ -1001,13 +1001,18 @@ internal suspend fun AndroidHaydnBetaController.leaveSpaceNow(spaceId: String) =
     vaults.forEach { leaveGroupInternal(it) }
 }
 
-internal suspend fun AndroidHaydnBetaController.transferSpaceOwnerNow(spaceId: String, newOwnerAccountHex: String): SpaceManifestInfo =
-    changeOnHub(spaceId, { (_, hubs) -> transferOwner(hubs, spaceId, newOwnerAccountHex) }) { asked, hub, manifest ->
+internal suspend fun AndroidHaydnBetaController.transferSpaceOwnerNow(spaceId: String, newOwnerAccountHex: String): SpaceManifestInfo {
+    var step: Int? = null
+    return changeOnHub(spaceId, { (_, hubs) ->
+        step = handoverStep(hubs, spaceId)
+        transferOwner(hubs, spaceId, newOwnerAccountHex, step)
+    }) { asked, hub, manifest ->
         // Saved together with the answer, so that closing the app now doesn't leave the other hubs with the old owner.
         val waiting = asked.hubs - hub
-        val handover = if (waiting.isEmpty()) null else SpaceHandover(newOwnerAccountHex, waiting)
+        val handover = step?.takeIf { waiting.isNotEmpty() }?.let { SpaceHandover(newOwnerAccountHex, waiting, it) }
         changeSpaceLocked(spaceId) { it.withAnswer(asked, hub, manifest).copy(handover = handover) }
     }.first.also { quietly { finishHandover(spaceId, spaceListings()) } }
+}
 
 internal suspend fun AndroidHaydnBetaController.refreshVoiceOf(spaceId: String): SpaceVoiceSnapshot {
     val (_, hubs) = serializedTx { candidateHubsFor(spaceId) }

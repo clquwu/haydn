@@ -1,14 +1,21 @@
 package chat.haydn.shared
 
+import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.int
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 
 class SpaceHandoverTest {
     private val me = "a".repeat(64)
@@ -33,19 +40,19 @@ class SpaceHandoverTest {
 
     @Test
     fun tellsOldHubWithLowerRevision() = runBlocking {
-        val told = AtomicInteger()
+        val steps = ConcurrentLinkedQueue<Int>()
         var sentBody = ""
         localServer().onRequest { socket, head, body ->
             if (head.startsWith("POST") && "/transfer-owner" in head) {
-                told.incrementAndGet()
                 sentBody = body
+                steps += Json.parseToJsonElement(body).jsonObject.getValue("step").jsonPrimitive.int
                 socket.reply("200 OK", Json.encodeToString(space.manifest).toByteArray())
             } else {
                 socket.reply("404 Not Found")
             }
         }.use { hub ->
-            assertTrue(client(hub.url).tellOfHandover(hub.url, listed(me, 2), space, bob))
-            assertEquals(1, told.get())
+            assertTrue(client(hub.url).tellOfHandover(hub.url, listed(me, 2), space, bob, step = 3))
+            assertEquals(listOf(3), steps.toList())
             assertTrue(bob in sentBody)
         }
     }
@@ -58,10 +65,10 @@ class SpaceHandoverTest {
             socket.reply("500 Internal Server Error")
         }.use { hub ->
             val client = client(hub.url)
-            assertTrue(client.tellOfHandover(hub.url, listed(me, 10_002), space, bob))
-            assertTrue(client.tellOfHandover(hub.url, listed(me, 10_003), space, bob))
-            assertTrue(client.tellOfHandover(hub.url, listed(bob, 2), space, bob))
-            assertTrue(client.tellOfHandover(hub.url, emptyList(), space, bob))
+            assertTrue(client.tellOfHandover(hub.url, listed(me, 10_002), space, bob, step = 0))
+            assertTrue(client.tellOfHandover(hub.url, listed(me, 10_003), space, bob, step = 0))
+            assertTrue(client.tellOfHandover(hub.url, listed(bob, 2), space, bob, step = 0))
+            assertTrue(client.tellOfHandover(hub.url, emptyList(), space, bob, step = 0))
             assertEquals(0, told.get())
         }
     }
@@ -76,7 +83,7 @@ class SpaceHandoverTest {
                 else -> socket.reply("404 Not Found")
             }
         }.use { hub ->
-            assertTrue(client(hub.url).tellOfHandover(hub.url, listed(me, 2), space, bob))
+            assertTrue(client(hub.url).tellOfHandover(hub.url, listed(me, 2), space, bob, step = 0))
         }
 
         // 401, 429, 500: not done.
@@ -88,13 +95,83 @@ class SpaceHandoverTest {
                     socket.reply("$status $reason")
                 }
             }.use { hub ->
-                assertFalse(client(hub.url).tellOfHandover(hub.url, listed(me, 2), space, bob), "HTTP $status should not be done")
+                assertFalse(client(hub.url).tellOfHandover(hub.url, listed(me, 2), space, bob, step = 0), "HTTP $status should not be done")
             }
         }
 
         // No answer (IOException): not done.
         localServer().onRequest { socket, _, _ -> socket.close() }.use { hub ->
-            assertFalse(client(hub.url).tellOfHandover(hub.url, listed(me, 2), space, bob))
+            assertFalse(client(hub.url).tellOfHandover(hub.url, listed(me, 2), space, bob, step = 0))
         }
+    }
+
+    @Test
+    fun handoverStepChecksFirstOwningHubAndHandlesOutages() = runBlocking {
+        fun exportBody(owner: String, changes: Int? = null): ByteArray {
+            val manifest = Json.encodeToString(space.manifest.copy(founderAccountHex = owner))
+            val origin = changes?.let { count ->
+                ""","origin":{"changes":[${List(count) { "{}" }.joinToString(",")}]}"""
+            }.orEmpty()
+            return """{"manifest":$manifest$origin}""".toByteArray()
+        }
+
+        fun clientFor(vararg urls: String) = HttpSpaceClient(
+            me = me,
+            statementJsonProvider = { "{}" },
+            proofSigner = { _, _, _, _ -> "proof" },
+            tokensByHub = ConcurrentHashMap(urls.associate { "$it|$me" to ("token" to Long.MAX_VALUE) }),
+        )
+
+        val down = localServer().onRequest { socket, _, _ -> socket.reply("503 Service Unavailable") }
+        val otherOwner = localServer().onRequest { socket, _, _ -> socket.reply("200 OK", exportBody(bob, changes = 5)) }
+        val forbidden = localServer().onRequest { socket, _, _ -> socket.reply("403 Forbidden") }
+        val ownsAt2 = localServer().onRequest { socket, _, _ -> socket.reply("200 OK", exportBody(me, changes = 2)) }
+        val ownsNoOrigin = localServer().onRequest { socket, _, _ -> socket.reply("200 OK", exportBody(me)) }
+        down.use { otherOwner.use { forbidden.use { ownsAt2.use { ownsNoOrigin.use {
+            val client = clientFor(down.url, otherOwner.url, forbidden.url, ownsAt2.url, ownsNoOrigin.url)
+            assertEquals(2, client.handoverStep(listOf(down.url, ownsAt2.url), "s"))
+            assertEquals(2, client.handoverStep(listOf(otherOwner.url, ownsAt2.url), "s"))
+            assertEquals(0, client.handoverStep(listOf(ownsNoOrigin.url), "s"))
+            assertNull(client.handoverStep(listOf(otherOwner.url, forbidden.url), "s"))
+            assertNull(client.handoverStep(listOf(otherOwner.url, down.url), "s"))
+            assertFailsWith<IOException> { client.handoverStep(listOf(down.url), "s") }
+        } } } } }
+    }
+
+    @Test
+    fun transferOwnerSendsSameStepToEveryHub() = runBlocking {
+        val seen = ConcurrentLinkedQueue<Pair<String, Int>>()
+        val first = localServer().onRequest { socket, head, body ->
+            if (head.startsWith("POST") && "/transfer-owner" in head) {
+                seen += "first" to Json.parseToJsonElement(body).jsonObject.getValue("step").jsonPrimitive.int
+                socket.reply("503 Service Unavailable")
+            } else {
+                socket.reply("404 Not Found")
+            }
+        }
+        val second = localServer().onRequest { socket, head, body ->
+            if (head.startsWith("POST") && "/transfer-owner" in head) {
+                seen += "second" to Json.parseToJsonElement(body).jsonObject.getValue("step").jsonPrimitive.int
+                socket.reply("200 OK", Json.encodeToString(space.manifest).toByteArray())
+            } else {
+                socket.reply("404 Not Found")
+            }
+        }
+        val client = HttpSpaceClient(
+            me = me,
+            statementJsonProvider = { "{}" },
+            proofSigner = { _, _, _, _ -> "proof" },
+            tokensByHub = ConcurrentHashMap(listOf(first, second).associate { "${it.url}|$me" to ("token" to Long.MAX_VALUE) }),
+        )
+        first.use { second.use {
+            assertEquals(second.url, client.transferOwner(listOf(first.url, second.url), "s", bob, step = 2).first)
+            assertEquals(listOf("first" to 2, "second" to 2), seen.toList())
+        } }
+    }
+
+    @Test
+    fun oldSavedHandoverLoadsWithStepZero() {
+        val loaded = Json.decodeFromString<SpaceHandover>("""{"to":"$bob","waitingFor":["https://a.example"]}""")
+        assertEquals(SpaceHandover(bob, listOf("https://a.example"), 0), loaded)
     }
 }

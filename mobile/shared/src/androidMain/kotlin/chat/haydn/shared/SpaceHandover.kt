@@ -24,18 +24,18 @@ internal suspend fun AndroidHaydnBetaController.finishHandover(spaceId: String, 
         // One that was taken off the list must not hear from this phone any more.
         if (hub !in space.hubs) return@filter true
         val listed = listings.of(hub, spaceId).getOrNull() ?: return@filter false
-        spaceClient(spaceId).tellOfHandover(hub, listed, space, handover.to)
+        spaceClient(spaceId).tellOfHandover(hub, listed, space, handover.to, handover.step)
     }
     if (done.isNotEmpty()) serializedTx { changeSpaceLocked(spaceId) { it.withHandoverDone(handover.to, done) } }
 }
 
 /** Whether nothing is left to say to [hub]. */
-internal suspend fun HttpSpaceClient.tellOfHandover(hub: String, listed: List<SpaceManifestInfo>, space: BetaSpace, to: String): Boolean {
+internal suspend fun HttpSpaceClient.tellOfHandover(hub: String, listed: List<SpaceManifestInfo>, space: BetaSpace, to: String, step: Int): Boolean {
     val there = listed.firstOrNull { it.spaceId == space.id } ?: return true
     // A number as high as this phone's is from after the handover, so the Space came back to this account since.
     if (there.founderAccountHex != me || there.manifestRevision >= space.manifest.manifestRevision) return true
     return try {
-        transferOwner(listOf(hub), space.id, to)
+        transferOwner(listOf(hub), space.id, to, step)
         true
     } catch (e: CancellationException) {
         throw e

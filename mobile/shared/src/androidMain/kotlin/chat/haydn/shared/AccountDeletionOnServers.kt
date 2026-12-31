@@ -236,7 +236,7 @@ private suspend fun AndroidHaydnBetaController.deleteOnHub(account: InSpace, hub
     val client = account.client()
     stateOnHub(client, hub).let { if (it != DeletionAnswer.STILL_THERE) return it }
     val own = client.ownOn(hub, account.spaceId, bundle.spaceAccounts.keys)
-    if (own != null) owners[hub to own]?.let { client.transferOwner(listOf(hub), own, it) }
+    if (own != null) owners[hub to own]?.let { client.transferOwner(listOf(hub), own, it, client.handoverStep(listOf(hub), own)) }
     changeDeletion { it?.asking(hub) }
     return try {
         client.deleteAccount(hub, own, agreed = state.value.accountDeletion?.agreed.orEmpty())

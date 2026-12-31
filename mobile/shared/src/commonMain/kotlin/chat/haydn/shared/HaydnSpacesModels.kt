@@ -590,7 +590,7 @@ data class WaitingPost(
 
 /** The user gave the Space to [to]. The hubs in [waitingFor] haven't heard it yet. */
 @Serializable
-data class SpaceHandover(val to: String, val waitingFor: List<String>)
+data class SpaceHandover(val to: String, val waitingFor: List<String>, val step: Int = 0)
 
 /** Not if the user gave it to somebody else meanwhile. */
 internal fun BetaSpace.withHandoverDone(to: String, hubs: List<String>): BetaSpace {

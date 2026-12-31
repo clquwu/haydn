@@ -244,8 +244,17 @@ class SpaceRetriesTest {
             tokensByHub = ConcurrentHashMap(listOf(first, second).associate { "${it.url}|$me" to ("token" to Long.MAX_VALUE) }),
         )
         first.use { second.use {
-            assertEquals(403, assertFailsWith<SpaceHttpStatusException> { client.transferOwner(listOf(second.url), "s", new) }.statusCode)
-            assertEquals(second.url to new, client.transferOwner(listOf(first.url, second.url), "s", new).let { it.first to it.second.founderAccountHex })
+            assertEquals(403, assertFailsWith<SpaceHttpStatusException> { client.transferOwner(listOf(second.url), "s", new, 0) }.statusCode)
+            assertEquals(second.url to new, client.transferOwner(listOf(first.url, second.url), "s", new, 0).let { it.first to it.second.founderAccountHex })
+            var signed = false
+            val noSignClient = HttpSpaceClient(
+                me = me,
+                proofSigner = { _, _, _, _ -> signed = true; "proof" },
+                tokensByHub = ConcurrentHashMap(listOf(second).associate { "${it.url}|$me" to ("token" to Long.MAX_VALUE) }),
+            )
+            owner = new
+            assertEquals(second.url to new, noSignClient.transferOwner(listOf(second.url), "s", new, null).let { it.first to it.second.founderAccountHex })
+            assertFalse(signed)
         } }
     }
 
