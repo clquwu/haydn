@@ -54,7 +54,7 @@ Once the final tests have passed, the released app uses both networks normally.
 - copy AGPL or GPL code from Quorum, or read, copy or summarize Klearu's source code
 
 ## 6. How agents work
-1. Claude Opus does the work, Codex reviews it. Other models only after asking.
+1. Gemini writes the code. Claude plans, writes the tasks and reviews every change. Codex can review as well. Other models only after asking.
 2. The main agent decides how many agents run, by how busy the computer is. Builds and phone tests take turns.
 3. Each agent works in its own copy. The main agent puts the results together, and nobody edits the same files at the same time.
 4. Say plainly what failed, what wasn't tested, and why.
