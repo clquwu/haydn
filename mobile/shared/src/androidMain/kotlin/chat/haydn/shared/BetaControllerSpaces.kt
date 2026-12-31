@@ -760,6 +760,9 @@ private suspend fun AndroidHaydnBetaController.streamSpaceChannel(
             // Reconnect with bounded exponential backoff if hub restarts or network drops.
             // Reading the channel also moves the Space to a backup hub if this one stays silent.
             quietly { loadSpaceChannel(spaceId, channelId) }
+            // The screen doesn't ask for this while the channel is open.
+            val channels = state.value.spaces.firstOrNull { it.id == spaceId }?.manifest?.channels.orEmpty()
+            if (channels.any { it.kind == SpaceChannelKind.AUDIO_STAGE }) quietly { refreshVoiceOf(spaceId) }
         }
         delay(backoffMs)
         backoffMs = (backoffMs * 2L).coerceAtMost(15_000L)

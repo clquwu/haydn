@@ -25,6 +25,10 @@ internal class SpaceSheetRequest(
 
 private val addsSpace = listOf(SpaceSheet.Add, SpaceSheet.Create, SpaceSheet.Join)
 
+/** The connection of an open channel brings the list when it starts and with every change. */
+internal fun asksForVoice(channels: List<SpaceChannelInfo>, live: Boolean) =
+    !live && channels.any { it.kind == SpaceChannelKind.AUDIO_STAGE }
+
 @Composable
 internal fun SpacesScreenHost(
     appState: HaydnAppState,
@@ -119,12 +123,13 @@ internal fun SpacesScreenHost(
             }
         }
     }
-    LaunchedEffect(lifecycle, controller, sid, visible) {
-        if (sid == null) return@LaunchedEffect
+    val live = reading && hosted
+    LaunchedEffect(lifecycle, controller, sid, visible, live) {
+        if (sid == null || live) return@LaunchedEffect
         lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
             while (isActive) {
                 val channels = controller.state.value.spaces.firstOrNull { it.id == sid }?.manifest?.channels.orEmpty()
-                if (channels.any { it.kind == SpaceChannelKind.AUDIO_STAGE }) controller.refreshSpaceVoice(sid)
+                if (asksForVoice(channels, live)) controller.refreshSpaceVoice(sid)
                 delay(if (visible) 20_000 else 5_000)
             }
         }

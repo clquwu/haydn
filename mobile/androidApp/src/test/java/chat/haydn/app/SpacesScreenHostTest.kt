@@ -71,4 +71,11 @@ class SpacesScreenHostTest {
         assertEquals("Your account isn’t deleted everywhere yet", waiting.copy(begun = true).title(deleting = false))
         assertEquals("This phone isn’t erased yet", AccountDeletion(begun = true).title(deleting = false))
     }
+
+    @Test fun anOpenChannelBringsTheVoiceListItself() {
+        val channels = space.manifest.channels
+        assertTrue(asksForVoice(channels, live = false))
+        assertFalse(asksForVoice(channels, live = true))
+        assertFalse(asksForVoice(channels.filter { it.kind != SpaceChannelKind.AUDIO_STAGE }, live = false))
+    }
 }
