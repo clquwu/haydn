@@ -283,14 +283,16 @@ class AndroidHaydnBetaController(
     internal fun useServerList(list: ServerList?) {
         serverList = list
         controllerScope.launch {
-            serializedTx {
-                val next = bundle.appState.withServersFrom(list)
-                // Written with the next change. Until then it follows from the list each time.
-                if (next != bundle.appState) {
-                    bundle = bundle.copy(appState = next)
-                    _state.update { it.withServersFrom(list) }
+            quietly {
+                serializedTx {
+                    val next = bundle.appState.withServersFrom(list)
+                    // Written with the next change. Until then it follows from the list each time.
+                    if (next != bundle.appState) {
+                        bundle = bundle.copy(appState = next)
+                        _state.update { it.withServersFrom(list) }
+                    }
+                    leaveServersOffTheList()
                 }
-                leaveServersOffTheList()
             }
         }
     }
@@ -863,6 +865,7 @@ class AndroidHaydnBetaController(
             stateStore.save(normalized)
         } catch (e: Throwable) {
             failedSaves++
+            if (testBuild) android.util.Log.w("HaydnSave", "not saved", e)
             throw if (e.saysKeysWait() && !isPhoneLocked()) NotDoneException(HaydnErrorCopy.UNLOCK_ONCE).also { it.initCause(e) } else e
         }
         // Their pages have these reactions now, but those that are loaded don't.

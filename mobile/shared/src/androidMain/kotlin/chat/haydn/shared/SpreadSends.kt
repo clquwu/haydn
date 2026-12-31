@@ -114,11 +114,13 @@ internal fun AndroidHaydnBetaController.spreadInBackground() {
     if (spreading?.isActive == true || !bundle.appState.relayConnected) return
     val me = bundle.appState.meAccountIdHex
     spreading = controllerScope.launch {
-        while (true) {
-            val wait = serializedTx { waitForSpread(me) } ?: return@launch
-            delay(wait)
-            val send = serializedTx { takeSpread(me) } ?: continue
-            if (send.group.isNotEmpty()) inviteNewMembers(send.group)
+        quietly {
+            while (true) {
+                val wait = serializedTx { waitForSpread(me) } ?: return@quietly
+                delay(wait)
+                val send = serializedTx { takeSpread(me) } ?: continue
+                if (send.group.isNotEmpty()) inviteNewMembers(send.group)
+            }
         }
     }
 }

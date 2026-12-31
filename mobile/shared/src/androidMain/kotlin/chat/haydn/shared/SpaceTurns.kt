@@ -75,20 +75,22 @@ internal fun AndroidHaydnBetaController.takeSpaceTurn() {
     if (!state.value.isOnboarded || !spaceHubUpkeep.takingTurn.compareAndSet(false, true)) return
     controllerScope.launch {
         try {
-            // In most tests on phones, nothing waits.
-            if (laterMs() > 0) delay(turnPauseMs(bundle.spaceTurns()[first] ?: 0L, System.currentTimeMillis(), spaceNews.wait.quietMs(SystemClock.elapsedRealtime())))
-            val name = due() ?: return@launch
-            val entry = bundle.pendingSpaceRestores.firstOrNull { openAgain(it.spaceId) == name }
-            when {
-                // Signing in could bring back an account that is just being deleted.
-                state.value.accountDeletion != null -> Unit
-                name == JOIN_CHOSEN -> joinChosenSpace(byHand = false)
-                entry != null -> spaceHubUpkeep.restoring.withLock { openAgainNow(entry) }
-                name.startsWith(KEYS) || chatOfTurn(name) != null -> {
-                    val made = quietly { chatOfTurn(name)?.let { goOnNow(it) } ?: spaceKeys(name.removePrefix(KEYS)) } != null
-                    if (made) spaceHubUpkeep.restorePauses.end(name) else spaceHubUpkeep.restorePauses.failed(name, System.currentTimeMillis(), offline = !state.value.relayConnected)
+            quietly {
+                // In most tests on phones, nothing waits.
+                if (laterMs() > 0) delay(turnPauseMs(bundle.spaceTurns()[first] ?: 0L, System.currentTimeMillis(), spaceNews.wait.quietMs(SystemClock.elapsedRealtime())))
+                val name = due() ?: return@quietly
+                val entry = bundle.pendingSpaceRestores.firstOrNull { openAgain(it.spaceId) == name }
+                when {
+                    // Signing in could bring back an account that is just being deleted.
+                    state.value.accountDeletion != null -> Unit
+                    name == JOIN_CHOSEN -> joinChosenSpace(byHand = false)
+                    entry != null -> spaceHubUpkeep.restoring.withLock { openAgainNow(entry) }
+                    name.startsWith(KEYS) || chatOfTurn(name) != null -> {
+                        val made = quietly { chatOfTurn(name)?.let { goOnNow(it) } ?: spaceKeys(name.removePrefix(KEYS)) } != null
+                        if (made) spaceHubUpkeep.restorePauses.end(name) else spaceHubUpkeep.restorePauses.failed(name, System.currentTimeMillis(), offline = !state.value.relayConnected)
+                    }
+                    else -> showNewPicture(name)
                 }
-                else -> showNewPicture(name)
             }
         } finally {
             spaceHubUpkeep.takingTurn.set(false)
@@ -205,8 +207,10 @@ internal fun AndroidHaydnBetaController.updateFacesSoon() {
     if (shown.isEmpty()) return
     val isGone = app.meAccountIdHex !in app.pictures
     controllerScope.launch {
-        if (isGone) shown.forEach { launch { sendMyPicture(it) } }
-        else serializedTx { commitBundle(bundle.withTurns(shown.map(::newPicture), System.currentTimeMillis(), ::laterMs)) }
+        quietly {
+            if (isGone) shown.forEach { launch { quietly { sendMyPicture(it) } } }
+            else serializedTx { commitBundle(bundle.withTurns(shown.map(::newPicture), System.currentTimeMillis(), ::laterMs)) }
+        }
     }
 }
 

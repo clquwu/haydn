@@ -155,18 +155,20 @@ internal fun AndroidHaydnBetaController.keepSpaceHubsInStep() {
     spaceHubUpkeep.nextAtMs.set(now + SpaceCopy.CHECK_EVERY_MS)
     controllerScope.launch {
         try {
-            delay(wait.asideMs())
-            spaceHubUpkeep.lock.withLock {
-                // First, because a hub that was taken off must not get the Space back from an old list.
-                if (cleanUp) {
-                    spaceHubUpkeep.nextCleanUpAtMs.set(now + CLEAN_UP_EVERY_MS)
-                    state.value.spaces.filter { it.leavingHubs.isNotEmpty() }.forEach { runCatching { finishLeaving(it.id) } }
-                    finishDeletingSpaces()
-                    dropAccountsOfDeletedSpaces()
-                }
-                val listings = spaceListings()
-                for (space in state.value.spaces.filter { it.hubs.size > 1 && it.interruptedHubs.isEmpty() }) {
-                    if (wait.isOpen || !space.isLeftAlone(SystemClock.elapsedRealtime(), wait)) runCatching { keepInStep(space.id, listings) }
+            quietly {
+                delay(wait.asideMs())
+                spaceHubUpkeep.lock.withLock {
+                    // First, because a hub that was taken off must not get the Space back from an old list.
+                    if (cleanUp) {
+                        spaceHubUpkeep.nextCleanUpAtMs.set(now + CLEAN_UP_EVERY_MS)
+                        state.value.spaces.filter { it.leavingHubs.isNotEmpty() }.forEach { runCatching { finishLeaving(it.id) } }
+                        finishDeletingSpaces()
+                        dropAccountsOfDeletedSpaces()
+                    }
+                    val listings = spaceListings()
+                    for (space in state.value.spaces.filter { it.hubs.size > 1 && it.interruptedHubs.isEmpty() }) {
+                        if (wait.isOpen || !space.isLeftAlone(SystemClock.elapsedRealtime(), wait)) runCatching { keepInStep(space.id, listings) }
+                    }
                 }
             }
         } finally {
