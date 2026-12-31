@@ -3,7 +3,9 @@ package chat.haydn.shared
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlinx.serialization.json.Json
 
 class SpaceHubsTest {
     private val first = "https://one.example"
@@ -327,5 +329,21 @@ class SpaceHubsTest {
         assertEquals(setOf(first, second), space.hubsWithCopy.toSet())
         // Somebody else had it deleted, for example whoever runs that server.
         for (note in listOf(refreshed("me", asked = false), refreshed("member", asked = true))) assertEquals(emptyList<String>() to "", note.waitingFor to note.ownerProof)
+    }
+
+    @Test
+    fun aHandoverNoteDropsOnlyNamedServersAndLeavesOldSavesReadable() {
+        val third = "https://three.example"
+        val pending = space.copy(handover = SpaceHandover("bob", listOf(first, second, third)))
+        assertEquals(pending, pending.withHandoverDone("carol", listOf(first)))
+        val afterFirst = pending.withHandoverDone("bob", listOf(first))
+        assertEquals(SpaceHandover("bob", listOf(second, third)), afterFirst.handover)
+        val afterAll = afterFirst.withHandoverDone("bob", listOf(second, third))
+        assertNull(afterAll.handover)
+
+        val savedWithoutHandover = """{"manifest":{"space_id":"s","name":"Club"}}"""
+        val loaded = Json.decodeFromString<BetaSpace>(savedWithoutHandover)
+        assertEquals("s", loaded.id)
+        assertNull(loaded.handover)
     }
 }

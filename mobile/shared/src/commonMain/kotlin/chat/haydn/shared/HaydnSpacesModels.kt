@@ -588,6 +588,17 @@ data class WaitingPost(
     val files: List<SpacePostFile> = emptyList(),
 )
 
+/** The user gave the Space to [to]. The hubs in [waitingFor] haven't heard it yet. */
+@Serializable
+data class SpaceHandover(val to: String, val waitingFor: List<String>)
+
+/** Not if the user gave it to somebody else meanwhile. */
+internal fun BetaSpace.withHandoverDone(to: String, hubs: List<String>): BetaSpace {
+    val now = handover?.takeIf { it.to == to } ?: return this
+    val left = now.waitingFor - hubs.toSet()
+    return copy(handover = if (left.isEmpty()) null else now.copy(waitingFor = left))
+}
+
 @Serializable
 data class BetaSpace(
     val manifest: SpaceManifestInfo,
@@ -629,6 +640,8 @@ data class BetaSpace(
     val deletionAsked: Boolean = false,
     /** See [DeletedSpace.ownerProof]. */
     val ownerProof: String = "",
+    /** See [SpaceHandover]. */
+    val handover: SpaceHandover? = null,
     /** When the main hub was first seen to answer again without the posts from the meantime. 0 if it wasn't. */
     val mainBackSinceMs: Long = 0L,
     /** Since when this phone uses other hubs than the main one. 0 if it does, or if nobody noted it. */

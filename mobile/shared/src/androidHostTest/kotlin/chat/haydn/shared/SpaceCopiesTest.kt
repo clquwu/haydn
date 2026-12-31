@@ -444,4 +444,76 @@ class SpaceCopiesTest {
         assertEquals("Countess", app.nameIn(joined))
         assertEquals("Countess", app.nameIn(joined.onHub("https://b.example")))
     }
+
+    @Test
+    fun theNewOwnerBringsTheHandoverToAMainHubThatMissedIt() = runBlocking {
+        fun member(id: String) = """"$id":{"account_id_hex":"$id","display_name":"$id","role_ids":["member"],"joined_at_ms":1,"banned":false}"""
+        val owned = space.copy(founderAccountHex = "me", adminAccounts = listOf("me"))
+        val staleManifest = space.copy(founderAccountHex = "alice", adminAccounts = listOf("alice"))
+        val proofCopy = """{"manifest":${Json.encodeToString(owned)},"members":{${member("me")},${member("alice")}},""" +
+            """"channel_events":{"general":[{}]},"changes":{"name":{"at_ms":1,"by":"me"}},"origin":{"creator":"alice","salt":"s","changes":[{"proof":"to me"}]},"statements":[{"of":"alice"}]}"""
+        val normalCopy = """{"manifest":${Json.encodeToString(owned)},"members":{${member("me")}},"channel_events":{},"changes":{}}"""
+
+        class MainHub(initialOwner: String) {
+            @Volatile var owner = initialOwner
+            val proofs = ConcurrentLinkedQueue<Pair<String, JsonObject>>()
+            val copies = ConcurrentLinkedQueue<String>()
+            val url = localServer().onRequest { socket, head, body ->
+                val (method, path) = head.split(" ")
+                val shown = owned.copy(founderAccountHex = owner, adminAccounts = listOf(owner))
+                when {
+                    path == "/v1/spaces" -> socket.reply("200 OK", "[${Json.encodeToString(shown)}]".toByteArray())
+                    method == "GET" && "/replicate" in path -> socket.reply("200 OK", normalCopy.toByteArray())
+                    method == "POST" && "/replicate" in path -> {
+                        val payload = parsed(body)
+                        if ("origin" in payload && payload.getValue("channel_events").jsonObject.isEmpty()) {
+                            proofs += path to payload
+                            owner = "me"
+                        } else {
+                            copies += path
+                        }
+                        socket.reply("200 OK", Json.encodeToString(owned.copy(founderAccountHex = owner, adminAccounts = listOf(owner))).toByteArray())
+                    }
+                    else -> socket.reply("404 Not Found")
+                }
+            }.also { servers += it }.url
+        }
+
+        val backup = localServer().onRequest { socket, head, _ ->
+            if (head.startsWith("GET") && "/replicate" in head) socket.reply("200 OK", proofCopy.toByteArray())
+            else if (head.startsWith("POST") && "/replicate" in head) socket.reply("200 OK", Json.encodeToString(owned).toByteArray())
+            else socket.reply("200 OK", "[${Json.encodeToString(owned)}]".toByteArray())
+        }.also { servers += it }
+
+        fun clientFor(me: String, mainUrl: String) = HttpSpaceClient(
+            me = me,
+            proofSigner = { _, _, _, _ -> "proof" },
+            tokensByHub = ConcurrentHashMap(listOf(mainUrl, backup.url).associate { "$it|$me" to ("token" to Long.MAX_VALUE) }),
+        )
+
+        // First server names the old owner until it gets the signed handover once.
+        val staleMain = MainHub(initialOwner = "alice")
+        val asNewOwner = BetaSpace(owned.copy(activeHubs = listOf(staleMain.url, backup.url)), activeHubUrl = backup.url, me = "me")
+        assertEquals(1, clientFor("me", staleMain.url).copyBetween(asNewOwner, staleMain.url) {})
+        assertEquals(1, staleMain.proofs.size)
+        val (proofPath, proofBody) = staleMain.proofs.single()
+        assertTrue("no_new_rights=true" in proofPath)
+        assertEquals(Long.MAX_VALUE, proofBody.getValue("since_ms").jsonPrimitive.long)
+        assertEquals(0, proofBody.getValue("channel_events").jsonObject.size)
+        assertEquals(0, proofBody.getValue("changes").jsonObject.size)
+        assertTrue("origin" in proofBody)
+        assertTrue(staleMain.copies.isNotEmpty())
+
+        // First server already knows the owner: no proof is sent.
+        val currentMain = MainHub(initialOwner = "me")
+        val already = BetaSpace(owned.copy(activeHubs = listOf(currentMain.url, backup.url)), activeHubUrl = currentMain.url, me = "me")
+        assertEquals(1, clientFor("me", currentMain.url).copyBetween(already, currentMain.url) {})
+        assertTrue(currentMain.proofs.isEmpty())
+
+        // Space isn't this account's: no proof is sent.
+        val otherMain = MainHub(initialOwner = "alice")
+        val asMember = BetaSpace(staleManifest.copy(activeHubs = listOf(otherMain.url, backup.url)), activeHubUrl = backup.url, me = "bob")
+        clientFor("bob", otherMain.url).copyBetween(asMember, otherMain.url) {}
+        assertTrue(otherMain.proofs.isEmpty())
+    }
 }

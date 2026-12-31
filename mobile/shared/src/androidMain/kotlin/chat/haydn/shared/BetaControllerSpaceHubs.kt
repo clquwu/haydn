@@ -181,6 +181,7 @@ internal fun AndroidHaydnBetaController.keepSpaceHubsInStep() {
 internal fun BetaSpace.isLeftAlone(nowMs: Long, wait: SpaceNewsWait): Boolean = alertsNow == SpaceAlerts.NONE && isQuietFromSetup || hubs.any { wait.leftMs(it, nowMs) > 0L }
 
 private suspend fun AndroidHaydnBetaController.keepInStep(spaceId: String, listings: SpaceListings) {
+    quietly { finishHandover(spaceId, listings) }
     val space = serializedTx { bundle.appState.spaces.firstOrNull { it.id == spaceId } } ?: return
     val first = space.hubs.first()
     val away = space.activeHubUrl.isNotBlank() && space.activeHubUrl != first
@@ -376,8 +377,13 @@ internal suspend fun HttpSpaceClient.copyBetween(
     val empty = mutableSetOf<String>()
     val damaged = mutableSetOf<String>()
     // Read from the main hub itself: this phone may have taken its copy from another one meanwhile.
-    val trusted = runCatching { client.listSpaces(listOf(main)).second.firstOrNull { it.spaceId == space.id } }
-        .onFailure { if (it is CancellationException) throw it }.getOrNull() ?: space.manifest
+    suspend fun listed() = runCatching { client.listSpaces(listOf(main)).second.firstOrNull { it.spaceId == space.id } }
+        .onFailure { if (it is CancellationException) throw it }.getOrNull()
+    var onMain = listed()
+    // It was away when this account became the owner. Only the signed handover can tell it.
+    if (byOwner && onMain != null && onMain.founderAccountHex != me &&
+        others.any { hub -> quietly { client.bringNewOwner(hub, main, space.id) } == true }) onMain = listed()
+    val trusted = onMain ?: space.manifest
     val answered = others.filter { hub ->
         try {
             // First collect what the others took while the main hub was away. Another hub may bring messages,
