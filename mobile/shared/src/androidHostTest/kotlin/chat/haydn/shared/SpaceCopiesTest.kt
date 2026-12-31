@@ -502,7 +502,7 @@ class SpaceCopiesTest {
         assertEquals(0, proofBody.getValue("channel_events").jsonObject.size)
         assertEquals(0, proofBody.getValue("changes").jsonObject.size)
         assertTrue("origin" in proofBody)
-        assertTrue(staleMain.copies.isNotEmpty())
+        assertTrue(staleMain.copies.any { "messages_only=false" in it })
 
         // First server already knows the owner: no proof is sent.
         val currentMain = MainHub(initialOwner = "me")

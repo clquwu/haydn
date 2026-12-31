@@ -34,9 +34,11 @@ class SpaceHandoverTest {
     @Test
     fun tellsOldHubWithLowerRevision() = runBlocking {
         val told = AtomicInteger()
-        localServer().onRequest { socket, head, _ ->
+        var sentBody = ""
+        localServer().onRequest { socket, head, body ->
             if (head.startsWith("POST") && "/transfer-owner" in head) {
                 told.incrementAndGet()
+                sentBody = body
                 socket.reply("200 OK", Json.encodeToString(space.manifest).toByteArray())
             } else {
                 socket.reply("404 Not Found")
@@ -44,6 +46,7 @@ class SpaceHandoverTest {
         }.use { hub ->
             assertTrue(client(hub.url).tellOfHandover(hub.url, listed(me, 2), space, bob))
             assertEquals(1, told.get())
+            assertTrue(bob in sentBody)
         }
     }
 

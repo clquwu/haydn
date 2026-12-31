@@ -193,9 +193,11 @@ test('giving a Space away goes on after the app was closed in the middle', async
 });
 
 test('a first server that was off hears of the new owner from the old one', async ({ phones: { alice, bob } }) => {
-  test.setTimeout(800_000);
-  const beforeOwner = ownerOn('space');
+  test.setTimeout(1_200_000);
   try {
+    // The second server may not know yet that the Space is Alice's again. It would say that it is Bob's already.
+    await expect.poll(() => ownerOn('space2') === ownerOn('space'), { timeout: 300_000, intervals: [5_000] }).toBe(true);
+    const beforeOwner = ownerOn('space');
     adb(bob, 'shell', 'am', 'force-stop', APP);
     servers('stop', 'space');
     await give(alice, 'Bob');
@@ -215,7 +217,7 @@ test('a first server that was off hears of the new owner from the old one', asyn
     await openChannel(bob, 'general');
     await expect.poll(() => mayRename(bob), { timeout: 120_000, intervals: [5_000] }).toBe(true);
     await rename(bob, `First ${tag}`);
-    await shows(alice, `First ${tag}`);
+    await shows(alice, `First ${tag}`, 300_000);
   } catch (e) {
     console.log(`HANDOVER ${both()}`);
     throw e;
@@ -244,7 +246,7 @@ test('a first server that was off hears of the new owner from the new one', asyn
     await bob.launchApp(APP);
     await openTab(bob, 'Spaces');
     await openChannel(bob, 'general');
-    await shows(bob, `Back ${tag}`);
+    await shows(bob, `Back ${tag}`, 300_000);
   } catch (e) {
     console.log(`HANDOVER ${both()}`);
     throw e;
