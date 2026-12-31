@@ -929,19 +929,33 @@ class HttpSpaceClient(
 
     /** How many handovers the Space had, from the first hub where this account owns it. Null if it owns it on none that answers. */
     internal suspend fun handoverStep(hubs: List<String>, spaceId: String): Int? {
-        var failed: IOException? = null
+        var failed: Exception? = null
         var answered = false
         for (hub in hubs) {
             try {
-                val head = withHubFailover(listOf(hub)) { exportReplicationSnapshot(it, spaceId, Long.MAX_VALUE, "").head }.second
+                val head = withHubFailover(listOf(hub)) {
+                    try {
+                        exportReplicationSnapshot(it, spaceId, Long.MAX_VALUE, "").head
+                    } catch (e: SpaceHttpStatusException) {
+                        // A single server restored from a backup answers since_ms>0 with 404 until it gets a full copy.
+                        if (e.statusCode != 404) throw e
+                        exportReplicationSnapshot(it, spaceId, 0L, "").head
+                    }
+                }.second
                 if (head.manifest.founderAccountHex == me) return head.origin?.changes?.size ?: 0
                 answered = true
             } catch (e: IOException) {
                 if ((e as? SpaceHttpStatusException)?.statusCode == 403) answered = true else failed = e
+            } catch (e: kotlinx.serialization.SerializationException) {
+                failed = e
             }
         }
         if (answered) return null
-        throw failed ?: IOException("No reachable Space hub configured")
+        when (val err = failed) {
+            null -> throw IOException("No reachable Space hub configured")
+            is IOException -> throw err
+            else -> throw IOException("Unreadable Space export", err)
+        }
     }
 
     suspend fun transferOwner(

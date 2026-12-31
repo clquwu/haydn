@@ -106,7 +106,7 @@ class SpaceHandoverTest {
     }
 
     @Test
-    fun handoverStepChecksFirstOwningHubAndHandlesOutages() = runBlocking {
+    fun handoverStepChecksFirstOwningHubAndHandlesOutages() = runBlocking<Unit> {
         fun exportBody(owner: String, changes: Int? = null): ByteArray {
             val manifest = Json.encodeToString(space.manifest.copy(founderAccountHex = owner))
             val origin = changes?.let { count ->
@@ -125,17 +125,25 @@ class SpaceHandoverTest {
         val down = localServer().onRequest { socket, _, _ -> socket.reply("503 Service Unavailable") }
         val otherOwner = localServer().onRequest { socket, _, _ -> socket.reply("200 OK", exportBody(bob, changes = 5)) }
         val forbidden = localServer().onRequest { socket, _, _ -> socket.reply("403 Forbidden") }
+        val unreadable = localServer().onRequest { socket, _, _ -> socket.reply("200 OK", "{not json".toByteArray()) }
+        val restored = localServer().onRequest { socket, head, _ ->
+            if ("since_ms=0" in head) socket.reply("200 OK", exportBody(me, changes = 3))
+            else socket.reply("404 Not Found")
+        }
         val ownsAt2 = localServer().onRequest { socket, _, _ -> socket.reply("200 OK", exportBody(me, changes = 2)) }
         val ownsNoOrigin = localServer().onRequest { socket, _, _ -> socket.reply("200 OK", exportBody(me)) }
-        down.use { otherOwner.use { forbidden.use { ownsAt2.use { ownsNoOrigin.use {
-            val client = clientFor(down.url, otherOwner.url, forbidden.url, ownsAt2.url, ownsNoOrigin.url)
+        down.use { otherOwner.use { forbidden.use { unreadable.use { restored.use { ownsAt2.use { ownsNoOrigin.use {
+            val client = clientFor(down.url, otherOwner.url, forbidden.url, unreadable.url, restored.url, ownsAt2.url, ownsNoOrigin.url)
             assertEquals(2, client.handoverStep(listOf(down.url, ownsAt2.url), "s"))
+            assertEquals(2, client.handoverStep(listOf(unreadable.url, ownsAt2.url), "s"))
+            assertEquals(3, client.handoverStep(listOf(restored.url), "s"))
             assertEquals(2, client.handoverStep(listOf(otherOwner.url, ownsAt2.url), "s"))
             assertEquals(0, client.handoverStep(listOf(ownsNoOrigin.url), "s"))
             assertNull(client.handoverStep(listOf(otherOwner.url, forbidden.url), "s"))
             assertNull(client.handoverStep(listOf(otherOwner.url, down.url), "s"))
             assertFailsWith<IOException> { client.handoverStep(listOf(down.url), "s") }
-        } } } } }
+            assertFailsWith<IOException> { client.handoverStep(listOf(unreadable.url), "s") }
+        } } } } } } }
     }
 
     @Test
