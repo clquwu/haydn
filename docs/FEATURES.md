@@ -6,7 +6,7 @@
 
 **Account**
 - Only a display name. A username is optional, and people can also be found on other servers as `@name@server`
-- 24 recovery words, or a backup file with a password or a passkey
+- 24 recovery words, or a backup file with a password
 - Profile picture, encrypted to contacts
 - Screen lock with fingerprint, PIN, pattern or password
 - Delete the account on all servers from inside the app
