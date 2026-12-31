@@ -50,7 +50,7 @@ Outputs `libcoppice_mobile.so` + `libcoppice_mobile_jni.so` (16 KiB ELF aligned,
 ```powershell
 $env:JAVA_HOME = "C:\Program Files\Android\Android Studio1\jbr"
 cd mobile
-.\gradlew.bat :shared:jvmTest :designSystem:testDebugUnitTest :androidApp:assembleDebug
+.\gradlew.bat :shared:testAndroidHostTest :designSystem:testDebugUnitTest :androidApp:assembleDebug
 ```
 
 Install on connected Android phones (API 28+, still inside `mobile`):

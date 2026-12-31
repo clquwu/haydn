@@ -1,5 +1,7 @@
 # Reporting a security problem
 
+**Haydn is a beta. No outside expert has checked its encryption yet.**
+
 **Please don't open an issue for it.** Issues are public, and others could use the problem before there is a fix.
 
 Send it with GitHub's private form instead: [Report a vulnerability](https://github.com/clquwu/haydn/security/advisories/new). Only the people who run this repository can read it. It is also the place for problems of Haydn's servers.

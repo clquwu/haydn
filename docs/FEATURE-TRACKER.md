@@ -52,7 +52,7 @@ A living checklist of what is built, verified, and live in Haydn today, and what
 - [x] **17 rounds of parallel security audits:** Zero Critical/High findings remaining across Haydn + upstream `coppice-client` fixes.
 - [x] **Automated test & benchmark coverage (168 tests passing):**
   - 49 Rust workspace tests (including metadata reduction, TEE attestation, cap-mailboxes, 2-hop OHTTP + SSRF rejection, pairing channel, backup slots/chunks, and real-app mirrored benchmarks).
-  - 119 Android/KMP tests (76 `:shared:jvmTest`, 21 `:designSystem` [14 Paparazzi + 3 WCAG contrast + 4 UI state], 22 `:androidApp` unit tests including `AuthRequirementPolicy`, 30s lock timeout, signature rejection, and automated zero-em-dash copy scan).
+  - 119 Android/KMP tests (76 `:shared:testAndroidHostTest`, 21 `:designSystem` [14 Paparazzi + 3 WCAG contrast + 4 UI state], 22 `:androidApp` unit tests including `AuthRequirementPolicy`, 30s lock timeout, signature rejection, and automated zero-em-dash copy scan).
 
 ### 6. Haydn Spaces (Discord-Style Communities — Zero-SPOF Multi-Hub, Audio-Only VC & Coppice Private Vaults)
 - [x] **Phase 1 — Falcon-512 Auth, Live WebSockets & Invite Deep Links:** Post-quantum Falcon-512 `AccountStatement` + origin-bound `RequestProof` authentication (`/v1/session`, anti-replay nonces, persisted statement anti-rollback), mandatory Falcon-signed `PublicSigned` messages (`signature_verified`), zero-dependency RFC 6455 foreground WebSocket streaming (`/v1/streams`), `haydn://space/...` QR + deep links, and admin invite code rotation.
@@ -76,7 +76,7 @@ Everywhere:
 - [x] Forward a message, and share into Haydn from other apps
 - [x] Profile pictures: made small on the phone and sent encrypted in each chat. In Spaces only if somebody wants that, because the hub sees them
 - [x] Files and voice notes straight from phone to phone in chats between two people, while both phones are there. Otherwise, or while somebody hides their IP address, over the servers
-- [ ] Files straight from Sia to the phone, with a "Hide from Sia nodes" switch, off from the start, that fetches them through our server. Built on 28 December 2026 and tested with a local stand-in. The live servers don't give phones the tickets for it until that is approved
+- **Not wanted:** files straight from Sia to the phone. It was built and removed again on 28 December 2026, because nobody could limit what a modified app reads there. Our servers keep files on Sia and hand them out.
 - [x] Bold, italic and code in messages
 
 Spaces:

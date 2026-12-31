@@ -16,6 +16,7 @@ Already covered on two phones: setup, invites, text, reply, reaction, offline se
 - [x] Verify a contact
 - [x] The "Device changed" screen through to a replacement chat
 - [x] Archive a chat, and start a new one with the same person
+- [ ] **Delete chat**: gone after a start, in the search and on the servers, also when the other person writes and after a restore with the 24 words, and the two can start again. The same for a group, also without a connection (U)
 - [x] Hide a message on this phone
 - [x] Edit a message, and delete it for everybody: in a chat and in a group, also for a phone that was offline, and before it was sent
 - [ ] The same for a message that is no longer loaded, and after a restore (U)
@@ -47,12 +48,20 @@ Already covered on two phones: setup, invites, text, reply, reaction, offline se
 - [x] Several GIFs of 4000 × 4000 pixels in one chat: they stand still, and the app stays open (N)
 - [x] Changing the phone's time zone while a chat is open: its times follow within a minute
 - [x] A photo over 7 MB
+- [x] A photo with 5,000 pixels arrives with 4,096, one with 3,800 keeps them
+- [x] A tap on a photo shows it full screen, in a chat and in a channel: a double tap makes it larger and small again, it can be moved, the close button and the back button leave it. One that its server lost says so
+- [ ] Making a photo larger with two fingers, and the large photo with TalkBack (U for the numbers behind it)
+- [x] Videos: made smaller, trimmed, with a picture, played in the chat, over 50 MB, and one that this phone can't open is refused with the reason (30 December 2026)
+- [ ] Sending a video in HEVC, and a video in HDR. Emulators can't write HEVC and can't open these HDR videos, so this needs a real phone (N)
+- [ ] A video whose picture takes long to make: it can be sent without the picture (U)
+- [ ] Short notes at the bottom of the screen with larger letters: Android shows two lines of them at most (N; with normal letters they fit by calculation)
 - [x] A file whose server copy expired
 - [x] iPhone photos (HEIC)
 - [x] Files close to 7 MB
 - [x] Slow networks, and networks that drop again and again
 - [x] A connection of only 64 and 32 kbit/s for both phones together: a message arrives after about 10 and 17 seconds. The emulator’s own slow network can’t be used for this: with several requests at once, it stops for many seconds
 - [x] Opening the app while the servers take connections but don’t answer: the account stays open (N)
+- [x] Servers that don’t answer about new accounts, vouchers, usernames, invites or backups, or refuse them: a new message shows within a few seconds of opening the app (30 December 2026)
 - [x] Changing between Wi-Fi and mobile data
 - [x] A disappearing timer reaching a phone that was offline past the deadline
 - [x] Disappearing messages: text, a photo, a reply and a reaction, also in a group, are gone from both phones and stay gone
@@ -90,7 +99,7 @@ Already covered on two phones: setup, invites, text, reply, reaction, offline se
 - [x] The microphone and the camera of a real phone: a voice note, an audio call and a video call with an emulator
 - [ ] How a call sounds to people, and Bluetooth and wired headsets (N)
 
-## App: groups of 3 to 8
+## App: groups
 - [x] Three members who never met: everyone can read and write
 - [x] Three members reacting and sharing files, and a member who was away while the others went on
 - [x] The owner's phone is lost: the group becomes read only, and says why
@@ -128,6 +137,10 @@ Already covered on two phones: setup, invites, text, reply, reaction, offline se
 - [x] The security code in a chat's info is the same on both phones, and **The codes are the same** marks the person as checked
 - [x] A Space handed over while **Delete account** is open: the phone asks again and deletes nothing before that (U)
 
+- [x] Crash reports: an error in the app, in the background, no memory left, a crash in a library, a freeze, a crash at every start, no connection, a server without them, five a day, saying no, always, never, the shrunk app, dark mode and the largest text (28 December, Android 16; `9-crash-reports`)
+- [ ] The same on Android 9, 10 and 11, where the system says less about why an app closed (U)
+- [ ] The same with the real servers
+
 ## App: network settings
 - [x] Nothing goes around a proxy that is down
 - [x] A SOCKS5 proxy that works: messages and files go through it, and nothing around it (a local one, not Tor)
@@ -147,6 +160,10 @@ Already covered on two phones: setup, invites, text, reply, reaction, offline se
 - [ ] Server attestation check in the app (S)
 
 ## Spaces
+- [ ] Every Space knows a person under another account and, if they want, another name. Creating a Space is cut off, and it is there once (U)
+- [ ] A ban that also ends all invites, on both servers, and somebody who comes back with a new account (S)
+- [ ] After a restore, Spaces open over some hours or at once with “Open all now”, also with one server off. The Haydn Space is joined hours after the setup, or with “Join now” (U)
+- [ ] After a start or a new network, Haydn asks the servers of Spaces 1 to 15 minutes later, and at once when Spaces are opened (U)
 - [x] Edit, delete, pin, reply and react
 - [x] Create, rename and delete channels, and slow mode
 - [x] New public and voice channels, also a voice channel that is deleted while people are in it, and a post that slow mode refused
@@ -162,7 +179,7 @@ Already covered on two phones: setup, invites, text, reply, reaction, offline se
 - [x] A private vault with three or more people (N)
 - [x] The app closed while a private vault is being made: there is one group, and the channel uses it (N)
 - [x] A voice channel that somebody joins after more than ten minutes, through the relay only (U)
-- [x] Removing a hub while the Space's main hub has a damaged channel: the removed hub keeps its copy until the main one has everything. The owner can also move the Space away
+- [x] Removing a hub while the Space's main hub has a damaged channel: the removed hub keeps its copy until the main one has everything. The owner can also move the Space to another hub
 - [x] Two hubs of a Space failing in a row: what you wrote on the second and third is there once the first is back (U)
 - [x] Sending a message while a full sync waits for a slow server: it goes out at once (N)
 - [x] A restored Space whose server is gone: "Try again" and "Remove from this phone" under **Add** (U)
@@ -199,9 +216,16 @@ Not in the first version, so none of this holds up the launch.
 - [x] A post sent while the phone goes back to the main hub arrives there once (U for each step)
 - [x] A post written without a network is sent once, also after Haydn was closed
 - [x] A profile picture: a contact sees it, after a restart too, until it is removed. In a Space only after turning it on there
-- [ ] A profile picture in a group with somebody who is no contact, and in calls
+- [x] In a group, only contacts see a new profile picture, and everybody sees a new name
+- [ ] A profile picture in calls with somebody who is no contact
 - [x] Another name and an icon for a Space, channels in another order and under categories
 - [ ] The same on a backup hub (S)
+- [x] How long files stay in a channel: longer at once, shorter only after 24 hours, with undo. Only admins make it shorter, and the log says who did
+- [x] A full Space: the busiest channel gives its oldest files first, a quiet one keeps its own, and GIFs don't push out photos
+- [x] New members who have to wait before they send photos: words go at once, the photo after the setting is off
+- [x] Too many files in one day: whoever sent them is refused until tomorrow, words still go, the admins get a notification, and the log says where and from whom. For this the messages were made two days older on the test hub
+- [x] A ban that takes that person's files with it, but not the pinned ones
+- [ ] The shorter time starting for real after 24 hours, seen on a phone (S)
 - [x] A channel for one role: hidden without it, open with it, gone when it is taken away, and open for everybody again
 - [x] A timeout: reading works, posting says for how long, and ending it. A reported message that a moderator deletes, and the log
 - [x] An invite that ends: made and taken back. Joining with one, and with one that is used up (S)
@@ -230,7 +254,6 @@ On three private nodes on one Mac, with the real node software.
 - [x] A new chat is set up over nodes, goes on over the servers when one turns it off, and is set up by the servers if every node stops answering in the middle
 - [x] A chat that began with a username is set up over nodes
 - [x] Somebody loses a phone and restores the account while a contact's servers are all down: the contact hears it from the nodes, and sending pauses
-- [ ] A chat with a phone that has an older version of the app (U for what it is told)
 - [ ] A phone that was away for more than 7 days (U, with a moved clock)
 - [ ] Battery and data of a phone that uses it all day
 - [x] Around midnight, when each chat gets another inbox, and after days asleep (U). At most 120 messages an hour to a node, the rest over the servers (U)
@@ -246,8 +269,6 @@ On three private nodes on one Mac, with the real node software.
 - [ ] `Dockerfile.tee`, `setup.sh`, `update.sh` and `move.sh` on a real Linux server (their steps are tested with stand-ins for Docker and SSH)
 - [x] Files on the real Sia network, put there by the servers (27 December 2026)
 - [ ] Backups on the real Sia network, and `setup.sh sia` with the real s3d (S, with stand-ins)
-- [x] Phones that fetch files from Sia nodes themselves, nodes that don't answer, and **Hide from Sia nodes** with its question, with a local stand-in for Sia
-- [ ] The same with the real Sia network. It needs the owner's approval first
 - [x] Backups that go to several other servers, each of which is enough to restore from (S)
 - [ ] The same on real servers. It needs a third one
 - [x] Upgrading a relay that already has data: from database format 2 to 7, with every row still there

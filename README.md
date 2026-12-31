@@ -1,5 +1,7 @@
 # Haydn
 
+**Haydn is a beta. No outside expert has checked its encryption yet.**
+
 Open-source (AGPL-3.0) private messenger. Its messages have post-quantum encryption from **`QuilibriumNetwork/coppice-client`**, in [our own version](core/COPPICE-PIN.md) with fixes that are public pull requests there; [calls and username requests don't yet](docs/PRIVACY.md#computers-of-the-future). The goal is to rely on the Quilibrium network as much as possible, and to use Haydn servers only for what it can't do. [That part](docs/START-HERE.md#messages-over-quilibrium) works in test builds on private nodes, and isn't released: today, messages go through Haydn servers, which anybody can run.
 
 > **Start here for a new session:** read [docs/START-HERE.md](docs/START-HERE.md) and [docs/HAYDN-UNIFIED-PLAN.md](docs/HAYDN-UNIFIED-PLAN.md).
