@@ -54,6 +54,15 @@ internal suspend fun runSteps(
     return true
 }
 
+/** A round that breaks off has failed, for example because the phone was locked while it saved. The next one goes on from the disk. */
+internal suspend fun <T> orFailure(round: suspend () -> Result<T>): Result<T> = try {
+    round()
+} catch (e: CancellationException) {
+    throw e
+} catch (e: Exception) {
+    Result.failure(e)
+}
+
 /** Runs [rest]. If that is slow, [look] runs beside it, again and again until it is over. */
 internal suspend fun <T> withLooksBeside(look: suspend () -> Unit, rest: suspend () -> T): T = coroutineScope {
     val isOver = CompletableDeferred<Unit>()

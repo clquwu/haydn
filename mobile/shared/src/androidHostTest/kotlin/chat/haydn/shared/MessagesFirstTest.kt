@@ -2,8 +2,11 @@ package chat.haydn.shared
 
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -150,5 +153,13 @@ class MessagesFirstTest {
         val parts = works.compute(account, 5)!!.chunked(8)
         assertEquals(4, parts.size)
         parts.forEachIndexed { place, number -> assertTrue(isGood(account, place, number), "part $place") }
+    }
+
+    @Test
+    fun aRoundThatBreaksOffHasFailedAndNothingElseEnds() = runTest {
+        val cutOff = IllegalStateException("reopen via load() required")
+        assertSame(cutOff, orFailure<Unit> { throw cutOff }.exceptionOrNull())
+        assertEquals(7, orFailure { Result.success(7) }.getOrThrow())
+        assertFailsWith<CancellationException> { orFailure<Unit> { throw CancellationException("closed") } }
     }
 }

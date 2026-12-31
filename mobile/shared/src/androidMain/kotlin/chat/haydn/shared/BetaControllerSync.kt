@@ -31,26 +31,33 @@ private class SyncRound(
  * Keep the steps separate functions as well: Android mishandles errors in a function of more than 65,536
  * instructions, and never compiles one half that size.
  */
-internal suspend fun AndroidHaydnBetaController.syncNowInternal(): Result<Unit> = syncMutex.withLock {
-    if (state.value.accountDeletion != null) return@withLock Result.success(Unit)
-    ownClock.touch()
-    val startedAtMs = android.os.SystemClock.elapsedRealtime()
-    checkIfOtherHungUp()
-    // First, because nothing is asked or read before. If it fails, [beginSync] says why.
-    if (stateStore.needsReload) serializedTx { if (stateStore.needsReload) runCatching { reloadState() } }
-    val forCall = serializedTx { onlyReadsCall() }
-    if (forCall) return@withLock syncTheRest(null, emptyMap(), startedAtMs, forCall = true)
-    val (news, mail) = coroutineScope {
-        val mail = async { runCatching { readLinkedBrowsers() }.getOrDefault(emptyMap()) }
-        // A server that is silent doesn't hold up the chats on the others.
-        askWhatChanged(soFar = { readFirst(it) }) to mail.await()
+internal suspend fun AndroidHaydnBetaController.syncNowInternal(): Result<Unit> = orFailure {
+    syncMutex.withLock {
+        if (state.value.accountDeletion != null) return@withLock Result.success(Unit)
+        ownClock.touch()
+        val startedAtMs = android.os.SystemClock.elapsedRealtime()
+        checkIfOtherHungUp()
+        // First, because nothing is asked or read before. If it fails, [beginSync] says why.
+        reloadIfCutOff()
+        val forCall = serializedTx { onlyReadsCall() }
+        if (forCall) return@withLock syncTheRest(null, emptyMap(), startedAtMs, forCall = true)
+        val (news, mail) = coroutineScope {
+            val mail = async { runCatching { readLinkedBrowsers() }.getOrDefault(emptyMap()) }
+            // A server that is silent doesn't hold up the chats on the others.
+            askWhatChanged(soFar = { readFirst(it) }) to mail.await()
+        }
+        if (news == null) return@withLock syncTheRest(null, mail, startedAtMs, forCall = false)
+        news.own.forEach { (server, mark) -> noteOwnMark(server, mark) }
+        readFirst(news)
+        val known = news.chats.toMutableMap()
+        withLooksBeside(look = { readBeside(known) }) { syncTheRest(news, mail, startedAtMs, forCall = false) }
     }
-    if (news == null) return@withLock syncTheRest(null, mail, startedAtMs, forCall = false)
-    news.own.forEach { (server, mark) -> noteOwnMark(server, mark) }
-    readFirst(news)
-    val known = news.chats.toMutableMap()
-    withLooksBeside(look = { readBeside(known) }) { syncTheRest(news, mail, startedAtMs, forCall = false) }
-}
+}.onFailure { if (testBuild) android.util.Log.w("HaydnSync", "round failed", it) }
+
+/** A save was cut off, for example by locking the phone. Only the disk knows whether it went through. */
+private suspend fun AndroidHaydnBetaController.reloadIfCutOff(): Result<Unit> =
+    if (!stateStore.needsReload) Result.success(Unit)
+    else serializedTx { runCatching { if (stateStore.needsReload) reloadState() } }
 
 /** New messages, before anything else that a round does. What doesn't work here, the rest of the round tries again and reports. */
 private suspend fun AndroidHaydnBetaController.readFirst(news: News) {
@@ -124,6 +131,8 @@ private suspend fun AndroidHaydnBetaController.readChat(groupId: String, sync: S
 
 /** Everything that isn't a new message, and the chats where something else is to be done. */
 private suspend fun AndroidHaydnBetaController.syncTheRest(news: News?, mail: Map<String, BrowserMail>, startedAtMs: Long, forCall: Boolean): Result<Unit> {
+    // What was read first, or leaving the app, can have been cut off since the round began. Nothing can be saved before this.
+    reloadIfCutOff().onFailure { return Result.failure(it) }
     // Servers that answer are quicker than the nodes. Asking servers that are silent takes long, so then the nodes come first.
     if (news != null) readGroups(news)
     syncQuilibrium(news)
