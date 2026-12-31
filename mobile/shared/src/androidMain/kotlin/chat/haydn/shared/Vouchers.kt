@@ -11,6 +11,10 @@ import kotlinx.serialization.Serializable
  * without seeing them, and can't tell later to whom it gave them. Its half is services/haydn-relay/src/vouchers.rs.
  */
 
+/** What a server sent may be anything. */
+internal inline fun <T> readVouchers(read: () -> T): T =
+    try { read() } catch (e: IllegalArgumentException) { throw IOException("Not an answer about vouchers", e) }
+
 /** `core/haydn-quil-delivery/src/blind.rs`: RFC 9497 with ristretto255. */
 internal object VoucherNative {
     init {
@@ -252,8 +256,11 @@ private suspend fun AndroidHaydnBetaController.askForVouchers(kind: VoucherKind,
         if (fewer > 0) return askForVouchers(kind, server, fewer)
         throw IOException("No vouchers (HTTP ${answer.code})")
     }
+    val (key, signed, proof) = readVouchers {
+        Triple(offer.key.hexToBytes(), given.signed.joinToString("").hexToBytes(), given.proof.hexToBytes())
+    }
     val paid = try {
-        VoucherNative.open(offer.key.hexToBytes(), hidden, given.signed.joinToString("").hexToBytes(), given.proof.hexToBytes())
+        VoucherNative.open(key, hidden, signed, proof)
     } catch (e: IOException) {
         // Signed with another key than the one that was shown. Either server may have lied, so this phone looks again later.
         savePurse(kind, server, VoucherPurse(vouchers = purse.vouchers, keys = purse.keys - offer.week, noneUntilMs = now + DAY_MS / 4, why = NoRoom.OTHER_KEY))

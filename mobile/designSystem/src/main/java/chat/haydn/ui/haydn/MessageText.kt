@@ -1,5 +1,7 @@
 package chat.haydn.ui.haydn
 
+import android.content.Intent
+import android.net.Uri
 import android.widget.Toast
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
@@ -181,7 +183,13 @@ private fun rememberLinkOpener(): (String) -> Unit {
     val context = LocalContext.current
     return remember(browser, context) {
         { address ->
-            if (runCatching { browser.openUri(address) }.isFailure) {
+            val opened = runCatching {
+                // Another app could claim these too, and would get the invite.
+                if (address.startsWith("haydn://", ignoreCase = true)) {
+                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(address)).setPackage(context.packageName))
+                } else browser.openUri(address)
+            }
+            if (opened.isFailure) {
                 Toast.makeText(context, "No app on this phone can open this link.", Toast.LENGTH_SHORT).show()
             }
         }

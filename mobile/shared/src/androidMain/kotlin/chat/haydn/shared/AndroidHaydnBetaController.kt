@@ -647,11 +647,16 @@ class AndroidHaydnBetaController(
         } catch (e: IllegalArgumentException) {
             throw MalformedMailboxFrameException("Malformed Base64 in enrollment mailbox frame", e)
         }
-        return try {
+        val frame = try {
             JSONObject(String(raw, Charsets.UTF_8))
         } catch (e: org.json.JSONException) {
             throw MalformedMailboxFrameException("Malformed JSON in enrollment mailbox frame", e)
+        } catch (e: StackOverflowError) {
+            // Android's parser calls itself for each level.
+            throw MalformedMailboxFrameException("Too deep JSON in enrollment mailbox frame", e)
         }
+        if (isDeeperThan(MOST_LEVELS, frame, ::insideOf)) throw MalformedMailboxFrameException("Too deep JSON in enrollment mailbox frame")
+        return frame
     }
 
     override fun setForegroundThread(conversationId: String?) {
@@ -4160,6 +4165,21 @@ class AndroidHaydnBetaController(
 
 /** A few chats at once, because opening one for every signature would take long. They make room for anything else, see [SdkRoom]. */
 private const val MOST_OPEN_ACCOUNTS = 3
+
+private const val MOST_LEVELS = 32
+
+/** Goes through it level by level, because calling itself could fill the stack too. */
+internal fun isDeeperThan(most: Int, root: Any, inside: (Any) -> List<Any>): Boolean {
+    var level = listOf(root)
+    repeat(most) { level = level.flatMap(inside); if (level.isEmpty()) return false }
+    return true
+}
+
+private fun insideOf(json: Any): List<Any> = when (json) {
+    is JSONObject -> json.keys().asSequence().map(json::get).toList()
+    is JSONArray -> (0 until json.length()).map(json::get)
+    else -> emptyList()
+}.filter { it is JSONObject || it is JSONArray }
 
 private val clockTime = LocalFormat("HH:mm")
 

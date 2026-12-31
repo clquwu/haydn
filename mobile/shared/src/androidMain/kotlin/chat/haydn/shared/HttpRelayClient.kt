@@ -2006,8 +2006,9 @@ class HttpRelayClient(
     }
 
     /** Null from a server without vouchers. */
-    private fun VoucherKind.offerIn(text: String): VoucherOffer =
+    private fun VoucherKind.offerIn(text: String): VoucherOffer = readVouchers {
         if (this == VoucherKind.FILES) json.decodeFromString<VoucherOffer>(text) else json.decodeFromString<PassingOffer>(text).asOffer()
+    }
 
     internal suspend fun voucherOffer(server: String, kind: VoucherKind = VoucherKind.FILES): VoucherOffer? = withContext(Dispatchers.IO) {
         val (code, body) = getRaw(server + kind.path, 1024)
@@ -2056,7 +2057,7 @@ class HttpRelayClient(
         val (code, reply) = sendRaw("POST", server + kind.path, body, "application/json", extraHeaders = proofHeaderFor(server, proof(body)))
         val text = reply.toString(Charsets.UTF_8)
         when (code) {
-            200 -> VoucherAnswer(code, json.decodeFromString<VouchersGiven>(text))
+            200 -> VoucherAnswer(code, readVouchers { json.decodeFromString<VouchersGiven>(text) })
             507 -> VoucherAnswer(code, null, NoRoomAnswer.from(text))
             else -> VoucherAnswer(code, null)
         }
