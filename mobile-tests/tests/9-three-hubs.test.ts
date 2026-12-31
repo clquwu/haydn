@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, test, type Phone } from './support/phones';
-import { addBackupHub, fill, joinSpace, openChannel, openTab, send, servers, tapAdd, text } from './support/haydn';
+import { addBackupHub, closeSpaceSheet, fill, joinSpace, openChannel, openTab, send, servers, tapAdd, text } from './support/haydn';
 
 // Needs the accounts from 1-*.test.ts. The third hub is this test's own.
 const hubs = [process.env.HAYDN_HUB_URL ?? 'http://10.0.2.2:8788', process.env.HAYDN_HUB2_URL ?? 'http://10.0.2.2:8789', 'http://10.0.2.2:8798'];
@@ -50,7 +50,9 @@ test('what is written on the second and third hub is there once the first is bac
   await alice.screen.getByLabel('Space info and members').first().tap();
   await tapBelow(alice, 'Hub settings');
   for (const hub of hubs.slice(1)) await addBackupHub(alice, hub);
-  await alice.screen.pressButton('BACK');
+  await closeSpaceSheet(alice);
+  // The number of hubs is above the list of channels.
+  await alice.screen.getByLabel('Show channels or swipe right').tap();
   await expect(text(alice, '3 hubs')).toBeVisible({ timeout: 30_000 });
   await joinSpace(bob, space, `haydn://space/${id}?code=${code}&hub=${encodeURIComponent(hubs[0])}&hub2=${encodeURIComponent(hubs[1])}&hub3=${encodeURIComponent(hubs[2])}`);
   for (const phone of [alice, bob]) await openChannel(phone, 'general');
