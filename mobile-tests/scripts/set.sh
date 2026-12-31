@@ -82,8 +82,8 @@ if [ $mode_quil = yes ]; then
 fi
 for test in "$@"; do
     # All of it first: when grep stops reading early, the list fails, and with pipefail the test would count as missing.
-    list="$(npx mobilewright test --list "$test" 2>/dev/null || true)"
-    grep -qE "Total: [1-9]" <<<"$list" || stop "no test is called $test"
+    list="$(npx mobilewright test --list "$test" 2>&1 || true)"
+    grep -qE "Total: [1-9]" <<<"$list" || { tail -15 <<<"$list" | tee -a "$results/$name.log"; stop "no test is called $test, or it can't be read, see above"; }
 done
 
 say "SET $name: $*"

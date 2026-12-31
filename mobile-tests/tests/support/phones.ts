@@ -36,13 +36,17 @@ function readAgain(phone: Phone) {
   };
 }
 
-/** The first phone can be another one, for example with an older Android, which Mobilewright names after its serial. */
-const FIRST = process.env.HAYDN_PHONE_A ? firstName(process.env.HAYDN_PHONE_A) : 'haydn_a';
-function firstName(avd: string) {
+const AVD = process.env.HAYDN_PHONE_A || 'haydn_a';
+/**
+ * The first phone can be another one, for example with an older Android, which Mobilewright names after its serial. Only asked
+ * when a test starts it: the tests are also listed while no phone is on.
+ */
+function firstPhone() {
+  if (!process.env.HAYDN_PHONE_A) return AVD;
   const name = execFileSync('adb', ['-s', 'emulator-5570', 'shell', 'getprop ro.boot.qemu.avd_name'], { encoding: 'utf8', timeout: 20_000 }).trim();
-  return name === avd ? avd : 'emulator-5570';
+  return name === AVD ? AVD : 'emulator-5570';
 }
-const serials: Record<string, string> = { [FIRST]: 'emulator-5570', haydn_b: 'emulator-5572', haydn_c: 'emulator-5574' };
+const serials: Record<string, string> = { [AVD]: 'emulator-5570', haydn_b: 'emulator-5572', haydn_c: 'emulator-5574' };
 export const serial = (phone: Phone) => serials[phone.id] ?? phone.id;
 
 function closeApp(phone: Phone) {
@@ -89,7 +93,7 @@ export function appLogOn(phone: Phone) {
 export const test = base.extend<{ failureShots: void }, { phones: { alice: Phone; bob: Phone } }>({
   phones: [async ({}, use) => {
     // Alice's connection starts the mobilecli server, so it has to close last.
-    const alice = await launch(FIRST);
+    const alice = await launch(firstPhone());
     try {
       const bob = await launch('haydn_b');
       try {
