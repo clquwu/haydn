@@ -15,10 +15,14 @@ class SpaceDeskTest {
     @Test fun `the log says who did what`() {
         assertEquals("Alice banned Bob", said("ban", "b"))
         assertEquals("Alice removed Somebody who left", said("kick", "c"))
+        assertEquals("Alice removed Carl", said("kick", "c", "Carl"))
         assertEquals("Alice put Bob in timeout for 1 week", said("timeout", "b", "604800"))
         assertEquals("Alice made an invite for 1 day", said("invite", detail = "24"))
         assertEquals("Alice created #desk", said("channel_new", detail = "desk", channel = "x"))
         assertEquals("Alice deleted a message of Bob in #a deleted channel", said("message_gone", "b", channel = "x"))
+        assertEquals("Alice banned Bob and deleted their files", said("ban", "b", "files"))
+        assertEquals("Alice set how long files stay in #a deleted channel: 7 days", said("files_kept", detail = "7", channel = "x"))
+        assertTrue("#a deleted channel, and there from Bob." in said("files_full", "b", channel = "x"))
         assertTrue("Update Haydn" in said("something new"))
     }
 

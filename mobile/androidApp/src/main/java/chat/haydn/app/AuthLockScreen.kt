@@ -39,6 +39,9 @@ internal class AuthSession : ViewModel() {
         private set
     var generation by mutableIntStateOf(0)
         private set
+    /** The last step of setting up an account asks once whether Haydn should be locked too. Not saved, so it never comes back. */
+    var offersLock by mutableStateOf(false)
+        private set
     private var stoppedAt: Long? = null
 
     fun requiresUnlock(state: HaydnAppState) =
@@ -49,6 +52,24 @@ internal class AuthSession : ViewModel() {
 
     fun unlock(account: String) {
         unlockedAccount = account
+    }
+
+    /** An account was just made or restored. */
+    fun setupDone(state: HaydnAppState, hasScreenLock: Boolean) {
+        offersLock = hasScreenLock && state.isOnboarded && !state.appLockEnabled
+    }
+
+    fun declineLock() {
+        offersLock = false
+    }
+
+    /** [confirm] asks who is there, once. If it throws, nothing changes. */
+    suspend fun changeLock(account: String, enable: Boolean, confirm: suspend () -> Unit, save: suspend (Boolean) -> Result<Unit>) {
+        confirm()
+        // This check covers the current session, even if the state flow updates before the save returns.
+        if (enable) unlock(account)
+        save(enable).getOrThrow()
+        offersLock = false
     }
 
     fun stop(now: Long) {

@@ -1,5 +1,44 @@
 package chat.haydn.shared
 
+/** The bytes of a video, in memory or in a file. */
+internal interface VideoBytes {
+    val size: Long
+    operator fun get(at: Long): Byte
+    operator fun set(at: Long, value: Byte)
+    /** Zeros from [from] up to [to]. */
+    fun clear(from: Long, to: Long)
+}
+
+private class VideoInMemory(private val bytes: ByteArray) : VideoBytes {
+    override val size get() = bytes.size.toLong()
+    private fun place(at: Long) = if (at in 0 until size) at.toInt() else throw IndexOutOfBoundsException()
+    override fun get(at: Long) = bytes[place(at)]
+    override fun set(at: Long, value: Byte) { bytes[place(at)] = value }
+    override fun clear(from: Long, to: Long) {
+        if (from < 0 || from > to || to > size) throw IndexOutOfBoundsException()
+        bytes.fill(0, from.toInt(), to.toInt())
+    }
+}
+
+/**
+ * What a track of a trimmed video still shows. Many apps only note where to begin and to end, and leave the rest in the
+ * file. All in microseconds: [firstUs] is when its first sample is due on its own clock, [fromUs] where the shown part
+ * begins there, and [delayUs] when that is on the clock of the video.
+ */
+internal class ShownPart(private val firstUs: Long, private val fromUs: Long, private val lengthUs: Long, private val delayUs: Long) {
+    val untilUs get() = delayUs + lengthUs
+    /** What to add to the times that Android says, which begin somewhere else in each version. [saidUs] is the first of them. */
+    fun shift(saidUs: Long) = firstUs - fromUs + delayUs - saidUs
+    /** With the shift. */
+    fun shows(atUs: Long) = atUs in delayUs until untilUs
+}
+
+/** Null for a track that it doesn't have. */
+internal class TrimmedVideo(val pictures: ShownPart?, val sound: ShownPart?)
+
+/** From its [start], because other apps don't always say that a file is a video. */
+fun isVideoFile(start: ByteArray, mime: String, name: String): Boolean = VideoCleaner.isVideo(start, mime, name.substringAfterLast('.', "").lowercase())
+
 /**
  * Removes what a video says about where, when and with what it was filmed. Only pictures and sound stay.
  *
@@ -7,6 +46,13 @@ package chat.haydn.shared
  * into empty filler of the same length. A video that this can't read to its end isn't sent.
  */
 internal object VideoCleaner {
+    /** One with more pieces than this isn't a video. Each takes memory. */
+    private const val MOST_PIECES = 2_000_000
+    private const val MOST_EDITS = 1_000
+    /** Every encoder leaves out a little at the beginning and at the end. */
+    private const val MOST_UNTRIMMED_US = 500_000L
+    private const val MOST_STEPS = 1L shl 42
+
     private val VIDEO_NAMES = setOf(
         "mp4", "m4v", "mov", "qt", "3gp", "3g2", "webm", "mkv", "avi", "wmv", "asf", "flv", "f4v", "mpg", "mpeg", "mts", "m2ts", "ts", "ogv", "vob", "insv", "lrv", "360",
     )
@@ -14,18 +60,29 @@ internal object VideoCleaner {
     fun isVideo(bytes: ByteArray, mime: String, extension: String): Boolean =
         !mime.startsWith("audio/") && (mime.startsWith("video/") || extension in VIDEO_NAMES || isMatroska(bytes) || (isMp4(bytes) && brand(bytes) !in setOf("M4A ", "M4B ", "M4P ")))
 
-    fun clean(bytes: ByteArray): ByteArray {
-        val out = bytes.copyOf()
+    fun clean(bytes: ByteArray): ByteArray = bytes.copyOf().also { clean(VideoInMemory(it)) }
+
+    /** The same for one that is too large for the memory. If this fails, some of it is still in [file]. */
+    fun clean(file: VideoBytes) {
+        val start = ByteArray(minOf(12L, file.size).toInt()) { file[it.toLong()] }
         try {
             when {
-                isMp4(out) -> Mp4(out).clean()
-                isMatroska(out) -> Matroska(out).clean()
+                isMp4(start) -> Mp4(file).clean()
+                isMatroska(start) -> Matroska(file).clean()
                 else -> unreadable()
             }
         } catch (e: IndexOutOfBoundsException) {
             unreadable()
         }
-        return out
+    }
+
+    /** Null if nothing was cut off, or this can't tell. */
+    fun trimOf(file: VideoBytes): TrimmedVideo? = try {
+        if (isMp4(ByteArray(minOf(12L, file.size).toInt()) { file[it.toLong()] })) Mp4(file).trim() else null
+    } catch (_: IllegalArgumentException) {
+        null
+    } catch (_: IndexOutOfBoundsException) {
+        null
     }
 
     private fun unreadable(): Nothing = throw IllegalArgumentException(HaydnErrorCopy.UNREADABLE_VIDEO)
@@ -38,18 +95,18 @@ internal object VideoCleaner {
     private fun isMatroska(bytes: ByteArray): Boolean =
         bytes.size >= 12 && bytes[0] == 0x1A.toByte() && bytes[1] == 0x45.toByte() && bytes[2] == 0xDF.toByte() && bytes[3] == 0xA3.toByte()
 
-    private class Box(val type: String, val start: Int, val body: Int, val end: Int)
+    private class Box(val type: String, val start: Long, val body: Long, val end: Long)
 
-    private class Mp4(private val file: ByteArray) {
+    private class Mp4(private val file: VideoBytes) {
         private var inParts = false
         private var otherTracks = false
         /** Where the pictures and the sound lie. */
-        private val used = ArrayList<IntArray>()
+        private val used = ArrayList<LongArray>()
         private val media = ArrayList<Box>()
 
         fun clean() {
             var hasTracks = false
-            for (box in boxes(0, file.size)) when (box.type) {
+            for (box in boxes(0L, file.size)) when (box.type) {
                 "ftyp", "styp", "sidx", "ssix", "mfra", "pdin" -> Unit
                 "mdat" -> media += box
                 "moof" -> { inParts = true; part(box) }
@@ -88,7 +145,7 @@ internal object VideoCleaner {
                 else -> erase(box)
             }
             // The name of the program that made it.
-            file.fill(0, handler.body + 24, handler.end)
+            file.clear(handler.body + 24, handler.end)
             for (box in inside) when (box.type) {
                 "mdhd" -> eraseTimes(box)
                 "minf" -> for (part in boxes(box.body, box.end)) when (part.type) {
@@ -99,6 +156,69 @@ internal object VideoCleaner {
                 else -> erase(box)
             }
         }
+
+        fun trim(): TrimmedVideo? {
+            val movie = boxes(0L, file.size).firstOrNull { it.type == "moov" } ?: return null
+            val inside = boxes(movie.body, movie.end)
+            val (clock, _) = clock(inside.firstOrNull { it.type == "mvhd" } ?: return null)
+            val parts = HashMap<String, ShownPart?>()
+            var hidesSome = false
+            for (track in inside) if (track.type == "trak") {
+                val media = boxes(track.body, track.end).firstOrNull { it.type == "mdia" } ?: continue
+                val kind = text((boxes(media.body, media.end).firstOrNull { it.type == "hdlr" } ?: continue).also { need(it, 12) }.body + 8)
+                // Whoever makes the video smaller takes the first of each.
+                if (kind != "vide" && kind != "soun" || kind in parts) continue
+                val (part, hidden) = shown(track, media, clock) ?: (null to 0L)
+                parts[kind] = part
+                if (hidden > MOST_UNTRIMMED_US) hidesSome = true
+            }
+            return if (hidesSome) TrimmedVideo(parts["vide"], parts["soun"]) else null
+        }
+
+        /** Its shown part, and how much isn't shown. */
+        private fun shown(track: Box, media: Box, movieClock: Long): Pair<ShownPart, Long>? {
+            val list = boxes(track.body, track.end).firstOrNull { it.type == "edts" }?.let { boxes(it.body, it.end) }?.firstOrNull { it.type == "elst" } ?: return null
+            val (clock, duration) = clock(boxes(media.body, media.end).firstOrNull { it.type == "mdhd" } ?: return null)
+            need(list, 8)
+            val wide = file[list.body].toInt() == 1
+            val each = if (wide) 20 else 12
+            val count = number(list.body + 4)
+            if (count !in 1..MOST_EDITS || count * each > list.end - list.body - 8) return null
+            var delay = 0L
+            var from = Long.MAX_VALUE
+            var until = 0L
+            for (i in 0 until count) {
+                val at = list.body + 8 + i * each
+                val length = (if (wide) long(at) else number(at)).inUs(movieClock)
+                val begin = if (wide) long(at + 8) else number(at + 4).toInt().toLong()
+                if (begin < 0) { if (from == Long.MAX_VALUE) delay += length; continue }
+                // With several parts, what lies between them stays.
+                from = minOf(from, begin.inUs(clock))
+                until = maxOf(until, begin.inUs(clock) + length)
+            }
+            // Without a length, as in a live recording, it goes to the end.
+            if (from == Long.MAX_VALUE || until <= from) return null
+            return ShownPart(firstDue(media).inUs(clock), from, until - from, delay) to duration.inUs(clock) - (until - from)
+        }
+
+        /** When the first picture is due: with some kinds, others that come later in the file are shown before it. */
+        private fun firstDue(media: Box): Long {
+            val table = boxes(media.body, media.end).firstOrNull { it.type == "minf" }?.let { boxes(it.body, it.end) }?.firstOrNull { it.type == "stbl" } ?: return 0
+            val offsets = boxes(table.body, table.end).firstOrNull { it.type == "ctts" } ?: return 0
+            return if (offsets.end - offsets.body < 16 || number(offsets.body + 4) == 0L) 0 else number(offsets.body + 12).toInt().toLong()
+        }
+
+        /** How many steps a second has, and how many steps it takes. */
+        private fun clock(head: Box): Pair<Long, Long> {
+            need(head, 20)
+            val wide = file[head.body].toInt() == 1
+            if (wide) need(head, 32)
+            val clock = number(head.body + if (wide) 20 else 12)
+            if (clock == 0L) unreadable()
+            return clock to if (wide) long(head.body + 24) else number(head.body + 16)
+        }
+
+        private fun Long.inUs(clock: Long) = if (this !in 0..MOST_STEPS && this !in -MOST_STEPS..0) unreadable() else this / clock * 1_000_000 + this % clock * 1_000_000 / clock
 
         private fun part(part: Box) {
             for (box in boxes(part.body, part.end)) when (box.type) {
@@ -113,7 +233,7 @@ internal object VideoCleaner {
             if (isVideo) parts["stsd"]?.let { list ->
                 need(list, 8)
                 // Often the name of the camera.
-                for (kind in boxes(list.body + 8, list.end)) if (kind.end - kind.start >= 86) file.fill(0, kind.start + 50, kind.start + 82)
+                for (kind in boxes(list.body + 8, list.end)) if (kind.end - kind.start >= 86) file.clear(kind.start + 50, kind.start + 82)
             }
             val sizes = parts["stsz"] ?: parts["stz2"]?.let { unreadable() } ?: return
             need(sizes, 12)
@@ -130,17 +250,18 @@ internal object VideoCleaner {
             val runCount = number(runs.body + 4)
             if (chunks * (if (wide != null) 8 else 4) > places.end - places.body - 8 || runCount * 12 > runs.end - runs.body - 8 || runCount == 0L) unreadable()
             var sample = 0L
-            var run = 0
-            for (chunk in 0 until chunks.toInt()) {
+            var run = 0L
+            if (chunks + used.size > MOST_PIECES) unreadable()
+            for (chunk in 0L until chunks) {
                 while (run + 1 < runCount && number(runs.body + 8 + (run + 1) * 12) <= chunk + 1) run++
                 val from = if (wide != null) long(places.body + 8 + chunk * 8) else number(places.body + 8 + chunk * 4)
                 val here = minOf(number(runs.body + 8 + run * 12 + 4), count - sample)
                 var bytes = 0L
                 if (same != 0L) bytes = same * here
-                else for (i in 0 until here) bytes += number(sizes.body + 12 + ((sample + i) * 4).toInt())
+                else for (i in 0 until here) bytes += number(sizes.body + 12 + (sample + i) * 4)
                 sample += here
                 if (from < 0 || bytes < 0 || from > file.size || from + bytes > file.size) unreadable()
-                if (bytes > 0) used += intArrayOf(from.toInt(), (from + bytes).toInt())
+                if (bytes > 0) used += longArrayOf(from, from + bytes)
             }
             if (sample < count) unreadable()
         }
@@ -153,10 +274,10 @@ internal object VideoCleaner {
                 for ((from, to) in used) {
                     if (to <= at) continue
                     if (from >= box.end) break
-                    if (from > at) file.fill(0, at, from)
+                    if (from > at) file.clear(at, from)
                     at = to
                 }
-                if (at < box.end) file.fill(0, at, box.end)
+                if (at < box.end) file.clear(at, box.end)
             }
         }
 
@@ -164,41 +285,42 @@ internal object VideoCleaner {
             need(box, 4)
             val length = if (file[box.body].toInt() == 1) 16 else 8
             need(box, 4 + length)
-            file.fill(0, box.body + 4, box.body + 4 + length)
+            file.clear(box.body + 4, box.body + 4 + length)
         }
 
         private fun erase(box: Box) {
-            "free".encodeToByteArray().copyInto(file, box.start + 4)
-            file.fill(0, box.body, box.end)
+            "free".forEachIndexed { i, letter -> file[box.start + 4 + i] = letter.code.toByte() }
+            file.clear(box.body, box.end)
         }
 
-        private fun boxes(from: Int, end: Int): List<Box> = buildList {
+        private fun boxes(from: Long, end: Long): List<Box> = buildList {
             var at = from
             while (at < end) {
                 // QuickTime ends some lists with four zeros.
                 if (end - at < 8) { if ((at until end).all { file[it].toInt() == 0 }) return@buildList else unreadable() }
-                val size = number(at)
-                val body = if (size == 1L) 16 else 8
-                val length = when (size) { 1L -> long(at + 8); 0L -> (end - at).toLong(); else -> size }
+                val said = number(at)
+                val body = if (said == 1L) 16 else 8
+                val length = when (said) { 1L -> long(at + 8); 0L -> end - at; else -> said }
                 if (length < body || length > end - at) unreadable()
-                add(Box(text(at + 4), at, at + body, at + length.toInt()))
-                at += length.toInt()
+                if (size == MOST_PIECES) unreadable()
+                add(Box(text(at + 4), at, at + body, at + length))
+                at += length
             }
         }
 
         private fun need(box: Box, bytes: Int) { if (box.end - box.body < bytes) unreadable() }
-        private fun text(at: Int) = CharArray(4) { (file[at + it].toInt() and 0xFF).toChar() }.concatToString()
-        private fun number(at: Int): Long = (0..3).fold(0L) { all, i -> (all shl 8) or (file[at + i].toLong() and 0xFF) }
-        private fun long(at: Int): Long = (number(at) shl 32) or number(at + 4)
+        private fun text(at: Long) = CharArray(4) { (file[at + it].toInt() and 0xFF).toChar() }.concatToString()
+        private fun number(at: Long): Long = (0..3).fold(0L) { all, i -> (all shl 8) or (file[at + i].toLong() and 0xFF) }
+        private fun long(at: Long): Long = (number(at) shl 32) or number(at + 4)
     }
 
     /** WebM and MKV. */
-    private class Matroska(private val file: ByteArray) {
+    private class Matroska(private val file: VideoBytes) {
         /** Where it ends is null if the file doesn't say, as in a live recording. */
-        private class Part(val id: Long, val start: Int, val body: Int, val end: Int?)
+        private class Part(val id: Long, val start: Long, val body: Long, val end: Long?)
 
         fun clean() {
-            val head = part(0, file.size)
+            val head = part(0L, file.size)
             var hasTracks = false
             var at = head.end ?: unreadable()
             while (at < file.size) {
@@ -227,7 +349,7 @@ internal object VideoCleaner {
             when (it.id) {
                 0x2AD7B1L, 0x4489L -> Unit // how long it is
                 // A file has to name programs, but these can be empty.
-                0x4D80L, 0x5741L -> file.fill(0, it.body, it.end!!)
+                0x4D80L, 0x5741L -> file.clear(it.body, it.end!!)
                 else -> erase(it)
             }
         }
@@ -257,16 +379,16 @@ internal object VideoCleaner {
             val end = part.end ?: unreadable()
             val length = end - part.start
             // Filler: its name, then its length in one byte or in eight.
-            file.fill(0, part.start, end)
+            file.clear(part.start, end)
             file[part.start] = 0xEC.toByte()
-            if (length < 128) file[part.start + 1] = (0x80 or (length - 2)).toByte()
+            if (length < 128) file[part.start + 1] = (0x80L or (length - 2)).toByte()
             else {
                 file[part.start + 1] = 0x01
                 for (i in 0..3) file[part.start + 8 - i] = ((length - 9) ushr (8 * i)).toByte()
             }
         }
 
-        private fun part(at: Int, limit: Int): Part {
+        private fun part(at: Long, limit: Long): Part {
             val nameBytes = lengthOf(at, 4)
             var id = 0L
             for (i in 0 until nameBytes) id = (id shl 8) or (file[at + i].toLong() and 0xFF)
@@ -281,11 +403,11 @@ internal object VideoCleaner {
             }
             val body = sizeAt + sizeBytes
             if (body > limit || (!open && (size < 0 || size > limit - body))) unreadable()
-            return Part(id, at, body, if (open) null else body + size.toInt())
+            return Part(id, at, body, if (open) null else body + size)
         }
 
         /** The zeros in front say how many bytes a number has. */
-        private fun lengthOf(at: Int, most: Int): Int {
+        private fun lengthOf(at: Long, most: Int): Int {
             val first = file[at].toInt() and 0xFF
             val length = if (first == 0) 9 else first.countLeadingZeroBits() - 23
             return if (length <= most) length else unreadable()

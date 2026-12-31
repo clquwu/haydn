@@ -1,38 +1,13 @@
 package chat.haydn.shared
 
-import android.content.Context
-import android.os.Build
 import android.os.SystemClock
 import android.util.Base64
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CoroutineDispatcher
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.ExperimentalCoroutinesApi
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.withContext
-import org.coppice.client.CoppiceAccount
-import org.coppice.client.CoppiceApprovalPolicy
-import org.coppice.client.CoppiceBootstrap
-import org.coppice.client.CoppiceByteTransport
 import org.coppice.client.CoppiceEndpoint
 import org.coppice.client.CoppiceFailure
-import org.coppice.client.CoppiceIdentity
-import org.coppice.client.CoppiceKeyStore
-import org.coppice.client.CoppiceOwner
-import org.coppice.client.CoppiceStorage
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.File
-import java.io.IOException
-import java.text.SimpleDateFormat
-import java.util.Date
 
 // --- Internal Cryptographic & Protocol Helpers ---
 
@@ -46,6 +21,7 @@ internal fun AndroidHaydnBetaController.ensureConversationLocallySendable(
 ): ConversationCryptoMeta {
     val convo = bundle.appState.conversations.firstOrNull { it.id == conversationId }
         ?: error("Unknown conversation")
+    if (bundle.waitsSinceMs(conversationId) != null) throw NotDoneException(HaydnErrorCopy.CHAT_WAITS)
     require(!convo.isReadOnlyArchive) {
         convo.archiveDividerNote?.takeIf { it == HaydnErrorCopy.CONTACT_DELETED } ?: HaydnErrorCopy.ARCHIVED
     }
@@ -94,7 +70,6 @@ internal suspend fun AndroidHaydnBetaController.retireResolvedPrefixIfNeeded(
             conversationMeta = bundle.conversationMeta + (
                 conversationId to latestMeta.copy(
                     retiredThroughSequence = retirableThrough,
-                    unretiredSinceLastRetire = remaining.size,
                 )
             ),
             outboxDrafts = bundle.outboxDrafts + (conversationId to remaining),
@@ -191,8 +166,9 @@ internal suspend fun AndroidHaydnBetaController.sendEventInternal(
     alongside: (PersistedBetaBundle) -> PersistedBetaBundle = { it },
     localPreviewMessage: (seq: Long, delivery: BetaDeliveryStatus, replyPreview: String?) -> BetaMessage,
 ): Result<Unit> = runCatching {
-    val encodedBytes = event.encode()
-    val encodedB64 = Base64.encodeToString(encodedBytes, Base64.NO_WRAP)
+    if (bundle.waitsSinceMs(conversationId) != null) return@runCatching keepForLater(conversationId, event, alongside, localPreviewMessage)
+    val counted = bundle.counted(conversationId, event, PlatformCrypto.nowEpochMillis())
+    val encodedB64 = Base64.encodeToString(counted.bytes, Base64.NO_WRAP)
     // Audit R8-H02 / Neon R9-M02 / Codex R9-M01: centralized proactive local + cross-chat outbox retirement
     // BEFORE checking capacity, surfacing cleanup failures if capacity remains blocked!
     val meta = prepareOutboxAdmission(conversationId, candidateDraftB64Len = encodedB64.length)
@@ -208,10 +184,10 @@ internal suspend fun AndroidHaydnBetaController.sendEventInternal(
         eventBytesB64 = encodedB64,
         status = "queued",
         expiresAtMs = event.expiresAtMs,
+        number = counted.number,
     )
     val updatedMeta = meta.copy(
         nextOutboxSequence = seq + 1,
-        unretiredSinceLastRetire = meta.unretiredSinceLastRetire + 1,
     )
     val quoted = bundle.quotedMessage(conversationId, (event.kind as? EventKind.Text)?.replyToHex, hydratedOlderMessages)
     val initialDelivery = if (updatedMeta.enrollmentComplete && bundle.appState.relayConnected) {
@@ -221,7 +197,7 @@ internal suspend fun AndroidHaydnBetaController.sendEventInternal(
     }
     val queuedMsg = localPreviewMessage(seq, initialDelivery, quoted?.summary()?.take(80)).copy(replyExpiresAtMs = quoted?.expiresAtMs)
     val expectedAccountIdHex = bundle.appState.meAccountIdHex
-    saveThenDeliver(event.eventIdHex, { persistDraftAndMessage(conversationId, draft, queuedMsg, updatedMeta, alongside) }) {
+    saveThenDeliver(event.eventIdHex, { persistDraftAndMessage(conversationId, draft, queuedMsg, updatedMeta, counted.counts) { alongside(it).withoutTellingLater(conversationId) } }) {
         suspend fun transmit() = transmitAdmittedDraftLocked(
             conversationId = conversationId,
             seq = seq,
@@ -321,7 +297,8 @@ internal suspend fun AndroidHaydnBetaController.sendWaiting(
         if (meta == null || draft == null || isConversationFenced(conversationId)) return@sendInOrder false
         val tried = transmitImmutableDraft(meta, draft)
         val reason = if (tried.delivery == BetaDeliveryStatus.QUARANTINED_REVOKED) "Authorization rejected while sending" else null
-        val message = bundle.appState.conversations.firstOrNull { it.id == conversationId }?.messages?.firstOrNull { it.eventIdHex == draft.eventIdHex }
+        // One that is sent again was shown as sent the first time.
+        val message = if (draft.otherWay) null else bundle.appState.conversations.firstOrNull { it.id == conversationId }?.messages?.firstOrNull { it.eventIdHex == draft.eventIdHex }
         if (message != null) {
             updateDraftAndMessageOutcome(conversationId, draft.sequence, message, tried.delivery, tried.messageIdHex, reason, savedLater = true)
         } else {
@@ -386,10 +363,9 @@ internal fun PersistedBetaBundle.withWaitingShown(conversationId: String): Persi
 
 /** These are worth nothing once a long queue is through, and their order doesn't matter. */
 internal val HaydnEvent.isForConnecting: Boolean
-    get() = when (val k = kind) {
+    get() = when (kind) {
         is EventKind.CallOffer, is EventKind.CallAnswer, is EventKind.CallIce, is EventKind.CallEnd -> true
-        is EventKind.FileOffer, is EventKind.FileAnswer -> true
-        is EventKind.GroupSync -> k.action == "call" || k.action == "call_join"
+        is EventKind.FileOffer, is EventKind.FileAnswer, is EventKind.LargeFileOffer, is EventKind.LargeFilePass -> true
         else -> false
     }
 
@@ -400,11 +376,14 @@ internal suspend fun AndroidHaydnBetaController.enqueueAndTransmitControlEvent(
     now: Boolean = true,
     /** See [sendWaiting]. */
     saveNow: Boolean = true,
+    /** See [PersistedOutboxDraft.otherWay]. */
+    otherWay: Boolean = false,
     /** Saved in the same step that puts the event into the outbox. */
     alongside: (PersistedBetaBundle) -> PersistedBetaBundle = { it },
 ): BetaDeliveryStatus {
-    val encodedBytes = event.encode()
-    val encodedB64 = Base64.encodeToString(encodedBytes, Base64.NO_WRAP)
+    refuseToShowAddress(meta.groupIdHex, event.kind)
+    val counted = bundle.counted(meta.groupIdHex, event, PlatformCrypto.nowEpochMillis())
+    val encodedB64 = Base64.encodeToString(counted.bytes, Base64.NO_WRAP)
     // Audit R3-H02 / R8-H02 / Neon R9-M02 / Codex R9-M01: centralized admission + cross-chat 4 MiB pressure trigger!
     val freshMeta = prepareOutboxAdmission(meta.groupIdHex, candidateDraftB64Len = encodedB64.length)
     val existingDrafts = bundle.outboxDrafts[freshMeta.groupIdHex].orEmpty()
@@ -415,16 +394,18 @@ internal suspend fun AndroidHaydnBetaController.enqueueAndTransmitControlEvent(
         eventBytesB64 = encodedB64,
         status = "queued",
         expiresAtMs = event.expiresAtMs,
+        number = counted.number,
+        otherWay = otherWay,
     )
     val nextMeta = freshMeta.copy(
         nextOutboxSequence = seq + 1,
-        unretiredSinceLastRetire = freshMeta.unretiredSinceLastRetire + 1,
     )
     commitBundle(
         alongside(
             bundle.copy(
                 conversationMeta = bundle.conversationMeta + (freshMeta.groupIdHex to nextMeta),
                 outboxDrafts = bundle.outboxDrafts + (freshMeta.groupIdHex to (existingDrafts + draft)),
+                messageCounts = bundle.messageCounts + (freshMeta.groupIdHex to counted.counts),
             ),
         ),
     )
@@ -486,17 +467,16 @@ internal suspend fun AndroidHaydnBetaController.reconcileOutboxDrafts(
  * Audit M-02 / R3-M02 / R4-H03 / R5-H09: verify & reconcile native endpoint pins for BOTH self & peer
  * BEFORE any flush-capable endpoint operation (`send`, `poll_delivery`, `retire_sends`), observing any
  * strictly newer revisions and verifying EXACT post-observe `(revision, digest)` via `account_status`!
- * Returns `true` if `meta.pendingEndpointStatements` was non-empty and can now be safely cleared.
  */
 internal fun AndroidHaydnBetaController.reconcileEndpointAccountPins(
     ep: CoppiceEndpoint,
     meta: ConversationCryptoMeta,
     myStmt: String,
     peerStmt: String,
-): Boolean {
-    val meAcct = bundle.appState.meAccountIdHex
+) {
+    val meAcct = bundle.mySide(meta)
     val myLatestMeta = verifyStatementJsonAndMeta(meAcct, myStmt, previousJson = null)
-    val peerLatestMeta = verifyStatementJsonAndMeta(meta.peerAccountIdHex, peerStmt, previousJson = null)
+    val peerLatestMeta = verifyStatementJsonAndMeta(meta.peerSide, peerStmt, previousJson = null)
 
     val mePinObj = decodeOk(
         ep.call(JSONObject().put("op", "account_status").put("account", meAcct).toString().toByteArray()),
@@ -505,7 +485,7 @@ internal fun AndroidHaydnBetaController.reconcileEndpointAccountPins(
     val meNativeDigest = mePinObj?.optString("digest", "").orEmpty()
 
     val peerPinObj = decodeOk(
-        ep.call(JSONObject().put("op", "account_status").put("account", meta.peerAccountIdHex).toString().toByteArray()),
+        ep.call(JSONObject().put("op", "account_status").put("account", meta.peerSide).toString().toByteArray()),
     ).optJSONObject("pin")
     val peerNativeRev = peerPinObj?.optLong("revision", 0L) ?: 0L
     val peerNativeDigest = peerPinObj?.optString("digest", "").orEmpty()
@@ -521,22 +501,9 @@ internal fun AndroidHaydnBetaController.reconcileEndpointAccountPins(
         throw CoppiceCommandError("conflict")
     }
 
-    val pendingForMe = meta.pendingEndpointStatements[meAcct].orEmpty()
-    val pendingForPeer = meta.pendingEndpointStatements[meta.peerAccountIdHex].orEmpty()
-    val myChain = (if (pendingForMe.isNotEmpty()) pendingForMe + myStmt else listOf(myStmt))
-        .map { it to JSONObject(it).optLong("revision", 0L) }
-        .filter { (_, rev) -> rev > meNativeRev }
-        .sortedBy { (_, rev) -> rev }
-        .distinctBy { (_, rev) -> rev }
-        .map { (s, _) -> s }
-    val peerChain = (if (pendingForPeer.isNotEmpty()) pendingForPeer + peerStmt else listOf(peerStmt))
-        .map { it to JSONObject(it).optLong("revision", 0L) }
-        .filter { (_, rev) -> rev > peerNativeRev }
-        .sortedBy { (_, rev) -> rev }
-        .distinctBy { (_, rev) -> rev }
-        .map { (s, _) -> s }
-
-    if (myChain.isEmpty() && peerChain.isEmpty()) {
+    val myNews = myStmt.takeIf { myLatestMeta.revision > meNativeRev }
+    val peerNews = peerStmt.takeIf { peerLatestMeta.revision > peerNativeRev }
+    if (myNews == null && peerNews == null) {
         // Fast-path (zero security tradeoff): when ZERO new statements needed observation and BOTH
         // native pins ALREADY matched exact `(revision, digest)` above, skip 2 redundant `account_status` JNI calls!
         if (meNativeRev == myLatestMeta.revision &&
@@ -544,14 +511,11 @@ internal fun AndroidHaydnBetaController.reconcileEndpointAccountPins(
             peerNativeRev == peerLatestMeta.revision &&
             peerNativeDigest == peerLatestMeta.digestHex
         ) {
-            return meta.pendingEndpointStatements.isNotEmpty()
+            return
         }
     }
 
-    for (s in myChain) {
-        decodeOk(ep.call(JSONObject().put("op", "observe_account").put("statement", JSONObject(s)).toString().toByteArray()))
-    }
-    for (s in peerChain) {
+    for (s in listOfNotNull(myNews, peerNews)) {
         decodeOk(ep.call(JSONObject().put("op", "observe_account").put("statement", JSONObject(s)).toString().toByteArray()))
     }
 
@@ -565,20 +529,19 @@ internal fun AndroidHaydnBetaController.reconcileEndpointAccountPins(
         throw CoppiceCommandError("conflict")
     }
     val peerPostPin = decodeOk(
-        ep.call(JSONObject().put("op", "account_status").put("account", meta.peerAccountIdHex).toString().toByteArray()),
+        ep.call(JSONObject().put("op", "account_status").put("account", meta.peerSide).toString().toByteArray()),
     ).optJSONObject("pin")
     val peerPostRev = peerPostPin?.optLong("revision", 0L) ?: 0L
     val peerPostDigest = peerPostPin?.optString("digest", "").orEmpty()
     if (peerPostRev != peerLatestMeta.revision || peerPostDigest != peerLatestMeta.digestHex) {
         throw CoppiceCommandError("conflict")
     }
-    return meta.pendingEndpointStatements.isNotEmpty()
 }
 
 internal suspend fun AndroidHaydnBetaController.retireContiguousPrefixOnEndpoint(meta: ConversationCryptoMeta, throughSeq: Long) {
     if (isConversationFenced(meta.groupIdHex)) return
-    val myStmt = bundle.myLatestStatementJson ?: error("Missing own statement for retire_sends")
-    val peerStmt = bundle.peerStatementsJson[meta.peerAccountIdHex] ?: error("Missing peer statement for retire_sends")
+    val myStmt = bundle.myStatement(meta) ?: error("Missing own statement for retire_sends")
+    val peerStmt = bundle.peerStatement(meta) ?: error("Missing peer statement for retire_sends")
     val relay = relayClient()
     // Audit M-05: pre-fetch Owner RPC session OUTSIDE CoppiceEndpoint to avoid FFI reentry!
     val ownerSession = ownerSessionFor(meta)
@@ -586,11 +549,10 @@ internal suspend fun AndroidHaydnBetaController.retireContiguousPrefixOnEndpoint
     val epKs = keyStoreFor(epNs)
     val epCfg = existingEndpointConfig(meta, epNs)
     val transport = makeEndpointTransport(meta, relay, allowEgress = !meta.egressFenced, ownerSession = ownerSession)
-    var shouldClearPending = false
     try {
         withEndpoint(meta, epCfg, epKs, transport) { ep ->
             // Audit R5-H09: verify & reconcile exact endpoint account pins BEFORE retire_sends!
-            shouldClearPending = reconcileEndpointAccountPins(ep, meta, myStmt, peerStmt)
+            reconcileEndpointAccountPins(ep, meta, myStmt, peerStmt)
             decodeOk(ep.call(JSONObject().put("op", "retire_sends").put("through", throughSeq).toString().toByteArray()))
         }
     } catch (cf: CoppiceFailure) {
@@ -603,25 +565,12 @@ internal suspend fun AndroidHaydnBetaController.retireContiguousPrefixOnEndpoint
             engageEgressFenceAndKeyChanged(meta.groupIdHex, "Account pin conflict during retire_sends")
         }
         throw ce
-    } finally {
-        if (shouldClearPending) {
-            val latestMeta = bundle.conversationMeta[meta.groupIdHex] ?: meta
-            runCatching {
-                commitBundle(
-                    bundle.copy(
-                        conversationMeta = bundle.conversationMeta + (
-                            meta.groupIdHex to latestMeta.copy(pendingEndpointStatements = emptyMap())
-                        ),
-                    ),
-                )
-            }
-        }
     }
 }
 
 /** Debug builds only. Logs the error code, never message content, keys or account IDs. */
 private fun AndroidHaydnBetaController.logSendFailure(sequence: Long, error: Throwable) {
-    if (isDebuggableBuild()) android.util.Log.w("HaydnSend", "send $sequence: ${error.javaClass.simpleName}: ${error.message}")
+    if (testBuild) android.util.Log.w("HaydnSend", "send $sequence: ${error.javaClass.simpleName}: ${error.message}")
 }
 
 internal suspend fun AndroidHaydnBetaController.transmitImmutableDraft(
@@ -636,15 +585,14 @@ internal suspend fun AndroidHaydnBetaController.transmitImmutableDraft(
     }
     // The chat may be archived on the disk already.
     if (stateStore.needsReload) return SendTry(BetaDeliveryStatus.QUEUED_OFFLINE, draft.coppiceMessageIdHex)
-    val myStmt = bundle.myLatestStatementJson ?: return SendTry(BetaDeliveryStatus.QUEUED_OFFLINE, null)
-    val peerStmt = bundle.peerStatementsJson[meta.peerAccountIdHex]
+    val myStmt = bundle.myStatement(meta) ?: return SendTry(BetaDeliveryStatus.QUEUED_OFFLINE, null)
+    val peerStmt = bundle.peerStatement(meta)
         ?: return SendTry(BetaDeliveryStatus.QUEUED_OFFLINE, null)
     if (meta.myOfferHex.isEmpty() || meta.peerOfferHex.isEmpty()) {
         return SendTry(BetaDeliveryStatus.QUEUED_OFFLINE, null)
     }
 
     val exactEventBytes = Base64.decode(draft.eventBytesB64, Base64.DEFAULT)
-    var observedApplied = false
     return try {
         val relay = relayClient()
         // Audit M-05: pre-fetch Owner RPC session OUTSIDE CoppiceEndpoint so transport callbacks NEVER reenter FFI!
@@ -652,7 +600,7 @@ internal suspend fun AndroidHaydnBetaController.transmitImmutableDraft(
         val epNs = endpointNs(meta.groupIdHex, meta.endpointAttempt)
         val epKs = keyStoreFor(epNs)
         val epCfg = existingEndpointConfig(meta, epNs)
-        val deliveryTransport = makeEndpointTransport(meta, relay, allowEgress = true, ownerSession = ownerSession)
+        val deliveryTransport = makeEndpointTransport(meta, relay, allowEgress = true, ownerSession = ownerSession, otherFirst = draft.otherWay)
 
         val auth = JSONObject()
             .put("statements", JSONArray().put(JSONObject(myStmt)).put(JSONObject(peerStmt)))
@@ -674,13 +622,15 @@ internal suspend fun AndroidHaydnBetaController.transmitImmutableDraft(
 
         val reply = withEndpoint(meta, epCfg, epKs, deliveryTransport) { ep ->
             // Audit M-02 / R3-M02 / R4-H03 / R5-H09: reconcile & verify EXACT post-observe pins BEFORE send!
-            observedApplied = reconcileEndpointAccountPins(ep, meta, myStmt, peerStmt)
+            reconcileEndpointAccountPins(ep, meta, myStmt, peerStmt)
 
             // All of them first, because sending one message also sends every other one that is encrypted already.
             var stopped = false
-            for (copy in bundle.copiesToStop(meta.groupIdHex)) {
-                val takenBack = takeBack(ep, copy.sequence)
-                if (copy.sequence == draft.sequence) stopped = takenBack
+            val hides = hidesAddressIn(meta.groupIdHex)
+            fun mustNotGo(waiting: PersistedOutboxDraft) = waiting.disappearedWaiting(PlatformCrypto.nowEpochMillis()) || hides && waiting.isWaiting && waiting.showsAddress
+            for (gone in bundle.outboxDrafts[meta.groupIdHex].orEmpty().filter(::mustNotGo)) {
+                val takenBack = takeBack(ep, gone.sequence)
+                if (gone.sequence == draft.sequence) stopped = takenBack
             }
             if (stopped) return@withEndpoint null
 
@@ -734,23 +684,14 @@ internal suspend fun AndroidHaydnBetaController.transmitImmutableDraft(
     } catch (t: Throwable) {
         logSendFailure(draft.sequence, t)
         SendTry(BetaDeliveryStatus.QUEUED_OFFLINE, draft.coppiceMessageIdHex)
-    } finally {
-        // Audit M-02 / R3-M02: persist cleared pendingEndpointStatements IMMEDIATELY once observed
-        // (even if sendCmd threw a transient network error) so older revisions are NEVER replayed!
-        if (observedApplied && meta.pendingEndpointStatements.isNotEmpty()) {
-            val latestMeta = bundle.conversationMeta[meta.groupIdHex] ?: meta
-            runCatching {
-                commitBundle(
-                    bundle.copy(
-                        conversationMeta = bundle.conversationMeta + (
-                            meta.groupIdHex to latestMeta.copy(pendingEndpointStatements = emptyMap())
-                        ),
-                    ),
-                )
-            }
-        }
     }
 }
+
+/** Connection details that waited while this phone began to hide its address. */
+private val PersistedOutboxDraft.showsAddress: Boolean
+    get() = decodedEvent(Base64.decode(eventBytesB64, Base64.DEFAULT))?.kind?.showsAddress == true
+
+private fun decodedEvent(bytes: ByteArray): HaydnEvent? = runCatching { HaydnEvent.decode(bytes) }.getOrNull()
 
 /** Works offline. False if a server has the message already. */
 internal fun AndroidHaydnBetaController.takeBack(ep: CoppiceEndpoint, sequence: Long): Boolean {
@@ -835,18 +776,20 @@ private fun JSONObject.says(kind: String): Boolean {
 internal fun isFullPage(sizes: List<Int>): Boolean = sizes.size >= 32 || sizes.sum() > 1024 * 1024
 
 /** True when everything on the server was read. */
-internal suspend fun AndroidHaydnBetaController.pollConversationMessages(meta: ConversationCryptoMeta): Boolean {
+internal suspend fun AndroidHaydnBetaController.pollConversationMessages(meta: ConversationCryptoMeta, inboxes: List<String> = inboxServers(meta)): Boolean {
     if (isConversationFenced(meta.groupIdHex)) return true // Audit H-04 / R4-H01: never invoke delivery transport while fenced!
-    val myStmt = bundle.myLatestStatementJson ?: return false
-    val peerStmt = bundle.peerStatementsJson[meta.peerAccountIdHex] ?: return false
+    val myStmt = bundle.myStatement(meta) ?: return false
+    val peerStmt = bundle.peerStatement(meta) ?: return false
     val relay = relayClient()
     // Audit M-05: pre-fetch Owner RPC session OUTSIDE CoppiceEndpoint!
     val ownerSession = ownerSessionFor(meta)
     val epNs = endpointNs(meta.groupIdHex, meta.endpointAttempt)
     val epKs = keyStoreFor(epNs)
-    var shouldClearPending = false
     var allRead = false
     var hasGap = meta.groupIdHex in bundle.chatsWithGap
+    val startedAtMs = PlatformCrypto.nowEpochMillis()
+    val looksForLost = looksForLost(meta.groupIdHex, startedAtMs)
+    var readEveryServer = false
     /** Of the servers that didn't answer, whether they don't know the chat any more. */
     val without = mutableListOf<Boolean>()
     /** With [others], every other server has been read, so what is missing now is lost. */
@@ -856,7 +799,7 @@ internal suspend fun AndroidHaydnBetaController.pollConversationMessages(meta: C
         val transport = makeEndpointTransport(meta, relay, allowEgress = true, ownerSession, onNoInbox = { without += it }) { atServer }
         return withEndpoint(meta, epCfg, epKs, transport) { ep ->
             // Audit R5-H09: verify & reconcile exact endpoint account pins BEFORE poll_delivery!
-            if (reconcileEndpointAccountPins(ep, meta, myStmt, peerStmt)) shouldClearPending = true
+            reconcileEndpointAccountPins(ep, meta, myStmt, peerStmt)
             val endpoint = { op: String -> decodeOk(ep.call(JSONObject().put("op", op).toString().toByteArray())) }
             fun readAll(): Boolean {
                 val report = readMailboxPage(endpoint)
@@ -879,7 +822,8 @@ internal suspend fun AndroidHaydnBetaController.pollConversationMessages(meta: C
                     atServer = false
                 }
             }
-            if (allRead && everyoneAnswered && others && hasGap) {
+            readEveryServer = allRead && everyoneAnswered && others && !waitsForLeftServers(meta)
+            if (readEveryServer && hasGap) {
                 endpoint(SKIP_MISSING)
                 hasGap = false
             }
@@ -891,12 +835,11 @@ internal suspend fun AndroidHaydnBetaController.pollConversationMessages(meta: C
             )
         }
     }
-    val inboxes = inboxServers(meta)
     val page = try {
         try {
             val other = inboxes.getOrNull(1)?.takeUnless { isGivenUp(it.trim().trimEnd('/')) }
             val page = readFrom(inboxes.firstOrNull(), isLast = inboxes.size < 2, others = other == null)
-            if (other == null || !hasGap || !allRead) page else readOther(
+            if (other == null || !(hasGap || looksForLost) || !allRead) page else readOther(
                 page, { readFrom(other, isLast = true, others = true) }, { readFrom(inboxes[0], isLast = false, others = true) },
             ) { without.lastOrNull() == true }
         } catch (e: Exception) {
@@ -924,18 +867,11 @@ internal suspend fun AndroidHaydnBetaController.pollConversationMessages(meta: C
             val known = bundle.chatsWithGap.filterTo(mutableSetOf()) { it in bundle.conversationMeta }
             commitBundle(bundle.copy(chatsWithGap = if (hasGap) known + meta.groupIdHex else known - meta.groupIdHex))
         }
-        if (shouldClearPending) {
-            val latestMeta = bundle.conversationMeta[meta.groupIdHex] ?: meta
-            runCatching {
-                commitBundle(
-                    bundle.copy(
-                        conversationMeta = bundle.conversationMeta + (
-                            meta.groupIdHex to latestMeta.copy(pendingEndpointStatements = emptyMap())
-                        ),
-                    ),
-                )
-            }
-        }
+    }
+
+    if (readEveryServer) {
+        val looked = bundle.withCounts(meta.groupIdHex, bundle.countsOf(meta.groupIdHex).looked(startedAtMs), startedAtMs)
+        if (looked != bundle) commitBundle(looked)
     }
 
     val liveMeta = bundle.conversationMeta[meta.groupIdHex] ?: meta
@@ -948,7 +884,6 @@ internal suspend fun AndroidHaydnBetaController.pollConversationMessages(meta: C
     val mutableMsgs = convo.messages.toMutableList()
     var newUnread = convo.unreadCount
     var receivedUserMessage = false
-    var quietGroups: List<String>? = null
     val newUnnotifiedMsgKeys = mutableListOf<String>()
     var reactions = bundle.reactionIndex[convo.id].orEmpty()
     var decryptedPeerMessage = false
@@ -964,7 +899,13 @@ internal suspend fun AndroidHaydnBetaController.pollConversationMessages(meta: C
     var newPicture: ByteArray? = null
     var servers = liveMeta
     var ringing: RingingCall? = null
+    /** What the other phone said, for noticing what is missing. */
+    val heard = mutableListOf<HaydnEvent>()
     val changes = mutableListOf<MessageChange>()
+    val newLargeFiles = mutableListOf<LargeFile>()
+    /** Only once their messages are saved. */
+    val largeFileNews = mutableListOf<() -> Unit>()
+    var isThere = false
 
     fun addNotice(notice: BetaMessage) {
         mutableMsgs.add(notice)
@@ -991,6 +932,7 @@ internal suspend fun AndroidHaydnBetaController.pollConversationMessages(meta: C
         val rawBytes = m.getString("bytes").hexToBytes()
         val decoded = runCatching { HaydnEvent.decode(rawBytes) }.getOrNull() ?: continue
         decryptedPeerMessage = true
+        heard += decoded
         val expiresAt = DisappearingMessages.localDeadline(decoded, nowMs)
         if (expiresAt != null) {
             newExpiringRows[m.getString("id")] = expiresAt
@@ -998,22 +940,27 @@ internal suspend fun AndroidHaydnBetaController.pollConversationMessages(meta: C
         }
         if (!existingIds.add(decoded.eventIdHex)) continue
 
-        // Nobody accepted a chat with this person, so only their group messages count.
-        if (convo.groupOnly && decoded.kind !is EventKind.GroupSync && decoded.kind !is EventKind.Profile &&
-            decoded.kind !is EventKind.ChatServers && decoded.kind !is EventKind.MutedGroups
-        ) continue
-
         val safeTs = messageTime(decoded.createdAtMs, nowMs)
         val msgCursor = m.optLong("cursor", 0L).takeIf { it > 0L }
         val isHidden = decoded.eventIdHex in liveMeta.hiddenEventIds
 
         if (kotlin.math.abs(nowMs - decoded.createdAtMs) < 60_000L) {
             directFiles.tries.heard(convo.id)
+            isThere = true
             typing.heard(convo.id, SystemClock.elapsedRealtime())
         }
         when (val k = decoded.kind) {
             is EventKind.FileOffer -> onFileOffer(convo.id, k, decoded.createdAtMs)
             is EventKind.FileAnswer -> directFiles.answered(convo.id, k.transferIdHex, k.sdp)
+            is EventKind.LargeFileOffer -> onLargeFileOffer(convo.id, k, decoded.createdAtMs)
+            is EventKind.LargeFileWant -> largeFileNews += { onLargeFileWant(convo.id, k, decoded.createdAtMs) }
+            is EventKind.LargeFileStored -> largeFileNews += { onLargeFileStored(convo.id, k) }
+            is EventKind.LargeFileReady -> largeFileNews += { onLargeFileReady(convo.id, k) }
+            is EventKind.LargeFileGot -> largeFileNews += { onLargeFileGot(convo.id, k) }
+            is EventKind.LargeFilePass -> largeFileNews += { onLargeFilePass(convo.id, k, decoded.createdAtMs) }
+            is EventKind.LargeFileLater -> largeFileNews += { onLargeFileLater(convo.id, k) }
+            is EventKind.FileLost -> largeFileNews += { keepOutcome(withLostFile(convo.id, k), savedLater = true) }
+            is EventKind.FileAgain -> largeFileNews += { keepOutcome(withNewCopy(convo.id, sender = null, k), savedLater = true) }
             is EventKind.Text -> {
                 val quoted = mutableMsgs.quoted(k.replyToHex) ?: bundle.quotedMessage(convo.id, k.replyToHex, hydratedOlderMessages, nowMs)
                 mutableMsgs.add(
@@ -1057,17 +1004,15 @@ internal suspend fun AndroidHaydnBetaController.pollConversationMessages(meta: C
                         fromMe = false,
                         senderName = peerName,
                         voiceDurationMs = k.durationMs,
-                        voiceObjectIdHex = k.objectRef.objectId,
-                        voiceKeyHex = k.objectRef.keyHex,
-                        voiceSha256Hex = k.objectRef.ciphertextSha256Hex,
                         voiceCaption = k.caption,
-                        mediaMirrors = k.objectRef.mirrors,
+                        file = k.file,
                         createdAtMs = safeTs,
                         timeLabel = formatTime(safeTs),
                         hiddenLocally = isHidden,
                         expiresAtMs = expiresAt,
                     ),
                 )
+                if (k.comesLater && !isHidden) newLargeFiles += k.file.asLater(convo.id, decoded.eventIdHex, mine = false, expiresAt, safeTs, isOnce = false)
                 receivedUserMessage = true
                 if (!isHidden && foregroundThreadConversationId != convo.id) {
                     newUnread++
@@ -1081,6 +1026,7 @@ internal suspend fun AndroidHaydnBetaController.pollConversationMessages(meta: C
                         senderName = peerName, createdAtMs = safeTs, timeLabel = formatTime(safeTs), hiddenLocally = isHidden, expiresAtMs = expiresAt,
                     ).asOnceFrom(k.photo),
                 )
+                if (k.photo.comesLater && !isHidden) newLargeFiles += k.photo.file.asLater(convo.id, decoded.eventIdHex, mine = false, expiresAt, safeTs, isOnce = true)
                 receivedUserMessage = true
                 if (!isHidden && foregroundThreadConversationId != convo.id) {
                     newUnread++
@@ -1099,17 +1045,28 @@ internal suspend fun AndroidHaydnBetaController.pollConversationMessages(meta: C
                         fileName = safeAttachmentName(k.displayName),
                         fileMimeType = k.mimeType,
                         fileSizeLabel = sizeLabel(k.sizeBytes),
-                        isSmallPhoto = k.hasNoPreview(),
-                        fileObjectIdHex = k.objectRef.objectId,
-                        fileKeyHex = k.objectRef.keyHex,
-                        fileSha256Hex = k.objectRef.ciphertextSha256Hex,
-                        mediaMirrors = k.objectRef.mirrors,
+                        video = k.video,
+                        file = k.file,
                         createdAtMs = safeTs,
                         timeLabel = formatTime(safeTs),
                         hiddenLocally = isHidden,
                         expiresAtMs = expiresAt,
                     ),
                 )
+                if (k.comesLater && !isHidden) newLargeFiles += k.file.asLater(convo.id, decoded.eventIdHex, mine = false, expiresAt, safeTs, isOnce = false)
+                receivedUserMessage = true
+                if (!isHidden && foregroundThreadConversationId != convo.id) {
+                    newUnread++
+                    newUnnotifiedMsgKeys += "msg|${convo.id}|${decoded.eventIdHex}"
+                }
+            }
+            is EventKind.LargeFile -> {
+                mutableMsgs.add(
+                    k.asMessage(decoded.eventIdHex, peerName, safeTs, formatTime(safeTs), expiresAt).copy(
+                        coppiceMessageIdHex = m.optString("id", ""), coppiceCursor = msgCursor, hiddenLocally = isHidden,
+                    ),
+                )
+                if (!isHidden) newLargeFiles += k.asEntry(convo.id, decoded.eventIdHex, expiresAt, safeTs)
                 receivedUserMessage = true
                 if (!isHidden && foregroundThreadConversationId != convo.id) {
                     newUnread++
@@ -1127,7 +1084,7 @@ internal suspend fun AndroidHaydnBetaController.pollConversationMessages(meta: C
                             peerName = peerName,
                             video = k.video,
                             peerRequestsRelayOnly = k.relayOnly,
-                            localHideIp = bundle.appState.callsHideIp,
+                            localHideIp = hidesAddressIn(convo.id),
                             sdp = k.sdp,
                         )?.also { _activeCall.value = it }
                     }
@@ -1172,54 +1129,39 @@ internal suspend fun AndroidHaydnBetaController.pollConversationMessages(meta: C
                 timed = timed.withTimer(decoded) { mutableMsgs.add(timerNotice(decoded.eventIdHex, peerName, k.seconds, minOf(safeTs, nowMs))) }
             }
             is EventKind.Unknown -> if (decoded.important) addNotice(updateNeededNotice(decoded.eventIdHex, peerName, safeTs))
-            is EventKind.ChatServers -> servers = servers.withServersFrom(k, testBuild, ::mayContact).withQuilibriumFrom(k, nowMs)
+            is EventKind.ChatServers -> servers = servers.withServersFrom(k, testBuild, ::mayUseTogether, ::mayContact).withQuilibriumFrom(k, nowMs)
             is EventKind.ReadReceipt -> if (bundle.appState.readReceiptsEnabled) {
                 timed = timed.withReadByPeer(k.upToIdHex, safeTs, mutableMsgs, hydratedOlderMessages[convo.id].orEmpty())
             }
             is EventKind.Typing -> onTyping(convo.id, decoded.createdAtMs, nowMs, liveMeta.isOnQuilibrium())
-            is EventKind.MutedGroups -> quietGroups = k.groups
             is EventKind.Edit -> changes += MessageChange(k.targetIdHex, atMs = decoded.createdAtMs, text = k.body)
             is EventKind.Delete -> changes += MessageChange(k.targetIdHex, atMs = decoded.createdAtMs)
             is EventKind.Opened -> changes += MessageChange(k.targetIdHex, mine = true, atMs = decoded.createdAtMs, opened = true)
             is EventKind.Profile -> {
                 k.pictureBytes()?.let { newPicture = it }
                 DisplayNamePolicy.clean(k.displayName)?.takeIf { it != peerName }?.let { name ->
-                    if (!convo.groupOnly && peerName != NEW_CONTACT) mutableMsgs.add(newNameNotice(peerName, name, safeTs, formatTime(safeTs)))
+                    if (peerName != NEW_CONTACT) mutableMsgs.add(newNameNotice(peerName, name, safeTs, formatTime(safeTs)))
                     peerName = name
                     newNameAtMs = safeTs
                 }
             }
-            is EventKind.GroupSync -> {
-                if (liveMeta.hasSavedForGroup(msgCursor)) continue
+            is EventKind.GroupKeys -> {
+                val before = bundle
                 try {
-                    skipUnlessUnsaved {
-                        handleIncomingGroupSync(
-                            senderAccountIdHex = meta.peerAccountIdHex,
-                            senderDisplayName = peerName,
-                            syncEvent = k,
-                            createdAtMs = safeTs,
-                            alongside = { it.withGroupReadTo(meta.groupIdHex, msgCursor) },
-                        )
-                    }
+                    skipUnlessUnsaved { receiveGroupKeys(meta.peerAccountIdHex, meta.peerDeviceIdHex, k, safeTs) }
                 } catch (e: Throwable) {
                     stoppedBy = e
                 }
-                val held = bundle.heldGroups.firstOrNull { k.action == GROUP_CREATE && it.groupIdHex == k.groupId && it.ownerAccountIdHex == meta.peerAccountIdHex }
-                if (held != null && stoppedBy == null) {
-                    addNotice(
-                        BetaMessage(
-                            eventIdHex = decoded.eventIdHex, fromMe = false, senderName = null,
-                            text = "$peerName added you to the group “${held.title}”. It appears here once you write in one of their other groups or archive one.",
-                            createdAtMs = safeTs, timeLabel = formatTime(safeTs), isNotice = true,
-                        ),
-                    )
+                if (stoppedBy == null) bundle.newlyHeld(k.groupId, meta.peerAccountIdHex, before)?.let {
+                    addNotice(heldGroupNotice(decoded.eventIdHex, peerName, it, safeTs, formatTime(safeTs)))
                 }
             }
+            is EventKind.GroupAsk -> receiveGroupAsk(meta.peerAccountIdHex, k)
             else -> Unit
         }
         if (stoppedBy != null) break
     }
-    val updatedMeta = liveMeta.copy(messageCursor = if (stoppedBy == null) nextCursor else readTo, groupReadTo = 0L)
+    val updatedMeta = liveMeta.copy(messageCursor = if (stoppedBy == null) nextCursor else readTo)
 
     val updatedConvos = bundle.appState.conversations.map {
         if (it.id != convo.id) it
@@ -1233,7 +1175,7 @@ internal suspend fun AndroidHaydnBetaController.pollConversationMessages(meta: C
             disappearingSetBy = timed.disappearingSetBy,
             readByPeerUpToMs = timed.readByPeerUpToMs,
             readByPeerAtMs = timed.readByPeerAtMs,
-            offeredServer = servers.offeredServers.firstOrNull { server -> !mayContact(server) }.orEmpty(),
+            offeredServer = offeredServerIn(servers),
         )
     }
     val hasConfirmedOutgoing = mutableMsgs.any {
@@ -1243,7 +1185,7 @@ internal suspend fun AndroidHaydnBetaController.pollConversationMessages(meta: C
     val triggerNudge = receivedUserMessage && hasConfirmedOutgoing && !bundle.appState.wordsSaved
     // Audit Neon R12-L02: if owner decrypted any authentic peer message, joiner is confirmed active!
     val finalUpdatedMeta = if (updatedMeta.isOwner && decryptedPeerMessage && !updatedMeta.joinerFinalizedAcked) {
-        updatedMeta.copy(joinerFinalizedAcked = true, pendingFinalizedNotifyJson = "")
+        updatedMeta.copy(joinerFinalizedAcked = true)
     } else {
         updatedMeta
     }
@@ -1253,12 +1195,10 @@ internal suspend fun AndroidHaydnBetaController.pollConversationMessages(meta: C
             reactionIndex = if (reactions.isEmpty()) bundle.reactionIndex else bundle.reactionIndex + (convo.id to reactions),
             expiringRows = if (newExpiringRows.isEmpty()) bundle.expiringRows
             else bundle.expiringRows + (convo.id to bundle.expiringRows[convo.id].orEmpty() + newExpiringRows),
-            quietGroups = quietGroups?.let { bundle.quietGroups + (meta.peerAccountIdHex to it) } ?: bundle.quietGroups,
             unnotifiedIncomingKeys = if (convo.muted) bundle.unnotifiedIncomingKeys
             else (bundle.unnotifiedIncomingKeys + newUnnotifiedMsgKeys).distinct(),
             appState = bundle.appState.copy(
                 conversations = updatedConvos,
-                twoWayExchangesCompleted = if (triggerNudge) bundle.appState.twoWayExchangesCompleted + 1 else bundle.appState.twoWayExchangesCompleted,
                 showProgressiveRecoveryNudge = if (triggerNudge) true else bundle.appState.showProgressiveRecoveryNudge,
             ),
         ).let {
@@ -1266,8 +1206,15 @@ internal suspend fun AndroidHaydnBetaController.pollConversationMessages(meta: C
             it.withNameInGroups(meta.peerAccountIdHex, peerName) { before, now -> newNameNotice(before, now, at, formatTime(at)) }
         }.let { if (ringing == null) it else settled(it).copy(ringing = ringing) }.let(::settled)
             .let { if (receivedUserMessage && foregroundThreadConversationId == convo.id) it.withReceiptDue(convo.id) else it }
-            .let { changes.fold(it) { b, change -> b.withWaitingChange(convo.id, change) }.withChangesMade(convo.id) },
+            .let { newLargeFiles.fold(it, PersistedBetaBundle::withNewLargeFile) }
+            .let { changes.fold(it) { b, change -> b.withWaitingChange(convo.id, change) }.withChangesMade(convo.id) }
+            .let { b ->
+                val awayUntilMs = b.awayUntil(nowMs)
+                b.withCounts(convo.id, heard.fold(b.countsOf(convo.id)) { counts, event -> counts.heard(event, nowMs, awayUntilMs) }, nowMs)
+            },
     )
+    largeFileNews.forEach { it() }
+    if (isThere) askAgain(convo.id)
     // After the messages. Without room for it, the picture from before stays.
     newPicture?.let { picture -> runCatching { changePicture(meta.peerAccountIdHex, picture) { commitBundle(bundle.withPicture(meta.peerAccountIdHex, it)) } } }
     runCatching { settleChanges() }
@@ -1283,6 +1230,7 @@ internal fun AndroidHaydnBetaController.persistDraftAndMessage(
     draft: PersistedOutboxDraft,
     message: BetaMessage,
     meta: ConversationCryptoMeta,
+    counts: MessageCounts,
     alongside: (PersistedBetaBundle) -> PersistedBetaBundle,
 ) {
     val updatedConvos = bundle.appState.conversations.map { chat ->
@@ -1295,6 +1243,7 @@ internal fun AndroidHaydnBetaController.persistDraftAndMessage(
             bundle.copy(
                 conversationMeta = bundle.conversationMeta + (conversationId to meta),
                 outboxDrafts = bundle.outboxDrafts + (conversationId to (existingDrafts + draft)),
+                messageCounts = bundle.messageCounts + (conversationId to counts),
                 appState = bundle.appState.copy(conversations = updatedConvos),
             ),
         ),
@@ -1356,11 +1305,7 @@ internal fun AndroidHaydnBetaController.updateDraftStatusOnly(
 ) {
     if (fenceReason != null || delivery == BetaDeliveryStatus.QUARANTINED_REVOKED) liveFencedConversations.add(conversationId)
     val next = bundle.withDraftOutcome(conversationId, sequence, delivery, msgIdHex, fenceReason)
-    val sent = next.outboxDrafts[conversationId].orEmpty().firstOrNull { it.sequence == sequence && delivery == BetaDeliveryStatus.SENT_TO_RELAY }
-    val account = next.conversationMeta[conversationId]?.peerAccountIdHex
-    // Here, so that every way of sending also counts for the group message this may be a copy of.
-    val counted = if (sent == null || account == null) next else next.withCopySent(Base64.decode(sent.eventBytesB64, Base64.NO_WRAP), account)
-    keepOutcome(counted, savedLater && delivery == BetaDeliveryStatus.SENT_TO_RELAY)
+    keepOutcome(next, savedLater && delivery == BetaDeliveryStatus.SENT_TO_RELAY)
 }
 
 /** The outbox after a try to send [sequence]. When the chat has to stop, so does everything else that waits in it. */
@@ -1394,6 +1339,7 @@ internal fun PersistedBetaBundle.withDraftOutcome(
         }
     }
     val next = copy(outboxDrafts = outboxDrafts + (conversationId to updatedDrafts))
+        .let { if (draftStatus == "abandoned") it.withTakenBack(conversationId, updatedDrafts.filter { d -> d.sequence == sequence }) else it }
     if (!shouldFence) return next
     val meta = conversationMeta[conversationId]
     return next.copy(
@@ -1438,7 +1384,6 @@ internal fun PersistedBetaBundle.withMessageOutcome(
     return copy(
         appState = appState.copy(
             conversations = updatedConvos,
-            twoWayExchangesCompleted = appState.twoWayExchangesCompleted + if (triggerNudge) 1 else 0,
             showProgressiveRecoveryNudge = triggerNudge || appState.showProgressiveRecoveryNudge,
         ),
     )

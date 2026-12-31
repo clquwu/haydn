@@ -1,11 +1,14 @@
 package chat.haydn.app
 
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 import chat.haydn.shared.*
 import chat.haydn.ui.haydn.MessageBarActions
@@ -75,10 +78,10 @@ internal fun spaceMessageBar(
         onReply = if (canWrite) ({ feed.reply(message) }) else null,
         onCopy = if (message.body.isBlank()) null else ({ copyMessage(context, message.body) }),
         onForward = file.let { attached ->
-            if (attached != null) ({ forward(BetaConversation(attached.group, attached.group, "", ""), attached.whole) })
+            if (attached != null) ({ forward(BetaConversation(attached.group, attached.group, "", ""), attached.message) })
             else ({ forward(null, BetaMessage("", fromMe = false, senderName = null, text = message.body, createdAtMs = 0L, timeLabel = "")) })
         },
-        onSaveFile = file?.whole?.fileName?.let { name -> { save(message.id, name) } },
+        onSaveFile = file?.message?.fileName?.let { name -> { save(message.id, name) } },
         onEdit = if (own && canWrite && message.body.isNotBlank()) ({ edit(message.id) }) else null,
         pinned = message.pinned,
         onPin = if (moderate) ({
@@ -112,16 +115,34 @@ internal fun PinnedMessages(space: BetaSpace, cid: String, controller: HaydnBeta
 }
 
 @Composable
-internal fun ConfirmSpaceAction(label: String, detail: String, action: EditorAction, confirm: () -> Unit) {
+internal fun ConfirmSpaceAction(label: String, detail: String, action: EditorAction, confirm: () -> Unit) =
+    ConfirmSpaceAction(label, detail, emptyList(), action) { confirm() }
+
+/** [also] can be done at the same time. All of it is off at first, and [confirm] gets what was chosen. */
+@Composable
+internal fun ConfirmSpaceAction(label: String, detail: String, also: List<String>, action: EditorAction, confirm: (Set<String>) -> Unit) {
     var open by remember { mutableStateOf(false) }
+    var chosen by remember(open) { mutableStateOf(emptySet<String>()) }
     TextButton({ open = true }, SheetControl, enabled = !action.busy,
         colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)) { Text(label) }
     if (open) AlertDialog(
         onDismissRequest = { open = false },
         title = { Text("$label?") },
-        text = { Text(detail) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(detail)
+                for (extra in also) Row(
+                    Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                        .toggleable(extra in chosen, role = Role.Checkbox) { chosen = if (it) chosen + extra else chosen - extra },
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Checkbox(extra in chosen, null)
+                    Text(extra, Modifier.padding(start = 8.dp))
+                }
+            }
+        },
         confirmButton = {
-            TextButton({ open = false; confirm() }, Modifier.heightIn(min = 48.dp), enabled = !action.busy) {
+            TextButton({ val wanted = chosen; open = false; confirm(wanted) }, Modifier.heightIn(min = 48.dp), enabled = !action.busy) {
                 Text(label)
             }
         },

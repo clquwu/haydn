@@ -136,13 +136,14 @@ internal suspend fun whileLetIn(
  */
 internal class SpaceVoiceController(
     appContext: Context,
-    private val meAccountProvider: () -> String,
+    /** The user's account in a Space. */
+    private val meAccountProvider: (spaceId: String) -> String,
     private val hideIpProvider: () -> Boolean,
     private val socks5Provider: () -> String,
-    private val turnCredsProvider: suspend () -> List<TurnCredentials>,
-    private val tokenProvider: suspend (hubUrl: String, accountHex: String) -> String,
+    private val turnCredsProvider: suspend (spaceId: String) -> List<TurnCredentials>,
+    private val tokenProvider: suspend (hubUrl: String, spaceId: String) -> String,
     private val sfuGrantProvider: suspend (hubUrl: String, spaceId: String, channelId: String) -> SpaceSfuGrantInfo? = { _, _, _ -> null },
-    private val onAuthRejected: suspend (hubUrl: String) -> Unit = {},
+    private val onAuthRejected: suspend (hubUrl: String, spaceId: String) -> Unit = { _, _ -> },
     private val onVoiceSnapshot: suspend (SpaceVoiceSnapshot) -> Unit,
     private val sinceStartMs: () -> Long = SystemClock::elapsedRealtime,
 ) {
@@ -293,10 +294,11 @@ internal class SpaceVoiceController(
         leaveLocked()
         val cleanHub = canonicalizeOperatorOriginUrl(hubUrl, allowLanHttp = false)
             ?: throw IllegalArgumentException("Invalid Space hub URL.")
-        val me = meAccountProvider()
+        val me = meAccountProvider(spaceId)
         require(me.isNotBlank()) { "Finish account setup before joining voice." }
 
-        val turnServers = RoomTurnServers(sinceStartMs, turnCredsProvider)
+        val proxy = socks5Provider()
+        val turnServers = RoomTurnServers(sinceStartMs) { turnCredsProvider(spaceId) }
         // With the IP address hidden, no connection can come about without them. It is tried again later.
         suspend fun serversFor(mode: IceTransportMode) = turnServers.current().also {
             check(it.isNotEmpty() || mode != IceTransportMode.RELAY_ONLY) { "No call server can be used right now." }
@@ -351,6 +353,12 @@ internal class SpaceVoiceController(
             var wasIn = false
             while (sessionGen.get() == gen) {
                 try {
+                    // The servers for calls were chosen for the other one, and WebRTC connects to them itself.
+                    if (socks5Provider() != proxy) {
+                        updateVoiceState { it.copy(transportLive = false, statusLabel = "Paused: the proxy changed") }
+                        teardownMeshMedia()
+                        break
+                    }
                     // Revalidate IP-hiding policy on every reconnect attempt!
                     if (hideIpProvider() && iceMode != IceTransportMode.RELAY_ONLY) {
                         updateVoiceState {
@@ -359,7 +367,7 @@ internal class SpaceVoiceController(
                         teardownMeshMedia()
                         break
                     }
-                    val token = tokenProvider(cleanHub, me)
+                    val token = tokenProvider(cleanHub, spaceId)
                     if (sessionGen.get() != gen) break
                     var admitted = false
                     whileLetIn(isIn = { sawSelfInRoom }) { asked -> SpaceWebSocketClient(socks5ProxyAddress = socks5Provider()).streamSession(
@@ -388,7 +396,7 @@ internal class SpaceVoiceController(
                             if (error == "voice_denied" && !sawSelfInRoom) throw VoiceRefused(VOICE_NOT_LET_IN, fromHub = true)
                         },
                         onAuthRejected = {
-                            onAuthRejected(cleanHub)
+                            onAuthRejected(cleanHub, spaceId)
                         },
                         onVoiceState = { snap ->
                             if (sessionGen.get() != gen) return@streamSession

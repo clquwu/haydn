@@ -40,7 +40,7 @@ class HeldQuestionsTest {
         val second = async(Dispatchers.IO) { relay.awaitChanges(listOf(channel), url, "s", listOf(3), 60) }
         asked.next().run {
             assertEquals("""{"names":["$channel"],"since":"s","marks":[3],"wait_seconds":60}""", body)
-            // An older server doesn't say whether it waits.
+            // A server that doesn't say whether it waits.
             answer("""{"since":"s","marks":[3]}""")
         }
         assertFalse(second.await().waits)
@@ -79,13 +79,22 @@ class HeldQuestionsTest {
         fun news(mark: Long, silent: Set<String> = setOf("https://b.example")) =
             News(mapOf("chat" to ChangeMark("https://a.example", "s", mark)), emptyMap(), silent)
         val memory = ChangeMemory()
-        memory.last = news(1)
+        memory.begins(news(1))
         assertTrue(memory.changedSince)
-        memory.last = news(1)
+        memory.begins(news(1))
         assertFalse(memory.changedSince)
-        memory.last = news(2)
+        memory.begins(news(2))
         assertTrue(memory.changedSince)
-        memory.last = news(2, silent = emptySet())
+        memory.begins(news(2, silent = emptySet()))
         assertTrue(memory.changedSince, "a server is back")
+
+        // Something came while the round was still busy with other things, and was read beside it.
+        memory.last = news(3, silent = emptySet())
+        memory.begins(news(3, silent = emptySet()))
+        assertTrue(memory.changedSince, "no round has looked at everything else since")
+        // A server's answer from before that doesn't make it new again.
+        memory.last = news(5, silent = emptySet())
+        memory.begins(news(4, silent = emptySet()))
+        assertEquals(5L, memory.last?.chats?.getValue("chat")?.number)
     }
 }

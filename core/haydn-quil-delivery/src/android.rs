@@ -1,12 +1,10 @@
 //! What `QuilibriumNative.kt` calls. Every call may block, so never from the main thread.
 
-// Keeps its functions in the library.
-extern crate haydn_sia_reader as _;
-
-use crate::{merge, Delivery, Error, Reply, Result};
+use crate::{blind, merge, Delivery, Error, Reply, Result};
 use jni::objects::{JByteArray, JClass, JObject, JString};
-use jni::sys::{jboolean, jbyteArray, jlong, jobjectArray, jstring};
+use jni::sys::{jboolean, jbyteArray, jint, jlong, jobjectArray, jstring};
 use jni::JNIEnv;
+use rand_core::{OsRng, RngCore};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, OnceLock};
 
@@ -368,5 +366,38 @@ extern "system" fn Java_chat_haydn_shared_QuilibriumNative_merge(
     run(&mut env, std::ptr::null_mut(), |env| {
         let [request, own, server] = [request, own, server].map(|bytes| env.convert_byte_array(&bytes));
         Ok(env.byte_array_from_slice(&merge(&request?, &own?, &server?))?.into_raw())
+    })
+}
+
+/// `VoucherNative.kt`. For each: the number, what hides it, and what the server may see, 32 bytes each.
+#[no_mangle]
+extern "system" fn Java_chat_haydn_shared_VoucherNative_hide(mut env: JNIEnv, _: JClass, count: jint) -> jbyteArray {
+    run(&mut env, std::ptr::null_mut(), |env| {
+        let mut all = Vec::new();
+        for _ in 0..count {
+            let (mut number, mut random) = ([0; 32], [0; 64]);
+            OsRng.fill_bytes(&mut number);
+            OsRng.fill_bytes(&mut random);
+            let hidden = blind::hide(number, random);
+            all.extend([hidden.input, hidden.blind.to_bytes(), hidden.shown].concat());
+        }
+        Ok(env.byte_array_from_slice(&all)?.into_raw())
+    })
+}
+
+/// `hidden` as it came from `hide`. For each, 64 bytes that pay together with its number.
+#[no_mangle]
+extern "system" fn Java_chat_haydn_shared_VoucherNative_open(
+    mut env: JNIEnv,
+    _: JClass,
+    key: JByteArray,
+    hidden: JByteArray,
+    signed: JByteArray,
+    proof: JByteArray,
+) -> jbyteArray {
+    run(&mut env, std::ptr::null_mut(), |env| {
+        let [key, hidden, signed, proof] = [key, hidden, signed, proof].map(|bytes| env.convert_byte_array(&bytes));
+        let paid = blind::open(&key?, &hidden?, &signed?, &proof?).ok_or(Error::Other("the server signed with another key"))?;
+        Ok(env.byte_array_from_slice(&paid)?.into_raw())
     })
 }

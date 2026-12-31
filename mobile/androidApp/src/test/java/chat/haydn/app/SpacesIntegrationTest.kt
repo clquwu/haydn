@@ -198,7 +198,7 @@ class SpacesIntegrationTest {
         val restricted = space.copy(manifest = manifest.copy(channels = manifest.channels + announcements + members))
         suspend fun mapped(id: String, roles: List<String> = emptyList(), banned: Boolean = false): Space {
             val access = restricted.manifest.accessFor(id) {
-                SpaceMembersPage(listOf(SpaceMemberInfo(id, id, roles, banned = banned)))
+                pageFor(SpaceMemberInfo(id, id, roles, banned = banned))
             }
             return restricted.toSpace(null, listOf(group), access)
         }
@@ -234,7 +234,7 @@ class SpacesIntegrationTest {
         val vault = manifest.channels[1].copy(minReadPerm = 64, minSendPerm = 64)
         val roles = manifest.copy(roles = manifest.roles + SpaceRoleInfo("planner", "Planner", MANAGE_CHANNELS or 3L))
         suspend fun access(id: String, vararg roleIds: String) =
-            roles.accessFor(id) { SpaceMembersPage(listOf(SpaceMemberInfo(id, id, roleIds.toList()))) }
+            roles.accessFor(id) { pageFor(SpaceMemberInfo(id, id, roleIds.toList())) }
         val planner = access("user", "planner")
         assertTrue(planner.canManage(manifest.channels[0]))
         assertFalse(planner.canManage(vault))
@@ -269,8 +269,7 @@ class SpacesIntegrationTest {
     @Test fun vaultHistoryIsLocalAndNeverMixesWithHostedEvents() {
         val message = BetaMessage("m", fromMe = true, senderName = null, text = "Private",
             createdAtMs = 10, timeLabel = "10:00", reactions = mapOf("a" to "🔥", "b" to "🔥"))
-        val chat = group.copy(messages = listOf(message, message.copy(eventIdHex = "hidden", hiddenLocally = true),
-            message.copy(eventIdHex = "intro", isPreEnrollmentPlaintextIntro = true)))
+        val chat = group.copy(messages = listOf(message, message.copy(eventIdHex = "hidden", hiddenLocally = true)))
         val row = chat.vaultMessages("priv").single()
         assertEquals("m", row.id)
         assertEquals("You", row.author)
@@ -300,14 +299,26 @@ class SpacesIntegrationTest {
         assertFalse("".isShortName)
     }
 
-    @Test fun aVaultSaysWhenAMessageDidNotReachEverybody() {
+    @Test fun aVaultSaysWhenAMessageWasNotSent() {
         val message = BetaMessage("m", fromMe = true, senderName = null, text = "Hi", createdAtMs = 10, timeLabel = "")
         fun shown(change: BetaMessage.() -> BetaMessage) = group.copy(messages = listOf(message.change())).vaultMessages("").single().delivery
         assertEquals(DeliveryState.Failed, shown { copy(delivery = BetaDeliveryStatus.FAILED) })
         assertEquals(DeliveryState.WaitingForConnection, shown { copy(delivery = BetaDeliveryStatus.QUEUED_OFFLINE) })
-        val some = shown { copy(delivery = BetaDeliveryStatus.SENT_TO_SOME, notSentTo = listOf("b"), notSentToNames = listOf("Bob")) }
-        assertTrue(some!!.label().contains("Bob"))
         assertNull(shown { copy(fromMe = false) })
+    }
+
+    @Test fun whoCameToAVaultIsNotAMessageOfSomebody() {
+        val notice = BetaMessage("n", fromMe = false, senderName = null, text = "Carol was added.", createdAtMs = 10, timeLabel = "", isNotice = true)
+        val row = group.copy(messages = listOf(notice)).vaultMessages("").single()
+        assertTrue(row.isNotice)
+        assertEquals("" to "Carol was added.", row.author to row.body)
+        assertTrue(group.copy(messages = listOf(notice)).vaultMessages("carol").isEmpty())
+    }
+
+    @Test fun theOfferOfALargeVaultStaysShort() {
+        assertEquals("Ada, Bob", listOf("Ada", "Bob").shortList())
+        assertEquals("P1, P2, P3, P4, P5, P6", (1..6).map { "P$it" }.shortList())
+        assertEquals("P1, P2, P3, P4, P5 and 245 more", (1..250).map { "P$it" }.shortList())
     }
 
     @Test fun aVaultsSearchFindsWhatItsRowsShow() {
@@ -324,7 +335,7 @@ class SpacesIntegrationTest {
         var asked = 0
         roster.load(manifest, "mod", retryMs = 1) {
             if (++asked < 3) Result.failure(java.io.IOException())
-            else Result.success(SpaceMembersPage(listOf(SpaceMemberInfo("mod", "Mo", listOf("moderator")))))
+            else Result.success(pageFor(SpaceMemberInfo("mod", "Mo", listOf("moderator"))))
         }
         assertTrue(roster.access.channels)
         // After a change to the Space, those from before stay until then.
@@ -351,29 +362,15 @@ class SpacesIntegrationTest {
         assertTrue(deleted.reactions.isEmpty())
         assertEquals("Message deleted", reply.toMessage(manifest, mapOf("one" to event.copy(deleted = true))).replyPreview)
         assertEquals("Reply to an earlier message", reply.toMessage(manifest).replyPreview)
-        assertFalse("an older hub doesn't say", reply.toMessage(manifest).unsigned)
-        assertTrue(reply.copy(signatureVerified = false).toMessage(manifest).unsigned)
+        assertFalse(reply.copy(signatureVerified = true).toMessage(manifest).unsigned)
+        assertTrue("also if the hub says nothing about it", reply.toMessage(manifest).unsigned)
         assertFalse(reply.copy(signatureVerified = false, deleted = true).toMessage(manifest).unsigned)
         assertFalse(reply.copy(signatureVerified = false, privacyTier = SpaceChannelPrivacyTier.MEMBERS_ONLY).toMessage(manifest).unsigned)
     }
 
-    @Test fun ownPermissionsNeedOnlyTheFirstPageOfMembers() = runBlocking {
-        fun member(n: Int, vararg roles: String) = SpaceMemberInfo(n.toString().padStart(5, '0'), "Member $n", roles.toList())
-        val people = List(1_000) { member(it, if (it == 999) "moderator" else "member") }
-        var asked = 0
-        suspend fun access(newHub: Boolean) = manifest.accessFor(people.last().accountIdHex) { cursor ->
-            asked++
-            SpaceMembersPage(people.drop(cursor).take(25), (cursor + 25).takeIf { it < people.size }, me = people.last().takeIf { newHub })
-        }
-        assertTrue(access(newHub = true).messages)
-        assertEquals(1, asked)
-        assertTrue(access(newHub = false).messages)
-        assertEquals(1 + 40, asked)
-    }
-
     @Test fun restrictsManagementByPermissionAndOwnership() = runBlocking {
         suspend fun access(id: String, role: String = "member") = manifest.accessFor(id) {
-            SpaceMembersPage(listOf(SpaceMemberInfo(id, id, listOf(role))))
+            pageFor(SpaceMemberInfo(id, id, listOf(role)))
         }
         assertTrue(access("owner").owner)
         assertTrue(access("admin").roles)
@@ -499,3 +496,6 @@ class SpacesIntegrationTest {
         assertFalse(space.canModerateStageTarget("mod", moderator, "x", isAdmin = boss.admin))
     }
 }
+
+/** What a hub answers to [me]. */
+internal fun pageFor(me: SpaceMemberInfo, vararg others: SpaceMemberInfo) = SpaceMembersPage(others.toList(), me = me, banned = emptyList())

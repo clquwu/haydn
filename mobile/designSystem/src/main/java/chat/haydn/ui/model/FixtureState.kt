@@ -7,14 +7,9 @@ package chat.haydn.ui.model
  */
 object FixtureState {
 
-    fun sample(privacyClaims: Boolean = true): HaydnFixture {
-        val heldExplanation = if (privacyClaims) {
-            "Lucía's phone hasn't been online for 8 days. Your message is stored encrypted on the " +
-                "network and will arrive when it is."
-        } else {
-            "Lucía's phone hasn't been online for 8 days. Your message is stored on the network " +
-                "and will arrive when it is."
-        }
+    fun sample(): HaydnFixture {
+        val heldExplanation = "Lucía's phone hasn't been online for 8 days. Your message is stored encrypted on the " +
+            "network and will arrive when it is."
 
         return HaydnFixture(
             meName = "Maya Okafor",
@@ -26,30 +21,12 @@ object FixtureState {
             conversations = conversations(heldExplanation),
             activeConversationTitle = "Jonas Weber",
             activeConversationTrust = TrustState.Verified(dateLabel = "12 Nov"),
-            activeConversationDevicesLabel = "2 devices",
             threadMessages = jonasThread(),
             parkedNote = heldExplanation,
             recoveryWords = RECOVERY_WORDS,
             devices = devices(),
-            privacyClaims = privacyClaims,
         )
     }
-
-    /** The file states every variant's file card must cover (§2): direct, relay, Sia and expired. */
-    val fileStates: List<FileAttachment> = listOf(
-        FileAttachment("table-confirmation.pdf", "182 KB", FileTransport.Direct),
-        FileAttachment("chapter-4-notes.pdf", "2.1 MB", FileTransport.Relay),
-        FileAttachment(
-            name = "lyon-weekend.zip",
-            sizeLabel = "48.2 MB",
-            transport = FileTransport.Sia(
-                expiryLabel = "2 Dec",
-                downloadingProgress = 30f / 48.2f,
-                progressLabel = "30 of 48.2 MB",
-            ),
-        ),
-        FileAttachment("rehearsal-notes.pdf", "640 KB", FileTransport.Expired),
-    )
 
     private val RECOVERY_WORDS = listOf(
         "orbit", "velvet", "meadow", "cousin", "timber", "almost",

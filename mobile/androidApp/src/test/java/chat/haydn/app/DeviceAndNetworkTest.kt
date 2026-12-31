@@ -3,6 +3,7 @@ package chat.haydn.app
 import android.app.Application
 import androidx.compose.foundation.text.input.clearText
 import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
+import chat.haydn.shared.AndroidVoiceRecorder
 import chat.haydn.shared.AppUpdateState
 import chat.haydn.shared.BetaConversation
 import chat.haydn.shared.BetaDeliveryStatus
@@ -12,7 +13,6 @@ import chat.haydn.shared.DeviceLinkSession
 import chat.haydn.shared.HaydnAppState
 import chat.haydn.shared.LinkedDeviceInfo
 import chat.haydn.shared.HandlePolicy
-import chat.haydn.shared.RelayAttestationStatus
 import chat.haydn.shared.VoiceDraftState
 import chat.haydn.ui.model.DeliveryState
 import java.io.ByteArrayInputStream
@@ -20,6 +20,8 @@ import java.io.File
 import java.io.FilterInputStream
 import java.nio.file.Files
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.yield
@@ -80,41 +82,23 @@ class DeviceAndNetworkTest {
     }
 
     @Test
-    fun networkEditorNormalizesPinsAndAllowsExplicitClearing() {
-        val pin = "A".repeat(96)
-        val input = NetworkPrivacyInput(" 127.0.0.1:9050 ", " https://gateway.example ", "$pin\n\n${pin.lowercase()}", false)
-        assertTrue(input.valid)
+    fun networkEditorTrimsAndAllowsExplicitClearing() {
+        val input = NetworkPrivacyInput(" 127.0.0.1:9050 ")
+        assertFalse(input.invalidProxy)
         assertEquals("127.0.0.1:9050", input.socks)
-        assertEquals("https://gateway.example", input.url)
-        assertEquals(listOf(pin.lowercase()), input.pins)
-        val cleared = NetworkPrivacyInput("", " ", "\n", false)
-        assertTrue(cleared.valid)
-        assertTrue(cleared.pins.isEmpty() && cleared.socks.isEmpty() && cleared.url.isEmpty())
+        val cleared = NetworkPrivacyInput(" ")
+        assertFalse(cleared.invalidProxy)
+        assertTrue(cleared.socks.isEmpty())
     }
 
     @Test
-    fun badNetworkFieldsAreIdentifiedIndividually() {
+    fun aBadProxyAddressIsNoticed() {
         for (proxy in listOf("localhost", "localhost:0", "host:65536", "user@host:80", "host/path:80")) {
-            assertTrue(proxy, NetworkPrivacyInput(proxy, "", "", false).invalidProxy)
+            assertTrue(proxy, NetworkPrivacyInput(proxy).invalidProxy)
         }
         for (proxy in listOf("socks5://127.0.0.1:9050", "socks5h://127.0.0.1:9050", "[::1]:9050")) {
-            assertFalse(proxy, NetworkPrivacyInput(proxy, "", "", false).invalidProxy)
+            assertFalse(proxy, NetworkPrivacyInput(proxy).invalidProxy)
         }
-        assertTrue(NetworkPrivacyInput("", "https://gateway.example/path", "", false).invalidUrl)
-        assertTrue(NetworkPrivacyInput("", "http://gateway.example", "", false).invalidUrl)
-        for (pin in listOf("a".repeat(63), "b".repeat(129), "z".repeat(96))) {
-            assertTrue(NetworkPrivacyInput("", "", pin, false).invalidPin)
-        }
-    }
-
-    @Test
-    fun offlineAttestationIsShownAsHistorical() {
-        val state = HaydnAppState(relayConnected = true)
-        fun status(value: RelayAttestationStatus) = state.copy(relayAttestationStatus = value)
-        assertEquals("Server verification pending", state.relayStatusLabel)
-        assertEquals("Standard server (unattested)", status(RelayAttestationStatus.UNATTESTED_SOFTWARE).relayStatusLabel)
-        assertEquals("Server verification mismatch", status(RelayAttestationStatus.PIN_MISMATCH).relayStatusLabel)
-        assertTrue(status(RelayAttestationStatus.PIN_MISMATCH).copy(relayConnected = false).relayStatusLabel.startsWith("Last check"))
     }
 
     @Test
@@ -182,6 +166,15 @@ class DeviceAndNetworkTest {
         assertNull("the app locked", drafts.replyIn("me", "ada"))
     }
 
+    private fun File.recording(): File? = walk().singleOrNull { it.isFile }
+
+    /** What would be sent. */
+    private suspend fun AndroidVoiceRecorder.said(meanwhile: () -> Unit = {}): String? = coroutineScope {
+        val bytes = async { readFinalizedBytesAsync(state.value.recordingId)?.first }
+        while (!bytes.isCompleted) { yield(); meanwhile() }
+        bytes.await()?.decodeToString()
+    }
+
     @Test
     fun aCallWaitsUntilTheVoiceNoteIsSafeAndTheMicrophoneFree() = runBlocking {
         val folder = Files.createTempDirectory("voice").toFile()
@@ -194,7 +187,7 @@ class DeviceAndNetworkTest {
         val recorder = notes.inChat("me", "ada").recorder
         recorder.startRecording()
         waiting.removeFirst().run()
-        val file = File(recorder.state.value.filePath!!).apply { writeText("what was said") }
+        folder.recording()!!.writeText("what was said")
         var atCall: VoiceDraftState.Phase? = null
         val call = launch {
             notes.letGo()
@@ -207,7 +200,8 @@ class DeviceAndNetworkTest {
             yield()
         }
         assertEquals(VoiceDraftState.Phase.REVIEW, atCall)
-        assertEquals("what was said", file.readText())
+        assertNull("it is only in memory now", folder.recording())
+        assertEquals("what was said", recorder.said { waiting.removeFirstOrNull()?.run() })
         folder.deleteRecursively()
         Unit
     }
@@ -277,7 +271,7 @@ class DeviceAndNetworkTest {
         val notes = VoiceNotes(app) { it.run() }
         val ada = notes.inChat("me", "ada")
         val bob = notes.inChat("me", "bob")
-        fun VoiceNote.record() = recorder.startRecording().also { File(recorder.state.value.filePath!!).writeText("what was said") }
+        fun VoiceNote.record() = recorder.startRecording().also { folder.recording()!!.writeText("said to ${if (this === ada) "Ada" else "Bob"}") }
         ada.record()
         val recording = ada.recorder.state.value
         ada.recorder.startRecording()
@@ -285,11 +279,17 @@ class DeviceAndNetworkTest {
         notes.pause()
         assertEquals("another chat is open now", VoiceDraftState.Phase.REVIEW, ada.recorder.state.value.phase)
         ada.recorder.startRecording()
-        assertEquals(recording.filePath, ada.recorder.state.value.filePath)
+        assertEquals("said to Ada", ada.recorder.said())
         assertFalse(bob.exists)
         bob.record()
-        assertNotEquals("made in the same moment", recording.filePath, bob.recorder.state.value.filePath)
+        bob.recorder.stopForReview()
+        assertEquals("said to Bob", bob.recorder.said())
+        assertEquals("sending it can fail, so it is still there", "said to Bob", bob.recorder.said())
+        assertEquals("said to Ada", ada.recorder.said())
         bob.discard()
+        assertFalse(bob.exists)
+        assertNull(bob.recorder.readFinalizedBytesAsync(1))
+        assertNull("nothing of a stopped one is a file", folder.recording())
 
         val answer = CompletableDeferred<Unit>()
         ada.send(this) { answer.await() }
@@ -301,7 +301,7 @@ class DeviceAndNetworkTest {
         while (ada.sending) yield()
         val chat = BetaConversation("ada", "ada", "Ada", "ada")
         notes.keepOnly(HaydnAppState(meAccountIdHex = "me", conversations = listOf(chat)))
-        assertEquals("what was said", File(recording.filePath!!).readText())
+        assertEquals("said to Ada", ada.recorder.said())
         assertSame(ada, notes.inChat("me", "ada"))
         notes.keepOnly(HaydnAppState(meAccountIdHex = "me"))
         assertEquals("the chat is gone", 0, folder.walk().count { it.isFile })
@@ -339,7 +339,8 @@ class DeviceAndNetworkTest {
 
     @Test
     fun everyStepOfTheSetupLeadsBackToTheFirst() {
-        for (step in SetupStep.entries) {
+        assertNull("the account is there already", SetupStep.Lock.before)
+        for (step in SetupStep.entries - SetupStep.Lock) {
             val way = generateSequence(step) { it.before }.toList()
             assertEquals(SetupStep.Welcome, way.last())
             assertEquals(way.size, way.toSet().size)

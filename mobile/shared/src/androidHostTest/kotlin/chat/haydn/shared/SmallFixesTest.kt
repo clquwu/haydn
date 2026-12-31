@@ -24,16 +24,6 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
 
-class UsernameRequestTest {
-    private fun request(sealed: String) = PendingHandleRequest(id = 1, handle = "bob", senderAccount = "a", senderDisplayName = "", introText = "", sealedRequestJson = sealed, createdAtMs = 1)
-
-    @Test
-    fun theProofCoversWhatWasSent() {
-        assertEquals("haydn.handle.intro.v4", request("{}").proofScope)
-        assertEquals("haydn.handle.intro.v3", request("").proofScope)
-    }
-}
-
 class LostMessagesTest {
     private val asked = mutableListOf<String>()
 
@@ -102,21 +92,6 @@ class LostMessagesTest {
     }
 }
 
-class InviteServersTest {
-    private val own = listOf("https://a.example/", "https://b.example", "https://c.example", "https://a.example")
-
-    @Test
-    fun invitesAreSpreadOverServersThatAnswer() {
-        val first = (1..60).map { serversForInvite("invite $it", own) { false }.first() }
-        assertEquals(setOf("https://a.example", "https://b.example", "https://c.example"), first.toSet())
-        repeat(20) { round ->
-            val order = serversForInvite("invite $round", own) { it == "https://b.example" }
-            assertEquals(3, order.size)
-            assertEquals("https://b.example", order.last(), "still tried when no other works")
-        }
-    }
-}
-
 class RecordingTimeTest {
     @Test
     fun aRecordingIsNeverTooLongToSend() {
@@ -165,6 +140,57 @@ class TurnCheckTest {
         assertEquals(mine, callServers("me", OperatorFailoverPool(servers.reversed()), 0), "always the same ones")
         pool.recordFailure(mine[0], OperatorCapability.TURN, 0)
         assertEquals(listOf(mine[1], mine[2], mine[0]), callServers("me", pool, 1))
+    }
+
+    @Test
+    fun withAHiddenAddressTheCloseServerComesFirst() {
+        val (here, far) = "https://near.example" to "https://far.example"
+        val days = (1L..3L).toList()
+        val delays = ServerDelays(mapOf(ServerDelays.wayOf(here, far) to days.associateWith { 60 }, ServerDelays.wayOf(far, here) to days.associateWith { 240 }))
+        val pool = OperatorFailoverPool(listOf(far, here))
+        repeat(20) { assertEquals(listOf(here, far), callServers("account $it", pool, 0, delays = delays)) }
+        pool.recordFailure(here, OperatorCapability.TURN, 0)
+        assertEquals(far, callServers("me", pool, 1, delays = delays).first())
+    }
+
+    /** One of ours and one that only passes requests on otherwise, so that the call can take the closer one. */
+    @Test
+    fun aCallAsksTwoOperators() {
+        val list = ServerList(1, 1, listOf(
+            ListedServer("https://a.example", "Haydn", identity = "0".repeat(64), known = true), ListedServer("https://b.example", "Haydn", identity = "0".repeat(64), known = true), ListedServer("https://ny.example", "Club", identity = "0".repeat(64)),
+        ))
+        val ours = list.servers.filter { it.known }.map { it.address }
+        val ny = "https://ny.example"
+        val pool = OperatorFailoverPool(ours)
+        for (me in 1..30) {
+            val asked = callServers("account $me", pool, 0, ServerChoice(list), alsoAt = listOf(ny))
+            assertTrue(ny in asked.take(2) && asked.take(2).any { it in ours }, "$asked")
+            assertEquals((ours + ny).toSet(), asked.toSet())
+            assertEquals(ours.toSet(), callServers("account $me", pool, 0, ServerChoice(list)).toSet(), "it doesn't know this account")
+        }
+        // One of ours is down: the other one, not New York alone.
+        pool.recordFailure(ours[0], OperatorCapability.TURN, 0)
+        for (me in 1..30) assertEquals(setOf(ours[1], ny), callServers("account $me", pool, 1, ServerChoice(list), alsoAt = listOf(ny)).take(2).toSet())
+    }
+
+    @Test
+    fun theServerThatAnswersFirstCarriesTheCall() = runBlocking {
+        val here = InetAddress.getLoopbackAddress()
+        fun server(afterMs: Long) = DatagramSocket(0, here).also { socket ->
+            thread(isDaemon = true) {
+                runCatching {
+                    val question = DatagramPacket(ByteArray(100), 100)
+                    socket.receive(question)
+                    Thread.sleep(afterMs)
+                    val reply = "01130000".hexToByteArray() + question.data.copyOfRange(4, 20)
+                    socket.send(DatagramPacket(reply, reply.size, question.socketAddress))
+                }
+            }
+        }
+        val sockets = listOf(DatagramSocket(0, here), server(250), server(0))
+        val (silent, far, near) = sockets.map { TurnCredentials(listOf("turn:127.0.0.1:${it.localPort}?transport=udp", "turn:127.0.0.1:${it.localPort}?transport=tcp"), "u", "p", 600) }
+        assertEquals(listOf(near, far, silent).map { it.urls[0] }, withoutNeedlessTcp(listOf(silent, far, near), network = 3).map { it.urls[0] })
+        sockets.forEach { it.close() }
     }
 
     @Test
@@ -243,13 +269,9 @@ class SavedSizeTest {
         )))
         val written = short.encodeToString(bundle)
         assertEquals(bundle, short.decodeFromString(written))
-        assertEquals(bundle, short.decodeFromString(full.encodeToString(bundle)), "saved by an older app")
+        assertEquals(bundle, short.decodeFromString(full.encodeToString(bundle)))
         assertTrue(written.length * 10 < full.encodeToString(bundle).length * 7)
-        val older = written.replace("\"text\":", """"reactions":{},"isSmallPhoto":false,"mediaMirrors":[],"isPreEnrollmentPlaintextIntro":false,"notSentTo":[],"copiesWaiting":false,"notSentToNames":[],"hiddenLocally":false,"isNotice":false,"text":""")
-        assertEquals(bundle, short.decodeFromString(older), "saved by the last version")
-        println("500 messages: ${older.length} characters before, ${written.length} now")
-        assertTrue(written.length * 2 < older.length)
-        val filled = message.copy(reactions = mapOf("b" to "x"), mediaMirrors = listOf("s"), notSentTo = listOf("b"), copiesWaiting = true, hiddenLocally = true, isNotice = true, isSmallPhoto = true)
+        val filled = message.copy(reactions = mapOf("b" to "x"), file = ChatFile("a", "b", "c", 9, listOf("s"), 4, 3), hiddenLocally = true, isNotice = true)
         assertEquals(filled, short.decodeFromString<BetaMessage>(short.encodeToString(filled)))
         assertFalse("null" in written)
     }
@@ -322,7 +344,7 @@ class FirstKeysTest {
     private val real = SealedServerKeys(ByteArray(32) { 1 }, ByteArray(32) { 2 })
     private val madeUp = SealedServerKeys(ByteArray(32) { 3 }, ByteArray(32) { 4 })
     private fun keys(vararg named: SealedServerKeys, trustsOne: Boolean = false, itself: (() -> SealedServerKeys?)? = null) =
-        firstKeys("https://new.example", named.toList(), trustsOne, itself)
+        firstKeys("https://new.example", named.toList(), trustsOne, itself = itself)
 
     @Test
     fun oneServerAloneIsNotBelieved() {
@@ -334,6 +356,13 @@ class FirstKeysTest {
         assertSame(real, keys(itself = { real }))
         assertSame(real, keys(real, real, itself = { error("not needed") }))
         assertSame(real, keys(real, trustsOne = true))
+    }
+
+    @Test
+    fun twoServersOfOneOperatorCountAsOne() {
+        val same = listOf(madeUp, madeUp)
+        assertNull(firstKeys("https://new.example", same, trustsOne = false, independent = false, itself = null))
+        assertFailsWith<ServerKeyChangedException> { firstKeys("https://new.example", same, trustsOne = false, independent = false) { real } }
     }
 }
 
@@ -389,7 +418,7 @@ class LocalFormatTest {
 }
 
 class SpacesToDeleteTest {
-    private fun space(id: String, owner: String) = BetaSpace(SpaceManifestInfo(spaceId = id, name = "Space $id", founderAccountHex = owner))
+    private fun space(id: String, owner: String) = BetaSpace(SpaceManifestInfo(spaceId = id, name = "Space $id", founderAccountHex = owner), me = "me")
 
     @Test
     fun aSpaceThatSomebodyJustHandedOverIsNotDeletedUnasked() {
@@ -410,26 +439,30 @@ class SpacesToDeleteTest {
 class AskingByUsernameTest {
     private val now = 1_800_000_000_000L
     private val day = 86_400_000L
-    private fun found(server: String, account: String = "b0") = ExactHandleLookup("bob", account, "", originOperatorUrl = server)
+    private fun found(server: String, account: String = "b0") = ExactHandleLookup("bob", account, originOperatorUrl = server)
+    private var taken = 0
+    private fun PersistedBetaBundle.ask(name: String, found: ExactHandleLookup, hello: String, nowMs: Long) =
+        requestTo(name, found, hello, nowMs) { taken++; AskingAccounts(testMe, testMe, "key") }
     private fun PersistedBetaBundle.after(asked: Pair<String, PendingOutgoingHandleRequest>, change: PendingOutgoingHandleRequest.() -> PendingOutgoingHandleRequest) =
         copy(pendingOutgoingHandles = pendingOutgoingHandles + (asked.first to asked.second.copy(sealedRequestJson = "sealed").change()))
 
     @Test
     fun anotherTryIsTheSameRequestToTheSameServer() {
-        val first = PersistedBetaBundle().requestTo("bob", found("https://a.example"), "at four", now)
+        val first = PersistedBetaBundle().ask("bob", found("https://a.example"), "at four", now)
         assertEquals("bob", first.first)
         for (submitted in listOf(true, false)) {
             val waiting = PersistedBetaBundle().after(first) { copy(submitted = submitted) }
             // Bob is on both servers, and the first one doesn't answer now.
-            val (key, again) = waiting.requestTo("bob", found("https://b.example"), "at five", now + day)
+            val (key, again) = waiting.ask("bob", found("https://b.example"), "at five", now + day)
             assertEquals(waiting.pendingOutgoingHandles, mapOf(key to again), "the same hello too, because the server may have it")
         }
+        assertEquals(1, taken, "and the same accounts")
     }
 
     @Test
     fun aRequestThatTheServerForgotIsSentAnew() {
-        val first = PersistedBetaBundle().requestTo("bob", found("https://a.example"), "at four", now)
-        val (key, again) = PersistedBetaBundle().after(first) { copy(submitted = true) }.requestTo("bob", found("https://b.example"), "at five", now + 31 * day)
+        val first = PersistedBetaBundle().ask("bob", found("https://a.example"), "at four", now)
+        val (key, again) = PersistedBetaBundle().after(first) { copy(submitted = true) }.ask("bob", found("https://b.example"), "at five", now + 31 * day)
         assertEquals("bob" to first.second.copy(createdAtMs = now + 31 * day, introText = "at five", originOperatorUrl = "https://b.example"), key to again)
     }
 
@@ -441,13 +474,13 @@ class AskingByUsernameTest {
 
     @Test
     fun aUsernameThatChangedHandsKeepsBothRequests() {
-        val waiting = PersistedBetaBundle().let { it.after(it.requestTo("bob", found("https://a.example"), "hi", now)) { copy(submitted = true) } }
-        val other = waiting.requestTo("bob", found("https://a.example", account = "c0"), "hello", now)
+        val waiting = PersistedBetaBundle().let { it.after(it.ask("bob", found("https://a.example"), "hi", now)) { copy(submitted = true) } }
+        val other = waiting.ask("bob", found("https://a.example", account = "c0"), "hello", now)
         val both = waiting.after(other) { copy(submitted = true) }
         assertEquals(listOf("b0", "c0"), both.pendingOutgoingHandles.values.map { it.targetAccount })
         assertEquals(listOf("bob"), both.pendingOutgoingHandles.values.map { it.handle }.distinct())
         for (account in listOf("b0", "c0")) {
-            assertEquals(both.pendingOutgoingHandles.values.single { it.targetAccount == account }, both.requestTo("bob", found("https://a.example", account), "hi again", now).second)
+            assertEquals(both.pendingOutgoingHandles.values.single { it.targetAccount == account }, both.ask("bob", found("https://a.example", account), "hi again", now).second)
         }
     }
 
@@ -455,7 +488,7 @@ class AskingByUsernameTest {
     @Test
     fun aRequestDoesNotKeepAServerInTheList() {
         val asked = PersistedBetaBundle(appState = HaydnAppState(relayUrls = listOf("https://a.example", "https://b.example")), handleDiscoveryReconciled = true)
-            .let { it.after(it.requestTo("bob", found("https://a.example"), "hi", now)) { copy(submitted = true) } }
+            .let { it.after(it.ask("bob", found("https://a.example"), "hi", now)) { copy(submitted = true) } }
         assertEquals(emptyList(), asked.usernameWorkOn { it == "https://a.example" })
         val without = asked.copy(appState = asked.appState.copy(relayUrls = listOf("https://b.example")))
         assertEquals(setOf("https://a.example"), without.chatServers(), "its answer is still fetched")
@@ -466,12 +499,10 @@ class AskingByUsernameTest {
 class InvitesThatEndTest {
     @Test
     fun nobodyWaitsForeverForAServerThatIsGone() {
-        val invite = PendingOutgoingInvite("t", "b0", "Bob", "", "", expiresAtMs = 1_000L)
+        val invite = PendingOutgoingInvite("t", "b0", "Bob", "", "", expiresAtMs = 1_000L, sealedIntroJson = "{}", me = testMe, creatorReal = "real", replyKeyHex = "")
         val day = 86_400_000L
         assertFalse(invite.isExpired(999) || invite.isOver(20 * day))
         assertTrue(invite.isExpired(1_000) && invite.isOver(31 * day))
-        // Older versions didn't note when it ends.
-        assertFalse(invite.copy(expiresAtMs = 0).run { isExpired(day) || isOver(100 * day) })
     }
 
     @Test
@@ -498,6 +529,13 @@ class OnlyServerIsTheGatewayTest {
     }
 
     @Test
+    fun aServerThatCannotTellWhatChangedIsAnError() {
+        localServer().onRequest { socket, _, _ -> socket.reply("404 Not Found") }.use { server ->
+            assertFailsWith<IOException> { runBlocking { HttpRelayClient(listOf(server.url), autoTwoHopOhttp = false).changeName(server.url) { "proof" } } }
+        }
+    }
+
+    @Test
     fun norWhenTheProxyOrTheGatewayIsDown() {
         val requests = AtomicInteger()
         val down = localServer().use { it.localPort }
@@ -508,7 +546,7 @@ class OnlyServerIsTheGatewayTest {
                 { it.postWake("cc".repeat(16), WakeKind.entries.first(), server.url) },
                 { it.checkWake(listOf("cc".repeat(16)), server.url) },
                 { it.awaitChanges(listOf("a"), server.url, "b", listOf(1L), seconds = 1) },
-                { it.fetchAttestation(server.url) },
+                { it.lookupExactHandle("alice") },
             )
             for (ask in asks) for (relay in listOf(
                 HttpRelayClient(listOf(server.url), socks5ProxyAddress = "127.0.0.1:$down", autoTwoHopOhttp = false),
@@ -551,8 +589,8 @@ class SentDraftsTest {
     @Test
     fun aClockThatWasSetBackKeepsNoServerOut() {
         val pool = OperatorFailoverPool(listOf("https://a.example"))
-        pool.recordFailure("https://a.example", OperatorCapability.WAKE, 10_000_000)
-        assertEquals(emptyList(), pool.withoutRecentFailure(OperatorCapability.WAKE, 10_010_000))
-        assertEquals(listOf("https://a.example"), pool.withoutRecentFailure(OperatorCapability.WAKE, 1_000_000))
+        pool.recordFailure("https://a.example", OperatorCapability.TURN, 10_000_000)
+        assertEquals(emptyList(), pool.withoutRecentFailure(OperatorCapability.TURN, 10_010_000))
+        assertEquals(listOf("https://a.example"), pool.withoutRecentFailure(OperatorCapability.TURN, 1_000_000))
     }
 }

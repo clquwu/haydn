@@ -6,5 +6,8 @@
         tools:replace="android:networkSecurityConfig">
         <!-- Lets this build use servers on the same computer. A release never has it. See isTestBuild. -->
         <meta-data android:name="chat.haydn.TEST_BUILD" android:value="true" />
+        <!-- Make the app fail on purpose, see CrashTest. -->
+        <receiver android:name="chat.haydn.app.CrashTest" android:exported="true" tools:ignore="ExportedReceiver" />
+        <provider android:name="chat.haydn.app.CrashAtStart" android:authorities="${applicationId}.crash-at-start" android:exported="false" />
     </application>
 </manifest>

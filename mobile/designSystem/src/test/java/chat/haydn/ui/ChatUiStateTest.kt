@@ -95,13 +95,11 @@ class ChatUiStateTest {
     }
 
     @Test
-    fun normalTrustNeverOverridesThePrivacyFlag() {
-        val preview = FixtureState.sample(privacyClaims = false)
+    fun aChatIsPrivateOnceItIsSetUp() {
         for (trust in listOf(TrustState.Unverified, TrustState.Verified("12 Nov"))) {
-            val chat = preview.copy(activeConversationTrust = trust)
-            assertEquals("Chat preview", chat.chatStatus)
+            val chat = FixtureState.sample().copy(activeConversationTrust = trust)
+            assertEquals("Private chat", chat.chatStatus)
             assertEquals("Setting up private chat…", chat.copy(isEnrolling = true).chatStatus)
-            assertEquals("Private chat", chat.copy(privacyClaims = true).chatStatus)
         }
     }
 

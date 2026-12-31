@@ -1,24 +1,10 @@
 package chat.haydn.shared
 
-import kotlinx.coroutines.CancellationException
-import android.content.Context
-import android.os.Build
 import android.util.Base64
-import kotlinx.coroutines.CoroutineDispatcher
-import kotlinx.coroutines.CoroutineScope
+import kotlin.random.Random
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.ExperimentalCoroutinesApi
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.coppice.client.CoppiceAccount
-import org.coppice.client.CoppiceApprovalPolicy
-import org.coppice.client.CoppiceBootstrap
 import org.coppice.client.CoppiceByteTransport
 import org.coppice.client.CoppiceEndpoint
 import org.coppice.client.CoppiceFailure
@@ -30,17 +16,16 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.IOException
-import java.text.SimpleDateFormat
-import java.util.Date
 
 internal fun AndroidHaydnBetaController.bindOwnerAnchor(
     groupIdHex: String,
     ownerPublicKeyHex: String,
     scopeBytes: ByteArray,
     expiresSecs: Long,
+    me: ChatAccount? = bundle.accountOf(groupIdHex),
 ): JSONObject {
-    val stmtJson = requireNotNull(bundle.myLatestStatementJson) { "Missing own statement" }
-    return withAccount { acct ->
+    val stmtJson = requireNotNull(me?.statementJson ?: bundle.myLatestStatementJson) { "Missing own statement" }
+    return withAccount(me) { acct ->
         val cmd = JSONObject()
             .put("op", "bind_owner")
             .put("statement", JSONObject(stmtJson))
@@ -90,8 +75,9 @@ internal fun AndroidHaydnBetaController.bindBootstrapRequest(
     scopeBytes: ByteArray,
     expiresSecs: Long,
 ): JSONObject {
-    val stmtJson = requireNotNull(bundle.myLatestStatementJson) { "Missing own statement" }
-    return withAccount { acct ->
+    val me = bundle.accountOf(groupIdHex)
+    val stmtJson = requireNotNull(me?.statementJson ?: bundle.myLatestStatementJson) { "Missing own statement" }
+    return withAccount(me) { acct ->
         val cmd = JSONObject()
             .put("op", "bind_bootstrap")
             .put("statement", JSONObject(stmtJson))
@@ -148,8 +134,10 @@ internal fun AndroidHaydnBetaController.signAsyncDeviceDocument(
     scopeLabel: String,
     transcriptBytes: ByteArray,
     expiresSecs: Long,
+    /** Null for the user's own account, also about a chat that has one. */
+    me: ChatAccount? = bundle.accountOf(groupHex),
 ): JSONObject {
-    val stmtJson = requireNotNull(bundle.myLatestStatementJson) { "Missing own statement" }
+    val stmtJson = requireNotNull(me?.statementJson ?: bundle.myLatestStatementJson) { "Missing own statement" }
     val stmtObj = JSONObject(stmtJson)
     val stmtRev = stmtObj.getLong("revision")
     val nonceHex = PlatformCrypto.randomBytes(32).toHexLower()
@@ -161,7 +149,7 @@ internal fun AndroidHaydnBetaController.signAsyncDeviceDocument(
         .put("scope", scopeHex)
         .put("revision", 1)
         .put("digest", digestHex)
-    val sigHex = withAccount { acct ->
+    val sigHex = withAccount(me) { acct ->
         decodeOk(
             acct.call(
                 JSONObject()
@@ -175,7 +163,7 @@ internal fun AndroidHaydnBetaController.signAsyncDeviceDocument(
     }
     return JSONObject()
         .put("kind", "device_doc_v1")
-        .put("device", bundle.appState.meDeviceIdHex)
+        .put("device", me?.deviceIdHex ?: bundle.appState.meDeviceIdHex)
         .put("statement_revision", stmtRev)
         .put("expires", expiresSecs)
         .put("nonce", nonceHex)
@@ -325,29 +313,15 @@ internal fun AndroidHaydnBetaController.requireDeviceSignature(
     decodeOk(CoppiceIdentity.call(cmd))
 }
 
-private fun AndroidHaydnBetaController.resolveMailboxChannelAndCap(
-    logicalChannelId: String,
-): Pair<String, String?> {
-    val rest = logicalChannelId.removePrefix("enroll-")
-    if (rest != logicalChannelId) {
-        when {
-            rest.endsWith("-to-owner") -> {
-                val gid = rest.removeSuffix("-to-owner")
-                val meta = bundle.conversationMeta[gid]
-                if (meta != null && meta.toOwnerMailboxChannel.isNotEmpty() && meta.toOwnerMailboxCap.isNotEmpty()) {
-                    return meta.toOwnerMailboxChannel to meta.toOwnerMailboxCap
-                }
-            }
-            rest.endsWith("-to-joiner") -> {
-                val gid = rest.removeSuffix("-to-joiner")
-                val meta = bundle.conversationMeta[gid]
-                if (meta != null && meta.toJoinerMailboxChannel.isNotEmpty() && meta.toJoinerMailboxCap.isNotEmpty()) {
-                    return meta.toJoinerMailboxChannel to meta.toJoinerMailboxCap
-                }
-            }
-        }
+/** The mailbox and its key for [name], "enroll-<chat>-to-owner" or "-to-joiner". Only this phone knows that name: the server would see from it which chat a letter belongs to. */
+private fun AndroidHaydnBetaController.mailboxOf(name: String): Pair<String, String> {
+    val meta = bundle.conversationMeta[name.removePrefix("enroll-").substringBefore("-to-")]
+    val mailbox = when {
+        meta == null -> null
+        name.endsWith("-to-owner") -> meta.toOwnerMailboxChannel to meta.toOwnerMailboxCap
+        else -> meta.toJoinerMailboxChannel to meta.toJoinerMailboxCap
     }
-    return logicalChannelId to null
+    return mailbox?.takeIf { it.first.isNotEmpty() && it.second.isNotEmpty() } ?: throw IOException("This chat has no mailbox")
 }
 
 internal suspend fun AndroidHaydnBetaController.postSignedMailbox(
@@ -361,7 +335,7 @@ internal suspend fun AndroidHaydnBetaController.postSignedMailbox(
     },
 ) {
     bringSetupRecords(channelId, payloadObj.optString("step"))
-    val (wireChannel, capToken) = resolveMailboxChannelAndCap(channelId)
+    val (mailbox, key) = mailboxOf(channelId)
     val b64 = Base64.encodeToString(payloadObj.toString().toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
     val reqJson = JSONObject().put("payload_b64", b64)
     // Audit Codex R14-H03: include validated stage `replace_key` so periodic renewals coalesce
@@ -371,11 +345,10 @@ internal suspend fun AndroidHaydnBetaController.postSignedMailbox(
     }
     val bodyBytes = reqJson.toString().toByteArray(Charsets.UTF_8)
     relayClient().postMailbox(
-        wireChannel,
+        mailbox,
         bodyBytes,
-        proofSigner("POST", "/v1/mailbox/$wireChannel", bodyBytes),
         strictOperatorUrl = strictOperatorUrl?.ifEmpty { null },
-        mailboxCapTokenHex = capToken,
+        mailboxCapTokenHex = key,
     )
 }
 
@@ -384,14 +357,12 @@ internal suspend fun AndroidHaydnBetaController.pollSignedMailbox(
     afterSeq: Long,
     strictOperatorUrl: String? = null,
 ): List<MailboxMessage> {
-    val (wireChannel, capToken) = resolveMailboxChannelAndCap(channelId)
-    val target = "/v1/mailbox/$wireChannel?after=$afterSeq"
+    val (mailbox, key) = mailboxOf(channelId)
     return relayClient().pollMailbox(
-        wireChannel,
+        mailbox,
         afterSeq,
-        proofSigner("GET", target),
         strictOperatorUrl = strictOperatorUrl?.ifEmpty { null },
-        mailboxCapTokenHex = capToken,
+        mailboxCapTokenHex = key,
     )
 }
 
@@ -437,7 +408,6 @@ internal data class PendingOwnerDecisionMeta(
     val isHandleFlow: Boolean,
     val inviteToken: String,
     val handleReqId: Long,
-    val helloWasReadable: Boolean = false,
 )
 
 /** Audit R5-H06: atomically write & fsync `owner.ns` mapping file using tmp + fsync + Os.rename + dir fsync! */
@@ -504,20 +474,9 @@ internal suspend fun AndroidHaydnBetaController.replayPendingOwnerDecision(pendi
     val strictOp = pending.originOperatorUrl.ifEmpty { null }
     val metaForDecision = bundle.conversationMeta[pending.groupIdHex]
     val nowSecsReplay = PlatformCrypto.nowEpochMillis() / 1000L
-    // Audit Codex R15-M03: persist a stable legacy creation baseline BEFORE replay and enforce the
+    // Audit Codex R15-M03: enforce the
     // 30-day absolute deadline on BOTH anchor regeneration AND renewal-capable decision submissions!
-    val createdBaseline = metaForDecision?.acceptanceDecisionCreatedSecs?.takeIf { it > 0L }
-        ?: metaForDecision?.lastDecisionRefreshSecs?.takeIf { it > 0L }
-        ?: nowSecsReplay
-    if (metaForDecision != null && metaForDecision.acceptanceDecisionCreatedSecs == 0L) {
-        commitBundle(
-            bundle.copy(
-                conversationMeta = bundle.conversationMeta + (
-                    pending.groupIdHex to metaForDecision.copy(acceptanceDecisionCreatedSecs = createdBaseline)
-                    ),
-            ),
-        )
-    }
+    val createdBaseline = metaForDecision?.acceptanceDecisionCreatedSecs ?: nowSecsReplay
     if ((nowSecsReplay - createdBaseline) >= 30L * 86_400L) {
         val expiredNote = "This request expired after 30 days. Ask your contact for a new invite."
         val nextMetaMap = if (bundle.conversationMeta.containsKey(pending.groupIdHex)) {
@@ -577,20 +536,8 @@ internal suspend fun AndroidHaydnBetaController.replayPendingOwnerDecision(pendi
     )
     var terminalFailureNote: String? = null
     if (pending.isHandleFlow) {
-        val target = "/v1/handles/requests/${pending.handleReqId}/decision"
-        val bodyBytes = JSONObject()
-            .put("accept", true)
-            .put("block_sender", false)
-            .put("decision_payload", freshPayloadJson)
-            .toString()
-            .toByteArray(Charsets.UTF_8)
         try {
-            relayClient().decideHandleRequest(
-                pending.handleReqId,
-                bodyBytes,
-                proofSigner("POST", target, bodyBytes),
-                strictOperatorUrl = strictOp,
-            )
+            sendHandleAnswer(pending.handleReqId, freshPayloadJson, checkNotNull(metaForDecision) { "The chat was deleted" }.peerSide, pending.replyKeyHex, pending.originOperatorUrl)
         } catch (io: IOException) {
             val msg = io.message.orEmpty()
             when {
@@ -644,19 +591,9 @@ internal suspend fun AndroidHaydnBetaController.replayPendingOwnerDecision(pendi
             ),
         )
     } else {
-        val target = "/v1/invites/${pending.inviteToken}/decision"
-        val bodyBytes = JSONObject()
-            .put("accept", true)
-            .put("decision_payload", freshPayloadJson)
-            .toString()
-            .toByteArray(Charsets.UTF_8)
         try {
-            relayClient().decideInvite(
-                pending.inviteToken,
-                bodyBytes,
-                proofSigner("POST", target, bodyBytes),
-                strictOperatorUrl = strictOp,
-            )
+            val chat = checkNotNull(metaForDecision) { "The chat was deleted" }
+            sendInviteAnswer(pending.inviteToken, freshPayloadJson, chat.peerSide, pending.replyKeyHex, pending.originOperatorUrl, chat.me)
         } catch (io: IOException) {
             val msg = io.message.orEmpty()
             when {
@@ -666,26 +603,6 @@ internal suspend fun AndroidHaydnBetaController.replayPendingOwnerDecision(pendi
                     terminalFailureNote = "Someone already answered this invite differently."
                 else -> throw io
             }
-        }
-        val verified = bundle.verifiedIntroductions[pending.inviteToken]
-        val pubMeta = bundle.publishedInviteOffers[pending.inviteToken]
-        val slot = verified?.offerSlot ?: pubMeta?.slot
-        val offerId = verified?.offerIdHex?.ifEmpty { null } ?: pubMeta?.offerIdHex
-        val retireEntry = if (slot != null && !offerId.isNullOrEmpty()) {
-            PendingIntroSlotRetirement(
-                slot = slot,
-                offerIdHex = offerId,
-                receiptHex = verified?.receiptHex,
-                sdkOfferExpiresSecs = maxOf(verified?.sdkOfferExpiresSecs ?: 0L, pubMeta?.sdkOfferExpiresSecs ?: 0L),
-                expiresAtMs = pubMeta?.expiresAtMs ?: 0L,
-            )
-        } else null
-        val retiredOk = retireEntry != null &&
-            retireAndAcknowledgeIntroductionSlot(retireEntry.slot, retireEntry.offerIdHex, retireEntry.receiptHex)
-        val nextRetirements = if (retireEntry != null && !retiredOk) {
-            (bundle.pendingSlotRetirements + retireEntry).distinctBy { it.slot to it.offerIdHex }
-        } else {
-            bundle.pendingSlotRetirements
         }
         val nextMetaMap = if (terminalFailureNote != null && bundle.conversationMeta.containsKey(pending.groupIdHex)) {
             liveFencedConversations.add(pending.groupIdHex)
@@ -723,7 +640,6 @@ internal suspend fun AndroidHaydnBetaController.replayPendingOwnerDecision(pendi
                 pendingOwnerDecisions = bundle.pendingOwnerDecisions - pending.key,
                 verifiedIntroductions = bundle.verifiedIntroductions - pending.inviteToken,
                 publishedInviteOffers = bundle.publishedInviteOffers - pending.inviteToken,
-                pendingSlotRetirements = nextRetirements,
                 appState = bundle.appState.copy(
                     conversations = nextConvos,
                     activeInviteCode = if (clearActiveInvite) null else bundle.appState.activeInviteCode,
@@ -747,6 +663,11 @@ internal suspend fun AndroidHaydnBetaController.createDirectDmAsOwner(
     introText: String,
     originOperatorUrl: String,
     setup: SetupOffer?,
+    /** The user's account for this chat and the other person's. */
+    me: ChatAccount,
+    peer: ChatPeer,
+    /** The old chat that goes on, see `ChatAgain.kt`. */
+    again: String = "",
     allowInheritVerified: Boolean,
     decisionBindContext: InviteDecisionBindContext?,
     handleRequestId: String?,
@@ -755,34 +676,20 @@ internal suspend fun AndroidHaydnBetaController.createDirectDmAsOwner(
     onCommitted: (PersistedBetaBundle) -> PersistedBetaBundle,
 ): String {
     val app = bundle.appState
+    val mySide = me.accountIdHex
+    val peerSide = peer.side
     val relay = relayClientForChat(originOperatorUrl)
-    val myStmtJson = requireNotNull(bundle.myLatestStatementJson) { "Missing own statement" }
-    // Audit H-02: if peer is already pinned locally, advance monotonically instead of overwriting statelessly!
-    val peerStmtJson = if (bundle.peerStatementsJson.containsKey(peerAccount)) {
-        refreshPeerStatementsStrict(peerAccount)
-        requireNotNull(bundle.peerStatementsJson[peerAccount])
-    } else {
-        when (
-            val fetched = relay.fetchLatestAccountStatementChecked(
-                peerAccount,
-                statementVerifier(),
-                requireAllOperators = (relay.operatorUrls.size >= 2),
-                allowOutage = true,
-            )
-        ) {
-            is StatementFetchResult.Found -> {
-                verifyStatementJsonAndMeta(peerAccount, fetched.statementJson, null)
-                fetched.statementJson
-            }
-            else -> error("Could not verify $peerDisplayName's signed account statement from relay.")
-        }
-    }
+    val myStmtJson = me.statementJson
+    // It came with the request, so no server hears now whose chat this will be. Their phone may have been removed since.
+    check(peer.record.isNotEmpty()) { "This request has to be sent again." }
+    val peerStmtJson = recordToKeep(peerAccount, peer.record, peer.device)
 
     val resolvedOriginOp = originOperatorUrl.trim().trimEnd('/').ifEmpty {
         relay.operatorUrls.firstOrNull()?.trim()?.trimEnd('/').orEmpty()
     }
     val strictOp = resolvedOriginOp.ifEmpty { null }
     val serverId = serverIdForOperator(resolvedOriginOp)
+    val peerSideStatement = statementOfSide(peerSide, resolvedOriginOp)
 
     // Audit R7-M04: persist PendingGroupRegistration BEFORE calling relay.registerDeliveryGroup so an
     // interrupted registration reuses the exact same CoppiceOwner group instead of leaking relay group quota!
@@ -809,7 +716,7 @@ internal suspend fun AndroidHaydnBetaController.createDirectDmAsOwner(
         .toByteArray(Charsets.UTF_8)
 
     lateinit var groupIdHex: String
-    CoppiceOwner.open(ownerCfg, ownerKs, strictOwnerPolicy(null)).use { owner ->
+    sdkRoom.use("owner", make = { CoppiceOwner.open(ownerCfg, ownerKs, strictOwnerPolicy(null)) }) { owner ->
         val status = decodeOk(owner.call("""{"op":"status"}""".toByteArray()))
         val groupSetup = decodeOk(owner.call("""{"op":"group_setup"}""".toByteArray()))
         groupIdHex = status.getString("group")
@@ -825,19 +732,19 @@ internal suspend fun AndroidHaydnBetaController.createDirectDmAsOwner(
             ownerPublicKeyHex = ownerPubKeyHex,
             ownerContactHex = ownerContactHex,
             bootstrapHex = bootstrapHex,
-            deliveryBytesB64 = Base64.encodeToString(deliveryBytes, Base64.NO_WRAP),
             originOperatorUrl = resolvedOriginOp,
             peerAccount = peerAccount,
             registeredOnRelay = false,
             createdAtMs = PlatformCrypto.nowEpochMillis(),
             route = routeForNewChat(setup, groupIdHex, deliveryBytes),
+            me = me,
         )
         // One that began on nodes goes on there, so without the request there is nothing to answer.
         val route = regIntent.route
         check(route == null || setup != null) { "This request has to be sent again." }
         if (existingReg == null) {
             commitBundle(
-                bundle.copy(
+                bundle.withoutSpare(me).copy(
                     pendingGroupRegistrations = bundle.pendingGroupRegistrations + (pendingDecisionMeta.key to regIntent),
                 ),
             )
@@ -858,9 +765,9 @@ internal suspend fun AndroidHaydnBetaController.createDirectDmAsOwner(
                 deliveryBytes,
                 ownerBindB64,
                 ownerGroupSigForOrigin = { origin ->
-                    signOwnerGroupRegistrationDoc(owner, origin, app.meAccountIdHex, bodySha)
+                    signOwnerGroupRegistrationDoc(owner, origin, mySide, bodySha)
                 },
-                proofForOp = proofSigner("POST", "/v1/delivery/groups", deliveryBytes),
+                proofForOp = proofSigner("POST", "/v1/delivery/groups", deliveryBytes, me),
                 strictOperatorUrl = strictOp,
             )
             commitBundle(
@@ -880,7 +787,7 @@ internal suspend fun AndroidHaydnBetaController.createDirectDmAsOwner(
 
         // Audit R8-H06 / Neon R8-M02 / Codex R9-M02: open/create native owner endpoint safely with isolated
         // attempt namespaces & validated reopen so an interrupted prior create NEVER deadlocks on conflict!
-        val audience = directAudienceJson(app.meAccountIdHex, peerAccount)
+        val audience = directAudienceJson(mySide, peerSide)
         val deliveryTransport = CoppiceByteTransport { kind, _, req ->
             if (kind == 0) {
                 val server = { request: ByteArray -> relay.exchangeDeliveryBlocking(request, strictOp) }
@@ -929,7 +836,7 @@ internal suspend fun AndroidHaydnBetaController.createDirectDmAsOwner(
             // if existing deterministically fails (non-lock) on a half-initialized namespace, advance attempt!
             var createdThisStep = false
             try {
-                owner.openEndpoint(createCfg, epKs, deliveryTransport).use { ep ->
+                sdkRoom.use("chat", make = { owner.openEndpoint(createCfg, epKs, deliveryTransport) }) { ep ->
                     val epStatus = decodeOk(ep.call("""{"op":"status"}""".toByteArray()))
                     require(epStatus.optString("group", "") == groupIdHex) {
                         "Created native owner endpoint group mismatch"
@@ -942,7 +849,7 @@ internal suspend fun AndroidHaydnBetaController.createDirectDmAsOwner(
 
             // Validate via authenticated `existing` open (proving both Keystore pins & SQLite DB are durable!)
             try {
-                owner.openEndpoint(existingCfg, epKs, deliveryTransport).use { ep ->
+                sdkRoom.use("chat", make = { owner.openEndpoint(existingCfg, epKs, deliveryTransport) }) { ep ->
                     val epStatus = decodeOk(ep.call("""{"op":"status"}""".toByteArray()))
                     require(epStatus.optString("group", "") == groupIdHex) {
                         "Reopened native owner endpoint group mismatch"
@@ -1005,115 +912,61 @@ internal suspend fun AndroidHaydnBetaController.createDirectDmAsOwner(
 
             // Metadata reduction (1D): mint two unlinkable capability-token enrollment mailboxes (`cap-<64hex>`)
             // so mailbox POST/GET never reveal account IDs or group IDs on the wire!
-            var toOwnerChan = ""
-            var toOwnerPostCap = ""
-            var toOwnerGetCap = ""
-            var toJoinerChan = ""
-            var toJoinerPostCap = ""
-            var toJoinerGetCap = ""
-            runCatching {
-                val c1 = "cap-${PlatformCrypto.randomBytes(32).toHexLower()}"
-                val p1 = PlatformCrypto.randomBytes(32)
-                val g1 = PlatformCrypto.randomBytes(32)
-                val c2 = "cap-${PlatformCrypto.randomBytes(32).toHexLower()}"
-                val p2 = PlatformCrypto.randomBytes(32)
-                val g2 = PlatformCrypto.randomBytes(32)
-                val capsBody = JSONObject()
-                    .put(
-                        "channels",
-                        JSONArray()
-                            .put(
-                                JSONObject()
-                                    .put("channel_id", c1)
-                                    .put("post_cap_sha256", PlatformCrypto.sha256(p1).toHexLower())
-                                    .put("get_cap_sha256", PlatformCrypto.sha256(g1).toHexLower()),
-                            )
-                            .put(
-                                JSONObject()
-                                    .put("channel_id", c2)
-                                    .put("post_cap_sha256", PlatformCrypto.sha256(p2).toHexLower())
-                                    .put("get_cap_sha256", PlatformCrypto.sha256(g2).toHexLower()),
-                            ),
-                    )
-                    .toString()
-                    .toByteArray(Charsets.UTF_8)
-                relay.registerMailboxCaps(
-                    capsBody,
-                    proofSigner("POST", "/v1/mailbox/caps", capsBody),
-                    strictOperatorUrl = strictOp,
-                )
-                toOwnerChan = c1
-                toOwnerPostCap = p1.toHexLower()
-                toOwnerGetCap = g1.toHexLower()
-                toJoinerChan = c2
-                toJoinerPostCap = p2.toHexLower()
-                toJoinerGetCap = g2.toHexLower()
-                p1.fill(0); g1.fill(0); p2.fill(0); g2.fill(0)
-            }.onFailure { if (it is CancellationException) throw it }
-            val capSuffix = if (toOwnerChan.isNotEmpty()) {
-                "|$toOwnerChan|$toOwnerPostCap|$toJoinerChan|$toJoinerGetCap"
-            } else ""
+            // Without them, accepting fails here and can be tried again.
+            val toOwnerChan = "cap-${PlatformCrypto.randomBytes(32).toHexLower()}"
+            val toJoinerChan = "cap-${PlatformCrypto.randomBytes(32).toHexLower()}"
+            val (toOwnerPostCap, toOwnerGetCap, toJoinerPostCap, toJoinerGetCap) = List(4) { PlatformCrypto.randomBytes(32).toHexLower() }
+            fun mailbox(channel: String, post: String, get: String) = JSONObject()
+                .put("channel_id", channel)
+                .put("post_cap_sha256", PlatformCrypto.sha256(post.hexToByteArray()).toHexLower())
+                .put("get_cap_sha256", PlatformCrypto.sha256(get.hexToByteArray()).toHexLower())
+            val capsBody = JSONObject()
+                .put("channels", JSONArray().put(mailbox(toOwnerChan, toOwnerPostCap, toOwnerGetCap)).put(mailbox(toJoinerChan, toJoinerPostCap, toJoinerGetCap)))
+                .toString()
+                .toByteArray(Charsets.UTF_8)
+            relay.registerMailboxCaps(capsBody, proofSigner("POST", "/v1/mailbox/caps", capsBody, me), strictOperatorUrl = strictOp)
             val sealedRoute = if (route != null && setup != null) route.sealedFor(setup, groupIdHex) else ""
-            val signedToo = capSuffix + if (sealedRoute.isEmpty()) "" else "|quil:$sealedRoute"
+            val answer = SetupTexts.Answer(
+                groupIdHex, owner = mySide, joiner = peerSide, ownerContactHex, myOffer,
+                toOwnerChan, toOwnerPostCap, toJoinerChan, toJoinerGetCap, sealedRoute,
+            )
 
             // Audit R2-H02, R3-L04, R5-M08: bind full acceptance decision transcript INCLUDING owner_name, cap mailboxes & handleRequestId!
             val anchorExpires = (PlatformCrypto.nowEpochMillis() / 1000L) + 7L * 24 * 3600
-            val decisionScope = if (decisionBindContext != null) {
-                PlatformCrypto.sha256(
-                    "haydn.decision.v2|${decisionBindContext.token}|${decisionBindContext.offerSha256}|${decisionBindContext.introReceiptHex}|$groupIdHex|${app.meAccountIdHex}|$peerAccount|$ownerContactHex|$myOffer|$NEW_CONTACT$signedToo"
-                        .toByteArray(Charsets.UTF_8),
-                )
-            } else {
-                val rid = handleRequestId.orEmpty()
-                PlatformCrypto.sha256(
-                    "haydn.decision.handle.v3|$rid|$groupIdHex|${app.meAccountIdHex}|$peerAccount|$ownerContactHex|$myOffer|$NEW_CONTACT$signedToo"
-                        .toByteArray(Charsets.UTF_8),
-                )
-            }
+            val decisionScope = PlatformCrypto.sha256(
+                if (decisionBindContext == null) SetupTexts.answerToRequest(handleRequestId.orEmpty(), answer)
+                else SetupTexts.answerToInvite(decisionBindContext.token, decisionBindContext.offerSha256, decisionBindContext.introReceiptHex, answer),
+            )
             val ownerAnchorBinding = bindOwnerAnchor(groupIdHex, ownerPubKeyHex, decisionScope, anchorExpires)
 
             val decisionPayload = JSONObject()
                 .put("group", groupIdHex)
                 .put("owner_public_key", ownerPubKeyHex)
                 .put("owner_contact", ownerContactHex)
-                .put("owner_account", app.meAccountIdHex)
-                // The server can read this. The name goes out as the first message of the chat, see chatsWithOldName below.
-                .put("owner_name", NEW_CONTACT)
+                .put("owner_account", mySide)
                 .put("owner_member", myMemberId)
                 .put("owner_offer", myOffer)
                 .put("owner_binding", JSONObject(myBindingJson))
                 .put("owner_anchor_binding", ownerAnchorBinding)
                 .apply {
                     if (!handleRequestId.isNullOrEmpty()) put("request_id", handleRequestId)
-                    if (toOwnerChan.isNotEmpty()) {
-                        put("cap_to_owner_chan", toOwnerChan)
-                        put("cap_to_owner_post", toOwnerPostCap)
-                        put("cap_to_joiner_chan", toJoinerChan)
-                        put("cap_to_joiner_get", toJoinerGetCap)
-                    }
+                    put("cap_to_owner_chan", toOwnerChan)
+                    put("cap_to_owner_post", toOwnerPostCap)
+                    put("cap_to_joiner_chan", toJoinerChan)
+                    put("cap_to_joiner_get", toJoinerGetCap)
                     if (sealedRoute.isNotEmpty()) put("quil_sealed", sealedRoute)
+                    put("who", whoAnswers(groupIdHex, ownerPubKeyHex, me, peerAccount, peer))
                 }
                 .toString()
 
             val safety = SafetyCode.compute(app.meAccountIdHex, peerAccount)
-            val existingVerified = bundle.verifiedContacts[peerAccount]
-            // Audit H-06: handle-originated chats NEVER auto-inherit VERIFIED badge!
-            val trust = if (allowInheritVerified &&
-                existingVerified != null &&
-                existingVerified.meAccountIdHex == app.meAccountIdHex &&
-                existingVerified.safetyCode == safety
-            ) {
-                BetaTrustStatus.VERIFIED
-            } else {
-                BetaTrustStatus.UNVERIFIED
-            }
+            val checked = bundle.checkedBefore(peerAccount, peer.device)
             val now = PlatformCrypto.nowEpochMillis()
             val introMsg = BetaMessage(
                 eventIdHex = PlatformCrypto.randomBytes(16).toHexLower(),
                 fromMe = false,
                 senderName = peerDisplayName,
                 text = introText,
-                isPreEnrollmentPlaintextIntro = pendingDecisionMeta.helloWasReadable,
                 createdAtMs = now,
                 timeLabel = formatTime(now),
             )
@@ -1123,13 +976,14 @@ internal suspend fun AndroidHaydnBetaController.createDirectDmAsOwner(
                 coppiceGroupIdHex = groupIdHex,
                 title = peerDisplayName,
                 peerAccountIdHex = peerAccount,
-                trustStatus = trust,
+                // Audit H-06: a chat that began by username never takes it over.
+                trustStatus = if (allowInheritVerified && checked == CheckedBefore.SAME_PHONE) BetaTrustStatus.VERIFIED else BetaTrustStatus.UNVERIFIED,
+                isNewPhoneSinceCheck = checked == CheckedBefore.OTHER_PHONE,
                 safetyCode = safety,
                 unreadCount = 1,
                 unreadIds = listOf(introMsg.eventIdHex),
                 isLocalCoppiceBacked = false,
                 messages = listOf(introMsg),
-                firstHelloWasReadable = pendingDecisionMeta.helloWasReadable,
             )
             val decisionScopeHex = decisionScope.toHexLower()
             val nowSecsDecision = PlatformCrypto.nowEpochMillis() / 1000L
@@ -1144,7 +998,6 @@ internal suspend fun AndroidHaydnBetaController.createDirectDmAsOwner(
                 myBindingJson = myBindingJson,
                 enrollmentComplete = false,
                 enrollmentStage = "init",
-                ownerAnchorVerified = true,
                 serverIdHex = serverId,
                 quilibrium = route?.let { QuilibriumUse.fromStart(it, now) } ?: QuilibriumUse(),
                 originOperatorUrl = resolvedOriginOp,
@@ -1153,7 +1006,6 @@ internal suspend fun AndroidHaydnBetaController.createDirectDmAsOwner(
                 toJoinerMailboxChannel = toJoinerChan,
                 toJoinerMailboxCap = toJoinerPostCap,
                 endpointAttempt = resolvedEpAttempt,
-                acceptanceDecisionKey = pendingDecisionMeta.key,
                 acceptanceDecisionScopeHex = decisionScopeHex,
                 acceptanceDecisionPayloadJson = decisionPayload,
                 acceptanceDecisionIsHandle = pendingDecisionMeta.isHandleFlow,
@@ -1162,7 +1014,11 @@ internal suspend fun AndroidHaydnBetaController.createDirectDmAsOwner(
                 lastDecisionRefreshSecs = nowSecsDecision,
                 acceptanceDecisionCreatedSecs = nowSecsDecision,
                 joinerBootstrapObserved = false,
-            )
+                acceptanceDecisionReplyKeyHex = peer.replyKeyHex,
+                me = me,
+                peerSide = peerSide,
+                peerDeviceIdHex = peer.device,
+            ).beganAt(now, Random.Default)
             val pendingDec = PendingOwnerDecision(
                 key = pendingDecisionMeta.key,
                 groupIdHex = groupIdHex,
@@ -1174,29 +1030,33 @@ internal suspend fun AndroidHaydnBetaController.createDirectDmAsOwner(
                 decisionPayloadJson = decisionPayload,
                 ownerPublicKeyHex = ownerPubKeyHex,
                 decisionScopeHex = decisionScopeHex,
-                anchorExpiresSecs = anchorExpires,
+                replyKeyHex = meta.acceptanceDecisionReplyKeyHex,
             )
             // Audit R4-H10 / R5-H06 / R5-M09: commit ConversationCryptoMeta + PendingOwnerDecision + replay nonce
             // ATOMICALLY BEFORE calling publishDecision so retries replay the exact decision without duplicate groups!
+            val started = if (again.isNotEmpty()) bundle.continuedAs(meta, again, peerDisplayName, iAmNew = again in bundle.restoredChats, now) else bundle.copy(
+                conversationMeta = bundle.conversationMeta + (groupIdHex to meta),
+                chatsWithOldName = bundle.chatsWithOldName + groupIdHex,
+                appState = bundle.appState.copy(
+                    conversations = listOf(convo) + bundle.appState.conversations.filterNot { it.id == groupIdHex },
+                    activeConversationId = groupIdHex,
+                ),
+            )
             val prePublishBundle = onCommitted(
-                bundle.copy(
-                    peerStatementsJson = bundle.peerStatementsJson + (peerAccount to peerStmtJson),
-                    conversationMeta = bundle.conversationMeta + (groupIdHex to meta),
-                    chatsWithOldName = bundle.chatsWithOldName + groupIdHex,
+                started.copy(
+                    peerStatementsJson = bundle.peerStatementsJson + (peerAccount to peerStmtJson) + (peerSide to peerSideStatement),
                     pendingOwnerDecisions = bundle.pendingOwnerDecisions + (pendingDec.key to pendingDec),
                     pendingGroupRegistrations = bundle.pendingGroupRegistrations - pendingDecisionMeta.key,
-                    appState = bundle.appState.copy(
-                        conversations = listOf(convo) + bundle.appState.conversations.filterNot { it.id == groupIdHex },
-                        activeConversationId = groupIdHex,
+                    appState = started.appState.copy(
                         activeInviteCode = if (!pendingDecisionMeta.isHandleFlow && bundle.appState.activeInviteCode == pendingDecisionMeta.inviteToken) null else bundle.appState.activeInviteCode,
                         activeInviteLink = if (!pendingDecisionMeta.isHandleFlow && bundle.appState.activeInviteCode == pendingDecisionMeta.inviteToken) null else bundle.appState.activeInviteLink,
-                        realCoppiceEncryptionActive = false,
                         lastSyncLabel = "Letting $peerDisplayName know you accepted…",
                         lastError = null,
                     ),
                 ),
             )
-            commitBundle(prePublishBundle)
+            if (again.isEmpty()) commitWithRecordOf(peerAccount, prePublishBundle)
+            else commitContinued(prePublishBundle, again, groupIdHex) { commitWithRecordOf(peerAccount, it) }
 
             // Audit R8-M04: handle initial terminal 404/410/409 identically to replayPendingOwnerDecision!
             try {

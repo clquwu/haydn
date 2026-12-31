@@ -14,23 +14,9 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import chat.haydn.ui.model.DeterministicQrCode
 import chat.haydn.ui.model.HaydnFixture
 import chat.haydn.ui.model.LinkedDevice
-
-@Composable
-internal fun ContactQr(fixture: HaydnFixture, size: Dp) {
-    DeterministicQrCode(
-        data = fixture.meHandle,
-        foreground = Color.Black, background = Color.White,
-        modifier = Modifier.size(size).clip(RoundedCornerShape(16.dp)),
-        contentDescription = fixture.qrCaption(),
-    )
-}
 
 @Composable
 internal fun ContactName(fixture: HaydnFixture) {

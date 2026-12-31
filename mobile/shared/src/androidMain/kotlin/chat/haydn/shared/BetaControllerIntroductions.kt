@@ -1,36 +1,7 @@
 package chat.haydn.shared
 
-import android.content.Context
-import android.os.Build
-import android.util.Base64
-import kotlinx.coroutines.CoroutineDispatcher
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.ExperimentalCoroutinesApi
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.withContext
-import org.coppice.client.CoppiceAccount
-import org.coppice.client.CoppiceApprovalPolicy
-import org.coppice.client.CoppiceBootstrap
-import org.coppice.client.CoppiceByteTransport
-import org.coppice.client.CoppiceEndpoint
-import org.coppice.client.CoppiceFailure
-import org.coppice.client.CoppiceIdentity
-import org.coppice.client.CoppiceKeyStore
-import org.coppice.client.CoppiceOwner
-import org.coppice.client.CoppiceStorage
-import org.json.JSONArray
 import org.json.JSONObject
-import java.io.File
 import java.io.IOException
-import java.text.SimpleDateFormat
-import java.util.Date
 
 /** Audit R8-M24 / Codex R9-M05: structured SDK introduction slot state including exact receipt & retired status! */
 internal data class NativeIntroSlotState(
@@ -41,14 +12,13 @@ internal data class NativeIntroSlotState(
     val acknowledged: Boolean,
 )
 
-internal fun AndroidHaydnBetaController.queryNativeIntroductionSlotStates(): Map<Int, NativeIntroSlotState> {
-    val stmtJson = bundle.myLatestStatementJson ?: return emptyMap()
-    return withAccount { acct ->
+internal fun AndroidHaydnBetaController.queryNativeIntroductionSlotStates(me: ChatAccount): Map<Int, NativeIntroSlotState> {
+    return withAccount(me) { acct ->
         val reply = decodeOk(
             acct.call(
                 JSONObject()
                     .put("op", "introductions")
-                    .put("statement", JSONObject(stmtJson))
+                    .put("statement", JSONObject(me.statementJson))
                     .put("command", JSONObject().put("action", "slots"))
                     .toString()
                     .toByteArray(Charsets.UTF_8),
@@ -83,23 +53,6 @@ internal fun AndroidHaydnBetaController.queryNativeIntroductionSlotStates(): Map
     }
 }
 
-/** Audit R8-L01: bounded pruning of expired outgoing introduction operation records (> 7 days). */
-internal fun AndroidHaydnBetaController.pruneExpiredOutgoingIntroductions() {
-    val stmtJson = bundle.myLatestStatementJson ?: return
-    withAccount { acct ->
-        decodeOk(
-            acct.call(
-                JSONObject()
-                    .put("op", "introductions")
-                    .put("statement", JSONObject(stmtJson))
-                    .put("command", JSONObject().put("action", "prune_outgoing").put("retain_seconds", 7L * 86_400L))
-                    .toString()
-                    .toByteArray(Charsets.UTF_8),
-            ),
-        )
-    }
-}
-
 /**
  * Audit H-01 & M-06: verify conversation is active, unfenced, not key-changed, AND strictly
  * refresh BOTH local and peer AccountStatements before allowing any new encryption or upload.
@@ -125,7 +78,6 @@ internal data class PreparedIntroOffer(
     val offerSha256: String,
     val slot: Int,
     val offerIdHex: String,
-    val sdkExpiresSecs: Long,
 )
 
 /**
@@ -134,10 +86,9 @@ internal data class PreparedIntroOffer(
  * ONLY ONE post-quantum NTRU+Falcon offer (~16x faster than generating all 16 slots upfront!)
  * while still utilizing all 16 `INTRODUCTION_SLOTS` as prior slots become published/occupied.
  */
-internal fun AndroidHaydnBetaController.prepareIntroductionOffer(): PreparedIntroOffer {
-    val stmtJson = requireNotNull(bundle.myLatestStatementJson) { "Missing own statement" }
-    val stmtObj = JSONObject(stmtJson)
-    return withAccount { acct ->
+internal fun AndroidHaydnBetaController.prepareIntroductionOffer(me: ChatAccount): PreparedIntroOffer {
+    val stmtObj = JSONObject(me.statementJson)
+    return withAccount(me) { acct ->
         var selected: JSONObject? = null
         for (count in 1..16) {
             val cmd = JSONObject()
@@ -161,21 +112,19 @@ internal fun AndroidHaydnBetaController.prepareIntroductionOffer(): PreparedIntr
         val offerStr = offerObj.toString()
         val offerId = first.getString("id")
         val slot = first.getInt("slot")
-        val sdkExp = offerObj.optLong("expires", 0L)
         val sha = PlatformCrypto.sha256(offerStr.toByteArray(Charsets.UTF_8)).toHexLower()
         PreparedIntroOffer(
             offerJson = offerStr,
             offerSha256 = sha,
             slot = slot,
             offerIdHex = offerId,
-            sdkExpiresSecs = sdkExp,
         )
     }
 }
 
-internal fun AndroidHaydnBetaController.markIntroductionOfferPublished(slot: Int, offerIdHex: String) {
-    val stmtJson = requireNotNull(bundle.myLatestStatementJson) { "Missing own statement" }
-    withAccount { acct ->
+internal fun AndroidHaydnBetaController.markIntroductionOfferPublished(slot: Int, offerIdHex: String, me: ChatAccount) {
+    val stmtJson = me.statementJson
+    withAccount(me) { acct ->
         decodeOk(
             acct.call(
                 JSONObject()
@@ -192,153 +141,19 @@ internal fun AndroidHaydnBetaController.markIntroductionOfferPublished(slot: Int
     }
 }
 
-/**
- * Audit R3-H04 / M-09 / R4-M12: retire AND acknowledge consumed IntroductionInbox slots so slots become
- * reusable immediately, returning `true` ONLY when SDK confirms slot retirement succeeded!
- */
-internal fun AndroidHaydnBetaController.retireAndAcknowledgeIntroductionSlot(slot: Int, offerIdHex: String, receiptHex: String?): Boolean {
-    val stmtJson = bundle.myLatestStatementJson ?: return false
-    return runCatching {
-        withAccount { acct ->
-            if (!receiptHex.isNullOrEmpty()) {
-                decodeOk(
-                    acct.call(
-                        JSONObject()
-                            .put("op", "introductions")
-                            .put("statement", JSONObject(stmtJson))
-                            .put(
-                                "command",
-                                JSONObject()
-                                    .put("action", "retire")
-                                    .put("slot", slot)
-                                    .put("offer", offerIdHex)
-                                    .put("receipt", receiptHex),
-                            )
-                            .toString()
-                            .toByteArray(Charsets.UTF_8),
-                    ),
-                )
-                decodeOk(
-                    acct.call(
-                        JSONObject()
-                            .put("op", "introductions")
-                            .put("statement", JSONObject(stmtJson))
-                            .put(
-                                "command",
-                                JSONObject()
-                                    .put("action", "acknowledged")
-                                    .put("slot", slot)
-                                    .put("offer", offerIdHex)
-                                    .put("receipt", receiptHex),
-                            )
-                            .toString()
-                            .toByteArray(Charsets.UTF_8),
-                    ),
-                )
-            } else {
-                // Unopened cancellation: retire(receipt=null) succeeds once expired
-                decodeOk(
-                    acct.call(
-                        JSONObject()
-                            .put("op", "introductions")
-                            .put("statement", JSONObject(stmtJson))
-                            .put(
-                                "command",
-                                JSONObject()
-                                    .put("action", "retire")
-                                    .put("slot", slot)
-                                    .put("offer", offerIdHex)
-                                    .put("receipt", JSONObject.NULL),
-                            )
-                            .toString()
-                            .toByteArray(Charsets.UTF_8),
-                    ),
-                )
-            }
-        }
-        true
-    }.getOrDefault(false)
-}
-
-/**
- * Audit R7-M05: query IntroductionInbox's persistent `peer_checkpoint` for `peerAccountIdHex`; if it trails
- * `latestPeerStmtJson`, fetch the verified contiguous chain and apply successive `observe_peer` calls!
- */
-internal suspend fun AndroidHaydnBetaController.ensureIntroductionPeerCheckpointUpToDate(
-    peerAccountIdHex: String,
-    latestPeerStmtJson: String,
-    relay: HttpRelayClient,
-) {
-    val myStmtJson = requireNotNull(bundle.myLatestStatementJson) { "Missing own statement" }
-    val latestInfo = verifyStatementJsonAndMeta(peerAccountIdHex, latestPeerStmtJson, previousJson = null)
-    val pinnedRev = withAccount { acct ->
-        val res = decodeOk(
-            acct.call(
-                JSONObject()
-                    .put("op", "introductions")
-                    .put("statement", JSONObject(myStmtJson))
-                    .put(
-                        "command",
-                        JSONObject()
-                            .put("action", "peer_checkpoint")
-                            .put("account", peerAccountIdHex),
-                    )
-                    .toString()
-                    .toByteArray(Charsets.UTF_8),
-            ),
-        )
-        if (res.isNull("pin")) 0L else res.optJSONObject("pin")?.optLong("revision", 0L) ?: 0L
-    }
-    if (pinnedRev == 0L || pinnedRev >= latestInfo.revision) return
-    val chain = relay.fetchAccountStatementsFromChecked(
-        accountIdHex = peerAccountIdHex,
-        fromRevision = pinnedRev + 1L,
-        verifier = statementVerifier(),
-        requireAllOperators = (relay.operatorUrls.size >= 2),
-        allowOutage = true,
-        expectedMinRevision = latestInfo.revision,
-        expectedDigestAtMinRev = latestInfo.digestHex,
-    ).getOrThrow()
-    var prev: String? = null
-    val ordered = chain.sortedBy { JSONObject(it).optLong("revision", 0L) }
-    for (s in ordered) {
-        verifyStatementJsonAndMeta(peerAccountIdHex, s, previousJson = prev)
-        prev = s
-    }
-    withAccount { acct ->
-        for (s in ordered) {
-            decodeOk(
-                acct.call(
-                    JSONObject()
-                        .put("op", "introductions")
-                        .put("statement", JSONObject(myStmtJson))
-                        .put(
-                            "command",
-                            JSONObject()
-                                .put("action", "observe_peer")
-                                .put("peer", JSONObject(s)),
-                        )
-                        .toString()
-                        .toByteArray(Charsets.UTF_8),
-                ),
-            )
-        }
-    }
-}
-
 /** Returns `(envelopeJson, receiptHex)` with expiry strictly bounded by `offer.expires` (Audit R2-M01). */
 internal fun AndroidHaydnBetaController.sealIntroductionEnvelopeJson(
     recipientStatementJson: String,
     offerJson: String,
     introPlaintext: String,
     expiresSecs: Long,
+    me: ChatAccount,
 ): Pair<String, String> {
-    val myStmtJson = requireNotNull(bundle.myLatestStatementJson) { "Missing own statement" }
     val opId = PlatformCrypto.randomBytes(32).toHexLower()
-    return withAccount { acct ->
+    return withAccount(me) { acct ->
         val cmd = JSONObject()
             .put("op", "introductions")
-            .put("statement", JSONObject(myStmtJson))
+            .put("statement", JSONObject(me.statementJson))
             .put(
                 "command",
                 JSONObject()
@@ -365,12 +180,12 @@ internal data class OpenedIntro(
 internal fun AndroidHaydnBetaController.openIntroductionEnvelopeJson(
     senderStatementJson: String,
     envelopeJson: String,
+    me: ChatAccount,
 ): OpenedIntro {
-    val myStmtJson = requireNotNull(bundle.myLatestStatementJson) { "Missing own statement" }
-    return withAccount { acct ->
+    return withAccount(me) { acct ->
         val cmd = JSONObject()
             .put("op", "introductions")
-            .put("statement", JSONObject(myStmtJson))
+            .put("statement", JSONObject(me.statementJson))
             .put(
                 "command",
                 JSONObject()
@@ -392,12 +207,11 @@ internal fun AndroidHaydnBetaController.openIntroductionEnvelopeJson(
 }
 
 /** Audit Codex R9-M05: reopen an already-received introduction from native SDK storage after an interrupted commit! */
-internal fun AndroidHaydnBetaController.reopenPendingIntroductionJson(slot: Int, receiptHex: String): OpenedIntro {
-    val myStmtJson = requireNotNull(bundle.myLatestStatementJson) { "Missing own statement" }
-    return withAccount { acct ->
+internal fun AndroidHaydnBetaController.reopenPendingIntroductionJson(slot: Int, receiptHex: String, me: ChatAccount): OpenedIntro {
+    return withAccount(me) { acct ->
         val cmd = JSONObject()
             .put("op", "introductions")
-            .put("statement", JSONObject(myStmtJson))
+            .put("statement", JSONObject(me.statementJson))
             .put(
                 "command",
                 JSONObject()
@@ -424,7 +238,12 @@ internal data class ParsedInviteLink(
     val offerSha256Pin: String?,
     val strictOriginUrl: String?,
     val creatorDisplayName: String? = null,
+    /** Who made the invite. [accountPin] is only their account for this chat. */
+    val realAccount: String = "",
 )
+
+/** Names the account behind the one in the link. An app that doesn't know this must not go on without it. */
+internal const val REAL_ACCOUNT_PART = "!w"
 
 /** Newer apps may add parts to a link. One that starts with "!" changes what the link means, so it can't be skipped. */
 private fun skipUnknownPart(name: String) =
@@ -439,6 +258,7 @@ internal fun AndroidHaydnBetaController.parseInviteLinkPins(
     var accountPin: String? = null
     var offerSha256Pin: String? = null
     var creatorDisplayName: String? = null
+    var realAccount = ""
     val beforeFrag = if (raw.contains('#')) {
         val frag = raw.substringAfter('#')
         require(frag.isNotBlank()) { "Invite link fragment is empty. Refusing unpinned invite." }
@@ -453,6 +273,11 @@ internal fun AndroidHaydnBetaController.parseInviteLinkPins(
                     require(Regex("^[0-9a-f]{64}$").matches(v)) { "Invalid account pin in invite link." }
                     require(accountPin == null) { "Duplicate account pin in invite link." }
                     accountPin = v
+                }
+                REAL_ACCOUNT_PART -> {
+                    require(Regex("^[0-9a-f]{64}$").matches(v)) { "Invalid account in invite link." }
+                    require(realAccount.isEmpty()) { "Duplicate account in invite link." }
+                    realAccount = v
                 }
                 "o" -> {
                     require(Regex("^[0-9a-f]{64}$").matches(v)) { "Invalid offer commitment pin in invite link." }
@@ -517,7 +342,7 @@ internal fun AndroidHaydnBetaController.parseInviteLinkPins(
             ?.trim()
             ?.trimEnd('/')
             ?: run {
-                val server = requireNotNull(canonicalizeOperatorOriginUrl(candidate, allowLanHttp = isDebuggableBuild())) {
+                val server = requireNotNull(canonicalizeOperatorOriginUrl(candidate, allowLanHttp = testBuild)) {
                     "The server in this invite link can't be used."
                 }
                 // Contacting it shows it an IP address, so the user decides first.
@@ -530,10 +355,11 @@ internal fun AndroidHaydnBetaController.parseInviteLinkPins(
         "Invite code must be a valid 32-character hexadecimal code."
     }
     if (requirePins) {
-        require(accountPin != null && offerSha256Pin != null) {
-            "Full invite link with identity & offer pins (#a=...&o=...) is required for private invitations."
+        require(accountPin != null && offerSha256Pin != null && realAccount.isNotEmpty()) {
+            "Full invite link with identity & offer pins (#a=...&o=...&$REAL_ACCOUNT_PART=...) is required for private invitations."
         }
     }
-    return ParsedInviteLink(token, accountPin, offerSha256Pin, strictOriginUrl, creatorDisplayName)
+    require(realAccount.isEmpty() || realAccount != accountPin) { "Invalid account in invite link." }
+    return ParsedInviteLink(token, accountPin, offerSha256Pin, strictOriginUrl, creatorDisplayName, realAccount)
 }
 

@@ -22,7 +22,10 @@ internal class GroupMessages(private val group: SmallGroupMeta, private val myAc
         return if (withSender in byId) null else if (first == null) sentId else withSender
     }
 
-    /** The message that somebody replies or reacts to. Null if it could be another one. Older apps don't say the [sender]. */
+    /**
+     * The message that somebody replies or reacts to. Null if it could be another one. Their phone doesn't know the [sender]
+     * of a message that isn't loaded there.
+     */
     fun meant(sentId: String, sender: String?): String? {
         if (sender == null) return sentId.takeIf { group.memberAccountIds.none { isReused("$sentId$SENDER_MARK$it") } }
         val withSender = "$sentId$SENDER_MARK$sender"
@@ -33,7 +36,7 @@ internal class GroupMessages(private val group: SmallGroupMeta, private val myAc
     /** Also when the message isn't loaded any more. */
     private fun isReused(withSender: String) = withSender in byId || withSender in group.reusedIds
 
-    /** Null if the message isn't loaded, or if an older version saved it. That only kept the name, which others can take. */
+    /** Null if the message isn't loaded. */
     fun senderOf(eventIdHex: String): String? {
         val message = byId[eventIdHex] ?: return null
         return when {
@@ -42,6 +45,20 @@ internal class GroupMessages(private val group: SmallGroupMeta, private val myAc
             else -> message.senderAccount
         }
     }
+}
+
+/** Each message of somebody else by its ID and its sender. */
+internal fun List<BetaMessage>.namesOfOthers(): Set<String> = filter { !it.fromMe }.mapTo(HashSet()) { message ->
+    if (SENDER_MARK in message.eventIdHex) message.eventIdHex else "${message.eventIdHex}$SENDER_MARK${message.senderAccount}"
+}
+
+/** One page has 250 messages. More than a few can only cover the same time if clocks were wrong. */
+private const val MOST_PAGES_TO_LOOK_IN = 6
+
+/** Whether an older message, written [atMs], is in a page that isn't loaded. [namesIn] reads one, see [namesOfOthers]. */
+internal fun PersistedBetaBundle.isInHistory(group: String, sentId: String, sender: String, atMs: Long, namesIn: (file: String) -> Set<String>): Boolean {
+    val name = "$sentId$SENDER_MARK$sender"
+    return localHistory[group]?.pages.orEmpty().filter { it.newestAtMs >= atMs }.take(MOST_PAGES_TO_LOOK_IN).any { name in namesIn(it.file) }
 }
 
 private const val MOST_REUSED_IDS = 200
@@ -60,19 +77,3 @@ internal fun AndroidHaydnBetaController.groupMessages(conversationId: String): G
     val chat = bundle.appState.conversations.firstOrNull { it.id == conversationId }
     return GroupMessages(group, bundle.appState.meAccountIdHex, hydratedOlderMessages[conversationId].orEmpty() + chat?.messages.orEmpty())
 }
-
-/**
- * Notes that the group message at [cursor] of this chat with a member is saved. The app can close before the rest that was
- * read with it is, and then the SDK hands it out again. By then it can be among the older messages, where nobody looks for it.
- */
-internal fun PersistedBetaBundle.withGroupReadTo(conversationId: String, cursor: Long?): PersistedBetaBundle {
-    val meta = conversationMeta[conversationId]
-    return if (meta == null || cursor == null) this
-    else copy(conversationMeta = conversationMeta + (conversationId to meta.copy(groupReadTo = cursor)))
-}
-
-internal fun ConversationCryptoMeta.hasSavedForGroup(cursor: Long?): Boolean = cursor != null && cursor <= groupReadTo
-
-/** Without its owner, or with somebody in it twice, a group could be opened but not used. */
-internal fun canBeGroupOf(members: List<String>, owner: String, me: String) =
-    members.size in 2..8 && members.distinct().size == members.size && owner in members && me in members

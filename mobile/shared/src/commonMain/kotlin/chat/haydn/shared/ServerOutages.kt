@@ -15,6 +15,7 @@ class ServerOutages {
 
     // Many requests end at the same moment, and none of them may undo what another found out.
     private val state = MutableStateFlow(Known())
+    private val alone = MutableStateFlow(emptyMap<String, Long>())
 
     /** True while [server] doesn't answer and others do. */
     fun isDown(server: String): Boolean = known(server) != null
@@ -50,6 +51,14 @@ class ServerOutages {
     /** The next request goes to [server] in any case, because the user asked for it. */
     fun forget(server: String) = state.update { Known(it.outages - server, it.answers) }
 
+    /** [server] may answer, but nobody is there who may pass a request on to it, see [ServerChoice]. */
+    fun hasNobodyToPassOn(server: String, nowMs: Long) = alone.update { it + (server to nowMs) }
+
+    fun passedOn(server: String) = alone.update { it - server }
+
+    /** True when nothing reached [server] lately because of that. */
+    fun isAlone(server: String, nowMs: Long): Boolean = alone.value[server]?.let { nowMs - it in 0 until ALONE_MS } == true
+
     private fun known(server: String): Outage? {
         val known = state.value
         return known.outages[server]?.takeIf { outage -> known.answers.any { (other, atMs) -> other != server && atMs >= outage.sentAtMs } }
@@ -57,6 +66,7 @@ class ServerOutages {
 
     companion object {
         const val RETRY_TIMEOUT_MS = 4_000
+        private const val ALONE_MS = 2 * 60_000L
         private const val FIRST_PAUSE_MS = 10_000L
         private const val LONGEST_PAUSE_MS = 30_000L
     }

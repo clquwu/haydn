@@ -3,6 +3,7 @@ package chat.haydn.shared
 import java.net.ServerSocket
 import java.net.Socket
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ConcurrentLinkedQueue
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -42,8 +43,11 @@ class SpaceCopiesTest {
         /** Where its own copy says that the Space is, if that matters. */
         @Volatile var listed: List<String>? = null
         @Volatile var refusesCopies = false
+        /** Whether it was asked to give nobody rights, for each copy with settings. */
+        val careful = ConcurrentLinkedQueue<Boolean>()
         /** Its posts name a file that it doesn't have. No hub here can give one. */
         @Volatile var lacksFile = false
+        @Volatile var noRoom = 0
         /** Gives each message in a part of its own, the newest first. */
         @Volatile var inParts = false
         /** So many parts, then it doesn't answer. */
@@ -52,6 +56,7 @@ class SpaceCopiesTest {
 
         private fun answer(socket: Socket, head: String, body: String) {
             val (method, path) = head.split(" ")
+            if ("messages_only=false" in path) careful += "no_new_rights=true" in path
             val answer = when {
                 path == "/v1/spaces" -> if (isNew) "[]" else "[${Json.encodeToString(space.copy(activeHubs = listed.orEmpty()))}]"
                 path.endsWith("/hubs") && listed != null -> {
@@ -62,7 +67,7 @@ class SpaceCopiesTest {
                     if (leaving == null) listed = request.getValue("active_hubs").jsonArray.map { it.jsonPrimitive.content }
                     manifest
                 }
-                path.endsWith("/files/missing") -> if (lacksFile) """[{"channel_id":"general","id":"${"a".repeat(64)}","size":1}]""" else "[]"
+                path.endsWith("/files/missing") -> """{"files":[${if (lacksFile) """{"channel_id":"general","id":"${"a".repeat(64)}","size":1}""" else ""}],"no_room":$noRoom}"""
                 "/files/" in path -> return socket.reply("503 Service Unavailable")
                 refusesCopies && method == "POST" -> return socket.reply("409 Conflict")
                 method == "GET" -> copy(path.substringAfter("since_ms=").substringBefore("&").toLong(), path.substringAfter("page=").toIntOrNull() ?: 0)
@@ -114,7 +119,8 @@ class SpaceCopiesTest {
     @AfterTest
     fun stop() = servers.forEach { it.close() }
 
-    private fun client(vararg hubs: Hub) = HttpSpaceClient(
+    private fun client(vararg hubs: Hub, me: String = "me") = HttpSpaceClient(
+        me = me,
         proofSigner = { _, _, _, _ -> "proof" },
         tokensByHub = ConcurrentHashMap(hubs.flatMap { hub -> listOf("me", "bob").map { "${hub.url}|$it" to ("token" to Long.MAX_VALUE) } }.toMap()),
     )
@@ -125,7 +131,7 @@ class SpaceCopiesTest {
         val (main, leaving) = Hub() to Hub("old" to hour, "new" to 9 * hour)
         leaving.ofDeletedChannel = 2
         val client = client(main, leaving)
-        suspend fun clearOut(sinceMs: Long) = client.clearOut(leaving.url, main.url, "me", "s", listOf(main.url), sinceMs)
+        suspend fun clearOut(sinceMs: Long) = client.clearOut(leaving.url, main.url, "s", listOf(main.url), sinceMs)
 
         // Also without new messages the older ones may only be here.
         main.damaged = true
@@ -152,18 +158,18 @@ class SpaceCopiesTest {
         val (leaving, restored) = Hub("old" to hour, "new" to 9 * hour) to Hub()
         val client = client(leaving, restored)
         var here = BetaSpace(
-            space.copy(activeHubs = listOf(leaving.url, restored.url)), hubsCopiedAtMs = 9 * hour, hubsCopiedByOwner = true,
+            space.copy(activeHubs = listOf(leaving.url, restored.url)), hubsCopiedAtMs = 9 * hour, hubsCopiedByOwner = true, me = "me",
             leavingHubs = mapOf("https://earlier.example" to 5 * hour),
         )
         restored.lacksMessages = true
         restored.takes = 1
         leaving.inParts = true
-        assertEquals(0, client.copyBetween(here, leaving.url, "me") { here = here.withNothingCopied() })
+        assertEquals(0, client.copyBetween(here, leaving.url) { here = here.withNothingCopied() })
         assertEquals(setOf("new"), restored.messages.keys.toSet())
-        assertEquals(listOf(0L, 0L), here.leavingHubs.values + here.notCopiedSinceMs("me"))
+        assertEquals(listOf(0L, 0L), here.leavingHubs.values + here.notCopiedSinceMs())
 
         restored.takes = Int.MAX_VALUE
-        assertTrue(client.clearOut(leaving.url, restored.url, "me", "s", listOf(restored.url), here.notCopiedSinceMs("me")))
+        assertTrue(client.clearOut(leaving.url, restored.url, "s", listOf(restored.url), here.notCopiedSinceMs()))
         assertTrue(leaving.erased)
         assertEquals(setOf("old", "new"), restored.messages.keys.toSet())
     }
@@ -174,7 +180,7 @@ class SpaceCopiesTest {
         new.isNew = true
         val client = client(main, new)
         var noted = 0
-        suspend fun give() = client.copyToNew(main.url, new.url, "me", "s") {
+        suspend fun give() = client.copyToNew(main.url, new.url, "s") {
             assertTrue(new.messages.isEmpty())
             noted++
         }
@@ -184,9 +190,9 @@ class SpaceCopiesTest {
         // The main hub refused the new list, so the copy says that the Space is only there. Until every hub has said so, it
         // may also have accepted it.
         new.listed = listOf(main.url)
-        assertTrue(runCatching { client.clearOut(new.url, main.url, "me", "s", listOf(main.url), 0L, isSettled = false) }.isFailure)
+        assertTrue(runCatching { client.clearOut(new.url, main.url, "s", listOf(main.url), 0L, isSettled = false) }.isFailure)
         assertEquals(listOf(main.url), new.listed)
-        assertTrue(client.clearOut(new.url, main.url, "me", "s", listOf(main.url), 0L))
+        assertTrue(client.clearOut(new.url, main.url, "s", listOf(main.url), 0L))
         assertTrue(new.erased)
 
         // It takes the Space again, but not before it is in the list.
@@ -202,7 +208,7 @@ class SpaceCopiesTest {
     fun joiningOnlyAllowsTheHubsOfTheInvite() {
         val listed = space.copy(activeHubs = listOf("https://a.example", "https://b.example", "https://spy.example"))
         fun joined(held: BetaSpace?) =
-            JoinedSpace(held, listOf("https://a.example", "https://b.example"), "https://a.example", listed, "general", null).space(held)
+            JoinedSpace("bob", "Bob", held, listOf("https://a.example", "https://b.example"), "https://a.example", listed, "general", null).space(held)
         val new = joined(null).followingOwner(null) { false }
         assertEquals(listOf("https://a.example", "https://b.example"), new.hubs)
         assertEquals(listOf("https://spy.example"), new.offeredHubs)
@@ -227,8 +233,8 @@ class SpaceCopiesTest {
         var known = false
         // Its answer gets lost.
         val hub = localServer().onRequest { socket, _, _ -> known = asked.isNotEmpty(); socket.close() }.also { servers += it }
-        val client = HttpSpaceClient(tokensByHub = ConcurrentHashMap(mapOf("${hub.url}|bob" to ("token" to Long.MAX_VALUE))))
-        assertTrue(runCatching { client.joinSpace(listOf(hub.url), "bob", "s", "code", "Bob") { asked += it } }.isFailure)
+        val client = HttpSpaceClient("bob", tokensByHub = ConcurrentHashMap(mapOf("${hub.url}|bob" to ("token" to Long.MAX_VALUE))))
+        assertTrue(runCatching { client.joinSpace(listOf(hub.url), "s", "code", "Bob") { asked += it } }.isFailure)
         assertTrue(known)
     }
 
@@ -247,26 +253,27 @@ class SpaceCopiesTest {
             } else socket.reply(if (told == null) "403 Forbidden" else "204 No Content")
         }.also { servers += it }
         val client = HttpSpaceClient(
+            me = "me",
             proofSigner = { _, _, _, _ -> "proof" },
             tokensByHub = ConcurrentHashMap(listOf(knowing, stale).associate { "${it.url}|me" to ("token" to Long.MAX_VALUE) }),
         )
         // Also when it is taken off the Space.
-        runCatching { client.clearOut(stale.url, knowing.url, "me", "s", listOf(knowing.url), 0L) }
+        runCatching { client.clearOut(stale.url, knowing.url, "s", listOf(knowing.url), 0L) }
         assertTrue(told != null)
         told = null
-        val proof = client.ownerProof(knowing.url, "me", "s")!!
+        val proof = client.ownerProof(knowing.url, "s")!!
         copy = copyWith("[]")
-        assertEquals("", client.ownerProof(knowing.url, "me", "s"), "every hub knows who made it")
+        assertEquals("", client.ownerProof(knowing.url, "s"), "every hub knows who made it")
         // It deletes the Space, so from now on only this phone knows.
         knowing.close()
-        assertEquals(403, client.deleteSpaceOn(stale.url, "me", "s", ""))
-        assertEquals(204, client.deleteSpaceOn(stale.url, "me", "s", proof))
+        assertEquals(403, client.deleteSpaceOn(stale.url, "s", ""))
+        assertEquals(204, client.deleteSpaceOn(stale.url, "s", proof))
         val sent = told!!
         assertEquals(setOf("me"), sent.getValue("members").jsonObject.keys)
         assertEquals(0, sent.getValue("channel_events").jsonObject.size)
         assertEquals(parsed(copyWith("""[{"proof":"by bob"}]""")).let { it["origin"] to it["statements"] }, sent["origin"] to sent["statements"])
         val me = SpaceMemberInfo("me", "me", listOf("member"))
-        assertEquals(SpaceMerkleVerifier.memberLeafHash(me).toHexLower(), sent.getValue("manifest").jsonObject.getValue("membership_root_hex").jsonPrimitive.content)
+        assertEquals(memberLeafHash(me).toHexLower(), sent.getValue("manifest").jsonObject.getValue("membership_root_hex").jsonPrimitive.content)
     }
 
     @Test
@@ -290,7 +297,7 @@ class SpaceCopiesTest {
                     head.startsWith("GET") -> {
                         val before = head.substringAfter("before=").substringBefore("&").toLong()
                         val page = this.posts.filter { it.seq < before }.takeLast(200)
-                        socket.reply("200 OK", Json.encodeToString(SpaceEventsPage(page, latestSeq = 9)).toByteArray())
+                        socket.reply("200 OK", Json.encodeToString(SpaceEventsPage(page, emptyList(), 0, 0, latestSeq = 9)).toByteArray())
                     }
                     else -> {
                         val sent = parsed(body)
@@ -305,10 +312,10 @@ class SpaceCopiesTest {
         val main = Posts(before)
         val backup = Posts(before, post("bobs", "bob", 2, "Mine"), post("hers", "ann", 3), post("gone", "ann", 4).copy(deleted = true))
         val tokens = ConcurrentHashMap(listOf(main, backup).associate { "${it.url}|bob" to ("token" to Long.MAX_VALUE) })
-        val client = HttpSpaceClient(tokensByHub = tokens)
+        val client = HttpSpaceClient("bob", tokensByHub = tokens)
         val channels = listOf(SpaceChannelInfo("general", "General", privacyTier = SpaceChannelPrivacyTier.MEMBERS_ONLY))
         val away = BetaSpace(space.copy(channels = channels, activeHubs = listOf(main.url, backup.url)), activeHubUrl = backup.url)
-        suspend fun mayGoBack(from: BetaSpace = away) = client.bringPostsTo(main.url, from, "bob", now) == true
+        suspend fun mayGoBack(from: BetaSpace = away) = client.bringPostsTo(main.url, from, now) == true
 
         // Nobody has brought Ann's post yet. Bob's own one goes there from his phone, once.
         assertFalse(mayGoBack())
@@ -391,7 +398,7 @@ class SpaceCopiesTest {
         val both = away.copy(manifest = away.manifest.copy(channels = channels + channels.single().copy(channelId = "other", name = "Other")))
         main.posts.clear()
         main.slow = "/general/"
-        assertEquals(null, client.bringPostsTo(main.url, both, "bob", now))
+        assertEquals(null, client.bringPostsTo(main.url, both, now))
         assertEquals(listOf("own"), main.posts.map { it.eventId })
         main.slow = ""
     }
@@ -402,7 +409,7 @@ class SpaceCopiesTest {
         val (main, backup) = Hub("a" to 9 * hour) to Hub("b" to 9 * hour)
         val client = client(main, backup)
         val copied = BetaSpace(space.copy(activeHubs = listOf(main.url, backup.url)), hubsCopiedAtMs = 9 * hour, hubsCopiedByOwner = true)
-        suspend fun copy(me: String = "me") = client.copyBetween(copied, main.url, me) {}
+        suspend fun copy(me: String = "me") = client(main, backup, me = me).copyBetween(copied.copy(me = me), main.url) {}
 
         backup.damaged = true
         assertEquals(0, copy())
@@ -413,9 +420,28 @@ class SpaceCopiesTest {
         assertEquals(setOf("a", "b"), main.messages.keys.toSet())
         assertEquals(setOf("a", "b"), backup.messages.keys.toSet())
 
+        // What a backup says gives nobody rights, but what the main hub says does.
+        assertEquals(setOf(true) to setOf(false), main.careful.toSet() to backup.careful.toSet())
+
         // Hubs take what isn't signed only from the owner, so another admin's phone doesn't wait for that.
         backup.refusesUnsigned = true
         assertEquals(1, copy("bob"))
         assertEquals(0, copy("me"))
+
+        // The owner sees which hub has no room for the older files.
+        backup.noRoom = 3
+        val short = mutableMapOf<String, Boolean>()
+        client(main, backup).copyBetween(copied.copy(me = "me"), main.url, { hub, files -> short[hub] = files.hadNoRoom }) {}
+        assertEquals(mapOf(main.url to false, backup.url to true), short)
+    }
+
+    @Test
+    fun aNameChosenForOneSpaceIsTheOnlyOneItsHubsGet() {
+        val app = HaydnAppState(meName = "Ada Lovelace")
+        assertEquals("Ada Lovelace", app.nameIn(null))
+        assertEquals("Ada Lovelace", app.nameIn(BetaSpace(space)))
+        val joined = JoinedSpace("bob", "Countess", null, listOf("https://a.example"), "https://a.example", space, "general", null).space(null)
+        assertEquals("Countess", app.nameIn(joined))
+        assertEquals("Countess", app.nameIn(joined.onHub("https://b.example")))
     }
 }

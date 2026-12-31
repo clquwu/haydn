@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.collectAsState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -35,8 +36,10 @@ import chat.haydn.shared.BetaMessage
 import chat.haydn.shared.HaydnBetaController
 import chat.haydn.shared.decodePhoto
 import chat.haydn.shared.isGif
-import kotlinx.coroutines.*
 import java.nio.ByteBuffer
+import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 
 internal fun hasGifHeader(bytes: ByteArray): Boolean =
     bytes.size >= 6 && (bytes.decodeToString(0, 6) in setOf("GIF87a", "GIF89a"))
@@ -98,6 +101,16 @@ private const val MAX_CACHED_BYTES = 24 * 1024 * 1024
 internal class GifCache(private val maxEntries: Int = 8, private val maxBytes: Int = MAX_CACHED_BYTES) {
     private var closed = false
     private val entries = LinkedHashMap<String, ByteArray>(maxEntries, 0.75f, true)
+    /** Photos as large as they are in the chat. */
+    private val photos = LinkedHashMap<String, ImageBitmap>(MOST_PHOTOS, 0.75f, true)
+
+    fun photo(key: String): ImageBitmap? = photos[key]
+
+    fun keepPhoto(key: String, photo: ImageBitmap) {
+        if (closed) return
+        photos[key] = photo
+        if (photos.size > MOST_PHOTOS) photos.remove(photos.keys.first())
+    }
 
     fun copy(key: String) = entries[key]?.copyOf()
 
@@ -114,14 +127,22 @@ internal class GifCache(private val maxEntries: Int = 8, private val maxBytes: I
     }
 
     /** Drops images whose message is gone, for example because it disappeared. */
-    fun retain(keys: Set<String>) { (entries.keys - keys).forEach(::remove) }
+    fun retain(keys: Set<String>) { (entries.keys + photos.keys - keys).forEach(::remove) }
 
-    fun remove(key: String) { entries.remove(key)?.fill(0) }
+    fun remove(key: String) {
+        entries.remove(key)?.fill(0)
+        photos.remove(key)
+    }
 
     fun close() {
         closed = true
         entries.values.forEach { it.fill(0) }
         entries.clear()
+        photos.clear()
+    }
+
+    private companion object {
+        const val MOST_PHOTOS = 12
     }
 }
 
@@ -147,24 +168,25 @@ internal fun InlineImageView(
     conversation: BetaConversation,
     message: BetaMessage,
     cache: GifCache?,
+    /** The photo is on the whole screen now. */
+    isOpen: Boolean = false,
 ) {
     val colors = MaterialTheme.colorScheme
-    val id = message.fileObjectIdHex.orEmpty()
-    val photo = !message.isGif()
+    val file = message.file
+    val isPhoto = !message.isGif()
     var visible by remember(message.eventIdHex) { mutableStateOf(false) }
+    val comes by remember(controller, message.eventIdHex) { controller.state.map { it.largeFiles[message.eventIdHex]?.state }.distinctUntilChanged() }.collectAsState(null)
+    val lost by remember(controller, file?.id) { controller.state.map { it.lostFiles[file?.id] }.distinctUntilChanged() }.collectAsState(null)
     Box(
         Modifier.sizeIn(minWidth = 120.dp, minHeight = 120.dp, maxWidth = 240.dp, maxHeight = 240.dp)
-            .aspectRatio(1f).clip(RoundedCornerShape(18.dp))
+            .aspectRatio(if (isPhoto && file != null) photoShape(file.width, file.height) else 1f).clip(RoundedCornerShape(18.dp))
             .background(colors.surfaceContainerHigh)
             .onVisibilityChanged(minFractionVisible = 0.01f) { visible = it },
     ) {
-        if (visible && cache != null) {
-            GifTile(cache, id, if (photo) "Photo" else "Animated GIF", Modifier.matchParentSize(), photo = photo) {
-                val (key, sha256) = requireNotNull(message.fileKeyHex) to requireNotNull(message.fileSha256Hex)
-                val chat = conversation.coppiceGroupIdHex
-                if (photo && !message.isSmallPhoto) controller.loadPhoto(chat, id, key, sha256, message.mediaMirrors).getOrThrow()
-                else controller.downloadAndDecryptMedia(chat, id, key, sha256, message.mediaMirrors).getOrThrow()
-            }
+        if (visible && cache != null && file != null) {
+            val chat = conversation.coppiceGroupIdHex
+            if (isPhoto) PhotoTile(cache, file.id, Modifier.matchParentSize(), isOpen, lost, comes) { controller.loadPhoto(chat, file) }
+            else key(comes) { GifTile(cache, file.id, "Animated GIF", Modifier.matchParentSize()) { controller.loadFile(chat, file).getOrThrow() } }
         }
     }
 }
@@ -182,7 +204,6 @@ internal fun GifTile(
     description: String,
     modifier: Modifier,
     onPick: (() -> Unit)? = null,
-    photo: Boolean = false,
     /** A tiny JPEG to show until then. */
     blur: String = "",
     /** True after a failure, when a kept copy may be broken. */
@@ -200,7 +221,7 @@ internal fun GifTile(
             val data = cached ?: load(attempt > 0)
             pending = GifSource(data)
             ensureActive()
-            require(photo || imageTypeOf(data) in GIF_TILE_TYPES)
+            require(imageTypeOf(data) in GIF_TILE_TYPES)
             if (cached == null) cache.put(id, data.copyOf())
             source = pending
             awaitCancellation()
@@ -212,14 +233,14 @@ internal fun GifTile(
             if (pending != null && !pending.claimed) pending.bytes.fill(0)
         }
     }
+    val early = remember(blur) { blurredPicture(blur) }
+    // What can be seen can be chosen, also while the rest still loads.
+    val canPick = onPick != null && !failed && (ready || early != null)
     // Said here and not by the Android view inside, which a screen reader leaves out when it reads the whole message.
-    val said = if (ready) Modifier.semantics { contentDescription = description } else Modifier
-    val pick = if (ready && onPick != null) {
-        said.clickable(role = Role.Button, onClickLabel = "Send GIF", onClick = onPick)
-    } else said
+    val said = if (ready || canPick) Modifier.semantics { contentDescription = description } else Modifier
+    val pick = if (canPick) said.clickable(role = Role.Button, onClickLabel = "Send GIF", onClick = onPick) else said
     Box(modifier.background(MaterialTheme.colorScheme.surfaceContainerHigh).then(pick), contentAlignment = Alignment.Center) {
         val frame = source
-        val early = remember(blur) { blurredPicture(blur) }
         if (early != null && !ready && !failed) Image(early, null, Modifier.matchParentSize(), contentScale = ContentScale.Crop)
         when {
             failed -> TextButton(
@@ -230,14 +251,13 @@ internal fun GifTile(
                     attempt++
                 },
                 modifier = Modifier.heightIn(min = 48.dp),
-            ) { Text(if (photo) "Retry photo" else "Retry GIF") }
-            frame == null -> if (early == null) GifLoading(photo)
+            ) { Text("Retry GIF") }
+            frame == null -> if (early == null) GifLoading()
             else -> AnimatedGifBytesView(
                 frame.bytes, Modifier.matchParentSize(),
                 onClaim = { frame.claimed = true },
                 onReady = { ready = true },
                 onFailure = { failed = true },
-                photo = photo,
                 showsLoading = early == null,
             )
         }
@@ -251,9 +271,8 @@ private fun blurredPicture(base64: String): ImageBitmap? = if (base64.isEmpty())
 }.getOrNull()
 
 @Composable
-internal fun GifLoading(photo: Boolean = false) {
-    val label = if (photo) "Loading photo" else "Loading GIF"
-    CircularProgressIndicator(Modifier.size(24.dp).semantics { contentDescription = label }, strokeWidth = 2.dp)
+internal fun GifLoading(what: String = "Loading GIF") {
+    CircularProgressIndicator(Modifier.size(24.dp).semantics { contentDescription = what }, strokeWidth = 2.dp)
 }
 
 /** Takes ownership of [bytes] at [onClaim] and wipes them after the decoder stops. */
@@ -264,14 +283,13 @@ internal fun AnimatedGifBytesView(
     onClaim: () -> Unit = {},
     onReady: () -> Unit = {},
     onFailure: () -> Unit = {},
-    photo: Boolean = false,
     showsLoading: Boolean = true,
 ) = key(bytes) {
     val scope = rememberCoroutineScope()
     var loading by remember { mutableStateOf(true) }
     var job by remember { mutableStateOf<Job?>(null) }
     Box(modifier, contentAlignment = Alignment.Center) {
-        if (loading && showsLoading) GifLoading(photo)
+        if (loading && showsLoading) GifLoading()
         AndroidView(
             modifier = Modifier.matchParentSize(),
             factory = { context ->
@@ -287,10 +305,8 @@ internal fun AnimatedGifBytesView(
                     try {
                         val drawable = withContext(Dispatchers.Default) {
                             val pixels = pixelsOf(bytes)
-                            // A photo has the same limit here as when it was chosen for sending.
-                            require(photo || pixels <= MAX_GIF_PIXELS)
-                            // Android 9 can't show most photos of phones any other way.
-                            if (pixels > MAX_ANIMATED_PIXELS || Build.VERSION.SDK_INT < 29 && imageTypeOf(bytes) == "image/jpeg") {
+                            require(pixels <= MAX_GIF_PIXELS)
+                            if (pixels > MAX_ANIMATED_PIXELS) {
                                 return@withContext BitmapDrawable(context.resources, requireNotNull(decodePhoto(bytes, side = 768)))
                             }
                             // Android 9 and 10 read the next frames on a thread that may not touch Java memory, and the app dies.
@@ -298,7 +314,7 @@ internal fun AnimatedGifBytesView(
                                 else ByteBuffer.allocateDirect(bytes.size).also { it.put(bytes); it.flip(); direct = it }
                             val source = ImageDecoder.createSource(data)
                             ImageDecoder.decodeDrawable(source) { decoder, info, _ ->
-                                require(if (photo) isInlinePhotoType(info.mimeType) else info.mimeType in GIF_TILE_TYPES)
+                                require(info.mimeType in GIF_TILE_TYPES)
                                 val size = info.size
                                 require(size.width.toLong() * size.height <= MAX_ANIMATED_PIXELS)
                                 val longest = maxOf(size.width, size.height)

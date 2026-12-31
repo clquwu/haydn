@@ -5,7 +5,6 @@ import android.media.MediaPlayer
 import android.media.MediaRecorder
 import android.os.Build
 import android.os.SystemClock
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -19,19 +18,19 @@ import java.util.concurrent.atomic.AtomicReference
 /**
  * Accessible tap-to-record voice note controller (no hold gesture required):
  * Tap Record -> Pause -> Resume -> Review (Play/Pause) -> Send or Discard.
- * Stores draft audio strictly inside `noBackupFilesDir/haydn-voice-drafts` and wipes on discard/send.
+ * Android can only record into a file, which is in `noBackupFilesDir/haydn-voice-drafts`. As soon as the recording stops, that file is
+ * deleted and the voice note is only in memory, until it is sent or discarded.
  *
  * Hardening (Audit H-08, R3-L03, R4-M15):
  * - Releases `MediaRecorder` in every startup error path.
  * - Handles `MEDIA_RECORDER_INFO_MAX_DURATION_REACHED` and `MAX_FILESIZE_REACHED` cleanly into Review.
  * - Discards draft on `stop()` failure instead of entering Review with corrupt media.
- * - Exposes non-destructive [readFinalizedBytesAsync] so caller discards draft ONLY after durable enqueue!
+ * - [readFinalizedBytesAsync] leaves the draft there, so that the caller can discard it only after the message is saved.
  */
 data class VoiceDraftState(
     val recordingId: Long = 0L,
     val phase: Phase = Phase.IDLE,
     val elapsedMs: Int = 0,
-    val filePath: String? = null,
     val waveform: List<Int> = emptyList(),
     val isPlayingReview: Boolean = false,
     val error: String? = null,
@@ -56,7 +55,10 @@ class AndroidVoiceRecorder(context: Context, private val worker: Executor) {
     private val stateLock = Any()
     private var recorder: MediaRecorder? = null
     private var player: MediaPlayer? = null
+    /** Only while it is being recorded. */
     private var activeFile: File? = null
+    /** Once it has stopped. */
+    private var recorded: ByteArray? = null
     @Volatile
     private var activeRecordingId: Long = 0L
     private var nextRecordingSeq: Long = 1L
@@ -87,7 +89,7 @@ class AndroidVoiceRecorder(context: Context, private val worker: Executor) {
                 mr.setAudioEncodingBitRate(32_000)
                 mr.setAudioSamplingRate(24_000)
                 // Audit H-08 & R3-L03: enforce hard capture size (7 MiB) and duration (30 min) ceilings!
-                mr.setMaxFileSize(7L * 1024 * 1024)
+                mr.setMaxFileSize(MAX_FILE_BYTES.toLong())
                 mr.setMaxDuration(MAX_VOICE_NOTE_MS)
                 mr.setOnInfoListener { full, what, _ ->
                     if (what == MediaRecorder.MEDIA_RECORDER_INFO_MAX_DURATION_REACHED ||
@@ -118,7 +120,6 @@ class AndroidVoiceRecorder(context: Context, private val worker: Executor) {
                 _state.value = VoiceDraftState(
                     recordingId = recId,
                     phase = VoiceDraftState.Phase.RECORDING,
-                    filePath = outFile.absolutePath,
                 )
             } catch (t: Throwable) {
                 runCatching { mr?.release() }
@@ -197,9 +198,12 @@ class AndroidVoiceRecorder(context: Context, private val worker: Executor) {
             runCatching { mr.release() }
             recorder = null
         }
-        val f = activeFile
-        // Audit R4-M15: fail closed & discard on stop() failure or empty file instead of entering Review!
-        if (stopFailed || f == null || !f.exists() || f.length() <= 0L) {
+        val bytes = activeFile?.takeIf { !stopFailed && it.length() in 1..MAX_FILE_BYTES }?.let { runCatching { it.readBytes() }.getOrNull() }
+        activeFile?.delete()
+        activeFile = null
+        recorded = bytes
+        // Audit R4-M15: discard instead of entering Review with something that nobody can listen to.
+        if (bytes == null) {
             discardUnlocked()
             _state.value = VoiceDraftState(error = "Couldn’t save this voice note. Record it again.")
             return
@@ -217,8 +221,7 @@ class AndroidVoiceRecorder(context: Context, private val worker: Executor) {
 
     fun toggleReviewPlayback() {
         inOrder {
-            val file = activeFile ?: return@inOrder
-            if (!file.exists()) return@inOrder
+            val bytes = recorded ?: return@inOrder
             var createdMp: MediaPlayer? = null
             try {
                 val currentPlayer = player
@@ -228,7 +231,7 @@ class AndroidVoiceRecorder(context: Context, private val worker: Executor) {
                     return@inOrder
                 }
                 val mp = currentPlayer ?: MediaPlayer().also { createdMp = it }.apply {
-                    setDataSource(file.absolutePath)
+                    setDataSource(LentBytes(bytes))
                     setOnCompletionListener { done -> inOrder { if (player === done) stopPlayback() } }
                     prepare()
                 }
@@ -250,58 +253,25 @@ class AndroidVoiceRecorder(context: Context, private val worker: Executor) {
     }
 
     /**
-     * Audit R4-M15 / R7-M21 / R8-M16 / Codex R9-L03: serialize finalization vs discard under [stateLock],
-     * read bytes defensively on [Dispatchers.IO], recheck [expectedRecordingId] AFTER suspension, and
-     * zeroize unconsumed buffers on cancellation or discard!
+     * What was recorded, its length and its waveform. Stops the recording if it still goes on. Null if it isn't
+     * [expectedRecordingId] any more. The bytes are a copy, which the caller wipes.
      */
     suspend fun readFinalizedBytesAsync(expectedRecordingId: Long): Triple<ByteArray, Int, List<Int>>? {
-        val snapshot = withContext(worker.asCoroutineDispatcher()) { synchronized(stateLock) {
-            if (expectedRecordingId <= 0L || activeRecordingId != expectedRecordingId) return@synchronized null
-            if (_state.value.phase == VoiceDraftState.Phase.RECORDING ||
-                _state.value.phase == VoiceDraftState.Phase.PAUSED
-            ) {
-                stopForReviewUnlocked()
-            }
-            stopPlayback()
-            if (activeRecordingId != expectedRecordingId) return@synchronized null
-            if (_state.value.error != null) _state.value = _state.value.copy(error = null)
-            val file = activeFile ?: return@synchronized null
-            val duration = _state.value.elapsedMs.coerceAtLeast(500)
-            val wave = _state.value.waveform.ifEmpty { listOf(20, 40, 65, 50, 30, 55, 35, 25) }
-            Triple(file, duration, wave)
-        } } ?: return null
-
-        // Audit Codex R10-L01: hold buffer ownership in an AtomicReference BEFORE crossing dispatcher boundary
-        // so cancellation between IO read completion and caller resumption ALWAYS zeroizes unconsumed bytes!
-        val bufferOwner = AtomicReference<ByteArray?>(null)
+        // The caller can be gone by the time the copy is there. Then nobody else would wipe it.
+        val copy = AtomicReference<ByteArray?>(null)
         try {
-            val loaded = withContext(Dispatchers.IO) {
-                runCatching {
-                    val f = snapshot.first
-                    if (!f.exists() || f.length() <= 0L || f.length() > 7L * 1024 * 1024) return@runCatching false
-                    val buf = f.readBytes()
-                    bufferOwner.set(buf)
-                    true
-                }.getOrDefault(false)
-            }
-            if (!loaded) {
-                synchronized(stateLock) {
-                    if (activeRecordingId == expectedRecordingId) {
-                        _state.value = _state.value.copy(error = "Couldn’t read this voice note. Try again, or record it again.")
-                    }
-                }
-                return null
-            }
-
-            // Audit R8-M16: re-verify recording identity AFTER suspension; zeroize stale bytes if discarded mid-read!
-            val stillValid = synchronized(stateLock) { activeRecordingId == expectedRecordingId }
-            if (!stillValid) {
-                return null
-            }
-            val transferred = bufferOwner.getAndSet(null) ?: return null
-            return Triple(transferred, snapshot.second, snapshot.third)
+            val (duration, wave) = withContext(worker.asCoroutineDispatcher()) { synchronized(stateLock) {
+                if (expectedRecordingId <= 0L || activeRecordingId != expectedRecordingId) return@synchronized null
+                stopForReviewUnlocked()
+                stopPlayback()
+                if (activeRecordingId != expectedRecordingId) return@synchronized null
+                if (_state.value.error != null) _state.value = _state.value.copy(error = null)
+                copy.set(recorded?.copyOf() ?: return@synchronized null)
+                _state.value.elapsedMs.coerceAtLeast(500) to _state.value.waveform.ifEmpty { listOf(20, 40, 65, 50, 30, 55, 35, 25) }
+            } } ?: return null
+            return Triple(copy.getAndSet(null) ?: return null, duration, wave)
         } finally {
-            bufferOwner.getAndSet(null)?.fill(0)
+            copy.getAndSet(null)?.fill(0)
         }
     }
 
@@ -316,6 +286,8 @@ class AndroidVoiceRecorder(context: Context, private val worker: Executor) {
         recorder = null
         activeFile?.delete()
         activeFile = null
+        recorded?.fill(0)
+        recorded = null
         activeRecordingId = 0L
         accumulatedMs = 0
         _state.value = VoiceDraftState()

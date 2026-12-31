@@ -47,6 +47,9 @@ check_source() {
   sh "$core/scripts/quil_built_from.sh" "$libraries/libhaydn_quil_delivery.so" > "$work/quil-built-from" &&
     cmp -s "$work/quil-built-from" "$libraries/quil-built-from" ||
     fail "The library for Quilibrium wasn't built from core as it is now. Build it with core/scripts/build_android_quil.sh arm64-v8a, then run this script again"
+  sh "$core/scripts/photo_built_from.sh" "$libraries/libhaydn_photo.so" > "$work/photo-built-from" &&
+    cmp -s "$work/photo-built-from" "$libraries/photo-built-from" ||
+    fail "The library for photos wasn't built from core/haydn-photo as it is now. Build it with core/scripts/build_android_photo.sh arm64-v8a, then run this script again"
   commit=$(git -C "$mobile" rev-parse HEAD) || fail "Git can't say which commit this is. Look at the message above"
 }
 check_source
@@ -97,8 +100,7 @@ file, work = json.load(open(sys.argv[1])), Path(sys.argv[2])
 (work / "last-signature").write_bytes(base64.b64decode(file["signature"]))
 release = json.loads(base64.b64decode(file["release"]))
 (work / "last-number").write_text(str(release["version_code"]))
-# Older releases don't say it.
-(work / "last-signer").write_text(release.get("signer", ""))
+(work / "last-signer").write_text(release["signer"])
 P
   openssl dgst -sha256 -verify "$work/public" -signature "$work/last-signature" "$work/last" > /dev/null 2>&1 ||
     fail "RELEASE_KEY isn't the key of the last release in $OUT. $other_key"
@@ -164,6 +166,16 @@ for server in $(printf '%s' "$SERVERS" | tr ',' ' '); do
   # The app adds its own path.
   case ${server#*://} in *[/?#]*) fail "SERVERS needs only the address of the server, without what follows it: $server" ;; esac
 done
+# A report that went straight to the server that keeps it would show it the sender's address.
+CRASH_REPORTS=${CRASH_REPORTS:-} CRASH_THROUGH=${CRASH_THROUGH:-}
+if [ -n "$CRASH_REPORTS" ]; then
+  [ -n "$CRASH_THROUGH" ] || fail "CRASH_REPORTS needs CRASH_THROUGH, another server that passes the reports on"
+  for server in "$CRASH_REPORTS" $(printf '%s' "$CRASH_THROUGH" | tr ',' ' '); do
+    case $server in https://?*) ;; *) [ "$type" != release ] || fail "This server for crash reports isn't with https://: $server" ;; esac
+    case ${server#*://} in *[!A-Za-z0-9.:-]*) fail "CRASH_REPORTS and CRASH_THROUGH need only the address of a server: $server" ;; esac
+  done
+  case ",$CRASH_THROUGH," in *",$CRASH_REPORTS,"* | *[[:space:]]*) fail "CRASH_THROUGH needs other servers than CRASH_REPORTS, with a comma between two" ;; esac
+fi
 mkdir "$work/assets"
 cp "$work/servers.json" "$work/assets/servers.json"
 # The app's own code has the last word.
@@ -175,16 +187,24 @@ cp "$work/servers.json" "$work/list-to-check"
 - The name of who runs it has at most 60 letters, and the country at most 40.
 - The list's own number is 1 or more, and LIST_KEYS names each key only once.
 Correct it, then make and sign the list again with list.sh."
+# Otherwise our own servers pass requests on for each other, and whoever runs them sees both the IP address and the chat.
+if [ -s "$work/list-to-check.between" ]; then
+  echo "Passes requests on to ours: $(cat "$work/list-to-check.between")"
+elif [ "${ONLY_OURS_PASS_ON:-}" = 1 ]; then
+  echo "Nobody else passes requests on to our servers, as ONLY_OURS_PASS_ON says"
+else
+  fail "$SERVER_LIST names no server of somebody else that passes requests on, so our own servers would see both IP addresses and chats. Add one and sign the list again with list.sh. If it has to go without, set ONLY_OURS_PASS_ON=1"
+fi
 
 # This number is used up now, even if something goes wrong below.
 echo "$code" > "$OUT/last-version-code.part"
 mv "$OUT/last-version-code.part" "$OUT/last-version-code"
 
 # An app from an earlier build must not be taken for the new one.
-rm -f "$mobile/androidApp/build/outputs/apk/$type/"*.apk
+rm -f "$mobile/androidApp/build/outputs/apk/$type/"*.apk "$mobile/androidApp/build/outputs/mapping/$type/mapping.txt"
 (cd "$mobile" && sh gradlew -q ":androidApp:assemble$(printf '%s' "$type" | cut -c1 | tr a-z A-Z)$(printf '%s' "$type" | cut -c2-)" \
   "-Phaydn.releaseKey=$public" "-Phaydn.releaseServers=$SERVERS" \
-  -Phaydn.updater=true -Phaydn.linkedBrowser=false "-Phaydn.listKeys=$list_keys" "-Phaydn.serverList=$work/assets" "-Phaydn.space=${HAYDN_SPACE:-}" "-Phaydn.versionCode=$code" "-Phaydn.version=$version")
+  -Phaydn.updater=true -Phaydn.linkedBrowser=false "-Phaydn.listKeys=$list_keys" "-Phaydn.serverList=$work/assets" "-Phaydn.space=${HAYDN_SPACE:-}" "-Phaydn.crashServer=$CRASH_REPORTS" "-Phaydn.crashForwarders=$CRASH_THROUGH" "-Phaydn.versionCode=$code" "-Phaydn.version=$version")
 set -- "$mobile/androidApp/build/outputs/apk/$type/"*.apk
 [ $# = 1 ] && [ -e "$1" ] || fail "Gradle made no app, or more than one: $*"
 built=$1
@@ -199,9 +219,9 @@ case $inside in
 esac
 grep -q "android.permission.REQUEST_INSTALL_PACKAGES" "$work/badging" || fail "Gradle made an app that can't update itself"
 # They aren't in the repository, and Gradle builds an app without them that can't open any account.
-for library in libcoppice_mobile.so libcoppice_mobile_jni.so libhaydn_quil_delivery.so; do
+for library in libcoppice_mobile.so libcoppice_mobile_jni.so libhaydn_quil_delivery.so libhaydn_photo.so; do
   python3 -I -c 'import sys, zipfile; sys.exit(sys.argv[2] not in zipfile.ZipFile(sys.argv[1]).namelist())' "$built" "lib/arm64-v8a/$library" ||
-    fail "$library is missing in the app. Build it with core/scripts/build_android_coppice.sh or build_android_quil.sh arm64-v8a, then run this script again"
+    fail "$library is missing in the app. Build it with core/scripts/build_android_coppice.sh, build_android_quil.sh or build_android_photo.sh arm64-v8a, then run this script again"
 done
 "$tools/zipalign" -f -P 16 4 "$built" "$work/aligned.apk"
 apk=haydn-$code.apk
@@ -225,8 +245,6 @@ if [ -e "$OUT/haydn-$highest.apk" ]; then
 fi
 if [ -n "$last_signer" ]; then
   [ "$signer" = "$last_signer" ] || fail "KEYSTORE isn't the one of the last release in $OUT. $other_key"
-elif [ -e "$OUT/latest.json" ]; then
-  echo "Nobody checked that KEYSTORE is the one of the last release, because its app isn't in $OUT. Try this update on a phone first" >&2
 fi
 [ "$(wc -c < "$work/$apk")" -le $((400 * 1024 * 1024)) ] || fail "The app is bigger than the 400 MB that phones accept"
 
@@ -247,6 +265,11 @@ openssl dgst -sha256 -verify "$work/public" -signature "$work/signature" "$work/
 printf '{"release":"%s","signature":"%s"}\n' "$(openssl base64 -A -in "$work/release.json")" "$(openssl base64 -A -in "$work/signature")" > "$work/latest.json"
 megabytes=$((($(wc -c < "$work/$apk") + 999999) / 1000000))
 sed -e "s/@APK@/$apk/g" -e "s/@VERSION@/$version/g" -e "s/@SHA256@/$hash/g" -e "s/@SIGNER@/$signer/g" -e "s/@SIZE@/$megabytes MB/g" "$here/download.html" > "$work/index.html"
+
+# Needed to read this release's crash reports, see README.md. It says nothing that isn't in the source, and stays here.
+names=$mobile/androidApp/build/outputs/mapping/$type/mapping.txt
+[ "$type" != release ] || [ -s "$names" ] || fail "Gradle didn't write down which names it shortened: $names"
+[ ! -s "$names" ] || gzip -9 -c "$names" > "$OUT/names-$code.txt.gz"
 
 for file in "$apk" index.html servers.json latest.json; do
   # On lines of their own: in `a && b`, sh goes on when a fails.

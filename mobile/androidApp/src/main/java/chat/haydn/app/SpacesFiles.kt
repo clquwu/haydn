@@ -20,22 +20,25 @@ internal class ChatFiles(
     val playback: VoicePlayback,
     val play: (chatId: String, messageId: String) -> Unit,
     val save: (chatId: String, messageId: String, name: String) -> Unit,
+    val openPhoto: (chatId: String, messageId: String) -> Unit,
+    /** Of this message, on the whole screen. */
+    val openedPhoto: String?,
     val footer: @Composable () -> Unit,
     val photosWait: (chatId: String) -> Boolean,
     /** Then the text that was written with them. */
     val sendPhotos: (chatId: String, then: () -> Unit) -> Unit,
 )
 
-/** The file of a message, and a small copy of it for the list. */
-internal class Attached(val group: String, val whole: BetaMessage, val small: BetaMessage = whole)
+/** A message with a file. */
+internal class Attached(val group: String, val message: BetaMessage)
 
 internal val SpaceMessage.place: String get() = listOfNotNull(foundIn?.id, id).joinToString(":")
 
 internal fun SpaceMessageInfo.attached(): Attached? =
-    if (deleted) null else files.attached(eventId, createdAtMs)?.let { Attached(SpaceChat(spaceId, channelId).id, it, files.previewOf(it)) }
+    if (deleted) null else files.attached(eventId, createdAtMs)?.let { Attached(SpaceChat(spaceId, channelId).id, it) }
 
 /** For a line about the message. */
-internal val SpaceMessageInfo.summary: String get() = body.ifBlank { attached()?.whole?.attachmentLabel().orEmpty() }
+internal val SpaceMessageInfo.summary: String get() = body.ifBlank { attached()?.message?.attachmentLabel().orEmpty() }
 
 /** A channel is only a place for files here, so it has no more than its ID. */
 internal fun HaydnAppState.chatWithFiles(id: String): BetaConversation? =
@@ -47,7 +50,7 @@ internal fun HaydnAppState.messageIn(chatId: String?, messageId: String): BetaMe
         ?: return conversations.firstOrNull { it.id == chatId }?.messages?.firstOrNull { it.eventIdHex == messageId }
     val space = spaces.firstOrNull { it.id == place.spaceId } ?: return null
     val post = space.messagesByChannel[place.channelId]?.firstOrNull { it.eventId == messageId }
-    return if (post != null) post.attached()?.whole
+    return if (post != null) post.attached()?.message
     else space.waitingPosts.firstOrNull { it.eventId == messageId }?.run { files.attached(eventId, atMs, fromMe = true) }
 }
 
@@ -58,17 +61,18 @@ internal fun rememberChannelFiles(
     SideEffect { files.show(chatId?.let { it to name }) }
     val cache = rememberGifCache(chatId)
     LaunchedEffect(feed.attached, cache) {
-        cache?.retain(feed.attached.values.mapNotNull { it.small.fileObjectIdHex }.toSet())
+        cache?.retain(feed.attached.values.mapNotNull { it.message.file?.id }.toSet())
     }
     if (chatId == null) return null
     return ChannelFiles(
         image = { message ->
-            feed.attached[message.place]?.let { InlineImageView(controller, BetaConversation(it.group, it.group, "", ""), it.small, cache) }
+            feed.attached[message.place]?.let { InlineImageView(controller, BetaConversation(it.group, it.group, "", ""), it.message, cache, isOpen = files.openedPhoto == message.id) }
         },
         playback = files.playback,
         // One that a search found is loaded first.
         play = { if (controller.state.value.messageIn(chatId, it.id) != null) files.play(chatId, it.id) else goTo(it.id) },
         attach = files.attach, gifs = files.gifs, record = { files.record(chatId) }, receiveGif = files.receiveGif(chatId),
         footer = files.footer, waiting = files.photosWait(chatId),
+        openPhoto = { if (controller.state.value.messageIn(chatId, it.id) != null) files.openPhoto(chatId, it.id) else goTo(it.id) },
     )
 }

@@ -25,9 +25,6 @@ import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.InputStream
-import java.net.HttpURLConnection
-import java.net.InetSocketAddress
-import java.net.Proxy
 import java.net.URL
 import java.net.URLEncoder
 import java.util.concurrent.ConcurrentHashMap
@@ -52,46 +49,45 @@ internal class SpaceHttpStatusException(
     message: String,
     /** What a hub that doesn't know this account wants computed first. */
     val work: Int? = null,
+    /** The devices of this account that a hub knows, if it didn't let this phone in because of them. */
+    val deviceList: String? = null,
+    /** If it takes a new Space only with a code. */
+    val spaceCode: SpaceCode? = null,
 ) : IOException(message)
 
-/** Made by this account, but this phone didn't hear of it. Another phone may have changed it already. */
-internal fun SpaceManifestInfo.isNewSpace(me: String, name: String, known: Set<String>): Boolean =
-    founderAccountHex == me && this.name == name && spaceId !in known
-
-/** How a try to make a Space is saved. */
-internal fun creationOf(name: String, hub: String): String = "$hub $name"
-
 /**
- * A hub may have made a Space although its answer got lost. Asking another hub, or asking again, would make a second one.
- * The one it made is new in the [list]: another Space can have the same name. So what the hub had [before] an earlier try
- * is saved with [note] first, and stays until it is certain that the hub made none, or until the Space is saved here.
+ * Has a hub make a Space that it may already have made, although its answer got lost. Asking another hub, or asking again,
+ * would make a second one. The account is only for this Space, so what the hub has of it is that one. [unsure]: whether an
+ * earlier try got no answer. [note] saves that before the hub is asked, and takes it back once it is certain that the hub
+ * made none.
  */
 internal suspend fun makeOnce(
-    before: Set<String>?, note: suspend (Set<String>?) -> Unit,
-    list: () -> List<SpaceManifestInfo>, isNew: (SpaceManifestInfo) -> Boolean, make: () -> SpaceManifestInfo,
+    unsure: Boolean, note: suspend (unsure: Boolean) -> Unit, made: () -> SpaceManifestInfo?, make: () -> SpaceManifestInfo,
 ): SpaceManifestInfo {
     fun unclear() = NotDoneException("The server didn’t say whether it made the Space. Check your connection and try again.")
-    val now = try {
-        list()
+    try {
+        made()?.let { return it }
     } catch (e: IOException) {
         // Without an answer about the last try, another hub must not make a second one.
-        if (before == null || e is SpaceHttpStatusException && e.statusCode in 400..499) throw e
+        if (!unsure || e is SpaceHttpStatusException && e.statusCode in 400..499) throw e
         throw unclear()
     }
-    val had = before ?: now.map { it.spaceId }.toSet()
-    fun made(spaces: List<SpaceManifestInfo>) = spaces.firstOrNull { it.spaceId !in had && isNew(it) }
-    if (before != null) made(now)?.let { return it }
     // Also when the app is closed before the answer comes.
-    note(had)
+    note(true)
     return try {
         make()
     } catch (e: Exception) {
         val refused = e is SpaceHttpStatusException && e.statusCode in 400..499
-        val after = if (refused) emptyList() else try { list() } catch (_: Exception) { throw unclear() }
-        made(after)?.let { return it }
-        note(null)
+        if (!refused) try { made() } catch (_: Exception) { throw unclear() }?.let { return it }
+        note(false)
         throw e
     }
+}
+
+/** What a server says about the code for new Spaces, if that is why it refused. */
+internal fun spaceCodeIn(answer: ByteArray): SpaceCode? {
+    val said = runCatching { Json.parseToJsonElement(answer.decodeToString()).jsonObject["space_code"]?.jsonPrimitive?.content }.getOrNull() ?: return null
+    return SpaceCode.entries.firstOrNull { it.name.equals(said, ignoreCase = true) } ?: SpaceCode.NEEDED
 }
 
 /** What an answer may take. A list of several hundred Spaces fits, and what a search finds with a thousand reactions to each post. */
@@ -132,6 +128,14 @@ private fun JsonObjectBuilder.putFiles(files: List<SpacePostFile>) {
 @Serializable
 internal data class MissingFile(@SerialName("channel_id") val channelId: String, val id: String, val size: Long)
 
+/** [noRoom]: how many more are missing that the hub wouldn't take. */
+@Serializable
+internal data class MissingFiles(val files: List<MissingFile>, @SerialName("no_room") val noRoom: Int)
+
+/** What a hub still needs of a file. */
+@Serializable
+private data class PartsLeft(val missing: List<Int>)
+
 /** One part of a Space from one hub for another. What the phone doesn't look at goes on as it came. */
 internal class SpaceExport(val raw: String, val head: Head) {
     @Serializable
@@ -145,13 +149,18 @@ internal class SpaceExport(val raw: String, val head: Head) {
 }
 
 class HttpSpaceClient(
-    private val socks5ProxyAddress: String = "",
+    /** Who signs in: the user's account in one Space. For another Space there is another client, so that two never mix. */
+    internal val me: String,
+    /** As it is now. Each request looks again, because clients are kept for long tasks. */
+    private val proxy: () -> String = { "" },
     private val statementJsonProvider: () -> String? = { null },
     private val proofSigner: (method: String, originAuthority: String, routeTarget: String, body: ByteArray) -> String = { _, _, _, _ ->
         throw IOException("Missing Falcon proof signer")
     },
     private val tokensByHub: ConcurrentHashMap<String, Pair<String, Long>> = ConcurrentHashMap(),
     private val outages: ServerOutages = ServerOutages(),
+    /** See [AccountWorks]. */
+    private val compute: suspend (accountIdHex: String, bits: Int) -> String? = AccountWork::compute,
 ) {
     private val json = Json { ignoreUnknownKeys = true }
 
@@ -168,26 +177,17 @@ class HttpSpaceClient(
     }
 
     fun evictSessionToken(hubUrl: String) {
-        val hubPrefix = hubUrl.trim().trimEnd('/') + "|"
-        tokensByHub.keys.removeIf { it.startsWith(hubPrefix) }
+        tokensByHub.remove("${hubUrl.trim().trimEnd('/')}|$me")
     }
 
     @Serializable
-    private data class JoinResponseWire(
-        val manifest: SpaceManifestInfo,
-        val proof: SpaceMerkleProof,
-    )
+    private data class JoinResponseWire(val manifest: SpaceManifestInfo, val proof: Joined) {
+        @Serializable
+        data class Joined(val member: SpaceMemberInfo)
+    }
 
     @Serializable
     private data class LeftOut(@SerialName("left_out") val leftOut: Int = 0)
-
-    private fun resolveProxy(): Proxy? {
-        val trimmed = socks5ProxyAddress.trim()
-        if (trimmed.isEmpty()) return null
-        val (host, port) = RelayAttestationVerifier.parseSocks5Address(trimmed)
-            ?: throw IOException("Invalid SOCKS5 proxy address: $trimmed")
-        return Proxy(Proxy.Type.SOCKS, InetSocketAddress.createUnresolved(host, port))
-    }
 
     internal fun originAuthority(baseUrl: String): String {
         val parsed = URL(baseUrl.trim().trimEnd('/'))
@@ -202,10 +202,10 @@ class HttpSpaceClient(
         method: String,
         token: String? = null,
         proofHeader: String? = null,
-    ): HttpURLConnection {
-        val proxy = resolveProxy()
-        val u = URL(url)
-        return NetworkWatch.watch((if (proxy != null) u.openConnection(proxy) else u.openConnection()) as HttpURLConnection).apply {
+        code: String = "",
+    ): WayOut.Request {
+        val request = WayOut.request(URL(url), proxy()) { true }
+        request.connection.apply {
             requestMethod = method
             connectTimeout = 4_000
             readTimeout = 8_000
@@ -214,7 +214,9 @@ class HttpSpaceClient(
             setRequestProperty("Accept", "application/json")
             if (token != null) setRequestProperty("X-Haydn-Session", token)
             if (proofHeader != null) setRequestProperty("X-Haydn-Proof", proofHeader)
+            if (code.isNotEmpty()) setRequestProperty("X-Haydn-Space-Code", code)
         }
+        return request
     }
 
     private fun readBounded(stream: InputStream, maxBytes: Int = MAX_ANSWER_BYTES): ByteArray {
@@ -239,7 +241,8 @@ class HttpSpaceClient(
         proofHeader: String? = null,
         maxBytes: Int = MAX_ANSWER_BYTES,
         held: HeldQuestion? = null,
-    ): String = requestBytes(method, url, bodyBytes, token, proofHeader, maxBytes, held).toString(Charsets.UTF_8)
+        code: String = "",
+    ): String = requestBytes(method, url, bodyBytes, token, proofHeader, maxBytes, held, code = code).toString(Charsets.UTF_8)
 
     private fun requestBytes(
         method: String,
@@ -250,8 +253,10 @@ class HttpSpaceClient(
         maxBytes: Int = MAX_ANSWER_BYTES,
         held: HeldQuestion? = null,
         isFile: Boolean = false,
+        code: String = "",
     ): ByteArray {
-        val conn = openConn(url, method, token, proofHeader)
+        val request = openConn(url, method, token, proofHeader, code)
+        val conn = request.connection
         val hub = url.substringBefore("/v1/")
         val sentAtMs = System.currentTimeMillis()
         // After a failure the next question gets less time, so that the other hub gets its turn.
@@ -260,7 +265,7 @@ class HttpSpaceClient(
         if (held != null) conn.readTimeout = held.readTimeoutMs
         // The read timeout restarts with every byte, so a hub could keep a request open for good.
         val large = maxBytes > MAX_ANSWER_BYTES || (bodyBytes?.size ?: 0) > 256 * 1024
-        val tooLong = watchdog.schedule({ runCatching { conn.disconnect() } }, (if (isFile) 300L else if (large) 90L else 20L) + (held?.readTimeoutMs ?: 0) / 1000, TimeUnit.SECONDS)
+        val tooLong = watchdog.schedule({ runCatching { conn.disconnect() } }, (if (isFile) 900L else if (large) 90L else 20L) + (held?.readTimeoutMs ?: 0) / 1000, TimeUnit.SECONDS)
         try {
             held?.started(conn)
             if (bodyBytes != null) {
@@ -270,29 +275,31 @@ class HttpSpaceClient(
                 conn.outputStream.use { it.write(bodyBytes) }
             }
             held?.sent()
-            val code = conn.responseCode
-            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+            val status = conn.responseCode
+            val stream = if (status in 200..299) conn.inputStream else conn.errorStream
             val resp = stream?.use { readBounded(it, maxBytes) } ?: ByteArray(0)
             outages.answered(hub, System.currentTimeMillis())
             held?.answered()
-            if (code == 401 && token != null) {
+            if (status == 401 && token != null) {
                 // Evict stale session token so the next attempt re-authenticates via Falcon-512.
-                val hubPrefix = url.substringBefore("/v1/") + "|"
-                tokensByHub.keys.removeIf { it.startsWith(hubPrefix) }
+                evictSessionToken(hub)
             }
-            if (code !in 200..299) {
-                if (code == 429 && manyNewAccounts(resp)) throw NotDoneException(HaydnErrorCopy.MANY_NEW_ACCOUNTS)
-                val work = if (code == 428) workAsked(resp) else null
-                throw SpaceHttpStatusException(code, "Space node HTTP $code", work)
+            if (status !in 200..299) {
+                if (status == 429 && manyNewAccounts(resp)) throw NotDoneException(HaydnErrorCopy.MANY_NEW_ACCOUNTS)
+                val work = if (status == 428) workAsked(resp) else null
+                val devices = if (token == null && (status == 401 || status == 409)) devicesIn(resp) else null
+                throw SpaceHttpStatusException(status, "Space node HTTP $status", work, devices, if (status == 403) spaceCodeIn(resp) else null)
             }
             return resp
         } catch (e: IOException) {
+            if (request.isOld) throw OldWayException()
             if (held?.arrived == true && e is java.net.SocketTimeoutException) throw NoAnswerException()
             if (quick && e !is SpaceHttpStatusException) outages.failed(hub, sentAtMs, System.currentTimeMillis())
             throw e
         } finally {
             tooLong.cancel(false)
             runCatching { conn.disconnect() }
+            request.over()
         }
     }
 
@@ -303,6 +310,7 @@ class HttpSpaceClient(
         token: String? = null,
         proofHeader: String? = null,
         maxBytes: Int = MAX_ANSWER_BYTES,
+        code: String = "",
     ): String = requestJsonBytes(
         method = method,
         url = url,
@@ -310,22 +318,23 @@ class HttpSpaceClient(
         token = token,
         proofHeader = proofHeader,
         maxBytes = maxBytes,
+        code = code,
     )
 
-    private fun sessionTokenFor(hubUrl: String, accountIdHex: String): String {
+    private fun sessionTokenFor(hubUrl: String): String {
         val hub = hubUrl.trim().trimEnd('/')
-        val cacheKey = "$hub|$accountIdHex"
+        val cacheKey = "$hub|$me"
         fun cached() = tokensByHub[cacheKey]?.takeIf { System.currentTimeMillis() + 60_000L < it.second }?.first
         cached()?.let { return it }
         // Several requests start together when a Space opens. The first one signs in for all of them.
-        val own = FutureTask { cached() ?: signInTo(hub, accountIdHex).also { tokensByHub[cacheKey] = it }.first }
+        val own = FutureTask { cached() ?: signInTo(hub).also { tokensByHub[cacheKey] = it }.first }
         val first = signingIn.putIfAbsent(cacheKey, own)
         if (first == null) try { own.run() } finally { signingIn.remove(cacheKey, own) }
         return try { (first ?: own).get() } catch (e: ExecutionException) { throw e.cause ?: e }
     }
 
     /** Returns the token, and until when it is good. */
-    private fun signInTo(hub: String, accountIdHex: String): Pair<String, Long> {
+    private fun signInTo(hub: String): Pair<String, Long> {
         val stmtJson = statementJsonProvider()?.takeIf { it.isNotBlank() }
             ?: throw IOException("Missing signed Falcon account statement")
         val bodyBytes = buildJsonObject { put("statement", json.parseToJsonElement(stmtJson)) }.toString().toByteArray(Charsets.UTF_8)
@@ -338,7 +347,7 @@ class HttpSpaceClient(
         } catch (e: SpaceHttpStatusException) {
             // New here. It can ask again, for more, when many others came meanwhile.
             val bits = e.work?.takeIf { rounds > 0 } ?: throw e
-            val work = runBlocking { AccountWork.compute(accountIdHex, bits) } ?: throw IOException("This hub asks for too much computing")
+            val work = runBlocking { compute(me, bits) } ?: throw IOException("This hub asks for too much computing")
             signInWorking("?work=$work", rounds - 1)
         }
         val raw = signInWorking("", AccountWork.MOST_ROUNDS)
@@ -346,9 +355,9 @@ class HttpSpaceClient(
         return answer.getValue("token").jsonPrimitive.content to answer.getValue("expires_at_ms").jsonPrimitive.long
     }
 
-    suspend fun obtainSessionToken(hubUrl: String, accountIdHex: String): String =
+    suspend fun obtainSessionToken(hubUrl: String): String =
         withContext(Dispatchers.IO) {
-            sessionTokenFor(hubUrl, accountIdHex)
+            sessionTokenFor(hubUrl)
         }
 
     private suspend fun <T> withHubFailover(
@@ -392,21 +401,44 @@ class HttpSpaceClient(
         throw lastErr ?: IOException("No reachable Space hub configured")
     }
 
-    suspend fun createSpace(
-        hubs: List<String>,
-        accountIdHex: String,
-        name: String,
-        description: String,
-        founderDisplayName: String,
-        /** The Spaces that are on this phone. */
-        known: Set<String>,
-        /** Read and save what a hub had before a try, see [makeOnce]. */
-        unsure: suspend (attempt: String) -> Set<String>?,
-        note: suspend (attempt: String, had: Set<String>?) -> Unit,
+    /** Asks one hub after the other, signed in. */
+    private suspend inline fun <reified T> ask(hubs: List<String>, path: String): Pair<String, T> =
+        withHubFailover(hubs) { json.decodeFromString<T>(requestJson("GET", "$it$path", null, sessionTokenFor(it))) }
+
+    private suspend inline fun <reified T> change(hubs: List<String>, path: String, body: String = "{}"): Pair<String, T> =
+        withHubFailover(hubs) { json.decodeFromString<T>(requestJson("POST", "$it$path", body, sessionTokenFor(it))) }
+
+    private fun inSpace(spaceId: String) = "/v1/spaces/${requireSafeId(spaceId, "spaceId")}"
+
+    private fun inChannel(spaceId: String, channelId: String) = "${inSpace(spaceId)}/channels/${requireSafeId(channelId, "channelId")}"
+
+    private fun inChannel(spaceId: String, channelId: String, eventId: String) =
+        "${inChannel(spaceId, channelId)}/events/${requireSafeId(eventId, "eventId")}"
+
+    /** Signed itself, not only sent with a session. */
+    private suspend fun signed(hub: String, route: String, body: ByteArray): String {
+        val token = sessionTokenFor(hub)
+        return requestJsonBytes("POST", "$hub$route", body, token, proofSigner("POST", originAuthority(hub), route, body))
+    }
+
+    /** Null if [hub] doesn't say it. It learns nothing about who asks but the address. */
+    internal suspend fun whoCreates(hub: String): SpaceCreators? = withContext(Dispatchers.IO) {
+        val said = Json.parseToJsonElement(requestJsonBytes("GET", "$hub/v1/health", maxBytes = 64 * 1024)).jsonObject["spaces_created_by"]?.jsonPrimitive?.content
+        SpaceCreators.entries.firstOrNull { it.name.equals(said, ignoreCase = true) }
+    }
+
+    /**
+     * [unsure]: the hubs that may have made it in an earlier try. [beforeAsking] gets each hub before it hears of the account.
+     * [code] is for the first of [hubs], and no other gets it.
+     */
+    internal suspend fun createSpace(
+        hubs: List<String>, name: String, description: String, founderDisplayName: String, unsure: Set<String>, code: String = "",
+        beforeAsking: suspend (hub: String) -> Unit, note: suspend (hub: String, unsure: Boolean) -> Unit,
     ): Pair<String, SpaceManifestInfo> = withHubFailover(
-        // One that may have made it in an earlier try is asked first, so that no other makes a second one.
-        hubs.partition { unsure(creationOf(name, it)) != null }.let { (tried, others) -> tried + others },
+        // One that may have made it is asked first, so that no other makes a second one.
+        hubs.partition { it in unsure }.let { (tried, others) -> tried + others },
     ) { hub ->
+        beforeAsking(hub)
         // The one that has it comes first, because the others get their copy from there.
         val body = buildJsonObject {
             put("name", name)
@@ -414,57 +446,58 @@ class HttpSpaceClient(
             put("founder_display_name", founderDisplayName)
             putJsonArray("active_hubs") { (listOf(hub) + (hubs - hub)).forEach { add(it) } }
         }.toString()
-        val attempt = creationOf(name, hub)
         makeOnce(
-            unsure(attempt), note = { note(attempt, it) },
-            list = { spacesOn(hub, accountIdHex) },
-            isNew = { it.isNewSpace(accountIdHex, name, known) },
-            make = { json.decodeFromString<SpaceManifestInfo>(requestJson("POST", "$hub/v1/spaces", body, sessionTokenFor(hub, accountIdHex))) },
+            unsure = hub in unsure, note = { note(hub, it) },
+            made = { spacesOn(hub).firstOrNull { it.founderAccountHex == me } },
+            make = { json.decodeFromString<SpaceManifestInfo>(requestJson("POST", "$hub/v1/spaces", body, sessionTokenFor(hub), code = if (hub == hubs.first()) code else "")) },
         )
     }
 
     suspend fun joinSpace(
         hubs: List<String>,
-        accountIdHex: String,
         spaceId: String,
         inviteCode: String,
         displayName: String,
         beforeAsking: suspend (hub: String) -> Unit,
-    ): Triple<String, SpaceManifestInfo, SpaceMerkleProof> {
+    ): Triple<String, SpaceManifestInfo, SpaceMemberInfo> {
         val safeSpaceId = requireSafeId(spaceId, "spaceId")
         val (hub, resp) = withHubFailover(hubs) { h ->
-            val tok = sessionTokenFor(h, accountIdHex)
+            val tok = sessionTokenFor(h)
             beforeAsking(h)
             val body = buildJsonObject {
                 put("invite_code", inviteCode)
                 put("display_name", displayName)
             }.toString()
-            val raw = requestJson("POST", "$h/v1/spaces/$safeSpaceId/join", body, tok)
+            val raw = try {
+                requestJson("POST", "$h/v1/spaces/$safeSpaceId/join", body, tok)
+            } catch (e: SpaceHttpStatusException) {
+                // It may have lost the Space. The others in the invite say more.
+                throw if (e.statusCode in listOf(404, 410) && h != hubs.last().trim().trimEnd('/')) IOException("This server doesn't have the Space", e) else e
+            }
             json.decodeFromString<JoinResponseWire>(raw)
         }
-        return Triple(hub, resp.manifest, resp.proof)
+        return Triple(hub, resp.manifest, resp.proof.member)
     }
 
     suspend fun rotateInviteCode(
         hubs: List<String>,
-        accountIdHex: String,
         spaceId: String,
     ): Pair<String, SpaceManifestInfo> {
         val safeSpaceId = requireSafeId(spaceId, "spaceId")
         // If the answer gets lost, a second hub must not make another code: only one of the two would stay.
         val (answering, before) = withHubFailover(hubs) { hub ->
-            spacesOn(hub, accountIdHex).firstOrNull { it.spaceId == safeSpaceId } ?: throw IOException("This hub doesn't have the Space")
+            spacesOn(hub).firstOrNull { it.spaceId == safeSpaceId } ?: throw IOException("This hub doesn't have the Space")
         }
         return try {
             withHubFailover(listOf(answering)) { hub ->
-                val tok = sessionTokenFor(hub, accountIdHex)
+                val tok = sessionTokenFor(hub)
                 val raw = requestJson("POST", "$hub/v1/spaces/$safeSpaceId/invite/rotate", "{}", tok)
                 json.decodeFromString<SpaceManifestInfo>(raw)
             }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            val now = runCatching { manifest(answering, accountIdHex, safeSpaceId) }.getOrNull()
+            val now = runCatching { manifest(answering, safeSpaceId) }.getOrNull()
             if (now == null || now.inviteCode.isEmpty() || now.inviteCode == before.inviteCode) throw e
             answering to now
         }
@@ -472,45 +505,44 @@ class HttpSpaceClient(
 
     suspend fun listSpaces(
         hubs: List<String>,
-        accountIdHex: String,
-    ): Pair<String, List<SpaceManifestInfo>> = withHubFailover(hubs) { hub -> spacesOn(hub, accountIdHex) }
+    ): Pair<String, List<SpaceManifestInfo>> = withHubFailover(hubs) { hub -> spacesOn(hub) }
 
-    private fun spacesOn(hub: String, accountIdHex: String): List<SpaceManifestInfo> {
-        val raw = requestJson("GET", "$hub/v1/spaces", null, sessionTokenFor(hub, accountIdHex))
+    private fun spacesOn(hub: String): List<SpaceManifestInfo> {
+        val raw = requestJson("GET", "$hub/v1/spaces", null, sessionTokenFor(hub))
         // One that this app can't read must not hide the others. Nothing takes it for removed: the hub still has it.
         return json.parseToJsonElement(raw).jsonArray.mapNotNull { runCatching { json.decodeFromJsonElement<SpaceManifestInfo>(it) }.getOrNull() }
     }
 
     /** True only if this hub still has the Space, which anyone may ask. */
-    suspend fun hasSpace(hubUrl: String, accountIdHex: String, spaceId: String): Boolean =
-        manifest(hubUrl, accountIdHex, spaceId).spaceId == spaceId
+    suspend fun hasSpace(hubUrl: String, spaceId: String): Boolean =
+        manifest(hubUrl, spaceId).spaceId == spaceId
 
-    suspend fun manifest(hubUrl: String, accountIdHex: String, spaceId: String): SpaceManifestInfo = withContext(Dispatchers.IO) {
+    suspend fun manifest(hubUrl: String, spaceId: String): SpaceManifestInfo = withContext(Dispatchers.IO) {
         val hub = hubUrl.trim().trimEnd('/')
-        val raw = requestJson("GET", "$hub/v1/spaces/${requireSafeId(spaceId, "spaceId")}/manifest", null, sessionTokenFor(hub, accountIdHex))
+        val raw = requestJson("GET", "$hub${inSpace(spaceId)}/manifest", null, sessionTokenFor(hub))
         json.decodeFromString<SpaceManifestInfo>(raw)
     }
 
     /** Signed itself, not only sent with a session: this can't be undone. */
-    suspend fun deleteSpace(hub: String, accountIdHex: String, spaceId: String) =
-        signedDelete(hub, accountIdHex, "/v1/spaces/${requireSafeId(spaceId, "spaceId")}/delete")
+    suspend fun deleteSpace(hub: String, spaceId: String) =
+        signedDelete(hub, "${inSpace(spaceId)}/delete")
 
-    /** The hub answers 409 if the account owns a Space that isn't in [agreed]. Older hubs don't look at it. */
-    suspend fun deleteAccount(hub: String, accountIdHex: String, agreed: Set<String>?) = signedDelete(
-        hub, accountIdHex, "/v1/accounts/${requireHexAccount(accountIdHex, "accountIdHex")}/delete",
-        body = if (agreed == null) ByteArray(0) else json.encodeToString(mapOf("spaces" to agreed.sorted())).encodeToByteArray(),
+    /** The hub answers 409 if the account owns a Space that isn't in [agreed]. */
+    /** With the Space it is for, if the user [agreed] that it goes too. */
+    suspend fun deleteAccount(hub: String, spaceId: String?, agreed: Set<String>) = signedDelete(
+        hub, "/v1/accounts/${requireHexAccount(me, "account")}/delete",
+        body = json.encodeToString(mapOf("spaces" to listOfNotNull(spaceId).filter { it in agreed })).encodeToByteArray(),
     )
 
-    private suspend fun signedDelete(hub: String, accountIdHex: String, route: String, body: ByteArray = ByteArray(0)) {
+    private suspend fun signedDelete(hub: String, route: String, body: ByteArray = ByteArray(0)) {
         withHubFailover(listOf(hub)) { origin ->
-            val token = sessionTokenFor(origin, accountIdHex)
-            requestJsonBytes("POST", "$origin$route", body, token, proofSigner("POST", originAuthority(origin), route, body))
+            signed(origin, route, body)
         }
     }
 
     /** 200 if the account is there. Asks without signing in, because that would create it. Newer hubs then say 401. */
-    suspend fun accountStatus(hub: String, accountIdHex: String): Int = try {
-        withHubFailover(listOf(hub)) { requestJson("GET", "$it/v1/accounts/${requireHexAccount(accountIdHex, "accountIdHex")}/statement") }
+    suspend fun accountStatus(hub: String): Int = try {
+        withHubFailover(listOf(hub)) { requestJson("GET", "$it/v1/accounts/${requireHexAccount(me, "account")}/statement") }
         200
     } catch (e: SpaceHttpStatusException) {
         if (e.statusCode == 401) 200 else e.statusCode
@@ -521,82 +553,57 @@ class HttpSpaceClient(
      * had. It then takes no messages, and with [erase] it deletes those it has. Signed, because that can't be undone.
      */
     suspend fun changeHubs(
-        hub: String, accountIdHex: String, spaceId: String, hubs: List<String>, leaving: String? = null, erase: Boolean = false,
+        hub: String, spaceId: String, hubs: List<String>, leaving: String? = null, erase: Boolean = false,
     ): SpaceManifestInfo = withHubFailover(listOf(hub)) { origin ->
         val body = buildJsonObject {
             putJsonArray("active_hubs") { hubs.forEach { add(it) } }
             put("erase", erase)
             if (leaving != null) put("leaving", leaving)
         }
-        val route = "/v1/spaces/${requireSafeId(spaceId, "spaceId")}/hubs"
-        val bytes = body.toString().toByteArray(Charsets.UTF_8)
-        val token = sessionTokenFor(origin, accountIdHex)
-        json.decodeFromString<SpaceManifestInfo>(
-            requestJsonBytes("POST", "$origin$route", bytes, token, proofSigner("POST", originAuthority(origin), route, bytes)),
-        )
+        val route = "${inSpace(spaceId)}/hubs"
+        json.decodeFromString<SpaceManifestInfo>(signed(origin, route, body.toString().toByteArray(Charsets.UTF_8)))
     }.second
 
     suspend fun members(
         hubs: List<String>,
-        accountIdHex: String,
         spaceId: String,
         cursor: Int,
-        /** Only those with a name that starts like this. An older hub answers with the first page instead. */
+        /** Only those with a name that starts like this. */
         typed: String = "",
     ): Pair<String, SpaceMembersPage> {
-        val safeSpaceId = requireSafeId(spaceId, "spaceId")
-        return withHubFailover(hubs) { hub ->
-            val tok = sessionTokenFor(hub, accountIdHex)
-            val name = if (typed.isBlank()) "" else "&name=" + java.net.URLEncoder.encode(typed.trim(), "UTF-8")
-            val raw = requestJson("GET", "$hub/v1/spaces/$safeSpaceId/members?cursor=$cursor&limit=25$name", null, tok)
-            json.decodeFromString<SpaceMembersPage>(raw)
-        }
+        val name = if (typed.isBlank()) "" else "&name=" + URLEncoder.encode(typed.trim(), "UTF-8")
+        return ask(hubs, "${inSpace(spaceId)}/members?cursor=$cursor&limit=25$name")
     }
 
     suspend fun fetchEvents(
         hubs: List<String>,
-        accountIdHex: String,
         spaceId: String,
         channelId: String,
         afterSeq: Long,
         changesAfter: Long,
-        sinceMutatedMs: Long,
     ): Pair<String, SpaceEventsPage> = fetchPage(
-        hubs, accountIdHex, spaceId, channelId,
-        // A hub from before December 2026 only knows the last part.
-        "after=$afterSeq&limit=${SpaceCatchUp.PAGE}&changes_after=$changesAfter&since_mutated_ms=$sinceMutatedMs",
+        hubs, spaceId, channelId,
+        "after=$afterSeq&limit=${SpaceCatchUp.PAGE}&changes_after=$changesAfter",
     )
 
     suspend fun fetchEventsBefore(
         hubs: List<String>,
-        accountIdHex: String,
         spaceId: String,
         channelId: String,
         beforeSeq: Long,
         limit: Int = SpaceCatchUp.PAGE,
     ): Pair<String, SpaceEventsPage> =
-        fetchPage(hubs, accountIdHex, spaceId, channelId, "before=$beforeSeq&limit=$limit&changes_after=${Long.MAX_VALUE}")
+        fetchPage(hubs, spaceId, channelId, "before=$beforeSeq&limit=$limit&changes_after=${Long.MAX_VALUE}")
 
     private suspend fun fetchPage(
         hubs: List<String>,
-        accountIdHex: String,
         spaceId: String,
         channelId: String,
         query: String,
-    ): Pair<String, SpaceEventsPage> {
-        val safeSpaceId = requireSafeId(spaceId, "spaceId")
-        val safeChannelId = requireSafeId(channelId, "channelId")
-        return withHubFailover(hubs) { hub ->
-            val tok = sessionTokenFor(hub, accountIdHex)
-            val raw = requestJson("GET", "$hub/v1/spaces/$safeSpaceId/channels/$safeChannelId/events?$query", null, tok)
-            if (raw.trimStart().startsWith("[")) SpaceEventsPage(json.decodeFromString<List<SpaceMessageInfo>>(raw))
-            else json.decodeFromString<SpaceEventsPage>(raw)
-        }
-    }
+    ): Pair<String, SpaceEventsPage> = ask(hubs, "${inChannel(spaceId, channelId)}/events?$query")
 
     suspend fun postMessage(
         hubs: List<String>,
-        accountIdHex: String,
         spaceId: String,
         channelId: String,
         clientEventId: String,
@@ -606,12 +613,12 @@ class HttpSpaceClient(
         mentions: List<SpaceMention> = emptyList(),
         files: List<SpacePostFile> = emptyList(),
         /** What the hub gets of a file. Null if this phone doesn't have it any more. */
-        contentOf: suspend (SpacePostFile) -> ByteArray? = { null },
+        partOf: suspend (SpacePostFile, Int) -> ByteArray? = { _, _ -> null },
     ): Pair<String, SpaceMessageInfo> {
         val safeSpaceId = requireSafeId(spaceId, "spaceId")
         val safeChannelId = requireSafeId(channelId, "channelId")
         return withHubFailover(hubs) { hub ->
-            val tok = sessionTokenFor(hub, accountIdHex)
+            val tok = sessionTokenFor(hub)
             val routeTarget = "/v1/spaces/$safeSpaceId/channels/$safeChannelId/events"
             val bodyBytes = postRequest(bodyText, clientEventId, replyToEventId?.ifBlank { null }?.let { requireSafeId(it, "replyToEventId") }, mentions, files)
             fun send(): String {
@@ -624,11 +631,10 @@ class HttpSpaceClient(
                 // It doesn't have the files yet. After a lost answer it does, and then nothing is sent twice.
                 if (e.statusCode != 424 || files.isEmpty()) throw e
                 for (file in files) {
-                    val content = contentOf(file) ?: throw NotDoneException(HaydnErrorCopy.FILE_LOST)
                     try {
-                        putFile(hub, accountIdHex, safeSpaceId, safeChannelId, file.id, content)
+                        if (!putFile(hub, safeSpaceId, safeChannelId, file.id, file.size) { partOf(file, it) }) throw NotDoneException(HaydnErrorCopy.FILE_LOST)
                     } catch (full: SpaceHttpStatusException) {
-                        throw if (full.statusCode == 507) NotDoneException(HaydnErrorCopy.NO_ROOM) else full
+                        throw refusedFile(full.statusCode)?.let(::NotDoneException) ?: full
                     }
                 }
                 send()
@@ -640,45 +646,76 @@ class HttpSpaceClient(
         }
     }
 
-    /** For a hub that has it already, nothing is sent. */
-    internal fun putFile(hub: String, accountIdHex: String, spaceId: String, channelId: String, id: String, content: ByteArray) {
-        val route = "$hub/v1/spaces/${requireSafeId(spaceId, "spaceId")}/channels/${requireSafeId(channelId, "channelId")}/files/${requireSafeId(id, "file")}"
-        requestBytes("PUT", route, content, sessionTokenFor(hub, accountIdHex), isFile = true)
+    /** Why a hub doesn't take a file. The same for each hub of the Space. */
+    private fun refusedFile(code: Int) = when (code) {
+        409 -> HaydnErrorCopy.MANY_FILES_TODAY
+        423 -> HaydnErrorCopy.MOST_FOREVER
+        425 -> HaydnErrorCopy.NEW_HERE
+        507 -> HaydnErrorCopy.NO_ROOM
+        else -> null
     }
 
-    /** From the first of the [hubs] that has it. Null if they all answered and none does. */
-    internal suspend fun file(hubs: List<String>, accountIdHex: String, spaceId: String, channelId: String, id: String): ByteArray? = withContext(Dispatchers.IO) {
-        val route = "/v1/spaces/${requireSafeId(spaceId, "spaceId")}/channels/${requireSafeId(channelId, "channelId")}/files/${requireSafeId(id, "file")}"
+    private fun partRoute(spaceId: String, channelId: String, id: String, part: Int) =
+        "${inChannel(spaceId, channelId)}/files/${requireSafeId(id, "file")}/$part"
+
+    /**
+     * Sends a file of [size] bytes. Its first part is always sent, and then the hub says what else it needs, so this goes on
+     * after a break. False if [partOf] doesn't have a part any more.
+     */
+    internal suspend fun putFile(hub: String, spaceId: String, channelId: String, id: String, size: Long, partOf: suspend (Int) -> ByteArray?): Boolean {
+        suspend fun put(part: Int): List<Int>? {
+            val content = partOf(part) ?: return null
+            val url = "$hub${partRoute(spaceId, channelId, id, part)}?size=$size"
+            val answer = withContext(Dispatchers.IO) { requestBytes("PUT", url, content, sessionTokenFor(hub), isFile = true) }
+            return json.decodeFromString<PartsLeft>(answer.toString(Charsets.UTF_8)).missing
+        }
+        var missing = put(0) ?: return false
+        while (missing.isNotEmpty()) {
+            val left = put(missing.first()) ?: return false
+            if (left.size >= missing.size) throw IOException("The hub didn't keep a part of a file")
+            missing = left
+        }
+        return true
+    }
+
+    /**
+     * From the first of the [hubs] that has it. Null if they all answered and none does. That can change, unless one says that
+     * the file is gone (410), which this throws.
+     */
+    internal suspend fun filePart(hubs: List<String>, spaceId: String, channelId: String, id: String, part: Int, isRight: (ByteArray) -> Boolean): ByteArray? = withContext(Dispatchers.IO) {
+        val route = partRoute(spaceId, channelId, id, part)
+        var gone: Exception? = null
         var failure: Exception? = null
         for (hub in hubs) {
             try {
-                val content = withHubFailover(listOf(hub)) { requestBytes("GET", "$it$route", null, sessionTokenFor(it, accountIdHex), isFile = true) }.second
-                if (PlatformCrypto.sha256(content).toHexLower() == id) return@withContext content
+                val content = withHubFailover(listOf(hub)) { requestBytes("GET", "$it$route", null, sessionTokenFor(it), maxBytes = FilePieces.PART, isFile = true) }.second
+                if (isRight(content)) return@withContext content
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                if ((e as? SpaceHttpStatusException)?.statusCode != 404) failure = failure ?: e
+                val status = (e as? SpaceHttpStatusException)?.statusCode
+                if (status == 410) gone = e else if (status != 404) failure = failure ?: e
             }
         }
-        failure?.let { throw it }
+        (gone ?: failure)?.let { throw it }
         null
     }
 
     /** By hub, icons that are there. Asked once, because copies are made often. */
     internal val iconsThere: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
 
-    internal suspend fun putPicture(hub: String, accountIdHex: String, spaceId: String, content: ByteArray): String = withContext(Dispatchers.IO) {
+    internal suspend fun putPicture(hub: String, spaceId: String, content: ByteArray): String = withContext(Dispatchers.IO) {
         val id = PlatformCrypto.sha256(content).toHexLower()
-        requestBytes("PUT", "$hub/v1/spaces/${requireSafeId(spaceId, "spaceId")}/pictures/$id", content, sessionTokenFor(hub, accountIdHex))
+        requestBytes("PUT", "$hub${inSpace(spaceId)}/pictures/$id", content, sessionTokenFor(hub))
         id
     }
 
     /** From the first of the [hubs] that has it. Null if none does. */
-    internal suspend fun picture(hubs: List<String>, accountIdHex: String, spaceId: String, id: String): ByteArray? = withContext(Dispatchers.IO) {
-        val route = "/v1/spaces/${requireSafeId(spaceId, "spaceId")}/pictures/${requireSafeId(id, "picture")}"
+    internal suspend fun picture(hubs: List<String>, spaceId: String, id: String): ByteArray? = withContext(Dispatchers.IO) {
+        val route = "${inSpace(spaceId)}/pictures/${requireSafeId(id, "picture")}"
         hubs.firstNotNullOfOrNull { hub ->
             try {
-                withHubFailover(listOf(hub)) { requestBytes("GET", "$it$route", null, sessionTokenFor(it, accountIdHex), maxBytes = MAX_SPACE_ICON_BYTES) }.second
+                withHubFailover(listOf(hub)) { requestBytes("GET", "$it$route", null, sessionTokenFor(it), maxBytes = MAX_SPACE_ICON_BYTES) }.second
                     .takeIf { PlatformCrypto.sha256(it).toHexLower() == id }
             } catch (e: CancellationException) {
                 throw e
@@ -689,64 +726,56 @@ class HttpSpaceClient(
     }
 
     /** The picture of this account in a Space. An empty one takes it away. */
-    internal suspend fun putFace(hub: String, accountIdHex: String, spaceId: String, picture: ByteArray) = withContext(Dispatchers.IO) {
-        requestBytes("PUT", "$hub/v1/spaces/${requireSafeId(spaceId, "spaceId")}/faces", picture, sessionTokenFor(hub, accountIdHex))
+    internal suspend fun putFace(hub: String, spaceId: String, picture: ByteArray) = withContext(Dispatchers.IO) {
+        requestBytes("PUT", "$hub${inSpace(spaceId)}/faces", picture, sessionTokenFor(hub))
     }
 
     /** By account, the pictures that differ from the [known] hashes, in base64. Empty for none any more. */
-    internal suspend fun changedFaces(hubs: List<String>, accountIdHex: String, spaceId: String, known: Map<String, String>): Pair<String, Map<String, String>> =
+    internal suspend fun changedFaces(hubs: List<String>, spaceId: String, known: Map<String, String>): Pair<String, Map<String, String>> =
         withHubFailover(hubs) { hub ->
-            val raw = requestJson("POST", "$hub/v1/spaces/${requireSafeId(spaceId, "spaceId")}/faces", "{\"known\":${json.encodeToString(known)}}", sessionTokenFor(hub, accountIdHex))
+            val raw = requestJson("POST", "$hub${inSpace(spaceId)}/faces", "{\"known\":${json.encodeToString(known)}}", sessionTokenFor(hub))
             json.decodeFromString<Map<String, Map<String, String>>>(raw)["pictures"].orEmpty()
         }
 
     internal suspend fun updateSpace(
-        hubs: List<String>, accountIdHex: String, spaceId: String, name: String?, description: String?, icon: ByteArray?,
+        hubs: List<String>, spaceId: String, name: String?, description: String?, icon: ByteArray?, newMembersWaitHours: Int?,
     ): Pair<String, SpaceManifestInfo> = withHubFailover(hubs) { hub ->
         val req = JSONObject()
         if (name != null) req.put("name", name)
         if (description != null) req.put("description", description)
-        if (icon != null) req.put("icon", if (icon.isEmpty()) "" else putPicture(hub, accountIdHex, spaceId, icon))
-        val raw = requestJson("POST", "$hub/v1/spaces/${requireSafeId(spaceId, "spaceId")}/update", req.toString(), sessionTokenFor(hub, accountIdHex))
+        if (newMembersWaitHours != null) req.put("new_members_wait_hours", newMembersWaitHours)
+        if (icon != null) req.put("icon", if (icon.isEmpty()) "" else putPicture(hub, spaceId, icon))
+        val raw = requestJson("POST", "$hub${inSpace(spaceId)}/update", req.toString(), sessionTokenFor(hub))
         json.decodeFromString<SpaceManifestInfo>(raw)
     }
 
     internal suspend fun sortChannels(
-        hubs: List<String>, accountIdHex: String, spaceId: String, channels: List<PlacedChannel>,
-    ): Pair<String, SpaceManifestInfo> = withHubFailover(hubs) { hub ->
-        val req = "{\"channels\":${json.encodeToString(channels)}}"
-        val raw = requestJson("POST", "$hub/v1/spaces/${requireSafeId(spaceId, "spaceId")}/channels/sort", req, sessionTokenFor(hub, accountIdHex))
-        json.decodeFromString<SpaceManifestInfo>(raw)
-    }
+        hubs: List<String>, spaceId: String, channels: List<PlacedChannel>,
+    ): Pair<String, SpaceManifestInfo> = change(hubs, "${inSpace(spaceId)}/channels/sort", "{\"channels\":${json.encodeToString(channels)}}")
 
-    internal suspend fun missingFiles(hub: String, accountIdHex: String, spaceId: String): List<MissingFile> =
-        withHubFailover(listOf(hub)) {
-            json.decodeFromString<List<MissingFile>>(requestJson("GET", "$it/v1/spaces/${requireSafeId(spaceId, "spaceId")}/files/missing", null, sessionTokenFor(it, accountIdHex)))
-        }.second
+    internal suspend fun missingFiles(hub: String, spaceId: String): MissingFiles =
+        ask<MissingFiles>(listOf(hub), "${inSpace(spaceId)}/files/missing").second
 
     suspend fun editMessage(
         hubs: List<String>,
-        accountIdHex: String,
         spaceId: String,
         channelId: String,
         eventId: String,
         newBody: String,
         privacyTier: SpaceChannelPrivacyTier,
-        shown: SpaceMessageInfo?,
+        shown: SpaceMessageInfo,
     ): Pair<String, SpaceMessageInfo> {
         val safeSpaceId = requireSafeId(spaceId, "spaceId")
         val safeChannelId = requireSafeId(channelId, "channelId")
         val safeEventId = requireSafeId(eventId, "eventId")
         return withHubFailover(hubs) { hub ->
-            val tok = sessionTokenFor(hub, accountIdHex)
+            val tok = sessionTokenFor(hub)
             val req = buildJsonObject {
                 put("body", newBody)
                 // The first text goes, and its signature with it. So this one has to cover these too.
-                if (shown != null) {
-                    put("created_at_ms", shown.createdAtMs)
-                    shown.replyToEventId?.let { put("reply_to_event_id", it) }
-                    putFiles(shown.files)
-                }
+                put("created_at_ms", shown.createdAtMs)
+                shown.replyToEventId?.let { put("reply_to_event_id", it) }
+                putFiles(shown.files)
             }.toString().toByteArray(Charsets.UTF_8)
             val routeTarget = "/v1/spaces/$safeSpaceId/channels/$safeChannelId/events/$safeEventId/edit"
             val proof = if (privacyTier == SpaceChannelPrivacyTier.PUBLIC_SIGNED) proofSigner("POST", originAuthority(hub), routeTarget, req) else null
@@ -757,92 +786,42 @@ class HttpSpaceClient(
 
     suspend fun deleteMessage(
         hubs: List<String>,
-        accountIdHex: String,
         spaceId: String,
         channelId: String,
         eventId: String,
-    ): Pair<String, SpaceMessageInfo> {
-        val safeSpaceId = requireSafeId(spaceId, "spaceId")
-        val safeChannelId = requireSafeId(channelId, "channelId")
-        val safeEventId = requireSafeId(eventId, "eventId")
-        return withHubFailover(hubs) { hub ->
-            val tok = sessionTokenFor(hub, accountIdHex)
-            val raw = requestJson("POST", "$hub/v1/spaces/$safeSpaceId/channels/$safeChannelId/events/$safeEventId/delete", "{}", tok)
-            json.decodeFromString<SpaceMessageInfo>(raw)
-        }
-    }
+    ): Pair<String, SpaceMessageInfo> = change(hubs, "${inChannel(spaceId, channelId, eventId)}/delete")
 
     suspend fun pinMessage(
         hubs: List<String>,
-        accountIdHex: String,
         spaceId: String,
         channelId: String,
         eventId: String,
         pinned: Boolean,
-    ): Pair<String, SpaceMessageInfo> {
-        val safeSpaceId = requireSafeId(spaceId, "spaceId")
-        val safeChannelId = requireSafeId(channelId, "channelId")
-        val safeEventId = requireSafeId(eventId, "eventId")
-        return withHubFailover(hubs) { hub ->
-            val tok = sessionTokenFor(hub, accountIdHex)
-            val req = JSONObject().put("pinned", pinned).toString()
-            val raw = requestJson("POST", "$hub/v1/spaces/$safeSpaceId/channels/$safeChannelId/events/$safeEventId/pin", req, tok)
-            json.decodeFromString<SpaceMessageInfo>(raw)
-        }
-    }
+    ): Pair<String, SpaceMessageInfo> = change(hubs, "${inChannel(spaceId, channelId, eventId)}/pin", JSONObject().put("pinned", pinned).toString())
 
     suspend fun fetchPinnedMessages(
         hubs: List<String>,
-        accountIdHex: String,
         spaceId: String,
         channelId: String,
-    ): Pair<String, List<SpaceMessageInfo>> {
-        val safeSpaceId = requireSafeId(spaceId, "spaceId")
-        val safeChannelId = requireSafeId(channelId, "channelId")
-        return withHubFailover(hubs) { hub ->
-            val tok = sessionTokenFor(hub, accountIdHex)
-            val raw = requestJson("GET", "$hub/v1/spaces/$safeSpaceId/channels/$safeChannelId/pins", null, tok)
-            json.decodeFromString<List<SpaceMessageInfo>>(raw)
-        }
-    }
+    ): Pair<String, List<SpaceMessageInfo>> = ask(hubs, "${inChannel(spaceId, channelId)}/pins")
 
     suspend fun reactMessage(
         hubs: List<String>,
-        accountIdHex: String,
         spaceId: String,
         channelId: String,
         eventId: String,
         emoji: String,
-        /** Whether it should be there afterwards. Null, or a hub from before December 2026: the opposite of now. */
-        on: Boolean?,
-    ): Pair<String, SpaceMessageInfo> {
-        val safeSpaceId = requireSafeId(spaceId, "spaceId")
-        val safeChannelId = requireSafeId(channelId, "channelId")
-        val safeEventId = requireSafeId(eventId, "eventId")
-        return withHubFailover(hubs) { hub ->
-            val tok = sessionTokenFor(hub, accountIdHex)
-            val req = JSONObject().put("emoji", emoji).apply { if (on != null) put("on", on) }.toString()
-            val raw = requestJson("POST", "$hub/v1/spaces/$safeSpaceId/channels/$safeChannelId/events/$safeEventId/react", req, tok)
-            json.decodeFromString<SpaceMessageInfo>(raw)
-        }
-    }
+        /** Whether it should be there afterwards. */
+        on: Boolean,
+    ): Pair<String, SpaceMessageInfo> = change(hubs, "${inChannel(spaceId, channelId, eventId)}/react", JSONObject().put("emoji", emoji).put("on", on).toString())
 
     suspend fun fetchVoiceSnapshot(
         hubs: List<String>,
-        accountIdHex: String,
         spaceId: String,
-    ): Pair<String, SpaceVoiceSnapshot> {
-        val safeSpaceId = requireSafeId(spaceId, "spaceId")
-        return withHubFailover(hubs) { hub ->
-            val tok = sessionTokenFor(hub, accountIdHex)
-            val raw = requestJson("GET", "$hub/v1/spaces/$safeSpaceId/voice", null, tok)
-            json.decodeFromString<SpaceVoiceSnapshot>(raw)
-        }
-    }
+    ): Pair<String, SpaceVoiceSnapshot> = ask(hubs, "${inSpace(spaceId)}/voice")
 
     suspend fun createChannel(
         hubs: List<String>,
-        accountIdHex: String,
         spaceId: String,
         channelId: String,
         name: String,
@@ -851,55 +830,38 @@ class HttpSpaceClient(
         privacyTier: SpaceChannelPrivacyTier,
         onlyRoles: List<String>,
     ): Pair<String, SpaceManifestInfo> {
-        val safeSpaceId = requireSafeId(spaceId, "spaceId")
-        val safeChannelId = requireSafeId(channelId, "channelId")
-        return withHubFailover(hubs) { hub ->
-            val tok = sessionTokenFor(hub, accountIdHex)
-            val kindStr = if (kind == SpaceChannelKind.AUDIO_STAGE) "audio_stage" else "text"
-            val tierStr = when (privacyTier) {
-                SpaceChannelPrivacyTier.PUBLIC_SIGNED -> "public_signed"
-                SpaceChannelPrivacyTier.MEMBERS_ONLY -> "members_only"
-                SpaceChannelPrivacyTier.PRIVATE_VAULT -> "private_vault"
-                SpaceChannelPrivacyTier.UNKNOWN -> error("not a kind that people can choose")
-            }
-            val req = JSONObject()
-                .put("channel_id", safeChannelId)
-                .put("name", name)
-                .put("topic", topic)
-                .put("kind", kindStr)
-                .put("privacy_tier", tierStr)
-                .apply { if (onlyRoles.isNotEmpty()) put("only_roles", JSONArray(onlyRoles)) }
-                .toString()
-            val raw = requestJson("POST", "$hub/v1/spaces/$safeSpaceId/channels", req, tok)
-            json.decodeFromString<SpaceManifestInfo>(raw)
+        val kindStr = if (kind == SpaceChannelKind.AUDIO_STAGE) "audio_stage" else "text"
+        val tierStr = when (privacyTier) {
+            SpaceChannelPrivacyTier.PUBLIC_SIGNED -> "public_signed"
+            SpaceChannelPrivacyTier.MEMBERS_ONLY -> "members_only"
+            SpaceChannelPrivacyTier.PRIVATE_VAULT -> "private_vault"
+            SpaceChannelPrivacyTier.UNKNOWN -> error("not a kind that people can choose")
         }
+        val req = JSONObject()
+            .put("channel_id", requireSafeId(channelId, "channelId"))
+            .put("name", name)
+            .put("topic", topic)
+            .put("kind", kindStr)
+            .put("privacy_tier", tierStr)
+            .apply { if (onlyRoles.isNotEmpty()) put("only_roles", JSONArray(onlyRoles)) }
+        return change(hubs, "${inSpace(spaceId)}/channels", req.toString())
     }
 
     suspend fun search(
         hubs: List<String>,
-        accountIdHex: String,
         spaceId: String,
         channelId: String?,
         query: String,
     ): Pair<String, SpaceSearchPage> {
-        val safeSpaceId = requireSafeId(spaceId, "spaceId")
         val inChannel = channelId?.let { "&channel_id=${requireSafeId(it, "channelId")}" }.orEmpty()
-        val encoded = java.net.URLEncoder.encode(spaceSearchTerm(query), "UTF-8")
-        return withHubFailover(hubs) { hub ->
-            val tok = sessionTokenFor(hub, accountIdHex)
-            val raw = requestJson("GET", "$hub/v1/spaces/$safeSpaceId/search?q=$encoded&limit=50$inChannel", null, tok)
-            json.decodeFromString<SpaceSearchPage>(raw)
-        }
+        val encoded = URLEncoder.encode(spaceSearchTerm(query), "UTF-8")
+        return ask(hubs, "${inSpace(spaceId)}/search?q=$encoded&limit=50$inChannel")
     }
 
-    /** What to ask for news with. Null from a hub that is too old to know. */
-    suspend fun newsName(hubUrl: String, accountIdHex: String): String? = withContext(Dispatchers.IO) {
+    /** What to ask for news with. */
+    suspend fun newsName(hubUrl: String): String = withContext(Dispatchers.IO) {
         val hub = hubUrl.trim().trimEnd('/')
-        try {
-            json.parseToJsonElement(requestJson("GET", "$hub/v1/news/name", null, sessionTokenFor(hub, accountIdHex))).jsonObject.getValue("name").jsonPrimitive.content
-        } catch (e: SpaceHttpStatusException) {
-            if (e.statusCode == 404) null else throw e
-        }
+        json.parseToJsonElement(requestJson("GET", "$hub/v1/news/name", null, sessionTokenFor(hub))).jsonObject.getValue("name").jsonPrimitive.content
     }
 
     /** What is new in some Spaces, once there is something, or after [seconds]. */
@@ -910,11 +872,10 @@ class HttpSpaceClient(
 
     suspend fun fetchDigests(
         hubUrl: String,
-        accountIdHex: String,
         cursors: List<Triple<String, String, Long>>,
     ): List<SpaceDigestInfo> = withContext(Dispatchers.IO) {
         val hub = hubUrl.trim().trimEnd('/')
-        val tok = sessionTokenFor(hub, accountIdHex)
+        val tok = sessionTokenFor(hub)
         val asked = buildJsonObject {
             putJsonArray("cursors") {
                 for ((sid, cid, seen) in cursors) addJsonObject {
@@ -930,100 +891,55 @@ class HttpSpaceClient(
 
     suspend fun banMember(
         hubs: List<String>,
-        accountIdHex: String,
         spaceId: String,
         targetAccountIdHex: String,
+        deleteFiles: Boolean,
     ): Pair<String, SpaceManifestInfo> {
-        val safeSpaceId = requireSafeId(spaceId, "spaceId")
-        val safeTarget = requireHexAccount(targetAccountIdHex, "targetAccountIdHex")
-        return withHubFailover(hubs) { hub ->
-            val tok = sessionTokenFor(hub, accountIdHex)
-            val req = JSONObject().put("account_id_hex", safeTarget).toString()
-            val raw = requestJson("POST", "$hub/v1/spaces/$safeSpaceId/bans", req, tok)
-            json.decodeFromString<SpaceManifestInfo>(raw)
-        }
+        val req = JSONObject().put("account_id_hex", requireHexAccount(targetAccountIdHex, "targetAccountIdHex")).put("delete_files", deleteFiles)
+        return change(hubs, "${inSpace(spaceId)}/bans", req.toString())
     }
 
     suspend fun unbanMember(
         hubs: List<String>,
-        accountIdHex: String,
         spaceId: String,
         targetAccountIdHex: String,
-    ): Pair<String, SpaceManifestInfo> {
-        val safeSpaceId = requireSafeId(spaceId, "spaceId")
-        val safeTarget = requireHexAccount(targetAccountIdHex, "targetAccountIdHex")
-        return withHubFailover(hubs) { hub ->
-            val tok = sessionTokenFor(hub, accountIdHex)
-            val req = JSONObject().put("account_id_hex", safeTarget).toString()
-            val raw = requestJson("POST", "$hub/v1/spaces/$safeSpaceId/unban", req, tok)
-            json.decodeFromString<SpaceManifestInfo>(raw)
-        }
-    }
+    ): Pair<String, SpaceManifestInfo> =
+        change(hubs, "${inSpace(spaceId)}/unban", JSONObject().put("account_id_hex", requireHexAccount(targetAccountIdHex, "targetAccountIdHex")).toString())
 
-    suspend fun desk(hubs: List<String>, accountIdHex: String, spaceId: String): Pair<String, SpaceDesk> {
-        val safeSpaceId = requireSafeId(spaceId, "spaceId")
-        return withHubFailover(hubs) { hub ->
-            json.decodeFromString<SpaceDesk>(requestJson("GET", "$hub/v1/spaces/$safeSpaceId/desk", null, sessionTokenFor(hub, accountIdHex)))
-        }
-    }
+    suspend fun desk(hubs: List<String>, spaceId: String): Pair<String, SpaceDesk> = ask(hubs, "${inSpace(spaceId)}/desk")
 
     /** Asks for a change whose answer nobody needs. The caller checks what is in [path]. */
-    suspend fun postAt(hubs: List<String>, accountIdHex: String, spaceId: String, path: String, body: JSONObject) {
+    suspend fun postAt(hubs: List<String>, spaceId: String, path: String, body: String = "{}") {
         val safeSpaceId = requireSafeId(spaceId, "spaceId")
         withHubFailover(hubs) { hub ->
-            requestJson("POST", "$hub/v1/spaces/$safeSpaceId/$path", body.toString(), sessionTokenFor(hub, accountIdHex))
+            requestJson("POST", "$hub/v1/spaces/$safeSpaceId/$path", body, sessionTokenFor(hub))
         }
     }
 
     suspend fun kickMember(
         hubs: List<String>,
-        accountIdHex: String,
         spaceId: String,
         targetAccountIdHex: String,
-    ): Pair<String, SpaceManifestInfo> {
-        val safeSpaceId = requireSafeId(spaceId, "spaceId")
-        val safeTarget = requireHexAccount(targetAccountIdHex, "targetAccountIdHex")
-        return withHubFailover(hubs) { hub ->
-            val tok = sessionTokenFor(hub, accountIdHex)
-            val req = JSONObject().put("account_id_hex", safeTarget).toString()
-            val raw = requestJson("POST", "$hub/v1/spaces/$safeSpaceId/kick", req, tok)
-            json.decodeFromString<SpaceManifestInfo>(raw)
-        }
-    }
-
-    suspend fun leaveSpace(
-        hubs: List<String>,
-        accountIdHex: String,
-        spaceId: String,
-    ): Pair<String, Unit> {
-        val safeSpaceId = requireSafeId(spaceId, "spaceId")
-        return withHubFailover(hubs) { hub ->
-            val tok = sessionTokenFor(hub, accountIdHex)
-            requestJson("POST", "$hub/v1/spaces/$safeSpaceId/leave", "{}", tok)
-            Unit
-        }
-    }
+    ): Pair<String, SpaceManifestInfo> =
+        change(hubs, "${inSpace(spaceId)}/kick", JSONObject().put("account_id_hex", requireHexAccount(targetAccountIdHex, "targetAccountIdHex")).toString())
 
     suspend fun transferOwner(
         hubs: List<String>,
-        accountIdHex: String,
         spaceId: String,
         newOwnerAccountHex: String,
     ): Pair<String, SpaceManifestInfo> {
         val safeSpaceId = requireSafeId(spaceId, "spaceId")
         val safeOwner = requireHexAccount(newOwnerAccountHex, "newOwnerAccountHex")
         return withHubFailover(hubs) { hub ->
-            val tok = sessionTokenFor(hub, accountIdHex)
             val req = buildJsonObject { put("new_owner_account_hex", safeOwner) }.toString().toByteArray(Charsets.UTF_8)
             // Signed, so the Space's other hubs can check who the new owner is.
             val route = "/v1/spaces/$safeSpaceId/transfer-owner"
             try {
-                val raw = requestJsonBytes("POST", "$hub$route", req, tok, proofSigner("POST", originAuthority(hub), route, req))
-                json.decodeFromString<SpaceManifestInfo>(raw)
+                json.decodeFromString<SpaceManifestInfo>(signed(hub, route, req))
             } catch (e: SpaceHttpStatusException) {
                 // An earlier try may have worked although its answer got lost. Then only the new owner could do it again.
                 if (e.statusCode != 403) throw e
-                val now = try { manifest(hub, accountIdHex, safeSpaceId) } catch (_: IOException) { throw e }
+                val now = try { manifest(hub, safeSpaceId) } catch (_: IOException) { throw e }
                 now.takeIf { it.founderAccountHex == safeOwner } ?: throw e
             }
         }
@@ -1031,7 +947,6 @@ class HttpSpaceClient(
 
     suspend fun updateChannel(
         hubs: List<String>,
-        accountIdHex: String,
         spaceId: String,
         channelId: String,
         name: String? = null,
@@ -1039,92 +954,60 @@ class HttpSpaceClient(
         slowModeSecs: Int? = null,
         minSendPerm: Long? = null,
         onlyRoles: List<String>? = null,
+        keepFilesDays: Int? = null,
     ): Pair<String, SpaceManifestInfo> {
-        val safeSpaceId = requireSafeId(spaceId, "spaceId")
-        val safeChannelId = requireSafeId(channelId, "channelId")
-        return withHubFailover(hubs) { hub ->
-            val tok = sessionTokenFor(hub, accountIdHex)
-            val req = JSONObject().apply {
-                if (name != null) put("name", name)
-                if (topic != null) put("topic", topic)
-                if (slowModeSecs != null) put("slow_mode_secs", slowModeSecs)
-                if (minSendPerm != null) put("min_send_perm", minSendPerm)
-                if (onlyRoles != null) put("only_roles", JSONArray(onlyRoles))
-            }.toString()
-            val raw = requestJson("POST", "$hub/v1/spaces/$safeSpaceId/channels/$safeChannelId/update", req, tok)
-            json.decodeFromString<SpaceManifestInfo>(raw)
+        val req = JSONObject().apply {
+            if (name != null) put("name", name)
+            if (topic != null) put("topic", topic)
+            if (slowModeSecs != null) put("slow_mode_secs", slowModeSecs)
+            if (keepFilesDays != null) put("keep_files_days", keepFilesDays)
+            if (minSendPerm != null) put("min_send_perm", minSendPerm)
+            if (onlyRoles != null) put("only_roles", JSONArray(onlyRoles))
         }
+        return change(hubs, "${inChannel(spaceId, channelId)}/update", req.toString())
     }
 
     suspend fun deleteChannel(
         hubs: List<String>,
-        accountIdHex: String,
         spaceId: String,
         channelId: String,
-    ): Pair<String, SpaceManifestInfo> {
-        val safeSpaceId = requireSafeId(spaceId, "spaceId")
-        val safeChannelId = requireSafeId(channelId, "channelId")
-        return withHubFailover(hubs) { hub ->
-            val tok = sessionTokenFor(hub, accountIdHex)
-            val raw = requestJson("POST", "$hub/v1/spaces/$safeSpaceId/channels/$safeChannelId/delete", "{}", tok)
-            json.decodeFromString<SpaceManifestInfo>(raw)
-        }
-    }
+    ): Pair<String, SpaceManifestInfo> = change(hubs, "${inChannel(spaceId, channelId)}/delete")
 
     suspend fun upsertRole(
         hubs: List<String>,
-        accountIdHex: String,
         spaceId: String,
         role: SpaceRoleInfo,
     ): Pair<String, SpaceManifestInfo> {
-        val safeSpaceId = requireSafeId(spaceId, "spaceId")
-        return withHubFailover(hubs) { hub ->
-            val tok = sessionTokenFor(hub, accountIdHex)
-            val req = JSONObject()
-                .put("role_id", role.roleId)
-                .put("name", role.name)
-                .put("permissions", role.permissions)
-                .put("position", role.position)
-                .toString()
-            val raw = requestJson("POST", "$hub/v1/spaces/$safeSpaceId/roles", req, tok)
-            json.decodeFromString<SpaceManifestInfo>(raw)
-        }
+        val req = JSONObject()
+            .put("role_id", role.roleId)
+            .put("name", role.name)
+            .put("permissions", role.permissions)
+            .put("position", role.position)
+        return change(hubs, "${inSpace(spaceId)}/roles", req.toString())
     }
 
-    suspend fun deleteRole(hubs: List<String>, accountIdHex: String, spaceId: String, roleId: String): Pair<String, SpaceManifestInfo> {
-        val path = "/v1/spaces/${requireSafeId(spaceId, "spaceId")}/roles/${requireSafeId(roleId, "roleId")}/delete"
-        return withHubFailover(hubs) { hub ->
-            json.decodeFromString<SpaceManifestInfo>(requestJson("POST", "$hub$path", "{}", sessionTokenFor(hub, accountIdHex)))
-        }
-    }
+    suspend fun deleteRole(hubs: List<String>, spaceId: String, roleId: String): Pair<String, SpaceManifestInfo> =
+        change(hubs, "${inSpace(spaceId)}/roles/${requireSafeId(roleId, "roleId")}/delete")
 
     suspend fun assignMemberRoles(
         hubs: List<String>,
-        accountIdHex: String,
         spaceId: String,
         targetAccountIdHex: String,
         roleIds: List<String>,
     ): Pair<String, SpaceManifestInfo> {
-        val safeSpaceId = requireSafeId(spaceId, "spaceId")
-        val safeTarget = requireHexAccount(targetAccountIdHex, "targetAccountIdHex")
-        return withHubFailover(hubs) { hub ->
-            val tok = sessionTokenFor(hub, accountIdHex)
-            val req = JSONObject().put("role_ids", JSONArray(roleIds)).toString()
-            val raw = requestJson("POST", "$hub/v1/spaces/$safeSpaceId/members/$safeTarget/roles", req, tok)
-            json.decodeFromString<SpaceManifestInfo>(raw)
-        }
+        val target = requireHexAccount(targetAccountIdHex, "targetAccountIdHex")
+        return change(hubs, "${inSpace(spaceId)}/members/$target/roles", JSONObject().put("role_ids", JSONArray(roleIds)).toString())
     }
 
     internal suspend fun exportReplicationSnapshot(
         hubUrl: String,
-        accountIdHex: String,
         spaceId: String,
         sinceMs: Long,
         page: String,
     ): SpaceExport = withContext(Dispatchers.IO) {
         val safeSpaceId = requireSafeId(spaceId, "spaceId")
         val hub = hubUrl.trim().trimEnd('/')
-        val tok = sessionTokenFor(hub, accountIdHex)
+        val tok = sessionTokenFor(hub)
         val raw = requestJson("GET", "$hub/v1/spaces/$safeSpaceId/replicate?since_ms=$sinceMs&page=${URLEncoder.encode(page, "UTF-8")}", null, tok, maxBytes = 32 * 1024 * 1024)
         SpaceExport(raw, json.decodeFromString<SpaceExport.Head>(raw))
     }
@@ -1132,94 +1015,56 @@ class HttpSpaceClient(
     /** Returns the settings that the hub has afterwards, and how much of the copy it didn't take. */
     internal suspend fun applyReplicationSnapshot(
         hubUrl: String,
-        accountIdHex: String,
         spaceId: String,
         snapshotJson: String,
         messagesOnly: Boolean = false,
+        noNewRights: Boolean = false,
+        code: String = "",
     ): Pair<SpaceManifestInfo, Int> = withContext(Dispatchers.IO) {
         val safeSpaceId = requireSafeId(spaceId, "spaceId")
         val hub = hubUrl.trim().trimEnd('/')
-        val tok = sessionTokenFor(hub, accountIdHex)
-        val raw = requestJson("POST", "$hub/v1/spaces/$safeSpaceId/replicate?messages_only=$messagesOnly", snapshotJson, tok)
+        val tok = sessionTokenFor(hub)
+        val raw = requestJson("POST", "$hub/v1/spaces/$safeSpaceId/replicate?messages_only=$messagesOnly&no_new_rights=$noNewRights", snapshotJson, tok, code = code)
         json.decodeFromString<SpaceManifestInfo>(raw) to json.decodeFromString<LeftOut>(raw).leftOut
     }
 
     suspend fun fetchStageSfuGrant(
         hubs: List<String>,
-        accountIdHex: String,
         spaceId: String,
         channelId: String,
-    ): Pair<String, SpaceSfuGrantInfo> {
-        val safeSpaceId = requireSafeId(spaceId, "spaceId")
-        val safeChannelId = requireSafeId(channelId, "channelId")
-        return withHubFailover(hubs) { hub ->
-            val tok = sessionTokenFor(hub, accountIdHex)
-            val raw = requestJson("POST", "$hub/v1/spaces/$safeSpaceId/voice/$safeChannelId/sfu-token", "{}", tok)
-            json.decodeFromString<SpaceSfuGrantInfo>(raw)
-        }
-    }
+    ): Pair<String, SpaceSfuGrantInfo> = change(hubs, "${inSpace(spaceId)}/voice/${requireSafeId(channelId, "channelId")}/sfu-token")
 
     suspend fun setStageRole(
         hubs: List<String>,
-        accountIdHex: String,
         spaceId: String,
         channelId: String,
         targetAccountIdHex: String,
         role: VoiceStageRole,
     ): Pair<String, SpaceVoiceSnapshot> {
-        val safeSpaceId = requireSafeId(spaceId, "spaceId")
-        val safeChannelId = requireSafeId(channelId, "channelId")
-        val safeTarget = requireHexAccount(targetAccountIdHex, "targetAccountIdHex")
-        val roleWire = if (role == VoiceStageRole.SPEAKER) "speaker" else "listener"
-        return withHubFailover(hubs) { hub ->
-            val tok = sessionTokenFor(hub, accountIdHex)
-            val req = JSONObject()
-                .put("target_account", safeTarget)
-                .put("role", roleWire)
-                .toString()
-            val raw = requestJson("POST", "$hub/v1/spaces/$safeSpaceId/voice/$safeChannelId/role", req, tok)
-            json.decodeFromString<SpaceVoiceSnapshot>(raw)
-        }
+        val req = JSONObject()
+            .put("target_account", requireHexAccount(targetAccountIdHex, "targetAccountIdHex"))
+            .put("role", if (role == VoiceStageRole.SPEAKER) "speaker" else "listener")
+        return change(hubs, "${inSpace(spaceId)}/voice/${requireSafeId(channelId, "channelId")}/role", req.toString())
     }
 
     suspend fun modMuteStage(
         hubs: List<String>,
-        accountIdHex: String,
         spaceId: String,
         channelId: String,
         targetAccountIdHex: String,
         muted: Boolean,
     ): Pair<String, SpaceVoiceSnapshot> {
-        val safeSpaceId = requireSafeId(spaceId, "spaceId")
-        val safeChannelId = requireSafeId(channelId, "channelId")
-        val safeTarget = requireHexAccount(targetAccountIdHex, "targetAccountIdHex")
-        return withHubFailover(hubs) { hub ->
-            val tok = sessionTokenFor(hub, accountIdHex)
-            val req = JSONObject()
-                .put("target_account", safeTarget)
-                .put("muted", muted)
-                .toString()
-            val raw = requestJson("POST", "$hub/v1/spaces/$safeSpaceId/voice/$safeChannelId/mod-mute", req, tok)
-            json.decodeFromString<SpaceVoiceSnapshot>(raw)
-        }
+        val req = JSONObject().put("target_account", requireHexAccount(targetAccountIdHex, "targetAccountIdHex")).put("muted", muted)
+        return change(hubs, "${inSpace(spaceId)}/voice/${requireSafeId(channelId, "channelId")}/mod-mute", req.toString())
     }
 
     suspend fun fetchSpaceAnchor(
         hubs: List<String>,
-        accountIdHex: String,
         spaceId: String,
-    ): Pair<String, SpaceAnchorStatusInfo> {
-        val safeSpaceId = requireSafeId(spaceId, "spaceId")
-        return withHubFailover(hubs) { hub ->
-            val tok = sessionTokenFor(hub, accountIdHex)
-            val raw = requestJson("GET", "$hub/v1/spaces/$safeSpaceId/anchor", null, tok)
-            json.decodeFromString<SpaceAnchorStatusInfo>(raw)
-        }
-    }
+    ): Pair<String, SpaceAnchorStatusInfo> = ask(hubs, "${inSpace(spaceId)}/anchor")
 
     suspend fun publishSpaceAnchor(
         hubs: List<String>,
-        accountIdHex: String,
         manifest: SpaceManifestInfo,
     ): Pair<String, SpaceManifestAnchorInfo> {
         val safeSpaceId = requireSafeId(manifest.spaceId, "spaceId")
@@ -1232,10 +1077,7 @@ class HttpSpaceClient(
             .toString()
             .toByteArray(Charsets.UTF_8)
         return withHubFailover(hubs) { hub ->
-            val tok = sessionTokenFor(hub, accountIdHex)
-            val proof = proofSigner("POST", originAuthority(hub), routeTarget, bodyBytes)
-            val raw = requestJsonBytes("POST", "$hub$routeTarget", bodyBytes, tok, proof)
-            json.decodeFromString<SpaceManifestAnchorInfo>(raw)
+            json.decodeFromString<SpaceManifestAnchorInfo>(signed(hub, routeTarget, bodyBytes))
         }
     }
 

@@ -12,6 +12,7 @@ import androidx.work.WorkerParameters
 import chat.haydn.shared.CALL_NOT_ANSWERED
 import chat.haydn.shared.CallPhase
 import chat.haydn.shared.StorageInitState
+import chat.haydn.shared.tendAccountInBackground
 import java.util.concurrent.TimeUnit
 
 /**
@@ -35,6 +36,7 @@ class HaydnSyncWorker(
             if (controller.state.value.storageInitState != StorageInitState.READY) {
                 controller.initialize()
             }
+            if (controller.state.value.storageInitState == StorageInitState.WAITS_FOR_UNLOCK) return Result.success()
             // Audit R5-M13: if protected storage failed to unlock/initialize, retry later instead of reporting success!
             if (controller.state.value.storageInitState == StorageInitState.LOCKED_OR_CORRUPTED) {
                 return againSoon()
@@ -48,6 +50,10 @@ class HaydnSyncWorker(
                 controller.endActiveCall(CALL_NOT_ANSWERED, call.callIdHex)
             }
             HaydnAlerts.postUnread(applicationContext, controller)
+            if (!rings) {
+                controller.tendAccountInBackground()
+                HaydnAlerts.postUnread(applicationContext, controller)
+            }
             // Audit R4 §2: retry background sync if partial/full sync failed!
             if (syncRes.isFailure || controller.state.value.lastError != null) {
                 againSoon()

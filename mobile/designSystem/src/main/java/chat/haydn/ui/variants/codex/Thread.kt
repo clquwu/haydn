@@ -11,17 +11,13 @@ import androidx.compose.foundation.text.input.TextFieldLineLimits
 import androidx.compose.foundation.text.input.rememberTextFieldState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.Add
-import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Lock
-import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.text.TextStyle
@@ -29,57 +25,12 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import chat.haydn.ui.model.ChatMessage
 import chat.haydn.ui.model.FileAttachment
+import chat.haydn.ui.model.FileNote
 import chat.haydn.ui.model.FileTransport
 import chat.haydn.ui.model.HaydnFixture
 import chat.haydn.ui.model.TrustState
 import chat.haydn.ui.model.label
 import kotlin.math.roundToInt
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-internal fun ThreadHeader(fixture: HaydnFixture, badge: Shape, accent: Color = Emerald) {
-    val actions = LocalShowcase.current
-    val trust = fixture.activeConversationTrust
-    val colors = MaterialTheme.colorScheme
-    TopAppBar(
-        windowInsets = WindowInsets(0, 0, 0, 0),
-        navigationIcon = {
-            IconButton(onClick = { actions?.inbox?.invoke() }) {
-                Icon(Icons.AutoMirrored.Rounded.ArrowBack, "Back to chats")
-            }
-        },
-        title = {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                val initials = fixture.activeConversationTitle.split(" ").take(2)
-                    .joinToString("") { it.take(1) }
-                Monogram(initials, modifier = Modifier.size(40.dp))
-                Spacer(Modifier.width(12.dp))
-                Column {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(fixture.activeConversationTitle, style = MaterialTheme.typography.titleMedium)
-                        if (trust is TrustState.Verified) {
-                            Spacer(Modifier.width(4.dp))
-                            VerificationMark(badge, accent)
-                        }
-                    }
-                    Text(
-                        trust.label(), style = MaterialTheme.typography.labelMedium,
-                        color = when (trust) {
-                            is TrustState.Verified -> accent
-                            is TrustState.KeyChanged -> Warning
-                            TrustState.Unverified -> colors.onSurfaceVariant
-                        },
-                    )
-                }
-            }
-        },
-        actions = {
-            IconButton(onClick = { actions?.devices?.invoke() }) {
-                Icon(Icons.Rounded.MoreVert, "Contact and devices")
-            }
-        },
-    )
-}
 
 @Composable
 internal fun ColumnScope.History(
@@ -98,7 +49,7 @@ internal fun ColumnScope.History(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Icon(
-                if (fixture.privacyClaims) Icons.Rounded.Lock else Icons.Rounded.Info,
+                Icons.Rounded.Lock,
                 null, Modifier.size(16.dp), tint = colors.onSurfaceVariant,
             )
             Text(
@@ -148,13 +99,14 @@ internal fun MessageContent(
     fixture: HaydnFixture,
     message: ChatMessage,
     transfer: TransferStyle,
+    note: FileNote? = null,
     finalText: @Composable (String, TextStyle) -> Unit,
 ) {
     message.text?.let {
         if (message.file == null) finalText(it, MaterialTheme.typography.bodyLarge)
         else Text(it, style = MaterialTheme.typography.bodyLarge)
     }
-    message.file?.let { FileCard(fixture, it, transfer, finalText) }
+    message.file?.let { FileCard(fixture, it, transfer, note, finalText) }
 }
 
 @Composable
@@ -162,11 +114,13 @@ private fun FileCard(
     fixture: HaydnFixture,
     file: FileAttachment,
     transfer: TransferStyle,
+    note: FileNote?,
     metadata: @Composable (String, TextStyle) -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
     val type = MaterialTheme.typography
-    val progress = (file.transport as? FileTransport.Sia)?.downloadingProgress?.coerceIn(0f, 1f)
+    val progress = (note?.progress ?: (file.transport as? FileTransport.Sia)?.downloadingProgress)?.coerceIn(0f, 1f)
+    val about = if (note == null) fixture.fileMetaLabel(file) else listOfNotNull(file.sizeLabel, note.text).joinToString(" · ")
     val percent = progress?.let { "${(it * 100).roundToInt()}%" }
     val ring = transfer == TransferStyle.Ring && progress != null
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -190,7 +144,7 @@ private fun FileCard(
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(file.name, style = type.titleSmall)
                 if (progress == null || ring) {
-                    metadata(fixture.fileMetaLabel(file), type.bodySmall)
+                    metadata(about, type.bodySmall)
                 }
             }
             if (percent != null && transfer == TransferStyle.PercentWave) {
@@ -202,7 +156,7 @@ private fun FileCard(
                 progress = { progress }, modifier = Modifier.fillMaxWidth(),
                 trackColor = colors.outlineVariant,
             )
-            metadata(fixture.fileMetaLabel(file), type.bodySmall)
+            metadata(about, type.bodySmall)
         }
     }
 }

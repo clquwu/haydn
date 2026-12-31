@@ -23,7 +23,7 @@ internal sealed class CallAction(val video: Boolean) : java.io.Serializable {
             val chat = state.activeConversation
             inThread && chat != null && chat.id == conversationId &&
                 (call.phase == CallPhase.IDLE || call.phase == CallPhase.ENDED) &&
-                state.realCoppiceEncryptionActive && chat.isLocalCoppiceBacked &&
+                chat.isLocalCoppiceBacked &&
                 !chat.isNotes && !chat.isReadOnlyArchive && !chat.isLocked && chat.trustStatus != BetaTrustStatus.KEY_CHANGED &&
                 !(video && chat.isGroup)
         }

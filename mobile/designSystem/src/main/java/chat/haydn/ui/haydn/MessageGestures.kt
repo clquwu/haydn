@@ -7,6 +7,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -31,6 +32,7 @@ import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.customActions
+import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
@@ -65,6 +67,23 @@ internal fun Modifier.messageActions(
         }
     }
 }
+
+/** A tap on one part of a message, which still can be held or swiped as a whole. Not if a button in it took the tap. */
+@Composable
+internal fun Modifier.shortTap(tap: (() -> Unit)?): Modifier {
+    val now by rememberUpdatedState(tap)
+    return if (tap == null) this else pointerInput(Unit) {
+        awaitEachGesture {
+            val down = awaitFirstDown()
+            val up = waitForUpOrCancellation() ?: return@awaitEachGesture
+            if (up.uptimeMillis - down.uptimeMillis < viewConfiguration.longPressTimeoutMillis) now?.invoke()
+        }
+    }
+}
+
+/** What a double tap of a screen reader on the whole message does. */
+internal fun Modifier.spokenTap(label: String, tap: (() -> Unit)?): Modifier =
+    if (tap == null) this else semantics { onClick(label) { tap(); true } }
 
 internal fun claimsReplyDrag(dx: Float, dy: Float, left: Boolean): Boolean =
     (if (left) -dx else dx) > abs(dy)

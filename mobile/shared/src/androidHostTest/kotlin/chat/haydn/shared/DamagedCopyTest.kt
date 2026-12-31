@@ -4,6 +4,7 @@ import java.net.ServerSocket
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import kotlin.random.Random
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
@@ -41,6 +42,44 @@ class DamagedCopyTest {
         }
     }
 
+    /** A server that has the right parts, and gives them out in its own way. */
+    private fun cheating(parts: Map<String, ByteArray>, answer: (String) -> ByteArray?) = localServer().onRequest { socket, head, _ ->
+        val name = head.split(" ")[1].substringAfterLast("/")
+        (if (name in parts) answer(name) else null)?.let { socket.reply("200 OK", it) } ?: socket.reply("404 Not Found")
+    }
+
+    @Test
+    fun aServerThatCheatsWithPartsNeverGetsThrough() = runBlocking {
+        val (mine, other) = listOf(1, 2).map { seed -> sealFile("chat", Random(seed).nextBytes(3_000_000)) }
+        val key = mine.file.keyHex.hexToBytes()
+        val names = mine.parts.indices.map { FilePieces.nameOf(key, it) }
+        val parts = names.zip(mine.parts).toMap()
+        val pieces = mine.file.pieces("chat")
+        val cheats = mapOf<String, (Int) -> ByteArray?>(
+            "changes" to { n -> mine.parts[n].copyOf().also { it[it.size - 9] = (it[it.size - 9] + 1).toByte() } },
+            "swaps" to { n -> mine.parts[(n + 1) % mine.parts.size] },
+            "repeats" to { n -> mine.parts[1].takeIf { n != 1 } },
+            "mixes" to { n -> other.parts[n] },
+            "cuts off" to { n -> mine.parts[n].copyOf(mine.parts[n].size - 1) },
+            "leaves out" to { _ -> null },
+        )
+        cheating(parts) { parts[it] }.use { honest ->
+            for ((what, cheat) in cheats) cheating(parts) { cheat(names.indexOf(it)) }.use { bad ->
+                // The bad one is asked first each time, and after that the honest one.
+                for (servers in listOf(listOf(bad.url, honest.url), listOf(bad.url))) {
+                    var list: FilePieces.PieceList? = null
+                    for (n in names.indices) {
+                        val got = HttpRelayClient(servers, autoTwoHopOhttp = false).getEncryptedBlobChecked(names[n], servers) { sealed ->
+                            if (n == 0) pieces.listIn(sealed, mine.file.listHash)?.also { list = it } != null else list?.has(n, sealed) == true
+                        }
+                        if (servers.size == 2) assertContentEquals(mine.parts[n], (got as MediaDownloadResult.Ok).bytes, "$what $n")
+                        else assertFalse(got is MediaDownloadResult.Ok && !got.bytes.contentEquals(mine.parts[n]), "$what $n")
+                    }
+                }
+            }
+        }
+    }
+
     @Test
     fun aBackupListWithoutItsNumberIsNotTakenForNone() {
         serve(ByteArray(500)).use { server ->
@@ -55,7 +94,8 @@ class DamagedCopyTest {
         fun client(server: ServerSocket) = HttpRelayClient(listOf(server.url), autoTwoHopOhttp = false, longestMs = 700)
         val trickles = localServer().onRequest { socket, _, _ ->
             val out = socket.getOutputStream()
-            out.write("HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n".toByteArray())
+            // Java on a computer, unlike Android, reads what is left of a short answer in another thread, and closing waits for that.
+            out.write("HTTP/1.1 200 OK\r\nContent-Length: 1000000\r\n\r\n".toByteArray())
             repeat(1000) { out.write(1); out.flush(); Thread.sleep(100) }
         }
         // Takes connections, and never reads.
@@ -79,7 +119,7 @@ class DamagedCopyTest {
                 // The server of one chat, which isn't one of the user's own.
                 val client = HttpRelayClient(listOf(good.url), autoTwoHopOhttp = false, otherChatServers = setOf(bad.url))
                 repeat(3) {
-                    val found = runBlocking { client.getEncryptedBlobChecked("cd".repeat(32), listOf(bad.url, good.url), null) }
+                    val found = runBlocking { client.getEncryptedBlobChecked("cd".repeat(32), listOf(bad.url, good.url)) { true } }
                     assertContentEquals(whole, (found as MediaDownloadResult.Ok).bytes)
                 }
             }
@@ -107,7 +147,7 @@ class DamagedCopyTest {
         server("200 OK").use { first ->
             server("409 Conflict").use { second ->
                 val relay = HttpRelayClient(listOf(first.url, second.url), autoTwoHopOhttp = false)
-                assertEquals(listOf(first.url), runBlocking { relay.putBackupSlot("ab".repeat(32), 2, ByteArray(64)) { "proof" } })
+                assertEquals(listOf(first.url), runBlocking { relay.putBackupSlot("ab".repeat(32), 2, ByteArray(64), proofForOp = { "proof" }) })
             }
         }
     }
@@ -130,7 +170,7 @@ class DamagedCopyTest {
             serve(byteArrayOf(1)) { asked.incrementAndGet(); 200 }.use { second ->
                 val relay = HttpRelayClient(listOf(first.url, second.url), autoTwoHopOhttp = false)
                 runBlocking {
-                    val waiting = launch(Dispatchers.IO) { relay.getEncryptedBlobChecked("ab".repeat(32), emptyList(), null) }
+                    val waiting = launch(Dispatchers.IO) { relay.getEncryptedBlobChecked("ab".repeat(32), emptyList()) { true } }
                     stalled.await(5, TimeUnit.SECONDS)
                     waiting.cancel()
                     left.countDown()

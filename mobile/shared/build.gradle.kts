@@ -5,8 +5,6 @@ plugins {
 }
 
 kotlin {
-    jvm()
-
     android {
         namespace = "chat.haydn.shared"
         compileSdk { version = release(37) { minorApiLevel = 0 } }

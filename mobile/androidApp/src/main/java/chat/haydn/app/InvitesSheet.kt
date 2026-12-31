@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
@@ -72,6 +73,7 @@ import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
@@ -84,19 +86,23 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.SecureFlagPolicy
 import chat.haydn.shared.ChatInput
 import chat.haydn.shared.HaydnAppState
+import chat.haydn.shared.OpenInvite
 import chat.haydn.shared.PendingHandleRequest
 import chat.haydn.shared.PendingInviteRequest
 import chat.haydn.ui.haydn.HaydnReveal
 import chat.haydn.ui.haydn.haydnFadeScale
 import chat.haydn.ui.haydn.haydnHorizontalSlide
 import chat.haydn.ui.variants.codex.Mono
+import java.text.DateFormat
+import java.util.Date
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.drop
 
 enum class InviteTab { Invite, Join, Requests }
 
-internal fun Context.copySensitiveLink(label: String, link: String) {
-    val clip = ClipData.newPlainText(label, link)
+/** Android 13 and newer don't show the text itself then, and keyboards shouldn't keep it. */
+internal fun Context.copySensitive(label: String, text: String) {
+    val clip = ClipData.newPlainText(label, text)
     clip.description.extras = PersistableBundle().apply {
         putBoolean("android.content.extra.IS_SENSITIVE", true)
     }
@@ -104,7 +110,7 @@ internal fun Context.copySensitiveLink(label: String, link: String) {
 }
 
 internal fun copyMessage(context: Context, text: String) {
-    context.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("Message", text))
+    context.copySensitive("Message", text)
     // Android 13 and newer show what was copied by themselves.
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) Toast.makeText(context, "Copied", Toast.LENGTH_SHORT).show()
 }
@@ -119,6 +125,7 @@ internal fun InvitesAndRequestsSheet(
     onClearError: () -> Unit,
     onDismiss: () -> Unit,
     onCreateInvite: () -> Unit,
+    onTakeBackInvite: (token: String) -> Unit,
     onOpenNotes: () -> Unit,
     onCreateGroup: (String, List<String>) -> Unit,
     onShareInviteLink: (String) -> Unit,
@@ -251,12 +258,11 @@ internal fun InvitesAndRequestsSheet(
             ) { page ->
                 val disabled = busy || page != tab
                 when (page) {
-                    InviteTab.Invite -> CreateInvitePanel(state, disabled, onCreateInvite, onShareInviteLink)
+                    InviteTab.Invite -> CreateInvitePanel(state, disabled, onCreateInvite, onTakeBackInvite, onShareInviteLink)
                     InviteTab.Join -> {
                         val intro = remember(form, target) { form.helloFor(target) }
                         AddSomeoneCard(
                             input = input, target = target,
-                            privacyClaims = state.realCoppiceEncryptionActive,
                             intro = intro,
                             busy = disabled,
                             onSend = {
@@ -302,6 +308,7 @@ private fun CreateInvitePanel(
     state: HaydnAppState,
     busy: Boolean,
     onCreate: () -> Unit,
+    onTakeBack: (token: String) -> Unit,
     onShare: (String) -> Unit,
 ) {
     val link = state.activeInviteLink
@@ -322,7 +329,7 @@ private fun CreateInvitePanel(
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
         Text(
-            "Share this link or QR code with one person. They can use it once, within 24 hours.",
+            "Share this link or QR code with one person. They can use it once, within 7 days.",
             style = type.bodyMedium, textAlign = TextAlign.Center, color = colors.onSurfaceVariant,
         )
         if (link == null || code == null) {
@@ -353,7 +360,7 @@ private fun CreateInvitePanel(
                             enabled = !busy,
                             onClick = {
                                 // Always copy both pins, even though the displayed address is abbreviated.
-                                context.copySensitiveLink("Haydn invite", link)
+                                context.copySensitive("Haydn invite", link)
                                 copied = true
                             },
                         ) {
@@ -372,6 +379,35 @@ private fun CreateInvitePanel(
             }
             OutlinedButton(modifier = SheetControl, onClick = onCreate, enabled = !busy) { Text("New invite") }
         }
+        // Not only the one above: each one works until somebody uses it.
+        if (state.openInvites.isNotEmpty()) OpenInvites(state.openInvites, shown = code, busy, onTakeBack)
+    }
+}
+
+@Composable
+private fun OpenInvites(invites: List<OpenInvite>, shown: String?, busy: Boolean, onTakeBack: (token: String) -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    val type = MaterialTheme.typography
+    val time = remember { DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT) }
+    Card(Modifier.fillMaxWidth(), shape = SheetShape, colors = CardDefaults.cardColors(containerColor = colors.surfaceContainer)) {
+        Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("Open invites", Modifier.semantics { heading() }, style = type.titleMedium)
+            Text("Nobody has used these yet. If you take one back, its link stops working.", style = type.bodyMedium, color = colors.onSurfaceVariant)
+            for (invite in invites) key(invite.token) {
+                val made = time.format(Date(invite.madeAtMs))
+                Row(Modifier.fillMaxWidth(), Arrangement.spacedBy(8.dp), Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text(if (invite.token == shown) "The one above" else "From $made", style = type.bodyLarge)
+                        Text("Ends ${time.format(Date(invite.endsAtMs))}", style = type.bodyMedium, color = colors.onSurfaceVariant)
+                    }
+                    TextButton(
+                        onClick = { onTakeBack(invite.token) },
+                        enabled = !busy,
+                        modifier = Modifier.heightIn(min = 48.dp).semantics { contentDescription = "Take back the invite from $made" },
+                    ) { Text("Take back") }
+                }
+            }
+        }
     }
 }
 
@@ -379,7 +415,6 @@ private fun CreateInvitePanel(
 private fun AddSomeoneCard(
     input: TextFieldState,
     target: ChatInput?,
-    privacyClaims: Boolean,
     intro: TextFieldState,
     busy: Boolean,
     onSend: () -> Unit,
@@ -390,13 +425,12 @@ private fun AddSomeoneCard(
     var pasteFailed by remember(input.text) { mutableStateOf(false) }
     val needsFullLink = target is ChatInput.Invite && target.needsFullLink
     val notice = when (target) {
-        is ChatInput.Invite -> if (privacyClaims) "Your hello is sealed before sending."
-            else "Check who sent you this link before you send your hello."
+        is ChatInput.Invite -> "Your hello is sealed before sending."
         is ChatInput.Username -> "Your hello and your name are sealed for the account that your server names for this username. Compare your security codes in the chat to be sure it’s the right person."
         null -> "Paste an invite link from a friend, or type their exact username."
     }
     val action = when (target) {
-        is ChatInput.Invite -> if (privacyClaims) "Send private request" else "Send request"
+        is ChatInput.Invite -> "Send private request"
         is ChatInput.Username -> "Send request to ${target.prefill}"
         null -> "Send request"
     }
@@ -441,7 +475,7 @@ private fun AddSomeoneCard(
                     autoCorrectEnabled = false, keyboardType = KeyboardType.Uri, imeAction = ImeAction.Next,
                 ),
             )
-            key(privacyClaims) { InlineFeedback(notice) }
+            InlineFeedback(notice)
             val canIntroduce = target != null && !needsFullLink
             HaydnReveal(canIntroduce) {
                 val visibleIntro = rememberExitFrame(canIntroduce, intro)
@@ -464,14 +498,12 @@ private fun AddSomeoneCard(
                     disabledContentColor = colors.onSurfaceVariant,
                 ),
             ) {
-                key(privacyClaims) {
-                    AnimatedContent(
-                        targetState = action,
-                        contentKey = { it.substringBefore(" @") },
-                        transitionSpec = { motion.haydnFadeScale() },
-                        label = "Request action",
-                    ) { Text(it, textAlign = TextAlign.Center) }
-                }
+                AnimatedContent(
+                    targetState = action,
+                    contentKey = { it.substringBefore(" @") },
+                    transitionSpec = { motion.haydnFadeScale() },
+                    label = "Request action",
+                ) { Text(it, textAlign = TextAlign.Center) }
             }
         }
     }

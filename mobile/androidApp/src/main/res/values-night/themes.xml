@@ -2,4 +2,11 @@
 <resources>
     <!-- What stands there until the first screen is drawn. -->
     <style name="Theme.Haydn" parent="@android:style/Theme.Material.NoActionBar" />
+    <!-- A popup over whatever is there. -->
+    <style name="Theme.Haydn.Popup" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:windowIsTranslucent">true</item>
+        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:backgroundDimEnabled">true</item>
+        <item name="android:backgroundDimAmount">0.5</item>
+    </style>
 </resources>

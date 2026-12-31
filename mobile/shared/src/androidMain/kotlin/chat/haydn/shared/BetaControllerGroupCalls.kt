@@ -1,5 +1,6 @@
 package chat.haydn.shared
 
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 /**
@@ -8,23 +9,39 @@ import kotlinx.coroutines.launch
  * What a received message sets off is launched, not run in place: the chat it came from is still being read.
  */
 
-/** This phone just answered. Connects it to the other members, first to the ones already in the call. */
-internal fun AndroidHaydnBetaController.joinOthersInCall(call: ActiveCallState, early: Map<String, GroupCallPeers.Offer>) {
-    val group = bundle.smallGroups[call.conversationId] ?: return
-    val others = group.memberAccountIds.filter { it != bundle.appState.meAccountIdHex && it != call.callerAccountIdHex }
-    val (joined, silent) = others.partition { it in early }
-    for (account in joined) answerIfWanted(call.callIdHex, account, early.getValue(account))
-    for (account in silent) controllerScope.launch {
-        serializedTx { if (groupCall.isIn(call.callIdHex) && groupCall.needsOffer(account)) offerConnection(account) }
-    }
-}
-
 /** [account] joined the call this phone may be in, and offers to connect. */
 internal fun AndroidHaydnBetaController.memberJoinedCall(groupIdHex: String, account: String, offer: EventKind.CallOffer) {
     val call = synchronized(callSm) { callSm.state }
     if (groupCall.isIn(offer.callIdHex) && call.conversationId != groupIdHex) return
     answerIfWanted(offer.callIdHex, account, GroupCallPeers.Offer(offer.sdp, offer.relayOnly))
 }
+
+/** [account] answered, and everybody who is in the call offers them a connection. */
+internal fun AndroidHaydnBetaController.memberCameToCall(groupIdHex: String, account: String, callIdHex: String) {
+    val call = synchronized(callSm) { callSm.state }
+    if (!groupCall.isIn(callIdHex) || call.conversationId != groupIdHex || !groupCall.needsOffer(account) || !groupCall.hasRoom()) return
+    controllerScope.launch {
+        serializedTx { if (groupCall.isIn(callIdHex) && groupCall.needsOffer(account)) offerConnection(account) }
+        // The call waits for them, but not forever.
+        delay(JOIN_MS)
+        serializedTx { if (groupCall.waitsFor(callIdHex, account)) groupCallPeerLeft(callIdHex, account) }
+    }
+}
+
+/** This phone answered a call that has nobody to connect to in it. Those who are there offer it a connection. */
+internal suspend fun AndroidHaydnBetaController.joinGroupCall(call: ActiveCallState) {
+    val early = groupCall.answerCall(call.callIdHex)
+    groupCall.came(PlatformCrypto.nowEpochMillis())
+    sendGroupCallEvent(call.conversationId, EventKind.GroupJoin(call.callIdHex))
+    for ((account, offer) in early) answerIfWanted(call.callIdHex, account, offer)
+    controllerScope.launch {
+        delay(JOIN_MS)
+        if (groupCall.isIn(call.callIdHex) && !groupCall.hasJoined()) endActiveCall("nobody there", call.callIdHex)
+    }
+}
+
+/** After this long without an offer, the call is over or full. */
+private const val JOIN_MS = 25_000L
 
 internal suspend fun AndroidHaydnBetaController.memberAnsweredCall(account: String, answer: EventKind.CallAnswer) {
     if (!groupCall.answered(answer.callIdHex, account)) return
@@ -40,13 +57,23 @@ internal suspend fun AndroidHaydnBetaController.memberAnsweredCall(account: Stri
 
 /** [account] hung up, declined or lost the connection. The call goes on for as long as anyone else is in it. */
 internal fun AndroidHaydnBetaController.groupCallPeerLeft(callIdHex: String, account: String) {
+    // Somebody who declined, while this phone just answered and still waits for the first connection.
+    val matters = groupCall.knows(account) || synchronized(callSm) { callSm.state.callerAccountIdHex } == account
     groupCall.left(callIdHex, account)
     if (!groupCall.isIn(callIdHex)) return
     webRtcEngine.removePeer(callIdHex, account)
     noteCamera(callIdHex, account, on = false)
+    if (!matters) return
     val ringing = synchronized(callSm) { callSm.state.phase } == CallPhase.OUTGOING_RINGING
     if (if (ringing) !groupCall.isEmpty() else groupCall.hasJoined()) return
+    val waitsMs = if (!ringing) groupCall.waitsMs(PlatformCrypto.nowEpochMillis()) else null
+    // Others are in the call, and their connections are on the way.
+    if (waitsMs == Long.MAX_VALUE) return
     controllerScope.launch {
+        if (waitsMs != null) {
+            delay(waitsMs)
+            if (serializedTx { !groupCall.isIn(callIdHex) || groupCall.waitsMs(PlatformCrypto.nowEpochMillis()) != null }) return@launch
+        }
         endActiveCall("everyone left", callIdHex)
     }
 }
@@ -77,13 +104,13 @@ private suspend fun AndroidHaydnBetaController.answerMember(callIdHex: String, a
             addressServers = call.addressServers,
         )
         val answer = EventKind.CallAnswer(callIdHex, video = false, relayOnly = iceMode == IceTransportMode.RELAY_ONLY, sdp = sdp)
-        sendCallEvent(call.conversationId, account, "call", answer)
+        sendGroupCallEvent(call.conversationId, answer, to = account)
     }.onFailure { groupCallPeerLeft(callIdHex, account) }
 }
 
 private suspend fun AndroidHaydnBetaController.offerConnection(account: String) {
     val call = synchronized(callSm) { callSm.state }
-    if (!groupCall.isIn(call.callIdHex) || findActiveDmMetaForAccount(account) == null) return
+    if (!groupCall.isIn(call.callIdHex)) return
     groupCall.offered(account)
     runCatching {
         val sdp = webRtcEngine.createOutgoingOfferSdp(
@@ -96,14 +123,6 @@ private suspend fun AndroidHaydnBetaController.offerConnection(account: String) 
             addressServers = call.addressServers,
         )
         val offer = EventKind.CallOffer(call.callIdHex, video = false, relayOnly = call.iceMode == IceTransportMode.RELAY_ONLY, sdp = sdp)
-        sendCallEvent(call.conversationId, account, "call_join", offer)
+        sendGroupCallEvent(call.conversationId, offer, to = account)
     }.onFailure { groupCallPeerLeft(call.callIdHex, account) }
 }
-
-private suspend fun AndroidHaydnBetaController.sendCallEvent(groupIdHex: String, account: String, action: String, kind: EventKind) =
-    sendGroupInnerEvent(
-        groupIdHex = groupIdHex,
-        innerEvent = HaydnEvent(eventIdHex = PlatformCrypto.randomBytes(16).toHexLower(), createdAtMs = PlatformCrypto.nowEpochMillis(), kind = kind),
-        action = action,
-        targetMemberAccountIds = listOf(account),
-    ).getOrThrow()

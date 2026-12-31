@@ -77,7 +77,7 @@ class BrowserSessionTest {
 
 class BrowserPollsTest {
     private val mail = listOf(1L to ByteArray(1))
-    private fun link(token: String) = BrowserLink("11", token, "https://$token.example")
+    private fun link(token: String) = BrowserLink("11", token, "https://$token.example", used = true)
 
     @Test
     fun aSilentServerHoldsUpNeitherTheSyncNorOtherBrowsers() = runBlocking {

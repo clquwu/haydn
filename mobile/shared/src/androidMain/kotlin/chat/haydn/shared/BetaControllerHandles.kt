@@ -1,39 +1,10 @@
 package chat.haydn.shared
 
-import android.content.Context
-import android.os.Build
-import android.util.Base64
-import java.io.File
 import java.io.IOException
-import java.text.SimpleDateFormat
-import java.util.Date
-import kotlinx.coroutines.CoroutineDispatcher
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.ExperimentalCoroutinesApi
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.long
-import org.coppice.client.CoppiceAccount
-import org.coppice.client.CoppiceApprovalPolicy
-import org.coppice.client.CoppiceBootstrap
-import org.coppice.client.CoppiceByteTransport
-import org.coppice.client.CoppiceEndpoint
-import org.coppice.client.CoppiceFailure
-import org.coppice.client.CoppiceIdentity
-import org.coppice.client.CoppiceKeyStore
-import org.coppice.client.CoppiceOwner
-import org.coppice.client.CoppiceStorage
-import org.json.JSONArray
 import org.json.JSONObject
 
 internal suspend fun AndroidHaydnBetaController.reconcilePendingHandlePublicationsInternal(): Int {
@@ -43,8 +14,14 @@ internal suspend fun AndroidHaydnBetaController.reconcilePendingHandlePublicatio
     val nowMs = PlatformCrypto.nowEpochMillis()
     val nextPublished = bundle.publishedHandleBindings.toMutableList()
     val stillPending = mutableListOf<PendingHandlePublication>()
+    val refused = mutableListOf<PendingHandlePublication>()
     for (entry in pending) {
         val op = entry.originOperatorUrl
+        if (!entry.isTime(nowMs)) {
+            stillPending += entry
+            continue
+        }
+        if (entry.isPutBack) usernamesPutBackAtMs[op] = nowMs
         val outcome = runCatching {
             entry.reconcile(
                 accountId = meAcct,
@@ -67,7 +44,8 @@ internal suspend fun AndroidHaydnBetaController.reconcilePendingHandlePublicatio
             PendingHandlePublication.Outcome.CONFIRMED ->
                 nextPublished += PublishedHandleBinding(entry.handle, op, nowMs)
             PendingHandlePublication.Outcome.WAITING -> stillPending += entry
-            PendingHandlePublication.Outcome.ABSENT, PendingHandlePublication.Outcome.TAKEN -> Unit
+            PendingHandlePublication.Outcome.TAKEN -> refused += entry
+            PendingHandlePublication.Outcome.ABSENT -> Unit
         }
     }
     val dedupPub = nextPublished.distinctBy { it.handle to it.originOperatorUrl }
@@ -77,12 +55,29 @@ internal suspend fun AndroidHaydnBetaController.reconcilePendingHandlePublicatio
                 bundle.copy(
                     publishedHandleBindings = dedupPub,
                     pendingHandlePublications = stillPending,
-                    handleDiscoveryReconciled = stillPending.isEmpty() && bundle.handleDiscoveryReconciled,
-                ),
+                    handleDiscoveryReconciled = stillPending.none { it.isTime(nowMs) } && bundle.handleDiscoveryReconciled,
+                ).withOldUsernameAfter(refused, nowMs),
             ),
         )
     }
-    return stillPending.size
+    return bundle.pendingHandlePublications.count { it.isTime(nowMs) }
+}
+
+/** Whether a server should get the username now. One that lost it lately again has to wait. */
+internal fun PersistedBetaBundle.hasUsernameToSend(nowMs: Long): Boolean = pendingHandlePublications.any { it.isTime(nowMs) }
+
+/** Nobody ends up without a username because the new one turned out to be taken after the old one was given up. */
+internal fun PersistedBetaBundle.withOldUsernameAfter(refused: List<PendingHandlePublication>, nowMs: Long): PersistedBetaBundle {
+    val old = refused.firstNotNullOfOrNull { it.insteadOf } ?: return this
+    if (refused.none { it.handle == appState.meHandle }) return this
+    // One server has the new name, or may still give it out.
+    if ((publishedHandleBindings.map { it.handle } + pendingHandlePublications.map { it.handle }).any { it == appState.meHandle }) return this
+    return copy(
+        pendingHandlePublications = pendingHandlePublications + appState.relayUrls.map { PendingHandlePublication(old, it, nowMs, onboardingDisplayName = appState.meName) },
+        pendingHandleRemovals = pendingHandleRemovals.filterNot { it.handle == old && it.originOperatorUrl in appState.relayUrls },
+        givenUpUsernameHashesAtMs = givenUpUsernameHashesAtMs - usernameHash(old),
+        appState = appState.copy(meHandle = old),
+    )
 }
 
 /**
@@ -98,11 +93,11 @@ internal suspend fun AndroidHaydnBetaController.reconcilePendingHandlePublicatio
  *    invitation-only mode without authoritative post-DELETE confirmation!
  */
 internal suspend fun AndroidHaydnBetaController.drainPendingHandleRemovalsInternal(
-    verifyAfterDrain: Boolean = true,
     requeueDiscoveredAsRemoval: Boolean = false,
     extraRelevantOperators: List<String> = emptyList(),
 ): Int {
     val nowMs = PlatformCrypto.nowEpochMillis()
+    leaveWhatOthersChose()
     val currentRemovals = bundle.pendingHandleRemovals
     val affectedOps = currentRemovals.map { it.originOperatorUrl }.filter { it.isNotBlank() }.distinct()
     if (currentRemovals.isNotEmpty()) {
@@ -151,9 +146,6 @@ internal suspend fun AndroidHaydnBetaController.drainPendingHandleRemovalsIntern
             )
         }
     }
-    if (!verifyAfterDrain) {
-        return bundle.pendingHandleRemovals.size
-    }
     val app = bundle.appState
     val relevantOperators = (
         app.relayUrls +
@@ -173,6 +165,7 @@ internal suspend fun AndroidHaydnBetaController.drainPendingHandleRemovalsIntern
         .filterNot { it.originOperatorUrl in relevantOperators }
         .toMutableList()
     val extraRemovals = mutableListOf<PendingHandleRemoval>()
+    val dropped = mutableListOf<PublishedHandleBinding>()
     var anyPostErr = false
     for (op in relevantOperators) {
         val probe = runCatching {
@@ -190,8 +183,10 @@ internal suspend fun AndroidHaydnBetaController.drainPendingHandleRemovalsIntern
                 val existingTs = bundle.publishedHandleBindings
                     .firstOrNull { it.handle == found.handle && it.originOperatorUrl == op }
                     ?.publishedAtMs ?: nowMs
-                if (requeueDiscoveredAsRemoval) extraRemovals += PendingHandleRemoval(found.handle, op, nowMs)
+                if (requeueDiscoveredAsRemoval || bundle.isGivenUp(found.handle) && !bundle.isChosenElsewhere(found)) extraRemovals += PendingHandleRemoval(found.handle, op, nowMs)
                 else nextPublished += PublishedHandleBinding(found.handle, op, existingTs)
+            } else if (!requeueDiscoveredAsRemoval) {
+                dropped += bundle.publishedHandleBindings.filter { it.originOperatorUrl == op }
             }
         }
     }
@@ -199,23 +194,26 @@ internal suspend fun AndroidHaydnBetaController.drainPendingHandleRemovalsIntern
     val mergedRemovals = (bundle.pendingHandleRemovals + extraRemovals)
         .distinctBy { it.handle to it.originOperatorUrl }
     val dedupPublished = nextPublished.distinctBy { it.handle to it.originOperatorUrl }
+    val nextPending = bundle.withPutBack(dropped, dedupPublished, nowMs, usernamesPutBackAtMs)
+    val isAllSent = nextPending.none { it.isTime(nowMs) }
     val allVerified = !anyPostErr &&
         mergedRemovals.isEmpty() &&
-        bundle.pendingHandlePublications.isEmpty() &&
+        isAllSent &&
         relevantOperators.all { it in verifiedOps }
     val nextReconciled = verifiedOps.filter { it in app.relayUrls }
     val nextHandleName = dedupPublished.usernameToShow(app.meHandle)
-        ?: bundle.pendingHandlePublications.firstOrNull()?.handle
+        ?: nextPending.firstOrNull()?.handle
         ?: if (allVerified) "" else bundle.appState.meHandle
     commitBundle(
         syncHandleDiscoveryFields(
             bundle.copy(
                 publishedHandleBindings = dedupPublished,
+                pendingHandlePublications = nextPending,
                 pendingHandleRemovals = mergedRemovals,
                 reconciledHandleDiscoveryOrigins = nextReconciled,
                 handleDiscoveryReconciled = !anyPostErr &&
                     mergedRemovals.isEmpty() &&
-                    bundle.pendingHandlePublications.isEmpty() &&
+                    isAllSent &&
                     app.relayUrls.isNotEmpty() &&
                     app.relayUrls.all { it in verifiedOps } &&
                     relevantOperators.all { it in verifiedOps },
@@ -280,13 +278,13 @@ internal suspend fun AndroidHaydnBetaController.registerHandle(servers: List<Str
     val (_, pubHex) = ensureSealedIntroKeypair()
     requireKeyInBackup({ bundle }) { syncRecoveryDirectoryLocked(force = false) }
     val nowSecs = PlatformCrypto.nowEpochMillis() / 1000L
-    val handleGroupHex = PlatformCrypto.sha256("haydn.handle.pubkey.group.v1|$handle".toByteArray(Charsets.UTF_8)).toHexLower()
-    val pkTranscript = "haydn.handle.pubkey.v1|$handle|${bundle.appState.meAccountIdHex}|$pubHex".toByteArray(Charsets.UTF_8)
+    val handleGroupHex = SetupTexts.usernameKeySubject(handle)
+    val pkTranscript = SetupTexts.usernameKey(handle, bundle.appState.meAccountIdHex, pubHex)
     val pkProof = signAsyncDeviceDocument(
         groupHex = handleGroupHex,
-        scopeLabel = "haydn.handle.pubkey.v1",
+        scopeLabel = SetupTexts.USERNAME_KEY_SCOPE,
         transcriptBytes = pkTranscript,
-        expiresSecs = nowSecs + 365L * 86_400L,
+        expiresSecs = nowSecs + USERNAME_PROOF_SECS,
     )
     // Zero plaintext display name published to username server; senders seal {display_name, intro_text} to pubHex!
     val body = JSONObject()
@@ -301,7 +299,8 @@ internal suspend fun AndroidHaydnBetaController.registerHandle(servers: List<Str
 /** What [server] has as this account's username, see [chosenUsername]. */
 internal suspend fun AndroidHaydnBetaController.ownUsernameOn(server: String): ExactHandleLookup? {
     val me = bundle.appState.meAccountIdHex
-    val chosen = (bundle.publishedHandleBindings.map { it.handle } + bundle.pendingHandlePublications.map { it.handle }).toSet()
+    // Another phone may have signed one that this one gave up, and that has to be true each time.
+    val chosen = (bundle.publishedHandleBindings.map { it.handle } + bundle.pendingHandlePublications.map { it.handle }).filterNot(bundle::isGivenUp).toSet()
     val found = relayClient().fetchOwnHandleOnOperator(me, server, proofSigner("GET", "/v1/handles/account/$me"))
     return chosenUsername(me, chosen, found) { signedUsername(it) }
 }
@@ -333,17 +332,112 @@ private suspend fun AndroidHaydnBetaController.signedUsername(found: ExactHandle
         accountIdHex = me,
         statementJson = statement,
         document = proof,
-        groupHex = PlatformCrypto.sha256("haydn.handle.pubkey.group.v1|${found.handle}".toByteArray(Charsets.UTF_8)).toHexLower(),
-        scopeLabel = "haydn.handle.pubkey.v1",
-        transcriptBytes = "haydn.handle.pubkey.v1|${found.handle}|$me|${found.sealedIntroPubkeyHex.lowercase()}".toByteArray(Charsets.UTF_8),
+        groupHex = SetupTexts.usernameKeySubject(found.handle),
+        scopeLabel = SetupTexts.USERNAME_KEY_SCOPE,
+        transcriptBytes = SetupTexts.usernameKey(found.handle, me, found.sealedIntroPubkeyHex.lowercase()),
     )
+}
+
+private const val USERNAME_PROOF_SECS = 365L * 86_400L
+
+/**
+ * The user removed this username here, or changed it. A server that was off or had an old backup can still have it, or show it
+ * again. Then it is removed there. This phone never signs or publishes it again, whatever other phones the account has, until
+ * the user publishes it here.
+ */
+internal fun PersistedBetaBundle.isGivenUp(handle: String): Boolean = givenUpAtMs(handle) != null
+
+internal fun PersistedBetaBundle.givenUpAtMs(handle: String): Long? = givenUpUsernameHashesAtMs[usernameHash(handle)]
+
+/** Short, because none is ever left out: a server could bring back one that this phone has forgotten. */
+internal fun usernameHash(handle: String): String =
+    PlatformCrypto.sha256("haydn.username.given.up|$handle".toByteArray(Charsets.UTF_8)).copyOf(8).toHexLower()
+
+internal fun PersistedBetaBundle.withGivenUp(usernames: List<String>, nowMs: Long): PersistedBetaBundle =
+    copy(givenUpUsernameHashesAtMs = givenUpUsernameHashesAtMs + usernames.associate { usernameHash(it) to nowMs })
+
+private val PersistedBetaBundle.hasOtherDevices: Boolean get() = appState.linkedDevices.any { !it.isCurrentDevice }
+
+/**
+ * Another phone of this account, which it still has, signed the username after it was given up here. So the user wants it again:
+ * this phone shows it and leaves it alone. The caller has checked the signature, see [chosenUsername].
+ */
+internal fun PersistedBetaBundle.isChosenElsewhere(found: ExactHandleLookup): Boolean {
+    val givenUpAtMs = givenUpAtMs(found.handle) ?: return false
+    return runCatching {
+        val proof = Json.parseToJsonElement(found.sealedIntroProofJson).jsonObject
+        fun field(name: String) = proof.getValue(name).jsonPrimitive
+        val signedAtMs = (field("expires").long - USERNAME_PROOF_SECS) * 1_000
+        appState.linkedDevices.any { !it.isCurrentDevice && it.deviceIdHex.equals(field("device").content, ignoreCase = true) } && signedAtMs > givenUpAtMs
+    }.getOrDefault(false)
+}
+
+/** A server that was silent when the user removed a username may have it from another phone by now. There it stays. */
+private suspend fun AndroidHaydnBetaController.leaveWhatOthersChose() {
+    if (!bundle.hasOtherDevices) return
+    val theirs = bundle.pendingHandleRemovals.filter { bundle.isGivenUp(it.handle) }.groupBy { it.originOperatorUrl }.flatMap { (server, removals) ->
+        val found = runCatching { ownUsernameOn(server) }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }.getOrNull()
+        removals.filter { found != null && it.handle == found.handle && bundle.isChosenElsewhere(found) }
+    }
+    if (theirs.isNotEmpty()) commitBundle(syncHandleDiscoveryFields(bundle.copy(pendingHandleRemovals = bundle.pendingHandleRemovals - theirs.toSet())))
 }
 
 /** Servers can have different ones, for example after a change that one of them missed. Then the [current] one stays. */
 internal fun List<PublishedHandleBinding>.usernameToShow(current: String): String? = (firstOrNull { it.handle == current } ?: firstOrNull())?.handle
 
-/** What each of the [servers] has as this account's username. */
-internal class UsernameCheck(val published: List<PublishedHandleBinding>, val answered: Set<String>)
+/** What each of the servers has as this account's username. Those that had one before and have none now are in [dropped]. */
+internal class UsernameCheck(
+    val published: List<PublishedHandleBinding>,
+    val answered: Set<String>,
+    val dropped: List<PublishedHandleBinding>,
+    /** The servers with a username that this phone gave up and another one chose, see [isChosenElsewhere]. */
+    val chosenElsewhere: Set<String> = emptySet(),
+)
+
+/**
+ * What waits to be published, with what a server lost. A server forgets the username of somebody who wasn't there for a year, but
+ * gives it to nobody else. This phone may only have been off, so it puts the username back. If it did so [lately][putBackAtMs], it
+ * waits until a day is over. Not if there is a second device, because the user may have removed it there.
+ */
+internal fun PersistedBetaBundle.withPutBack(
+    dropped: List<PublishedHandleBinding>, published: List<PublishedHandleBinding>, nowMs: Long, putBackAtMs: Map<String, Long>,
+): List<PendingHandlePublication> {
+    val there = published.mapTo(HashSet()) { it.handle to it.originOperatorUrl }
+    val waiting = pendingHandlePublications.filterNot { it.isPutBack && (hasOtherDevices || (it.handle to it.originOperatorUrl) in there) }
+    if (hasOtherDevices) return waiting
+    val lost = dropped.filter { one -> one.handle == appState.meHandle && !isGivenUp(one.handle) && pendingHandleRemovals.none { it.handle == one.handle } }
+    return (waiting + lost.map {
+        val from = maxOf(nowMs, putBackAtMs[it.originOperatorUrl]?.plus(PendingHandlePublication.PUT_BACK_EVERY_MS) ?: 0L)
+        PendingHandlePublication(it.handle, it.originOperatorUrl, nowMs, onboardingDisplayName = appState.meName, notBeforeMs = from)
+    }).distinctBy { it.handle to it.originOperatorUrl }
+}
+
+/** After each of the [servers] was asked. Nothing goes out here, it only says what is waiting. */
+internal fun PersistedBetaBundle.withUsernames(check: UsernameCheck, servers: List<String>, nowMs: Long, putBackAtMs: Map<String, Long>): PersistedBetaBundle {
+    // Without an answer, everything about a server stays as it was.
+    val (stillThere, published) = check.published.partition {
+        isGivenUp(it.handle) && it.originOperatorUrl in check.answered && it.originOperatorUrl !in check.chosenElsewhere
+    }
+    val pending = withPutBack(check.dropped, published, nowMs, putBackAtMs)
+    val removals = (pendingHandleRemovals + stillThere.map { PendingHandleRemoval(it.handle, it.originOperatorUrl, nowMs) })
+        .distinctBy { it.handle to it.originOperatorUrl }
+    // A look that fails makes nothing unknown that was known before. Otherwise the account would ask again as soon as the phone is
+    // unlocked or has another network, and a server could tell from the time whose chats these are.
+    val known = servers.filter { it in check.answered || it in reconciledHandleDiscoveryOrigins }
+    val allAnswered = stillThere.isEmpty() && servers.all { it in check.answered }
+    val allReconciled = stillThere.isEmpty() && (handleDiscoveryReconciled || servers.all { it in known })
+    return copy(
+        publishedHandleBindings = published,
+        pendingHandlePublications = pending,
+        pendingHandleRemovals = removals,
+        reconciledHandleDiscoveryOrigins = known,
+        handleDiscoveryReconciled = allReconciled,
+        appState = appState.copy(
+            meHandle = published.usernameToShow(appState.meHandle) ?: pending.firstOrNull()?.handle
+                ?: if (allAnswered && removals.isEmpty()) "" else appState.meHandle,
+        ),
+    )
+}
 
 /** A server's answer only ever counts for that server, and [renew] gets the one that needs it. */
 internal suspend fun checkUsernames(
@@ -352,11 +446,14 @@ internal suspend fun checkUsernames(
     nowMs: Long,
     ask: suspend (server: String) -> ExactHandleLookup?,
     needsNewProof: (ExactHandleLookup) -> Boolean,
+    isChosenElsewhere: (ExactHandleLookup) -> Boolean,
     renew: suspend (server: String, username: String) -> Unit,
     onProblem: () -> Unit,
 ): UsernameCheck {
     val published = before.filterNot { it.originOperatorUrl in servers }.toMutableList()
     val answered = mutableSetOf<String>()
+    val dropped = mutableListOf<PublishedHandleBinding>()
+    val chosenElsewhere = mutableSetOf<String>()
     for (server in servers) {
         val here = before.filter { it.originOperatorUrl == server }
         val asked = runCatching { ask(server) }.onFailure {
@@ -366,7 +463,12 @@ internal suspend fun checkUsernames(
         }
         if (asked.isFailure) continue
         answered += server
-        val found = asked.getOrNull() ?: continue
+        val found = asked.getOrNull()
+        if (found == null) {
+            dropped += here
+            continue
+        }
+        if (isChosenElsewhere(found)) chosenElsewhere += server
         // Also after a restore from a contact list without the key. A new one is kept even if this fails:
         // the server may have it, and requests for it may already be there.
         if (needsNewProof(found)) runCatching { renew(server, found.handle) }.onFailure {
@@ -375,7 +477,7 @@ internal suspend fun checkUsernames(
         }
         published += PublishedHandleBinding(found.handle, server, here.firstOrNull { it.handle == found.handle }?.publishedAtMs ?: nowMs)
     }
-    return UsernameCheck(published.distinctBy { it.handle to it.originOperatorUrl }, answered)
+    return UsernameCheck(published.distinctBy { it.handle to it.originOperatorUrl }, answered, dropped, chosenElsewhere)
 }
 
 /** Nobody can send a request to a username whose key was signed by a phone that isn't this one any more, or long ago. */
@@ -392,6 +494,29 @@ internal fun usernameProofEnds(proofJson: String, devices: List<String>, nowSecs
     fun field(name: String) = proof.getValue(name).jsonPrimitive
     devices.none { it.equals(field("device").content, ignoreCase = true) } || field("expires").long < nowSecs + 60L * 86_400L
 }.getOrDefault(true)
+
+/**
+ * After a server refused the new name [refused]: everything about the username is as it was [before]. Servers in [mayHaveIt]
+ * may have replaced the old name already, so the new one goes from them and they get the old one again.
+ */
+internal fun PersistedBetaBundle.withUsernameFrom(before: PersistedBetaBundle, refused: String, mayHaveIt: List<String>, nowMs: Long): PersistedBetaBundle {
+    val hadIt = (before.publishedHandleBindings.map { it.handle to it.originOperatorUrl } + before.pendingHandlePublications.map { it.handle to it.originOperatorUrl })
+        .filter { (handle, _) -> handle == refused }.map { it.second }
+    val undo = mayHaveIt - hadIt.toSet()
+    val old = before.publishedHandleBindings.filter { it.originOperatorUrl in undo && it.handle == before.appState.meHandle }
+    return copy(
+        publishedHandleBindings = before.publishedHandleBindings - old.toSet(),
+        pendingHandlePublications = (
+            before.pendingHandlePublications + old.map { PendingHandlePublication(it.handle, it.originOperatorUrl, nowMs, onboardingDisplayName = before.appState.meName) }
+            ).distinctBy { it.handle to it.originOperatorUrl },
+        pendingHandleRemovals = (before.pendingHandleRemovals + undo.map { PendingHandleRemoval(refused, it, nowMs) })
+            .distinctBy { it.handle to it.originOperatorUrl },
+        givenUpUsernameHashesAtMs = before.givenUpUsernameHashesAtMs,
+        reconciledHandleDiscoveryOrigins = before.reconciledHandleDiscoveryOrigins - undo.toSet(),
+        handleDiscoveryReconciled = before.handleDiscoveryReconciled && undo.isEmpty(),
+        appState = appState.copy(meHandle = before.appState.meHandle, lastSyncLabel = before.appState.lastSyncLabel),
+    ).run { if (undo.isNotEmpty() && hadIt.isEmpty()) withGivenUp(listOf(refused), nowMs) else this }
+}
 
 /** Caller holds the writer lock and has already persisted the intent for every target. */
 internal suspend fun AndroidHaydnBetaController.publishQueuedHandleInternal(clean: String) {
@@ -441,20 +566,16 @@ internal suspend fun AndroidHaydnBetaController.publishQueuedHandleInternal(clea
 
 /** A hello and a name that only the owner of the username can open, and this account's signature. */
 internal class SealedUsernameRequest(val sealedJson: String, val proofJson: String) {
-    /** Older servers expect the first two fields. */
     fun body(requestId: String): String = JSONObject()
-        .put("sender_display_name", "")
-        .put("intro_text", "")
         .put("sealed_request_json", sealedJson)
         .put("intro_proof_json", proofJson)
         .put("request_id", requestId)
         .toString()
 }
 
-internal suspend fun AndroidHaydnBetaController.declineOnServer(relay: HttpRelayClient, request: PendingHandleRequest, block: Boolean) {
+internal suspend fun AndroidHaydnBetaController.declineOnServer(relay: HttpRelayClient, request: PendingHandleRequest) {
     val body = JSONObject()
         .put("accept", false)
-        .put("block_sender", block)
         .put("decision_payload", JSONObject.NULL)
         .toString()
         .toByteArray(Charsets.UTF_8)
@@ -462,30 +583,79 @@ internal suspend fun AndroidHaydnBetaController.declineOnServer(relay: HttpRelay
     relay.decideHandleRequest(request.id, body, proofSigner("POST", target, body), strictOperatorUrl = request.originOperatorUrl.ifEmpty { null })
 }
 
+/** What a request by username needs before it can be sealed: see [PendingOutgoingHandleRequest.askedBy]. */
+internal class AskingAccounts(val askedBy: ChatAccount, val me: ChatAccount, val replyKeyHex: String)
+
 /**
  * What to ask [found] for a chat with, and its name in the list. Someone who was asked before may have accepted already, on
  * the server that got the request, and that server keeps the first hello. So another try is the same request to the same
- * server. Whoever had the username [name] before keeps their own.
+ * server. Whoever had the username [name] before keeps their own. [take] gets accounts for the first one on a server.
  */
-internal fun PersistedBetaBundle.requestTo(name: String, found: ExactHandleLookup, hello: String, nowMs: Long): Pair<String, PendingOutgoingHandleRequest> {
+internal inline fun PersistedBetaBundle.requestTo(
+    name: String, found: ExactHandleLookup, hello: String, nowMs: Long, take: (server: String) -> AskingAccounts,
+): Pair<String, PendingOutgoingHandleRequest> {
     val another = "$name ${found.accountId}"
     val key = listOf(name, another).firstOrNull { pendingOutgoingHandles[it]?.targetAccount == found.accountId }
     val before = pendingOutgoingHandles[key]
     // After that, the server only knows it if it was accepted, and may be gone itself.
     val first = before?.takeIf { nowMs - it.createdAtMs <= SEND_REQUEST_FOR_MS }
+    val server = first?.originOperatorUrl?.ifEmpty { null } ?: found.originOperatorUrl
+    // An answer can still come to those of the one before.
+    val accounts = before?.let { AskingAccounts(it.askedBy, it.me, it.replyKeyHex) } ?: take(server)
     return (key ?: if (name in pendingOutgoingHandles) another else name) to PendingOutgoingHandleRequest(
         handle = name.substringBefore('@'),
         targetAccount = found.accountId,
         targetDisplayName = "@$name",
-        requestId = before?.requestId?.takeIf { Regex("^[0-9a-f]{64}$").matches(it) } ?: PlatformCrypto.randomBytes(32).toHexLower(),
-        originOperatorUrl = first?.originOperatorUrl?.ifEmpty { null } ?: found.originOperatorUrl,
+        requestId = before?.requestId ?: PlatformCrypto.randomBytes(32).toHexLower(),
+        originOperatorUrl = server,
         createdAtMs = first?.createdAtMs ?: nowMs,
         introText = first?.introText?.ifEmpty { null } ?: hello,
         sealedRequestJson = first?.sealedRequestJson.orEmpty(),
         submitted = first?.submitted == true,
         setup = first?.setup,
+        askedBy = accounts.askedBy,
+        me = accounts.me,
+        replyKeyHex = accounts.replyKeyHex,
     )
 }
+
+internal suspend fun AndroidHaydnBetaController.takeAskingAccounts(server: String): AskingAccounts {
+    val servers = if (server.isEmpty()) bundle.appState.relayUrls else listOf(server)
+    val asks = takeChatAccount(servers)
+    // Taken in two steps, or it would be the same one twice. Nothing is lost if this stops in between.
+    commitBundle(bundle.withoutSpare(asks))
+    return AskingAccounts(asks, takeChatAccount(servers), ChatIdentity.newReplyKey())
+}
+
+/**
+ * Lets the other person's account [peerSide] into the chat that [answer] opens, and returns the answer as the server gets it:
+ * sealed, so it learns nothing from it about the chat and its mailboxes. [about] is the invite's code or the request's number.
+ */
+private suspend fun AndroidHaydnBetaController.letInAndSeal(answer: String, about: String, peerSide: String, replyKeyHex: String, server: String): ByteArray {
+    val group = JSONObject(answer).getString("group")
+    // Without a key this throws, so an answer never goes out in a form that the server can read.
+    val shown = ChatIdentity.hide(answer, replyKeyHex, about, group)
+    relayClientForChat(server).letIn(group, peerSide, proofForJoiner(group, peerSide), strictOperatorUrl = server.ifEmpty { null })
+    return JSONObject().put("accept", true).put("decision_payload", shown).toString().toByteArray(Charsets.UTF_8)
+}
+
+/** Accepts request [requestId]. The one who asked did that with an account that was only for asking. */
+internal suspend fun AndroidHaydnBetaController.sendHandleAnswer(requestId: Long, answer: String, peerSide: String, replyKeyHex: String, server: String) {
+    val body = letInAndSeal(answer, JSONObject(answer).getString("request_id"), peerSide, replyKeyHex, server)
+    val target = "/v1/handles/requests/$requestId/decision"
+    relayClient().decideHandleRequest(requestId, body, proofSigner("POST", target, body), strictOperatorUrl = server.ifEmpty { null })
+}
+
+/** Accepts whoever took the invite [token]. [me] is the account that made it, which may be gone from the list of invites by now. */
+internal suspend fun AndroidHaydnBetaController.sendInviteAnswer(
+    token: String, answer: String, peerSide: String, replyKeyHex: String, server: String, me: ChatAccount,
+) {
+    val body = letInAndSeal(answer, token, peerSide, replyKeyHex, server)
+    relayClient().decideInvite(token, body, proofSigner("POST", "/v1/invites/$token/decision", body, me), strictOperatorUrl = server.ifEmpty { null })
+}
+
+private fun AndroidHaydnBetaController.proofForJoiner(group: String, account: String): OperatorProofSigner =
+    proofSigner("PUT", "/v1/delivery/groups/$group/joiner", HttpRelayClient.joinerBody(account))
 
 /** What this account still has to do about usernames on servers where [isLeft]. Answers to its own requests can also come from another server. */
 internal fun PersistedBetaBundle.usernameWorkOn(isLeft: (origin: String) -> Boolean): List<String> = buildList {
@@ -502,9 +672,19 @@ internal fun PersistedBetaBundle.usernameWorkOn(isLeft: (origin: String) -> Bool
     }
 }
 
-/** What the signature in a request covers. Older apps sent requests that their server could read. */
-internal val PendingHandleRequest.proofScope: String
-    get() = if (sealedRequestJson.isNotBlank()) "haydn.handle.intro.v4" else "haydn.handle.intro.v3"
+internal const val HANDLE_REQUEST_SCOPE = "haydn.handle.intro.v4"
+
+/** Only its owner can open it, and it says who asks. Nothing else is looked at. */
+internal val PendingHandleRequest.isSealed: Boolean
+    get() = sealedRequestJson.isNotBlank() && introProofJson.isNotBlank() && Regex("^[0-9a-f]{64}$").matches(clientRequestId)
+
+/** What the signature in a request to [account] covers. */
+internal fun PendingHandleRequest.transcript(account: String): ByteArray = usernameTranscript(handle, asker, account, clientRequestId, sealedRequestJson)
+
+private fun usernameTranscript(handle: String, asker: String, account: String, requestId: String, sealedJson: String): ByteArray {
+    val digest = PlatformCrypto.sha256(sealedJson.toByteArray(Charsets.UTF_8)).toHexLower()
+    return "haydn.handle.v4|$handle|$asker|$account|$requestId|$digest".toByteArray(Charsets.UTF_8)
+}
 
 /** Nothing is sent when the account behind [handle] has no verified key to seal it with. */
 internal suspend fun AndroidHaydnBetaController.sealUsernameRequest(
@@ -514,6 +694,9 @@ internal suspend fun AndroidHaydnBetaController.sealUsernameRequest(
     requestId: String,
     introText: String,
     setup: SetupOffer?,
+    askedBy: ChatAccount,
+    me: ChatAccount,
+    replyKeyHex: String,
 ): SealedUsernameRequest {
     val key = lookup.sealedIntroPubkeyHex.lowercase()
     check(Regex("^[0-9a-f]{64}$").matches(key) && lookup.sealedIntroProofJson.isNotBlank()) { HandlePolicy.CANNOT_SEAL }
@@ -529,46 +712,29 @@ internal suspend fun AndroidHaydnBetaController.sealUsernameRequest(
             peerAccountIdHex = lookup.accountId,
             peerLatestStmtJson = found.statementJson,
             docEnvObj = JSONObject(lookup.sealedIntroProofJson),
-            groupHex = PlatformCrypto.sha256("haydn.handle.pubkey.group.v1|$handle".toByteArray(Charsets.UTF_8)).toHexLower(),
-            scopeLabel = "haydn.handle.pubkey.v1",
-            transcriptBytes = "haydn.handle.pubkey.v1|$handle|${lookup.accountId}|$key".toByteArray(Charsets.UTF_8),
+            groupHex = SetupTexts.usernameKeySubject(handle),
+            scopeLabel = SetupTexts.USERNAME_KEY_SCOPE,
+            transcriptBytes = SetupTexts.usernameKey(handle, lookup.accountId, key),
             maxLifetimeSecs = 366L * 86_400L,
         )
     }.isSuccess
     check(verified) { HandlePolicy.CANNOT_SEAL }
     val sealed = SealedIntroCrypto.sealUsernameRequest(
         recipientPubKeyHex = key,
-        aadString = "haydn.handle_req.v1|$handle|${lookup.accountId}|${bundle.appState.meAccountIdHex}|$requestId",
+        aadString = SetupTexts.sealedRequest(handle, lookup.accountId, askedBy.accountIdHex, requestId),
         displayName = bundle.appState.meName,
         introText = introText,
         setup = setup,
+        who = whoAsks(requestId, me, lookup.accountId, askedSide = "", replyKeyHex, tellSide = true),
     )
-    return SealedUsernameRequest(sealed, signUsernameRequest(handle, lookup.accountId, requestId, sealed))
+    return SealedUsernameRequest(sealed, signUsernameRequest(handle, lookup.accountId, requestId, sealed, askedBy))
 }
 
-internal fun AndroidHaydnBetaController.signUsernameRequest(handle: String, account: String, requestId: String, sealedJson: String): String {
-    val digest = PlatformCrypto.sha256(sealedJson.toByteArray(Charsets.UTF_8)).toHexLower()
-    return signAsyncDeviceDocument(
-        groupHex = PlatformCrypto.sha256("haydn.handle.group.v1|$handle".toByteArray(Charsets.UTF_8)).toHexLower(),
-        scopeLabel = "haydn.handle.intro.v4",
-        transcriptBytes = "haydn.handle.v4|$handle|${bundle.appState.meAccountIdHex}|$account|$requestId|$digest".toByteArray(Charsets.UTF_8),
+internal fun AndroidHaydnBetaController.signUsernameRequest(handle: String, account: String, requestId: String, sealedJson: String, askedBy: ChatAccount): String =
+    signAsyncDeviceDocument(
+        groupHex = SetupTexts.requestSubject(handle),
+        scopeLabel = HANDLE_REQUEST_SCOPE,
+        transcriptBytes = usernameTranscript(handle, askedBy.accountIdHex, account, requestId, sealedJson),
         expiresSecs = PlatformCrypto.nowEpochMillis() / 1000L + 30L * 86_400L,
+        me = askedBy,
     ).toString()
-}
-
-/** Null when that isn't possible for now. */
-internal suspend fun AndroidHaydnBetaController.sealWaitingUsernameRequest(
-    relay: HttpRelayClient,
-    waiting: PendingOutgoingHandleRequest,
-): PendingOutgoingHandleRequest? {
-    val server = waiting.originOperatorUrl
-    val lookup = (if (server.isEmpty()) relay.lookupExactHandle(waiting.handle) else relay.lookupExactHandleOnOperator(waiting.handle, server))
-        ?.takeIf { it.accountId == waiting.targetAccount } ?: return null
-    val setup = newSetup()
-    val request = try {
-        sealUsernameRequest(relay, waiting.handle, lookup, waiting.requestId, waiting.introText, setup?.offer)
-    } catch (_: IllegalStateException) {
-        return null
-    }
-    return waiting.copy(sealedRequestJson = request.sealedJson, introProofJson = request.proofJson, senderDisplayName = "", setup = setup)
-}

@@ -16,63 +16,11 @@ class HaydnSpacesTest {
     }
 
     @Test
-    fun spacePrivacyTiersAreHonestAndFreeOfEmDashes() {
-        assertFalse(SpaceChannelPrivacyTier.PUBLIC_SIGNED.e2eeActive)
-        assertFalse(SpaceChannelPrivacyTier.MEMBERS_ONLY.e2eeActive)
-        assertTrue(SpaceChannelPrivacyTier.PRIVATE_VAULT.e2eeActive)
-        for (tier in SpaceChannelPrivacyTier.entries) {
-            assertFalse(tier.shortBadge.contains('\u2014'))
-            assertFalse(tier.honestPrivacyLabel.contains('\u2014'))
-        }
-    }
-
-    @Test
-    fun merkleMembershipProofVerifiesAndRejectsTamperedRolesOrSiblings() {
-        val alice = SpaceMemberInfo(
-            accountIdHex = "aa".repeat(16),
-            displayName = "Alice",
-            roleIds = listOf("owner", "member"),
-            joinedAtMs = 1000L,
-            banned = false,
-        )
-        val bob = SpaceMemberInfo(
-            accountIdHex = "bb".repeat(16),
-            displayName = "Bob",
-            roleIds = listOf("member"),
-            joinedAtMs = 2000L,
-            banned = false,
-        )
-        val leaf0 = SpaceMerkleVerifier.memberLeafHash(alice)
-        val leaf1 = SpaceMerkleVerifier.memberLeafHash(bob)
-        val root = SpaceMerkleVerifier.hashNode(0, 0L, leaf0, leaf1).toHexLower()
-
-        val validBobProof = SpaceMerkleProof(
-            spaceId = "sp-1",
-            membershipRootHex = root,
-            leafIndex = 1,
-            totalLeaves = 2,
-            siblingsHex = listOf(leaf0.toHexLower()),
-            member = bob,
-        )
-        assertTrue(SpaceMerkleVerifier.verify(validBobProof))
-
-        // Role escalation tampering MUST fail closed!
-        val forgedAdmin = validBobProof.copy(member = bob.copy(roleIds = listOf("owner", "member")))
-        assertFalse(SpaceMerkleVerifier.verify(forgedAdmin))
-
-        // Wrong index or truncated siblings MUST fail closed!
-        assertFalse(SpaceMerkleVerifier.verify(validBobProof.copy(leafIndex = 0)))
-        assertFalse(SpaceMerkleVerifier.verify(validBobProof.copy(siblingsHex = emptyList())))
-        // A hub can name any number, and the phone still has to finish.
-        for (leaves in listOf((1 shl 30) + 1, Int.MAX_VALUE)) assertFalse(SpaceMerkleVerifier.verify(validBobProof.copy(totalLeaves = leaves)))
-
-        // Audit H-06: length-prefixed leaf hash prevents delimiter collision!
-        val collidingName = alice.copy(displayName = "Alice|admin", roleIds = emptyList())
-        val collidingRole = alice.copy(displayName = "Alice", roleIds = listOf("admin"))
-        assertFalse(
-            SpaceMerkleVerifier.memberLeafHash(collidingName)
-                .contentEquals(SpaceMerkleVerifier.memberLeafHash(collidingRole)),
-        )
+    fun twoMembersNeverHaveTheSameHash() {
+        val alice = SpaceMemberInfo(accountIdHex = "aa".repeat(16), displayName = "Alice|admin", roleIds = emptyList(), joinedAtMs = 1000L)
+        val other = alice.copy(displayName = "Alice", roleIds = listOf("admin"))
+        assertFalse(memberLeafHash(alice).contentEquals(memberLeafHash(other)))
+        assertFalse(memberLeafHash(alice).contentEquals(memberLeafHash(alice.copy(banned = true))))
     }
 
     @Test
@@ -199,6 +147,14 @@ class HaydnSpacesTest {
         assertEquals("fa78a26a99608170bd850f3730d1726d79247cd1d4d27e8ea37ea664006288a8", SpaceManifestVerifier.anchorDigestHex(sorted))
         val limited = sorted.copy(channels = listOf(sorted.channels[0], sorted.channels[1].copy(onlyRoles = listOf("everyone", "mod"))))
         assertEquals("6f34720fe759cc2c8c27ec3700ed1cfb1edb274939b2fd472673e3c3ee30252f", SpaceManifestVerifier.anchorDigestHex(limited))
+        val kept = limited.copy(channels = listOf(limited.channels[0].copy(keepFilesDays = 7), limited.channels[1].copy(keepFilesDays = FILES_FOREVER)))
+        assertEquals("0d48b1040631e040fa553fbf341e5cfef8b390826ca5e112467d4f0d244ec69a", SpaceManifestVerifier.anchorDigestHex(kept))
+        val shorter = kept.copy(
+            channels = listOf(kept.channels[0].copy(keepFilesFromMs = 1_800_000_000_000, keepFilesBefore = FILES_FOREVER), kept.channels[1]), newMembersWaitHours = 24,
+        )
+        assertEquals("534ffff796f8492db8742e85ab1883c427b82a3d321781160e5b774fe09b29bc", SpaceManifestVerifier.anchorDigestHex(shorter))
+        assertEquals(listOf(FILES_FOREVER, 7), listOf(1_799_999_999_999, 1_800_000_000_000).map { shorter.channels[0].keptDays(it) })
+        assertEquals(listOf(true, true, false, false), listOf(30 to 7, FILES_FOREVER to 0, 0 to FILES_FOREVER, 365 to 0).map { (from, to) -> isShorterForFiles(from, to) })
 
         // Reordering activeHubs MUST change the digest (preserves failover priority order)!
         val reorderedHubs = m1.copy(activeHubs = listOf("https://fi.haydn.chat", "https://pl.haydn.chat"))
@@ -242,26 +198,12 @@ class HaydnSpacesTest {
     }
 
     @Test
-    fun vaultsWithLongNamesAreFoundAndFitIntoAnInvitation() {
-        fun offers(name: String, channels: List<String>, title: String) = SpaceVaultBindingPolicy.withOffers(
-            listOf(BetaSpace(SpaceManifestInfo("s", name, founderAccountHex = "aa",
-                channels = channels.map { SpaceChannelInfo(it, it, privacyTier = SpaceChannelPrivacyTier.PRIVATE_VAULT) }))),
-            listOf(BetaConversation(id = "g", coppiceGroupIdHex = "g", title = title, peerAccountIdHex = "", isGroup = true, isLocalCoppiceBacked = true)),
-            mapOf("g" to "aa"),
-        ).single().offeredVaultByChannel
-        for (name in listOf("a".repeat(45), "a".repeat(64), "名".repeat(21))) {
-            val channels = listOf("c".repeat(20), "d".repeat(48))
-            for (channel in channels) {
-                val title = SpaceVaultBindingPolicy.vaultTitle(name, channel)
-                assertTrue(title.encodeToByteArray().size <= 64)
-                assertEquals(title, DisplayNamePolicy.clean(title), "a group keeps it as it is")
-                assertEquals(mapOf(channel to "g"), offers(name, channels, title))
-            }
+    fun vaultsWithLongNamesFitIntoAnInvitation() {
+        for (name in listOf("a".repeat(45), "a".repeat(64), "名".repeat(21))) for (channel in listOf("c".repeat(20), "d".repeat(48))) {
+            val title = SpaceVaultBindingPolicy.vaultTitle(name, channel)
+            assertTrue(title.encodeToByteArray().size <= 64)
+            assertEquals(title, DisplayNamePolicy.clean(title), "a group keeps it as it is")
         }
-        // Older apps cut off the end. If that is all of the channel's name, nobody can tell which vault it is.
-        val old = "a".repeat(63)
-        assertEquals(mapOf("core" to "g"), offers(old, listOf("core"), old))
-        assertTrue(offers(old, listOf("core", "other"), old).isEmpty())
     }
 
     @Test
@@ -285,7 +227,7 @@ class HaydnSpacesTest {
         // Deleted, and made again with other people.
         val again = space("two", "planning", used = mapOf("one" to "g1"))
         assertTrue(offers(again, listOf(old), names).isEmpty())
-        assertTrue(offers(again, listOf(old), emptyMap()).isEmpty(), "also if an older app made the group")
+        assertTrue(offers(space("two", "planning"), listOf(new), emptyMap()).isEmpty(), "the title alone says nothing")
         assertEquals(mapOf("two" to "g2"), offers(again, listOf(old, new), names))
         assertTrue(offers(space("two", "planning"), listOf(old), names).isEmpty(), "nobody agreed to use the first one")
     }
@@ -310,6 +252,7 @@ class HaydnSpacesTest {
         )
         val space = BetaSpace(manifest = manifest)
         val title = SpaceVaultBindingPolicy.vaultTitle(manifest.name, "core-vault")
+        val names = listOf("founder", "member", "archived", "admin").associate { "grp-$it" to SpaceVaultBindingPolicy.vaultId("sp-vault-test", "core-vault") }
         val founderGroup = BetaConversation(
             id = "grp-founder",
             coppiceGroupIdHex = "grp-founder",
@@ -326,7 +269,8 @@ class HaydnSpacesTest {
         val boundFounder = SpaceVaultBindingPolicy.withOffers(
             spaces = listOf(space),
             conversations = listOf(founderGroup),
-            groupOwnerById = mapOf("grp-founder" to founderHex),
+            adminByGroup = mapOf("grp-founder" to founderHex),
+            vaultByGroup = names,
         )
         assertEquals("grp-founder", boundFounder.single().offeredVaultByChannel["core-vault"])
 
@@ -334,23 +278,28 @@ class HaydnSpacesTest {
         val boundAdmin = SpaceVaultBindingPolicy.withOffers(
             spaces = listOf(space),
             conversations = listOf(adminGroup),
-            groupOwnerById = mapOf("grp-admin" to adminHex.uppercase()),
+            adminByGroup = mapOf("grp-admin" to adminHex.uppercase()),
+            vaultByGroup = names,
         )
         assertEquals("grp-admin", boundAdmin.single().offeredVaultByChannel["core-vault"])
 
-        // 3. Regular member / stranger creating same title is REJECTED.
+        // 3. A group of a regular member or a stranger that names this vault is REJECTED.
         val rejectedSpoof = SpaceVaultBindingPolicy.withOffers(
             spaces = listOf(space),
             conversations = listOf(memberSpoof),
-            groupOwnerById = mapOf("grp-member" to memberHex),
+            adminByGroup = mapOf("grp-member" to memberHex),
+            vaultByGroup = names,
         )
         assertTrue(rejectedSpoof.single().offeredVaultByChannel.isEmpty())
+        val unproven = SpaceVaultBindingPolicy.withOffers(listOf(space), listOf(founderGroup), adminByGroup = mapOf("grp-founder" to ""), vaultByGroup = names)
+        assertTrue(unproven.single().offeredVaultByChannel.isEmpty(), "nobody's account in the Space signed for this group")
 
         // 4. Archived vault group is ignored.
         val rejectedArchived = SpaceVaultBindingPolicy.withOffers(
             spaces = listOf(space),
             conversations = listOf(archivedGroup),
-            groupOwnerById = mapOf("grp-archived" to founderHex),
+            adminByGroup = mapOf("grp-archived" to founderHex),
+            vaultByGroup = names,
         )
         assertTrue(rejectedArchived.single().offeredVaultByChannel.isEmpty())
 
@@ -358,7 +307,8 @@ class HaydnSpacesTest {
         val ambiguous = SpaceVaultBindingPolicy.withOffers(
             spaces = listOf(space),
             conversations = listOf(founderGroup, adminGroup),
-            groupOwnerById = mapOf("grp-founder" to founderHex, "grp-admin" to adminHex),
+            adminByGroup = mapOf("grp-founder" to founderHex, "grp-admin" to adminHex),
+            vaultByGroup = names,
         )
         assertTrue(ambiguous.single().offeredVaultByChannel.isEmpty())
 
@@ -367,7 +317,8 @@ class HaydnSpacesTest {
         val kept = SpaceVaultBindingPolicy.withOffers(
             spaces = listOf(alreadyBound),
             conversations = listOf(founderGroup, adminGroup),
-            groupOwnerById = mapOf("grp-founder" to founderHex, "grp-admin" to adminHex),
+            adminByGroup = mapOf("grp-founder" to founderHex, "grp-admin" to adminHex),
+            vaultByGroup = names,
         )
         assertEquals(listOf(alreadyBound), kept)
         assertTrue(boundFounder.single().vaultConversationIdByChannel.isEmpty(), "the user is asked first")

@@ -34,7 +34,7 @@ class MessageChangesTest {
     @Test
     fun nothingIsLeftOfADeletedMessage() {
         val secret = message("a").copy(
-            replyToEventIdHex = "z", replyPreviewText = "quote", fileName = "plan.pdf", fileObjectIdHex = "0b", fileKeyHex = "0c", reactions = mapOf("me" to "👍"),
+            replyToEventIdHex = "z", replyPreviewText = "quote", fileName = "plan.pdf", file = ChatFile("0b", "0c", "0d", 9), reactions = mapOf("me" to "👍"),
         )
         val reply = message("b", mine = true).copy(replyToEventIdHex = "a", replyPreviewText = "Text of a")
         val before = bundle(chat("c", secret, reply).copy(unreadCount = 1)).copy(
@@ -55,7 +55,7 @@ class MessageChangesTest {
     fun nothingIsLeftOfAPhotoThatWasViewedOnce() {
         val photo = EventKind.FileCard(
             displayName = "p.jpg", mimeType = "image/jpeg", sizeBytes = 9, caption = "Only for you",
-            objectRef = EncryptedMediaRef(transport = "sia", objectId = "0b", keyHex = "0c", ciphertextSha256Hex = "0d", expiresAtMs = 9),
+            objectRef = EncryptedMediaRef(objectId = "0b", keyHex = "0c", ciphertextSha256Hex = "0d"),
         )
         val waiting = message("a", text = null).asOnceFrom(photo)
         assertEquals("View-once photo", waiting.summary())
@@ -64,7 +64,7 @@ class MessageChangesTest {
         val after = bundle(chat("c", waiting)).change(opened)
         val gone = after.messages().single()
         assertEquals("Photo opened", gone.summary())
-        assertEquals(listOf(null, null, null, null), listOf(gone.text, gone.fileObjectIdHex, gone.fileKeyHex, gone.fileSha256Hex))
+        assertEquals(listOf(null, null), listOf(gone.text, gone.file))
         assertEquals(listOf(RowsToDelete("a", mine = false, sentAtMs = 1_000)), after.rowsToDelete["c"])
         // It can't be used to delete any other message.
         assertEquals("Text of b", bundle(chat("c", message("b"))).change(opened.copy(target = "b")).messages().single().text)
@@ -72,7 +72,7 @@ class MessageChangesTest {
 
     @Test
     fun aSenderKeepsNothingOfAPhotoToViewOnce() {
-        val sent = message("a", mine = true, text = "words").copy(fileName = "p.jpg", fileMimeType = "image/jpeg", fileObjectIdHex = "0b", fileKeyHex = "0c").asSentOnce()
+        val sent = message("a", mine = true, text = "words").copy(fileName = "p.jpg", fileMimeType = "image/jpeg", file = ChatFile("0b", "0c", "0d", 9)).asSentOnce()
         assertEquals(message("a", mine = true, text = null).copy(viewOnce = true), sent)
         val after = bundle(chat("c", sent)).change(MessageChange("a", mine = true, atMs = 2_000, opened = true))
         assertEquals("Photo opened", after.messages().single().summary())
@@ -145,20 +145,16 @@ class MessageChangesTest {
     }
 
     @Test
-    fun aDeletedGroupMessageLeavesEveryChatItTravelledIn() {
-        val group = SmallGroupMeta("g", "Trip", "me", listOf("me", "ada", "bob"), mapOf("me" to "Me", "ada" to "Ada", "bob" to "Bob"))
-        val meta = { id: String, peer: String -> ConversationCryptoMeta(groupIdHex = id, isOwner = true, ownerContactHex = "", ownerPublicKeyHex = "", peerAccountIdHex = peer) }
-        val waiting = HaydnEvent(eventIdHex = "a1".repeat(16), createdAtMs = 1_000, kind = EventKind.Text("hi")).encode().toHexLower()
+    fun aDeletedGroupMessageLeavesThePrivateChatsAlone() {
+        val group = SmallGroupMeta("g", "Trip", "me", listOf("me", "ada"), mapOf("me" to "Me", "ada" to "Ada"), shared = testSecrets)
         val before = bundle(
-            chat("g", message("a1".repeat(16), mine = true), message("b1".repeat(16), sender = "ada"), group = true), chat("one", peer = "ada"), chat("two", peer = "bob"),
-        ).copy(
-            smallGroups = mapOf("g" to group), conversationMeta = mapOf("one" to meta("one", "ada"), "two" to meta("two", "bob")),
-            waitingGroupEvents = mapOf("bob" to listOf(WaitingGroupEvent("g", "a1".repeat(16), waiting))),
-        )
-        val mine = before.change(MessageChange("a1".repeat(16), mine = true, atMs = 2_000), "g")
-        assertEquals(setOf("one", "two"), mine.rowsToDelete.keys)
-        assertTrue(mine.waitingGroupEvents.isEmpty(), "whoever hasn't got it doesn't get it any more")
-        assertEquals(setOf("one"), before.change(MessageChange("b1".repeat(16), "ada", atMs = 2_000), "g").rowsToDelete.keys)
+            chat("g", message("a1".repeat(16), mine = true), message("b1".repeat(16), sender = "ada"), group = true), chat("one", peer = "ada"),
+        ).copy(smallGroups = mapOf("g" to group))
+        for (change in listOf(MessageChange("a1".repeat(16), mine = true, atMs = 2_000), MessageChange("b1".repeat(16), "ada", atMs = 2_000))) {
+            val after = before.change(change, "g")
+            assertEquals(emptyMap(), after.rowsToDelete)
+            assertTrue(after.appState.conversations.first { it.id == "g" }.messages.single { it.eventIdHex == change.target }.isDeleted)
+        }
     }
 
     @Test

@@ -5,8 +5,10 @@ import java.io.IOException
 import java.net.HttpURLConnection
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -21,6 +23,7 @@ internal const val WAIT_HEADER = "x-haydn-wait"
 
 /** Each takes a thread. These are extra ones, so other requests never wait for them. */
 internal const val MOST_HELD = 24
+private const val END_AGAIN_MS = 200L
 private val holders = Dispatchers.IO.limitedParallelism(MOST_HELD)
 
 /** A server has the question, but its answer never came. */
@@ -33,6 +36,9 @@ internal class HeldQuestion(seconds: Int) {
 
     /** Whether a server has it. */
     @Volatile var arrived = false
+
+    /** Nothing of it runs any more. */
+    @Volatile var ended = false
 
     val readTimeoutMs = (seconds + 20) * 1_000
 
@@ -70,16 +76,21 @@ internal suspend fun <T> hold(seconds: Int, ask: (HeldQuestion) -> T): T = corou
         try {
             awaitCancellation()
         } finally {
-            question.giveUp()
+            // Ending a connection that is only being made ends nothing. Without trying again, that question would go on to its end.
+            withContext(NonCancellable) {
+                question.giveUp()
+                while (!question.ended) { delay(END_AGAIN_MS); question.giveUp() }
+            }
         }
     }
     try {
         withContext(holders) { ask(question) }
-    } catch (e: IOException) {
-        // Ending the connection looks like a failure too.
+    } catch (e: Exception) {
+        // Ending the connection looks like a failure too, and not always like one of the network.
         coroutineContext.ensureActive()
         throw e
     } finally {
+        question.ended = true
         watcher.cancel()
     }
 }

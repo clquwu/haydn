@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.Uri
 import android.provider.DocumentsContract
 import chat.haydn.shared.HaydnKeyBackup
+import chat.haydn.shared.NotDoneException
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
@@ -50,10 +51,7 @@ internal suspend fun readPasswordBackup(stream: InputStream): String {
             throw BackupFileError("That file is too large. Choose a Haydn backup up to 32 KB.")
         }
         val rawJson = buffer.decodeToString(endIndex = size, throwOnInvalidSequence = true)
-        val envelope = HaydnKeyBackup.inspectEnvelope(rawJson)
-        if (envelope.kdf != HaydnKeyBackup.KDF_ARGON2ID) {
-            throw BackupFileError("This backup needs a passkey. Choose a password backup or enter your 24 words.")
-        }
+        HaydnKeyBackup.inspectEnvelope(rawJson)
         return rawJson
     } finally {
         buffer.fill(0)
@@ -62,7 +60,7 @@ internal suspend fun readPasswordBackup(stream: InputStream): String {
 
 /** Fails with what to tell the user, and leaves no unfinished file behind if it can. [json] is null if Android closed the app meanwhile. */
 internal suspend fun saveBackupDocument(context: Context, uri: Uri, json: String?) {
-    var problem = "Backup interrupted. Export again to save a new file."
+    var problem = "Backup interrupted. Export it again."
     var began = false
     var cancelled: CancellationException? = null
     if (json != null) {
@@ -77,12 +75,15 @@ internal suspend fun saveBackupDocument(context: Context, uri: Uri, json: String
     val removed = if (!began) removeUnfinishedDocument(context, uri, began = false) else withContext(NonCancellable + Dispatchers.IO) {
         removeUnfinishedBackup({ readBackupDocument(context, uri) }) { DocumentsContract.deleteDocument(context.contentResolver, uri) }
     }
-    throw cancelled ?: BackupFileError(if (removed) problem else "$problem An unusable file may still be in the folder.")
+    throw cancelled ?: BackupFileError(if (removed) problem else "$problem A broken file may be left there.")
 }
 
 /** The user may have chosen to replace an older backup. While that one is whole, it stays. False if an unfinished file may be left. */
 internal suspend fun removeUnfinishedBackup(read: suspend () -> Unit, delete: () -> Boolean): Boolean = try {
     read()
+    true
+} catch (_: NotDoneException) {
+    // A whole backup of another version.
     true
 } catch (e: Exception) {
     // It was read, but isn't a backup. Half a letter at the end says the same.

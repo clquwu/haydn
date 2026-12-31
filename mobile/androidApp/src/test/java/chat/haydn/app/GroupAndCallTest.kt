@@ -16,6 +16,7 @@ import chat.haydn.shared.HaydnAppState
 import chat.haydn.shared.HaydnErrorCopy
 import chat.haydn.shared.ParsedSpaceInvite
 import chat.haydn.shared.VOICE_ROOM_FULL
+import chat.haydn.shared.isIn
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.awaitCancellation
@@ -34,7 +35,7 @@ class GroupAndCallTest {
     private val dm = BetaConversation("dm", "dm", "Ada", "ada", isLocalCoppiceBacked = true)
     private val group = dm.copy(id = "group", isGroup = true, memberNames = listOf("Me", "Ada"))
     private val state = HaydnAppState(
-        activeConversationId = dm.id, realCoppiceEncryptionActive = true, meAccountIdHex = "me",
+        activeConversationId = dm.id, meAccountIdHex = "me",
         conversations = listOf(dm, group),
     )
     private val idle = ActiveCallState()
@@ -55,7 +56,7 @@ class GroupAndCallTest {
         assertTrue(canCreateGroup("Z".repeat(64), 7))
         assertFalse(canCreateGroup("Z".repeat(65), 1))
         assertFalse("the limit is in bytes", canCreateGroup("王".repeat(22), 1))
-        assertFalse(canCreateGroup("A", 8))
+        assertFalse(canCreateGroup("A", MOST_IN_GROUP))
         assertFalse(canCreateGroup("A", 0))
     }
 
@@ -142,7 +143,7 @@ class GroupAndCallTest {
         val chat = group.copy(title = "Two Phone Group", messages = listOf(text.copy(eventIdHex = "hidden", hiddenLocally = true), text, voice))
         val fixture = HaydnFixtureMapper.toFixture(state.copy(activeConversationId = chat.id, conversations = listOf(chat)))
         assertEquals("Message group privately", fixture.composerPlaceholder(fixture.activeConversationFirstName))
-        assertEquals("Message group", fixture.copy(privacyClaims = false).composerPlaceholder("Two"))
+        assertEquals("Message group", fixture.copy(isEnrolling = true).composerPlaceholder("Two"))
         assertEquals("Message Ada privately", HaydnFixtureMapper.toFixture(state).composerPlaceholder("Ada"))
         val (first, last) = fixture.threadMessages
         assertEquals("Hi", first.text)
@@ -160,7 +161,7 @@ class GroupAndCallTest {
     @Test
     fun quotesStaySeparateFromTextAndMediaAndRespectParentVisibility() {
         val parent = BetaMessage("p", fromMe = false, senderName = "Ada", text = "Hi",
-            createdAtMs = 1, timeLabel = "10:00", isPreEnrollmentPlaintextIntro = true)
+            createdAtMs = 1, timeLabel = "10:00")
         val reply = BetaMessage("r", fromMe = true, senderName = null, text = "Hello",
             createdAtMs = 2, timeLabel = "10:01", replyToEventIdHex = "p", replyPreviewText = "Hi")
         val replies = listOf(
@@ -175,7 +176,7 @@ class GroupAndCallTest {
         )).threadMessages
 
         val visible = thread(hidden = false)
-        assertEquals("[The username service could read this first hello]\nHi", visible.first().text)
+        assertEquals("Hi", visible.first().text)
         assertEquals(listOf("Hello", null, null, "Hello", "Hello"), visible.drop(1).map { it.text })
         assertEquals(listOf("Hi", "Hi", "Hi", null, "Hi"), visible.drop(1).map { it.replyPreview })
         assertEquals(listOf(null, null, null, null, "Hi"), thread(hidden = true).map { it.replyPreview })
@@ -190,13 +191,6 @@ class GroupAndCallTest {
         assertEquals(Long.MAX_VALUE, left(note))
         assertEquals(listOf(50L, 0L), listOf(left(note.copy(expiresAtMs = 150)), left(note.copy(expiresAtMs = 90))))
         assertEquals(listOf(0L, 0L), listOf(left(note.copy(hiddenLocally = true)), left()))
-    }
-
-    @Test
-    fun aReadableFirstHelloIsStillToldWhenItIsInAnOlderPage() {
-        fun notice(chat: BetaConversation) = HaydnFixtureMapper.toFixture(state.copy(conversations = listOf(chat))).hasPreEnrollmentPlaintextIntro
-        assertFalse(notice(dm))
-        assertTrue(notice(dm.copy(firstHelloWasReadable = true, hasOlderMessages = true)))
     }
 
     @Test
@@ -220,7 +214,7 @@ class GroupAndCallTest {
         assertTrue(video.available(state, idle, true))
         assertFalse(video.available(state, idle, false))
         assertFalse(audio.available(selected, idle, true))
-        assertFalse(audio.available(state.copy(realCoppiceEncryptionActive = false), idle, true))
+        assertFalse(audio.available(state.copy(conversations = listOf(dm.copy(isLocalCoppiceBacked = false))), idle, true))
         assertTrue(CallAction.Start(group.id, false).available(selected, idle, true))
         assertFalse(CallAction.Start(group.id, true).available(selected, idle, true))
     }

@@ -380,9 +380,10 @@ internal suspend fun AndroidHaydnBetaController.releasePiece(server: String, nam
     val client = when {
         own.any { it.trim().trimEnd('/') == server } -> relayClient()
         asksSpareDirectly && server in spareServers -> relayClientFor(listOf(server))
-        else -> relayClientFor(listOf(server), through = own, gateway = bundle.appState.ohttpGatewayUrl.ifBlank { onlyServer(own) })
+        onlyServer(own).let { it.isNotEmpty() && !mayUseTogether(it, server) } -> null
+        else -> relayClientFor(listOf(server), through = own, gateway = onlyServer(own))
     }
-    return client.fetchReleasePiece(server, name, from)
+    return client?.fetchReleasePiece(server, name, from)
 }
 
 /** Whoever has only one server still doesn't show the IP address to others: that one passes the request on. */

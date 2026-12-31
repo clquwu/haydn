@@ -10,7 +10,6 @@ import chat.haydn.shared.HaydnErrorCopy
 import chat.haydn.shared.clockTimeOf
 import chat.haydn.shared.imageLabel
 import chat.haydn.shared.isGif
-import chat.haydn.shared.sentToSomeLabel
 import chat.haydn.shared.summary
 import chat.haydn.ui.haydn.dayOf
 import chat.haydn.ui.model.ChatMessage
@@ -28,7 +27,6 @@ internal fun BetaMessage.replyTargetText(): String = summary() ?: "Message"
 
 /**
  * Pure mapper from live KMP [HaydnAppState] to the locked Material 3 Expressive [HaydnFixture].
- * Preserves the strict honesty flag: `privacyClaims` is true ONLY when backed by real Coppice keys.
  */
 /** Messages up to [olderUpToMs] can be missing right above it. Null if that is only above all of them. */
 internal fun <T> List<T>.firstAfterGap(olderUpToMs: Long?, timeOf: (T) -> Long): T? =
@@ -45,14 +43,16 @@ internal fun BetaMessage.toAttachment(): FileAttachment? = fileName?.let { name 
         name = name,
         sizeLabel = fileSizeLabel ?: "Size unknown",
         transport = FileTransport.Relay,
-        isGif = isGif(),
-        isPhoto = !isGif() && isInlinePhotoType(fileMimeType),
+        // One that came in pieces from a Space is too large for the list. It is saved like any other file.
+        isGif = isGif() && largeFileIdHex == null,
+        isPhoto = !isGif() && isInlinePhotoType(fileMimeType) && largeFileIdHex == null,
+        videoSeconds = video?.seconds,
     )
 }
 
 object HaydnFixtureMapper {
     /** The open chat, ready to show. */
-    class Thread(val messages: List<ChatMessage>, val messageAfterGap: String?, val hasPreEnrollmentPlaintextIntro: Boolean)
+    class Thread(val messages: List<ChatMessage>, val messageAfterGap: String?)
 
     /** With a long chat this takes a while, so the screen keeps it until the messages change. */
     fun thread(chat: BetaConversation?): Thread {
@@ -60,8 +60,6 @@ object HaydnFixtureMapper {
         return Thread(
             messages = mapMessagesWithRuns(visible, hidden.map { it.eventIdHex }.toSet(), chat),
             messageAfterGap = visible.firstAfterGap(chat?.olderUpToMs) { it.createdAtMs }?.eventIdHex,
-            // Chats from before the app kept it only have the message.
-            hasPreEnrollmentPlaintextIntro = chat?.firstHelloWasReadable == true || visible.any { it.isPreEnrollmentPlaintextIntro },
         )
     }
 
@@ -99,17 +97,17 @@ object HaydnFixtureMapper {
             meInitials = meInitials,
             meAccount = state.meAccountIdHex,
             activeAccount = active?.takeUnless { it.isGroup }?.peerAccountIdHex,
-            syncStatus = if (state.relayConnected) null else "Offline",
+            syncStatus = when {
+                state.replacedAtMs > 0L -> "Your account was set up on another phone, and this one can only be read now. If that wasn’t you, somebody has your 24 words. Tell your contacts, and make a new account."
+                state.relayConnected -> null
+                state.waitsForServers -> "Some servers don’t answer. What you write goes out by itself once they do."
+                else -> "Offline"
+            },
             contactRequestsCount = state.pendingRequests.size + state.pendingHandleRequests.size,
             wordsSaved = state.wordsSaved,
             conversations = chats,
             activeConversationTitle = active?.title ?: "No chats yet",
             activeConversationTrust = active?.toTrustState() ?: TrustState.Unverified,
-            activeConversationDevicesLabel = if (state.realCoppiceEncryptionActive && active?.isLocalCoppiceBacked == true) {
-                "Private chat · Active"
-            } else {
-                "Setting up chat"
-            },
             threadMessages = thread.messages,
             messageAfterGap = thread.messageAfterGap,
             parkedNote = "Waiting for the other person to come online.",
@@ -125,12 +123,13 @@ object HaydnFixtureMapper {
                 )
             }.ifEmpty { listOf(currentDevice) },
             groupMemberNames = active?.takeIf { it.isGroup }?.memberNames,
-            privacyClaims = state.realCoppiceEncryptionActive && active?.isLocalCoppiceBacked == true,
             isReadOnlyArchive = active?.isReadOnlyArchive == true,
+            isCutOff = active != null && active.id in state.chatsCutOff,
             archiveNote = active?.archiveDividerNote?.takeIf { it == HaydnErrorCopy.CONTACT_DELETED || it == HaydnErrorCopy.GROUP_OWNER_LOST },
             isEnrolling = active?.isLocalCoppiceBacked == false,
+            isReplaced = state.replacedAtMs > 0L,
+            isUnanswered = active != null && active.waitsSinceMs > 0 && System.currentTimeMillis() - active.waitsSinceMs > 7 * 24 * 3_600_000L,
             isNotes = active?.isNotes == true,
-            hasPreEnrollmentPlaintextIntro = thread.hasPreEnrollmentPlaintextIntro,
         )
     }
 
@@ -178,7 +177,7 @@ object HaydnFixtureMapper {
 
     private fun BetaConversation.toTrustState(): TrustState = when (trustStatus) {
         BetaTrustStatus.VERIFIED -> TrustState.Verified(verifiedDateLabel)
-        BetaTrustStatus.UNVERIFIED -> TrustState.Unverified
+        BetaTrustStatus.UNVERIFIED -> if (isNewPhoneSinceCheck) TrustState.NewPhone else TrustState.Unverified
         BetaTrustStatus.KEY_CHANGED -> TrustState.KeyChanged(
             "$title’s device changed. Sending is paused until you start a new chat.",
         )
@@ -190,10 +189,9 @@ object HaydnFixtureMapper {
     internal fun BetaMessage.toDeliveryState(chat: BetaConversation? = null): DeliveryState? = when (delivery) {
         null -> null
         in sent if chat != null && createdAtMs <= chat.readByPeerUpToMs -> DeliveryState.Read(clockTimeOf(chat.readByPeerAtMs))
-        BetaDeliveryStatus.QUEUED_OFFLINE -> DeliveryState.WaitingForConnection
+        BetaDeliveryStatus.QUEUED_OFFLINE -> if (chat != null && chat.waitsSinceMs > 0) DeliveryState.WaitingForPhone else DeliveryState.WaitingForConnection
         BetaDeliveryStatus.SENDING -> DeliveryState.Sending
         BetaDeliveryStatus.SENT_TO_RELAY -> DeliveryState.Sent
-        BetaDeliveryStatus.SENT_TO_SOME -> DeliveryState.SentToSome(sentToSomeLabel())
         BetaDeliveryStatus.DELIVERED_TO_DEVICE -> DeliveryState.Delivered
         BetaDeliveryStatus.QUARANTINED_REVOKED -> DeliveryState.Failed
         BetaDeliveryStatus.FAILED -> DeliveryState.Failed
@@ -211,21 +209,14 @@ object HaydnFixtureMapper {
             val isFirst = prev == null || prev.isNotice || !prev.isBySameAs(msg) || days[idx - 1] != days[idx]
             val isLast = next == null || next.isNotice || !next.isBySameAs(msg) || days[idx + 1] != days[idx]
 
-            val renderedText = if (msg.isDeleted || msg.viewOnce) msg.summary() else buildString {
-                if (msg.voiceDurationMs == null && !msg.text.isNullOrBlank()) {
-                    // Keep the pre-enrollment disclosure alongside the original hello.
-                    if (msg.isPreEnrollmentPlaintextIntro) {
-                        append("[The username service could read this first hello]\n")
-                    }
-                    append(msg.text)
-                }
-            }.ifBlank { null }
+            val renderedText = if (msg.isDeleted || msg.viewOnce) msg.summary() else msg.text?.takeIf { msg.voiceDurationMs == null && it.isNotBlank() }
 
             val file = msg.toAttachment()
 
             ChatMessage(
                 id = msg.eventIdHex,
                 isNotice = msg.isNotice,
+                opensMembers = msg.opensMembers,
                 sentAtMs = msg.createdAtMs,
                 senderName = if (msg.fromMe) null else msg.senderName,
                 fromMe = msg.fromMe,

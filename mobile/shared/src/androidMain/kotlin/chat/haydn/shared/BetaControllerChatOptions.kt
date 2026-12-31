@@ -1,9 +1,7 @@
 package chat.haydn.shared
 
 /**
- * Muting, pinning, marking as unread and blocking. All of it stays on this phone, with one exception: a locked phone can't
- * tell which group a message is for. So the phones of the other members are told, inside the encrypted chat with each of
- * them, for which groups they shouldn't wake this one.
+ * Muting, pinning, marking as unread and blocking. All of it stays on this phone.
  */
 internal fun PersistedBetaBundle.withChat(id: String, change: (BetaConversation) -> BetaConversation) = copy(
     appState = appState.copy(conversations = appState.conversations.map { if (it.id == id) change(it) else it }),
@@ -13,44 +11,18 @@ internal fun PersistedBetaBundle.withChat(id: String, change: (BetaConversation)
 internal fun PersistedBetaBundle.withMuted(id: String, muted: Boolean): PersistedBetaBundle {
     val chat = appState.conversations.firstOrNull { it.id == id } ?: return this
     if (chat.muted == muted) return this
-    val members = smallGroups[id]?.memberAccountIds.orEmpty() - appState.meAccountIdHex
-    val told = appState.conversations.filter { !it.isGroup && it.peerAccountIdHex in members && it.id in conversationMeta }.map { it.id }
     return withChat(id) { it.copy(muted = muted) }.copy(
-        chatsToTellMuted = chatsToTellMuted + told,
         unnotifiedIncomingKeys = if (muted) unnotifiedIncomingKeys.filterNot { it.startsWith("msg|$id|") } else unnotifiedIncomingKeys,
     )
 }
-
-/** The groups shared with [account] that shouldn't wake this phone. */
-internal fun PersistedBetaBundle.mutedGroupsWith(account: String): List<String> = appState.conversations
-    .filter { it.isGroup && it.muted && account in smallGroups[it.id]?.memberAccountIds.orEmpty() }
-    .map { it.id }.sorted().take(EventKind.MutedGroups.MOST)
 
 /** Whether a message in [conversationId] should alert. */
 internal fun PersistedBetaBundle.alerts(conversationId: String): Boolean =
     appState.conversations.firstOrNull { it.id == conversationId }?.muted != true
 
-/**
- * Wake channels that only stand for muted chats. In a chat between two people nobody has to be told: this phone knows by
- * itself. But messages of a group come the same way, so one that isn't muted keeps the channel awake.
- */
-internal fun PersistedBetaBundle.quietWakeChannels(): Set<String> {
-    val loudMembers = appState.conversations.filter { it.isGroup && !it.muted && !it.isReadOnlyArchive }
-        .flatMapTo(HashSet()) { smallGroups[it.id]?.memberAccountIds.orEmpty() }
-    return appState.conversations
-        .filter { !it.isGroup && (it.muted || it.groupOnly) && it.peerAccountIdHex !in loudMembers }
-        .mapTo(HashSet()) { wakeChannel(it.id, appState.meAccountIdHex) }
-}
-
-internal suspend fun AndroidHaydnBetaController.sendMutedGroups(meta: ConversationCryptoMeta) {
-    ensureConversationAuthorizedForSend(meta.groupIdHex)
-    val event = HaydnEvent(
-        eventIdHex = PlatformCrypto.randomBytes(16).toHexLower(),
-        createdAtMs = PlatformCrypto.nowEpochMillis(),
-        kind = EventKind.MutedGroups(bundle.mutedGroupsWith(meta.peerAccountIdHex)),
-    )
-    // After a crash in between it goes out twice, which changes nothing.
-    enqueueAndTransmitControlEvent(meta, event, alongside = { it.copy(chatsToTellMuted = it.chatsToTellMuted - meta.groupIdHex) })
+/** Wake channels of muted chats. Each chat and each group has its own, so nobody else has to be told. */
+internal fun PersistedBetaBundle.quietWakeChannels(): Set<String> = appState.conversations.filter { it.muted }.mapNotNullTo(HashSet()) { chat ->
+    if (chat.isGroup) smallGroups[chat.id]?.shared?.wakeChannel() else ownWakeChannel(chat.id)
 }
 
 /** Archives the chat, so nothing of theirs is fetched any more, and turns away what they send as a request. */
@@ -64,7 +36,6 @@ internal fun PersistedBetaBundle.withBlocked(id: String): PersistedBetaBundle {
     val gone = requests.map { "inv|$it" } + handles.map { "hreq|${it.originOperatorUrl}|${it.id}" } + open.map { "msg|${it.id}|" }
     return archived.copy(
         blockedAccounts = archived.blockedAccounts + account,
-        unblocksToTell = archived.unblocksToTell - account,
         unnotifiedIncomingKeys = archived.unnotifiedIncomingKeys.filterNot { key -> gone.any { key == it || it.endsWith('|') && key.startsWith(it) } },
         appState = archived.appState.copy(
             conversations = archived.appState.conversations.map {
@@ -82,13 +53,28 @@ internal fun PersistedBetaBundle.withUnblocked(id: String): PersistedBetaBundle 
     return withUnblockedAccount(appState.conversations.firstOrNull { it.id == id }?.peerAccountIdHex.orEmpty())
 }
 
-/** Each server keeps blocks of its own, so all of them are told. */
-internal fun PersistedBetaBundle.withUnblockedAccount(account: String): PersistedBetaBundle {
+private const val MOST_ASKERS = 8
+private const val MOST_DECLINED = 200
+
+/** [request] was declined. Whoever asks again sends the same one, and the server goes on declining it until it hears otherwise. */
+internal fun PersistedBetaBundle.withDeclined(request: PendingHandleRequest): PersistedBetaBundle {
+    val askers = declinedAskers[request.senderAccount].orEmpty()
+    if (request.askedBy in askers) return this
+    val next = (declinedAskers - request.senderAccount) + (request.senderAccount to (askers + request.askedBy).takeLast(MOST_ASKERS))
+    // The oldest go first, but nobody who is blocked.
+    val gone = next.keys.filter { it !in blockedAccounts && it != request.senderAccount }.take((next.size - MOST_DECLINED).coerceAtLeast(0))
+    return copy(declinedAskers = next - gone.toSet())
+}
+
+/** Each server goes on declining the requests that were declined there, so all of them are told. Of the block itself they never heard. */
+internal fun PersistedBetaBundle.withUnblockedAccount(account: String, nowMs: Long = PlatformCrypto.nowEpochMillis()): PersistedBetaBundle {
     if (account !in blockedAccounts) return this
     return copy(
+        declinedAskers = declinedAskers - account,
         blockedAccounts = blockedAccounts - account,
         blockedNames = blockedNames - account,
-        unblocksToTell = unblocksToTell + (account to appState.relayUrls.toSet()),
+        unblocksToTell = unblocksToTell + declinedAskers[account].orEmpty().associateWith { appState.relayUrls.toSet() },
+        askedOwnAccountAtMs = nowMs,
         appState = appState.copy(conversations = appState.conversations.map { if (it.peerAccountIdHex == account && !it.isGroup) it.copy(blocked = false) else it }),
     )
 }

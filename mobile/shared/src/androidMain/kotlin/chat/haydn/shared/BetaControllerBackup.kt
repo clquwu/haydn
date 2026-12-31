@@ -1,5 +1,6 @@
 package chat.haydn.shared
 
+import android.os.SystemClock
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.async
@@ -43,26 +44,6 @@ internal suspend fun AndroidHaydnBetaController.exportEncryptedKeyBackupInternal
     }
 }
 
-internal suspend fun AndroidHaydnBetaController.exportEncryptedKeyBackupWithPasskeyInternal(
-    prfDeriver: HaydnKeyBackup.PasskeyPrfKeyDeriver,
-    explicitWords: List<String>?,
-): Result<String> = serializedTx {
-    runCatching {
-        val app = bundle.appState
-        require(app.isOnboarded && app.storageInitState == StorageInitState.READY) {
-            "Create or restore your account before exporting a backup."
-        }
-        val words = resolveWordsForExport(app.meAccountIdHex, explicitWords)
-        HaydnKeyBackup.exportWithPasskeyPrf(
-            words = words,
-            prfDeriver = prfDeriver,
-            displayName = app.meName,
-            createdAtMs = PlatformCrypto.nowEpochMillis(),
-            servers = app.relayUrls,
-        )
-    }
-}
-
 internal suspend fun AndroidHaydnBetaController.importEncryptedKeyBackupInternal(
     rawBackupJson: String,
     passphrase: CharArray,
@@ -82,13 +63,6 @@ internal suspend fun AndroidHaydnBetaController.importEncryptedKeyBackupInternal
         passphrase.fill('\u0000')
     }
 
-internal suspend fun AndroidHaydnBetaController.importEncryptedKeyBackupWithPasskeyInternal(
-    rawBackupJson: String,
-    prfDeriver: HaydnKeyBackup.PasskeyPrfKeyDeriver,
-): Result<HaydnKeyBackup.DecryptedKeyBackup> = runCatching {
-    HaydnKeyBackup.importWithPasskeyPrf(rawBackupJson, prfDeriver)
-}
-
 /** The words as they are used, or an error if they aren't those of [accountIdHex]. */
 internal suspend fun AndroidHaydnBetaController.checkRecoveryWords(accountIdHex: String, words: List<String>): List<String> {
     val cleaned = words.map { it.trim().lowercase() }
@@ -107,7 +81,7 @@ private suspend fun AndroidHaydnBetaController.resolveWordsForExport(
 ): List<String> {
     val sealedWords = stateStore.readPendingRecoveryWords(meAccountIdHex)
     val chosen = when {
-        explicitWords != null && explicitWords.isNotEmpty() -> checkRecoveryWords(meAccountIdHex, explicitWords)
+        explicitWords != null && explicitWords.isNotEmpty() -> checkRecoveryWords(meAccountIdHex, explicitWords).also { checkAccountLockLocked(it) }
         sealedWords != null -> sealedWords
         else -> error("Your 24 recovery words were already cleared from this phone. Enter them once to export an encrypted backup file.")
     }
@@ -118,17 +92,18 @@ private suspend fun AndroidHaydnBetaController.resolveWordsForExport(
 // Layer 2: Zero-Knowledge Encrypted Recovery Directory (fixed-size pages)
 // =============================================================================
 
-private class ControllerDirectoryPhone(private val app: AndroidHaydnBetaController) : DirectoryPhone {
+private class ControllerDirectoryPhone(private val app: AndroidHaydnBetaController, override val isSave: Boolean = false) : DirectoryPhone {
     private val servers = mutableMapOf<String, SlotServer>()
     override val bundle get() = app.bundle
     override fun commitBundle(next: PersistedBetaBundle) = app.commitBundle(next)
     override fun slots(address: String) = servers.getOrPut(address) { RelaySlotServer(app, address) }
     override fun adopt(stored: StoredDirectory) = app.restoreDirectory(stored, late = true)
+    override val waits get() = app.laterMs() > 0
 }
 
-private class RelaySlotServer(private val app: AndroidHaydnBetaController, address: String) : SlotServer {
+private class RelaySlotServer(private val app: AndroidHaydnBetaController, private val server: String) : SlotServer {
     // Only this server is asked, but the request still goes through another one of the user's.
-    private val relay = app.relayClientFor(listOf(address), through = app.bundle.appState.relayUrls)
+    private val relay = app.relayClientFor(listOf(server), through = app.bundle.appState.relayUrls)
 
     override suspend fun get(slotId: String): Pair<Long, ByteArray>? {
         var answered = true
@@ -137,7 +112,9 @@ private class RelaySlotServer(private val app: AndroidHaydnBetaController, addre
     }
 
     override suspend fun put(slotId: String, revision: Long, sealed: ByteArray) {
-        relay.putBackupSlot(slotId, revision, sealed, app.proofSigner("PUT", "/v1/backup/slots/$slotId", sealed))
+        app.aheadMemory.noted(server, slotId, revision, sealed) {
+            relay.putBackupSlot(slotId, revision, sealed, app.proofSigner("PUT", "/v1/backup/slots/$slotId", sealed))
+        }
     }
 
     override suspend fun delete(slotId: String) {
@@ -145,7 +122,19 @@ private class RelaySlotServer(private val app: AndroidHaydnBetaController, addre
     }
 }
 
-internal suspend fun AndroidHaydnBetaController.syncRecoveryDirectoryLocked(force: Boolean): Boolean {
+/** The contact list as it is now, for a time when the phone can be locked. */
+internal suspend fun AndroidHaydnBetaController.prepareDirectory(): AheadDirectory? {
+    val (dirKey, archiveKey) = stateStore.readBackupSubkeys(bundle.appState.meAccountIdHex) ?: return null
+    archiveKey.fill(0)
+    return try {
+        AheadDirectory(ControllerDirectoryPhone(this, isSave = true), aheadMemory).also { DirectorySync(it, dirKey, backupMemory).prepare() }
+    } finally {
+        dirKey.fill(0)
+    }
+}
+
+/** Without [force] and [isSave], only what a restore needs first, see [urgentPart]. */
+internal suspend fun AndroidHaydnBetaController.syncRecoveryDirectoryLocked(force: Boolean, isSave: Boolean = false): Boolean {
     val app = bundle.appState
     if (!app.isOnboarded || app.storageInitState != StorageInitState.READY || !app.relayConnected) {
         return false
@@ -153,7 +142,7 @@ internal suspend fun AndroidHaydnBetaController.syncRecoveryDirectoryLocked(forc
     val (dirKey, archiveKey) = stateStore.readBackupSubkeys(app.meAccountIdHex) ?: return false
     archiveKey.fill(0)
     return try {
-        DirectorySync(ControllerDirectoryPhone(this), dirKey, backupMemory).run(force)
+        DirectorySync(ControllerDirectoryPhone(this, isSave), dirKey, backupMemory).run(force).also { if (bundle.directoryUnchecked.isEmpty()) keyForLateLists.forget() }
     } finally {
         dirKey.fill(0)
     }
@@ -178,12 +167,21 @@ internal suspend fun AndroidHaydnBetaController.restoreDirectoryAndArchiveFromRe
  */
 private fun AndroidHaydnBetaController.restoreDirectory(stored: StoredDirectory, late: Boolean) {
     val directory = stored.payload ?: return
-    commitBundle(bundle.withDirectory(directory, late, PlatformCrypto.nowEpochMillis()))
+    val now = PlatformCrypto.nowEpochMillis()
+    val before = bundle.pendingSpaceRestores.toSet()
+    val lockKey = keyForLateLists.get(SystemClock.elapsedRealtime())
+    val next = bundle.withDirectory(directory, late, now).let { if (lockKey == null) it else it.openingAccounts(lockKey) }
+    lockKey?.fill(0)
+    commitBundle(next.withTurns((next.pendingSpaceRestores - before).map { openAgain(it.spaceId) } + next.openWithoutUse().map(::newKeys) + next.chatsToOpen().map(::goOn), now, ::laterMs))
     eraseKeysOfOldChats(directory.contacts.map { it.conversationId })
 }
 
 /** [late] for a list that was only found after the restore, when this phone is already in use. */
-internal fun PersistedBetaBundle.withDirectory(directory: RecoveryDirectoryPayload, late: Boolean, nowMs: Long): PersistedBetaBundle {
+internal fun PersistedBetaBundle.withDirectory(found: RecoveryDirectoryPayload, late: Boolean, nowMs: Long): PersistedBetaBundle {
+    // Its server can have missed that a chat was deleted, here or on the phone before.
+    val deleted = (hiddenFromBackup + hiddenInBackup.keys).wholeChats()
+    val directory = found.copy(contacts = found.contacts.filterNot { isDeleted(it.conversationId) || found.updatedAtMs <= (deleted[backupChat(it.conversationId)] ?: -1L) }
+        .map { it.copy(conversationId = chatNamed(it.conversationId)) })
     val backupOn = directory.messageBackupEnabled
     // Servers that were away answer in any order, so the newest list decides, unless the user already did.
     val decides = !late || (directory.updatedAtMs > backupSettingAtMs && (appState.messageBackupEnabled || backupSettingAtMs > 0L))
@@ -192,20 +190,23 @@ internal fun PersistedBetaBundle.withDirectory(directory: RecoveryDirectoryPaylo
     val newNames = late && restoredNamesAtMs in 1 until directory.updatedAtMs
     return before.copy(
         restoredNamesAtMs = maxOf(restoredNamesAtMs, directory.updatedAtMs),
+        // A chat that this phone is in knows better.
+        restoredChats = restoredChats + directory.contacts.filter { it.conversationId !in conversationMeta && it.conversationId !in smallGroups }
+            .associate { it.conversationId to RestoredChat(it.maker, it.makerPhone, it.letterbox, it.goesOn, sinceMs = if (it.goesOn == null || oldPhoneStays) 0L else nowMs) }.filterValues { it != RestoredChat() },
         backupSettingAtMs = if (decides) directory.updatedAtMs else backupSettingAtMs,
         // Another server's list may have named others that couldn't be reached yet. Their hub knows if they are gone.
-        pendingSpaceRestores = (directory.spaces + pendingSpaceRestores).distinctBy { it.spaceId }
+        pendingSpaceRestores = (directory.spaces.filter { !it.left && it.hubs.isNotEmpty() }.map { RecoverySpaceEntry(it.spaceId, it.hubs.first(), it.quiet) } + pendingSpaceRestores)
+            .distinctBy { it.spaceId }
             .filter { entry -> entry.spaceId !in removedSpaces && appState.spaces.none { it.id == entry.spaceId } },
-        knownSpaceHubs = (directory.knownSpaceHubs + knownSpaceHubs).distinct(),
-        // Once the restore is over, only another phone in use can have written a list that is new here.
-        oldChatsToClose = if (late && directoryUnchecked.isEmpty()) oldChatsToClose else withOldChats(directory.contacts),
-        oldOwnChats = oldOwnChats + oldOwnChatsIn(directory.contacts),
+        // One that is in use here already has keys.
+        spaceAccounts = directory.spaces.filter { it.spaceId !in removedSpaces }.associate { it.spaceId to SpaceAccount(it.locked, it.hubs, accountIdHex = it.account) } + spaceAccounts,
         // A key this install made is already published with the username.
         sealedIntroPrivHex = if (late && sealedIntroPrivHex.isNotEmpty()) sealedIntroPrivHex else directory.usernameKeyPrivHex.ifEmpty { sealedIntroPrivHex },
         sealedIntroPubHex = if (late && sealedIntroPubHex.isNotEmpty()) sealedIntroPubHex else directory.usernameKeyPubHex.ifEmpty { sealedIntroPubHex },
         appState = before.appState.copy(
             conversations = appState.conversations.withRestoredContacts(directory.contacts, newNames),
             messageBackupEnabled = if (decides) backupOn else appState.messageBackupEnabled,
+            spacesInBackup = appState.spacesInBackup + directory.spaces.map { it.spaceId },
             lastSyncLabel = if (directory.contacts.isEmpty()) appState.lastSyncLabel else "Restored ${directory.contacts.size} contacts",
         ),
     )
@@ -308,6 +309,10 @@ private suspend fun AndroidHaydnBetaController.restoreMessages(subkeys: Recovery
         }
     }
     val visible = messages.without(lists.hidden)
+    // The contact list can be from before a chat was deleted.
+    val deleted = lists.hidden.wholeChats()
+    val alive = visible.mapTo(HashSet()) { it.conversationId }
+    val chats = bundle.appState.conversations.filterNot { it.isReadOnlyArchive && it.id !in alive && bundle.restoredNamesAtMs <= (deleted[backupChat(bundle.nameOf(it.id))] ?: -1L) }
     val count = visible.distinctBy { it.backupId }.size
     val restored = bundle.appState.conversations.count { it.isReadOnlyArchive }
     commitBundle(
@@ -318,8 +323,8 @@ private suspend fun AndroidHaydnBetaController.restoreMessages(subkeys: Recovery
             backupCopies = bundle.backupCopies + copies,
             backupSettingAtMs = maxOf(bundle.backupSettingAtMs, manifest?.updatedAtMs ?: 0L),
             appState = bundle.appState.copy(
-                conversations = visible.groupBy { it.conversationId }.entries.fold(bundle.appState.conversations) { chats, (chat, list) ->
-                    chats.withArchived(list.map { it.toMessage(formatTime(it.createdAtMs)) }, chat)
+                conversations = visible.groupBy { it.conversationId }.entries.fold(chats) { all, (chat, list) ->
+                    all.withArchived(list.map { it.toMessage(formatTime(it.createdAtMs)) }, chat)
                 },
                 messageBackupEnabled = manifest != null || bundle.appState.messageBackupEnabled,
                 restoringMessages = missing.isNotEmpty(),

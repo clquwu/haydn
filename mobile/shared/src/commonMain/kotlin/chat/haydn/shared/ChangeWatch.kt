@@ -10,6 +10,8 @@ internal data class ChangeQuestion(
     val since: String? = null,
     val marks: List<Long> = emptyList(),
     @SerialName("wait_seconds") val waitSeconds: Int? = null,
+    /** Asks about the device list of this account instead, and about nothing else. */
+    val list: String? = null,
 )
 
 /** One mark for each name, in the order they were asked for. [waits] is as in [WakeReport]. */

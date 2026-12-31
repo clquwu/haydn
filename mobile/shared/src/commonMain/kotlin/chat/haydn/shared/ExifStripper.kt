@@ -87,8 +87,6 @@ object ExifStripper {
         }
     }
 
-    fun stripIfJpeg(bytes: ByteArray): ByteArray = stripImageMetadata(bytes)
-
     fun stripImageMetadata(
         bytes: ByteArray,
         declaredMimeType: String? = null,

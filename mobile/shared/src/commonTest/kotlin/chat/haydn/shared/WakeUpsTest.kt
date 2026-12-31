@@ -10,19 +10,15 @@ class WakeUpsTest {
     private val call = "cd".repeat(16)
     private val end = EventKind.CallEnd(callIdHex = call, reason = "x")
     private val offer = EventKind.CallOffer(callIdHex = call, video = false, relayOnly = true, sdp = "v=0")
-    private fun inGroup(kind: EventKind) =
-        event(EventKind.GroupSync(groupId = "ef".repeat(32), action = "message", payloadJson = event(kind).encode().toHexLower()))
 
     @Test
     fun onlyMessagesAndCallsWakeAPhone() {
         assertEquals(WakeKind.MESSAGE, WakeUps.kindOf(event(EventKind.Text("hi")), nowMs = 5, onCall = call))
         assertEquals(WakeKind.CALL, WakeUps.kindOf(event(offer), nowMs = 5, onCall = call))
-        assertEquals(WakeKind.CALL, WakeUps.kindOf(inGroup(offer), nowMs = 5, onCall = call))
+        assertEquals(WakeKind.CALL, WakeUps.kindOf(event(EventKind.GroupRing(call, relayOnly = true)), nowMs = 5, onCall = null))
         assertEquals(WakeKind.CALL_END, WakeUps.kindOf(event(end), nowMs = 5, onCall = call))
         assertEquals(null, WakeUps.kindOf(event(EventKind.DisappearingTimer(60)), nowMs = 5, onCall = call))
-        assertEquals(null, WakeUps.kindOf(event(EventKind.GroupSync(groupId = "ef".repeat(32), action = "leave")), nowMs = 5, onCall = call))
-        // Never followed deeper than one level.
-        assertEquals(null, WakeUps.kindOf(inGroup(inGroup(offer).kind), nowMs = 5, onCall = call))
+        assertEquals(null, WakeUps.kindOf(event(EventKind.GroupJoin(call)), nowMs = 5, onCall = call), "it rang already")
     }
 
     @Test
@@ -35,14 +31,14 @@ class WakeUpsTest {
     @Test
     fun aCallThatWasSentLateIsAMissedCall() {
         assertEquals(WakeKind.CALL, WakeUps.kindOf(event(offer), nowMs = 60_001, onCall = call))
-        for (late in listOf(event(offer), inGroup(offer))) assertEquals(WakeKind.MESSAGE, WakeUps.kindOf(late, nowMs = 61_001, onCall = call))
+        for (late in listOf(event(offer), event(EventKind.GroupRing(call, relayOnly = true)))) assertEquals(WakeKind.MESSAGE, WakeUps.kindOf(late, nowMs = 61_001, onCall = call))
         assertEquals(WakeKind.MESSAGE, WakeUps.kindOf(event(offer), nowMs = 5, onCall = null), "hung up before it was sent")
     }
 
     @Test
     fun theEndOfAnEarlierCallIsNotAnnouncedDuringTheNext() {
         assertEquals(WakeKind.CALL_END, WakeUps.kindOf(event(end), nowMs = 5, onCall = null))
-        for (late in listOf(event(end), inGroup(end))) assertEquals(null, WakeUps.kindOf(late, nowMs = 5, onCall = "ef".repeat(16)))
+        assertEquals(null, WakeUps.kindOf(event(end), nowMs = 5, onCall = "ef".repeat(16)))
         assertEquals(null, WakeUps.kindOf(event(end), nowMs = 61_001, onCall = null))
     }
 

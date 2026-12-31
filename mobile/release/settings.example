@@ -20,9 +20,18 @@ SERVERS=https://haydnchat.org
 SERVER_LIST=$HOME/haydn-keys/servers.json
 LIST_KEYS="$HOME/haydn-keys/anna.pub $HOME/haydn-keys/ben.pub $HOME/haydn-keys/cleo.pub"
 
+# At least one server on the list has to belong to somebody else and pass requests on. Otherwise whoever runs our servers would
+# see both the IP address and the chat, and the script stops. This lets such a list through all the same.
+# ONLY_OURS_PASS_ON=1
+
 # The invite link of Haydn's own Space. New accounts join it, unless they turn that off. Somebody who replaces the invite in
 # the Space has to put the new link here, and older apps don't join any more. Leave it out for an app without that.
 # HAYDN_SPACE="haydn://space/ID?code=CODE&hub=https%3A%2F%2Fspaces.haydn.chat"
+
+# The server that keeps crash reports, with CRASH_REPORTS=1 in its .env, and others that pass them on, so that it never
+# sees who sent one. After a crash the app asks whether it may send a report. Leave both out for an app that never asks.
+# CRASH_REPORTS=https://relay.haydn.chat
+# CRASH_THROUGH=https://relay2.haydn.chat
 
 # SERVER:FOLDER for ssh, with the spare one. Leave it out to copy the files yourself.
 # PUBLISH_TO="fi:haydn/releases at:haydn/releases es:haydn/releases spare:haydn/releases"

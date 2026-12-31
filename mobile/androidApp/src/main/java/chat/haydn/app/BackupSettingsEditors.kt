@@ -95,12 +95,11 @@ internal fun rememberKeyBackupDocument(): KeyBackupDocument {
 
 @Composable
 internal fun KeyBackupRow(state: HaydnAppState, controller: HaydnBetaController) {
-    val privacyClaims = state.realCoppiceEncryptionActive
     val document = rememberKeyBackupDocument()
     val export = rememberEditorAction()
     val subtitle = "Export a password-protected .haydn-backup file"
     ExpandableRow(
-        if (privacyClaims) "Encrypted key backup" else "Key backup",
+        "Encrypted key backup",
         Icons.Rounded.FileUpload,
         if (LocalDensity.current.fontScale >= 1.5f) subtitle.replace(" .", "\n.") else subtitle,
     ) {
@@ -118,7 +117,7 @@ internal fun KeyBackupEditor(
     export: EditorAction,
 ) {
     val activity = LocalActivity.current as MainActivity
-    if (state.realCoppiceEncryptionActive) SheetHint("Encrypted on this phone with Argon2id. Your password is never sent anywhere.")
+    SheetHint("Encrypted on this phone with Argon2id. Your password is never sent anywhere.")
     KeyBackupForm(
         state.wordsSaved,
         enabled = !export.busy && !document.save.busy,
@@ -204,10 +203,7 @@ private fun ContactSync(state: HaydnAppState, controller: HaydnBetaController) {
     val chatsLeftOut = state.chatsNotInBackup
     val spacesLeftOut = state.spacesNotInBackup
     val sync = rememberEditorAction()
-    SheetHint(
-        if (state.realCoppiceEncryptionActive) "Your encrypted contact list syncs automatically with a key made from your 24 words."
-        else "Your contact list syncs automatically when connected.",
-    )
+    SheetHint("Your encrypted contact list syncs automatically with a key made from your 24 words.")
     OutlinedButton(
         onClick = {
             sync.run("Syncing contacts…", "Couldn’t sync contacts. Try again.") {
@@ -220,10 +216,28 @@ private fun ContactSync(state: HaydnAppState, controller: HaydnBetaController) {
     ) { Text("Sync contact list now") }
     if (!connected) SheetHint("Connect to your server to sync contacts.")
     else if (state.contactListNotSaved) SheetHint("Your newest contacts aren’t saved on a server yet. Haydn tries again later.")
+    else if (state.contactListSavedAtMs > 0L) {
+        val saved = DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT).format(Date(state.contactListSavedAtMs))
+        SheetHint("Last saved: $saved. Haydn saves it every 4 to 8 hours. Newer contacts would be missing if you lost this phone now.")
+    }
     if (chatsLeftOut > 0) {
         SheetHint(
             if (chatsLeftOut == 1) "Your contact list is full. 1 chat isn’t in it and would be missing after a restore."
             else "Your contact list is full. $chatsLeftOut chats aren’t in it and would be missing after a restore.",
+        )
+    }
+    val stopped = state.chatsThatStopAfterRestore
+    if (stopped > 0) {
+        SheetHint(
+            if (stopped == 1) "Your contact list is full. After a restore, 1 chat would need a new invite."
+            else "Your contact list is full. After a restore, $stopped chats would need a new invite.",
+        )
+    }
+    val withoutName = state.namesNotInBackup
+    if (withoutName > 0) {
+        SheetHint(
+            if (withoutName == 1) "Your contact list is full. After a restore, 1 chat would be there without its name."
+            else "Your contact list is full. After a restore, $withoutName chats would be there without their names.",
         )
     }
     if (spacesLeftOut > 0) {
@@ -255,7 +269,6 @@ internal fun backupResultText(result: MessageBackupResult): String {
 @Composable
 internal fun MessageBackupRow(state: HaydnAppState, controller: HaydnBetaController) {
     val activity = LocalActivity.current as MainActivity
-    val privacyClaims = state.realCoppiceEncryptionActive
     val enabled = state.messageBackupEnabled
     var confirmRemoval by remember { mutableStateOf(false) }
     var confirmStop by remember { mutableStateOf(false) }
@@ -266,11 +279,10 @@ internal fun MessageBackupRow(state: HaydnAppState, controller: HaydnBetaControl
             if (turnOn) "Turning on message backup…" else "Turning off message backup…",
             "Couldn’t change message backup. Try again.",
         ) {
-            authenticateForLoginOrLinking(
-                activity, state, AuthAction.BACKUP_ACCESS,
-                if (turnOn) "Turn on message backup" else "Turn off message backup",
-                if (turnOn) "Confirm your identity to back up your messages."
-                else "Confirm your identity to delete the message backup from the server.",
+            // Only turning it off deletes something.
+            if (!turnOn) authenticateForLoginOrLinking(
+                activity, state, AuthAction.BACKUP_ACCESS, "Turn off message backup",
+                "Confirm your identity to delete the message backup from the server.",
             ).getOrThrow()
             controller.setMessageBackupEnabled(turnOn).getOrThrow()
             null
@@ -279,10 +291,8 @@ internal fun MessageBackupRow(state: HaydnAppState, controller: HaydnBetaControl
 
     Column(Modifier.padding(bottom = 12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         SettingSwitchRow(
-            title = if (privacyClaims) "Encrypted message backup" else "Message backup",
-            subtitle = if (privacyClaims) {
-                "On by default. Encrypts text history on this phone in fixed-size chunks before saving on your server."
-            } else "On by default. Saves text history on your server.",
+            title = "Encrypted message backup",
+            subtitle = "On by default, every 4 to 8 hours. Encrypts text history on this phone in fixed-size chunks before saving on your server.",
             checked = enabled,
             enabled = !action.busy,
             modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 12.dp),
@@ -293,10 +303,6 @@ internal fun MessageBackupRow(state: HaydnAppState, controller: HaydnBetaControl
                 FilledTonalButton(
                     onClick = {
                         action.run("Backing up messages…", "Couldn’t back up messages. Try again.") {
-                            authenticateForLoginOrLinking(
-                                activity, state, AuthAction.BACKUP_ACCESS, "Back up messages",
-                                "Confirm your identity to back up your messages now.",
-                            ).getOrThrow()
                             val result = controller.backupMessageArchiveNow().getOrThrow()
                             if (!controller.state.value.relayConnected) "Connect to your server to check your backup."
                             else backupResultText(result)
@@ -306,6 +312,10 @@ internal fun MessageBackupRow(state: HaydnAppState, controller: HaydnBetaControl
                     modifier = SheetControl,
                 ) { Text("Back up messages now") }
                 if (!state.relayConnected) SheetHint("Connect to your server to back up messages.")
+                if (state.messagesSavedUpToMs > 0L) {
+                    val saved = DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT).format(Date(state.messagesSavedUpToMs))
+                    SheetHint("Last backup: $saved. If you lost this phone now, newer messages would be missing.")
+                } else SheetHint("No backup yet. The first one usually comes within 8 hours, or when you tap the button.")
                 if (state.restoringMessages) {
                     SheetHint("Some messages are still missing from your restore. Haydn keeps trying to get them.")
                     TextButton(onClick = { confirmStop = true }, enabled = !action.busy) { Text("Stop trying") }
@@ -357,9 +367,7 @@ internal fun MessageBackupRow(state: HaydnAppState, controller: HaydnBetaControl
             onDismissRequest = { confirmRemoval = false },
             title = { Text("Turn off message backup?") },
             text = {
-                val warning = if (privacyClaims) "Turning off deletes your encrypted message archive from the server."
-                    else "Turning off deletes your message archive from the server."
-                Text("$warning If a server can’t be reached now, Haydn deletes the copy there later. Messages on this phone stay here.")
+                Text("Turning off deletes your encrypted message archive from the server. If a server can’t be reached now, Haydn deletes the copy there later. Messages on this phone stay here.")
             },
             confirmButton = {
                 TextButton(onClick = {

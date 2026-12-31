@@ -16,5 +16,7 @@
 -keep class * extends androidx.room.RoomDatabase { <init>(); }
 -keep class * extends androidx.work.ListenableWorker { <init>(android.content.Context, androidx.work.WorkerParameters); }
 
-# Crash reports stay readable. They never leave the phone by themselves.
+# Crash reports stay readable, and the same crash looks the same in every version.
+-keep,allowshrinking,allowoptimization class chat.haydn.** { *; }
+-keep,allowshrinking,allowoptimization class org.coppice.** { *; }
 -keepattributes SourceFile,LineNumberTable

@@ -7,7 +7,6 @@ import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
-import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -27,8 +26,20 @@ class HaydnSharedTest {
         val full = IllegalStateException("${HaydnErrorCopy.FULL_QUEUE} (internal detail)")
         assertEquals(HaydnErrorCopy.FULL_QUEUE, HaydnErrorCopy.send(full, "Couldn’t send."))
         val paused = IllegalArgumentException(HaydnErrorCopy.SENDING_PAUSED)
-        assertTrue(HaydnErrorCopy.send(paused, "Couldn’t send.").contains("Compare security codes"))
+        assertTrue(HaydnErrorCopy.send(paused, "Couldn’t send.").contains("Ask if it’s theirs"))
         assertTrue(HaydnErrorCopy.download(IllegalStateException(HaydnErrorCopy.FILE_EXPIRED)).contains("7 days"))
+    }
+
+    /** Android cuts off a short note (Toast) after two lines. On most phones 86 letters are the most that fit. */
+    @Test
+    fun problemsWithSendingAndLoadingFitIntoAShortNote() = with(HaydnErrorCopy) {
+        val shown = listOf(
+            EMPTY_RECORDING, LONG_RECORDING, EMPTY_FILE, LARGE_FILE, TOO_LARGE_FILE, LARGE_FILE_IN_GROUP, LARGE_FILE_IN_SPACE, LARGE_FILE_IN_NOTES,
+            FILE_GONE, UNREADABLE_VIDEO, TRIMMED_VIDEO, ARCHIVED, CONTACT_DELETED, SENDING_PAUSED, PHONE_FULL, FULL_QUEUE, ALREADY_ASKED,
+            FILE_COMES_AGAIN, FILE_EXPIRED, FILE_UNAVAILABLE, SPACE_FILE_GONE, PHOTO_GONE,
+            send(IllegalArgumentException("not a JPEG"), ""), download(IllegalStateException()),
+        ) + NoRoom.entries.map { it.message }
+        shown.forEach { assertTrue(it.length <= 86, "${it.length} letters: $it") }
     }
 
     @Test
@@ -67,7 +78,6 @@ class HaydnSharedTest {
         val saved = Json.encodeToString(existing.copy(showChatPrivacyBanner = false))
         val restored = Json.decodeFromString<HaydnAppState>(saved)
         assertFalse(restored.showChatPrivacyBanner)
-        assertFalse(restored.realCoppiceEncryptionActive)
     }
 
     @Test
@@ -84,21 +94,6 @@ class HaydnSharedTest {
             "bda85446c68413707090a52022edd26a1c9462295029f2e60cd7c4f2bbd3097170af7a4d73245cafa9c3cca8d561a7c3de6f5d4a10be8ed2a5e608d68f92fcc8",
             seed.toHexLower(),
         )
-
-        val generated = Bip39.generate24Words()
-        assertEquals(24, generated.size)
-        assertTrue(Bip39.validate24Words(generated))
-    }
-
-    @Test
-    fun safetyCodeIsSymmetricAcrossPeerOrdering() {
-        val a = "aa".repeat(32)
-        val b = "bb".repeat(32)
-        val codeAB = SafetyCode.compute(a, b)
-        val codeBA = SafetyCode.compute(b, a)
-        assertEquals(codeAB, codeBA)
-        assertEquals(12, codeAB.split(' ').size)
-        assertTrue(codeAB.split(' ').all { it.length == 5 && it.all(Char::isDigit) })
     }
 
     @Test
@@ -133,7 +128,7 @@ class HaydnSharedTest {
                 ),
             ),
         )
-        val hits = state.searchVisibleMessages("dinner")
+        val hits = state.conversations.searchVisible("dinner", enough = Int.MAX_VALUE).first
         assertEquals(1, hits.size)
         assertEquals("01".repeat(16), hits[0].messageId)
     }
@@ -197,7 +192,7 @@ class HaydnSharedTest {
     @Test
     fun theOtherPersonsVideoDoesNotDependOnThisCamera() {
         val sm = CallStateMachine()
-        fun call(id: String) = sm.startOutgoing(id, "chat", "Amara", video = true, hideIpFromContacts = false, turn = null).getOrThrow()
+        fun call(id: String) = sm.startOutgoingMultiTurn(id, "chat", "Amara", video = true, hideIpFromContacts = false, turnServers = emptyList()).getOrThrow()
         call("a")
         assertTrue(sm.onRemoteAnswerConnecting("a", video = true).remoteVideo)
         val cameraOff = sm.toggleVideo()
@@ -224,25 +219,25 @@ class HaydnSharedTest {
         )
 
         // MUST fail closed when hideIpFromContacts = true and TURN is unavailable (no silent direct fallback!)
-        val blocked = sm.startOutgoing(
+        val blocked = sm.startOutgoingMultiTurn(
             callIdHex = callId,
             conversationId = "chat-1",
             peerName = "Amara",
             video = true,
             hideIpFromContacts = true,
-            turn = null,
+            turnServers = emptyList(),
         )
         assertTrue(blocked.isFailure)
         assertEquals(CallPhase.IDLE, sm.state.phase)
 
         // Succeeds with TURN in RELAY_ONLY mode
-        val started = sm.startOutgoing(
+        val started = sm.startOutgoingMultiTurn(
             callIdHex = callId,
             conversationId = "chat-1",
             peerName = "Amara",
             video = true,
             hideIpFromContacts = true,
-            turn = turn,
+            turnServers = listOf(turn),
         ).getOrThrow()
         assertEquals(CallPhase.OUTGOING_RINGING, started.phase)
         assertEquals(IceTransportMode.RELAY_ONLY, started.iceMode)
@@ -252,13 +247,22 @@ class HaydnSharedTest {
         assertFalse(sm.allowIceCandidate("candidate:2 1 udp 1686052607 203.0.113.5 54321 typ srflx raddr 192.168.1.42 rport 54321"))
         assertFalse(sm.allowIceCandidate("candidate:3 1 udp 1853824767 203.0.113.5 54321 typ prflx"))
         assertTrue(sm.allowIceCandidate("candidate:4 1 udp 1677729535 198.51.100.10 54321 typ relay raddr 0.0.0.0 rport 0"))
+        assertFalse(sm.allowIceCandidate("   ", IceTransportMode.DIRECT_WITH_TURN_FALLBACK))
+
+        val second = sm.startOutgoingMultiTurn("2".repeat(32), "chat-2", "Jonas", video = false, hideIpFromContacts = false, turnServers = emptyList())
+        assertTrue(second.isFailure, "one call at a time")
 
         // Answer, toggle controls, and end
-        val active = sm.onRemoteAnswer(callId, nowMs = 5000L)
+        val active = sm.markMediaConnected(callId, nowMs = 5000L)
         assertEquals(CallPhase.ACTIVE, active.phase)
         assertTrue(sm.toggleMute().muted)
+        assertTrue(active.speakerOn, "with video it starts on the speaker")
+        assertFalse(sm.toggleSpeaker().speakerOn)
         assertFalse(sm.toggleVideo().videoEnabled)
-        assertEquals(CallPhase.ENDED, sm.endCall("hangup").phase)
+        assertTrue(sm.onCameraFacing("another call", front = false).frontCamera)
+        assertFalse(sm.onCameraFacing(callId, front = false).frontCamera)
+        val ended = sm.endCall("hangup")
+        assertEquals(CallPhase.ENDED to "hangup", ended.phase to ended.endReason)
     }
 
     @Test
@@ -292,7 +296,7 @@ class HaydnSharedTest {
         assertEquals(origins, restored.map { it.originOperatorUrl })
         val entry = restored.first()
         val sent = mutableListOf<String>()
-        val mine = ExactHandleLookup("alice", "me", "Alice")
+        val mine = ExactHandleLookup("alice", "me")
         suspend fun reconcile(
             publication: PendingHandlePublication = entry,
             found: ExactHandleLookup? = null,
@@ -307,10 +311,6 @@ class HaydnSharedTest {
         assertEquals(PendingHandlePublication.Outcome.CONFIRMED, reconcile(found = mine))
         assertEquals(PendingHandlePublication.Outcome.TAKEN, reconcile(found = mine.copy(accountId = "other")))
         assertEquals(PendingHandlePublication.Outcome.ABSENT, reconcile(own = mine.copy(handle = "renamed")))
-        val legacy = Json.decodeFromString<PendingHandlePublication>(
-            """{"handle":"alice","originOperatorUrl":"https://one.example"}""",
-        )
-        assertEquals(PendingHandlePublication.Outcome.ABSENT, reconcile(legacy))
         assertTrue(sent.isEmpty())
         assertEquals(PendingHandlePublication.Outcome.CONFIRMED, reconcile())
         assertEquals(listOf("Alice"), sent)
@@ -341,15 +341,6 @@ class HaydnSharedTest {
     }
 
     @Test
-    fun anotherServerPassesRequestsOnWhenAllOwnOnesAreSilent() {
-        val own = listOf("https://a1.example", "https://a2.example/", "https://c.example")
-        fun spare(vararg spares: String) = OhttpRoutingPolicy.spareForwarder("https://c.example", own, spares.toList())
-        assertEquals("https://b.example", spare("https://a2.example", "https://c.example", "https://b.example/", "http://d.example"))
-        assertNull(spare("https://a1.example", "https://c.example"))
-        assertNull(spare())
-    }
-
-    @Test
     fun aLinkedBrowserIsNamedAsSeenByAServer() {
         fun servers(state: HaydnAppState) = state.privacyTransparencyRows()
             .first { it.observer == "Servers that deliver your messages" }.visibility
@@ -368,11 +359,13 @@ class HaydnSharedTest {
         assertNull(HandlePolicy.normalizeExact("alice."))
         assertNull(HandlePolicy.normalizeExact("alice..bob"))
         assertNull(HandlePolicy.normalizeExact("alice*"))
+        assertNull(HandlePolicy.normalizeExact("bad space"))
+        assertNull(HandlePolicy.normalizeExact("café"), "looks like another one")
     }
 
     @Test
     fun exifStripperRemovesApp1AndComSegmentsFromJpegWhileKeepingScanData() {
-        // Minimal valid JPEG: SOI + clean 14-byte APP0 (JFIF\0, 0x0 thumb) + non-JFIF APP0 (AVI1) + APP1 (EXIF GPS) + COM + SOS(hdr+scan) + EOI
+        // Minimal valid JPEG: SOI + clean 14-byte APP0 (JFIF\0, 0x0 thumb) + non-JFIF APP0 (AVI1) + APP1 (EXIF GPS) + COM + SOF0 + SOS(hdr+scan) + EOI
         val cleanJfifApp0 = byteArrayOf(
             0xFF.toByte(), 0xE0.toByte(), 0x00, 0x10,
             0x4A, 0x46, 0x49, 0x46, 0x00, // "JFIF\0"
@@ -387,13 +380,15 @@ class HaydnSharedTest {
             byteArrayOf(
                 0xFF.toByte(), 0xE1.toByte(), 0x00, 0x08, 0x45, 0x78, 0x69, 0x66, 0x01, 0x02, // APP1 EXIF (stripped!)
                 0xFF.toByte(), 0xFE.toByte(), 0x00, 0x05, 0x47, 0x50, 0x53, // COM (stripped!)
+                0xFF.toByte(), 0xC0.toByte(), 0x00, 0x04, 0x08, 0x01, // SOF0
                 0xFF.toByte(), 0xDA.toByte(), 0x00, 0x04, 0x01, 0x02, 0x11, 0x22, 0x33, // SOS header + scan bytes
                 0xFF.toByte(), 0xD9.toByte(), // EOI
             )
-        val stripped = ExifStripper.stripIfJpeg(jpeg)
+        val stripped = ExifStripper.stripImageMetadata(jpeg)
         val expected = byteArrayOf(0xFF.toByte(), 0xD8.toByte()) +
             cleanJfifApp0 +
             byteArrayOf(
+                0xFF.toByte(), 0xC0.toByte(), 0x00, 0x04, 0x08, 0x01,
                 0xFF.toByte(), 0xDA.toByte(), 0x00, 0x04, 0x01, 0x02, 0x11, 0x22, 0x33,
                 0xFF.toByte(), 0xD9.toByte(),
             )
@@ -401,11 +396,11 @@ class HaydnSharedTest {
 
         // Non-JPEG bytes pass through unchanged
         val png = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A)
-        assertEquals(png.toHexLower(), ExifStripper.stripIfJpeg(png).toHexLower())
+        assertEquals(png.toHexLower(), ExifStripper.stripImageMetadata(png).toHexLower())
 
         // Audit M-06: malformed JPEG MUST fail closed instead of silently forwarding unstripped EXIF!
         val malformedJpeg = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0x12, 0x34, 0x56)
-        assertFailsWith<IllegalArgumentException> { ExifStripper.stripIfJpeg(malformedJpeg) }
+        assertFailsWith<IllegalArgumentException> { ExifStripper.stripImageMetadata(malformedJpeg) }
 
         // Audit L-01: UTF-8 byte truncation never splits multi-byte codepoints
         val emoji = "👋🌍" // 8 UTF-8 bytes
@@ -506,39 +501,11 @@ class HaydnSharedTest {
     }
 
     @Test
-    fun callSignalingEventRoundTrips() {
-        val ev = HaydnEvent(
-            eventIdHex = "11".repeat(16),
-            createdAtMs = 1_765_960_000_000L,
-            kind = EventKind.CallOffer(
-                callIdHex = "22".repeat(16),
-                video = true,
-                relayOnly = true,
-                sdp = "v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\n",
-            ),
-        )
-        assertEquals(ev, HaydnEvent.decode(ev.encode()))
-    }
-
-    @Test
     fun constantsMatchFrozenRustValues() {
         assertEquals("chat.haydn.account.v1", HaydnConstants.IDENTITY_NAMESPACE)
         // With another value, the app would find none of the accounts that exist.
         assertEquals("ba3ba07ff2d7a05eb3dc5db259451a82a20d00ac9a3eeed3980d1cef3ec8fb80", HaydnConstants.DEPLOYMENT_BETA_V1_HEX)
         assertEquals("32044e5067ae91358445c5c24874ee58ab925d492505f52fadaf4667bb7c1129", HaydnConstants.DEPLOYMENT_LOCAL_TEST_V1_HEX)
-    }
-
-    @Test
-    fun eventEnvelopeRoundTripsAndEnforcesBounds() {
-        val id = "0102030405060708090a0b0c0d0e0f10"
-        val ev = HaydnEvent(
-            eventIdHex = id,
-            createdAtMs = 1_765_900_000_000L,
-            kind = EventKind.Text(body = "Hello from KMP!"),
-        )
-        val encoded = ev.encode()
-        val decoded = HaydnEvent.decode(encoded)
-        assertEquals(ev, decoded)
     }
 
     @Test
@@ -550,12 +517,12 @@ class HaydnSharedTest {
         // Partial failure via /v1/health: op1 loses SIA only, op2 loses TURN only
         pool.applyHealth(
             op1,
-            RelayServicesHealth(edge = true, quilAnchor = true, sia = false, turn = true, wake = true),
+            RelayServicesHealth(edge = true, quilAnchor = true, sia = false, turn = true),
             nowMs = 1_000L,
         )
         pool.applyHealth(
             op2,
-            RelayServicesHealth(edge = true, quilAnchor = true, sia = true, turn = false, wake = true),
+            RelayServicesHealth(edge = true, quilAnchor = true, sia = true, turn = false),
             nowMs = 1_000L,
         )
 
@@ -602,11 +569,9 @@ class HaydnSharedTest {
             turnServers = listOf(t1, t2),
         ).getOrThrow()
         assertEquals(2, active.turnServers.size)
-        assertTrue(active.turnServerLabel.contains("2 call servers"))
 
         // EncryptedMediaRef with mirrors round-trips & rejects path traversal
         val ref = EncryptedMediaRef(
-            transport = "sia",
             objectId = "ab".repeat(32),
             keyHex = "cd".repeat(32),
             ciphertextSha256Hex = "ef".repeat(32),
@@ -618,6 +583,7 @@ class HaydnSharedTest {
             kind = EventKind.VoiceNote(
                 durationMs = 3200,
                 waveform = listOf(12, 55, 70),
+                sizeBytes = 9_000,
                 objectRef = ref,
             ),
         )
@@ -651,7 +617,6 @@ class HaydnSharedTest {
 
         // Neon L-05: reject "." filename, bidi-override filename, invalid hex32 reaction target, out-of-range waveform
         val ref = EncryptedMediaRef(
-            transport = "sia",
             objectId = "ab".repeat(32),
             keyHex = "cd".repeat(32),
             ciphertextSha256Hex = "ef".repeat(32),
@@ -681,7 +646,7 @@ class HaydnSharedTest {
             HaydnEvent(
                 eventIdHex = "8b".repeat(16),
                 createdAtMs = 1_765_970_000_000L,
-                kind = EventKind.VoiceNote(durationMs = 1000, waveform = listOf(10, 999), objectRef = ref),
+                kind = EventKind.VoiceNote(durationMs = 1000, waveform = listOf(10, 999), sizeBytes = 900, objectRef = ref),
             ).encode()
         }
 
@@ -693,13 +658,13 @@ class HaydnSharedTest {
             0xFF.toByte(), 0xFE.toByte(), 0x00, 0x06, 'E'.code.toByte(), 'X'.code.toByte(), 'I'.code.toByte(), 'F'.code.toByte(), // Post-scan COM
             0xFF.toByte(), 0xD9.toByte(), // EOI
         )
-        val stripped = ExifStripper.stripIfJpeg(jpegWithPostScanMetadata)
+        val stripped = ExifStripper.stripImageMetadata(jpegWithPostScanMetadata)
         assertFalse(stripped.decodeToString().contains("EXIF"))
         assertEquals(0xFF.toByte(), stripped[stripped.size - 2])
         assertEquals(0xD9.toByte(), stripped[stripped.size - 1])
 
         val jpegWithTrailingAfterEoi = jpegWithPostScanMetadata + "SECRET".encodeToByteArray()
-        assertContentEquals(stripped, ExifStripper.stripIfJpeg(jpegWithTrailingAfterEoi), "like the video of a motion photo")
+        assertContentEquals(stripped, ExifStripper.stripImageMetadata(jpegWithTrailingAfterEoi), "like the video of a motion photo")
     }
 
     @Test
@@ -717,10 +682,10 @@ class HaydnSharedTest {
         for (big in listOf(true, false)) {
             val clean = ExifStripper.stripImageMetadata(jpeg(6, big), "image/jpeg", "photo.jpg")
             assertEquals("ffd8ffe100224578696600004d4d002a00000008000101120003000000010006000000000000ffda000401021122ffd9", clean.toHexLower())
-            assertContentEquals(clean, ExifStripper.stripIfJpeg(clean), "cleaning it again changes nothing")
+            assertContentEquals(clean, ExifStripper.stripImageMetadata(clean), "cleaning it again changes nothing")
             assertEquals(listOf(6, 6, 1, 0, 0), listOf(jpeg(6, big), clean, jpeg(1, big), jpeg(9, big), jpeg(6, big).copyOf(20)).map(ExifStripper::jpegRotation))
             for (none in listOf(jpeg(1, big), jpeg(9, big), jpeg(6, big, type = 4))) {
-                assertEquals("ffd8ffda000401021122ffd9", ExifStripper.stripIfJpeg(none).toHexLower())
+                assertEquals("ffd8ffda000401021122ffd9", ExifStripper.stripImageMetadata(none).toHexLower())
             }
         }
     }
@@ -843,7 +808,7 @@ class HaydnSharedTest {
         val sm = CallStateMachine()
         val cid = "99".repeat(16)
         val turn = TurnCredentials(listOf("turns:t.example:5349?transport=tcp"), "1800:a", "c", 600)
-        sm.startOutgoing(cid, "chat-1", "Peer", video = false, hideIpFromContacts = true, turn = turn).getOrThrow()
+        sm.startOutgoingMultiTurn(cid, "chat-1", "Peer", video = false, hideIpFromContacts = true, turnServers = listOf(turn)).getOrThrow()
         assertEquals(CallPhase.OUTGOING_RINGING, sm.onRemoteAnswerConnecting("00".repeat(16)).phase)
         val connecting = sm.onRemoteAnswerConnecting(cid)
         assertEquals(CallPhase.CONNECTING, connecting.phase)
@@ -885,10 +850,16 @@ class HaydnSharedTest {
             ).encode()
         }
 
+        // Line breaks take twice the room, so this one is too long as well, and the user hears why.
+        val refused = assertFailsWith<IllegalArgumentException> {
+            HaydnEvent(eventIdHex = "aa".repeat(16), createdAtMs = 1000L, kind = EventKind.Text("a" + "\n".repeat(HaydnEvent.MAX_TEXT_BODY_BYTES - 1))).encode()
+        }
+        assertEquals("This message is too long. Send it in shorter parts.", HaydnErrorCopy.send(refused, ""))
+
         // 3. R7-M18: peer requesting RELAY_ONLY in CallAnswer upgrades caller OR fails closed if no TURN!
         val smNoTurn = CallStateMachine()
         val cid1 = "a1".repeat(16)
-        smNoTurn.startOutgoing(cid1, "chat-1", "Peer", video = false, hideIpFromContacts = false, turn = null).getOrThrow()
+        smNoTurn.startOutgoingMultiTurn(cid1, "chat-1", "Peer", video = false, hideIpFromContacts = false, turnServers = emptyList()).getOrThrow()
         assertEquals(IceTransportMode.DIRECT_WITH_TURN_FALLBACK, smNoTurn.state.iceMode)
         val failedClosed = smNoTurn.onRemoteAnswerConnecting(cid1, peerRequestsRelayOnly = true)
         assertEquals(CallPhase.ENDED, failedClosed.phase)
@@ -898,7 +869,7 @@ class HaydnSharedTest {
         val smWithTurn = CallStateMachine()
         val cid2 = "a2".repeat(16)
         val turn = TurnCredentials(listOf("turns:t.example:5349?transport=tcp"), "1800:a", "c", 600)
-        smWithTurn.startOutgoing(cid2, "chat-1", "Peer", video = false, hideIpFromContacts = false, turn = turn).getOrThrow()
+        smWithTurn.startOutgoingMultiTurn(cid2, "chat-1", "Peer", video = false, hideIpFromContacts = false, turnServers = listOf(turn)).getOrThrow()
         assertEquals(IceTransportMode.DIRECT_WITH_TURN_FALLBACK, smWithTurn.state.iceMode)
         val upgraded = smWithTurn.onRemoteAnswerConnecting(cid2, peerRequestsRelayOnly = true)
         assertEquals(CallPhase.CONNECTING, upgraded.phase)
@@ -1038,12 +1009,11 @@ class HaydnSharedTest {
             kind = EventKind.VoiceNote(
                 durationMs = 1500,
                 waveform = listOf(20, 45, 70, 50, 35),
+                sizeBytes = 9_000,
                 objectRef = EncryptedMediaRef(
-                    transport = "sia",
                     objectId = "1".repeat(64),
                     keyHex = "1".repeat(64),
                     ciphertextSha256Hex = "1".repeat(64),
-                    expiresAtMs = 1_700_600_000_000L,
                     mirrors = listOf("https://op1.haydn.chat", "https://op2.haydn.chat"),
                 ),
                 caption = "hello",
@@ -1058,11 +1028,9 @@ class HaydnSharedTest {
                 mimeType = "image/jpeg",
                 sizeBytes = 4096L,
                 objectRef = EncryptedMediaRef(
-                    transport = "sia",
                     objectId = "1".repeat(64),
                     keyHex = "1".repeat(64),
                     ciphertextSha256Hex = "1".repeat(64),
-                    expiresAtMs = 1_700_600_000_000L,
                     mirrors = listOf("https://op1.haydn.chat", "https://op2.haydn.chat"),
                 ),
             ),
@@ -1078,11 +1046,9 @@ class HaydnSharedTest {
                     mimeType = "application/octet-stream",
                     sizeBytes = 0L,
                     objectRef = EncryptedMediaRef(
-                        transport = "sia",
                         objectId = "1".repeat(64),
                         keyHex = "1".repeat(64),
                         ciphertextSha256Hex = "1".repeat(64),
-                        expiresAtMs = 1_700_600_000_000L,
                     ),
                 ),
             ).encode()
@@ -1120,19 +1086,19 @@ class HaydnSharedTest {
     @Test
     fun operatorTransparencyRowDisclosesNetworkAndIdentityMetadata() {
         // What they can't read, and what they still know.
-        val row = HaydnAppState(realCoppiceEncryptionActive = true).privacyTransparencyRows()
+        val row = HaydnAppState().privacyTransparencyRows()
             .first { it.observer == "Servers that deliver your messages" }
         assertTrue(row.visibility.contains("IP address"))
         assertTrue(row.visibility.contains("can’t read your messages, files, the names on invites, or requests to chat"))
-        assertTrue(row.visibility.contains("know which accounts chat with each other, and when"))
+        assertTrue(row.visibility.contains("see two accounts that were made for this chat, when you write, and how much"))
     }
 
     @Test
     fun encryptedHistoryBackupDefaultsOnAndAutoTwoHopOhttpActivatesForProdMultiNode() {
         // 1. Encrypted history backup defaults ON for fresh accounts & recovery directories
-        val defaultState = HaydnAppState(realCoppiceEncryptionActive = true)
+        val defaultState = HaydnAppState()
         assertTrue(defaultState.messageBackupEnabled)
-        assertTrue(RecoveryDirectoryPayload(revision = 1L, updatedAtMs = 1_000L, displayName = "Alice").messageBackupEnabled)
+        assertTrue(RecoveryDirectoryPayload(revision = 1L, updatedAtMs = 1_000L, writer = "one", displayName = "Alice").messageBackupEnabled)
         val backupRow = defaultState.privacyTransparencyRows()
             .first { it.observer == "Message history backup" }
         assertTrue(backupRow.visibility.contains("On by default"))
@@ -1172,12 +1138,12 @@ class HaydnSharedTest {
                 configuredRelayUrls = prodNodes,
             ),
         )
-        val prodState = HaydnAppState(relayUrls = prodNodes, realCoppiceEncryptionActive = true)
+        val prodState = HaydnAppState(relayUrls = prodNodes)
         val prodRelayRow = prodState.privacyTransparencyRows()
             .first { it.observer == "Servers that deliver your messages" }
         assertTrue(prodRelayRow.visibility.contains("second server"))
         // Honest while one operator runs both.
-        assertTrue(prodRelayRow.visibility.contains("could still link your IP address"))
+        assertTrue(prodRelayRow.visibility.contains("could link your IP address"))
 
         // 4. Explicit pinned OHTTP gateway is honored strictly (even for local HTTP tests) and never self-routed
         assertEquals(
@@ -1204,20 +1170,11 @@ class HaydnSharedTest {
                 explicitGatewayUrl = "https://op2.haydn.example",
             ),
         )
-        // Without another server, nobody can pass on what is meant for the gateway itself, and the app doesn't claim it.
-        val only = "https://op2.haydn.example"
-        assertTrue(OhttpRoutingPolicy.hasNoWay("$only/v1/health", listOf(only), explicitGatewayUrl = "$only:443/"))
-        assertFalse(OhttpRoutingPolicy.hasNoWay("$only/v1/health", listOf("https://op1.haydn.example"), explicitGatewayUrl = only))
-        assertFalse(OhttpRoutingPolicy.hasNoWay("$only/v1/health", listOf(only), explicitGatewayUrl = ""))
-        fun row(gateway: String) = HaydnAppState(relayUrls = listOf(only), ohttpGatewayUrl = gateway, realCoppiceEncryptionActive = true)
-            .privacyTransparencyRows().first { it.observer == "Servers that deliver your messages" }.visibility
-        assertTrue("sends it nothing" in row(only) && "second server" !in row(only))
-        assertTrue("second server" in row("https://op1.haydn.example"))
     }
 
     @Test
     fun aUsernameIsCheckedOnEveryRelayBeforeTheOldOneIsGivenUp() = runTest {
-        fun owned(by: String) = ExactHandleLookup(handle = "ada", accountId = by, displayName = "")
+        fun owned(by: String) = ExactHandleLookup(handle = "ada", accountId = by)
         requireUsernameFree("me", listOf("a", "b")) { null }
         requireUsernameFree("me", listOf("a", "b")) { if (it == "a") owned("me") else error("offline") }
         assertFailsWith<UsernameTakenException> {
@@ -1242,45 +1199,51 @@ class HaydnSharedTest {
         }
     }
 
+    private val ours = """{"address":"https://fi.example","operator":"Haydn","identity":"${"0a".repeat(32)}","known":true}"""
+
     @Test
-    fun theServerListPrefersAnotherOperatorAndRefusesNonsense() {
-        fun server(name: String, operator: String) = """{"address":"https://$name.example","operator":"$operator","identity":"${"0a".repeat(32)}"}"""
-        fun text(vararg servers: String) = """{"version":3,"made_at_ms":1,"servers":[${servers.joinToString()}]}"""
-        val list = assertNotNull(ServerList.parse(text(server("fi", "Haydn"), server("at", "Haydn"), server("club", "Club"))))
-        val others = listOf("https://at.example", "https://own.example", "https://club.example")
-        assertEquals(listOf("https://club.example", "https://at.example", "https://own.example"), list.othersFirst("https://fi.example", others))
-        assertEquals(others, list.othersFirst("https://unknown.example", others))
-        assertNull(ServerList.parse(text(server("fi", "Haydn"), server("fi", "Other"))), "twice")
-        assertNull(ServerList.parse(text(server("FI", "Haydn"))), "not in the usual form")
-        assertNull(ServerList.parse(text(server("fi", ""))), "nobody runs it")
-        assertNull(ServerList.parse(text(server("fi", "Haydn")).replace("0a0a", "zz")), "a bad key")
+    fun oneMistakeInTheServerListDoesNotCostTheRest() {
+        fun server(name: String, operator: String = "Club", more: String = "") =
+            """{"address":"https://$name.example","operator":"$operator","identity":"${"0b".repeat(32)}"$more}"""
+        fun read(vararg servers: String) = ServerList.parse("""{"version":3,"made_at_ms":1,"later":{"a":1},"servers":[${servers.joinToString()}]}""")
+        val good = listOf("https://fi.example", "https://club.example")
+        assertEquals(good, assertNotNull(read(ours, server("club", more = ""","later":[1]"""))).servers.map { it.address }, "what isn't known yet is ignored")
+        for (bad in listOf(
+            server("CLUB2"), server("x", ""), server("x").replace("0b0b", "zz"), server("x").replace("https://", ""), server("x", more = ""","known":7"""),
+            """{"address":"https://x.example"}""", "7", "null", """"https://x.example"""", "[]", server("x", more = ""","spaces":"https://x.example/""""),
+            listOf(server("x"), server("x", "Other")).joinToString(),
+        )) assertEquals(good, assertNotNull(read(ours, bad, server("club")), bad).servers.map { it.address }, bad)
+        assertNull(read(), "empty")
+        assertNull(read(server("club"), server("other", "Other")), "none that we know")
+        assertNull(read(ours, ours), "the same one twice")
+        assertNull(ServerList.parse("""{"version":0,"made_at_ms":1,"servers":[$ours]}"""))
+        assertNull(ServerList.parse("""{"version":3,"made_at_ms":1,"servers":{}}"""))
+        assertNull(ServerList.parse(""))
     }
 
     @Test
     fun theServerListNamesQuilibriumNodes() {
         val id = "Qm" + "a".repeat(44)
-        fun list(vararg nodes: String) = ServerList.parse(
-            """{"version":3,"made_at_ms":1,"servers":[],"quilibrium":[${nodes.joinToString()}]}""",
-        )
+        fun nodes(vararg nodes: String) = assertNotNull(ServerList.parse("""{"version":3,"made_at_ms":1,"servers":[$ours],"quilibrium":[${nodes.joinToString()}]}""")).nodes
         fun node(address: String, id: String, operator: String) = """{"address":"$address","id":"$id","operator":"$operator"}"""
         assertEquals(
             listOf(KnownNode(QuilibriumNode("node.example:8340", id), "Anna"), KnownNode(QuilibriumNode("192.0.2.1:8340", id), "Ben")),
-            assertNotNull(list(node("node.example:8340", id, "Anna"), node("192.0.2.1:8340", id, "Ben"))).nodes,
+            nodes(node("node.example:8340", id, "Anna"), node("192.0.2.1:8340", id, "Ben")),
         )
-        assertEquals(emptyList(), assertNotNull(ServerList.parse("""{"version":3,"made_at_ms":1,"servers":[]}""")).nodes, "from before")
-        assertNull(list(node("node.example:8340", id, "Anna"), node("node.example:8340", id, "Ben")), "twice")
+        assertEquals(emptyList(), nodes())
+        assertEquals(emptyList(), nodes(node("node.example:8340", id, "Anna"), node("node.example:8340", id, "Ben")), "twice")
         for ((address, name, operator) in listOf(Triple("node.example", id, "Anna"), Triple("node.example:8340", "Qm1", "Anna"), Triple("node.example:8340", id, ""), Triple("a b:1", id, "Anna"))) {
-            assertNull(list(node(address, name, operator)), "$address $name $operator")
+            assertEquals(emptyList(), nodes(node(address, name, operator)), "$address $name $operator")
         }
     }
 
     @Test
     fun theServerListNamesAddressServers() {
-        fun list(vararg servers: String) = ServerList.parse("""{"version":3,"made_at_ms":1,"servers":[],"address_servers":[${servers.joinToString()}]}""")
+        fun read(vararg servers: String) = assertNotNull(ServerList.parse("""{"version":3,"made_at_ms":1,"servers":[$ours],"address_servers":[${servers.joinToString()}]}""")).addressServers
         fun server(address: String, operator: String = "Anna") = """{"address":"$address","operator":"$operator"}"""
-        assertEquals(listOf(ListedAddressServer("stun.example:3478", "Anna")), assertNotNull(list(server("stun.example:3478"))).addressServers)
-        assertEquals(emptyList(), assertNotNull(ServerList.parse("""{"version":3,"made_at_ms":1,"servers":[]}""")).addressServers, "from before")
-        for (address in listOf("stun.example", "stun:stun.example:3478", "a b:1", "stun.example:3478?x")) assertNull(list(server(address)), address)
-        assertNull(list(server("stun.example:3478", "")))
+        assertEquals(listOf(ListedAddressServer("stun.example:3478", "Anna")), read(server("stun.example:3478")))
+        assertEquals(emptyList(), read())
+        for (address in listOf("stun.example", "stun:stun.example:3478", "a b:1", "stun.example:3478?x")) assertEquals(emptyList(), read(server(address)), address)
+        assertEquals(emptyList(), read(server("stun.example:3478", "")))
     }
 }

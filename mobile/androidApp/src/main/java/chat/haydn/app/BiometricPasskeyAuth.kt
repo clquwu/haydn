@@ -42,7 +42,8 @@ import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
 internal enum class AuthStep { SCREEN_LOCK, PASSKEY }
-internal enum class AuthAction { APP_OPEN, LOGIN_RESTORE, LINK_DEVICE, RECOVERY_WORDS, BACKUP_ACCESS, SECURITY_SETTINGS }
+/** Restoring isn't one: whoever has the words can do it on any phone. Neither is a backup of messages, which runs by itself anyway. */
+internal enum class AuthAction { APP_OPEN, LINK_DEVICE, RECOVERY_WORDS, BACKUP_ACCESS, SECURITY_SETTINGS }
 
 internal object AuthRequirementPolicy {
     fun requiresAppLock(state: HaydnAppState) =
@@ -71,7 +72,7 @@ internal object AuthRequirementPolicy {
         // Only the passkey gets here, because the screen lock then takes the PIN.
         BiometricPrompt.ERROR_LOCKOUT -> AuthError("Too many tries. Wait 30 seconds, then try again.")
         BiometricPrompt.ERROR_LOCKOUT_PERMANENT ->
-            AuthError("Too many tries. Lock your phone, unlock it with your PIN, pattern or password, then try again.")
+            AuthError("Too many tries. Lock your phone, unlock it with your PIN, pattern or password.")
         else -> AuthError("Couldn’t confirm your identity. Try again.")
     }
 }
@@ -184,11 +185,16 @@ private suspend fun confirmInSettings(activity: FragmentActivity, title: String,
     }
 }
 
-private suspend fun confirmScreenLock(activity: FragmentActivity, title: String, subtitle: String) {
+/** Why nobody can be asked for the phone's fingerprint or PIN, or null. */
+internal fun screenLockError(activity: FragmentActivity): AuthError? {
     val legacy = Build.VERSION.SDK_INT < 30
     val status = BiometricManager.from(activity).canAuthenticate(if (legacy) BIOMETRIC_STRONG else SCREEN_LOCK)
     val legacyDeviceSecure = legacy && activity.getSystemService(KeyguardManager::class.java)?.isDeviceSecure == true
-    AuthRequirementPolicy.identityCheckError(status, legacyDeviceSecure)?.let { throw it }
+    return AuthRequirementPolicy.identityCheckError(status, legacyDeviceSecure)
+}
+
+private suspend fun confirmScreenLock(activity: FragmentActivity, title: String, subtitle: String) {
+    screenLockError(activity)?.let { throw it }
     prompt(activity, title, subtitle)
 }
 

@@ -19,6 +19,7 @@
     <uses-permission android:name="${installPermission}" tools:ignore="RequestInstallPackagesPolicy" />
 
     <application
+        android:name=".HaydnApplication"
         android:allowBackup="false"
         android:dataExtractionRules="@xml/haydn_data_extraction_rules"
         android:fullBackupContent="false"
@@ -54,8 +55,23 @@
                 <action android:name="android.intent.action.SEND_MULTIPLE" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <data android:mimeType="image/*" />
+                <data android:mimeType="video/*" />
             </intent-filter>
         </activity>
+        <!-- In a process of their own, so that they work when Haydn itself doesn't start. -->
+        <activity
+            android:name=".CrashReportActivity"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:launchMode="singleTask"
+            android:process=":report"
+            android:taskAffinity="${applicationId}.report"
+            android:theme="@style/Theme.Haydn.Popup" />
+        <service
+            android:name=".CrashReportJob"
+            android:exported="false"
+            android:permission="android.permission.BIND_JOB_SERVICE"
+            android:process=":report" />
         <service
             android:name=".HaydnConnectionService"
             android:exported="false"

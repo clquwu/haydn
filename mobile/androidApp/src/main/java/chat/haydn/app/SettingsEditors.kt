@@ -42,9 +42,9 @@ import chat.haydn.shared.HandlePolicy
 import chat.haydn.shared.HaydnAppState
 import chat.haydn.shared.HaydnBetaController
 import chat.haydn.shared.OhttpRoutingPolicy
+import chat.haydn.shared.ServerChoice
 import chat.haydn.shared.ServerList
 import chat.haydn.shared.ListedServer
-import chat.haydn.shared.RelayAttestationStatus
 import kotlinx.coroutines.launch
 
 @Composable
@@ -75,6 +75,16 @@ internal fun PasskeyRow(state: HaydnAppState, controller: HaydnBetaController, i
     }
 }
 
+/** Also for the last step of the setup. */
+internal suspend fun changeAppLock(activity: MainActivity, state: HaydnAppState, controller: HaydnBetaController, enable: Boolean) =
+    activity.authSession.changeLock(state.meAccountIdHex, enable, confirm = {
+        authenticateForLoginOrLinking(
+            activity, state, AuthAction.SECURITY_SETTINGS,
+            if (enable) "Turn on screen lock for Haydn" else "Turn off screen lock for Haydn",
+            "Confirm your identity to change how you open Haydn.",
+        ).getOrThrow()
+    }, save = controller::setAppLockEnabled)
+
 @Composable
 internal fun AppLockRow(state: HaydnAppState, controller: HaydnBetaController, inset: Modifier) {
     val activity = LocalActivity.current as MainActivity
@@ -87,14 +97,7 @@ internal fun AppLockRow(state: HaydnAppState, controller: HaydnBetaController, i
         modifier = inset,
     ) { enable ->
         action.run("Confirm your identity…", "Couldn’t change the app lock. Try again.") {
-            authenticateForLoginOrLinking(
-                activity, state, AuthAction.SECURITY_SETTINGS,
-                if (enable) "Turn on screen lock for Haydn" else "Turn off screen lock for Haydn",
-                "Confirm your identity to change how you open Haydn.",
-            ).getOrThrow()
-            // This check covers the current session, even if the state flow updates before the save returns.
-            if (enable) activity.authSession.unlock(state.meAccountIdHex)
-            controller.setAppLockEnabled(enable).getOrThrow()
+            changeAppLock(activity, state, controller, enable)
             null
         }
     }
@@ -138,7 +141,7 @@ internal fun DisplayNameRow(
             message = saved?.let { if (it) "Saved" else "Couldn’t save your name. Try again." },
             isError = saved == false,
         )
-        SheetHint("Everybody you chat with gets the new name. Spaces you’re in keep the old one.")
+        SheetHint("Everybody you chat with gets the new name within some hours, or when you write to them. Spaces you’re in keep the old one.")
     }
 }
 
@@ -157,7 +160,7 @@ internal fun ProfilePictureRow(state: HaydnAppState, controller: HaydnBetaContro
             if (hasPicture) TextButton({ save(null) }, Modifier.heightIn(min = 48.dp), enabled = !action.busy) { Text("Remove picture") }
         }
         action.Feedback()
-        SheetHint("Everybody you chat with gets it, also the other people in your groups. It’s sent encrypted, so servers can’t see it.")
+        SheetHint("Everybody you chat with gets it within some hours, or when you write to them. In groups, only those you also chat with see it. It’s sent encrypted, so servers can’t see it.")
     }
 }
 
@@ -212,16 +215,6 @@ internal fun UsernameRow(
     }
 }
 
-internal val HaydnAppState.relayStatusLabel: String
-    get() {
-        val label = when (relayAttestationStatus) {
-            RelayAttestationStatus.UNATTESTED_SOFTWARE -> "Standard server (unattested)"
-            RelayAttestationStatus.PIN_MISMATCH -> "Server verification mismatch"
-            RelayAttestationStatus.UNKNOWN -> return "Server verification pending"
-        }
-        return if (relayConnected) label else "Last check · $label"
-    }
-
 /** Messages written for people pass through. Everything else is about a server that didn't answer as it should. */
 private fun Throwable?.serverListMessage(): String =
     (this as? IllegalArgumentException)?.message ?: "Couldn’t check these servers. Look at the addresses and try again."
@@ -235,7 +228,6 @@ internal fun ServerRow(state: HaydnAppState, list: ServerList?, onSave: suspend 
     val field = rememberTextDraft(state.relayUrls.joinToString(", "))
     ExpandableRow("Server addresses", Icons.Rounded.Dns, state.lastSyncLabel) {
         SheetHint(state.relayOperatorLabel)
-        if (state.relayAttestationSummary.isNotBlank()) SheetHint(state.relayAttestationSummary)
         state.lastError?.let { InlineFeedback(it, isError = true) }
         SheetTextField(
             state = field,
@@ -284,22 +276,26 @@ internal fun ServerRow(state: HaydnAppState, list: ServerList?, onSave: suspend 
 private fun ListedServers(used: List<String>, list: ServerList, enabled: Boolean, onAdd: (ListedServer) -> Unit) {
     val origins = used.map(OhttpRoutingPolicy::normalizeOrigin)
     val unknown = origins.filter { list.identityOf(it) == null }
-    if (unknown.isNotEmpty()) SheetHint("Not on the server list: ${unknown.joinToString { it.substringAfter("://") }}. You can use ${if (unknown.size == 1) "it" else "them"} all the same.")
+    if (unknown.isNotEmpty()) SheetHint("Not on the server list: ${unknown.joinToString { it.substringAfter("://") }}. They can’t read your private chats, but can keep a record of your IP address and when you write.")
+    val choice = remember(list) { ServerChoice(list) }
     val more = list.servers.filter { it.address !in origins }
     if (more.isEmpty()) return
     Text("Other servers", style = MaterialTheme.typography.titleSmall)
+    SheetHint("These are on Haydn’s signed list. Nobody can prove what a server keeps.")
     more.forEach { server ->
         val name = server.address.substringAfter("://")
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             Column(Modifier.weight(1f)) {
                 Text(name)
                 Text(
-                    listOf("Run by ${server.operator}", server.country).filter { it.isNotBlank() }.joinToString(" · "),
+                    listOf("Run by ${server.operator}", server.country, if (choice.onlyPassesOn(server.address)) "Hides your IP address from the servers above" else "")
+                        .filter { it.isNotBlank() }.joinToString(" · "),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
-            TextButton(onClick = { onAdd(server) }, enabled = enabled, modifier = Modifier.semantics { contentDescription = "Add $name" }) { Text("Add") }
+            // It is used already. Whoever wants to keep chats there can still enter it above.
+            if (!choice.onlyPassesOn(server.address)) TextButton(onClick = { onAdd(server) }, enabled = enabled, modifier = Modifier.semantics { contentDescription = "Add $name" }) { Text("Add") }
         }
     }
 }

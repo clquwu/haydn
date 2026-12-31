@@ -31,10 +31,7 @@ val LocalShowcase = staticCompositionLocalOf<ShowcaseActions?> { null }
 /** Paparazzi supplies its own device chrome. Live hosts opt into Android system insets. */
 val LocalSimulatedDeviceFrame = staticCompositionLocalOf { true }
 
-internal val Emerald = Color(0xFF88DDB6)
-internal val Sage = Color(0xFFB8D5AD)
 internal val Warning = Color(0xFFFFCF88)
-internal val WarningSurface = Color(0xFF392B1D)
 
 @Composable
 internal fun PixelFrame(

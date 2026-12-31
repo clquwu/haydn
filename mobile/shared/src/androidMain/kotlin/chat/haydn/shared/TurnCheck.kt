@@ -21,11 +21,19 @@ private const val ANSWER_MS = 400
 
 /**
  * In an order of its own for each account, so that not everybody calls through the same two. It stays the same, because
- * a server for calls sees the IP address and the account, and the others don't have to.
+ * a server for calls sees the IP address and the account, and the others don't have to. With [delays], close ones come first.
+ * [alsoAt] are servers that only pass requests on otherwise. The first two have different operators if there are any: which one
+ * is closer shows once they are asked, see [withoutNeedlessTcp].
  */
-internal fun callServers(accountIdHex: String, pool: OperatorFailoverPool, nowMs: Long): List<String> {
+internal fun callServers(
+    accountIdHex: String, pool: OperatorFailoverPool, nowMs: Long, choice: ServerChoice = ServerChoice(null), delays: ServerDelays = ServerDelays(),
+    alsoAt: List<String> = emptyList(),
+): List<String> {
     val healthy = pool.healthyFor(OperatorCapability.TURN, nowMs)
-    return pool.operators.sortedBy { PlatformCrypto.sha256("$accountIdHex|$it".toByteArray()).toHexLower() }.sortedBy { it !in healthy }
+    val order = choice.nearestFirst((pool.operators + alsoAt).distinct(), accountIdHex, delays::to).sortedBy { it !in healthy && it !in alsoAt }
+    if (alsoAt.isEmpty()) return order
+    val second = order.drop(1).firstOrNull { choice.operatorOf(it) != choice.operatorOf(order[0]) } ?: return order
+    return listOf(order[0], second) + (order - order[0] - second)
 }
 
 /** Up to [needed] answers in the order of [servers]. Asks only as many at once as are still missing. */
@@ -53,9 +61,13 @@ internal suspend fun withoutNeedlessTcp(
         servers.map { server ->
             async {
                 val udp = server.urls.filter { turnUdpAddress(it) != null }
-                if (udp.size < server.urls.size && udp.any { answersOverUdp(turnUdpAddress(it)!!) }) server.copy(urls = udp) else server
+                val started = System.nanoTime()
+                if (udp.size < server.urls.size && udp.any { answersOverUdp(turnUdpAddress(it)!!) }) server.copy(urls = udp) to System.nanoTime() - started
+                else server to Long.MAX_VALUE
             }
         }.awaitAll()
+            // WebRTC mostly stays with the first server of each phone, so that has to be the closest one.
+            .sortedBy { (_, took) -> took }.map { it.first }
     }.also { lastChecked = Checked(servers, network, it) }
 }
 
@@ -88,6 +100,8 @@ internal fun tellsAddress(address: Pair<String, Int>): Boolean =
 
 private fun asks(address: Pair<String, Int>, question: ByteArray, /** Any if null. */ wanted: Int? = null): Boolean = runCatching {
     DatagramSocket().use { socket ->
+        // UDP goes around every proxy.
+        WayOut.begin({ it.proxy.isEmpty() }, socket::isClosed) { socket.close() }
         socket.soTimeout = ANSWER_MS
         socket.connect(InetSocketAddress(address.first, address.second))
         repeat(TRIES) {
@@ -112,13 +126,57 @@ private fun asks(address: Pair<String, Int>, question: ByteArray, /** Any if nul
  * or that it's Haydn. Always the same one for an account as long as it answers, so that not several companies see that.
  */
 internal suspend fun findAddressServer(
-    ours: List<Pair<String, Int>>, public: List<String>, accountIdHex: String, answers: (Pair<String, Int>) -> Boolean = ::tellsAddress,
+    ours: List<Pair<String, Int>>, public: List<String>, accountIdHex: String, atOnce: Int = SERVERS_PER_CALL,
+    answers: (Pair<String, Int>) -> Boolean = ::tellsAddress,
 ): String? = withContext(Dispatchers.IO) {
     fun Pair<String, Int>.text() = if (':' in first) "[$first]:$second" else "$first:$second"
     val own = ours.distinct().map { it.text() to it }
     val others = public.distinct().sortedBy { PlatformCrypto.sha256("$accountIdHex|$it".toByteArray()).toHexLower() }
         .mapNotNull { address -> turnUdpAddress("turn:$address")?.let { address to it } }
     val places = (own + others).toMap()
-    firstAnswers(own.map { it.first }, SERVERS_PER_CALL) { name -> name.takeIf { answers(places.getValue(it)) } }.firstOrNull()
+    firstAnswers(own.map { it.first }, atOnce) { name -> name.takeIf { answers(places.getValue(it)) } }.firstOrNull()
         ?: firstAnswers(others.map { it.first }, 1) { name -> name.takeIf { answers(places.getValue(it)) } }.firstOrNull()
+}
+
+/** Where the server for calls on a server's own machine listens. */
+private const val CALL_PORT = 3478
+
+/**
+ * Who can tell this phone its address for a file in one chat, the best first. A server that keeps this chat could guess by the
+ * time that the question belongs to it, so those come last. The user's own servers see this phone's address anyway.
+ */
+internal fun placesForAddress(
+    own: List<String>, listed: List<String>, ofChat: Collection<String>, accountIdHex: String, choice: ServerChoice = ServerChoice(null),
+    isDown: (String) -> Boolean = { false },
+): List<Pair<String, Int>> {
+    val hosts = { servers: Collection<String> -> servers.mapNotNull { runCatching { java.net.URI(it.trim()).host }.getOrNull()?.lowercase()?.removeSurrounding("[", "]") }.toSet() }
+    val mine = hosts(own)
+    // Whoever runs one of them could compare it with the others, also while that one is down.
+    val operators = ofChat.mapTo(HashSet(), choice::operatorOf)
+    val here = hosts(ofChat.filterNot(isDown) + (own + listed).filter { choice.operatorOf(it) in operators })
+    // Always the same order for an account, so that not each file asks another one.
+    return (mine + hosts(listed) + here).sortedBy { PlatformCrypto.sha256("$accountIdHex|$it".toByteArray()).toHexLower() }
+        .sortedWith(compareBy({ it in here }, { it !in mine })).map { it to CALL_PORT }
+}
+
+/** Finds who tells this phone its address for files, without asking for each file again. */
+internal class AddressForFiles(
+    private val now: () -> Long = { android.os.SystemClock.elapsedRealtime() }, private val answers: (Pair<String, Int>) -> Boolean = ::tellsAddress,
+) {
+    private class Found(val asked: Any, val place: String?, val atMs: Long)
+
+    @Volatile private var last: Found? = null
+
+    /** Null if nobody answers. A public one is only asked when none of [ours] does. */
+    suspend fun find(ours: List<Pair<String, Int>>, public: List<String>, accountIdHex: String, network: Int = NetworkWatch.returns.value): String? {
+        val asked = Triple(ours, public, network)
+        last?.takeIf { it.asked == asked && now() - it.atMs in 0 until GOOD_FOR_MS }?.let { return it.place }
+        // One after the other: each one that is asked sees this phone's address.
+        return findAddressServer(ours.take(MOST_ASKED), public, accountIdHex, atOnce = 1, answers).also { last = Found(asked, it, now()) }
+    }
+
+    private companion object {
+        const val GOOD_FOR_MS = 10 * 60_000L
+        const val MOST_ASKED = 3
+    }
 }

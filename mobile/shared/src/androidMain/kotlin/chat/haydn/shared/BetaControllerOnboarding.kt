@@ -1,39 +1,16 @@
 package chat.haydn.shared
 
-import android.content.Context
-import android.os.Build
-import android.util.Base64
-import kotlinx.coroutines.CoroutineDispatcher
-import kotlinx.coroutines.CoroutineScope
+import android.os.SystemClock
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.ExperimentalCoroutinesApi
-import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.coppice.client.CoppiceAccount
-import org.coppice.client.CoppiceApprovalPolicy
-import org.coppice.client.CoppiceBootstrap
-import org.coppice.client.CoppiceByteTransport
-import org.coppice.client.CoppiceEndpoint
-import org.coppice.client.CoppiceFailure
-import org.coppice.client.CoppiceIdentity
 import org.coppice.client.CoppiceKeyStore
-import org.coppice.client.CoppiceOwner
-import org.coppice.client.CoppiceStorage
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.File
-import java.io.IOException
-import java.text.SimpleDateFormat
-import java.util.Date
+import java.util.concurrent.atomic.AtomicReference
 
 /** The state of an account that was just made or restored. Hubs for Spaces come from the server [list]. */
 internal fun newAccountState(
@@ -65,6 +42,26 @@ internal suspend fun findAccount(servers: List<String>, status: suspend (String)
     return answers.filter { it.second == 200 }.map { it.first } to answers.any { it.second !in listOf(200, 404, 410) }
 }
 
+/**
+ * The account that somebody is about to make. Its words already exist while they still choose a name, so the phone can begin
+ * with what servers want for a new account. They are only in memory, and gone when the person goes back or leaves the setup.
+ */
+internal class ComingAccount(private val works: AccountWorks, private val accountOf: suspend (List<String>) -> String) {
+    private class Made(val words: List<String>, val accountIdHex: String)
+    private val made = AtomicReference<Made?>()
+
+    /** Going on after a pause keeps the same account. */
+    suspend fun prepare() {
+        val account = made.get() ?: withContext(Dispatchers.Default) { Bip39.generate24Words().let { Made(it, accountOf(it)) } }.also(made::set)
+        works.compute(account.accountIdHex, AccountWork.USUAL_BITS)
+    }
+
+    /** From now on it is the real one. */
+    fun take(): List<String>? = made.getAndSet(null)?.words
+
+    fun forget() { made.getAndSet(null)?.let { works.forget(it.accountIdHex) } }
+}
+
 internal suspend fun AndroidHaydnBetaController.completeOnboardingInternal(
     displayName: String,
     restoreWords: List<String>?,
@@ -85,6 +82,8 @@ internal suspend fun AndroidHaydnBetaController.completeOnboardingInternal(
             error(HaydnErrorCopy.STILL_OPENING)
         }
         if (screenLockMissing(appContext)) error(HaydnErrorCopy.NEEDS_SCREEN_LOCK)
+        // Even a restore with the right words would erase the chats that are still on this phone.
+        if (_state.value.storageInitState == StorageInitState.WAITS_FOR_UNLOCK) error(HaydnErrorCopy.UNLOCK_ONCE)
         // The next start would erase the new account too.
         if (erasure.unfinished) error(HaydnErrorCopy.STILL_ERASING)
         val wasLockedOrCorrupted = _state.value.storageInitState == StorageInitState.LOCKED_OR_CORRUPTED
@@ -100,11 +99,11 @@ internal suspend fun AndroidHaydnBetaController.completeOnboardingInternal(
         val chosenHandle = HandlePolicy.onboardingUsername(publicUsername, restoring = restoreWords != null)
 
         // Audit Neon R6-M03 / R7-H02 / R7-H03 / R8-H04 / Codex R10-H02 / Codex R11-M01 / R11-M02:
-        // Read & migrate any existing PendingRestoreTransaction BEFORE validating/mutating relay URLs!
+        // Read any existing PendingRestoreTransaction BEFORE validating/mutating relay URLs!
         // That guarantees untouched pending HTTPS restores NEVER fail release validation against the default
         // HTTP emulator URL, AND ensures `forceResetCorruptedStorage=true` NEVER overwrites another tx!
-        if (wasLockedOrCorrupted && restoreWords != null && Bip39.validate24Words(restoreWords)) stateStore.forgetRestoreWithoutKey()
-        val existingPendingTxRaw = stateStore.migrateLegacyRestoreTransactionIdIfNeeded()
+        if (wasLockedOrCorrupted && restoreWords != null && Bip39.validate24Words(restoreWords)) stateStore.forgetUnreadableRestore()
+        val existingPendingTxRaw = stateStore.readPendingRestoreTransaction()
         // Audit Codex R13-H02: if an interrupted REVOKED_CLEANUP transaction is present, complete its
         // verified namespace erasure & clear BEFORE onboarding proceeds!
         val existingPendingTx = if (existingPendingTxRaw?.phase == RestorePhase.REVOKED_CLEANUP) {
@@ -120,11 +119,13 @@ internal suspend fun AndroidHaydnBetaController.completeOnboardingInternal(
             }
             restoreWords.map { it.trim().lowercase() }
         } else {
-            Bip39.generate24Words()
+            comingAccount.take() ?: Bip39.generate24Words()
         }
 
         val seedBytes = Bip39.toSeed64(words)
         val backupSubkeys = RecoveryBackupCrypto.deriveSubkeys(seedBytes)
+        val lockKey = AccountLock.privateHalf(seedBytes)
+        val accountLockHex = AccountLock.publicHalf(lockKey)
         val seedHex = seedBytes.toHexLower()
         seedBytes.fill(0)
         try {
@@ -166,52 +167,47 @@ internal suspend fun AndroidHaydnBetaController.completeOnboardingInternal(
                         existingPendingTx.accountIdHex,
                         existingPendingTx.deviceIdHex,
                     )
-                // From here on, the setup can also be finished without the words.
-                val pendingTx = if (!sameAccountRestore || existingPendingTx.backupKeysHex.isNotEmpty()) existingPendingTx
-                    else stateStore.savePendingRestoreTransaction(
-                        existingPendingTx.copy(backupKeysHex = backupSubkeys.hex()), expectedExistingTxId = existingPendingTx.txId,
-                    )
                 val matchesIntent = sameAccountRestore &&
-                    pendingTx.revokeOtherDevices == revokeOtherDevicesOnRestore
+                    existingPendingTx.revokeOtherDevices == revokeOtherDevicesOnRestore
                 val resolvedTargetRelays = if (!relayUrls.isNullOrEmpty()) {
                     canonicalizeConfiguredRelayUrls(relayUrls)
                 } else {
-                    canonicalizeConfiguredRelayUrls(pendingTx.relayUrls)
+                    canonicalizeConfiguredRelayUrls(existingPendingTx.relayUrls)
                 }
                 if (sameAccountRestore) {
                     // Audit Codex R14-H02 / R15-H02: check unanimous supersession INCLUDING any explicitly
                     // selected replacement operators (`resolvedTargetRelays`) BEFORE deciding whether to
                     // resume the old proposal or transition to durable `SUPERSEDED_CLEANUP`!
                     val supersededCleanupTx = checkAndMaybeAbandonSupersededRestore(
-                        tx = pendingTx,
+                        tx = existingPendingTx,
                         extraTargetRelays = resolvedTargetRelays,
                         allowAbandon = true,
                     )
                     if (supersededCleanupTx != null) {
                         replacementParentTx = supersededCleanupTx
                     } else if (matchesIntent) {
-                        val relaysChanged = pendingTx.relayUrls != resolvedTargetRelays
-                        val nextPhase = if (relaysChanged && pendingTx.phase >= RestorePhase.CONFIRMED) {
+                        val relaysChanged = existingPendingTx.relayUrls != resolvedTargetRelays
+                        val nextPhase = if (relaysChanged && existingPendingTx.phase >= RestorePhase.CONFIRMED) {
                             RestorePhase.PUBLISHING
                         } else {
-                            pendingTx.phase
+                            existingPendingTx.phase
                         }
                         val preservedDonors = if (relaysChanged) {
-                            (pendingTx.previousRelayUrls + pendingTx.relayUrls).distinct()
+                            (existingPendingTx.previousRelayUrls + existingPendingTx.relayUrls).distinct()
                         } else {
-                            pendingTx.previousRelayUrls
+                            existingPendingTx.previousRelayUrls
                         }
                         val updatedTx = stateStore.savePendingRestoreTransaction(
-                            pendingTx.copy(
+                            existingPendingTx.copy(
                                 phase = nextPhase,
-                                publicationConfirmed = if (relaysChanged) false else pendingTx.publicationConfirmed,
+                                publicationConfirmed = if (relaysChanged) false else existingPendingTx.publicationConfirmed,
                                 displayName = cleanName,
                                 withInvite = false,
                                 relayUrls = resolvedTargetRelays,
                                 previousRelayUrls = preservedDonors,
-                                wasLockedOrCorrupted = pendingTx.wasLockedOrCorrupted || wasLockedOrCorrupted,
+                                wasLockedOrCorrupted = existingPendingTx.wasLockedOrCorrupted || wasLockedOrCorrupted,
                             ),
-                            expectedExistingTxId = pendingTx.txId,
+                            expectedExistingTxId = existingPendingTx.txId,
                         )
                         val resumed = resumePendingRestoreTransaction(
                             updatedTx,
@@ -219,6 +215,7 @@ internal suspend fun AndroidHaydnBetaController.completeOnboardingInternal(
                         )
                         if (resumed) {
                             stateStore.saveBackupSubkeys(derived.accountIdHex, backupSubkeys.dirKey, backupSubkeys.archiveKey)
+                            if (restoreWords != null) keyForLateLists.keep(lockKey, SystemClock.elapsedRealtime())
                             return@runCatching
                         }
                         error(HaydnErrorCopy.SETUP_PENDING)
@@ -246,6 +243,9 @@ internal suspend fun AndroidHaydnBetaController.completeOnboardingInternal(
         } else {
             canonicalizeConfiguredRelayUrls(bundle.appState.relayUrls)
         }
+        // The user asked for it, so a server that didn't answer a moment ago is asked again. It may be back.
+        if (restoreWords != null) (effectiveRelayUrls + serverList?.servers.orEmpty().map { it.address.trim().trimEnd('/') })
+            .forEach { serverOutages.forget(OhttpRoutingPolicy.normalizeOrigin(it)) }
         var onboardingRelay = relayClientFor(effectiveRelayUrls)
         var someDidNotAnswer = false
 
@@ -321,11 +321,14 @@ internal suspend fun AndroidHaydnBetaController.completeOnboardingInternal(
                     allowOutage = true,
                 ) as? StatementFetchResult.Found)?.let { remoteCheck = it }
             }
-            if (restoreWords != null && relayUrls.isNullOrEmpty() && remoteCheck is StatementFetchResult.NotFound) {
-                // The app may have come with other servers when the account was made.
-                val others = serverList?.servers.orEmpty().map { it.address.trim().trimEnd('/') } - effectiveRelayUrls.toSet()
-                val (there, silent) = findAccount(others) { onboardingRelay.accountStatus(it, derived.accountIdHex) }
-                someDidNotAnswer = silent
+            val isDown = remoteCheck is StatementFetchResult.NetworkError && !onboardingRelay.saysDeleted(derived.accountIdHex)
+            if (restoreWords != null && relayUrls.isNullOrEmpty() && (remoteCheck is StatementFetchResult.NotFound || isDown)) {
+                // The app may have come with other servers when the account was made. One that is down now doesn't matter if the account isn't there.
+                val listed = serverList?.servers.orEmpty().map { it.address.trim().trimEnd('/') }
+                val asked = if (isDown) (listed + effectiveRelayUrls).distinct() else listed - effectiveRelayUrls.toSet()
+                var anyAnswered = !isDown
+                val (there, silent) = findAccount(asked) { server -> onboardingRelay.accountStatus(server, derived.accountIdHex).also { if (it != null) anyAnswered = true } }
+                someDidNotAnswer = silent && anyAnswered
                 if (there.isNotEmpty()) {
                     effectiveRelayUrls = canonicalizeConfiguredRelayUrls(there)
                     onboardingRelay = relayClientFor(effectiveRelayUrls)
@@ -342,7 +345,9 @@ internal suspend fun AndroidHaydnBetaController.completeOnboardingInternal(
                     error(HaydnErrorCopy.CONFLICTING_RECORDS)
                 }
                 is StatementFetchResult.NetworkError -> {
-                    if (restoreWords != null) {
+                    if (someDidNotAnswer) {
+                        null
+                    } else if (restoreWords != null) {
                         error(if (onboardingRelay.saysDeleted(derived.accountIdHex)) HaydnErrorCopy.ACCOUNT_DELETED else HaydnErrorCopy.CHECK_CONNECTION)
                     } else {
                         null // Freshly generated 256-bit random seed cannot have prior remote history
@@ -351,9 +356,11 @@ internal suspend fun AndroidHaydnBetaController.completeOnboardingInternal(
             }
         }
 
-        // Going on would start a second history of the same account, which its contacts refuse.
+        // Going on would start a second history of the same account, which its contacts refuse for good. A new account is better.
         require(restoreWords == null || priorStatementJson != null) {
-            if (someDidNotAnswer) HaydnErrorCopy.ACCOUNT_NOT_FOUND_YET else HaydnErrorCopy.ACCOUNT_NOT_ON_SERVERS
+            if (someDidNotAnswer) HaydnErrorCopy.ACCOUNT_NOT_FOUND_YET
+            else if (relayUrls.isNullOrEmpty()) HaydnErrorCopy.ACCOUNT_FORGOTTEN
+            else HaydnErrorCopy.ACCOUNT_NOT_ON_SERVERS
         }
 
         // Audit R2-H06 & R2-H07: stage new/restored account in a FRESH namespace so a failed restore
@@ -378,9 +385,9 @@ internal suspend fun AndroidHaydnBetaController.completeOnboardingInternal(
         var preserveRestoreOnError = false
         var activeRestoreTx: PendingRestoreTransaction? = null
         var pubConfirmed = false
-        closeCachedAccount()
+        closeOpenAccounts()
         try {
-            CoppiceAccount.open(createCfg, ks).use { acct ->
+            sdkRoom.use("new account", make = { CoppiceAccount.open(createCfg, ks) }) { acct ->
                 val status = decodeOk(acct.call("""{"op":"status"}""".toByteArray()))
                 deviceId = status.getString("device_id")
 
@@ -448,6 +455,7 @@ internal suspend fun AndroidHaydnBetaController.completeOnboardingInternal(
                             withInvite = !inviteToken.isNullOrBlank(),
                             // A setup that is interrupted from here on is finished without the words.
                             backupKeysHex = backupSubkeys.hex(),
+                            accountLockHex = accountLockHex,
                             stagedNamespace = stagedNs,
                             accountIdHex = derived.accountIdHex,
                             deviceIdHex = deviceId,
@@ -586,10 +594,12 @@ internal suspend fun AndroidHaydnBetaController.completeOnboardingInternal(
                 pendingStatementPublicationJson = pendingPubJson,
                 pendingHandlePublications = onboardingPublications(chosenHandle, cleanName, effectiveRelayUrls),
                 handleDiscoveryReconciled = (restoreWords == null),
+                askedOwnAccountAtMs = PlatformCrypto.nowEpochMillis(),
                 archiveManifestSlotIdHex = backupSubkeys.archiveManifestSlotIdHex,
                 spaceToJoin = spaceToJoin.orEmpty(),
-            ).let { if (restoreWords != null) it.withNothingRestoredYet() else it }
-                .let { if (restoreWords != null && revokeOtherDevicesOnRestore) it.withOtherDevicesRemoved() else it },
+                accountLockHex = accountLockHex,
+            ).withTurns(listOfNotNull(JOIN_CHOSEN.takeIf { !spaceToJoin.isNullOrEmpty() }), System.currentTimeMillis(), ::laterMs).let { if (restoreWords != null) it.withNothingRestoredYet() else it }
+                .let { if (restoreWords == null) it else if (revokeOtherDevicesOnRestore) it.withOtherDevicesRemoved() else it.copy(oldPhoneStays = true) },
         )
         liveFencedConversations.clear()
         cachedOwnerSessions.clear()
@@ -597,6 +607,7 @@ internal suspend fun AndroidHaydnBetaController.completeOnboardingInternal(
         clearCachedKeyStores()
         verifiedStatementCache.clear()
         lastFullHousekeepingAtMs = 0L
+        forgetOwnAccount()
         forgetLoadedHistory()
         cachedRelayClient = null
         commitBundle(freshBundle)
@@ -617,7 +628,7 @@ internal suspend fun AndroidHaydnBetaController.completeOnboardingInternal(
 
         // Erase old account namespace ONLY AFTER staged namespace & encrypted bundle committed & cold-verified!
         if (previousAccountNs != stagedNs) {
-            if (cachedAccountNs == previousAccountNs) closeCachedAccount()
+            closeOpenAccount(previousAccountNs)
             invalidateCachedKeyStore(previousAccountNs)
             runCatching { CoppiceKeyStore.eraseNamespace(appContext, previousAccountNs) }
             runCatching { accountLeasePath(previousAccountNs).delete() }
@@ -642,6 +653,7 @@ internal suspend fun AndroidHaydnBetaController.completeOnboardingInternal(
                     expectedCreatorAccount = parsed.accountPin!!,
                     expectedOfferSha256 = parsed.offerSha256Pin!!,
                     strictOriginUrl = parsed.strictOriginUrl,
+                    creatorReal = parsed.realAccount,
                     atSetup = true,
                 )
                 if (!reserved) {
@@ -649,7 +661,7 @@ internal suspend fun AndroidHaydnBetaController.completeOnboardingInternal(
                 }
             }.onFailure {
                 // Debug builds only. Never the link, a name or an account ID.
-                if (isDebuggableBuild()) android.util.Log.w("HaydnSetup", "request not sent: ${it.javaClass.simpleName}: ${it.message}")
+                if (testBuild) android.util.Log.w("HaydnSetup", "request not sent: ${it.javaClass.simpleName}: ${it.message}")
                 commitBundle(
                     bundle.copy(
                         appState = bundle.appState.copy(
@@ -668,6 +680,7 @@ internal suspend fun AndroidHaydnBetaController.completeOnboardingInternal(
         runCatching { checkRemovalEverywhere() }
         // Layer 2 + Layer 3 automatic restore (on 24-word / .haydn-backup restore) or initial directory sync!
         if (restoreWords != null) {
+            keyForLateLists.keep(lockKey, SystemClock.elapsedRealtime())
             runCatching { restoreDirectoryAndArchiveFromRelayLocked(backupSubkeys) }
         } else {
             runCatching { syncRecoveryDirectoryLocked(force = false) }
@@ -675,6 +688,7 @@ internal suspend fun AndroidHaydnBetaController.completeOnboardingInternal(
         Unit
         } finally {
             backupSubkeys.zeroize()
+            lockKey.fill(0)
         }
     }
 }

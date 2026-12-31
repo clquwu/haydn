@@ -2,7 +2,6 @@ package chat.haydn.shared
 
 import kotlin.test.Test
 import kotlin.test.assertEquals
-import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
@@ -42,9 +41,6 @@ class MessageTextTest {
         val after = chat.withoutExpired(5)!!
         assertEquals(1, after.unreadCount)
         assertEquals(listOf("left"), after.unreadIds)
-        // An older version only kept the number.
-        assertEquals(1, chat.copy(unreadIds = emptyList()).withoutExpired(5)!!.unreadCount)
-        assertEquals(0, chat.copy(unreadIds = emptyList(), messages = chat.messages.take(1)).withoutExpired(5)!!.unreadCount)
     }
 
     @Test
@@ -68,8 +64,8 @@ class MessageTextTest {
 
     @Test
     fun aFileGoesWhereAsManyAsPossibleCanFetchIt() {
-        fun place(recipients: List<Set<String>>, own: List<String>, down: Set<String> = emptySet(), copies: Int = 1): StoredFile? {
-            val placement = MediaPlacement(recipients.withIndex().associate { (i, servers) -> "p$i" to servers }, own, copies)
+        fun place(recipients: List<Set<String>>, own: List<String>, down: Set<String> = emptySet(), copies: Int = 1, onAll: Boolean = false): StoredFile? {
+            val placement = MediaPlacement(recipients.withIndex().associate { (i, servers) -> "p$i" to servers }, own, copies, onAll)
             while (true) {
                 val server = placement.next() ?: break
                 if (server !in down) placement.accepted += server
@@ -78,25 +74,18 @@ class MessageTextTest {
         }
         // Seven people, six servers, and two of the servers are enough.
         val shared = listOf(setOf("a", "x"), setOf("b", "x"), setOf("c", "x"), setOf("d", "y"), setOf("e", "y"), setOf("e", "x"), setOf("a", "y"))
-        val (chosen, missing) = place(shared, listOf("own"))!!
-        assertTrue(missing.isEmpty() && chosen.size == 4 && "x" in chosen && "y" in chosen)
+        assertEquals(StoredFile(listOf("x", "y")), place(shared, listOf("own")))
+        assertEquals(4, place(shared, listOf("own"), onAll = true)!!.servers.size)
         val tooMany = place((1..5).map { setOf("s$it") } + listOf(setOf("s5")), listOf("own"))!!
         assertEquals(4, tooMany.servers.size)
-        assertEquals(1, tooMany.outOfReach.size, "five servers with nobody in common")
         assertTrue("s5" in tooMany.servers, "the server that two people use comes first")
-        assertEquals(emptySet(), place(listOf(setOf("a", "b")), listOf("own"), down = setOf("a"))?.outOfReach)
-        assertEquals(StoredFile(listOf("own"), setOf("p0")), place(listOf(setOf("a"), setOf("own")), listOf("own"), down = setOf("a")))
+        assertTrue("b" in place(listOf(setOf("a", "b")), listOf("own"), down = setOf("a"))!!.servers)
+        assertEquals(StoredFile(listOf("own")), place(listOf(setOf("a"), setOf("own")), listOf("own"), down = setOf("a")))
         assertNull(place(listOf(setOf("a"), setOf("b")), listOf("own"), down = setOf("a", "b")), "nobody could fetch it")
         // The other person uses the same servers as the sender.
         assertEquals(StoredFile(listOf("own2")), place(listOf(setOf("own1")), listOf("own1", "own2"), down = setOf("own1")))
         assertEquals(StoredFile(listOf("own1", "own2")), place(emptyList(), listOf("own1", "own2", "own3"), copies = 2))
         assertNull(place(emptyList(), emptyList()))
-    }
-
-    @Test
-    fun itSaysWhoDidNotGetAMessage() {
-        fun label(vararg names: String) = message("m").copy(notSentToNames = names.toList()).sentToSomeLabel()
-        assertEquals(listOf("Sent to some people", "Not sent to Ada", "Not sent to Ada, Bob and Cem"), listOf(label(), label("Ada"), label("Ada", "Bob", "Cem")))
     }
 
     @Test

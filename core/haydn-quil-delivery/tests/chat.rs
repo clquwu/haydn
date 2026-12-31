@@ -787,6 +787,45 @@ async fn with_a_proxy_nothing_goes_around_it() {
     assert_eq!(nodes.iter().map(|node| node.messages().len()).sum::<usize>(), before);
 }
 
+/// A proxy that doesn't answer, set while both phones ask all the time. From then on no node hears of them.
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_opens_without_a_proxy_that_was_just_set() {
+    let _clock = clock_stays().await;
+    let nodes = three_nodes().await;
+    let phones = two_phones(names(&nodes), 2);
+    let dead = {
+        let taken = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        taken.local_addr().unwrap().to_string()
+    };
+    let came = || nodes.iter().map(StandIn::connections).sum::<usize>();
+    let asking = async {
+        loop {
+            let _ = tokio::join!(phones[0].quil.receive(None), phones[1].quil.receive(None));
+            tokio::task::yield_now().await;
+        }
+    };
+    let changing = async {
+        for turn in 0..30u64 {
+            phones.iter().for_each(|phone| phone.quil.set_proxy(None));
+            let before = came();
+            while came() == before {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+            tokio::time::sleep(std::time::Duration::from_micros(turn * 100)).await;
+            phones.iter().for_each(|phone| phone.quil.set_proxy(Some(dead.clone())));
+            // What was already on its way to a node still counts there.
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            let then = came();
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            assert_eq!(came(), then, "turn {turn}");
+        }
+    };
+    tokio::select! {
+        _ = asking => unreachable!(),
+        done = tokio::time::timeout(std::time::Duration::from_secs(60), changing) => done.expect("all turns in time"),
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn whoever_needs_a_node_at_the_same_time_shares_one_connection() {
     let _clock = clock_stays().await;
@@ -979,6 +1018,30 @@ async fn two_phones_without_a_chat_can_write_letters() {
     ben.forget_chat(&chat.group).unwrap();
     assert!(ben.letters(&chat.group).unwrap().is_empty());
     assert!(ben.post(&chat.group, b"more").is_err());
+}
+
+/// Everybody in a group writes into the same letterbox, so more can wait there than a phone holds at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_full_letterbox_goes_on_where_it_stopped() {
+    let _clock = clock_stays().await;
+    let nodes = three_nodes().await;
+    let [(anna, chat, _a), (ben, _, _b)] = letterbox(&nodes, true);
+    let letters: Vec<Vec<u8>> = (0..150u8).map(|n| vec![n; 3_000]).collect();
+    for some in letters.chunks(10) {
+        some.iter().for_each(|letter| anna.post(&chat.group, letter).unwrap());
+        assert!(anna.send(&chat.group).await.unwrap().refused.is_empty());
+    }
+    let mut found = Vec::new();
+    for round in 0..3 {
+        let read = ben.receive(None).await.unwrap();
+        assert_eq!(read.unread.contains(&chat.group), round < 2, "round {round}");
+        let some = ben.letters(&chat.group).unwrap();
+        assert!(some.len() <= 64);
+        ben.took(&chat.group, some.last().unwrap().0).unwrap();
+        found.extend(some.into_iter().map(|(_, letter)| letter));
+    }
+    found.sort();
+    assert_eq!(found, letters);
 }
 
 #[tokio::test(flavor = "multi_thread")]

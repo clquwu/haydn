@@ -61,9 +61,8 @@ class ReadReceiptsTest {
     }
 
     @Test
-    fun theyAreOnForAccountsFromBeforeThatNeverHadTheChoice() {
+    fun whoTurnedThemOffKeepsThemOff() {
         val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
-        assertTrue(json.decodeFromString<HaydnAppState>("""{"readReceiptsEnabled":false}""").readReceiptsEnabled)
         val off = HaydnAppState(readReceiptsEnabled = false)
         assertEquals(off, json.decodeFromString(json.encodeToString(off)))
     }

@@ -189,7 +189,7 @@ internal suspend fun AndroidHaydnBetaController.approveDeviceLinkRequestInternal
                                 .toByteArray(Charsets.UTF_8),
                         ),
                     ).getJSONObject("statement").toString()
-                }
+                }.also { checkAccountLockLocked(seed) }
             } finally {
                 seed.fill(0)
             }
@@ -262,7 +262,7 @@ internal suspend fun AndroidHaydnBetaController.approveDeviceLinkRequestInternal
         runCatching { deliverPairingReplyLocked() }
         updateChatServers(now = true)
         bundle.appState.linkedDevices.first { it.deviceIdHex == req.deviceIdHex }
-    }.onFailure { if (isDebuggableBuild()) android.util.Log.w("HaydnLink", "not approved", it) }
+    }.onFailure { if (testBuild) android.util.Log.w("HaydnLink", "not approved", it) }
 }
 
 /** Sends the saved answer until the server has it or no longer wants it. */
@@ -338,7 +338,7 @@ internal suspend fun AndroidHaydnBetaController.revokeLinkedDeviceInternal(
                             .toByteArray(Charsets.UTF_8),
                     ),
                 ).getJSONObject("statement").toString()
-            }
+            }.also { checkAccountLockLocked(seed) }
         } finally {
             seed.fill(0)
         }

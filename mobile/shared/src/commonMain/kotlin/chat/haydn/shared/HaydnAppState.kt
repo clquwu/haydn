@@ -5,6 +5,7 @@ import kotlinx.serialization.EncodeDefault.Mode.NEVER
 import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.Transient
 
 const val WAITING_FOR_USERNAME = "Waiting for username to be set"
 const val WAITING_TO_REMOVE_USERNAME = "Waiting to remove username"
@@ -21,12 +22,18 @@ enum class StorageInitState {
     FRESH,
     READY,
     LOCKED_OR_CORRUPTED,
+    /** The account is whole, and its keys open again once the phone is unlocked with its PIN or fingerprint. */
+    WAITS_FOR_UNLOCK,
 }
 
 @Serializable
 data class HaydnAppState(
     val storageInitState: StorageInitState = StorageInitState.INITIALIZING,
     val hasPendingRestore: Boolean = false,
+    /** Nothing can open the saved account any more, so starting over may be offered. */
+    @Transient val accountLost: Boolean = false,
+    /** By message. */
+    @Transient val largeFiles: Map<String, LargeFileView> = emptyMap(),
     val isOnboarded: Boolean = false,
     val meName: String = "",
     val meHandle: String = "",
@@ -37,31 +44,27 @@ data class HaydnAppState(
     val pendingHandlePublishOrigins: List<String> = emptyList(),
     val pendingHandleUnpublishOrigins: List<String> = emptyList(),
     val handleDiscoveryUnknown: Boolean = false,
-    /** Members of a group are still being connected with this phone. */
-    val connectingMembers: Boolean = false,
     val meAccountIdHex: String = "",
     /** By account, also this one, the hash of its picture. The pictures are in files of their own. */
     val pictures: Map<String, String> = emptyMap(),
     val meDeviceIdHex: String = "",
     val wordsSaved: Boolean = false,
     val showProgressiveRecoveryNudge: Boolean = false,
-    val twoWayExchangesCompleted: Int = 0,
     val relayUrls: List<String> = listOf("http://127.0.0.1:8787"),
     val relayConnected: Boolean = false,
+    /** Only one server answers, and it would see the IP address and the account together. */
+    val waitsForServers: Boolean = false,
+    /** Somebody used the 24 words on another phone, and this one is off the account's list since then. */
+    val replacedAtMs: Long = 0L,
+    /** Chats whose servers are all gone. Nothing reaches the other person there. */
+    val chatsCutOff: Set<String> = emptySet(),
     val relayOperatorLabel: String = "Not connected to a server yet",
-    val relayAttestationStatus: RelayAttestationStatus = RelayAttestationStatus.UNKNOWN,
-    val relayAttestationSummary: String = "",
-    val pinnedTeeMeasurements: List<String> = emptyList(),
     /** Optional SOCKS5 proxy (`host:port`, e.g. `127.0.0.1:9050` for Tor/Orbot). Fail-closed when set! */
     val socks5ProxyAddress: String = "",
-    /** Optional 2-hop OHTTP gateway origin URL (e.g. `https://gateway.haydn.example`). Fail-closed when set! */
-    val ohttpGatewayUrl: String = "",
     val hideIpFromContacts: Boolean = false,
     val keepChatsOnTwoServers: Boolean = true,
     /** See `Quilibrium.kt`. Only in chats where both people have it on, and only while the app knows nodes. */
     val messagesOverQuilibrium: Boolean = true,
-    /** Files then only come through the servers. */
-    val hideFromSia: Boolean = false,
     val genericLockscreenAlerts: Boolean = true,
     /** Keeps checking for calls and messages while the app is closed. */
     val stayConnected: Boolean = true,
@@ -69,6 +72,8 @@ data class HaydnAppState(
     val messageBackupEnabled: Boolean = true,
     /** Set once the message backup is full: it only has messages that are newer than this. */
     val messageBackupKeepsSinceMs: Long = 0L,
+    /** Every message up to then is in the message backup on a server. 0 before the first time. */
+    val messagesSavedUpToMs: Long = 0L,
     /** Since when no server takes the message backup. 0 when it works. */
     val messageBackupFailsSinceMs: Long = 0L,
     /** Since when some older messages on this phone can't be read for the backup. */
@@ -79,11 +84,18 @@ data class HaydnAppState(
     val oldBackupsToDelete: Int = 0,
     /** No server has the contact list as it is now. */
     val contactListNotSaved: Boolean = false,
+    /** When a server got it the last time. */
+    val contactListSavedAtMs: Long = 0L,
     /** Chats that didn't fit into the contact backup. */
     val chatsNotInBackup: Int = 0,
+    /** Chats that are in it, but without their name. */
+    val namesNotInBackup: Int = 0,
+    /** Chats and own groups that are in it, but without what they need to go on after a restore. */
+    val chatsThatStopAfterRestore: Int = 0,
     /** The same for Spaces. */
     val spacesNotInBackup: Int = 0,
-    /** Until December 2026 this was saved as off, without a way to turn it on. Its new name leaves that behind. */
+    /** The Spaces in the newest contact list that a server has. Without theirs, an owner who loses this phone loses the Space. */
+    val spacesInBackup: Set<String> = emptySet(),
     @SerialName("readReceipts") val readReceiptsEnabled: Boolean = true,
     /** Both people have to have it on, like with [readReceiptsEnabled]. */
     val typingIndicatorEnabled: Boolean = true,
@@ -103,6 +115,8 @@ data class HaydnAppState(
     val pendingHandleRequests: List<PendingHandleRequest> = emptyList(),
     val activeInviteCode: String? = null,
     val activeInviteLink: String? = null,
+    /** Invites that nobody used yet, the newest first. The one above is one of them, until somebody answers it. */
+    val openInvites: List<OpenInvite> = emptyList(),
     val linkedDevices: List<LinkedDeviceInfo> = emptyList(),
     /** Servers that may still accept a removed device, because they haven't confirmed the account's new record. */
     val removalNotConfirmedBy: List<String> = emptyList(),
@@ -110,23 +124,24 @@ data class HaydnAppState(
     val spaceHubUrls: List<String> = listOf("http://127.0.0.1:8788"),
     val spaces: List<BetaSpace> = emptyList(),
     val deletedSpaces: List<DeletedSpace> = emptyList(),
-    /** From a restore. Their servers haven't answered yet. */
+    /** From a restore, and not open again yet. */
     val waitingSpaces: List<RecoverySpaceEntry> = emptyList(),
+    /** Those of them that this phone hasn't asked for yet, because their time comes later. */
+    val spacesOpenLater: Set<String> = emptySet(),
+    /** The Space chosen while setting up the account isn't joined yet. */
+    val joinsChosenSpace: Boolean = false,
     val accountDeletion: AccountDeletion? = null,
     val activeSpaceId: String? = null,
     /** Up to when each Space hub told about news, by its own clock. */
     val spaceNewsUpToMs: Map<String, Long> = emptyMap(),
     val activeSpaceChannelId: String? = null,
     val favoriteGifs: List<GifSearchItem> = emptyList(),
+    /** By the ID of the file. */
+    val lostFiles: Map<String, LostFile> = emptyMap(),
     /** A request to chat that waited on this phone couldn't be sent. Stays until the user has seen it. */
     val requestNotSent: Boolean = false,
     val lastSyncLabel: String = "Ready",
     val lastError: String? = null,
-    /**
-     * Honesty flag (`AGENTS.md` §2.3): true ONLY when the active conversation is backed
-     * by real `coppice-client` post-quantum keys & transport.
-     */
-    val realCoppiceEncryptionActive: Boolean = false,
 ) {
     // Audit H-09: never silently redirect sends to an arbitrary first conversation when activeConversationId is unset/stale!
     val activeConversation: BetaConversation?
@@ -145,41 +160,27 @@ data class HaydnAppState(
         else -> if (inSettings) "No public username" else "Invite only · No public username"
     }
 
-    fun searchVisibleMessages(query: String): List<LocalSearchHit> = conversations.searchVisible(query, enough = Int.MAX_VALUE).first
-
     /** Nobody else can use the invite [token] any more, so it isn't shown any more. A newer one stays. */
     fun withoutInvite(token: String): HaydnAppState = if (activeInviteCode == token) copy(activeInviteCode = null, activeInviteLink = null) else this
 
     /** With a proxy everything goes through it, so calls can't connect directly either. */
     val callsHideIp: Boolean get() = hideIpFromContacts || socks5ProxyAddress.isNotBlank()
 
-    /** With a proxy everything goes through it, and the way to the Sia nodes can't. */
-    val readsFromSia: Boolean get() = !hideFromSia && socks5ProxyAddress.isBlank()
-
     /** Plain-language "Who can see what?" rows reflecting actual active settings. */
     fun privacyTransparencyRows(list: ServerList? = null, canUseQuilibrium: Boolean = false, readsQuilibrium: Boolean = false): List<PrivacyObserverRow> = listOf(
         PrivacyObserverRow(
             observer = "Message content & voice notes",
-            visibility = if (realCoppiceEncryptionActive) {
-                "Only the people in each chat can read your messages and listen to voice notes."
-            } else {
-                "Preview only. Connect to a server to start private encrypted chats."
-            },
+            visibility = "Only the people in each chat can read your messages and listen to voice notes. To be sure who that is, compare security codes.",
         ),
         PrivacyObserverRow(
             observer = "Servers that deliver your messages",
-            visibility = (if (realCoppiceEncryptionActive) {
-                "These servers can’t read your messages, files, the names on invites, or requests to chat. They do know which accounts chat with each other, and when. "
-            } else {
-                "Preview messages aren’t encrypted. "
-            }) + (when {
+            visibility = "These servers can’t read your messages, files, the names on invites, or requests to chat. They see two accounts that were made for this chat, when you write, and how much. They could work out who is behind them, and keep records. " + (when {
                 socks5ProxyAddress.isNotBlank() ->
                     "They see the address of your proxy, not your own."
-                relayUrls.any { OhttpRoutingPolicy.hasNoWay(it, relayUrls, ohttpGatewayUrl) } ->
-                    "Your gateway is also your only server, so nobody can hide your IP address from it. Haydn sends it nothing until you add another server or remove the gateway."
-                OhttpRoutingPolicy.isAutoTwoHopActive(relayUrls, ohttpGatewayUrl) ->
-                    "Your requests go through a second server, which sees your IP address but can’t read them. The server that reads them doesn’t see your IP address. If the same operator runs both, it could still link your IP address to your account. " +
+                OhttpRoutingPolicy.isAutoTwoHopActive(relayUrls) ->
+                    "Your requests go through a second server, which sees your IP address but can’t read them. The server that reads them doesn’t see your IP address. If the same people run both, or the two share records, they could link your IP address to your account. " +
                         (if (list?.hasSeveralOperators != true) "Haydn runs all of its own servers today. " else "Settings shows who runs each server. ") +
+                        (if (list != null && ServerChoice(list).run { passers.isNotEmpty() && relayUrls.all(::isListed) }) "The second server is run by somebody else and keeps none of your chats. While it doesn’t answer, one of the others does its work. " else "") +
                         "During a call, the call server sees both."
                 else ->
                     "With only one server, it also sees your IP address. To hide it, add a second server from somebody else, or a proxy such as Tor."
@@ -201,11 +202,7 @@ data class HaydnAppState(
         ),
         PrivacyObserverRow(
             observer = "Sia nodes that store files",
-            visibility = "Sia is a network of computers that many people run. Photos, voice notes and files are stored there in encrypted pieces. " + when {
-                socks5ProxyAddress.isNotBlank() -> "You use a proxy, so files come through your servers, and the nodes don’t see your IP address."
-                hideFromSia -> "Files come to you through your servers, so the nodes don’t see your IP address."
-                else -> "When your phone loads one from there, the nodes see your IP address and which pieces it takes, but not who you are or what’s inside. To prevent that, turn on “Hide from Sia nodes”."
-            },
+            visibility = "Sia is a network of computers that many people run. Your servers keep photos, voice notes and files there in encrypted pieces, and get them back for you. The nodes don’t see your IP address, aren’t told who you are, and can’t see what’s inside.",
         ),
         PrivacyObserverRow(
             observer = "When you read a message",
@@ -240,18 +237,14 @@ data class HaydnAppState(
         PrivacyObserverRow(
             observer = "Message history backup",
             visibility = if (messageBackupEnabled) {
-                if (realCoppiceEncryptionActive) {
-                    "On by default. Chat history is encrypted on this device into fixed-size chunks before it’s saved on your servers, so your 24 recovery words restore your chats."
-                } else {
-                    "Message backup is on."
-                }
+                "On by default. Chat history is encrypted on this device into fixed-size chunks before it’s saved on your servers, so your 24 recovery words restore your chats."
             } else {
                 "Off. Your 24 recovery words restore your account and contacts, not old messages."
             },
         ),
         PrivacyObserverRow(
             observer = "Hiding & disappearing messages",
-            visibility = "“Hide on this phone” only hides the message here. Others can still see it. Disappearing messages are deleted from every phone in the chat when their time is up. A phone that is off, or has closed Haydn, deletes them the next time Haydn runs. Someone can still copy or photograph them first. The same goes for messages you edit or delete for everyone.",
+            visibility = "“Hide on this phone” only hides the message here. Others can still see it. Haydn deletes disappearing messages on every phone in the chat when their time is up. A phone that is off, or has closed Haydn, deletes them the next time Haydn runs. Someone can still copy or photograph them first. The same goes for messages you edit or delete for everyone.",
         ),
         PrivacyObserverRow(
             observer = "Spaces",
@@ -287,9 +280,11 @@ data class BetaConversation(
     val memberNames: List<String> = emptyList(),
     val trustStatus: BetaTrustStatus = BetaTrustStatus.UNVERIFIED,
     val verifiedDateLabel: String = "",
+    /** The user checked the security code with another phone of this person, before this chat. */
+    val isNewPhoneSinceCheck: Boolean = false,
     val safetyCode: String = "",
     val unreadCount: Int = 0,
-    /** The messages behind [unreadCount]. Older versions of the app only kept the number. */
+    /** The messages behind [unreadCount]. */
     val unreadIds: List<String> = emptyList(),
     val isLocked: Boolean = false,
     val isReadOnlyArchive: Boolean = false,
@@ -306,8 +301,6 @@ data class BetaConversation(
     val disappearingSetAtMs: Long = 0L,
     /** The event that set it, which decides between two changes made at the same moment. */
     val disappearingSetBy: String = "",
-    /** Only carries group messages between two members who have no chat of their own. Never shown. */
-    val groupOnly: Boolean = false,
     /** The other person also uses this server for the chat. Contacting it shows it this phone, so the user decides. */
     val offeredServer: String = "",
     /** The newest message from the other person that they were told is read. */
@@ -315,8 +308,6 @@ data class BetaConversation(
     /** My messages up to this time (by this phone's clock) were read, as the other person said at [readByPeerAtMs]. */
     val readByPeerUpToMs: Long = 0L,
     val readByPeerAtMs: Long = 0L,
-    /** The username service could read the first hello. Kept here because older messages aren't always loaded. */
-    val firstHelloWasReadable: Boolean = false,
     /** New messages here don't alert. Calls still ring. */
     val muted: Boolean = false,
     /** When it was pinned to the top of the list. 0 means it isn't. */
@@ -325,7 +316,18 @@ data class BetaConversation(
     val markedUnread: Boolean = false,
     /** Nothing from this person reaches this phone any more. */
     val blocked: Boolean = false,
+    /** Of a group. Only for the screen. */
+    val groupMembers: List<GroupMember> = emptyList(),
+    /** Whether this account made that group, so it can change it. */
+    val ownsGroup: Boolean = false,
+    /** One of the two has a new phone since then, and the chat gets new keys. What is written now waits. Only for the screen. */
+    val waitsSinceMs: Long = 0L,
+    /** The number that this chat had at first. It gets another one with new keys. Only for the screen. */
+    val firstId: String = "",
 )
+
+@Serializable
+data class GroupMember(val account: String, val name: String, val isOwner: Boolean, val isMe: Boolean)
 
 @Serializable
 enum class BetaTrustStatus {
@@ -333,6 +335,23 @@ enum class BetaTrustStatus {
     VERIFIED,
     KEY_CHANGED,
 }
+
+/** Where an encrypted file is and how it opens, see `FilePieces.kt`. */
+@OptIn(ExperimentalSerializationApi::class)
+@Serializable
+data class ChatFile(
+    /** In a Space the same as [listHash]. */
+    val id: String,
+    val keyHex: String,
+    /** The SHA-256 of the list that the file begins with. Whatever a server gives is checked against it before it is decrypted. */
+    val listHash: String,
+    val sizeBytes: Long,
+    /** Which servers have it. Empty for one that came straight from the other phone, and in a Space. */
+    @EncodeDefault(NEVER) val servers: List<String> = emptyList(),
+    /** Of a photo, the way it is shown. 0 if unknown. */
+    @EncodeDefault(NEVER) val width: Int = 0,
+    @EncodeDefault(NEVER) val height: Int = 0,
+)
 
 /** Every change saves all recent messages again, so what is usually empty isn't written. */
 @OptIn(ExperimentalSerializationApi::class)
@@ -345,7 +364,7 @@ data class BetaMessage(
     val outboxSequence: Long? = null,
     val fromMe: Boolean,
     val senderName: String?,
-    /** In a group, the account it really came from, because names change. Older versions didn't keep it. */
+    /** In a group, the account it really came from, because names change. */
     val senderAccount: String? = null,
     val text: String? = null,
     val replyToEventIdHex: String? = null,
@@ -354,37 +373,26 @@ data class BetaMessage(
     val replyExpiresAtMs: Long? = null,
     @EncodeDefault(NEVER) val reactions: Map<String, String> = emptyMap(),
     val voiceDurationMs: Int? = null,
-    val voiceObjectIdHex: String? = null,
-    val voiceKeyHex: String? = null,
-    val voiceSha256Hex: String? = null,
-    val voiceLocalPath: String? = null,
     val voiceCaption: String? = null,
     val fileName: String? = null,
     val fileMimeType: String? = null,
     val fileSizeLabel: String? = null,
-    /** A photo without a preview, mostly because it is small anyway. */
-    @EncodeDefault(NEVER) val isSmallPhoto: Boolean = false,
-    val fileObjectIdHex: String? = null,
-    val fileKeyHex: String? = null,
-    val fileSha256Hex: String? = null,
-    /** Audit R7-M20: authenticated mirror operator URLs carried inside encrypted event ref. */
-    @EncodeDefault(NEVER) val mediaMirrors: List<String> = emptyList(),
-    /** Audit R7-M17: distinguishes pre-enrollment relay-visible handle introductions from Coppice E2EE chat messages. */
-    @EncodeDefault(NEVER) val isPreEnrollmentPlaintextIntro: Boolean = false,
+    /** Only of a video from an app that says so. */
+    @EncodeDefault(NEVER) val video: VideoLook? = null,
+    /** What was sent, also of a voice note. Null for a [largeFileIdHex]. */
+    @EncodeDefault(NEVER) val file: ChatFile? = null,
+    /** A file that comes in pieces, see [HaydnAppState.largeFiles]. */
+    @EncodeDefault(NEVER) val largeFileIdHex: String? = null,
     val createdAtMs: Long,
     val timeLabel: String,
     val delivery: BetaDeliveryStatus? = null,
-    /** Accounts of the group members who don't have a copy of this message yet. */
-    @EncodeDefault(NEVER) val notSentTo: List<String> = emptyList(),
-    /** Some already have it, and the copies for others are still on their way. */
-    @EncodeDefault(NEVER) val copiesWaiting: Boolean = false,
-    /** Their names, only filled in for the screen. */
-    @EncodeDefault(NEVER) val notSentToNames: List<String> = emptyList(),
     @EncodeDefault(NEVER) val hiddenLocally: Boolean = false,
     /** When this phone deletes the message. Null keeps it. */
     val expiresAtMs: Long? = null,
     /** A line about the chat itself, such as a timer change. Not something a person wrote. */
     @EncodeDefault(NEVER) val isNotice: Boolean = false,
+    /** Such a line that asks the user to look at who is in the group. */
+    @EncodeDefault(NEVER) val opensMembers: Boolean = false,
     /** When its sender changed the text last, by the sender's clock. */
     @EncodeDefault(NEVER) val editedAtMs: Long? = null,
     /** Its sender deleted it for everyone, so nothing but its place is left. */
@@ -393,13 +401,30 @@ data class BetaMessage(
     @EncodeDefault(NEVER) val viewOnce: Boolean = false,
 )
 
+enum class LargeFileState {
+    /** The other person sent it, and nobody asked for it yet. */
+    OFFERED,
+    /** Until both phones are there. */
+    WAITS,
+    /** The servers pass on no more of it today, see `PassedOn.kt`. */
+    WAITS_FOR_TOMORROW,
+    ON_SERVERS,
+    /** The other phone has it. */
+    ARRIVED,
+    /** It is on this phone. */
+    HERE,
+    /** The servers of a group no longer have it. */
+    GONE,
+}
+
+/** Where a large file is. How much of one that moves is through says [HaydnBetaController.largeFileProgress]. */
+data class LargeFileView(val state: LargeFileState, val mine: Boolean)
+
 @Serializable
 enum class BetaDeliveryStatus {
     QUEUED_OFFLINE,
     SENDING,
     SENT_TO_RELAY,
-    /** Not everyone in the group got it. */
-    SENT_TO_SOME,
     DELIVERED_TO_DEVICE,
     QUARANTINED_REVOKED,
     FAILED,

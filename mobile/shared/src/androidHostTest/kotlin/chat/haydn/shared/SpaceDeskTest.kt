@@ -16,6 +16,8 @@ class SpaceDeskTest {
         assertEquals("2 hours.", after(120 * 60_000L))
         assertEquals("24 hours.", after(24 * 3_600_000L))
         assertEquals("7 days.", after(7 * 24 * 3_600_000L))
+        for ((ms, text) in listOf(3_600_000L to "60 minutes.", 86_400_000L to "24 hours.", 604_800_000L to "7 days.")) assertEquals(text, after(ms + 4_000), "the hub's clock is ahead")
+        assertEquals("1 minute.", after(3_000))
         assertEquals(HaydnErrorCopy.TIMEOUT, timeoutText(0), "it ended meanwhile, or nobody knows")
     }
 

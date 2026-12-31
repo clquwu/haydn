@@ -3,6 +3,7 @@ package chat.haydn.shared
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.Network
+import android.net.NetworkCapabilities
 import java.net.HttpURLConnection
 import java.util.Collections
 import java.util.WeakHashMap
@@ -29,6 +30,11 @@ object NetworkWatch {
     /** Goes up each time the phone is online again, which is a good moment to look for messages. */
     val returns: StateFlow<Int> = returnsFlow.asStateFlow()
 
+    /** Mobile data, or a Wi-Fi that somebody pays for by the amount. */
+    val metered: StateFlow<Boolean> get() = meteredFlow.asStateFlow()
+    val isMetered: Boolean get() = meteredFlow.value
+    private val meteredFlow = MutableStateFlow(false)
+
     /** Ends what isn't an [HttpURLConnection]. */
     @Volatile internal var endOthers: () -> Unit = {}
 
@@ -42,17 +48,29 @@ object NetworkWatch {
                 override fun onAvailable(network: Network) {
                     onlineFlow.value = true
                     returnsFlow.update { it + 1 }
+                    CrashTrail.step(CrashStep.ONLINE)
+                }
+
+                override fun onCapabilitiesChanged(network: Network, now: NetworkCapabilities) {
+                    meteredFlow.value = !now.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+                    CrashTrail.network(
+                        when {
+                            now.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "Wi-Fi"
+                            now.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "mobile"
+                            else -> "other"
+                        },
+                    )
                 }
 
                 override fun onLost(network: Network) {
                     onlineFlow.value = false
+                    CrashTrail.step(CrashStep.OFFLINE)
+                    CrashTrail.network("none")
                     endAll(closer)
                 }
             })
         }
     }
-
-    fun endAll() = endAll(closer)
 
     /** Only those open right now. By the time [closer] gets to them, new ones may use another network. */
     internal fun endAll(closer: Executor) {

@@ -17,15 +17,31 @@ internal fun Result<*>.saysDeleted(): Boolean = (exceptionOrNull() as? SpaceHttp
 
 internal fun Result<*>.saysUnknown(): Boolean = (exceptionOrNull() as? SpaceHttpStatusException)?.statusCode == 404
 
+/**
+ * Whether none of [hubs] has the Space with this account in it any more. One server alone ends no Space that is on others too, so
+ * whoever says it has to be the main hub, and this asks the others. One that is silent could still have it.
+ */
+internal suspend fun HttpSpaceClient.isOverOn(hubs: List<String>, spaceId: String): Boolean = hubs.all { hub ->
+    val there = runCatching { manifest(hub, spaceId) }
+    (there.exceptionOrNull() as? CancellationException)?.let { throw it }
+    there.saysDeleted() || there.saysUnknown() || there.getOrNull()?.let { it.spaceId == spaceId && !it.isForMember } == true
+}
+
+/** For a Space that isn't on this phone yet, so nothing says which hub is its main one. */
+internal suspend fun HttpSpaceClient.isDeletedOnAll(hubs: List<String>, spaceId: String): Boolean = hubs.isNotEmpty() && hubs.all { hub ->
+    val there = runCatching { manifest(hub, spaceId) }
+    (there.exceptionOrNull() as? CancellationException)?.let { throw it }
+    there.saysDeleted()
+}
+
 /** Deletes a Space of this account on every hub. Hubs that don't answer are asked again later. */
 internal suspend fun AndroidHaydnBetaController.deleteSpaceNow(spaceId: String) = spaceHubUpkeep.lock.withLock {
     val app = state.value
     val space = app.spaces.firstOrNull { it.id == spaceId } ?: return@withLock
-    if (space.manifest.founderAccountHex != app.meAccountIdHex) throw NotDoneException("Only the owner can delete a Space.")
+    if (!space.isMine) throw NotDoneException("Only the owner can delete a Space.")
     val hubs = space.hubsWithCopy
-    val me = app.meAccountIdHex
     val proof = if (hubs.size == 1) "" else (listOf(space.activeHubUrl).filter { it in hubs } + hubs).distinct()
-        .firstNotNullOfOrNull { hub -> quietly { spaceClient().ownerProof(hub, me, spaceId) } } ?: space.ownerProof
+        .firstNotNullOfOrNull { hub -> quietly { spaceClient(spaceId).ownerProof(hub, spaceId) } } ?: space.ownerProof
     // Before the first hub does it: the answer can get lost, and then no hub can show any more who owns the Space.
     serializedTx { changeSpaceLocked(spaceId) { it.copy(deletionAsked = true, ownerProof = proof) } }
     // The main hub comes last. Until then the Space stays here too, for when the app is closed halfway.
@@ -40,15 +56,18 @@ internal suspend fun AndroidHaydnBetaController.deleteSpaceNow(spaceId: String) 
     // A refresh may have noticed it meanwhile.
     serializedTx {
         val left = bundle.appState.withoutDeletedSpace(spaceId, waiting).updateDeletedSpace(spaceId) { it.stillWaitingFor(waiting) }
-        commitBundle(bundle.copy(appState = left))
+        commitBundle(bundle.copy(appState = left).accountOver(spaceId, waiting))
     }
 }
+
+/** Once every hub deleted the Space. */
+private fun PersistedBetaBundle.accountOver(spaceId: String, waiting: List<String>) = if (waiting.isEmpty()) withSpaceAccount(spaceId) { it.copy(isOver = true) } else this
 
 internal suspend fun AndroidHaydnBetaController.finishDeletingSpaces() {
     for (space in state.value.deletedSpaces.filter { it.waitingFor.isNotEmpty() }) {
         val waiting = space.waitingFor.filterNot { deleteSpaceOn(it, space.id, space.ownerProof) == DELETED }
         if (waiting == space.waitingFor) continue
-        serializedTx { commitBundle(bundle.copy(appState = bundle.appState.updateDeletedSpace(space.id) { it.stillWaitingFor(waiting) })) }
+        serializedTx { commitBundle(bundle.copy(appState = bundle.appState.updateDeletedSpace(space.id) { it.stillWaitingFor(waiting) }).accountOver(space.id, waiting)) }
     }
 }
 
@@ -59,31 +78,35 @@ private const val DELETED = 204
 /** The hub is there and knows the Space, but the user has to do something else first, or wait. */
 internal fun isRefusal(status: Int?): Boolean = status in listOf(401, 409, 429)
 
-/** Takes a Space off this phone without its hubs, which are forgotten too unless another Space is on them. */
-internal suspend fun AndroidHaydnBetaController.forgetSpaceNow(spaceId: String) =
-    serializedTx { commitBundle(bundle.withoutSpace(spaceId)) }
+/** Takes a Space off this phone without its hubs, together with the account for it. A hub that is gone for good must not hold up deleting everything. */
+internal suspend fun AndroidHaydnBetaController.forgetSpaceNow(spaceId: String) {
+    val vaults = serializedTx {
+        commitBundle(bundle.withoutSpace(spaceId))
+        bundle.vaultsToLeave(spaceId)
+    }
+    vaults.forEach { leaveGroupInternal(it) }
+}
 
 internal fun PersistedBetaBundle.withoutSpace(spaceId: String): PersistedBetaBundle {
     val space = appState.spaces.firstOrNull { it.id == spaceId }
     val (waiting, others) = pendingSpaceRestores.partition { it.spaceId == spaceId }
     if (space == null && waiting.isEmpty()) return this
     val left = appState.spaces.filterNot { it.id == spaceId }
-    val hubs = space?.run { hubs + agreedHubs.orEmpty() + activeHubUrl + leavingHubs.keys }.orEmpty() + waiting.map { it.hubUrl }
     return copy(
         appState = appState.copy(spaces = left).withActiveSpaceIn(left),
         pendingSpaceRestores = others,
         removedSpaces = removedSpaces + spaceId,
-        knownSpaceHubs = knownSpaceHubs - (hubs - others.map { it.hubUrl }.toSet()).toSet(),
-    ).rememberingSpaceHubs()
+        spaceAccounts = spaceAccounts - spaceId,
+    )
 }
 
 private suspend fun AndroidHaydnBetaController.deleteSpaceOn(hub: String, spaceId: String, ownerProof: String): Int =
-    spaceClient().deleteSpaceOn(hub, state.value.meAccountIdHex, spaceId, ownerProof)
+    spaceClient(spaceId).deleteSpaceOn(hub, spaceId, ownerProof)
 
 /** [DELETED] once [hub] doesn't have the Space any more, or what it said instead. 0 if it didn't say anything. */
-internal suspend fun HttpSpaceClient.deleteSpaceOn(hub: String, me: String, spaceId: String, ownerProof: String): Int {
+internal suspend fun HttpSpaceClient.deleteSpaceOn(hub: String, spaceId: String, ownerProof: String): Int {
     suspend fun ask(): Int = try {
-        deleteSpace(hub, me, spaceId)
+        deleteSpace(hub, spaceId)
         DELETED
     } catch (e: SpaceHttpStatusException) {
         e.statusCode
@@ -94,24 +117,24 @@ internal suspend fun HttpSpaceClient.deleteSpaceOn(hub: String, me: String, spac
     }
     var answer = ask()
     if (answer == 403 && ownerProof.isNotEmpty()) {
-        quietly { applyReplicationSnapshot(hub, me, spaceId, ownerProof) }
+        quietly { applyReplicationSnapshot(hub, spaceId, ownerProof) }
         answer = ask()
     }
-    return if (answer == 410 || answer == 404 && isWithout(hub, me, spaceId)) DELETED else answer
+    return if (answer == 410 || answer == 404 && isWithout(hub, spaceId)) DELETED else answer
 }
 
 /**
  * What tells another hub that this account became the owner of a Space: a copy without messages and without other members.
  * Empty if the account made the Space, which every hub knows. Null if [hub] doesn't know this account as the owner.
  */
-internal suspend fun HttpSpaceClient.ownerProof(hub: String, me: String, spaceId: String): String? {
-    val copy = Json.parseToJsonElement(exportReplicationSnapshot(hub, me, spaceId, Long.MAX_VALUE, "").raw).jsonObject
+internal suspend fun HttpSpaceClient.ownerProof(hub: String, spaceId: String): String? {
+    val copy = Json.parseToJsonElement(exportReplicationSnapshot(hub, spaceId, Long.MAX_VALUE, "").raw).jsonObject
     val manifest = copy.getValue("manifest").jsonObject
     if (manifest["founder_account_hex"]?.jsonPrimitive?.content != me) return null
     val origin = copy["origin"] as? JsonObject
     if ((origin?.get("changes") as? JsonArray).isNullOrEmpty()) return ""
     val member = copy.getValue("members").jsonObject.getValue(me)
-    val leaf = SpaceMerkleVerifier.memberLeafHash(readable.decodeFromJsonElement<SpaceMemberInfo>(member))
+    val leaf = memberLeafHash(readable.decodeFromJsonElement<SpaceMemberInfo>(member))
     // Hubs compare these with the members in the copy.
     val roots = mapOf(
         "membership_root_hex" to JsonPrimitive(leaf.toHexLower()),
@@ -129,6 +152,6 @@ internal suspend fun HttpSpaceClient.ownerProof(hub: String, me: String, spaceId
 
 private val readable = Json { ignoreUnknownKeys = true }
 
-/** A hub that is too old to delete a Space answers 404 as well, but still shows it. */
-internal suspend fun HttpSpaceClient.isWithout(hub: String, me: String, spaceId: String): Boolean =
-    (runCatching { hasSpace(hub, me, spaceId) }.exceptionOrNull() as? SpaceHttpStatusException)?.statusCode in listOf(404, 410)
+/** A hub could say that there is no such Space, only to go on showing it. */
+internal suspend fun HttpSpaceClient.isWithout(hub: String, spaceId: String): Boolean =
+    (runCatching { hasSpace(hub, spaceId) }.exceptionOrNull() as? SpaceHttpStatusException)?.statusCode in listOf(404, 410)

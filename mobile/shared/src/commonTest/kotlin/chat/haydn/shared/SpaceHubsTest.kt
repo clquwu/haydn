@@ -14,6 +14,7 @@ class SpaceHubsTest {
         activeHubUrl = first,
         messagesByChannel = mapOf("general" to listOf(message)),
         seenSeqByChannel = mapOf("general" to 7L),
+        me = "me",
     )
 
     @Test
@@ -136,9 +137,9 @@ class SpaceHubsTest {
     @Test
     fun onlyTheOwnersCopyCountsAsComplete() {
         val copied = space.copy(hubsCopiedAtMs = 10_000_000)
-        assertEquals(6_400_000, copied.notCopiedSinceMs("admin"))
-        assertEquals(0, copied.notCopiedSinceMs("me"))
-        assertEquals(6_400_000, copied.copy(hubsCopiedByOwner = true).notCopiedSinceMs("me"))
+        assertEquals(6_400_000, copied.copy(me = "admin").notCopiedSinceMs())
+        assertEquals(0, copied.notCopiedSinceMs())
+        assertEquals(6_400_000, copied.copy(hubsCopiedByOwner = true).notCopiedSinceMs())
     }
 
     @Test
@@ -168,7 +169,7 @@ class SpaceHubsTest {
 
     @Test
     fun onlyTheOwnerAndAdminsCopyBetweenHubs() {
-        assertTrue(space.isAdmin("me"))
+        assertTrue(space.isAdmin() && space.isMine)
         assertFalse(space.isAdmin("someone else"))
     }
 
@@ -270,21 +271,21 @@ class SpaceHubsTest {
         // The other hub took it after the phone had looked what the main hub lacks.
         val posted = away.withAnswer(away, second, late, onScreen = true)
         assertEquals(emptyList(), posted.waitingPosts)
-        assertEquals(second, posted.backOn(first, compared = away, me = "me").activeHubUrl)
-        assertEquals(first, posted.backOn(first, compared = posted, me = "me").activeHubUrl)
+        assertEquals(second, posted.backOn(first, compared = away).activeHubUrl)
+        assertEquals(first, posted.backOn(first, compared = posted).activeHubUrl)
         // Its answer comes when the phone is on the main hub again, which gets the same post then.
-        val back = away.backOn(first, compared = away, me = "me")
+        val back = away.backOn(first, compared = away)
         assertEquals(first, back.activeHubUrl)
         val waiting = back.withAnswer(away, second, late, onScreen = true)
         assertEquals(listOf("late"), waiting.waitingPosts.map { it.eventId })
         assertEquals(emptyList(), waiting.withAnswer(waiting, first, late, onScreen = true).waitingPosts)
         // Another change to the Space in the meantime doesn't matter, but another move does.
-        assertEquals("https://three.example", away.onHub("https://three.example").backOn(first, compared = away, me = "me").activeHubUrl)
+        assertEquals("https://three.example", away.onHub("https://three.example").backOn(first, compared = away).activeHubUrl)
     }
 
     @Test
     fun aRefreshThatStartedEarlierDoesNotRemoveASpaceJoinedAgain() {
-        val app = HaydnAppState(meAccountIdHex = "bob", spaces = listOf(space), activeSpaceId = "s")
+        val app = HaydnAppState(spaces = listOf(space.copy(me = "bob")), activeSpaceId = "s")
         val refresh = SpacesRefresh(app.spaces).apply { removed += "s" }
         assertEquals(emptyList(), refresh.takenInto(app).spaces)
         val again = app.copy(spaces = listOf(space.copy(manifest = space.manifest.copy(manifestRevision = 3))))
@@ -295,8 +296,18 @@ class SpaceHubsTest {
     }
 
     @Test
+    fun aSpaceThatOnlyItsMainHubEndedStaysAndSaysSo() {
+        val app = HaydnAppState(spaces = listOf(space), activeSpaceId = "s")
+        fun heard(from: HaydnAppState, isOver: Boolean?) = SpacesRefresh(from.spaces).apply { isOver?.let { overOnMain["s"] = it } }.takenInto(from)
+        val doubted = heard(app, true)
+        assertEquals(listOf(true, emptyList<DeletedSpace>()), listOf(doubted.spaces.single().isOverOnMain, doubted.deletedSpaces))
+        assertTrue(heard(doubted, null).spaces.single().isOverOnMain, "it didn't answer")
+        assertEquals(app, heard(doubted, false))
+    }
+
+    @Test
     fun aDeletedSpaceLeavesANoteUntilAllIsDone() {
-        val app = HaydnAppState(meAccountIdHex = "me", spaces = listOf(space), activeSpaceId = "s")
+        val app = HaydnAppState(spaces = listOf(space), activeSpaceId = "s")
         val gone = app.withoutDeletedSpace("s", waitingFor = listOf(second))
         assertEquals(emptyList(), gone.spaces)
         assertEquals(null, gone.activeSpaceId)
@@ -305,11 +316,11 @@ class SpaceHubsTest {
         val seen = gone.updateDeletedSpace("s") { it.copy(seen = true) }
         assertEquals(1, seen.deletedSpaces.size)
         assertEquals(emptyList(), seen.updateDeletedSpace("s") { it.copy(waitingFor = emptyList()) }.deletedSpaces)
-        assertFalse(app.copy(meAccountIdHex = "member").withoutDeletedSpace("s").deletedSpaces.single().byMe)
+        assertFalse(app.copy(spaces = listOf(space.copy(me = "member"))).withoutDeletedSpace("s").deletedSpaces.single().byMe)
 
         // A hub did it, but its answer got lost and a refresh finds out. The others may still have it.
         fun refreshed(account: String, asked: Boolean): DeletedSpace {
-            val before = app.copy(meAccountIdHex = account, spaces = listOf(space.copy(deletionAsked = asked, ownerProof = "proof")))
+            val before = app.copy(spaces = listOf(space.copy(me = account, deletionAsked = asked, ownerProof = "proof")))
             return SpacesRefresh(before.spaces).apply { removed += "s"; deleted += "s" }.takenInto(before).deletedSpaces.single()
         }
         assertEquals(space.hubsWithCopy to "proof", refreshed("me", asked = true).let { it.waitingFor to it.ownerProof })

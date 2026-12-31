@@ -23,7 +23,7 @@ class LightPaparazziTest {
     @get:Rule
     val paparazzi = Paparazzi(deviceConfig = DeviceConfig.PIXEL_6, theme = "android:Theme.Material.Light.NoActionBar")
 
-    private val fixture = FixtureState.sample(privacyClaims = true)
+    private val fixture = FixtureState.sample()
     private val light = HaydnFallbackLightColorScheme
 
     @Test

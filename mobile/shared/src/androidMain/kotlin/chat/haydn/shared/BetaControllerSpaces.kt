@@ -11,23 +11,11 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.serialization.json.JsonPrimitive
 import java.io.IOException
-
-internal fun AndroidHaydnBetaController.spaceClient(): HttpSpaceClient =
-    HttpSpaceClient(
-        socks5ProxyAddress = bundle.appState.socks5ProxyAddress,
-        statementJsonProvider = { bundle.myLatestStatementJson },
-        proofSigner = { method, originAuthority, routeTarget, body ->
-            signHttpRequestProof(method, originScopedTarget(originAuthority, routeTarget), body)
-        },
-        tokensByHub = spaceSessionTokens,
-        outages = spaceHubUpkeep.outages,
-    )
 
 internal suspend fun AndroidHaydnBetaController.setSpaceHubUrlsLocked(urls: List<String>) {
     val cleaned = urls.mapNotNull { canonicalizeOperatorOriginUrl(it) }.distinct()
@@ -39,36 +27,65 @@ internal suspend fun AndroidHaydnBetaController.setSpaceHubUrlsLocked(urls: List
     )
 }
 
+/** Haydn's usual servers take every Space, so they aren't asked. */
+internal suspend fun AndroidHaydnBetaController.whoCreatesSpacesNow(hub: String): SpaceCreators? {
+    if (hub in SpaceHubFailoverPolicy.orderedCandidateHubs(serverList?.spaceStarters().orEmpty(), emptyList())) return null
+    return quietly { HttpSpaceClient(me = "", proxy = { WayOut.now?.proxy.orEmpty() }).whoCreates(hub) }
+}
+
+/** In words for the user, if a server didn't take a Space because of the code for it. */
+internal fun Exception.aboutCode(asBackup: Boolean = false): NotDoneException? {
+    if (this !is SpaceHttpStatusException) return null
+    spaceCode?.let { return SpaceCodeException(it, asBackup) }
+    return if (statusCode == 429) NotDoneException(HaydnErrorCopy.MANY_CODES) else null
+}
+
 internal suspend fun AndroidHaydnBetaController.createSpaceNow(
     name: String,
     description: String,
+    wantedName: String?,
+    code: String,
 ): BetaSpace = spaceHubUpkeep.inTurn("") {
     val app = serializedTx { bundle.appState }
+    val myName = wantedName?.let { DisplayNamePolicy.requireValid(it) } ?: app.nameInSpaces
     require(app.isOnboarded && app.meAccountIdHex.isNotBlank()) { "Finish setting up your account first." }
-    val hubs = SpaceHubFailoverPolicy.orderedCandidateHubs(app.spaceHubUrls, emptyList())
+    val hubs = app.hubsForNewSpace(serverList)
     require(hubs.isNotEmpty()) { "Configure at least one Space hub first." }
-    val (usedHub, manifest) = spaceClient().createSpace(
-        hubs = hubs,
-        accountIdHex = app.meAccountIdHex,
-        name = name.trim(),
-        description = description.trim(),
-        founderDisplayName = app.nameInSpaces,
-        known = app.spaces.map { it.id }.toSet(),
-        unsure = { serializedTx { bundle.unsureSpaces[it] } },
-        note = { attempt, had ->
-            serializedTx {
-                requireStill(app.meAccountIdHex)
-                val others = bundle.unsureSpaces - attempt
-                commitBundle(bundle.copy(unsureSpaces = if (had == null) others else others + (attempt to had)))
-            }
-        },
-    )
+    val asName = name.trim()
+    // Trying again goes on with the same account, which tells whether an earlier try worked.
+    val new = serializedTx {
+        requireStill(app.meAccountIdHex)
+        bundle.newSpaces[asName] ?: NewSpace(newSpaceAccount()).also { commitBundle(bundle.copy(newSpaces = bundle.newSpaces + (asName to it))) }
+    }
+    val keys = new.account.keys!!
+    suspend fun note(change: (NewSpace) -> NewSpace) = serializedTx {
+        requireStill(app.meAccountIdHex)
+        val before = bundle.newSpaces.getValue(asName)
+        val next = change(before)
+        if (next != before) commitBundle(bundle.copy(newSpaces = bundle.newSpaces + (asName to next)))
+    }
+    val (usedHub, manifest) = try {
+        spaceClientOf(keys).createSpace(
+            hubs = hubs,
+            name = asName,
+            description = description.trim(),
+            founderDisplayName = myName,
+            unsure = new.unsureHubs,
+            code = cleanSpaceCode(code),
+            beforeAsking = { hub -> note { it.copy(account = it.account.knownAt(hub)) } },
+            note = { hub, unsure -> note { it.copy(unsureHubs = if (unsure) it.unsureHubs + hub else it.unsureHubs - hub) } },
+        )
+    } catch (e: IOException) {
+        throw e.aboutCode() ?: e
+    }
     val defaultChannel = manifest.channels.firstOrNull { it.hostedText }?.channelId ?: "general"
     val space = BetaSpace(
         manifest = manifest,
         activeHubUrl = usedHub,
         activeChannelId = defaultChannel,
         membershipVerified = true,
+        me = keys.accountIdHex,
+        myName = myName,
     )
     serializedTx {
         requireStill(app.meAccountIdHex)
@@ -76,14 +93,15 @@ internal suspend fun AndroidHaydnBetaController.createSpaceNow(
         require(now.spaces.none { it.id == space.id }) { "The server returned a Space you already have." }
         commitBundle(bundle.copy(
             appState = now.copy(spaces = now.spaces + space, activeSpaceId = space.id, activeSpaceChannelId = defaultChannel),
-            unsureSpaces = bundle.unsureSpaces - creationOf(name.trim(), usedHub),
+            spaceAccounts = bundle.spaceAccounts + (space.id to bundle.newSpaces.getValue(asName).account),
+            newSpaces = bundle.newSpaces - asName,
         ))
     }
     space
 }
 
-/** What a hub said when it let this account in, the Space if it was here before, and the hubs that could be [asked]. */
-internal class JoinedSpace(val held: BetaSpace?, val asked: List<String>, val hub: String, val manifest: SpaceManifestInfo, val channelId: String, val newest: SpaceEventsPage?) {
+/** What a hub said when it let the user in as [me], the Space if it was here before, and the hubs that could be [asked]. */
+internal class JoinedSpace(val me: String, val myName: String, val held: BetaSpace?, val asked: List<String>, val hub: String, val manifest: SpaceManifestInfo, val channelId: String, val newest: SpaceEventsPage?) {
     /** [existing] is the Space as it is here by now. */
     fun space(existing: BetaSpace?): BetaSpace {
         // Messages that came meanwhile are newer.
@@ -94,18 +112,20 @@ internal class JoinedSpace(val held: BetaSpace?, val asked: List<String>, val hu
             manifest = manifest,
             activeChannelId = channelId,
             membershipVerified = true,
+            me = me,
+            myName = myName,
         ).let { if (page == null) it else it.withNewest(channelId, page) }
     }
 }
 
 internal suspend fun AndroidHaydnBetaController.joinSpaceNow(
-    spaceId: String, inviteCode: String, hubUrl: String?, backupHubUrls: List<String>,
+    spaceId: String, inviteCode: String, hubUrl: String?, backupHubUrls: List<String>, myName: String? = null, byHand: Boolean = true,
 ): BetaSpace = spaceHubUpkeep.inTurn(spaceId.trim()) {
     val app = serializedTx { bundle.appState }
-    val joined = askToJoin(app, spaceId, inviteCode, hubUrl, backupHubUrls)
+    val joined = askToJoin(app, spaceId, inviteCode, hubUrl, backupHubUrls, myName)
     serializedTx {
         requireStill(app.meAccountIdHex)
-        saveJoinedLocked(joined)
+        saveJoinedLocked(joined, byHand)
     }
 }
 
@@ -114,25 +134,25 @@ private fun AndroidHaydnBetaController.requireStill(account: String) {
     if (bundle.appState.meAccountIdHex != account) throw CancellationException("The account isn't on this phone any more.")
 }
 
-/** [listed] is what the hub says about a restored Space, or null if this account isn't in it any more. */
-internal suspend fun AndroidHaydnBetaController.reopenSpace(entry: RecoverySpaceEntry, listed: SpaceManifestInfo?) = spaceHubUpkeep.inTurn(entry.spaceId) {
-    val app = serializedTx { bundle.appState.takeIf { entry in bundle.pendingSpaceRestores } } ?: return@inTurn
-    val space = if (listed == null || app.spaces.any { it.id == entry.spaceId }) null else try {
-        askToJoin(app, entry.spaceId, listed.inviteCode, entry.hubUrl, emptyList()).space(null)
+/** [listed] is what [hub] says about a restored Space. */
+internal suspend fun AndroidHaydnBetaController.reopenSpace(entry: RecoverySpaceEntry, hub: String, listed: SpaceManifestInfo, evenIfMoved: Boolean) = spaceHubUpkeep.inTurn(entry.spaceId) {
+    val app = serializedTx { bundle.appState.takeIf { bundle.pendingSpaceRestores.any { it.spaceId == entry.spaceId } } } ?: return@inTurn
+    val space = if (app.spaces.any { it.id == entry.spaceId }) null else try {
+        askToJoin(app, entry.spaceId, listed.inviteCode, hub, emptyList()).space(null)
             // The owner chose all of them.
-            .let { if (it.manifest.founderAccountHex == app.meAccountIdHex) it.copy(agreedHubs = null) else it }
+            .let { if (it.isMine) it.copy(agreedHubs = null) else it.copy(isQuietFromSetup = entry.quiet) }
     } catch (e: NotDoneException) {
-        if (e.userMessage != HaydnErrorCopy.SPACE_MOVED) throw e
+        if (e.userMessage != HaydnErrorCopy.SPACE_MOVED || !evenIfMoved) throw e
         // It moved since the backup. The user decides about hubs this phone doesn't know.
-        BetaSpace(listed, activeHubUrl = entry.hubUrl, membershipVerified = true, agreedHubs = listOf(entry.hubUrl))
+        BetaSpace(listed, activeHubUrl = hub, membershipVerified = true, agreedHubs = listOf(hub), me = spaceKeys(entry.spaceId).accountIdHex, isQuietFromSetup = entry.quiet)
     }
-    serializedTx { commitBundle(bundle.withReopened(entry, space)) }
+    serializedTx { commitBundle(bundle.withReopened(entry.spaceId, space)) }
 }
 
 /** Without [space] it only stops waiting. The user may have removed it, or joined it again, while its hub was asked. */
-internal fun PersistedBetaBundle.withReopened(entry: RecoverySpaceEntry, space: BetaSpace?): PersistedBetaBundle {
-    if (entry !in pendingSpaceRestores) return this
-    val settled = copy(pendingSpaceRestores = pendingSpaceRestores - entry)
+internal fun PersistedBetaBundle.withReopened(spaceId: String, space: BetaSpace?): PersistedBetaBundle {
+    if (pendingSpaceRestores.none { it.spaceId == spaceId }) return this
+    val settled = copy(pendingSpaceRestores = pendingSpaceRestores.filterNot { it.spaceId == spaceId })
     if (space == null || appState.spaces.any { it.id == space.id }) return settled
     val app = appState.copy(spaces = appState.spaces + space)
     val isOpen = appState.spaces.any { it.id == appState.activeSpaceId }
@@ -145,6 +165,7 @@ private suspend fun AndroidHaydnBetaController.askToJoin(
     inviteCode: String,
     hubUrl: String?,
     backupHubUrls: List<String>,
+    myName: String? = null,
 ): JoinedSpace {
     require(app.isOnboarded && app.meAccountIdHex.isNotBlank()) { "Finish setting up your account first." }
     val requestedSpaceId = spaceId.trim()
@@ -163,16 +184,17 @@ private suspend fun AndroidHaydnBetaController.askToJoin(
         SpaceHubFailoverPolicy.orderedCandidateHubs(emptyList(), app.spaceHubUrls)
     }
     require(hubs.isNotEmpty()) { "Configure at least one valid Space hub first." }
-    val (usedHub, manifest, proof) = try {
-        spaceClient().joinSpace(
+    val keys = accountToJoin(requestedSpaceId)
+    val client = spaceClientOf(keys)
+    val (usedHub, manifest, member) = try {
+        client.joinSpace(
             hubs = hubs,
-            accountIdHex = app.meAccountIdHex,
             spaceId = requestedSpaceId,
             inviteCode = inviteCode.trim(),
-            displayName = app.nameInSpaces,
+            displayName = myName?.let { DisplayNamePolicy.requireValid(it) } ?: app.nameIn(held),
             // The answer can get lost, and deleting the account has to reach this hub all the same.
             beforeAsking = { hub ->
-                serializedTx { if (hub !in bundle.knownSpaceHubs) commitBundle(bundle.copy(knownSpaceHubs = bundle.knownSpaceHubs + hub)) }
+                serializedTx { bundle.withSpaceAccount(requestedSpaceId) { it.knownAt(hub) }.let { if (it !== bundle) commitBundle(it) } }
             },
         )
     } catch (e: SpaceHttpStatusException) {
@@ -182,33 +204,31 @@ private suspend fun AndroidHaydnBetaController.askToJoin(
             else -> e
         }
     }
-    // Audit H-06: bind EVERY field of the Merkle membership proof to the requested Space, manifest root, and our account!
-    require(
-        manifest.spaceId == requestedSpaceId &&
-            proof.spaceId == manifest.spaceId &&
-            proof.membershipRootHex.equals(manifest.membershipRootHex, ignoreCase = true) &&
-            proof.member.accountIdHex.equals(app.meAccountIdHex, ignoreCase = true) &&
-            !proof.member.banned &&
-            SpaceMerkleVerifier.verify(proof),
-    ) {
-        "Space hub returned an invalid membership proof."
+    require(manifest.spaceId == requestedSpaceId && member.accountIdHex.equals(client.me, ignoreCase = true) && !member.banned) {
+        "The Space hub answered for another Space or account."
     }
     val defaultChannel = held?.activeChannelId?.takeIf { cid ->
         manifest.channels.any { it.channelId == cid }
     } ?: manifest.channels.firstOrNull { it.hostedText }?.channelId ?: "general"
     val initial = runCatching {
-        spaceClient().fetchEventsBefore(listOf(usedHub), app.meAccountIdHex, manifest.spaceId, defaultChannel, Long.MAX_VALUE).second
+        client.fetchEventsBefore(listOf(usedHub), manifest.spaceId, defaultChannel, Long.MAX_VALUE).second
     }.getOrNull()
-    return JoinedSpace(held, hubs, usedHub, manifest, defaultChannel, initial)
+    // Whoever was in already keeps the name from then, also on a new phone.
+    val nameThere = DisplayNamePolicy.clean(member.displayName).orEmpty()
+    return JoinedSpace(client.me, nameThere, held, hubs, usedHub, manifest, defaultChannel, initial)
 }
 
-private fun AndroidHaydnBetaController.saveJoinedLocked(joined: JoinedSpace): BetaSpace {
+/** [byHand] it becomes the one on the screen, and has alerts. */
+private fun AndroidHaydnBetaController.saveJoinedLocked(joined: JoinedSpace, byHand: Boolean = true): BetaSpace {
     val app = bundle.appState
-    val space = joined.space(app.spaces.firstOrNull { it.id == joined.manifest.spaceId }).joinedOn(joined.hub)
+    val held = app.spaces.firstOrNull { it.id == joined.manifest.spaceId }
+    val space = joined.space(held).joinedOn(joined.hub).copy(isQuietFromSetup = !byHand && held?.isQuietFromSetup != false)
     val spaces = app.spaces.filterNot { it.id == space.id } + space
     commitBundle(
         bundle.copy(
-            appState = app.copy(spaces = spaces, activeSpaceId = space.id, activeSpaceChannelId = joined.channelId),
+            appState = app.copy(spaces = spaces).let {
+                if (!byHand && app.spaces.any { open -> open.id == app.activeSpaceId }) it else it.copy(activeSpaceId = space.id, activeSpaceChannelId = joined.channelId)
+            },
             pendingSpaceRestores = bundle.pendingSpaceRestores.filterNot { it.spaceId == space.id },
             removedSpaces = bundle.removedSpaces - space.id,
         ),
@@ -255,21 +275,20 @@ private suspend fun AndroidHaydnBetaController.askForChannel(app: HaydnAppState,
         manifestHubs = listOf(target.activeHubUrl) + target.hubs,
         fallbackHubs = fallbackFor(target, app),
     )
-    val client = spaceClient()
+    val client = spaceClient(spaceId)
     val held = target.messagesByChannel[channelId].orEmpty()
     val heldSeq = target.seenSeqByChannel[channelId] ?: 0L
     val catchUp = SpaceCatchUp(held, heldSeq, target.seenChangeByChannel[channelId])
-    val changedSinceMs = held.maxOfOrNull { it.editedAtMs ?: it.createdAtMs } ?: 0L
     // Before the newest message counts as reading the latest page.
     suspend fun latest(from: List<String>) =
-        client.fetchEventsBefore(from, app.meAccountIdHex, spaceId, channelId, Long.MAX_VALUE)
+        client.fetchEventsBefore(from, spaceId, channelId, Long.MAX_VALUE)
     var usedHub = ""
     var newest: SpaceEventsPage? = null
     if (held.isEmpty()) latest(hubs).let { (hub, page) -> usedHub = hub; newest = page }
     while (newest == null && !catchUp.isDone) {
         // Each hub numbers messages itself, so all pages have to come from the same one.
         val from = if (usedHub.isEmpty()) hubs else listOf(usedHub)
-        val (hub, page) = client.fetchEvents(from, app.meAccountIdHex, spaceId, channelId, catchUp.after, catchUp.change, changedSinceMs)
+        val (hub, page) = client.fetchEvents(from, spaceId, channelId, catchUp.after, catchUp.change)
         usedHub = hub
         val moved = target.activeHubUrl.isNotBlank() && hub != target.activeHubUrl
         if (moved || !catchUp.add(page)) newest = latest(listOf(hub)).second
@@ -309,7 +328,7 @@ internal suspend fun AndroidHaydnBetaController.sendInVault(groupId: String, bod
     sendText(groupId, body, replyToEventIdHex = replyToEventId).orSaved { reconcileUncertainSendEvent(groupId, it) }
 
 /** Only the disk knows whether some messages were saved. One that was is sent, and the user must not send it again. */
-internal suspend fun Result<Unit>.orSaved(isSaved: suspend (eventId: String) -> Result<Boolean>): Result<Unit> {
+suspend fun Result<Unit>.orSaved(isSaved: suspend (eventId: String) -> Result<Boolean>): Result<Unit> {
     val unsure = exceptionOrNull() as? UncertainAdmissionException ?: return this
     return isSaved(unsure.eventIdHex).fold({ if (it) Result.success(Unit) else this }) { Result.failure(NotDoneException(HaydnErrorCopy.SAVE_UNKNOWN)) }
 }
@@ -355,10 +374,9 @@ internal fun AndroidHaydnBetaController.sendWaitingPosts(spaceId: String) = cont
                     val (target, hubs) = serializedTx { candidateHubsFor(spaceId) }
                     val channel = target.manifest.channels.firstOrNull { it.channelId == post.channelId && target.supportsHostedText(it.channelId) }
                         ?: throw SpaceHttpStatusException(404, "Channel not found.")
-                    val (hub, event) = spaceClient().postMessage(
+                    val (hub, event) = spaceClient(spaceId).postMessage(
                         clientEventId = post.eventId,
                         hubs = hubs,
-                        accountIdHex = state.value.meAccountIdHex,
                         spaceId = spaceId,
                         channelId = post.channelId,
                         bodyText = post.body,
@@ -366,7 +384,7 @@ internal fun AndroidHaydnBetaController.sendWaitingPosts(spaceId: String) = cont
                         replyToEventId = post.replyToEventId,
                         mentions = post.mentions,
                         files = post.files,
-                        contentOf = { stateStore.mediaCache.get(spaceFileName(it.id)) },
+                        partOf = { file, part -> stateStore.mediaCache.get(partName(file.id, part)) },
                     )
                     val reload = serializedTx {
                         takeInEventLocked(target, post.channelId, hub, event)
@@ -377,7 +395,7 @@ internal fun AndroidHaydnBetaController.sendWaitingPosts(spaceId: String) = cont
                 tooFast = { post ->
                     whyTooFast(post.channelId, { serializedTx { bundle.appState.spaces.firstOrNull { it.id == spaceId } } }) {
                         val asked = serializedTx { candidateHubsFor(spaceId) }.space
-                        val manifest = spaceClient().manifest(asked.activeHubUrl, state.value.meAccountIdHex, spaceId)
+                        val manifest = spaceClient(spaceId).manifest(asked.activeHubUrl, spaceId)
                         serializedTx { changeSpaceLocked(spaceId) { it.withAnswer(asked, asked.activeHubUrl, manifest) } }
                     }
                 },
@@ -390,16 +408,20 @@ internal fun AndroidHaydnBetaController.sendWaitingPosts(spaceId: String) = cont
 internal fun AndroidHaydnBetaController.changePostLocked(spaceId: String, eventId: String, change: (WaitingPost) -> WaitingPost) =
     changeSpaceLocked(spaceId) { space -> space.copy(waitingPosts = space.waitingPosts.map { if (it.eventId == eventId) change(it) else it }) }
 
+private fun AndroidHaydnBetaController.spacesWithWaitingPosts() = state.value.spaces.filter { space -> space.waitingPosts.any { it.problem == null } }
+
 /** Called with every sync. */
 internal fun AndroidHaydnBetaController.sendAllWaitingPosts() {
-    val now = SystemClock.elapsedRealtime()
-    val waiting = state.value.spaces.filter { space -> space.waitingPosts.any { it.problem == null } }
-    if (waiting.isEmpty() || now < spaceHubUpkeep.nextSendAtMs.get()) return
-    spaceHubUpkeep.nextSendAtMs.set(now + SEND_AGAIN_MS)
+    val waiting = spacesWithWaitingPosts()
+    val tries = spaceHubUpkeep.postTries
+    if (waiting.isEmpty()) return tries.nothingWaits()
+    if (!tries.isDue(SystemClock.elapsedRealtime(), NetworkWatch.returns.value)) return
     for (space in waiting) if (spaceHubUpkeep.sending[space.id]?.isBusy != true) sendWaitingPosts(space.id)
 }
 
-private const val SEND_AGAIN_MS = 10_000L
+/** How long until posts that wait should be tried again, or null if none do. */
+internal fun AndroidHaydnBetaController.postsWaitMs(): Long? =
+    if (spacesWithWaitingPosts().isEmpty()) null else spaceHubUpkeep.postTries.waitMs(SystemClock.elapsedRealtime())
 
 /** Somebody may have turned on slow mode a moment ago. The hub knows that before this phone does. */
 internal suspend fun whyTooFast(channelId: String, space: suspend () -> BetaSpace?, reload: suspend () -> Unit): String {
@@ -458,7 +480,7 @@ private suspend fun <T, R> AndroidHaydnBetaController.changeOnHub(
     save: suspend (asked: BetaSpace, hub: String, answer: T) -> R,
 ): Pair<T, R> = spaceHubUpkeep.inTurn(spaceId) {
     val asked = serializedTx { candidateHubsFor(spaceId) }
-    val (hub, answer) = sayingTimeout { spaceClient().ask(asked) }
+    val (hub, answer) = sayingTimeout { spaceClient(spaceId).ask(asked) }
     answer to serializedTx { save(asked.space, hub, answer) }
 }
 
@@ -486,19 +508,19 @@ internal suspend fun AndroidHaydnBetaController.createSpaceChannelNow(
     kind: SpaceChannelKind,
     privacyTier: SpaceChannelPrivacyTier,
     onlyRoles: List<String>,
-): SpaceManifestInfo = changeSettings(spaceId) { (space, hubs, me) ->
+): SpaceManifestInfo = changeSettings(spaceId) { (space, hubs) ->
     // A hub only compares the IDs, and every new channel has its own.
     require(space.manifest.channels.none { it.name.equals(name.trim(), ignoreCase = true) }) { "There is a channel with this name already." }
-    createChannel(hubs, me, spaceId, channelId.trim().lowercase(), name.trim(), topic.trim(), kind, privacyTier, onlyRoles)
+    createChannel(hubs, spaceId, channelId.trim().lowercase(), name.trim(), topic.trim(), kind, privacyTier, onlyRoles)
 }.also {
     if (!it.isOnlyFor(onlyRoles, channelId.trim().lowercase())) {
         // Nobody may write there who takes it for a private one.
         deleteSpaceChannelNow(spaceId, channelId.trim().lowercase())
-        throw NotDoneException(HaydnErrorCopy.OLD_HUB_SORT)
+        throw NotDoneException(HaydnErrorCopy.NOT_PRIVATE)
     }
 }
 
-/** A hub that is older than private channels says nothing. */
+/** The hub has to say itself who gets in. One that ignores it would show everything to everybody. */
 internal fun SpaceManifestInfo.isOnlyFor(roles: List<String>, channelId: String): Boolean =
     channels.any { it.channelId == channelId && it.onlyRoles.toSet() == roles.toSet() }
 
@@ -514,62 +536,64 @@ internal suspend fun AndroidHaydnBetaController.searchSpaceNow(
     require(channelId == null || target.supportsHostedText(channelId))
     val hubs = target.hubsToAsk(app)
     return try {
-        spaceClient().search(hubs, app.meAccountIdHex, spaceId, channelId, query).second
+        spaceClient(spaceId).search(hubs, spaceId, channelId, query).second
     } catch (e: SpaceHttpStatusException) {
         throw if (e.statusCode == 429) NotDoneException("Too many searches at once. Try again in a minute.") else e
     }
 }
 
-/** Asks the hubs without the transaction lock, so a slow one holds up nothing. Only taking in the answers needs it. */
-internal suspend fun AndroidHaydnBetaController.refreshSpacesNow() {
+/**
+ * Asks the hubs without the transaction lock, so a slow one holds up nothing. Only taking in the answers needs it. With
+ * [onlyOn] it asks this hub alone: it had news while the user was elsewhere in the app, and the others needn't hear of that.
+ */
+internal suspend fun AndroidHaydnBetaController.refreshSpacesNow(onlyOn: String? = null) {
     val app = serializedTx { bundle.appState }
     if (!app.isOnboarded || app.meAccountIdHex.isBlank() || app.spaces.isEmpty()) return
-    val byHub = app.spaces.groupBy { it.activeHubUrl.ifBlank { app.spaceHubUrls.firstOrNull().orEmpty() } }
-    val client = spaceClient()
     val refresh = SpacesRefresh(app.spaces)
-    val listings = SpaceListings { client.listSpaces(listOf(it), app.meAccountIdHex).second }
-    listings.askAll(byHub.keys.filter { it.isNotBlank() })
-    for ((hub, hubSpaces) in byHub) {
-        if (hub.isBlank()) continue
-        val listing = listings.of(hub)
+    val listings = spaceListings()
+    val places = app.spaces.filter { onlyOn == null || it.alertsNow != SpaceAlerts.NONE }.associateWith { it.activeHubUrl.ifBlank { app.spaceHubUrls.firstOrNull().orEmpty() } }
+        .filterValues { it.isNotBlank() && (onlyOn == null || it == onlyOn) }
+    listings.askAll(places.map { (space, hub) -> hub to space.id })
+    for ((space, hub) in places) {
+        val listing = listings.of(hub, space.id)
         val failure = listing.exceptionOrNull()
         if (failure != null && (failure !is SpaceHttpStatusException || failure.statusCode >= 500)) {
-            hubSpaces.filter { it.hubs.size > 1 }.forEach { spaceHubUpkeep.unanswered.tryEmit(it.id) }
+            if (space.hubs.size > 1) spaceHubUpkeep.unanswered.tryEmit(space.id)
             continue
         }
-        val listed = listing.getOrNull()
-        val manifests = listed.orEmpty().associateBy { it.spaceId }
+        val client = spaceClient(space.id)
+        val listed = listing.getOrNull()?.firstOrNull { it.spaceId == space.id }
         // Removed or banned: the hub still has the Space but no longer lists it for this account.
         // A hub that lost its data doesn't know the Space either, and that must not remove anything.
-        val missing = if (listed == null) emptyList() else hubSpaces.filter { it.id !in manifests }
-        val gone = missing.filter { space ->
+        if (listing.isSuccess && listed == null) {
             // Only the main hub decides. A backup hub's copy can be older than the membership, and an earlier owner can
             // have deleted only that one.
             val main = space.hubs.firstOrNull() ?: hub
-            val mainMisses = main == hub ||
-                listings.of(main).getOrNull()?.none { it.spaceId == space.id } == true
-            if (!mainMisses) return@filter false
-            val there = runCatching { client.manifest(main, app.meAccountIdHex, space.id) }
-            if (there.saysDeleted()) refresh.deleted += space.id
-            // The hub lost it, so this phone goes on where a copy is. An admin's phone brings it back to the main hub first.
-            if (main == hub && there.saysUnknown() && !space.isAdmin(app.meAccountIdHex)) {
-                space.hubs.drop(1).firstOrNull { other ->
-                    runCatching { client.manifest(other, app.meAccountIdHex, space.id) }.getOrNull()?.let { it.spaceId == space.id && it.isForMember } == true
-                }?.let { refresh.movedTo[space.id] = it }
-            }
-            // A hub that still answers as to a member only forgot it in the list.
-            space.id in refresh.deleted || there.getOrNull()?.let { it.spaceId == space.id && !it.isForMember } == true
-        }.map { it.id }.toSet()
-        refresh.removed += gone
-        val cursors = hubSpaces.filterNot { it.id in gone }.flatMap { sp ->
-            val next = manifests[sp.id]?.takeIf { it.isNewsFor(sp.manifest) }
-            if (next != null) refresh.newer[sp.id] = next
-            (next ?: sp.manifest).channels.filter { it.hostedText }.map { ch ->
-                Triple(sp.id, ch.channelId, sp.seenSeqByChannel[ch.channelId] ?: 0L)
+            if (main == hub || listings.of(main, space.id).getOrNull()?.none { it.spaceId == space.id } == true) {
+                val there = runCatching { client.manifest(main, space.id) }
+                // The hub lost it, so this phone goes on where a copy is. An admin's phone brings it back to the main hub first.
+                if (main == hub && there.saysUnknown() && !space.isAdmin()) {
+                    space.hubs.drop(1).firstOrNull { other ->
+                        runCatching { client.manifest(other, space.id) }.getOrNull()?.let { it.spaceId == space.id && it.isForMember } == true
+                    }?.let { refresh.movedTo[space.id] = it }
+                }
+                // A hub that still answers as to a member only forgot it in the list.
+                if (there.saysDeleted() || there.getOrNull()?.let { it.spaceId == space.id && !it.isForMember } == true) {
+                    refresh.overOnMain[space.id] = true
+                    if (isOverOnOthers(client, space, main)) {
+                        if (there.saysDeleted()) refresh.deleted += space.id
+                        refresh.removed += space.id
+                    }
+                    continue
+                }
             }
         }
+        if (listed != null && hub == space.hubs.firstOrNull()) refresh.overOnMain[space.id] = false
+        val next = listed?.takeIf { it.isNewsFor(space.manifest) }
+        if (next != null) refresh.newer[space.id] = next
+        val cursors = (next ?: space.manifest).channels.filter { it.hostedText }.map { Triple(space.id, it.channelId, space.seenSeqByChannel[it.channelId] ?: 0L) }
         for (page in cursors.chunked(200)) {
-            runCatching { client.fetchDigests(hub, app.meAccountIdHex, page) }.getOrDefault(emptyList())
+            runCatching { client.fetchDigests(hub, page) }.getOrDefault(emptyList())
                 .forEach { refresh.digests.getOrPut(it.spaceId) { mutableMapOf() }[it.channelId] = it }
         }
     }
@@ -579,29 +603,45 @@ internal suspend fun AndroidHaydnBetaController.refreshSpacesNow() {
         if (next.spaces != now.spaces) commitBundle(bundle.copy(appState = next))
         if (next.deletedSpaces != now.deletedSpaces) spaceHubUpkeep.nextCleanUpAtMs.set(0)
     }
+    lookForLeavers()
 }
 
-/** What each hub lists, for one refresh. Many Spaces can be on the same hub, so it is asked once, also when it doesn't answer. */
-internal class SpaceListings(private val ask: suspend (hub: String) -> List<SpaceManifestInfo>) {
-    private val answers = java.util.concurrent.ConcurrentHashMap<String, Result<List<SpaceManifestInfo>>>()
+/** The main hub says that a Space is over. The others are asked after a minute again, then after twice as long each time, up to an hour. */
+internal suspend fun AndroidHaydnBetaController.isOverOnOthers(client: HttpSpaceClient, space: BetaSpace, main: String): Boolean {
+    // This phone asked for it, and goes on asking those that haven't done it yet.
+    if (space.isMine && space.deletionAsked) return true
+    val name = "over ${space.id}"
+    if (!spaceHubUpkeep.restorePauses.isOver(name, System.currentTimeMillis())) return false
+    val isOver = client.isOverOn(space.hubs - main, space.id)
+    if (isOver) spaceHubUpkeep.restorePauses.end(name)
+    else spaceHubUpkeep.restorePauses.failed(name, System.currentTimeMillis(), offline = !state.value.relayConnected)
+    return isOver
+}
+
+internal fun AndroidHaydnBetaController.spaceListings() = SpaceListings { hub, spaceId -> spaceClientOf(spaceKeys(spaceId)).listSpaces(listOf(hub)).second }
+
+/** What each hub lists for the account of each Space, for one refresh. Asked once, also when it doesn't answer. */
+internal class SpaceListings(private val ask: suspend (hub: String, spaceId: String) -> List<SpaceManifestInfo>) {
+    private val answers = java.util.concurrent.ConcurrentHashMap<Pair<String, String>, Result<List<SpaceManifestInfo>>>()
     private val turns = Semaphore(6)
 
     /** At the same time, so that one that doesn't answer doesn't hold up the others. */
-    suspend fun askAll(hubs: Collection<String>) = coroutineScope {
-        hubs.forEach { hub -> launch { turns.withPermit { of(hub) } } }
+    suspend fun askAll(places: Collection<Pair<String, String>>) = coroutineScope {
+        places.forEach { (hub, spaceId) -> launch { turns.withPermit { of(hub, spaceId) } } }
     }
 
-    suspend fun of(hub: String): Result<List<SpaceManifestInfo>> = answers.getOrPut(hub) {
-        try { Result.success(ask(hub)) } catch (e: CancellationException) { throw e } catch (e: Exception) { Result.failure(e) }
+    suspend fun of(hub: String, spaceId: String): Result<List<SpaceManifestInfo>> = answers.getOrPut(hub to spaceId) {
+        try { Result.success(ask(hub, spaceId)) } catch (e: CancellationException) { throw e } catch (e: Exception) { Result.failure(e) }
     }
 }
 
-internal suspend fun AndroidHaydnBetaController.banSpaceMemberNow(spaceId: String, targetAccountIdHex: String) {
-    changeSettings(spaceId) { (_, hubs, me) -> banMember(hubs, me, spaceId, targetAccountIdHex) }
+internal suspend fun AndroidHaydnBetaController.banSpaceMemberNow(spaceId: String, targetAccountIdHex: String, deleteFiles: Boolean) {
+    changeSettings(spaceId) { (_, hubs) -> banMember(hubs, spaceId, targetAccountIdHex, deleteFiles) }
+    leaversLooks.lookAgain(spaceId)
 }
 
 internal suspend fun AndroidHaydnBetaController.rotateSpaceInviteCodeNow(spaceId: String): SpaceManifestInfo =
-    changeSettings(spaceId) { (_, hubs, me) -> rotateInviteCode(hubs, me, spaceId) }
+    changeSettings(spaceId) { (_, hubs) -> rotateInviteCode(hubs, spaceId) }
 
 internal suspend fun AndroidHaydnBetaController.mergeIncomingSpaceEventLocked(
     spaceId: String,
@@ -637,19 +677,19 @@ internal suspend fun AndroidHaydnBetaController.applySpaceVoiceSnapshotLocked(sn
 
 /** Replaces what the phone has of a channel. */
 private fun BetaSpace.withNewest(channelId: String, page: SpaceEventsPage): BetaSpace {
-    val seq = maxOf(page.events.maxOfOrNull { it.seq } ?: 0L, page.latestSeq ?: 0L)
-    return withMessages(channelId, page.events.sortedBy { it.seq }, seq, page.latestChange.takeIf { page.latestSeq != null })
+    val seq = maxOf(page.events.maxOfOrNull { it.seq } ?: 0L, page.latestSeq)
+    return withMessages(channelId, page.events.sortedBy { it.seq }, seq, page.latestChange)
 }
 
 private fun BetaSpace.withMessages(
-    channelId: String, messages: List<SpaceMessageInfo>, seq: Long, change: Long?,
+    channelId: String, messages: List<SpaceMessageInfo>, seq: Long, change: Long,
 ): BetaSpace = withoutPosts(messages.mapTo(HashSet()) { it.eventId }).copy(
     manifest = manifest.copy(channels = manifest.channels.map {
         if (it.channelId == channelId) it.copy(unreadCount = 0, unreadMentions = 0, lastSeq = seq) else it
     }),
     messagesByChannel = messagesByChannel + (channelId to messages),
     seenSeqByChannel = seenSeqByChannel + (channelId to seq),
-    seenChangeByChannel = if (change == null) seenChangeByChannel - channelId else seenChangeByChannel + (channelId to change),
+    seenChangeByChannel = seenChangeByChannel + (channelId to change),
 )
 
 /** Shows live messages at once and saves them together when the channel closes. */
@@ -676,14 +716,14 @@ private suspend fun AndroidHaydnBetaController.streamSpaceChannel(
     var backoffMs = 1_000L
     while (true) {
         try {
-            val (hub, account, socks5) = serializedTx {
+            val (hub, socks5) = serializedTx {
                 val app = bundle.appState
                 val target = app.spaces.firstOrNull { it.id == spaceId } ?: error("Space not found")
                 val usedHub = target.activeHubUrl.ifBlank { app.spaceHubUrls.firstOrNull().orEmpty() }
                 require(usedHub.isNotBlank()) { "No Space hub configured" }
-                Triple(usedHub, app.meAccountIdHex, app.socks5ProxyAddress)
+                usedHub to app.socks5ProxyAddress
             }
-            val token = spaceClient().obtainSessionToken(hub, account)
+            val token = spaceClient(spaceId).obtainSessionToken(hub)
             // Audit H10 & H-10: subscribe BEFORE HTTP catch-up (zero gap window!), trigger catch-up on
             // `resync_required` lag notices, and evict cached token immediately if WS auth is rejected!
             whileOnHub(spaceId, channelId, hub, socks5) { SpaceWebSocketClient(socks5ProxyAddress = socks5).streamSession(
@@ -697,7 +737,7 @@ private suspend fun AndroidHaydnBetaController.streamSpaceChannel(
                     backoffMs = 1_000L
                 },
                 onAuthRejected = {
-                    spaceClient().evictSessionToken(hub)
+                    spaceClient(spaceId).evictSessionToken(hub)
                 },
                 onResyncRequired = { loadSpaceChannel(spaceId, channelId) },
                 onEvent = { incoming ->
@@ -764,13 +804,13 @@ internal suspend fun streamWhileOnHub(
 private fun fallbackFor(space: BetaSpace, app: HaydnAppState): List<String> =
     if (space.activeHubUrl.isBlank() && space.hubs.isEmpty()) app.spaceHubUrls else emptyList()
 
-/** A Space as it was when its hubs were asked, those hubs in order, and who asked. */
-internal data class AskedSpace(val space: BetaSpace, val hubs: List<String>, val me: String)
+/** A Space as it was when its hubs were asked, and those hubs in order. */
+internal data class AskedSpace(val space: BetaSpace, val hubs: List<String>)
 
 internal fun AndroidHaydnBetaController.candidateHubsFor(spaceId: String): AskedSpace {
     val app = bundle.appState
     val target = app.spaces.firstOrNull { it.id == spaceId } ?: error("Space not found.")
-    return AskedSpace(target, target.hubsToAsk(app), app.meAccountIdHex)
+    return AskedSpace(target, target.hubsToAsk(app))
 }
 
 internal fun BetaSpace.hubsToAsk(app: HaydnAppState): List<String> = SpaceHubFailoverPolicy.orderedCandidateHubs(
@@ -796,8 +836,8 @@ internal suspend fun AndroidHaydnBetaController.loadOlderSpaceMessagesNow(
     lateinit var usedHub: String
     return loadOlder(
         ask = {
-            val (space, hubs, me) = serializedTx { candidateHubsFor(spaceId) }
-            val (hub, page) = spaceClient().fetchEventsBefore(hubs, me, spaceId, channelId, before, limit)
+            val (space, hubs) = serializedTx { candidateHubsFor(spaceId) }
+            val (hub, page) = spaceClient(spaceId).fetchEventsBefore(hubs, spaceId, channelId, before, limit)
             asked = space
             usedHub = hub
             page.events.takeIf { space.activeHubUrl.isBlank() || hub == space.activeHubUrl }
@@ -844,50 +884,45 @@ internal suspend fun loadOlder(
 internal suspend fun AndroidHaydnBetaController.editSpaceMessageNow(
     spaceId: String, channelId: String, eventId: String, newBody: String, found: SpaceMessageInfo?,
 ): SpaceMessageInfo =
-    changeMessage(spaceId, channelId) { (space, hubs, me) ->
+    changeMessage(spaceId, channelId) { (space, hubs) ->
         if (!newBody.fitsIntoPost()) throw NotDoneException(HaydnErrorCopy.LONG_EDIT)
         val channel = space.manifest.channels.firstOrNull { it.channelId == channelId } ?: error("Channel not found.")
-        val shown = found ?: space.messagesByChannel[channelId]?.firstOrNull { it.eventId == eventId }
-        editMessage(hubs, me, spaceId, channelId, eventId, newBody, channel.privacyTier, shown)
+        val shown = found ?: space.messagesByChannel[channelId]?.firstOrNull { it.eventId == eventId } ?: throw NotDoneException(HaydnErrorCopy.POST_GONE)
+        editMessage(hubs, spaceId, channelId, eventId, newBody, channel.privacyTier, shown)
     }
 
 internal suspend fun AndroidHaydnBetaController.deleteSpaceMessageNow(spaceId: String, channelId: String, eventId: String): SpaceMessageInfo =
-    changeMessage(spaceId, channelId) { (_, hubs, me) -> deleteMessage(hubs, me, spaceId, channelId, eventId) }
+    changeMessage(spaceId, channelId) { (_, hubs) -> deleteMessage(hubs, spaceId, channelId, eventId) }
 
 internal suspend fun AndroidHaydnBetaController.toggleSpaceMessagePinNow(spaceId: String, channelId: String, eventId: String, pinned: Boolean): SpaceMessageInfo =
-    changeMessage(spaceId, channelId) { (_, hubs, me) -> pinMessage(hubs, me, spaceId, channelId, eventId, pinned) }
+    changeMessage(spaceId, channelId) { (_, hubs) -> pinMessage(hubs, spaceId, channelId, eventId, pinned) }
 
 internal suspend fun AndroidHaydnBetaController.fetchSpacePinnedMessagesNow(spaceId: String, channelId: String): List<SpaceMessageInfo> {
-    val (_, hubs, me) = serializedTx { candidateHubsFor(spaceId) }
-    return spaceClient().fetchPinnedMessages(hubs, me, spaceId, channelId).second
+    val (_, hubs) = serializedTx { candidateHubsFor(spaceId) }
+    return spaceClient(spaceId).fetchPinnedMessages(hubs, spaceId, channelId).second
 }
 
 internal suspend fun AndroidHaydnBetaController.toggleSpaceMessageReactionNow(
     spaceId: String, channelId: String, eventId: String, emoji: String, found: SpaceMessageInfo?,
 ): SpaceMessageInfo =
-    changeMessage(spaceId, channelId) { (space, hubs, me) ->
-        reactMessage(hubs, me, spaceId, channelId, eventId, emoji, on = space.wantsReaction(channelId, eventId, emoji, me, found))
+    changeMessage(spaceId, channelId) { (space, hubs) ->
+        reactMessage(hubs, spaceId, channelId, eventId, emoji, on = space.wantsReaction(channelId, eventId, emoji, found))
     }
 
 /** What is on the screen decides, so that asking twice doesn't undo it. [found] is what a search shows. */
-internal fun BetaSpace.wantsReaction(channelId: String, eventId: String, emoji: String, me: String, found: SpaceMessageInfo?): Boolean? {
-    val shown = found ?: messagesByChannel[channelId]?.firstOrNull { it.eventId == eventId }
-    return shown?.let { me !in it.reactions[emoji].orEmpty() }
+internal fun BetaSpace.wantsReaction(channelId: String, eventId: String, emoji: String, found: SpaceMessageInfo?): Boolean {
+    val shown = found ?: messagesByChannel[channelId]?.firstOrNull { it.eventId == eventId } ?: throw NotDoneException(HaydnErrorCopy.POST_GONE)
+    return me !in shown.reactions[emoji].orEmpty()
 }
 
-/** A hub that doesn't know the question answers as if there was no such Space. */
-internal suspend fun <T> onNewHub(work: suspend () -> T): T = try {
-    work()
-} catch (e: SpaceHttpStatusException) {
-    throw if (e.statusCode == 404 || e.statusCode == 405) NotDoneException(HaydnErrorCopy.OLD_HUB_SORT) else e
-}
-
-internal suspend fun AndroidHaydnBetaController.updateSpaceNow(spaceId: String, name: String?, description: String?, icon: ByteArray?): SpaceManifestInfo =
-    onNewHub { changeSettings(spaceId) { (_, hubs, me) -> updateSpace(hubs, me, spaceId, name?.trim(), description?.trim(), icon) } }
+internal suspend fun AndroidHaydnBetaController.updateSpaceNow(
+    spaceId: String, name: String?, description: String?, icon: ByteArray?, newMembersWaitHours: Int?,
+): SpaceManifestInfo =
+    changeSettings(spaceId) { (_, hubs) -> updateSpace(hubs, spaceId, name?.trim(), description?.trim(), icon, newMembersWaitHours) }
         .also { if (icon != null && it.icon.isNotEmpty()) stateStore.mediaCache.put("icon:${it.icon}", icon) }
 
 internal suspend fun AndroidHaydnBetaController.sortSpaceChannelsNow(spaceId: String, channels: List<PlacedChannel>): SpaceManifestInfo =
-    onNewHub { changeSettings(spaceId) { (_, hubs, me) -> sortChannels(hubs, me, spaceId, channels) } }
+    changeSettings(spaceId) { (_, hubs) -> sortChannels(hubs, spaceId, channels) }
 
 /** Only reads, so it doesn't take the transaction lock. */
 internal suspend fun AndroidHaydnBetaController.spaceIconNow(spaceId: String): ByteArray? {
@@ -895,7 +930,7 @@ internal suspend fun AndroidHaydnBetaController.spaceIconNow(spaceId: String): B
     val space = app.spaces.firstOrNull { it.id == spaceId } ?: return null
     val id = space.manifest.icon.ifEmpty { return null }
     withContext(Dispatchers.IO) { stateStore.mediaCache.get("icon:$id") }?.let { return it }
-    return spaceClient().picture(space.hubsToAsk(app), app.meAccountIdHex, spaceId, id)
+    return spaceClient(spaceId).picture(space.hubsToAsk(app), spaceId, id)
         ?.also { withContext(Dispatchers.IO) { stateStore.mediaCache.put("icon:$id", it) } }
 }
 
@@ -907,14 +942,15 @@ internal suspend fun AndroidHaydnBetaController.updateSpaceChannelNow(
     slowModeSecs: Int?,
     minSendPerm: Long?,
     onlyRoles: List<String>?,
+    keepFilesDays: Int?,
 ): SpaceManifestInfo =
-    changeSettings(spaceId) { (_, hubs, me) -> updateChannel(hubs, me, spaceId, channelId, name, topic, slowModeSecs, minSendPerm, onlyRoles) }
+    changeSettings(spaceId) { (_, hubs) -> updateChannel(hubs, spaceId, channelId, name, topic, slowModeSecs, minSendPerm, onlyRoles, keepFilesDays) }
         .also {
-            if (minSendPerm != null && !it.lets(minSendPerm, channelId)) throw NotDoneException(HaydnErrorCopy.OLD_HUB)
-            if (onlyRoles != null && !it.isOnlyFor(onlyRoles, channelId)) throw NotDoneException(HaydnErrorCopy.OLD_HUB)
+            if (minSendPerm != null && !it.lets(minSendPerm, channelId)) throw NotDoneException(HaydnErrorCopy.NOT_LIMITED)
+            if (onlyRoles != null && !it.isOnlyFor(onlyRoles, channelId)) throw NotDoneException(HaydnErrorCopy.NOT_LIMITED)
         }
 
-/** A hub that is older than this setting saves the others and says nothing. */
+/** The hub has to say itself who can post now. */
 internal fun SpaceManifestInfo.lets(minSendPerm: Long, channelId: String): Boolean {
     // Every channel needs this one, and a hub adds it.
     val send = 1L shl 1
@@ -922,36 +958,37 @@ internal fun SpaceManifestInfo.lets(minSendPerm: Long, channelId: String): Boole
 }
 
 internal suspend fun AndroidHaydnBetaController.deleteSpaceChannelNow(spaceId: String, channelId: String): SpaceManifestInfo =
-    changeSettings(spaceId) { (_, hubs, me) -> deleteChannel(hubs, me, spaceId, channelId) }
+    changeSettings(spaceId) { (_, hubs) -> deleteChannel(hubs, spaceId, channelId) }
 
 internal suspend fun AndroidHaydnBetaController.upsertSpaceRoleNow(spaceId: String, role: SpaceRoleInfo): SpaceManifestInfo =
-    changeSettings(spaceId) { (_, hubs, me) -> upsertRole(hubs, me, spaceId, role) }
+    changeSettings(spaceId) { (_, hubs) -> upsertRole(hubs, spaceId, role) }
 
 internal suspend fun AndroidHaydnBetaController.deleteSpaceRoleNow(spaceId: String, roleId: String): SpaceManifestInfo =
-    changeSettings(spaceId) { (_, hubs, me) -> deleteRole(hubs, me, spaceId, roleId) }
+    changeSettings(spaceId) { (_, hubs) -> deleteRole(hubs, spaceId, roleId) }
 
 internal suspend fun AndroidHaydnBetaController.assignSpaceMemberRolesNow(spaceId: String, targetAccountIdHex: String, roleIds: List<String>): SpaceManifestInfo =
-    changeSettings(spaceId) { (_, hubs, me) -> assignMemberRoles(hubs, me, spaceId, targetAccountIdHex, roleIds) }
+    changeSettings(spaceId) { (_, hubs) -> assignMemberRoles(hubs, spaceId, targetAccountIdHex, roleIds) }
 
 internal suspend fun AndroidHaydnBetaController.kickSpaceMemberNow(spaceId: String, targetAccountIdHex: String) {
-    changeSettings(spaceId) { (_, hubs, me) -> kickMember(hubs, me, spaceId, targetAccountIdHex) }
+    changeSettings(spaceId) { (_, hubs) -> kickMember(hubs, spaceId, targetAccountIdHex) }
+    leaversLooks.lookAgain(spaceId)
 }
 
 internal suspend fun AndroidHaydnBetaController.unbanSpaceMemberNow(spaceId: String, targetAccountIdHex: String) {
-    changeSettings(spaceId) { (_, hubs, me) -> unbanMember(hubs, me, spaceId, targetAccountIdHex) }
+    changeSettings(spaceId) { (_, hubs) -> unbanMember(hubs, spaceId, targetAccountIdHex) }
 }
 
 internal suspend fun AndroidHaydnBetaController.leaveSpaceNow(spaceId: String) = spaceHubUpkeep.inTurn(spaceId) {
-    val (_, hubs, me) = serializedTx { candidateHubsFor(spaceId) }
+    val (_, hubs) = serializedTx { candidateHubsFor(spaceId) }
     try {
-        spaceClient().leaveSpace(hubs, me, spaceId)
+        spaceClient(spaceId).postAt(hubs, spaceId, "leave")
     } catch (e: CancellationException) {
         throw e
     } catch (e: Exception) {
         throw if (isRefusal((e as? SpaceHttpStatusException)?.statusCode)) e
         else SpaceHubSilentException("The server didn’t confirm it. Check your connection and try again, or remove the Space from this phone anyway.")
     }
-    serializedTx {
+    val vaults = serializedTx {
         val remaining = bundle.appState.spaces.filterNot { it.id == spaceId }
         commitBundle(
             bundle.copy(
@@ -959,20 +996,22 @@ internal suspend fun AndroidHaydnBetaController.leaveSpaceNow(spaceId: String) =
                 removedSpaces = bundle.removedSpaces + spaceId,
             ),
         )
+        bundle.vaultsToLeave(spaceId)
     }
+    vaults.forEach { leaveGroupInternal(it) }
 }
 
 internal suspend fun AndroidHaydnBetaController.transferSpaceOwnerNow(spaceId: String, newOwnerAccountHex: String): SpaceManifestInfo =
-    changeSettings(spaceId) { (_, hubs, me) ->
-        val done = transferOwner(hubs, me, spaceId, newOwnerAccountHex)
+    changeSettings(spaceId) { (_, hubs) ->
+        val done = transferOwner(hubs, spaceId, newOwnerAccountHex)
         // Only the old owner may do this, so the hubs with a copy have to hear it from this phone too.
-        for (hub in hubs - done.first) runCatching { transferOwner(listOf(hub), me, spaceId, newOwnerAccountHex) }
+        for (hub in hubs - done.first) runCatching { transferOwner(listOf(hub), spaceId, newOwnerAccountHex) }
         done
     }
 
 internal suspend fun AndroidHaydnBetaController.refreshVoiceOf(spaceId: String): SpaceVoiceSnapshot {
-    val (_, hubs, me) = serializedTx { candidateHubsFor(spaceId) }
-    val (usedHub, snap) = spaceClient().fetchVoiceSnapshot(hubs, me, spaceId)
+    val (_, hubs) = serializedTx { candidateHubsFor(spaceId) }
+    val (usedHub, snap) = spaceClient(spaceId).fetchVoiceSnapshot(hubs, spaceId)
     if (usedHub != hubs.first()) spaceHubUpkeep.unanswered.tryEmit(spaceId)
     serializedTx { applySpaceVoiceSnapshotLocked(snap) }
     return snap
@@ -997,7 +1036,7 @@ internal suspend fun AndroidHaydnBetaController.activateSpacePrivateVaultFlow(
             app.conversations.any { it.id == cid && it.isLocalCoppiceBacked }
         }
         // Other phones only take a group of an admin.
-        require(linked != null || target.isAdmin(app.meAccountIdHex)) { "Only an admin can activate this vault." }
+        require(linked != null || target.isAdmin()) { "Only an admin can activate this vault." }
         linked to SpaceVaultBindingPolicy.vaultTitle(target.name, ch.name)
     }
     if (existing != null) return existing
@@ -1005,7 +1044,10 @@ internal suspend fun AndroidHaydnBetaController.activateSpacePrivateVaultFlow(
         "Select at least one verified contact to open this encrypted private vault."
     }
     // Saved in one step. Otherwise the next try would make a second group, and invite everybody again.
-    return createSmallGroupInternal(vaultTitle, memberConversationIds, SpaceVaultBindingPolicy.vaultId(spaceId, channelId)) { withVault(spaceId, channelId, it) }.getOrThrow()
+    return createSmallGroupInternal(vaultTitle, memberConversationIds, SpaceVaultBindingPolicy.vaultId(spaceId, channelId)) { group ->
+        val admin = spaceAccounts[spaceId]?.keys?.accountIdHex.orEmpty()
+        withVault(spaceId, channelId, group).copy(smallGroups = smallGroups + (group to smallGroups.getValue(group).copy(vaultAdmin = admin)))
+    }.getOrThrow()
 }
 
 internal fun PersistedBetaBundle.withVault(spaceId: String, channelId: String, groupId: String): PersistedBetaBundle =
@@ -1025,15 +1067,15 @@ private suspend fun AndroidHaydnBetaController.changeVoice(
 }
 
 internal suspend fun AndroidHaydnBetaController.setSpaceVoiceRoleNow(spaceId: String, channelId: String, targetAccountIdHex: String, role: VoiceStageRole) =
-    changeVoice(spaceId) { (_, hubs, me) -> setStageRole(hubs, me, spaceId, channelId, targetAccountIdHex, role) }
+    changeVoice(spaceId) { (_, hubs) -> setStageRole(hubs, spaceId, channelId, targetAccountIdHex, role) }
 
 internal suspend fun AndroidHaydnBetaController.modMuteSpaceVoiceNow(spaceId: String, channelId: String, targetAccountIdHex: String, muted: Boolean) =
-    changeVoice(spaceId) { (_, hubs, me) -> modMuteStage(hubs, me, spaceId, channelId, targetAccountIdHex, muted) }
+    changeVoice(spaceId) { (_, hubs) -> modMuteStage(hubs, spaceId, channelId, targetAccountIdHex, muted) }
 
 /** Asks for a Space's Quilibrium checkpoint, and checks that it is about the settings here, but not who signed it. */
 internal suspend fun AndroidHaydnBetaController.refreshSpaceAnchorNow(spaceId: String): SpaceAnchorStatusInfo {
-    val (asked, hubs, me) = serializedTx { candidateHubsFor(spaceId) }
-    val (usedHub, status) = spaceClient().fetchSpaceAnchor(hubs, me, spaceId)
+    val (asked, hubs) = serializedTx { candidateHubsFor(spaceId) }
+    val (usedHub, status) = spaceClient(spaceId).fetchSpaceAnchor(hubs, spaceId)
     val verifiedAnchor = status.anchor?.takeIf { SpaceManifestVerifier.verifyAnchor(it, asked.manifest) }
     serializedTx {
         changeSpaceLocked(spaceId) { now ->
@@ -1050,7 +1092,7 @@ internal suspend fun AndroidHaydnBetaController.refreshSpaceAnchorNow(spaceId: S
 
 /** Phase 7: Publish a Falcon-signed Quilibrium L1 manifest anchor checkpoint (admin only). */
 internal suspend fun AndroidHaydnBetaController.publishSpaceManifestAnchorNow(spaceId: String): SpaceManifestAnchorInfo =
-    changeOnHub(spaceId, { (space, hubs, me) -> publishSpaceAnchor(hubs, me, space.manifest) }) { asked, hub, anchor ->
+    changeOnHub(spaceId, { (space, hubs) -> publishSpaceAnchor(hubs, space.manifest) }) { asked, hub, anchor ->
         require(SpaceManifestVerifier.verifyAnchor(anchor, asked.manifest)) {
             "Space hub returned an invalid manifest anchor."
         }

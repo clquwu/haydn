@@ -52,10 +52,7 @@ internal fun List<BetaMessage>.withoutExpired(nowMs: Long): List<BetaMessage>? {
 
 internal fun BetaConversation.withoutExpired(nowMs: Long): BetaConversation? {
     val left = messages.withoutExpired(nowMs) ?: return null
-    // An older version only kept the number. Of those it isn't known which ones are left.
-    val unnamed = (unreadCount - unreadIds.size).coerceIn(0, left.count { !it.fromMe })
-    return copy(messages = left, unreadCount = unreadIds.size + unnamed)
-        .withoutUnread(messages.filter { it.isExpired(nowMs) }.mapTo(HashSet()) { it.eventIdHex })
+    return copy(messages = left).withoutUnread(messages.filter { it.isExpired(nowMs) }.mapTo(HashSet()) { it.eventIdHex })
 }
 
 /** When the next message or quote in it disappears, or [Long.MAX_VALUE]. */

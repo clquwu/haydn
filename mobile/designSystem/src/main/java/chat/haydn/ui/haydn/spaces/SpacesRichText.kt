@@ -27,13 +27,14 @@ import chat.haydn.ui.haydn.ReplyQuote
 import chat.haydn.ui.haydn.VoiceNote
 import chat.haydn.ui.haydn.VoiceNoteState
 import chat.haydn.ui.haydn.receiptIcon
+import chat.haydn.ui.haydn.shortTap
 import chat.haydn.ui.model.DeliveryState
 import chat.haydn.ui.model.label
 import chat.haydn.ui.variants.codex.BadgeText
 import kotlinx.coroutines.delay
 
 @Composable
-internal fun SpaceMessageBody(message: SpaceMessage, actions: ChannelActions?, files: ChannelFiles? = null) {
+internal fun SpaceMessageBody(message: SpaceMessage, actions: ChannelActions?, files: ChannelFiles? = null, openPhoto: (() -> Unit)? = null) {
     val type = MaterialTheme.typography
     val c = MaterialTheme.colorScheme
     if (message.deleted) {
@@ -42,7 +43,7 @@ internal fun SpaceMessageBody(message: SpaceMessage, actions: ChannelActions?, f
     }
     message.replyPreview?.let { ReplyQuote(it, compact = true) }
     if (message.body.isNotBlank()) MessageText(message.body, style = type.bodyLarge, mentions = message.mentions)
-    Attached(message, files)
+    Attached(message, files, openPhoto)
     message.delivery?.takeIf { it.receiptIcon == null }?.let { delivery ->
         val late by produceState(delivery != DeliveryState.Sending, message.id, delivery) { delay(1_000); value = true }
         if (late) Text(delivery.label(), style = type.labelMedium, color = if (delivery == DeliveryState.Failed) c.error else c.onSurfaceVariant)
@@ -89,7 +90,7 @@ internal fun SpaceMessageBody(message: SpaceMessage, actions: ChannelActions?, f
 }
 
 @Composable
-private fun Attached(message: SpaceMessage, files: ChannelFiles?) {
+private fun Attached(message: SpaceMessage, files: ChannelFiles?, openPhoto: (() -> Unit)?) {
     val c = MaterialTheme.colorScheme
     val file = message.file
     when {
@@ -105,7 +106,7 @@ private fun Attached(message: SpaceMessage, files: ChannelFiles?) {
             }
         }
         file == null -> Unit
-        (file.isGif || file.isPhoto) && files != null -> files.image(message)
+        (file.isGif || file.isPhoto) && files != null -> Box(Modifier.shortTap(openPhoto)) { files.image(message) }
         else -> Surface(shape = RoundedCornerShape(20.dp), color = c.surfaceContainerLow) {
             Row(Modifier.padding(horizontal = 14.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(12.dp)) {

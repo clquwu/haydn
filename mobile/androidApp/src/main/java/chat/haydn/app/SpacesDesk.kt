@@ -136,10 +136,11 @@ internal fun Reports(space: BetaSpace, state: SpaceDeskState, access: SpaceAcces
 /** One line of the log. Hubs can be newer than this app, so an unknown word isn't an error. */
 internal fun SpaceDesk.sentence(entry: SpaceDesk.Entry, channels: List<SpaceChannelInfo>): String {
     val by = nameOf(entry.by)
-    val whom = nameOf(entry.whom)
+    val whom = nameOf(entry) ?: nameOf(entry.whom)
     val channel = "#" + (channels.find { it.channelId == entry.channelId }?.name ?: entry.detail.ifBlank { "a deleted channel" })
+    val here = "#" + (channels.find { it.channelId == entry.channelId }?.name ?: "a deleted channel")
     return when (entry.what) {
-        "ban" -> "$by banned $whom"
+        "ban" -> if (entry.detail == "files") "$by banned $whom and deleted their files" else "$by banned $whom"
         "unban" -> "$by removed the ban of $whom"
         "kick" -> "$by removed $whom"
         "timeout" -> "$by put $whom in timeout for ${lengthOf(entry.detail.toLongOrNull() ?: 0)}"
@@ -149,6 +150,9 @@ internal fun SpaceDesk.sentence(entry: SpaceDesk.Entry, channels: List<SpaceChan
         "role_gone" -> "$by deleted the role ${entry.detail}"
         "channel_new" -> "$by created $channel"
         "channel" -> "$by changed $channel"
+        "files_kept" -> "$by set how long files stay in $here: ${keepFilesLabel(entry.detail.toIntOrNull() ?: 0)}"
+        "files_full" -> "Too many files came in on this day, most of them in $here" + (if (entry.whom.isEmpty()) "" else ", and there from $whom") +
+            ". Whoever sent many had to wait until the next day."
         "channel_gone" -> "$by deleted #${entry.detail}"
         "message_gone" -> "$by deleted a message of $whom in $channel"
         "report_closed" -> "$by closed a report about $whom in $channel"
@@ -220,7 +224,7 @@ private fun EndingInviteList(space: BetaSpace, state: SpaceDeskState, action: Ed
                     SheetHint("By ${desk.nameOf(invite.by)}")
                 }
                 if (link != null) {
-                    IconButton({ context.copySensitiveLink("Space invite link", link) }, Modifier.size(48.dp)) {
+                    IconButton({ context.copySensitive("Space invite link", link) }, Modifier.size(48.dp)) {
                         Icon(Icons.Rounded.ContentCopy, "Copy invite. $ends")
                     }
                     IconButton({ share("Join ${space.name} on Haydn. $link\n$GET_HAYDN") }, Modifier.size(48.dp)) {

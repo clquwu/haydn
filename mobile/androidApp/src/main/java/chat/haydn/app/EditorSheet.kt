@@ -129,7 +129,7 @@ internal class EditorAction(private val scope: CoroutineScope) {
     }
 
     @Composable
-    fun Feedback() {
-        InlineFeedback(message, isError = failed, loading = busy)
+    fun Feedback(centered: Boolean = false) {
+        InlineFeedback(message, isError = failed, loading = busy, centered = centered)
     }
 }

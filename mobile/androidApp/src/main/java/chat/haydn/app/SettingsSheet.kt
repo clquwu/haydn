@@ -11,7 +11,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.FactCheck
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteForever
 import androidx.compose.material.icons.rounded.Devices
@@ -27,7 +26,6 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.ModalBottomSheetProperties
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -50,7 +48,6 @@ import chat.haydn.shared.AppUpdates
 import chat.haydn.shared.HaydnAppState
 import chat.haydn.shared.ServerList
 import chat.haydn.shared.HaydnBetaController
-import chat.haydn.shared.P0SelfTestReport
 import chat.haydn.ui.variants.codex.Monogram
 import kotlinx.coroutines.launch
 
@@ -62,7 +59,6 @@ internal fun SettingsSheet(
     serverList: ServerList?,
     initials: String,
     onOpenDevices: () -> Unit,
-    p0Report: P0SelfTestReport?,
     onDismiss: () -> Unit,
     onSaveRelayUrls: suspend (List<String>) -> Result<Unit>,
     onUpdateDisplayName: suspend (String) -> Result<Unit>,
@@ -76,7 +72,6 @@ internal fun SettingsSheet(
     onToggleReadReceipts: (Boolean) -> Unit,
     onTogglePrivacyBanner: (Boolean) -> Unit,
     onOpenRecovery: () -> Unit,
-    onRunP0Check: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
@@ -121,6 +116,8 @@ internal fun SettingsSheet(
 
             SheetGroup("Privacy") {
                 val inset = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)
+                Text(BETA_NOTE, inset, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
+                SheetDivider()
                 PasskeyRow(state, controller, inset)
                 SheetDivider()
                 AppLockRow(state, controller, inset)
@@ -139,14 +136,6 @@ internal fun SettingsSheet(
                     checked = state.hideIpFromContacts,
                     modifier = inset,
                     onCheckedChange = onToggleHideIp,
-                )
-                SheetDivider()
-                SettingSwitchRow(
-                    title = "Hide from Sia nodes",
-                    subtitle = "Files then come through your servers. While this is off, your phone loads them from the computers that store them. Those see your IP address, but not who you are or what’s inside.",
-                    checked = state.hideFromSia,
-                    modifier = inset,
-                    onCheckedChange = { on -> scope.launch { saveOrSay(context) { controller.updatePrivacySettings(hideFromSia = on) } } },
                 )
                 SheetDivider()
                 SettingSwitchRow(
@@ -236,14 +225,14 @@ internal fun SettingsSheet(
                 if (canUseQuilibrium) {
                     SettingSwitchRow(
                         title = "Send messages over Quilibrium",
-                        subtitle = "A network of nodes that many people run. They see your IP address, but not your account or what you write. It’s used in chats where both of you have this on. Files, calls and usernames still need Haydn’s servers.",
+                        subtitle = "A network of nodes that many people run. They see your IP address. They aren’t told your account, and can’t read what you write. It’s used in chats where both of you have this on. Files, calls and usernames still need Haydn’s servers.",
                         checked = state.messagesOverQuilibrium,
                         modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
                         onCheckedChange = { on -> scope.launch { saveOrSay(context) { controller.updatePrivacySettings(messagesOverQuilibrium = on) } } },
                     )
                     SheetDivider()
                 }
-                SheetRow("Network privacy & relay verification", Icons.Rounded.Shield, state.relayStatusLabel) {
+                SheetRow("Network privacy", Icons.Rounded.Shield, "SOCKS5 proxy") {
                     networkPrivacy = true
                 }
             }
@@ -253,16 +242,8 @@ internal fun SettingsSheet(
                     AppUpdateRow(it)
                     SheetDivider()
                 }
+                CrashReportsRow()
                 AboutRow()
-            }
-
-            SheetGroup("Advanced") {
-                ExpandableRow("Device self-test", Icons.AutoMirrored.Rounded.FactCheck) {
-                    OutlinedButton(onClick = onRunP0Check, modifier = SheetControl) {
-                        Text("Run device encryption self-test")
-                    }
-                    if (p0Report != null) InlineFeedback(p0Report.detail, isError = !p0Report.passed)
-                }
             }
         }
     }

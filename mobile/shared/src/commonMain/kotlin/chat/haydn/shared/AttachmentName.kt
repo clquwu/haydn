@@ -51,8 +51,11 @@ internal fun safeAttachmentName(displayName: String): String {
     return if (cleaned.isEmpty() || cleaned == "." || cleaned == "..") "file.bin" else cleaned
 }
 
+fun fileSizeLabel(bytes: Long): String = sizeLabel(bytes)
+
 internal fun sizeLabel(bytes: Long): String = when {
     bytes < 1024 -> "$bytes B"
     bytes < 1024 * 1024 -> "${bytes / 1024} KB"
-    else -> ((bytes * 10 + 512 * 1024) / (1024 * 1024)).let { "${it / 10}.${it % 10} MB" }
+    bytes < 1000L * 1024 * 1024 -> ((bytes * 10 + 512 * 1024) / (1024 * 1024)).let { "${it / 10}.${it % 10} MB" }
+    else -> (bytes * 10 / (1024L * 1024 * 1024)).let { "${it / 10}.${it % 10} GB" }
 }

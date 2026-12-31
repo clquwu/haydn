@@ -1,26 +1,10 @@
 package chat.haydn.shared
 
-import android.content.Context
-import android.os.Build
 import android.util.Base64
-import kotlinx.coroutines.CoroutineDispatcher
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.ExperimentalCoroutinesApi
-import kotlinx.coroutines.SupervisorJob
+import kotlin.random.Random
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.withContext
-import org.coppice.client.CoppiceAccount
-import org.coppice.client.CoppiceApprovalPolicy
 import org.coppice.client.CoppiceBootstrap
-import org.coppice.client.CoppiceByteTransport
 import org.coppice.client.CoppiceEndpoint
 import org.coppice.client.CoppiceFailure
 import org.coppice.client.CoppiceIdentity
@@ -30,18 +14,20 @@ import org.coppice.client.CoppiceStorage
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
-import java.io.IOException
-import java.text.SimpleDateFormat
-import java.util.Date
 
 internal suspend fun AndroidHaydnBetaController.completeJoinerBootstrapFromDecision(
     pendingKey: String,
-    expectedCreatorAccount: String,
+    /** Whose account has to have answered. Null while only the answer names it, which [creatorReal] signed. */
+    expectedCreatorAccount: String?,
     originOperatorUrl: String,
     inviteBindContext: InviteDecisionBindContext?,
     handleRequestId: String? = null,
     isHandleFlow: Boolean,
     decisionJson: String,
+    me: ChatAccount,
+    /** The answer has to say that it is from them. */
+    creatorReal: String,
+    replyKeyHex: String,
 ) {
     val d = JSONObject(decisionJson)
     val groupId = d.getString("group")
@@ -53,68 +39,35 @@ internal suspend fun AndroidHaydnBetaController.completeJoinerBootstrapFromDecis
     val ownerContact = d.getString("owner_contact")
     val ownerAccount = d.getString("owner_account")
     // Audit C-01 / R5-H06: ALWAYS verify decision cryptographically BEFORE cleaning up pending entry or accepting!
-    if (ownerAccount != expectedCreatorAccount) return
+    if (expectedCreatorAccount != null && ownerAccount != expectedCreatorAccount) return
+    val mySide = me.accountIdHex
     val ownerMember = d.getString("owner_member")
     val ownerOffer = d.getString("owner_offer")
     val ownerBindingObj = d.getJSONObject("owner_binding")
     val ownerAnchorBindingObj = d.optJSONObject("owner_anchor_binding") ?: return
 
     val relay = relayClientForChat(originOperatorUrl)
-    // Audit H-02: if ownerAccount is already pinned locally, advance monotonically instead of overwriting statelessly!
-    val ownerStmtJson = if (bundle.peerStatementsJson.containsKey(ownerAccount)) {
-        refreshPeerStatementsStrict(ownerAccount)
-        requireNotNull(bundle.peerStatementsJson[ownerAccount])
-    } else {
-        when (
-            val fetched = relay.fetchLatestAccountStatementChecked(
-                ownerAccount,
-                statementVerifier(),
-                requireAllOperators = (relay.operatorUrls.size >= 2),
-                allowOutage = true,
-            )
-        ) {
-            is StatementFetchResult.Found -> {
-                verifyStatementJsonAndMeta(ownerAccount, fetched.statementJson, null)
-                fetched.statementJson
-            }
-            else -> return
-        }
-    }
+    val ownerStmtJson = statementOfSide(ownerAccount, originOperatorUrl)
 
     // Audit R2-H02, R3-L04, R4-M11, R5-M08 + Metadata reduction (1D): cryptographically verify full acceptance
-    // decision transcript INCLUDING owner_name, optional unlinkable capability-token mailboxes, AND `handleRequestId`!
-    val ownerName = d.optString("owner_name", "")
-    if (ownerName.isBlank()) return
+    // decision transcript INCLUDING the mailboxes for the setup, AND `handleRequestId`!
     val capToOwnerChan = d.optString("cap_to_owner_chan", "")
     val capToOwnerPost = d.optString("cap_to_owner_post", "")
     val capToJoinerChan = d.optString("cap_to_joiner_chan", "")
     val capToJoinerGet = d.optString("cap_to_joiner_get", "")
-    val hasCaps = capToOwnerChan.isNotEmpty() || capToOwnerPost.isNotEmpty() ||
-        capToJoinerChan.isNotEmpty() || capToJoinerGet.isNotEmpty()
-    val capSuffix = if (hasCaps) {
-        val hex64 = Regex("^[0-9a-f]{64}$")
-        val capChanRe = Regex("^cap-[0-9a-f]{64}$")
-        if (!capChanRe.matches(capToOwnerChan) || !hex64.matches(capToOwnerPost) ||
-            !capChanRe.matches(capToJoinerChan) || !hex64.matches(capToJoinerGet)
-        ) {
-            return
-        }
-        "|$capToOwnerChan|$capToOwnerPost|$capToJoinerChan|$capToJoinerGet"
-    } else ""
+    val key = Regex("^[0-9a-f]{64}$")
+    if (listOf(capToOwnerChan, capToJoinerChan).any { !it.startsWith("cap-") || !key.matches(it.drop(4)) } || !key.matches(capToOwnerPost) || !key.matches(capToJoinerGet)) return
     val sealedRoute = d.optString("quil_sealed", "")
-    val signedToo = capSuffix + if (sealedRoute.isEmpty()) "" else "|quil:$sealedRoute"
+    val answer = SetupTexts.Answer(
+        groupId, owner = ownerAccount, joiner = mySide, ownerContact, ownerOffer,
+        capToOwnerChan, capToOwnerPost, capToJoinerChan, capToJoinerGet, sealedRoute,
+    )
     val expectedScope = if (inviteBindContext != null) {
-        PlatformCrypto.sha256(
-            "haydn.decision.v2|${inviteBindContext.token}|${inviteBindContext.offerSha256}|${inviteBindContext.introReceiptHex}|$groupId|$ownerAccount|${bundle.appState.meAccountIdHex}|$ownerContact|$ownerOffer|$ownerName$signedToo"
-                .toByteArray(Charsets.UTF_8),
-        )
+        PlatformCrypto.sha256(SetupTexts.answerToInvite(inviteBindContext.token, inviteBindContext.offerSha256, inviteBindContext.introReceiptHex, answer))
     } else {
         val rid = handleRequestId?.takeIf { Regex("^[0-9a-f]{64}$").matches(it) } ?: return
         if (d.optString("request_id", "") != rid) return
-        PlatformCrypto.sha256(
-            "haydn.decision.handle.v3|$rid|$groupId|$ownerAccount|${bundle.appState.meAccountIdHex}|$ownerContact|$ownerOffer|$ownerName$signedToo"
-                .toByteArray(Charsets.UTF_8),
-        )
+        PlatformCrypto.sha256(SetupTexts.answerToRequest(rid, answer))
     }
     verifyOwnerAnchor(ownerAccount, ownerStmtJson, groupId, ownerPub, expectedScope, ownerAnchorBindingObj)
 
@@ -122,10 +75,12 @@ internal suspend fun AndroidHaydnBetaController.completeJoinerBootstrapFromDecis
     // Audit Neon L-05: fail closed if verifiedMember is empty or mismatched!
     if (verifiedMember.isEmpty() || verifiedMember != ownerMember) return
     val authoritativeOwnerMember = verifiedMember
+    val checked = checkAnswerer(d.optJSONObject("who"), groupId, ownerPub, owner = creatorReal, ownerSide = ownerAccount, me)
+    val peerAccount = checked.account
 
     // Audit R5-H06: ONLY after full cryptographic verification passes, clean up duplicate pending entry if group exists!
     // A small group can have any ID, so the same one must not become a chat as well.
-    if (groupId in bundle.conversationMeta || groupId in bundle.smallGroups || bundle.appState.conversations.any { it.id == groupId }) {
+    if (groupId in bundle.conversationMeta || groupId in bundle.smallGroups || bundle.isDeleted(groupId) || bundle.appState.conversations.any { it.id == groupId }) {
         commitBundle(
             bundle.copy(
                 pendingOutgoingInvites = if (!isHandleFlow) bundle.pendingOutgoingInvites - pendingKey else bundle.pendingOutgoingInvites,
@@ -175,7 +130,7 @@ internal suspend fun AndroidHaydnBetaController.completeJoinerBootstrapFromDecis
 
         var createdHere = false
         try {
-            CoppiceBootstrap.open(createBsCfg, bsKs).use { bs ->
+            sdkRoom.use("request", make = { CoppiceBootstrap.open(createBsCfg, bsKs) }) { bs ->
                 decodeOk(bs.call("""{"op":"status"}""".toByteArray()))
             }
             createdHere = true
@@ -184,7 +139,7 @@ internal suspend fun AndroidHaydnBetaController.completeJoinerBootstrapFromDecis
         }
 
         try {
-            requestHex = CoppiceBootstrap.open(existingBsCfg, bsKs).use { bs ->
+            requestHex = sdkRoom.use("request", make = { CoppiceBootstrap.open(existingBsCfg, bsKs) }) { bs ->
                 val st = decodeOk(bs.call("""{"op":"status"}""".toByteArray()))
                 // Audit Codex R9-L09: require explicit `retired` and `group` properties (never default missing fields!)
                 require(st.has("retired") && !st.getBoolean("retired")) {
@@ -212,43 +167,31 @@ internal suspend fun AndroidHaydnBetaController.completeJoinerBootstrapFromDecis
         relay.operatorUrls.firstOrNull()?.trim()?.trimEnd('/').orEmpty()
     }
     val strictOp = resolvedOriginOp.ifEmpty { null }
-    val groupOnly = !isHandleFlow && bundle.pendingOutgoingInvites[pendingKey]?.groupOnly == true
-    val safety = SafetyCode.compute(bundle.appState.meAccountIdHex, ownerAccount)
-    val existingVerified = bundle.verifiedContacts[ownerAccount]
-    // Audit H-06: handle-originated chats NEVER auto-inherit VERIFIED badge!
-    val trust = if (!isHandleFlow &&
-        existingVerified != null &&
-        existingVerified.meAccountIdHex == bundle.appState.meAccountIdHex &&
-        existingVerified.safetyCode == safety
-    ) {
-        BetaTrustStatus.VERIFIED
-    } else {
-        BetaTrustStatus.UNVERIFIED
-    }
+    val safety = SafetyCode.compute(bundle.appState.meAccountIdHex, peerAccount)
+    val earlier = bundle.checkedBefore(peerAccount, checked.peer.device)
     val convo = BetaConversation(
         id = groupId,
         coppiceGroupIdHex = groupId,
-        // Newer apps don't tell the server their name. It follows inside the chat, and until then this is what the user knows.
-        title = ownerName.takeIf { it != NEW_CONTACT }?.let { DisplayNamePolicy.clean(it) }
-            ?: (if (isHandleFlow) "@$pendingKey" else bundle.pendingOutgoingInvites[pendingKey]?.creatorDisplayName).orEmpty().ifBlank { NEW_CONTACT },
-        peerAccountIdHex = ownerAccount,
-        trustStatus = trust,
+        // Their name follows inside the chat, and until then this is what the user knows.
+        title = (if (isHandleFlow) "@$pendingKey" else bundle.pendingOutgoingInvites[pendingKey]?.creatorDisplayName).orEmpty().ifBlank { NEW_CONTACT },
+        peerAccountIdHex = peerAccount,
+        // Audit H-06: a chat that began by username never takes it over.
+        trustStatus = if (!isHandleFlow && earlier == CheckedBefore.SAME_PHONE) BetaTrustStatus.VERIFIED else BetaTrustStatus.UNVERIFIED,
+        isNewPhoneSinceCheck = earlier == CheckedBefore.OTHER_PHONE,
         safetyCode = safety,
         isLocalCoppiceBacked = false,
-        groupOnly = groupOnly,
     )
     val pendingMeta = ConversationCryptoMeta(
         groupIdHex = groupId,
         isOwner = false,
         ownerContactHex = ownerContact,
         ownerPublicKeyHex = ownerPub,
-        peerAccountIdHex = ownerAccount,
+        peerAccountIdHex = peerAccount,
         peerMemberIdHex = authoritativeOwnerMember,
         peerOfferHex = ownerOffer,
         peerBindingJson = ownerBindingObj.toString(),
         enrollmentComplete = false,
         enrollmentStage = "bootstrap_pending",
-        ownerAnchorVerified = true,
         bootstrapCreated = true,
         bootstrapAttempt = resolvedBsAttempt,
         serverIdHex = serverIdForOperator(resolvedOriginOp),
@@ -258,32 +201,39 @@ internal suspend fun AndroidHaydnBetaController.completeJoinerBootstrapFromDecis
         toJoinerMailboxChannel = capToJoinerChan,
         toJoinerMailboxCap = capToJoinerGet,
         quilibrium = route?.let { QuilibriumUse.fromStart(it, PlatformCrypto.nowEpochMillis()) } ?: QuilibriumUse(),
+        me = me,
+        peerSide = checked.peer.side,
+        peerDeviceIdHex = checked.peer.device,
+    ).beganAt(PlatformCrypto.nowEpochMillis(), Random.Default)
+    val keepActive = bundle.appState.activeConversationId ?: groupId
+    val again = if (isHandleFlow) "" else bundle.pendingOutgoingInvites[pendingKey]?.again.orEmpty()
+    // The user deleted or archived it meanwhile.
+    if (again.isNotEmpty() && bundle.waitsSinceMs(again) == null) return commitBundle(bundle.copy(pendingOutgoingInvites = bundle.pendingOutgoingInvites - pendingKey))
+    val started = if (again.isNotEmpty()) bundle.continuedAs(pendingMeta, again, convo.title, iAmNew = again in bundle.restoredChats, PlatformCrypto.nowEpochMillis()) else bundle.copy(
+        conversationMeta = bundle.conversationMeta + (groupId to pendingMeta),
+        appState = bundle.appState.copy(conversations = listOf(convo) + bundle.appState.conversations, activeConversationId = keepActive),
     )
-    val keepActive = bundle.appState.activeConversationId ?: groupId.takeUnless { groupOnly }
+    val meta = started.conversationMeta.getValue(groupId)
     // Audit R4-H10: commit ConversationCryptoMeta(bootstrap_pending) BEFORE posting bootstrap_request
     // so a crash after posting or during network failure resumes cleanly without regenerating CoppiceBootstrap!
-    commitBundle(
-        bundle.copy(
+    commitContinued(
+        started.copy(
             pendingOutgoingInvites = if (!isHandleFlow) bundle.pendingOutgoingInvites - pendingKey else bundle.pendingOutgoingInvites,
             pendingOutgoingHandles = if (isHandleFlow) bundle.pendingOutgoingHandles - pendingKey else bundle.pendingOutgoingHandles,
-            peerStatementsJson = bundle.peerStatementsJson + (ownerAccount to ownerStmtJson),
-            conversationMeta = bundle.conversationMeta + (groupId to pendingMeta),
-            appState = bundle.appState.copy(
-                conversations = listOf(convo) + bundle.appState.conversations,
-                activeConversationId = keepActive,
-            ),
+            peerStatementsJson = bundle.peerStatementsJson + (ownerAccount to ownerStmtJson) + (peerAccount to checked.statementJson),
         ),
-    )
+        again, groupId,
+    ) { commitWithRecordOf(peerAccount, it) }
 
     // Audit C-02 / Neon R5-M03: sign bootstrap_request via Coppice `bind_bootstrap` and record `bootstrapSentAtSecs`!
     val nowSecs = PlatformCrypto.nowEpochMillis() / 1000L
     val bsExpires = nowSecs + 3600L
-    val bsScope = PlatformCrypto.sha256("haydn.bootstrap.v1|$groupId|$ownerPub".toByteArray(Charsets.UTF_8))
+    val bsScope = PlatformCrypto.sha256(SetupTexts.bootstrap(groupId, ownerPub))
     val bsBinding = bindBootstrapRequest(groupId, ownerPub, requestHex, bsScope, bsExpires)
 
     val reqMsg = JSONObject()
         .put("step", "bootstrap_request")
-        .put("account", bundle.appState.meAccountIdHex)
+        .put("account", mySide)
         .put("request", requestHex)
         .put("expires", bsExpires)
         .put("bootstrap_binding", bsBinding)
@@ -292,7 +242,7 @@ internal suspend fun AndroidHaydnBetaController.completeJoinerBootstrapFromDecis
     commitBundle(
         bundle.copy(
             conversationMeta = bundle.conversationMeta + (
-                groupId to pendingMeta.copy(
+                groupId to meta.copy(
                     enrollmentStage = "bootstrap_sent",
                     bootstrapSentAtSecs = nowSecs,
                 )
@@ -349,10 +299,7 @@ internal suspend fun AndroidHaydnBetaController.serviceOwnerPendingRpcsAndEnroll
     val retransmitIntervalSecs = 6L * 3600L // Audit Codex R11-H03: periodic retransmit well inside 7d mailbox TTL
     val decisionRefreshIntervalSecs = 3L * 86_400L // Audit Codex R12-H03: refresh 7d owner anchor every 3d before bootstrap
     val decisionMaxRenewalAgeSecs = 30L * 86_400L // Audit Codex R13-M02: bound total renewal window to 30d so abandoned acceptances reclaim!
-    val decisionCreatedAt = meta.acceptanceDecisionCreatedSecs.takeIf { it > 0L }
-        ?: meta.lastDecisionRefreshSecs.takeIf { it > 0L }
-        ?: nowSecsEntry
-    val withinRenewalDeadline = (nowSecsEntry - decisionCreatedAt) < decisionMaxRenewalAgeSecs
+    val withinRenewalDeadline = (nowSecsEntry - meta.acceptanceDecisionCreatedSecs) < decisionMaxRenewalAgeSecs
     val needsDecisionRefresh = meta.enrollmentStage == "init" &&
         !meta.joinerBootstrapObserved &&
         meta.acceptanceDecisionPayloadJson.isNotEmpty() &&
@@ -399,31 +346,13 @@ internal suspend fun AndroidHaydnBetaController.serviceOwnerPendingRpcsAndEnroll
         )
         val refreshRes = runCatching {
             if (updatedMeta.acceptanceDecisionIsHandle) {
-                val target = "/v1/handles/requests/${updatedMeta.acceptanceDecisionHandleReqId}/decision"
-                val bodyBytes = JSONObject()
-                    .put("accept", true)
-                    .put("block_sender", false)
-                    .put("decision_payload", refreshedPayload)
-                    .toString()
-                    .toByteArray(Charsets.UTF_8)
-                relay.decideHandleRequest(
-                    updatedMeta.acceptanceDecisionHandleReqId,
-                    bodyBytes,
-                    proofSigner("POST", target, bodyBytes),
-                    strictOperatorUrl = strictOp,
+                sendHandleAnswer(
+                    updatedMeta.acceptanceDecisionHandleReqId, refreshedPayload, updatedMeta.peerSide, updatedMeta.acceptanceDecisionReplyKeyHex, strictOp.orEmpty(),
                 )
             } else {
-                val target = "/v1/invites/${updatedMeta.acceptanceDecisionInviteToken}/decision"
-                val bodyBytes = JSONObject()
-                    .put("accept", true)
-                    .put("decision_payload", refreshedPayload)
-                    .toString()
-                    .toByteArray(Charsets.UTF_8)
-                relay.decideInvite(
-                    updatedMeta.acceptanceDecisionInviteToken,
-                    bodyBytes,
-                    proofSigner("POST", target, bodyBytes),
-                    strictOperatorUrl = strictOp,
+                sendInviteAnswer(
+                    updatedMeta.acceptanceDecisionInviteToken, refreshedPayload, updatedMeta.peerSide, updatedMeta.acceptanceDecisionReplyKeyHex, strictOp.orEmpty(),
+                    updatedMeta.me,
                 )
             }
         }
@@ -431,8 +360,6 @@ internal suspend fun AndroidHaydnBetaController.serviceOwnerPendingRpcsAndEnroll
             updatedMeta = updatedMeta.copy(
                 acceptanceDecisionPayloadJson = refreshedPayload,
                 lastDecisionRefreshSecs = nowSecsEntry,
-                // Audit Codex R14-M03: persist a stable creation baseline for legacy pre-R13 records!
-                acceptanceDecisionCreatedSecs = updatedMeta.acceptanceDecisionCreatedSecs.takeIf { it > 0L } ?: decisionCreatedAt,
             )
             commitBundle(bundle.copy(conversationMeta = bundle.conversationMeta + (meta.groupIdHex to updatedMeta)))
         } else {
@@ -471,11 +398,10 @@ internal suspend fun AndroidHaydnBetaController.serviceOwnerPendingRpcsAndEnroll
         val invPlan = baseDelivery.getString("plan")
         val invFreshOwner = baseDelivery.optString("fresh_owner_offer", "")
         val invDigest = baseDelivery.getString("inv_digest")
-        val invTranscript = "haydn.inv.v3|${updatedMeta.groupIdHex}|$invPlan|$invFreshOwner|$invDigest"
-            .toByteArray(Charsets.UTF_8)
+        val invTranscript = SetupTexts.inventory(updatedMeta.groupIdHex, invPlan, invFreshOwner, invDigest)
         val refreshedProof = signAsyncDeviceDocument(
             groupHex = updatedMeta.groupIdHex,
-            scopeLabel = "haydn.enroll.inventory.v3",
+            scopeLabel = SetupTexts.INVENTORY_SCOPE,
             transcriptBytes = invTranscript,
             expiresSecs = freshNow + 7L * 86_400L,
         )
@@ -501,11 +427,10 @@ internal suspend fun AndroidHaydnBetaController.serviceOwnerPendingRpcsAndEnroll
             nowSecsEntry - updatedMeta.lastFinalizedSentAtSecs >= retransmitIntervalSecs)
     ) {
         val nowSecs = PlatformCrypto.nowEpochMillis() / 1000L
-        val finTranscript = "haydn.finalized.v2|${updatedMeta.groupIdHex}|${updatedMeta.myMemberIdHex}|${updatedMeta.peerMemberIdHex}"
-            .toByteArray(Charsets.UTF_8)
+        val finTranscript = SetupTexts.finalized(updatedMeta.groupIdHex, updatedMeta.myMemberIdHex, updatedMeta.peerMemberIdHex)
         val finProof = signAsyncDeviceDocument(
             groupHex = updatedMeta.groupIdHex,
-            scopeLabel = "haydn.enroll.finalized.v2",
+            scopeLabel = SetupTexts.FINALIZED_SCOPE,
             transcriptBytes = finTranscript,
             expiresSecs = nowSecs + 7L * 86_400L,
         )
@@ -522,19 +447,16 @@ internal suspend fun AndroidHaydnBetaController.serviceOwnerPendingRpcsAndEnroll
             enrollmentComplete = true,
             enrollmentStage = "complete",
             pendingInventoryDeliveryJson = "",
-            pendingFinalizedNotifyJson = finMsg.toString(),
             lastFinalizedSentAtSecs = nowSecs,
         )
         val updatedConvos = bundle.appState.conversations.map { c ->
             if (c.id == meta.groupIdHex) c.copy(isLocalCoppiceBacked = true) else c
         }
-        val activeNow = updatedConvos.firstOrNull { it.id == bundle.appState.activeConversationId }
         commitBundle(
             bundle.copy(
                 conversationMeta = bundle.conversationMeta + (meta.groupIdHex to updatedMeta),
                 appState = bundle.appState.copy(
                     conversations = updatedConvos,
-                    realCoppiceEncryptionActive = activeNow?.isLocalCoppiceBacked == true,
                 ),
             ),
         )
@@ -554,7 +476,7 @@ internal suspend fun AndroidHaydnBetaController.serviceOwnerPendingRpcsAndEnroll
         val replies = mutableListOf<Pair<Long, ByteArray>>()
         // Audit R8-M06: track & propagate retryable RPC/reply failures instead of silently dropping!
         var rpcError: Throwable? = null
-        CoppiceOwner.open(ownerCfg, ownerKs, rpcPolicy).use { owner ->
+        sdkRoom.use("owner", make = { CoppiceOwner.open(ownerCfg, ownerKs, rpcPolicy) }) { owner ->
             for (rpc in pendingRpcs) {
                 runCatching {
                     val frame = Base64.decode(rpc.requestB64, Base64.DEFAULT)
@@ -608,7 +530,7 @@ internal suspend fun AndroidHaydnBetaController.serviceOwnerPendingRpcsAndEnroll
         var terminalSkip = false
         val stepRes = runCatching {
             val msg = decodeMailboxFrameJson(item.payloadB64)
-            val peerStmt = bundle.peerStatementsJson[updatedMeta.peerAccountIdHex]
+            val peerStmt = bundle.peerStatement(updatedMeta)
                 ?: error("Missing peer AccountStatement for enrollment")
             when (msg.optString("step")) {
                 "bootstrap_request" -> {
@@ -616,7 +538,7 @@ internal suspend fun AndroidHaydnBetaController.serviceOwnerPendingRpcsAndEnroll
                         stageSucceeded = true
                         return@runCatching
                     }
-                    if (msg.optString("account") != updatedMeta.peerAccountIdHex) {
+                    if (msg.optString("account") != updatedMeta.peerSide) {
                         terminalSkip = true
                         return@runCatching
                     }
@@ -634,12 +556,9 @@ internal suspend fun AndroidHaydnBetaController.serviceOwnerPendingRpcsAndEnroll
                         terminalSkip = true
                         return@runCatching
                     }
-                    val bsScope = PlatformCrypto.sha256(
-                        "haydn.bootstrap.v1|${updatedMeta.groupIdHex}|${updatedMeta.ownerPublicKeyHex}"
-                            .toByteArray(Charsets.UTF_8),
-                    )
+                    val bsScope = PlatformCrypto.sha256(SetupTexts.bootstrap(updatedMeta.groupIdHex, updatedMeta.ownerPublicKeyHex))
                     val (verifiedRecipient, verifiedApprovalId) = verifyBootstrapRequest(
-                        accountIdHex = updatedMeta.peerAccountIdHex,
+                        accountIdHex = updatedMeta.peerSide,
                         statementJson = peerStmt,
                         groupIdHex = updatedMeta.groupIdHex,
                         ownerPublicKeyHex = updatedMeta.ownerPublicKeyHex,
@@ -652,7 +571,7 @@ internal suspend fun AndroidHaydnBetaController.serviceOwnerPendingRpcsAndEnroll
                         allowedBootstrapRecipient = verifiedRecipient,
                         allowedApprovalIds = setOf(verifiedApprovalId),
                     )
-                    val inviteHex = CoppiceOwner.open(ownerCfg, ownerKs, bsPolicy).use { owner ->
+                    val inviteHex = sdkRoom.use("owner", make = { CoppiceOwner.open(ownerCfg, ownerKs, bsPolicy) }) { owner ->
                         decodeOk(
                             owner.call(
                                 JSONObject()
@@ -687,7 +606,6 @@ internal suspend fun AndroidHaydnBetaController.serviceOwnerPendingRpcsAndEnroll
                         enrollmentStage = "bootstrap_sent",
                         pendingBootstrapInviteJson = inviteMsg.toString(),
                         pendingBootstrapInviteExpiresSecs = expires,
-                        bootstrapIssuedAtSecs = nowSecs,
                         joinerBootstrapObserved = true,
                         acceptanceDecisionPayloadJson = "",
                     )
@@ -701,10 +619,8 @@ internal suspend fun AndroidHaydnBetaController.serviceOwnerPendingRpcsAndEnroll
                     stageSucceeded = true
                 }
                 "joiner_offer" -> {
-                    // Audit Codex R12-H02: also accept cryptographically verified joiner_offer in `init`
-                    // (self-healing if any legacy pre-R12 owner ever crashed between POST and stage commit!)
                     if (updatedMeta.enrollmentComplete ||
-                        (updatedMeta.enrollmentStage != "bootstrap_sent" && updatedMeta.enrollmentStage != "init") ||
+                        updatedMeta.enrollmentStage != "bootstrap_sent" ||
                         updatedMeta.peerOfferHex.isNotEmpty()
                     ) {
                         stageSucceeded = true
@@ -716,7 +632,7 @@ internal suspend fun AndroidHaydnBetaController.serviceOwnerPendingRpcsAndEnroll
                         throw MalformedMailboxFrameException("Missing fields in joiner_offer", e)
                     }
                     val verifiedPeerMember = verifyGroupBinding(
-                        updatedMeta.peerAccountIdHex,
+                        updatedMeta.peerSide,
                         peerStmt,
                         updatedMeta.groupIdHex,
                         peerOffer,
@@ -771,19 +687,18 @@ internal suspend fun AndroidHaydnBetaController.serviceOwnerPendingRpcsAndEnroll
                     if (joinerInvDigest != actualJoinerDigest) {
                         throw MalformedMailboxFrameException("Joiner inventory digest mismatch")
                     }
-                    val readyTranscript = "haydn.ready.v3|${updatedMeta.groupIdHex}|${updatedMeta.peerMemberIdHex}|${updatedMeta.peerOfferHex}|${updatedMeta.freshOwnerOfferHex}|${updatedMeta.expectedInventoryDigest}|$joinerInvDigest"
-                        .toByteArray(Charsets.UTF_8)
+                    val readyTranscript = SetupTexts.ready(updatedMeta.groupIdHex, updatedMeta.peerMemberIdHex, updatedMeta.peerOfferHex, updatedMeta.freshOwnerOfferHex, updatedMeta.expectedInventoryDigest, joinerInvDigest)
                     val (nonce, expSecs) = verifyPeerAsyncDeviceDocument(
-                        peerAccountIdHex = updatedMeta.peerAccountIdHex,
+                        peerAccountIdHex = updatedMeta.peerSide,
                         peerLatestStmtJson = peerStmt,
                         docEnvObj = readyProof,
                         groupHex = updatedMeta.groupIdHex,
-                        scopeLabel = "haydn.enroll.ready.v3",
+                        scopeLabel = SetupTexts.READY_SCOPE,
                         transcriptBytes = readyTranscript,
                         maxLifetimeSecs = 7L * 86_400L,
                         treatExpiredAsMalformed = true,
                     )
-                    if (nonce in updatedMeta.usedEnrollmentNonces || nonce in updatedMeta.usedReadinessNonces) {
+                    if (nonce in updatedMeta.usedEnrollmentNonces) {
                         stageSucceeded = true // Duplicate replay of already-processed ready frame
                         return@runCatching
                     }
@@ -808,21 +723,19 @@ internal suspend fun AndroidHaydnBetaController.serviceOwnerPendingRpcsAndEnroll
                     } catch (e: org.json.JSONException) {
                         throw MalformedMailboxFrameException("Missing ack_proof in era_finalized_ack", e)
                     }
-                    val ackTranscript = "haydn.finalized_ack.v1|${updatedMeta.groupIdHex}|${updatedMeta.peerMemberIdHex}|${updatedMeta.myMemberIdHex}"
-                        .toByteArray(Charsets.UTF_8)
+                    val ackTranscript = SetupTexts.finalizedAck(updatedMeta.groupIdHex, updatedMeta.peerMemberIdHex, updatedMeta.myMemberIdHex)
                     val (ackNonce, ackExp) = verifyPeerAsyncDeviceDocument(
-                        peerAccountIdHex = updatedMeta.peerAccountIdHex,
+                        peerAccountIdHex = updatedMeta.peerSide,
                         peerLatestStmtJson = peerStmt,
                         docEnvObj = ackProof,
                         groupHex = updatedMeta.groupIdHex,
-                        scopeLabel = "haydn.enroll.finalized_ack.v1",
+                        scopeLabel = SetupTexts.FINALIZED_ACK_SCOPE,
                         transcriptBytes = ackTranscript,
                         maxLifetimeSecs = 7L * 86_400L,
                         treatExpiredAsMalformed = true,
                     )
                     updatedMeta = updatedMeta.copy(
                         joinerFinalizedAcked = true,
-                        pendingFinalizedNotifyJson = "",
                         pendingInventoryDeliveryJson = "",
                         usedEnrollmentNonces = pruneExpiredNonces(updatedMeta.usedEnrollmentNonces, nowSecsGlobal) + (ackNonce to ackExp),
                     )
@@ -876,12 +789,12 @@ internal suspend fun AndroidHaydnBetaController.serviceOwnerPendingRpcsAndEnroll
                 allowedInventoryPublishers = strictMembers,
                 expectedInventoryProducer = updatedMeta.myMemberIdHex,
             )
-            CoppiceOwner.open(ownerCfg, ownerKs, journalPolicy).use { owner ->
+            sdkRoom.use("owner", make = { CoppiceOwner.open(ownerCfg, ownerKs, journalPolicy) }) { owner ->
                 val epNs = endpointNs(updatedMeta.groupIdHex, updatedMeta.endpointAttempt)
                 val epKs = CoppiceKeyStore(appContext, epNs)
                 val epCfg = existingEndpointConfig(updatedMeta, epNs)
                 val delivery = makeEndpointTransport(updatedMeta, relay, allowEgress = true, ownerSession = ownerSession)
-                owner.openEndpoint(epCfg, epKs, delivery).use { ep ->
+                sdkRoom.use("chat", make = { owner.openEndpoint(epCfg, epKs, delivery) }) { ep ->
                     val members = JSONArray().put(updatedMeta.myMemberIdHex).put(updatedMeta.peerMemberIdHex)
                     if (needsInventory) {
                         // Audit R4-H09 / R5-H04 / R5-H06: persist immutable plan + expectedInventoryPublishers + ownerInventoryOpId ONCE!
@@ -1198,7 +1111,7 @@ internal suspend fun AndroidHaydnBetaController.serviceOwnerPendingRpcsAndEnroll
             // Audit M-05 / R5-H05 / R5-H06: bind freshOwnerOffer, sign inv_proof, PERSIST pendingInventoryDeliveryJson
             // BEFORE postSignedMailbox so a crash never drops single-use deliveries!
             peerInventoryDeliveries?.let { peerDeliveries ->
-                val myStmtJson = requireNotNull(bundle.myLatestStatementJson) { "Missing own statement" }
+                val myStmtJson = requireNotNull(bundle.myStatement(updatedMeta)) { "Missing own statement" }
                 val freshOwnerBindingJson = if (mintedFreshOwnerOffer.isNotEmpty()) {
                     bindGroupOffer(myStmtJson, updatedMeta.groupIdHex, mintedFreshOwnerOffer)
                 } else ""
@@ -1207,11 +1120,10 @@ internal suspend fun AndroidHaydnBetaController.serviceOwnerPendingRpcsAndEnroll
                 val invDigest = PlatformCrypto.sha256(
                     "$activePlanHex|$publishersCsv|$mintedFreshOwnerOffer|$peerDeliveries".toByteArray(Charsets.UTF_8),
                 ).toHexLower()
-                val invTranscript = "haydn.inv.v3|${updatedMeta.groupIdHex}|$activePlanHex|$mintedFreshOwnerOffer|$invDigest"
-                    .toByteArray(Charsets.UTF_8)
+                val invTranscript = SetupTexts.inventory(updatedMeta.groupIdHex, activePlanHex, mintedFreshOwnerOffer, invDigest)
                 val invProof = signAsyncDeviceDocument(
                     groupHex = updatedMeta.groupIdHex,
-                    scopeLabel = "haydn.enroll.inventory.v3",
+                    scopeLabel = SetupTexts.INVENTORY_SCOPE,
                     transcriptBytes = invTranscript,
                     expiresSecs = nowSecs + 7L * 86_400L,
                 )
@@ -1258,11 +1170,10 @@ internal suspend fun AndroidHaydnBetaController.serviceOwnerPendingRpcsAndEnroll
                 commitBundle(bundle.copy(conversationMeta = bundle.conversationMeta + (meta.groupIdHex to updatedMeta)))
 
                 val nowSecs = PlatformCrypto.nowEpochMillis() / 1000L
-                val finTranscript = "haydn.finalized.v2|${updatedMeta.groupIdHex}|${updatedMeta.myMemberIdHex}|${updatedMeta.peerMemberIdHex}"
-                    .toByteArray(Charsets.UTF_8)
+                val finTranscript = SetupTexts.finalized(updatedMeta.groupIdHex, updatedMeta.myMemberIdHex, updatedMeta.peerMemberIdHex)
                 val finProof = signAsyncDeviceDocument(
                     groupHex = updatedMeta.groupIdHex,
-                    scopeLabel = "haydn.enroll.finalized.v2",
+                    scopeLabel = SetupTexts.FINALIZED_SCOPE,
                     transcriptBytes = finTranscript,
                     expiresSecs = nowSecs + 7L * 86_400L,
                 )
@@ -1277,7 +1188,6 @@ internal suspend fun AndroidHaydnBetaController.serviceOwnerPendingRpcsAndEnroll
                 updatedMeta = updatedMeta.copy(
                     enrollmentComplete = true,
                     enrollmentStage = "complete",
-                    pendingFinalizedNotifyJson = finMsg.toString(),
                     lastFinalizedSentAtSecs = nowSecs,
                     joinerFinalizedAcked = false,
                 )
@@ -1292,13 +1202,11 @@ internal suspend fun AndroidHaydnBetaController.serviceOwnerPendingRpcsAndEnroll
     } else {
         bundle.appState.conversations
     }
-    val activeNow = updatedConvos.firstOrNull { it.id == bundle.appState.activeConversationId }
     commitBundle(
         bundle.copy(
             conversationMeta = bundle.conversationMeta + (meta.groupIdHex to updatedMeta),
             appState = bundle.appState.copy(
                 conversations = updatedConvos,
-                realCoppiceEncryptionActive = activeNow?.isLocalCoppiceBacked == true,
             ),
         ),
     )
@@ -1409,8 +1317,8 @@ internal suspend fun AndroidHaydnBetaController.advanceJoinerEnrollment(meta: Co
     val relay = relayClient()
     val strictOp = meta.originOperatorUrl.ifEmpty { null }
     var updatedMeta = meta
-    val myStmtJson = bundle.myLatestStatementJson ?: return
-    val ownerStmtJson = bundle.peerStatementsJson[meta.peerAccountIdHex] ?: return
+    val myStmtJson = bundle.myStatement(meta) ?: return
+    val ownerStmtJson = bundle.peerStatement(meta) ?: return
     val serverId = meta.serverIdHex.ifEmpty { serverIdForOperator(meta.originOperatorUrl) }
     val nowSecsGlobal = PlatformCrypto.nowEpochMillis() / 1000L
 
@@ -1434,17 +1342,17 @@ internal suspend fun AndroidHaydnBetaController.advanceJoinerEnrollment(meta: Co
                 .put("mode", JSONObject().put("kind", "existing"))
                 .toString()
                 .toByteArray(Charsets.UTF_8)
-            val requestHex = CoppiceBootstrap.open(bsCfg, bsKs).use { bs ->
+            val requestHex = sdkRoom.use("request", make = { CoppiceBootstrap.open(bsCfg, bsKs) }) { bs ->
                 decodeOk(bs.call("""{"op":"status"}""".toByteArray())).getString("request")
             }
             val bsExpires = nowSecsGlobal + 3600L
-            val bsScope = PlatformCrypto.sha256("haydn.bootstrap.v1|${meta.groupIdHex}|${meta.ownerPublicKeyHex}".toByteArray(Charsets.UTF_8))
+            val bsScope = PlatformCrypto.sha256(SetupTexts.bootstrap(meta.groupIdHex, meta.ownerPublicKeyHex))
             val bsBinding = bindBootstrapRequest(meta.groupIdHex, meta.ownerPublicKeyHex, requestHex, bsScope, bsExpires)
             postSignedMailbox(
                 "enroll-${meta.groupIdHex}-to-owner",
                 JSONObject()
                     .put("step", "bootstrap_request")
-                    .put("account", bundle.appState.meAccountIdHex)
+                    .put("account", bundle.mySide(meta))
                     .put("request", requestHex)
                     .put("expires", bsExpires)
                     .put("bootstrap_binding", bsBinding),
@@ -1466,11 +1374,10 @@ internal suspend fun AndroidHaydnBetaController.advanceJoinerEnrollment(meta: Co
     // Audit Codex R11-H03 / R12-M03: replay any pending era_finalized_ack with a FRESHLY signed 7d ack_proof!
     if (updatedMeta.pendingFinalizedAckJson.isNotEmpty()) {
         val ackNow = PlatformCrypto.nowEpochMillis() / 1000L
-        val ackTranscript = "haydn.finalized_ack.v1|${meta.groupIdHex}|${updatedMeta.myMemberIdHex}|${updatedMeta.peerMemberIdHex}"
-            .toByteArray(Charsets.UTF_8)
+        val ackTranscript = SetupTexts.finalizedAck(meta.groupIdHex, updatedMeta.myMemberIdHex, updatedMeta.peerMemberIdHex)
         val freshAckProof = signAsyncDeviceDocument(
             groupHex = meta.groupIdHex,
-            scopeLabel = "haydn.enroll.finalized_ack.v1",
+            scopeLabel = SetupTexts.FINALIZED_ACK_SCOPE,
             transcriptBytes = ackTranscript,
             expiresSecs = ackNow + 7L * 86_400L,
         )
@@ -1520,11 +1427,10 @@ internal suspend fun AndroidHaydnBetaController.advanceJoinerEnrollment(meta: Co
         val baseReady = JSONObject(updatedMeta.pendingJoinerReadyJson)
         val freshNow = PlatformCrypto.nowEpochMillis() / 1000L
         val joinerInvDigest = baseReady.optString("joiner_inv_digest", "")
-        val readyTranscript = "haydn.ready.v3|${meta.groupIdHex}|${updatedMeta.myMemberIdHex}|${updatedMeta.myOfferHex}|${updatedMeta.freshOwnerOfferHex}|${updatedMeta.expectedInventoryDigest}|$joinerInvDigest"
-            .toByteArray(Charsets.UTF_8)
+        val readyTranscript = SetupTexts.ready(meta.groupIdHex, updatedMeta.myMemberIdHex, updatedMeta.myOfferHex, updatedMeta.freshOwnerOfferHex, updatedMeta.expectedInventoryDigest, joinerInvDigest)
         val refreshedReadyProof = signAsyncDeviceDocument(
             groupHex = meta.groupIdHex,
-            scopeLabel = "haydn.enroll.ready.v3",
+            scopeLabel = SetupTexts.READY_SCOPE,
             transcriptBytes = readyTranscript,
             expiresSecs = freshNow + 7L * 86_400L,
         )
@@ -1551,15 +1457,14 @@ internal suspend fun AndroidHaydnBetaController.advanceJoinerEnrollment(meta: Co
             val epKs = CoppiceKeyStore(appContext, epNs)
             val epCfg = existingEndpointConfig(updatedMeta, epNs)
             val transport = makeEndpointTransport(updatedMeta, relay, allowEgress = true, ownerSession = ownerSession)
-            CoppiceEndpoint.open(epCfg, epKs, transport).use { isSetUp(it, updatedMeta) }
+            sdkRoom.use("chat", make = { CoppiceEndpoint.open(epCfg, epKs, transport) }) { isSetUp(it, updatedMeta) }
         }.getOrDefault(false)
         if (converged) {
             val ackNow = PlatformCrypto.nowEpochMillis() / 1000L
-            val ackTranscript = "haydn.finalized_ack.v1|${meta.groupIdHex}|${updatedMeta.myMemberIdHex}|${updatedMeta.peerMemberIdHex}"
-                .toByteArray(Charsets.UTF_8)
+            val ackTranscript = SetupTexts.finalizedAck(meta.groupIdHex, updatedMeta.myMemberIdHex, updatedMeta.peerMemberIdHex)
             val ackProof = signAsyncDeviceDocument(
                 groupHex = meta.groupIdHex,
-                scopeLabel = "haydn.enroll.finalized_ack.v1",
+                scopeLabel = SetupTexts.FINALIZED_ACK_SCOPE,
                 transcriptBytes = ackTranscript,
                 expiresSecs = ackNow + 7L * 86_400L,
             )
@@ -1573,13 +1478,11 @@ internal suspend fun AndroidHaydnBetaController.advanceJoinerEnrollment(meta: Co
             val updatedConvos = bundle.appState.conversations.map { c ->
                 if (c.id == meta.groupIdHex) c.copy(isLocalCoppiceBacked = true) else c
             }
-            val activeNow = updatedConvos.firstOrNull { it.id == bundle.appState.activeConversationId }
             commitBundle(
                 bundle.copy(
                     conversationMeta = bundle.conversationMeta + (meta.groupIdHex to updatedMeta),
                     appState = bundle.appState.copy(
                         conversations = updatedConvos,
-                        realCoppiceEncryptionActive = activeNow?.isLocalCoppiceBacked == true,
                     ),
                 ),
             )
@@ -1615,7 +1518,7 @@ internal suspend fun AndroidHaydnBetaController.advanceJoinerEnrollment(meta: Co
         var resolvedJoinerOffers = updatedMeta.expectedJoinerOffers
         // Audit Codex R9-H04: propagate genuine native/network failures instead of collapsing them into null!
         val ownerDeliveriesOrNull: JSONArray? = try {
-            CoppiceEndpoint.open(epCfg, epKs, transport).use { ep ->
+            sdkRoom.use("chat", make = { CoppiceEndpoint.open(epCfg, epKs, transport) }) { ep ->
                 if (resolvedReqMembers.isEmpty()) {
                     val reqObj = decodeOk(
                         ep.call(
@@ -1722,11 +1625,10 @@ internal suspend fun AndroidHaydnBetaController.advanceJoinerEnrollment(meta: Co
         if (ownerDeliveriesOrNull != null) {
             val nowSecs = PlatformCrypto.nowEpochMillis() / 1000L
             val joinerInvDigest = PlatformCrypto.sha256(ownerDeliveriesOrNull.toString().toByteArray(Charsets.UTF_8)).toHexLower()
-            val readyTranscript = "haydn.ready.v3|${meta.groupIdHex}|${updatedMeta.myMemberIdHex}|${updatedMeta.myOfferHex}|${updatedMeta.freshOwnerOfferHex}|${updatedMeta.expectedInventoryDigest}|$joinerInvDigest"
-                .toByteArray(Charsets.UTF_8)
+            val readyTranscript = SetupTexts.ready(meta.groupIdHex, updatedMeta.myMemberIdHex, updatedMeta.myOfferHex, updatedMeta.freshOwnerOfferHex, updatedMeta.expectedInventoryDigest, joinerInvDigest)
             val readyProof = signAsyncDeviceDocument(
                 groupHex = meta.groupIdHex,
-                scopeLabel = "haydn.enroll.ready.v3",
+                scopeLabel = SetupTexts.READY_SCOPE,
                 transcriptBytes = readyTranscript,
                 expiresSecs = nowSecs + 7L * 86_400L,
             )
@@ -1839,7 +1741,7 @@ internal suspend fun AndroidHaydnBetaController.advanceJoinerEnrollment(meta: Co
 
                         if (!epExists) {
                             val (bsOwnerContact, bsSecret) = acceptedBootstrapPair ?: try {
-                                CoppiceBootstrap.open(bsCfg, bsKs).use { bs ->
+                                sdkRoom.use("request", make = { CoppiceBootstrap.open(bsCfg, bsKs) }) { bs ->
                                     val accepted = decodeOk(
                                         bs.call(
                                             JSONObject().put("op", "accept").put("invite", inviteHex).put("now", nowSec)
@@ -1859,7 +1761,7 @@ internal suspend fun AndroidHaydnBetaController.advanceJoinerEnrollment(meta: Co
                                 }
                                 throw ce
                             }.also { acceptedBootstrapPair = it }
-                            val audience = directAudienceJson(bundle.appState.meAccountIdHex, meta.peerAccountIdHex)
+                            val audience = directAudienceJson(bundle.mySide(meta), meta.peerSide)
                             val createCfg = JSONObject()
                                 .put("version", 1)
                                 .put("path", epFile.absolutePath)
@@ -1876,7 +1778,7 @@ internal suspend fun AndroidHaydnBetaController.advanceJoinerEnrollment(meta: Co
                                 .toString()
                                 .toByteArray(Charsets.UTF_8)
                             try {
-                                CoppiceEndpoint.open(createCfg, epKs, transport).use { ep ->
+                                sdkRoom.use("chat", make = { CoppiceEndpoint.open(createCfg, epKs, transport) }) { ep ->
                                     decodeOk(ep.call("""{"op":"status"}""".toByteArray()))
                                 }
                             } catch (cf: CoppiceFailure) {
@@ -1885,7 +1787,7 @@ internal suspend fun AndroidHaydnBetaController.advanceJoinerEnrollment(meta: Co
                         }
 
                         try {
-                            CoppiceEndpoint.open(existingCfg, epKs, transport).use { ep ->
+                            sdkRoom.use("chat", make = { CoppiceEndpoint.open(existingCfg, epKs, transport) }) { ep ->
                                 val st = decodeOk(ep.call("""{"op":"status"}""".toByteArray()))
                                 require(st.optString("group", "") == meta.groupIdHex) {
                                     "Joiner endpoint group mismatch"
@@ -1937,7 +1839,7 @@ internal suspend fun AndroidHaydnBetaController.advanceJoinerEnrollment(meta: Co
                     )
                     commitBundle(bundle.copy(conversationMeta = bundle.conversationMeta + (meta.groupIdHex to updatedMeta)))
                     runCatching {
-                        CoppiceBootstrap.open(bsCfg, bsKs).use { bs ->
+                        sdkRoom.use("request", make = { CoppiceBootstrap.open(bsCfg, bsKs) }) { bs ->
                             decodeOk(bs.call("""{"op":"retire"}""".toByteArray()))
                         }
                     }
@@ -1986,18 +1888,18 @@ internal suspend fun AndroidHaydnBetaController.advanceJoinerEnrollment(meta: Co
                     if (expectedDigest != invDigest) {
                         throw MalformedMailboxFrameException("Inventory delivery digest mismatch")
                     }
-                    val invTranscript = "haydn.inv.v3|${meta.groupIdHex}|$planHex|$freshOwnerOffer|$invDigest".toByteArray(Charsets.UTF_8)
+                    val invTranscript = SetupTexts.inventory(meta.groupIdHex, planHex, freshOwnerOffer, invDigest)
                     val (invNonce, invExp) = verifyPeerAsyncDeviceDocument(
-                        peerAccountIdHex = updatedMeta.peerAccountIdHex,
+                        peerAccountIdHex = updatedMeta.peerSide,
                         peerLatestStmtJson = ownerStmtJson,
                         docEnvObj = invProof,
                         groupHex = meta.groupIdHex,
-                        scopeLabel = "haydn.enroll.inventory.v3",
+                        scopeLabel = SetupTexts.INVENTORY_SCOPE,
                         transcriptBytes = invTranscript,
                         maxLifetimeSecs = 7L * 86_400L,
                         treatExpiredAsMalformed = true,
                     )
-                    if (invNonce in updatedMeta.usedEnrollmentNonces || invNonce in updatedMeta.usedOwnerProofNonces) {
+                    if (invNonce in updatedMeta.usedEnrollmentNonces) {
                         stageOk = true
                         return@runCatching
                     }
@@ -2007,7 +1909,7 @@ internal suspend fun AndroidHaydnBetaController.advanceJoinerEnrollment(meta: Co
                             throw MalformedMailboxFrameException("Missing fresh owner offer/binding for joiner inventory provisioning")
                         }
                         val verifiedOwnerMember = verifyGroupBinding(
-                            updatedMeta.peerAccountIdHex,
+                            updatedMeta.peerSide,
                             ownerStmtJson,
                             meta.groupIdHex,
                             freshOwnerOffer,
@@ -2023,7 +1925,7 @@ internal suspend fun AndroidHaydnBetaController.advanceJoinerEnrollment(meta: Co
                     val epKs = CoppiceKeyStore(appContext, epNs)
                     val epCfg = existingEndpointConfig(updatedMeta, epNs)
                     val transport = makeEndpointTransport(updatedMeta, relay, allowEgress = true, ownerSession = ownerSession)
-                    val mintedFreshJoinerOffer = CoppiceEndpoint.open(epCfg, epKs, transport).use { ep ->
+                    val mintedFreshJoinerOffer = sdkRoom.use("chat", make = { CoppiceEndpoint.open(epCfg, epKs, transport) }) { ep ->
                         if (privItems.isNotEmpty()) {
                             acceptAndVerifyEnrollments(ep, privItems)
                         }
@@ -2045,11 +1947,10 @@ internal suspend fun AndroidHaydnBetaController.advanceJoinerEnrollment(meta: Co
                         val nowSecs = PlatformCrypto.nowEpochMillis() / 1000L
                         val emptyDelivs = JSONArray()
                         val joinerInvDigest = PlatformCrypto.sha256(emptyDelivs.toString().toByteArray(Charsets.UTF_8)).toHexLower()
-                        val readyTranscript = "haydn.ready.v3|${meta.groupIdHex}|${updatedMeta.myMemberIdHex}|${updatedMeta.myOfferHex}|$freshOwnerOffer|$invDigest|$joinerInvDigest"
-                            .toByteArray(Charsets.UTF_8)
+                        val readyTranscript = SetupTexts.ready(meta.groupIdHex, updatedMeta.myMemberIdHex, updatedMeta.myOfferHex, freshOwnerOffer, invDigest, joinerInvDigest)
                         val readyProof = signAsyncDeviceDocument(
                             groupHex = meta.groupIdHex,
-                            scopeLabel = "haydn.enroll.ready.v3",
+                            scopeLabel = SetupTexts.READY_SCOPE,
                             transcriptBytes = readyTranscript,
                             expiresSecs = nowSecs + 7L * 86_400L,
                         )
@@ -2095,11 +1996,10 @@ internal suspend fun AndroidHaydnBetaController.advanceJoinerEnrollment(meta: Co
                         // Audit Codex R12-M03: if owner retransmitted era_finalized because our earlier ack
                         // expired during an >7-day owner outage, respond with a fresh ack_proof!
                         val ackNow = PlatformCrypto.nowEpochMillis() / 1000L
-                        val ackTranscript = "haydn.finalized_ack.v1|${meta.groupIdHex}|${updatedMeta.myMemberIdHex}|${updatedMeta.peerMemberIdHex}"
-                            .toByteArray(Charsets.UTF_8)
+                        val ackTranscript = SetupTexts.finalizedAck(meta.groupIdHex, updatedMeta.myMemberIdHex, updatedMeta.peerMemberIdHex)
                         val ackProof = signAsyncDeviceDocument(
                             groupHex = meta.groupIdHex,
-                            scopeLabel = "haydn.enroll.finalized_ack.v1",
+                            scopeLabel = SetupTexts.FINALIZED_ACK_SCOPE,
                             transcriptBytes = ackTranscript,
                             expiresSecs = ackNow + 7L * 86_400L,
                         )
@@ -2114,19 +2014,18 @@ internal suspend fun AndroidHaydnBetaController.advanceJoinerEnrollment(meta: Co
                     } catch (e: org.json.JSONException) {
                         throw MalformedMailboxFrameException("Missing fin_proof in era_finalized", e)
                     }
-                    val finTranscript = "haydn.finalized.v2|${meta.groupIdHex}|${updatedMeta.peerMemberIdHex}|${updatedMeta.myMemberIdHex}"
-                        .toByteArray(Charsets.UTF_8)
+                    val finTranscript = SetupTexts.finalized(meta.groupIdHex, updatedMeta.peerMemberIdHex, updatedMeta.myMemberIdHex)
                     val (finNonce, finExp) = verifyPeerAsyncDeviceDocument(
-                        peerAccountIdHex = updatedMeta.peerAccountIdHex,
+                        peerAccountIdHex = updatedMeta.peerSide,
                         peerLatestStmtJson = ownerStmtJson,
                         docEnvObj = finProof,
                         groupHex = meta.groupIdHex,
-                        scopeLabel = "haydn.enroll.finalized.v2",
+                        scopeLabel = SetupTexts.FINALIZED_SCOPE,
                         transcriptBytes = finTranscript,
                         maxLifetimeSecs = 7L * 86_400L,
                         treatExpiredAsMalformed = true,
                     )
-                    if (finNonce in updatedMeta.usedEnrollmentNonces || finNonce in updatedMeta.usedOwnerProofNonces) {
+                    if (finNonce in updatedMeta.usedEnrollmentNonces) {
                         stageOk = true
                         return@runCatching
                     }
@@ -2136,7 +2035,7 @@ internal suspend fun AndroidHaydnBetaController.advanceJoinerEnrollment(meta: Co
                     val epCfg = existingEndpointConfig(updatedMeta, epNs)
                     var atServer = false
                     val transport = makeEndpointTransport(updatedMeta, relay, allowEgress = true, ownerSession = ownerSession) { atServer }
-                    val isSetUp = CoppiceEndpoint.open(epCfg, epKs, transport).use { ep ->
+                    val isSetUp = sdkRoom.use("chat", make = { CoppiceEndpoint.open(epCfg, epKs, transport) }) { ep ->
                         if (isSetUp(ep, updatedMeta)) return@use true
                         // Its server has what no node took.
                         atServer = updatedMeta.readsQuilibrium()
@@ -2147,11 +2046,10 @@ internal suspend fun AndroidHaydnBetaController.advanceJoinerEnrollment(meta: Co
                     }
                     // Audit Codex R11-H03: construct & journal authenticated `era_finalized_ack` to stop owner retransmits!
                     val ackNow = PlatformCrypto.nowEpochMillis() / 1000L
-                    val ackTranscript = "haydn.finalized_ack.v1|${meta.groupIdHex}|${updatedMeta.myMemberIdHex}|${updatedMeta.peerMemberIdHex}"
-                        .toByteArray(Charsets.UTF_8)
+                    val ackTranscript = SetupTexts.finalizedAck(meta.groupIdHex, updatedMeta.myMemberIdHex, updatedMeta.peerMemberIdHex)
                     val ackProof = signAsyncDeviceDocument(
                         groupHex = meta.groupIdHex,
-                        scopeLabel = "haydn.enroll.finalized_ack.v1",
+                        scopeLabel = SetupTexts.FINALIZED_ACK_SCOPE,
                         transcriptBytes = ackTranscript,
                         expiresSecs = ackNow + 7L * 86_400L,
                     )
@@ -2195,13 +2093,11 @@ internal suspend fun AndroidHaydnBetaController.advanceJoinerEnrollment(meta: Co
     } else {
         bundle.appState.conversations
     }
-    val activeNow = updatedConvos.firstOrNull { it.id == bundle.appState.activeConversationId }
     commitBundle(
         bundle.copy(
             conversationMeta = bundle.conversationMeta + (meta.groupIdHex to updatedMeta),
             appState = bundle.appState.copy(
                 conversations = updatedConvos,
-                realCoppiceEncryptionActive = activeNow?.isLocalCoppiceBacked == true,
             ),
         ),
     )

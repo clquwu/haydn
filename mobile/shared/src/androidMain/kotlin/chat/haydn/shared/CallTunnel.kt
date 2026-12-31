@@ -3,7 +3,6 @@ package chat.haydn.shared
 import java.io.IOException
 import java.net.InetAddress
 import java.net.InetSocketAddress
-import java.net.Proxy
 import java.net.ServerSocket
 import java.net.Socket
 import java.util.concurrent.Semaphore
@@ -16,7 +15,7 @@ import kotlin.concurrent.thread
  */
 
 /** One port on this phone that leads to one server through one proxy. */
-private class CallTunnel(val proxy: Pair<String, Int>, val server: Pair<String, Int>) {
+private class CallTunnel(val proxy: String, val server: Pair<String, Int>) {
     private val door = ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"))
     private val free = Semaphore(MOST_LINKS)
     val url = "turn:127.0.0.1:${door.localPort}?transport=tcp"
@@ -35,7 +34,8 @@ private class CallTunnel(val proxy: Pair<String, Int>, val server: Pair<String, 
 
     private fun link(inside: Socket) = inside.use {
         runCatching {
-            Socket(Proxy(Proxy.Type.SOCKS, InetSocketAddress(proxy.first, proxy.second))).use { outside ->
+            Socket(proxyAt(proxy)).use { outside ->
+                WayOut.begin({ it.proxy == proxy }, outside)
                 // The proxy looks the name up, so that no question for it leaves this phone.
                 outside.connect(InetSocketAddress.createUnresolved(server.first, server.second), CONNECT_MS)
                 for (socket in listOf(inside, outside)) socket.tcpNoDelay = true
@@ -76,7 +76,8 @@ internal object CallTunnels {
     /** [servers] with addresses on this phone only. One that can't be reached over TCP is left out. */
     @Synchronized
     fun through(socks5: String, servers: List<TurnCredentials>): List<TurnCredentials> {
-        val proxy = RelayAttestationVerifier.parseSocks5Address(socks5.trim()) ?: throw IOException("Invalid SOCKS5 proxy address: $socks5")
+        val proxy = socks5.trim()
+        proxyAt(proxy) ?: throw IOException("No proxy")
         open.removeAll { tunnel -> (tunnel.proxy != proxy || !tunnel.isOpen).also { if (it) tunnel.close() } }
         return servers.mapNotNull { server ->
             val place = server.urls.firstNotNullOfOrNull(::turnTcpAddress) ?: return@mapNotNull null

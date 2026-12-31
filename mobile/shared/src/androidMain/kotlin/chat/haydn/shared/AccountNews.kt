@@ -52,6 +52,26 @@ internal fun newsSecret(directoryKey: ByteArray, contact: String): String =
 
 internal fun newsBox(secret: String): String = PlatformCrypto.sha256("haydn account news box/1|$secret".toByteArray()).toHexLower()
 
+private const val LETTER_SEAL = "haydn account news letter/1"
+
+private fun letterKey(secret: String): ByteArray =
+    RecoveryBackupCrypto.hkdfSha256(secret.hexToBytes(), LETTER_SEAL.toByteArray(), newsBox(secret).toByteArray(), 32)
+
+/**
+ * What the delivery store gets. Its files aren't encrypted, and a letter waits there until it is read, or for weeks if it is this
+ * phone's own. So it says nothing without the [secret], which is only in the app's encrypted state.
+ */
+internal fun sealNews(secret: String, letter: ByteArray): ByteArray {
+    val key = letterKey(secret)
+    return try { PlatformCrypto.aes256GcmEncrypt(key, letter, LETTER_SEAL.toByteArray()) } finally { key.fill(0) }
+}
+
+/** Fails for a letter that somebody without the [secret] wrote. */
+internal fun openNews(secret: String, sealed: ByteArray): ByteArray {
+    val key = letterKey(secret)
+    return try { PlatformCrypto.aes256GcmDecrypt(key, sealed, LETTER_SEAL.toByteArray()) } finally { key.fill(0) }
+}
+
 /** Both phones know about the same nodes, but one may have an older list. So more are written to than are read. */
 internal fun newsNodes(known: List<KnownNode>, secret: String): List<QuilibriumNode> =
     nodesForChat(known) { PlatformCrypto.sha256("$secret|${it.node.address}".toByteArray()).toHexLower() }
@@ -123,7 +143,7 @@ private fun AndroidHaydnBetaController.writeAccountNews() {
         // What it still says about earlier changes is in the new letter too.
         quilibrium.forget(box)
         quilibrium.setLetterbox(box, secret, isOwner = true, nodes, copies = nodes.size)
-        quilibrium.post(box, letter)
+        quilibrium.post(box, sealNews(secret, letter))
         news = news + (contact to ToldNews(info.revision, now, box))
         newsMemory.sentAtMs.remove(box)
     }
@@ -172,10 +192,11 @@ internal suspend fun AndroidHaydnBetaController.syncAccountNews(serversTell: Boo
         all.mapValues { it.value.orEmpty() } to read.keys.filter { it !in round.unread && all[it] != null && (round.readFrom[it] ?: 0) >= BELIEVE_FROM }.toSet()
     }
     for ((box, all) in letters) serializedTx {
-        val contact = read.getValue(box).second
+        val (secret, contact) = read.getValue(box)
         for (letter in all) {
             try {
-                hearAccountNews(contact, letter.body)
+                require(letter.body.size <= MOST_LETTER_BYTES) { "too long" }
+                hearAccountNews(contact, openNews(secret, letter.body))
             } catch (e: IOException) {
                 // It couldn't be saved or used yet, so it stays in the box.
                 runCatching { waitForServers(contact) }
@@ -190,7 +211,6 @@ internal suspend fun AndroidHaydnBetaController.syncAccountNews(serversTell: Boo
 }
 
 private suspend fun AndroidHaydnBetaController.hearAccountNews(contact: String, letter: ByteArray) {
-    require(letter.size <= MOST_LETTER_BYTES) { "too long" }
     val news = newsJson.decodeFromString<AccountNewsLetter>(letter.decodeToString())
     require(news.account == contact && news.statements.size <= 2 * MOST_STATEMENTS) { "about somebody else" }
     val known = bundle.peerStatementsJson[contact] ?: return

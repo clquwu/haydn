@@ -1,0 +1,1 @@
+{ global: Java_chat_haydn_shared_*; local: *; };

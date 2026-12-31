@@ -47,7 +47,7 @@ class HaydnUnifiedPaparazziTest {
         theme = "android:Theme.Material.NoActionBar",
     )
 
-    private val fixture = FixtureState.sample(privacyClaims = true)
+    private val fixture = FixtureState.sample()
 
     @Test
     fun haydn_11_inbox_large_text() = paparazzi.snapshot {

@@ -4,7 +4,6 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
-import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class ChatOptionsTest {
@@ -17,11 +16,13 @@ class ChatOptionsTest {
     private fun message(id: String) = BetaMessage(id, fromMe = false, senderName = "Bob", text = "Hi", createdAtMs = 1, timeLabel = "")
     private fun chat(id: String, account: String) = BetaConversation(id, id, id, account)
     private fun group(id: String) = BetaConversation(id, id, id, "", isGroup = true)
-    private fun meta(id: String, account: String) = ConversationCryptoMeta(id, isOwner = true, ownerContactHex = "", ownerPublicKeyHex = "", peerAccountIdHex = account)
+    private fun meta(id: String, account: String) = ConversationCryptoMeta(id, isOwner = true, ownerContactHex = "", ownerPublicKeyHex = "", peerAccountIdHex = account, me = testMe.copy(accountIdHex = me), peerSide = "side", peerDeviceIdHex = "phone")
 
     private val before = PersistedBetaBundle(
         conversationMeta = mapOf("bob" to meta("bob", bob), "eve" to meta("eve", eve)),
-        smallGroups = listOf(trip, work).associateWith { SmallGroupMeta(it, it, me, listOf(me, bob), emptyMap()) },
+        smallGroups = listOf(trip, work).associateWith { SmallGroupMeta(
+            it, it, me, listOf(me, bob), emptyMap(), shared = testSecrets.copy(boxes = listOf(KnownBox(GroupBox("https://relay.example", it, "f".repeat(64))))),
+        ) },
         unnotifiedIncomingKeys = listOf("msg|bob|1", "msg|$trip|2", "msg|eve|3"),
         appState = HaydnAppState(
             isOnboarded = true, meAccountIdHex = me,
@@ -45,32 +46,13 @@ class ChatOptionsTest {
     }
 
     @Test
-    fun onlyTheMembersOfAMutedGroupAreTold() {
-        assertEquals(emptySet(), before.withMuted("bob", true).chatsToTellMuted, "a chat between two stays on this phone")
-        val muted = before.withMuted(trip, true)
-        assertEquals(setOf("bob"), muted.chatsToTellMuted)
-        assertEquals(listOf(trip), muted.mutedGroupsWith(bob))
-        assertEquals(emptyList(), muted.mutedGroupsWith(eve))
-        val loud = muted.copy(chatsToTellMuted = emptySet()).withMuted(trip, false)
-        assertEquals(setOf("bob"), loud.chatsToTellMuted)
-        assertEquals(emptyList(), loud.mutedGroupsWith(bob))
-
-        val sent = HaydnEvent(eventIdHex = "a".repeat(32), createdAtMs = 1, kind = EventKind.MutedGroups(listOf(trip)))
-        assertEquals(sent, HaydnEvent.decode(sent.encode()))
-        assertNull(WakeUps.kindOf(sent, 1, onCall = null), "nobody is woken to hear it")
-        assertFailsWith<IllegalArgumentException> { sent.copy(kind = EventKind.MutedGroups(listOf("trip"))).encode() }
-        assertFailsWith<IllegalArgumentException> { sent.copy(kind = EventKind.MutedGroups(List(101) { trip })).encode() }
-    }
-
-    @Test
-    fun aLockedPhoneStaysQuietOnlyIfNothingLoudComesTheSameWay() {
-        fun quiet(bundle: PersistedBetaBundle) = bundle.quietWakeChannels()
+    fun aLockedPhoneStaysQuietForWhatIsMuted() {
         val channel = wakeChannel("bob", me)
-        assertEquals(emptySet(), quiet(before))
-        assertEquals(emptySet(), quiet(before.withMuted("bob", true)), "both groups with Bob still alert")
-        assertEquals(emptySet(), quiet(before.withMuted("bob", true).withMuted(trip, true)))
-        assertEquals(setOf(channel), quiet(before.withMuted("bob", true).withMuted(trip, true).withMuted(work, true)))
-        assertEquals(setOf(wakeChannel("eve", me)), quiet(before.withMuted("eve", true)))
+        val ofTrip = before.smallGroups.getValue(trip).shared.wakeChannel()!!
+        assertEquals(emptySet(), before.quietWakeChannels())
+        assertEquals(setOf(channel), before.withMuted("bob", true).quietWakeChannels(), "groups with Bob have channels of their own")
+        assertEquals(setOf(ofTrip), before.withMuted(trip, true).quietWakeChannels())
+        assertEquals(emptySet(), before.withMuted(trip, true).withMuted(trip, false).quietWakeChannels())
 
         val watch = WakeWatch(ringMs = 60_000)
         fun hear(report: WakeTimes, atMs: Long) =
@@ -111,13 +93,29 @@ class ChatOptionsTest {
 
         val free = blocked.withUnblockedAccount(asked)
         assertEquals(setOf(bob), free.blockedAccounts)
-        assertEquals(mapOf(asked to servers.toSet()), free.unblocksToTell, "each server has a block of its own")
+        assertEquals(emptyMap(), free.unblocksToTell, "no server ever heard of the block")
         assertEquals(emptyMap(), free.blockedNames)
         assertEquals(free, free.withUnblockedAccount(asked), "twice changes nothing")
         assertEquals("Account cccccccc", blocked.copy(blockedNames = emptyMap()).blockedPeople().first { it.accountIdHex == asked }.name)
+    }
 
-        val again = free.withUnblocked("bob").withBlocked("bob")
-        assertEquals(setOf(asked), again.unblocksToTell.keys, "blocked again, so nothing is taken back")
+    /** Each request comes from an account of its own, and a server that declined it doesn't know who that was. */
+    @Test
+    fun whoeverIsUnblockedCanAskAgainWithTheSameRequest() {
+        fun request(from: String, asker: String) = PendingHandleRequest(
+            id = 7, handle = "ada", senderAccount = from, senderDisplayName = "", introText = "", introProofJson = "", createdAtMs = 1, askedBy = asker,
+        )
+        val servers = listOf("https://a", "https://b")
+        val asker = "d".repeat(64)
+        val blocked = before.copy(appState = before.appState.copy(relayUrls = servers)).withDeclined(request(bob, asker)).withBlocked("bob")
+        assertEquals(blocked, blocked.withDeclined(request(bob, asker)), "twice changes nothing")
+        val free = blocked.withUnblocked("bob")
+        assertEquals(mapOf(asker to servers.toSet()), free.unblocksToTell, "each server has to hear it")
+        assertEquals(emptyMap(), free.declinedAskers)
+
+        val many = (0 until 300).fold(blocked) { next, i -> next.withDeclined(request(i.toString().padStart(64, '0'), asker)) }
+        assertEquals(200, many.declinedAskers.size)
+        assertTrue(bob in many.declinedAskers, "still needed")
     }
 
     @Test

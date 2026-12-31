@@ -2,6 +2,7 @@ package chat.haydn.shared
 
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNotEquals
 import kotlin.test.assertTrue
@@ -16,7 +17,7 @@ class AccountNewsTest {
         BetaConversation(id = "c$contact", coppiceGroupIdHex = "c$contact", title = "", peerAccountIdHex = contact, isReadOnlyArchive = archived, isGroup = isGroup)
 
     private fun meta(contact: String) =
-        "c$contact" to ConversationCryptoMeta(groupIdHex = "c$contact", isOwner = true, ownerContactHex = "", ownerPublicKeyHex = "", peerAccountIdHex = contact)
+        "c$contact" to ConversationCryptoMeta(groupIdHex = "c$contact", isOwner = true, ownerContactHex = "", ownerPublicKeyHex = "", peerAccountIdHex = contact, me = testMe, peerSide = "side", peerDeviceIdHex = "phone")
 
     @Test
     fun aNewPhoneTellsOldContactsAndNobodyWhoOnlyKnowsItAsItIs() {
@@ -50,6 +51,20 @@ class AccountNewsTest {
         assertTrue(isNewsSecret(newsSecret(key, told)))
         assertFalse(isNewsSecret(""))
         assertNotEquals(newsSecret(key, told), newsBox(newsSecret(key, told)))
+    }
+
+    /** The delivery store keeps letters in files that aren't encrypted. */
+    @Test
+    fun aLetterSaysNothingToWhoeverReadsTheStore() {
+        val secret = newsSecret(ByteArray(32) { 7 }, told)
+        val letter = """{"account":"$me","statements":["the signed list"]}""".encodeToByteArray()
+        val stored = sealNews(secret, letter)
+        val asText = stored.decodeToString() + stored.toHexLower()
+        for (word in listOf(me, "account", "signed", me.take(16))) assertFalse(word in asText, word)
+        assertFalse(sealNews(secret, letter).contentEquals(stored), "two of them can't be compared")
+        assertEquals(letter.decodeToString(), openNews(secret, stored).decodeToString())
+        assertFailsWith<Exception> { openNews(newsSecret(ByteArray(32) { 7 }, old), stored) }
+        assertFailsWith<Exception> { openNews(secret, letter) }
     }
 
     /** The list of one phone is older and lacks a node. They still have to meet. */

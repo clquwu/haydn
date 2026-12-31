@@ -37,6 +37,8 @@ internal fun SpacesScreenHost(
     spaceInvite: Pair<Long, ParsedSpaceInvite>?,
     onConsumeSpaceInvite: (Long) -> Unit,
     onForward: (BetaConversation?, BetaMessage) -> Unit,
+    /** Gets the ID of a vault's group. */
+    onShowMembers: (String) -> Unit,
     files: ChatFiles,
 ) {
     val scope = rememberCoroutineScope()
@@ -63,7 +65,7 @@ internal fun SpacesScreenHost(
     val space = appState.spaces.find { it.id == selected } ?: appState.spaces.firstOrNull()
     val sid = space?.id
     val request = sheet
-    val roster = rememberSpaceRoster(space, appState.meAccountIdHex, controller, request)
+    val roster = rememberSpaceRoster(space, space?.me.orEmpty(), controller, request)
     val access = roster.access
     val icons = rememberSpaceIcons(appState.spaces, controller)
     val spaces = remember(appState.spaces, appState.conversations, voice, sid, access, icons) {
@@ -84,7 +86,7 @@ internal fun SpacesScreenHost(
     val vault = if (channel?.kind == ChannelKind.Vault) {
         space?.vaultConversation(channel.id, appState.conversations)
     } else null
-    val feed = rememberSpacesFeed(space, channel, vault, controller, drafts, appState.meAccountIdHex, appState.nameInSpaces, visible,
+    val feed = rememberSpacesFeed(space, channel, vault, controller, drafts, space?.me.orEmpty(), appState.nameIn(space), visible,
         members = roster.firstPage?.getOrNull()?.members.orEmpty(),
         goTo = goTo, notShown = { goTo = null }) { barMessageId = it.id }
     // Files go to a vault's group like in Chats, and to other channels through their hub.
@@ -95,10 +97,12 @@ internal fun SpacesScreenHost(
         else -> null
     }
     val channelFiles = rememberChannelFiles(files, fileChat, "#${channel?.name}", feed, controller) { goTo = it }
-    val messageBar = spaceMessageBar(space, cid, appState.meAccountIdHex, controller, feed, access, barMessageId,
+    val messageBar = spaceMessageBar(space, cid, space?.me.orEmpty(), controller, feed, access, barMessageId,
         dismiss = { barMessageId = null }, forward = onForward, save = { id, name -> if (fileChat != null) files.save(fileChat, id, name) }) { id ->
         sheet = SpaceSheetRequest(SpaceSheet.Message, channelId = cid, messageId = id)
     }
+    var joining by remember { mutableStateOf(false) }
+    var opening by remember { mutableStateOf(false) }
     var voiceJoinError by remember(sid) { mutableStateOf<String?>(null) }
     val joinVoice = rememberVoiceJoin(controller, space, freeMicrophone) { voiceJoinError = it }
 
@@ -140,12 +144,26 @@ internal fun SpacesScreenHost(
     HaydnSpacesScreen(
         spaces, sid, cid, feed.messages, voice,
         hub = hub, onHubChange = { hub = it }, searchQuery = feed.query, status = feed.status, sending = feed.sending,
-        voiceJoinError = voiceJoinError, waitingSpaces = appState.waitingSpaces.size,
+        voiceJoinError = voiceJoinError, waitingSpaces = appState.waitingSpaces.size, joinsHaydnSpace = appState.joinsChosenSpace, joining = joining,
+        spacesOpenLater = appState.spacesOpenLater.isNotEmpty(), opening = opening,
         actions = SpacesActions(
             canManageChannels = access.channels,
-            canActivateVaults = space?.isAdmin(appState.meAccountIdHex) == true,
+            canActivateVaults = space?.isAdmin() == true,
             useOfferedGroup = {
                 if (sid != null && cid != null) scope.launch { saveOrSay(context) { controller.useOfferedVault(sid, cid).getOrThrow() } }
+            },
+            vaultMembers = { vault?.id?.let(onShowMembers) },
+            joinHaydnSpace = {
+                scope.launch {
+                    joining = true
+                    try { saveOrSay(context) { controller.joinChosenSpace().getOrThrow() } } finally { joining = false }
+                }
+            },
+            openAllSpaces = {
+                scope.launch {
+                    opening = true
+                    try { saveOrSay(context) { controller.openWaitingSpaces().getOrThrow() } } finally { opening = false }
+                }
             },
             chats = onChats, you = onYou, selectSpace = { selected = it },
             sheet = { sheet = SpaceSheetRequest(it, channelId = cid) },

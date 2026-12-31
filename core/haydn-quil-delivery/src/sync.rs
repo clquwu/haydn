@@ -466,11 +466,27 @@ impl Delivery {
         if self.is_away(node) {
             return Err(NodeError::Away("it didn't answer a moment ago".to_string()));
         }
+        let as_whom = FalconPeerIdentity::generate();
         let proxy = self.proxy.lock().unwrap().clone();
-        match Node::connect_through(proxy.as_deref(), &node.address, node.id.as_deref(), &FalconPeerIdentity::generate()).await {
+        let mut opening = std::pin::pin!(Node::connect_through(proxy.as_deref(), &node.address, node.id.as_deref(), &as_whom));
+        // Each step holds the proxy, so none can still begin once [`Self::set_proxy`] has returned.
+        let opened = std::future::poll_fn(|cx| {
+            let now = self.proxy.lock().unwrap();
+            if *now != proxy {
+                return std::task::Poll::Ready(None);
+            }
+            std::future::Future::poll(opening.as_mut(), cx).map(Some)
+        });
+        // Says nothing about the node.
+        let Some(opened) = opened.await else { return Err(NodeError::Away(NETWORK_CHANGED.to_string())) };
+        match opened {
             Ok(open) => {
                 let open = Arc::new(open);
                 let mut connections = self.connections.lock().unwrap();
+                // [`Self::set_proxy`] changes the proxy first and then clears these, so one of the two always notices.
+                if *self.proxy.lock().unwrap() != proxy {
+                    return Err(NodeError::Away(NETWORK_CHANGED.to_string()));
+                }
                 while connections.len() >= MOST_OPEN {
                     let oldest = connections.iter().min_by_key(|(_, (_, used))| *used).map(|(line, _)| line.clone());
                     oldest.and_then(|line| connections.remove(&line));
@@ -507,10 +523,14 @@ impl Delivery {
 
     /// `host:port` of a SOCKS5 proxy that everything goes through from now on.
     pub fn set_proxy(&self, proxy: Option<String>) {
-        if *self.proxy.lock().unwrap() != proxy {
-            *self.proxy.lock().unwrap() = proxy;
-            self.network_changed();
+        {
+            let mut now = self.proxy.lock().unwrap();
+            if *now == proxy {
+                return;
+            }
+            *now = proxy;
         }
+        self.network_changed();
     }
 
     /// The phone lost its network or has another one, so every connection is dead and every node may answer again.

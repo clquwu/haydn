@@ -33,6 +33,12 @@ data class HaydnEvent(
      * An app that doesn't know the kind then says so. Without it, the event is skipped quietly.
      */
     @EncodeDefault(EncodeDefault.Mode.NEVER) val important: Boolean = false,
+    /** The number of this message in the chat, among those of its sender. See [MessageCounts]. */
+    @EncodeDefault(EncodeDefault.Mode.NEVER) val number: Long? = null,
+    /** Instead of [number], for everything that nobody would miss: how many were numbered before. */
+    @EncodeDefault(EncodeDefault.Mode.NEVER) @SerialName("numbers_before") val numbersBefore: Long? = null,
+    /** Up to which number the sender's phone has all messages of the other person. */
+    @EncodeDefault(EncodeDefault.Mode.NEVER) val have: Long = 0,
 ) {
     fun validate() {
         require(version == HaydnConstants.EVENT_ENVELOPE_VERSION) {
@@ -45,8 +51,9 @@ data class HaydnEvent(
         // Audit R5-L02: match Rust unsigned timestamp bounds
         require(createdAtMs >= 0L) { "created_at_ms must be non-negative" }
         expiresAtMs?.let { require(it >= 0L) { "expires_at_ms must be non-negative" } }
+        require((number ?: 1L) in 1..MOST_NUMBERS && (numbersBefore ?: 0L) in 0..MOST_NUMBERS && have in 0..MOST_NUMBERS) { "invalid number" }
         when (kind) {
-            is EventKind.Unknown, is EventKind.Typing -> Unit
+            is EventKind.Unknown, is EventKind.Typing, is EventKind.HowFar -> Unit
             is EventKind.Text -> {
                 val len = kind.body.encodeToByteArray().size
                 require(len in 1..MAX_TEXT_BODY_BYTES) { "text body must be 1..$MAX_TEXT_BODY_BYTES bytes" }
@@ -61,16 +68,16 @@ data class HaydnEvent(
                 require(kind.body.isNotBlank() && kind.body.encodeToByteArray().size <= MAX_TEXT_BODY_BYTES) { "text body must be 1..$MAX_TEXT_BODY_BYTES bytes" }
             }
             is EventKind.Delete -> require(isNonZeroHex32(kind.targetIdHex)) { "invalid deletion" }
+            is EventKind.SendAgain -> require(kind.numbers.size in 1..MOST_ASKED && kind.numbers.all { it in 1..MOST_NUMBERS }) { "invalid question" }
+            is EventKind.NotComing -> require(kind.numbers.size in 1..MOST_ASKED && kind.numbers.all { it in 1..MOST_NUMBERS }) { "invalid answer" }
             is EventKind.ReadReceipt -> require(isNonZeroHex32(kind.upToIdHex)) { "invalid read receipt" }
-            is EventKind.MutedGroups -> require(kind.groups.size <= EventKind.MutedGroups.MOST && kind.groups.all { it.length == 64 }) {
-                "invalid muted groups"
-            }
             is EventKind.VoiceNote -> {
                 require(kind.durationMs in 1..MAX_VOICE_NOTE_MS) { "voice note duration out of bounds" }
                 require(kind.waveform.size <= 256 && kind.waveform.all { it in 0..255 }) {
                     "voice note waveform out of bounds"
                 }
                 kind.caption?.let { require(it.encodeToByteArray().size <= 2048) }
+                require(kind.sizeBytes in 1..EventKind.FileOffer.MAX_BYTES) { "invalid size of a voice note" }
                 kind.objectRef.validate()
             }
             is EventKind.FileCard -> validate(kind)
@@ -102,6 +109,25 @@ data class HaydnEvent(
             }
             is EventKind.FileAnswer -> {
                 require(isNonZeroHex32(kind.transferIdHex))
+                require(kind.sdp.encodeToByteArray().size <= MAX_TEXT_BODY_BYTES)
+            }
+            is EventKind.LargeFile -> {
+                validateFile(kind.displayName, kind.mimeType, kind.sizeBytes, kind.caption)
+                require(HEX64.matches(kind.fileId) && HEX64.matches(kind.keyHex) && kind.sizeBytes <= LargeFileFormat.MOST_BYTES) { "invalid large file" }
+                require(if (kind.sizeBytes <= LargeFileFormat.MOST_ON_SERVERS) kind.listHash?.let(HEX64::matches) == true else kind.listHash == null) { "invalid list of a large file" }
+                require(areFileServers(kind.servers)) { "invalid servers of a large file" }
+                kind.video?.validate()
+            }
+            is EventKind.LargeFileStored -> require(HEX64.matches(kind.fileId) && kind.servers.isNotEmpty() && areFileServers(kind.servers)) { "invalid large file" }
+            is EventKind.LargeFileWant -> require(HEX64.matches(kind.fileId) && kind.have.length <= LargeFileWantLimits.MOST_HEX && kind.have.all { it in '0'..'9' || it in 'a'..'f' }) { "invalid large file" }
+            is EventKind.LargeFilePass -> require(HEX64.matches(kind.fileId) && areFileServers(listOf(kind.server))) { "invalid large file" }
+            is EventKind.LargeFileLater -> require(HEX64.matches(kind.fileId) && kind.atMs > 0) { "invalid large file" }
+            is EventKind.LargeFileReady -> require(HEX64.matches(kind.fileId)) { "invalid large file" }
+            is EventKind.LargeFileGot -> require(HEX64.matches(kind.fileId)) { "invalid large file" }
+            is EventKind.FileLost -> require(HEX64.matches(kind.fileId)) { "invalid file" }
+            is EventKind.FileAgain -> require(HEX64.matches(kind.fileId) && kind.servers.isNotEmpty() && areFileServers(kind.servers)) { "invalid file" }
+            is EventKind.LargeFileOffer -> {
+                require(isNonZeroHex32(kind.transferIdHex) && HEX64.matches(kind.fileId)) { "invalid file offer" }
                 require(kind.sdp.isNotEmpty() && kind.sdp.encodeToByteArray().size <= MAX_TEXT_BODY_BYTES)
             }
             is EventKind.CallEnd -> {
@@ -119,18 +145,15 @@ data class HaydnEvent(
             is EventKind.ChatServers -> require(kind.servers.size in 1..2 && kind.servers.all { it.length in 8..300 } && kind.revision > 0) {
                 "invalid chat servers"
             }
-            is EventKind.GroupSync -> {
-                val hex64 = Regex("^[0-9a-f]{64}$")
-                require(hex64.matches(kind.groupId)) { "group_id must be 64 lowercase hex chars" }
-                require(kind.action in setOf("create", "message", "call", "call_join", "introduce", "leave")) {
-                    "invalid group_sync action"
-                }
-                kind.title?.let { require(it.trim().isNotEmpty() && it.encodeToByteArray().size <= 64) }
-                kind.ownerAccount?.let { require(hex64.matches(it)) }
-                require(kind.memberAccounts.size <= 8 && kind.memberNames.size <= 8)
-                require(kind.memberAccounts.all { hex64.matches(it) })
-                kind.payloadJson?.let { require(it.encodeToByteArray().size <= MAX_TEXT_BODY_BYTES) }
+            is EventKind.GroupKeys -> {
+                require((listOf(kind.groupId, kind.key, kind.slot) + kind.boxes.flatMap { listOf(it.id, it.token) }).all(HEX64::matches)) { "invalid key of a group" }
+                require(kind.boxes.size in 1..4 && kind.boxes.all { it.server.length in 8..300 && it.from >= 0 } && kind.number > 0 && kind.ownerKey.length in 1..200)
+                require(kind.title.isNotBlank() && kind.title.encodeToByteArray().size <= 64)
+                require(kind.older.orEmpty().let { older -> older.size <= GroupBoxFormat.MOST_OLDER_KEYS && older.all { HEX64.matches(it.key) && it.number in 1 until kind.number } }) { "invalid older key of a group" }
             }
+            is EventKind.GroupAsk -> require(HEX64.matches(kind.groupId) && kind.has?.let(HEX64::matches) != false)
+            is EventKind.GroupRing -> require(isNonZeroHex32(kind.callIdHex))
+            is EventKind.GroupJoin -> require(isNonZeroHex32(kind.callIdHex))
         }
     }
 
@@ -145,30 +168,42 @@ data class HaydnEvent(
     }
 
     private fun validate(kind: EventKind.FileCard) {
-        require(
-            kind.displayName.isNotEmpty() &&
-                kind.displayName != "." &&
-                kind.displayName.encodeToByteArray().size <= 255 &&
-                !kind.displayName.contains('/') &&
-                !kind.displayName.contains('\\') &&
-                !kind.displayName.contains('\u0000') &&
-                !kind.displayName.contains("..") &&
-                kind.displayName.none(DisplayNamePolicy::isInvisibleControl) &&
-                kind.mimeType.isNotEmpty() &&
-                kind.mimeType.encodeToByteArray().size <= 128 &&
-                kind.sizeBytes > 0,
-        ) { "invalid file card metadata" }
-        kind.caption?.let { require(it.isNotBlank() && it.encodeToByteArray().size <= MAX_CAPTION_BYTES) { "invalid text with a file" } }
+        validateFile(kind.displayName, kind.mimeType, kind.sizeBytes, kind.caption)
+        // Phones have all of it in memory.
+        require(kind.sizeBytes <= EventKind.FileOffer.MAX_BYTES && kind.width in 0..MOST_PIXELS_WIDE && kind.height in 0..MOST_PIXELS_WIDE) { "invalid size of a file" }
+        kind.video?.validate()
         kind.objectRef.validate()
     }
+
+    private fun validateFile(displayName: String, mimeType: String, sizeBytes: Long, caption: String?) {
+        require(
+            displayName.isNotEmpty() &&
+                displayName != "." &&
+                displayName.encodeToByteArray().size <= 255 &&
+                !displayName.contains('/') &&
+                !displayName.contains('\\') &&
+                !displayName.contains('\u0000') &&
+                !displayName.contains("..") &&
+                displayName.none(DisplayNamePolicy::isInvisibleControl) &&
+                mimeType.isNotEmpty() &&
+                mimeType.encodeToByteArray().size <= 128 &&
+                sizeBytes > 0,
+        ) { "invalid file card metadata" }
+        caption?.let { require(it.isNotBlank() && it.encodeToByteArray().size <= MAX_CAPTION_BYTES) { "invalid text with a file" } }
+    }
+
+    private fun areFileServers(servers: List<String>) = servers.size <= HaydnConstants.MAX_MEDIA_COPIES && servers.all { it.length in 8..300 }
 
     companion object {
         const val MAX_TEXT_BODY_BYTES: Int = 28 * 1024
         const val MAX_CAPTION_BYTES: Int = 8 * 1024
+        private const val MOST_PIXELS_WIDE = 100_000
         const val MAX_TRANSPORT_EVENT_BYTES: Int = 32 * 1024
+        private const val MOST_NUMBERS = 1L shl 48
         val EVENT_PAD_MAGIC: ByteArray = byteArrayOf(0x48, 0x50, 0x44, 0x31) // "HPD1"
         val EVENT_PAD_BUCKETS: IntArray = intArrayOf(512, 2048, 8192, MAX_TRANSPORT_EVENT_BYTES)
 
+        private val HEX64 = Regex("^[0-9a-f]{64}$")
         private val EventJson = Json {
             // Newer apps may say more. Refusing that would make their messages vanish here without a trace.
             ignoreUnknownKeys = true
@@ -179,11 +214,12 @@ data class HaydnEvent(
             }
         }
 
-        private fun padEventJson(jsonBytes: ByteArray): ByteArray {
+        internal fun padEventJson(jsonBytes: ByteArray): ByteArray {
             val totalNeeded = 8 + jsonBytes.size
             val bucket = EVENT_PAD_BUCKETS.firstOrNull { it >= totalNeeded }
                 ?: throw IllegalArgumentException(
-                    "encoded event (${jsonBytes.size} B) exceeds transport ceiling ($MAX_TRANSPORT_EVENT_BYTES B)",
+                    // Line breaks and quotation marks take twice the room.
+                    "text body must be shorter, these are ${jsonBytes.size} bytes",
                 )
             val out = ByteArray(bucket)
             EVENT_PAD_MAGIC.copyInto(out, 0)
@@ -197,27 +233,20 @@ data class HaydnEvent(
         }
 
         private fun unpadEventJson(bytes: ByteArray): ByteArray {
-            if (bytes.size >= 8 &&
-                bytes[0] == EVENT_PAD_MAGIC[0] &&
-                bytes[1] == EVENT_PAD_MAGIC[1] &&
-                bytes[2] == EVENT_PAD_MAGIC[2] &&
-                bytes[3] == EVENT_PAD_MAGIC[3]
-            ) {
-                require(bytes.size in EVENT_PAD_BUCKETS) {
-                    "padded event size (${bytes.size} B) is not a canonical bucket"
-                }
-                val jsonLen = ((bytes[4].toInt() and 0xFF) shl 24) or
-                    ((bytes[5].toInt() and 0xFF) shl 16) or
-                    ((bytes[6].toInt() and 0xFF) shl 8) or
-                    (bytes[7].toInt() and 0xFF)
-                val end = 8 + jsonLen
-                require(jsonLen > 0 && end <= bytes.size) { "invalid padded event length" }
-                for (i in end until bytes.size) {
-                    require(bytes[i] == 0.toByte()) { "non-zero event padding bytes" }
-                }
-                return bytes.copyOfRange(8, end)
+            // Any other size would tell servers how long a message is.
+            require(bytes.size in EVENT_PAD_BUCKETS && EVENT_PAD_MAGIC.indices.all { bytes[it] == EVENT_PAD_MAGIC[it] }) {
+                "event (${bytes.size} B) isn't padded"
             }
-            return bytes
+            val jsonLen = ((bytes[4].toInt() and 0xFF) shl 24) or
+                ((bytes[5].toInt() and 0xFF) shl 16) or
+                ((bytes[6].toInt() and 0xFF) shl 8) or
+                (bytes[7].toInt() and 0xFF)
+            require(jsonLen in 1..bytes.size - 8) { "invalid padded event length" }
+            val end = 8 + jsonLen
+            for (i in end until bytes.size) {
+                require(bytes[i] == 0.toByte()) { "non-zero event padding bytes" }
+            }
+            return bytes.copyOfRange(8, end)
         }
 
         fun decode(bytes: ByteArray): HaydnEvent {
@@ -233,7 +262,7 @@ data class HaydnEvent(
         }
 
         /** These say nothing that people would miss. */
-        private val QUIET_KINDS = setOf("reaction", "delivery_receipt", "read_receipt", "call_ice", "call_end", "profile", "delete", "typing", "opened")
+        private val QUIET_KINDS = setOf("reaction", "delivery_receipt", "read_receipt", "call_ice", "call_end", "profile", "delete", "typing", "opened", "send_again", "not_coming", "how_far", "group_ask", "group_join", "large_file_stored", "large_file_want", "large_file_ready", "large_file_got", "large_file_offer")
 
         /**
          * A later version, or values that this app doesn't know in a kind that it does know, like a new group action.
@@ -279,7 +308,22 @@ sealed class EventKind {
     @SerialName("typing")
     data object Typing : EventKind()
 
-    /** A photo that the other person can open one time. Older apps say that they can't show it, instead of keeping it. */
+    /** Nothing but the numbers that every event has. If it [asks], the other phone should answer with the same. */
+    @Serializable
+    @SerialName("how_far")
+    data class HowFar(val asks: Boolean = false) : EventKind()
+
+    /** These messages of the other person never came. */
+    @Serializable
+    @SerialName("send_again")
+    data class SendAgain(val numbers: List<Long>) : EventKind()
+
+    /** Nobody has to wait for these: they were taken back or deleted, disappeared, or are still waiting on the sender's phone. */
+    @Serializable
+    @SerialName("not_coming")
+    data class NotComing(val numbers: List<Long>) : EventKind()
+
+    /** A photo that the other person can open one time. An app that doesn't know this kind says so, instead of keeping the photo. */
     @Serializable
     @SerialName("view_once")
     data class ViewOnce(val photo: FileCard) : EventKind()
@@ -299,14 +343,20 @@ sealed class EventKind {
     @SerialName("delete")
     data class Delete(@SerialName("target_id") val targetIdHex: String) : EventKind()
 
+    @OptIn(ExperimentalSerializationApi::class)
     @Serializable
     @SerialName("voice_note")
     data class VoiceNote(
         @SerialName("duration_ms") val durationMs: Int,
         val waveform: List<Int>,
+        @SerialName("size_bytes") val sizeBytes: Long,
         @SerialName("object_ref") val objectRef: EncryptedMediaRef,
         val caption: String? = null,
-    ) : EventKind()
+        /** See [FileCard.comesLater]. */
+        @SerialName("comes_later") @EncodeDefault(EncodeDefault.Mode.NEVER) val comesLater: Boolean = false,
+    ) : EventKind() {
+        val file: ChatFile get() = objectRef.run { ChatFile(objectId, keyHex, ciphertextSha256Hex, sizeBytes, mirrors) }
+    }
 
     @OptIn(ExperimentalSerializationApi::class)
     @Serializable
@@ -316,11 +366,17 @@ sealed class EventKind {
         @SerialName("mime_type") val mimeType: String,
         @SerialName("size_bytes") val sizeBytes: Long,
         @SerialName("object_ref") val objectRef: EncryptedMediaRef,
-        /** A photo whose preview isn't on any server, so nobody needs to look for it. */
-        @SerialName("no_preview") @EncodeDefault(EncodeDefault.Mode.NEVER) val noPreview: Boolean = false,
+        /** Of a photo, so that its place has the right shape before it is there. */
+        @EncodeDefault(EncodeDefault.Mode.NEVER) val width: Int = 0,
+        @EncodeDefault(EncodeDefault.Mode.NEVER) val height: Int = 0,
         /** What was written with it. */
         @EncodeDefault(EncodeDefault.Mode.NEVER) val caption: String? = null,
-    ) : EventKind()
+        @EncodeDefault(EncodeDefault.Mode.NEVER) val video: VideoLook? = null,
+        /** No server had it yet and the other phone wasn't there. It waits on the sender's phone and comes like a [LargeFile]. */
+        @SerialName("comes_later") @EncodeDefault(EncodeDefault.Mode.NEVER) val comesLater: Boolean = false,
+    ) : EventKind() {
+        val file: ChatFile get() = objectRef.run { ChatFile(objectId, keyHex, ciphertextSha256Hex, sizeBytes, mirrors, width, height) }
+    }
 
     @Serializable
     @SerialName("call_offer")
@@ -356,8 +412,7 @@ sealed class EventKind {
         val reason: String,
     ) : EventKind()
 
-    /** Applies to messages sent after it. 0 turns the timer off. */
-    /** The sender wants to give the other phone an encrypted file without a server. Its key follows with the message. Older apps skip it. */
+    /** The sender wants to give the other phone an encrypted file without a server. Its key follows with the message, and the list in the file proves what it is. */
     @Serializable
     @SerialName("file_offer")
     data class FileOffer(
@@ -373,15 +428,91 @@ sealed class EventKind {
         }
     }
 
+    /** A file over 7 MB, see `LargeFiles.kt`. Its parts are on [servers], or come from the sender's phone. */
+    @OptIn(ExperimentalSerializationApi::class)
+    @Serializable
+    @SerialName("large_file")
+    data class LargeFile(
+        @SerialName("file_id") val fileId: String,
+        @SerialName("display_name") val displayName: String,
+        @SerialName("mime_type") val mimeType: String,
+        @SerialName("size_bytes") val sizeBytes: Long,
+        @SerialName("key_hex") val keyHex: String,
+        /** The SHA-256 of the list in its first part. Only a file that is too large for servers has none. */
+        @SerialName("list_hash") @EncodeDefault(EncodeDefault.Mode.NEVER) val listHash: String? = null,
+        @EncodeDefault(EncodeDefault.Mode.NEVER) val servers: List<String> = emptyList(),
+        @EncodeDefault(EncodeDefault.Mode.NEVER) val caption: String? = null,
+        /** For a video. */
+        @EncodeDefault(EncodeDefault.Mode.NEVER) val video: VideoLook? = null,
+    ) : EventKind()
+
+    /** The servers have it now, too. */
+    @Serializable
+    @SerialName("large_file_stored")
+    data class LargeFileStored(@SerialName("file_id") val fileId: String, val servers: List<String>) : EventKind()
+
+    /**
+     * The other phone may offer the file now. With [relay] only through a server, because this person hides their IP address.
+     * [have]: one bit for each piece that is already here, in hex.
+     */
+    @Serializable
+    @SerialName("large_file_want")
+    data class LargeFileWant(
+        @SerialName("file_id") val fileId: String,
+        val relay: Boolean = false,
+        @EncodeDefault(EncodeDefault.Mode.NEVER) val have: String = "",
+    ) : EventKind()
+
+    /** The missing pieces are on their way through [server], because one of the two hides their IP address. */
+    @Serializable
+    @SerialName("large_file_pass")
+    data class LargeFilePass(@SerialName("file_id") val fileId: String, val server: String) : EventKind()
+
+    /** The servers pass on no more for this phone today. It goes on at [atMs]. */
+    @Serializable
+    @SerialName("large_file_later")
+    data class LargeFileLater(@SerialName("file_id") val fileId: String, @SerialName("at_ms") val atMs: Long) : EventKind()
+
+    /** The answer to a wish that is no longer new: this phone is there now. */
+    @Serializable
+    @SerialName("large_file_ready")
+    data class LargeFileReady(@SerialName("file_id") val fileId: String) : EventKind()
+
+    /** No server has this file any more. Whoever sent it may bring it again, see [SendAgain]. */
+    @Serializable
+    @SerialName("file_lost")
+    data class FileLost(@SerialName("file_id") val fileId: String) : EventKind()
+
+    /** These servers have it again. */
+    @Serializable
+    @SerialName("file_again")
+    data class FileAgain(@SerialName("file_id") val fileId: String, val servers: List<String>) : EventKind()
+
+    /** It is whole on the other phone, so nobody has to keep it for them. */
+    @Serializable
+    @SerialName("large_file_got")
+    data class LargeFileGot(@SerialName("file_id") val fileId: String) : EventKind()
+
+    /** Connection details for the pieces that are missing. The answer is a [FileAnswer]. */
+    @Serializable
+    @SerialName("large_file_offer")
+    data class LargeFileOffer(
+        @SerialName("transfer_id") val transferIdHex: String,
+        @SerialName("file_id") val fileId: String,
+        val sdp: String,
+    ) : EventKind()
+
+    /** An empty [sdp] means not now: the file should go over the servers. */
     @Serializable
     @SerialName("file_answer")
     data class FileAnswer(@SerialName("transfer_id") val transferIdHex: String, val sdp: String) : EventKind()
 
+    /** Applies to messages sent after it. 0 turns the timer off. */
     @Serializable
     @SerialName("disappearing_timer")
     data class DisappearingTimer(val seconds: Int) : EventKind()
 
-    /** The sender's new name. Apps from before December 2026 skip it. */
+    /** The sender's new name. */
     @Serializable
     @SerialName("profile")
     data class Profile(
@@ -401,21 +532,11 @@ sealed class EventKind {
 
     /**
      * The sender has read everything up to this message of the other person. Only in chats between two people, and only while
-     * they have read receipts on. Older apps skip it.
+     * they have read receipts on.
      */
     @Serializable
     @SerialName("read_receipt")
     data class ReadReceipt(@SerialName("up_to_id") val upToIdHex: String) : EventKind()
-
-    /**
-     * All groups with both people in them whose messages shouldn't wake the sender's locked phone. It couldn't tell which
-     * group they are for. Older apps skip it and wake the phone.
-     */
-    @Serializable
-    @SerialName("muted_groups")
-    data class MutedGroups(val groups: List<String>) : EventKind() {
-        companion object { const val MOST = 100 }
-    }
 
     /**
      * From the chat's owner: the first server and, if there is one, the second. Both can change, for example when a
@@ -427,38 +548,73 @@ sealed class EventKind {
     data class ChatServers(
         val servers: List<String>,
         val revision: Long = 1,
-        /** Not about the servers, but older apps would show anything new as a message that they can't read. */
+        /** Not about the servers, but about the other way that this chat can go. */
         @EncodeDefault(EncodeDefault.Mode.NEVER) val quilibrium: QuilibriumWord? = null,
     ) : EventKind()
 
+    /**
+     * From the owner of a group, for one member: everything to read and write in it. The list of members is
+     * the first thing in the boxes.
+     */
     @Serializable
-    @SerialName("group_sync")
-    data class GroupSync(
+    @SerialName("group_keys")
+    data class GroupKeys(
         @SerialName("group_id") val groupId: String,
-        val action: String, // "create" | "message" | "call" | "call_join" | "introduce" | "leave"
-        val title: String? = null,
-        @SerialName("owner_account") val ownerAccount: String? = null,
-        @SerialName("member_accounts") val memberAccounts: List<String> = emptyList(),
-        @SerialName("member_names") val memberNames: List<String> = emptyList(),
-        @SerialName("payload_json") val payloadJson: String? = null,
-        /** The vault that a new group is for, see [SpaceVaultBindingPolicy.vaultId]. Older apps only look at the title. */
+        val title: String,
+        val number: Long,
+        val key: String,
+        /** Only this member and the owner know it, see [GroupBoxFormat]. */
+        val slot: String,
+        @SerialName("owner_key") val ownerKey: String,
+        val people: Int,
+        val boxes: List<Box>,
         val vault: String? = null,
-    ) : EventKind()
+        /** Says which admin of the vault's Space the group's owner is, see [ChatIdentity.vaultTranscript]. A [WhoIAm] as text. */
+        @SerialName("vault_admin") val vaultAdmin: String? = null,
+        /** For a phone that was away while the key changed. */
+        val older: List<Older>? = null,
+        /** The member's phone says with [GroupAsk] that it has this slot, so that the one before can go. */
+        val confirm: Boolean? = null,
+    ) : EventKind() {
+        /** [from]: everything up to this message is from before this member came. */
+        @Serializable
+        data class Box(val server: String, val id: String, val token: String, val from: Long = 0)
+
+        @Serializable
+        data class Older(val number: Long, val key: String)
+    }
+
+    /**
+     * A member's phone misses the key of a group and asks its owner. If it [has] a slot by that name, the owner's phone only
+     * answers when there is a newer one.
+     */
+    @Serializable
+    @SerialName("group_ask")
+    data class GroupAsk(@SerialName("group_id") val groupId: String, val has: String? = null) : EventKind()
+
+    /**
+     * A call in a group begins. Nobody knows yet who will come, so there is nothing to connect to in it:
+     * whoever answers says so with [GroupJoin], and everybody who is in the call offers them a connection.
+     */
+    @Serializable
+    @SerialName("group_ring")
+    data class GroupRing(@SerialName("call_id") val callIdHex: String, @SerialName("relay_only") val relayOnly: Boolean) : EventKind()
+
+    @Serializable
+    @SerialName("group_join")
+    data class GroupJoin(@SerialName("call_id") val callIdHex: String) : EventKind()
+
 }
 
 @Serializable
 data class EncryptedMediaRef(
-    val transport: String,
     @SerialName("object_id") val objectId: String,
     @SerialName("key_hex") val keyHex: String,
+    /** Of the list that the file begins with, see `FilePieces.kt`. Each piece is checked against that list before it is decrypted. */
     @SerialName("ciphertext_sha256_hex") val ciphertextSha256Hex: String,
-    @SerialName("expires_at_ms") val expiresAtMs: Long? = null,
     val mirrors: List<String> = emptyList(),
 ) {
     fun validate() {
-        require(transport == "iroh" || transport == "relay" || transport == "sia") {
-            "media transport must be iroh, relay, or sia"
-        }
         require(isHex64(objectId)) { "media object_id must be 64 lowercase hex chars" }
         require(isHex64(keyHex)) { "media key_hex must be 64 lowercase hex chars" }
         require(isHex64(ciphertextSha256Hex)) { "media ciphertext_sha256_hex must be 64 lowercase hex chars" }
@@ -708,54 +864,3 @@ private fun parseIpv6Groups(addr: String): IntArray? {
 }
 
 private fun isValidIpv6Literal(addr: String): Boolean = parseIpv6Groups(addr) != null
-
-/**
- * Coarse fixed-size bucket padding for client-encrypted media blobs (voice notes & files)
- * so relays/Sia operators cannot fingerprint exact attachment lengths.
- * Wire format: `"HMB1"` (4B) || big-endian plaintext length (4B) || plaintext || zero-padding.
- * Legacy unpadded blobs pass through unchanged on unpad, also when they begin with the same letters.
- */
-object MediaBlobPadding {
-    val MAGIC: ByteArray = byteArrayOf(0x48, 0x4D, 0x42, 0x31) // "HMB1"
-    // Buckets stay strictly below the 8 MiB relay blob cap (including 12B nonce + 16B GCM tag)
-    val BUCKETS: IntArray = intArrayOf(
-        64 * 1024,
-        256 * 1024,
-        1024 * 1024,
-        4 * 1024 * 1024,
-        7_800_000,
-    )
-
-    fun pad(plaintext: ByteArray): ByteArray {
-        val needed = 8 + plaintext.size
-        val bucket = BUCKETS.firstOrNull { it >= needed }
-            ?: throw IllegalArgumentException("Media payload (${plaintext.size} B) exceeds maximum padded bucket.")
-        val out = ByteArray(bucket)
-        MAGIC.copyInto(out, 0)
-        val len = plaintext.size
-        out[4] = ((len ushr 24) and 0xFF).toByte()
-        out[5] = ((len ushr 16) and 0xFF).toByte()
-        out[6] = ((len ushr 8) and 0xFF).toByte()
-        out[7] = (len and 0xFF).toByte()
-        plaintext.copyInto(out, 8)
-        return out
-    }
-
-    fun unpad(bytes: ByteArray): ByteArray {
-        if (bytes.size in BUCKETS &&
-            bytes[0] == MAGIC[0] &&
-            bytes[1] == MAGIC[1] &&
-            bytes[2] == MAGIC[2] &&
-            bytes[3] == MAGIC[3]
-        ) {
-            val len = ((bytes[4].toInt() and 0xFF) shl 24) or
-                ((bytes[5].toInt() and 0xFF) shl 16) or
-                ((bytes[6].toInt() and 0xFF) shl 8) or
-                (bytes[7].toInt() and 0xFF)
-            if (len in 0..bytes.size - 8 && (8 + len until bytes.size).all { bytes[it] == 0.toByte() }) {
-                return bytes.copyOfRange(8, 8 + len)
-            }
-        }
-        return bytes
-    }
-}

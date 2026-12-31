@@ -29,7 +29,6 @@ import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import androidx.core.graphics.drawable.IconCompat
 import chat.haydn.shared.ActiveCallState
-import chat.haydn.shared.ActiveSpaceVoiceState
 import chat.haydn.shared.AndroidHaydnBetaController
 import chat.haydn.shared.CALL_NOT_ANSWERED
 import chat.haydn.shared.CallPhase
@@ -39,22 +38,25 @@ import chat.haydn.shared.StorageInitState
 import chat.haydn.shared.SpaceSignal
 import chat.haydn.shared.SyncPollingPolicy
 import chat.haydn.shared.NetworkWatch
-import chat.haydn.shared.VOICE_NOT_LET_IN
-import chat.haydn.shared.VOICE_ROOM_FULL
 import chat.haydn.shared.WakeAnswer
 import chat.haydn.shared.WakeChannels
 import chat.haydn.shared.WakeWatch
 import chat.haydn.shared.awaitNews
 import chat.haydn.shared.awaitWake
+import chat.haydn.shared.wakeQuestions
 import chat.haydn.shared.checkSecondWake
 import chat.haydn.shared.checkWake
+import chat.haydn.shared.isIn
 import chat.haydn.shared.lookOnNodes
 import chat.haydn.shared.saveSpaceNewsTime
 import chat.haydn.shared.wakeChannels
 import chat.haydn.shared.wakeChannelsOf
+import chat.haydn.shared.useBegins
+import chat.haydn.shared.watchAccountWhileLocked
 import chat.haydn.shared.watchSpaces
 import chat.haydn.shared.watchesSpaces
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -71,6 +73,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
@@ -81,13 +84,10 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.random.Random
 
 internal val CallPhase.ongoing get() = this != CallPhase.IDLE && this != CallPhase.ENDED
-
-/** Whether somebody is in a voice channel of a Space, and not turned away, removed or paused. */
-internal val ActiveSpaceVoiceState?.isIn get() = this != null &&
-    statusLabel !in listOf(VOICE_ROOM_FULL, VOICE_NOT_LET_IN, "Removed from stage", "Paused: IP hiding turned on")
 
 /** What Android has to let the service use while the app isn't in front. */
 @RequiresApi(30)
@@ -139,6 +139,7 @@ class HaydnConnectionService : Service() {
     private val lockReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             lockChanges.value++
+            if (intent.action == Intent.ACTION_USER_PRESENT) HaydnAppControllerHolder.get(context).useBegins()
         }
     }
 
@@ -194,7 +195,8 @@ class HaydnConnectionService : Service() {
             if (controller.state.value.storageInitState == StorageInitState.FRESH) return stopSelf()
             if (controller.state.value.storageInitState == StorageInitState.READY) break
             // Waiting doesn't help then. Opening the app or the 15-minute check starts this again once it works.
-            if (!locked && ++failed == 3) return stopSelf()
+            val waits = controller.state.value.storageInitState == StorageInitState.WAITS_FOR_UNLOCK
+            if (!locked && !waits && ++failed == 3) return stopSelf()
             withTimeoutOrNull(60_000L) { lockChanges.first { it != change } }
         }
         val inVoiceChannel = controller.activeSpaceVoice.map { it.isIn }.distinctUntilChanged()
@@ -216,9 +218,10 @@ class HaydnConnectionService : Service() {
         scope.launch {
             val hurried = HashMap<String, QuickAnswers>()
             val pauseMs = { hub: String, askedAtMs: Long, mostMs: Long -> synchronized(hurried) { hurried.getOrPut(hub, ::QuickAnswers) }.pauseMs(askedAtMs, mostMs) }
-            controller.watchSpaces(pauseMs) { signal ->
+            controller.watchSpaces(pauseMs) { hub, signals ->
                 // In the open app, this shows on the Spaces tab.
-                if (appInFront.value) controller.refreshSpacesAndDigests() else HaydnAlerts.postFromSpaces(this@HaydnConnectionService, signal)
+                if (appInFront.value) controller.refreshSpacesOn(hub)
+                for (signal in signals) HaydnAlerts.postFromSpaces(this@HaydnConnectionService, signal)
             }
         }
         scope.launch { appInFront.collect { if (!it) controller.saveSpaceNewsTime() } }
@@ -275,6 +278,12 @@ class HaydnConnectionService : Service() {
                 call.phase.ongoing || ringing || ending > 0 || inVoice
             }
             combine(inCall, appInFront, NetworkWatch.online, nothingToCheck, SyncPollingPolicy::keepsPhoneAwake).collect { if (it && !lock.isHeld) lock.acquire() else if (!it && lock.isHeld) lock.release() }
+        }
+        // Found at times that have nothing to do with the rounds below, see OwnAccount.kt.
+        scope.launch {
+            controller.state.map { state -> state.pendingHandleRequests.map { it.id } }.distinctUntilChanged().drop(1).collect {
+                if (!appInFront.value) runCatching { HaydnAlerts.postUnread(this@HaydnConnectionService, controller) { alertedWhileLocked } }
+            }
         }
         withContext(Dispatchers.Default) { keepChecking(controller) }
     }
@@ -357,40 +366,63 @@ class HaydnConnectionService : Service() {
     private suspend fun watchWhileLocked(
         controller: AndroidHaydnBetaController, channels: WakeChannels, readUpTo: (String) -> Long, interruption: Flow<Any>,
     ) = coroutineScope {
-        for ((relay, names) in channels) for (some in names.chunked(WakeWatch.MOST_CHANNELS)) launch {
-            var last: WakeAnswer? = null
-            var offline = 0
-            var silentSinceMs = 0L
-            var lookedAtMs = 0L
-            val hurried = QuickAnswers()
+        launch { controller.watchAccountWhileLocked() }
+        for ((relay, names) in channels) launch {
             while (true) {
-                val askedAtMs = SystemClock.elapsedRealtime()
-                val answers = try {
-                    controller.awaitWake(relay, some, last)
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (_: Exception) {
-                    emptyList()
+                val questions = controller.wakeQuestions(relay, names)
+                val lookedAtMs = AtomicLong()
+                coroutineScope {
+                    // Whether each chat can have a question of its own depends on the network settings.
+                    val isOutdated = CompletableDeferred<Unit>()
+                    for (some in questions) launch {
+                        watchWhileLocked(controller, relay, names, some, lookedAtMs, readUpTo) {
+                            if (controller.wakeQuestions(relay, names).size != questions.size) isOutdated.complete(Unit)
+                        }
+                    }
+                    isOutdated.await()
+                    coroutineContext.cancelChildren()
                 }
-                val isBack = last == null
-                last = answers.singleOrNull()?.takeIf { it.server == relay }
-                offline = if (answers.isEmpty()) offline + 1 else 0
-                if (offline == 1) silentSinceMs = askedAtMs
-                val now = SystemClock.elapsedRealtime()
-                if (offline > 0 && NetworkWatch.online.value && SyncPollingPolicy.looksOnNodes(now - silentSinceMs, now - lookedAtMs)) {
-                    lookedAtMs = now
-                    if (controller.lookOnNodes(some)) alertedWhileLocked = HaydnAlerts.post(this@HaydnConnectionService)
-                }
-                if (answers.isNotEmpty()) alertAbout(controller, answers, readUpTo)
-                // After what this one knows, so that a call that is over doesn't ring.
-                if (isBack && last != null) launch { alertAbout(controller, controller.checkSecondWake(some), readUpTo) }
-                val wait = SyncPollingPolicy.backgroundDelayMs(hasActiveCall = false, offline)
-                // Not all phones at once, for example after the server was restarted.
-                delay(if (last?.report?.waits == true) hurried.pauseMs(askedAtMs, wait) else wait + Random.nextLong(1_000L))
             }
         }
         interruption.first()
         coroutineContext.cancelChildren()
+    }
+
+    /** The same for [some] of the channels on one server. When it is down, only one of these looks for all [names] on the nodes. */
+    private suspend fun watchWhileLocked(
+        controller: AndroidHaydnBetaController, relay: String, names: List<String>, some: List<String>, lookedAtMs: AtomicLong,
+        readUpTo: (String) -> Long, answered: () -> Unit,
+    ) = coroutineScope {
+        var last: WakeAnswer? = null
+        var offline = 0
+        var silentSinceMs = 0L
+        val hurried = QuickAnswers()
+        while (true) {
+            val askedAtMs = SystemClock.elapsedRealtime()
+            val answers = try {
+                controller.awaitWake(relay, some, last)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                emptyList()
+            }
+            val isBack = last == null
+            last = answers.singleOrNull()?.takeIf { it.server == relay }
+            offline = if (answers.isEmpty()) offline + 1 else 0
+            if (offline == 1) silentSinceMs = askedAtMs
+            val now = SystemClock.elapsedRealtime()
+            val before = lookedAtMs.get()
+            if (offline > 0 && NetworkWatch.online.value && SyncPollingPolicy.looksOnNodes(now - silentSinceMs, now - before) && lookedAtMs.compareAndSet(before, now)) {
+                if (controller.lookOnNodes(names)) alertedWhileLocked = HaydnAlerts.post(this@HaydnConnectionService)
+            }
+            if (answers.isNotEmpty()) alertAbout(controller, answers, readUpTo)
+            // After what this one knows, so that a call that is over doesn't ring.
+            if (isBack && last != null) launch { alertAbout(controller, controller.checkSecondWake(some), readUpTo) }
+            answered()
+            val wait = SyncPollingPolicy.backgroundDelayMs(hasActiveCall = false, offline)
+            // Not all phones at once, for example after the server was restarted.
+            delay(if (last?.report?.waits == true) hurried.pauseMs(askedAtMs, wait) else wait + Random.nextLong(1_000L))
+        }
     }
 
     /** A locked phone can't open its keys, so it can't read what arrived. The relay only says that something did. */
@@ -445,7 +477,10 @@ class HaydnConnectionService : Service() {
         val name = if (hide || AuthRequirementPolicy.requiresAppLock(app)) null else call.peerName.ifBlank { null }
         val notification = when {
             app.storageInitState != StorageInitState.READY ->
-                quiet(if (keyguard.isDeviceLocked) "Unlock your phone to connect" else "Starting")
+                quiet(
+                    if (keyguard.isDeviceLocked) "Unlock your phone to connect"
+                    else if (app.storageInitState == StorageInitState.WAITS_FOR_UNLOCK) "Unlock with your PIN or fingerprint to connect" else "Starting",
+                )
             lockedCall && !call.phase.ongoing && !appInFront -> ringing(ActiveCallState(), null, locked = true)
             // The app shows its own call screen.
             !ongoing || appInFront -> quiet(if (ongoing) "Call in progress" else if (inVoiceChannel && !hide) "In a voice channel" else "Connected")
@@ -611,6 +646,8 @@ internal object HaydnAlerts {
     const val MESSAGE_NOTIFICATION = 1001
     private const val SPACES_CHANNEL = "haydn_spaces"
     private const val SPACES_NOTIFICATION = 1002
+    /** Not the same as for a mention, or only one of the two would show. Nothing else says it, so opening the app leaves it there. */
+    private const val FULL_SPACE_NOTIFICATION = 1004
 
     fun createChannels(context: Context) {
         val manager = context.getSystemService(NotificationManager::class.java) ?: return
@@ -679,12 +716,17 @@ internal object HaydnAlerts {
     fun follow(context: Context, state: HaydnAppState) = ChatAlerts.follow(context, MESSAGE_CHANNEL, state)
 
     fun postFromSpaces(context: Context, signal: SpaceSignal): Boolean = post(
-        context, SPACES_CHANNEL, SPACES_NOTIFICATION,
-        if (signal == SpaceSignal.MENTIONED) "Somebody mentioned you in a Space" else "There are new posts in a Space",
+        context, SPACES_CHANNEL, if (signal == SpaceSignal.FULL) FULL_SPACE_NOTIFICATION else SPACES_NOTIFICATION,
+        when (signal) {
+            SpaceSignal.MENTIONED -> "Somebody mentioned you in a Space"
+            SpaceSignal.FULL -> "Too many files came into one of your Spaces today. The moderation log says where and from whom."
+            SpaceSignal.POSTED -> "There are new posts in a Space"
+        },
+        whileOpen = signal == SpaceSignal.FULL,
     )
 
-    private fun mayPost(context: Context, channel: String): Boolean {
-        if (HaydnConnectionService.appInFront.value) return false
+    private fun mayPost(context: Context, channel: String, whileOpen: Boolean = false): Boolean {
+        if (HaydnConnectionService.appInFront.value && !whileOpen) return false
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && ContextCompat.checkSelfPermission(
                 context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) return false
         val manager = context.getSystemService(NotificationManager::class.java) ?: return false
@@ -694,10 +736,10 @@ internal object HaydnAlerts {
         return manager.getNotificationChannel(channel)?.importance != NotificationManager.IMPORTANCE_NONE
     }
 
-    private fun post(context: Context, channel: String, id: Int, text: String, stands: Boolean = false): Boolean {
+    private fun post(context: Context, channel: String, id: Int, text: String, stands: Boolean = false, whileOpen: Boolean = false): Boolean {
         val appInFront = HaydnConnectionService.appInFront
-        if (appInFront.value) return true
-        if (!mayPost(context, channel)) return false
+        if (appInFront.value && !whileOpen) return true
+        if (!mayPost(context, channel, whileOpen)) return false
         val manager = context.getSystemService(NotificationManager::class.java) ?: return false
         manager.notify(id, NotificationCompat.Builder(context, channel)
             .setSmallIcon(chat.haydn.ui.R.drawable.haydn_mark)

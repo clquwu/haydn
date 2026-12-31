@@ -5,12 +5,11 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
-import kotlin.test.assertTrue
 
 class GroupMessagesTest {
     private val group = SmallGroupMeta(
         "g", "Trip", "me", listOf("me", "vera", "mallory", "ada"),
-        mapOf("me" to "Me", "vera" to "Vera", "mallory" to "Mallory", "ada" to "Ada"),
+        mapOf("me" to "Me", "vera" to "Vera", "mallory" to "Mallory", "ada" to "Ada"), shared = testSecrets,
     )
     private val names = group.memberDisplayNames
 
@@ -42,7 +41,7 @@ class GroupMessagesTest {
         for (phone in listOf(one, two, three)) assertEquals("from vera", phone.meant(one.send(vera)))
         assertEquals("from mallory", two.meant(one.send("x")))
         assertNull(three.meant(one.send("x")), "never on somebody else's message")
-        // An older app only names the ID.
+        // Whoever answers doesn't have it any more, and only names the ID.
         assertNull(one.meant("x" to null))
         assertEquals("from vera", three.meant("x" to null))
     }
@@ -73,12 +72,6 @@ class GroupMessagesTest {
         assertNull(known.meant("x", "mallory"))
         assertNull(known.newId("x", "vera"), "the same message once more")
         assertEquals("x:mallory", known.newId("x", "mallory"))
-        // An older version only kept the name, and Mallory has that now.
-        val older = GroupMessages(now, "me", listOf(message.copy(senderAccount = null)))
-        assertEquals("x:mallory", older.newId("x", "mallory"), "both messages stay")
-        assertNull(older.senderOf("x"))
-        assertNull(older.meant("x", "mallory"))
-        assertEquals("x", older.meant("x", null))
     }
 
     @Test
@@ -91,49 +84,31 @@ class GroupMessagesTest {
     }
 
     @Test
-    fun aGroupMessageReadTwiceIsOnlySavedOnce() {
-        fun message(n: Int) = BetaMessage("m$n", fromMe = false, senderName = "Vera", senderAccount = "vera", text = "Text $n", createdAtMs = n.toLong(), timeLabel = "")
-        val pages = mutableMapOf<String, List<BetaMessage>>()
-        // It is old, so it moves to the older messages right away. The app closes before the chat it came through is saved.
-        fun PersistedBetaBundle.receive(): PersistedBetaBundle {
-            val cursor = 7L
-            if (conversationMeta.getValue("vera").hasSavedForGroup(cursor)) return this
-            val id = GroupMessages(group, "me", appState.conversations.single().messages).newId("m1", "vera") ?: return this
-            val saved = withIncomingMessage("g", message(1).copy(eventIdHex = id), open = false).withGroupReadTo("vera", cursor)
-                .withOlderMessagesInPages { _, messages -> "page ${pages.size}".also { pages[it] = messages } }
-            return Json.decodeFromString(Json.encodeToString(saved))
-        }
-        val before = PersistedBetaBundle(
-            conversationMeta = mapOf("vera" to ConversationCryptoMeta("vera", isOwner = true, ownerContactHex = "", ownerPublicKeyHex = "", peerAccountIdHex = "vera", messageCursor = 5)),
-            appState = HaydnAppState(conversations = listOf(BetaConversation("g", "g", "Trip", "", isGroup = true, messages = (2..750).map(::message)))),
-        )
-        val once = before.receive()
-        assertEquals(500, once.appState.conversations.single().messages.size, "it is in a page now")
-        val twice = once.receive()
-        assertEquals((1..750).map { "m$it" }, (pages.values.flatten() + twice.appState.conversations.single().messages).map { it.eventIdHex })
-        assertEquals(1, twice.appState.conversations.single().unreadCount)
-        val meta = once.conversationMeta.getValue("vera")
-        assertEquals(listOf(true, false, false), listOf(6L, 8L, null).map { meta.hasSavedForGroup(it) })
-    }
-
-    @Test
-    fun repliesOfOlderAppsStayReadable() {
+    fun aReplyCanLeaveOutWhoseMessageItIs() {
         val target = "ab".repeat(16)
         fun event(kind: EventKind) = HaydnEvent(eventIdHex = "cd".repeat(16), createdAtMs = 1, kind = kind)
-        val old = """{"version":1,"event_id":"${"cd".repeat(16)}","created_at_ms":1,"kind":{"type":"text","body":"Hi","reply_to":"$target"}}"""
-        assertEquals(event(EventKind.Text("Hi", target)), HaydnEvent.decode(old.encodeToByteArray()))
+        val without = event(EventKind.Text("Hi", target))
+        assertEquals(without, HaydnEvent.decode(without.encode()))
         val new = event(EventKind.Text("Hi", target, "ef".repeat(32)))
         assertEquals(new, HaydnEvent.decode(new.encode()))
         val reaction = event(EventKind.Reaction(target, "👍", "ef".repeat(32)))
         assertEquals(reaction, HaydnEvent.decode(reaction.encode()))
     }
 
+    /** A group used to be sent through the private chats. Whoever sends that now is not understood, whatever is in it. */
     @Test
-    fun aGroupHasEverybodyOnceAndItsOwner() {
-        assertTrue(canBeGroupOf(listOf("me", "ann"), owner = "ann", me = "me"))
-        assertTrue(canBeGroupOf(List(6) { "m$it" } + listOf("ann", "me"), owner = "ann", me = "me"))
-        for (bad in listOf(listOf("me", "me"), listOf("me", "bob"), listOf("ann", "bob"), listOf("me", "ann", "ann"), listOf("ann"), List(7) { "m$it" } + listOf("ann", "me"))) {
-            assertFalse(canBeGroupOf(bad, owner = "ann", me = "me"), "$bad")
+    fun whatGroupsOnceSentThroughPrivateChatsIsUnknown() {
+        val id = "ab".repeat(32)
+        val inner = HaydnEvent(eventIdHex = "ef".repeat(16), createdAtMs = 1, kind = EventKind.Text("Hi")).encode().toHexLower()
+        fun event(kind: String) = """{"version":1,"event_id":"${"cd".repeat(16)}","created_at_ms":1,"kind":$kind}""".encodeToByteArray().let(HaydnEvent::padEventJson)
+        val group = """"group_id":"$id","title":"Trip","owner_account":"$id","member_accounts":["$id"],"member_names":["Vera"]"""
+        val old = listOf("create", "message", "introduce", "leave", "call", "call_join").map { """{"type":"group_sync",$group,"action":"$it","payload_json":"$inner"}""" } +
+            """{"type":"muted_groups","groups":["$id"]}""" + """{"type":"group_sync"}"""
+        for (kind in old) {
+            val read = HaydnEvent.decode(event(kind))
+            assertEquals(EventKind.Unknown, read.kind)
+            assertFalse(read.important || read.isForConnecting || read.kind.isMissedWhenLost)
+            assertNull(WakeUps.kindOf(read, 1, onCall = null), "wakes nobody")
         }
     }
 }

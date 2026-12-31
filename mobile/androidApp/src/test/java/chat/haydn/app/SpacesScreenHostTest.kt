@@ -53,7 +53,7 @@ class SpacesScreenHostTest {
     @Test fun aDeletedSpaceNamesTheServersThatHaveNotConfirmed() {
         val mine = DeletedSpace("s", "Club", byMe = true, waitingFor = listOf("https://b.example"))
         assertTrue(mine.explanation().contains("https://b.example"))
-        assertEquals("All of its servers have deleted it.", mine.copy(waitingFor = emptyList()).explanation())
+        assertEquals("All of its servers say they deleted it.", mine.copy(waitingFor = emptyList()).explanation())
         assertEquals("Its owner deleted it, so nobody can open it any more.", mine.copy(byMe = false).explanation())
     }
 

@@ -32,24 +32,6 @@ enum class SpaceChannelPrivacyTier {
         mapOf("public_signed" to PUBLIC_SIGNED, "members_only" to MEMBERS_ONLY, "private_vault" to PRIVATE_VAULT),
     )
 
-    val e2eeActive: Boolean
-        get() = this == PRIVATE_VAULT
-
-    val shortBadge: String
-        get() = when (this) {
-            PUBLIC_SIGNED -> "Public"
-            MEMBERS_ONLY -> "Members only"
-            PRIVATE_VAULT -> "Private vault · Encrypted"
-            UNKNOWN -> "Update needed"
-        }
-
-    val honestPrivacyLabel: String
-        get() = when (this) {
-            PUBLIC_SIGNED -> "Public. Members and the hosting server can read messages."
-            MEMBERS_ONLY -> "Members only. Hosting server enforces access and can read messages."
-            PRIVATE_VAULT -> "Private vault. End-to-end encrypted for approved devices."
-            UNKNOWN -> NEWER_CHANNEL
-        }
 }
 
 /** For a channel of a kind that came after this version of the app. */
@@ -94,6 +76,19 @@ data class SpaceRoleInfo(
     val position: Int = 0,
 )
 
+/** Files of such a channel don't make room for newer ones. */
+const val FILES_FOREVER = 36_500
+
+/** Whether files stay for a shorter time with [to] than with [from]. 0 is as long as there is room, which comes right after forever. */
+fun isShorterForFiles(from: Int, to: Int): Boolean {
+    fun rank(days: Int) = when (days) { FILES_FOREVER -> Int.MAX_VALUE; 0 -> Int.MAX_VALUE - 1; else -> days }
+    return rank(to) < rank(from)
+}
+
+/** What counts at this moment. */
+fun SpaceChannelInfo.keptDays(nowMs: Long): Int =
+    if (keepFilesFromMs > nowMs && isShorterForFiles(keepFilesBefore, keepFilesDays)) keepFilesBefore else keepFilesDays
+
 @Serializable
 data class SpaceChannelInfo(
     @SerialName("channel_id") val channelId: String,
@@ -111,6 +106,11 @@ data class SpaceChannelInfo(
     val position: Int = 0,
     /** Only people with one of these roles, and admins, get in. Empty means everybody. */
     @SerialName("only_roles") val onlyRoles: List<String> = emptyList(),
+    /** For how many days its photos and files stay, or [FILES_FOREVER]. 0 means as long as the Space has room. */
+    @SerialName("keep_files_days") val keepFilesDays: Int = 0,
+    /** Until then [keepFilesBefore] counts, because the new time is shorter. */
+    @SerialName("keep_files_from_ms") val keepFilesFromMs: Long = 0,
+    @SerialName("keep_files_before") val keepFilesBefore: Int = 0,
     val unreadCount: Int = 0,
     /** How many of those are for this account. */
     val unreadMentions: Int = 0,
@@ -142,10 +142,10 @@ data class SpaceMemberInfo(
 data class SpaceMembersPage(
     val members: List<SpaceMemberInfo>,
     @SerialName("next_cursor") val nextCursor: Int? = null,
-    /** This account, on every page. Null from a hub from before December 2026. */
-    val me: SpaceMemberInfo? = null,
-    /** On the first page, for those who can lift a ban. Null from a hub from before 25 December 2026. */
-    val banned: List<SpaceMemberInfo>? = null,
+    /** This account, on every page. */
+    val me: SpaceMemberInfo,
+    /** On the first page, for those who can lift a ban. */
+    val banned: List<SpaceMemberInfo>,
     /** Until when this account can only read here. 0 if it can write. */
     @SerialName("my_timeout_ms") val myTimeoutMs: Long = 0,
 )
@@ -159,9 +159,12 @@ data class SpaceDesk(
     val log: List<Entry> = emptyList(),
     val reports: List<Report> = emptyList(),
     val invites: List<Invite> = emptyList(),
-    /** Of the people in it who are still in the Space. */
+    /** Of the people in it who are still in the Space or banned from it. */
     val names: Map<String, String> = emptyMap(),
 ) {
+    /** Whom [entry] is about. Newer hubs write down the name of somebody who was removed. */
+    fun nameOf(entry: Entry): String? = names[entry.whom] ?: entry.detail.takeIf { entry.what == "kick" && it.isNotBlank() }
+
     @Serializable
     data class Entry(
         @SerialName("at_ms") val atMs: Long,
@@ -199,16 +202,6 @@ data class SpaceDesk(
 }
 
 @Serializable
-data class SpaceMerkleProof(
-    @SerialName("space_id") val spaceId: String,
-    @SerialName("membership_root_hex") val membershipRootHex: String,
-    @SerialName("leaf_index") val leafIndex: Int,
-    @SerialName("total_leaves") val totalLeaves: Int,
-    @SerialName("siblings_hex") val siblingsHex: List<String>,
-    val member: SpaceMemberInfo,
-)
-
-@Serializable
 data class SpaceManifestInfo(
     @SerialName("space_id") val spaceId: String,
     val name: String,
@@ -228,6 +221,8 @@ data class SpaceManifestInfo(
     @SerialName("updated_at_ms") val updatedAtMs: Long = 0L,
     /** The hash of a picture that the hub has. */
     val icon: String = "",
+    /** How long somebody who just joined can't send files. Moderators can. */
+    @SerialName("new_members_wait_hours") val newMembersWaitHours: Int = 0,
 ) {
     /** Hubs leave both out for anybody who isn't in the Space. */
     val isForMember get() = inviteCode.isNotEmpty() || adminAccounts.isNotEmpty()
@@ -257,7 +252,7 @@ internal fun HaydnAppState.withActiveSpaceIn(spaces: List<BetaSpace>): HaydnAppS
 internal fun HaydnAppState.withoutDeletedSpace(spaceId: String, waitingFor: List<String>? = null): HaydnAppState {
     val space = spaces.firstOrNull { it.id == spaceId } ?: return this
     val left = spaces.filterNot { it.id == spaceId }
-    val byMe = space.manifest.founderAccountHex == meAccountIdHex
+    val byMe = space.isMine
     val waiting = waitingFor ?: if (byMe && space.deletionAsked) space.hubsWithCopy else emptyList()
     val note = DeletedSpace(spaceId, space.name, byMe, waiting, ownerProof = if (waiting.isEmpty()) "" else space.ownerProof)
     return copy(spaces = left, deletedSpaces = deletedSpaces.filterNot { it.id == spaceId } + note).withActiveSpaceIn(left)
@@ -273,6 +268,8 @@ internal class SpacesRefresh(asked: List<BetaSpace>) {
     val removed = mutableSetOf<String>()
     /** Those of them that their owner deleted. */
     val deleted = mutableSetOf<String>()
+    /** Whether their main hub said that they are over for this account, whatever the others say. */
+    val overOnMain = mutableMapOf<String, Boolean>()
     /** Their hub doesn't know them any more, but this one has a copy with this account in it. */
     val movedTo = mutableMapOf<String, String>()
 
@@ -291,7 +288,7 @@ internal class SpacesRefresh(asked: List<BetaSpace>) {
             movedTo[sp.id]?.let { return@mapNotNull sp.onHub(it) }
             val manifest = newer[sp.id]?.takeIf { it.isNewsFor(sp.manifest) } ?: sp.manifest
             // The count of a channel that was read meanwhile is out of date.
-            sp.copy(manifest = manifest).withDigests(digests[sp.id].orEmpty().filterKeys { sp.seenSeqByChannel[it] == before.seenSeqByChannel[it] })
+            sp.copy(manifest = manifest, isOverOnMain = overOnMain[sp.id] ?: sp.isOverOnMain).withDigests(digests[sp.id].orEmpty().filterKeys { sp.seenSeqByChannel[it] == before.seenSeqByChannel[it] })
         }
         val noted = gone.filter { it in deleted }.fold(now) { app, id -> app.withoutDeletedSpace(id) }
         return noted.copy(spaces = spaces).withActiveSpaceIn(spaces)
@@ -311,6 +308,12 @@ internal fun HaydnAppState.followingSpaceOwners(before: HaydnAppState): HaydnApp
 }
 
 const val MAX_SPACE_HUBS = 5
+
+/** A photo, video or file in a channel. It goes straight to the hub, so it can be larger than in a chat. `files.rs` on the hub has the same limit. */
+const val MAX_SPACE_FILE_BYTES = 20 * 1024 * 1024
+
+/** Notes stay on this phone, so only its memory sets a limit: a file is encrypted there as a whole. */
+const val MAX_NOTE_FILE_BYTES = MAX_SPACE_FILE_BYTES
 
 private const val SPACE_CHANNEL_ROOM = 4_000_000
 private const val ALL_CHANNELS_ROOM = 12_000_000
@@ -356,6 +359,9 @@ internal fun HaydnAppState.withOlderMessages(spaceId: String, channelId: String,
 /** The account's name, as far as a hub takes it. */
 val HaydnAppState.nameInSpaces: String get() = DisplayNamePolicy.clean(meName) ?: "Member"
 
+/** Never the usual name where the user chose another one. */
+fun HaydnAppState.nameIn(space: BetaSpace?): String = space?.myName?.ifEmpty { null } ?: nameInSpaces
+
 /** Newest matches first. When not [complete], there may be older matches than these. */
 @Serializable
 data class SpaceSearchPage(
@@ -381,24 +387,23 @@ data class SpaceMessageInfo(
     val deleted: Boolean = false,
     val pinned: Boolean = false,
     val reactions: Map<String, List<String>> = emptyMap(),
-    /** Whether the hub found the author's signature under this text. Null from a phone or a hub that doesn't say. */
-    @SerialName("signature_verified") val signatureVerified: Boolean? = null,
+    /** Whether the hub found the author's signature under this text. */
+    @SerialName("signature_verified") val signatureVerified: Boolean = false,
     val mentions: List<SpaceMention> = emptyList(),
     val files: List<SpacePostFile> = emptyList(),
 ) {
     /** In a channel where people sign what they write, this one only has the word of whoever copied it to the hub. */
-    val lacksSignature: Boolean get() = signatureVerified == false && privacyTier == SpaceChannelPrivacyTier.PUBLIC_SIGNED && !deleted
+    val lacksSignature: Boolean get() = !signatureVerified && privacyTier == SpaceChannelPrivacyTier.PUBLIC_SIGNED && !deleted
 }
 
 /** New messages of a channel, and changes to older ones. A hub counts the two apart. */
 @Serializable
 data class SpaceEventsPage(
     val events: List<SpaceMessageInfo>,
-    val changes: List<SpaceMessageInfo> = emptyList(),
-    @SerialName("changes_until") val changesUntil: Long = 0L,
-    @SerialName("latest_change") val latestChange: Long = 0L,
-    /** Null from a hub from before December 2026, which mixes changes into [events]. */
-    @SerialName("latest_seq") val latestSeq: Long? = null,
+    val changes: List<SpaceMessageInfo>,
+    @SerialName("changes_until") val changesUntil: Long,
+    @SerialName("latest_change") val latestChange: Long,
+    @SerialName("latest_seq") val latestSeq: Long,
 )
 
 /** Brings what the phone has of a channel up to date, page by page. */
@@ -426,7 +431,7 @@ internal class SpaceCatchUp(held: List<SpaceMessageInfo>, private val heldSeq: L
     fun add(page: SpaceEventsPage): Boolean {
         if (page.events.any { new -> bySeq[new.seq].let { it != null && it.eventId != new.eventId } }) return false
         val latestSeq = page.latestSeq
-        if (latestSeq != null && (heldChange == null || latestSeq < heldSeq || page.latestChange < heldChange || latestSeq - seq > MOST)) {
+        if (heldChange == null || latestSeq < heldSeq || page.latestChange < heldChange || latestSeq - seq > MOST) {
             return false
         }
         val before = seq to change
@@ -437,10 +442,10 @@ internal class SpaceCatchUp(held: List<SpaceMessageInfo>, private val heldSeq: L
         }
         for (message in page.changes) if (message.eventId in messages) messages[message.eventId] = message
         change = maxOf(change, page.changesUntil)
-        val isLast = if (latestSeq == null) page.events.size < PAGE else seq >= latestSeq && change >= page.latestChange
+        val isLast = seq >= latestSeq && change >= page.latestChange
         if (!isLast && before == seq to change) {
             // The hub may not be able to read the messages in between. The newest page goes past them.
-            if (latestSeq != null && seq < latestSeq) return false
+            if (seq < latestSeq) return false
             isDone = true
         } else isDone = isLast
         return isDone || ++pages < MOST_PAGES
@@ -476,7 +481,7 @@ data class SpaceVoiceParticipant(
     val role: VoiceStageRole = VoiceStageRole.SPEAKER,
     @SerialName("hand_raised") val handRaised: Boolean = false,
     @SerialName("muted_by_mod") val mutedByMod: Boolean = false,
-    /** Also by a role. Older hubs don't say it. */
+    /** Also by a role. */
     val admin: Boolean = false,
 )
 
@@ -507,6 +512,10 @@ data class ActiveSpaceVoiceState(
 /** Why there is no connection to a voice channel, and none will be tried again. */
 const val VOICE_ROOM_FULL = "This room is full"
 const val VOICE_NOT_LET_IN = "Couldn’t join this room"
+
+/** Whether somebody is in a voice channel of a Space, and not turned away, removed or paused. */
+val ActiveSpaceVoiceState?.isIn: Boolean get() = this != null &&
+    statusLabel !in listOf(VOICE_ROOM_FULL, VOICE_NOT_LET_IN, "Removed from stage", "Paused: IP hiding turned on")
 
 @Serializable
 data class SpaceSfuGrantInfo(
@@ -589,6 +598,8 @@ data class BetaSpace(
     /** The last change (edit, deletion, pin, reaction) this phone knows, as [activeHubUrl] numbers them. */
     val seenChangeByChannel: Map<String, Long> = emptyMap(),
     val membershipVerified: Boolean = false,
+    /** The main hub says that the Space was deleted or that this account isn't in it, but another one hasn't confirmed that. */
+    val isOverOnMain: Boolean = false,
     val voiceParticipantsByChannel: Map<String, List<SpaceVoiceParticipant>> = emptyMap(),
     /** Maps PrivateVault channelId -> local real Coppice PQ E2EE conversation ID (`AGENTS.md §2.3`). */
     val vaultConversationIdByChannel: Map<String, String> = emptyMap(),
@@ -602,6 +613,8 @@ data class BetaSpace(
     val hubsCopiedAtMs: Long = 0L,
     /** Only the owner's copy has everything. From others, hubs take no messages that aren't signed. */
     val hubsCopiedByOwner: Boolean = false,
+    /** Older files are missing there, because these hubs give the Space less room. */
+    val hubsWithoutRoom: Set<String> = emptySet(),
     /** Hubs this phone may contact for this Space. Null until it was saved for the first time, which allows all of them. */
     val agreedHubs: List<String>? = null,
     /**
@@ -623,10 +636,23 @@ data class BetaSpace(
     /** The invite code this account joined with while the main hub was away, until that one knows the account too. */
     val joinMainWith: String = "",
     val alerts: SpaceAlerts = SpaceAlerts.MENTIONS,
-    /** Its servers and members see the profile picture of this account. */
+    /**
+     * The app joined it because of the switch in the setup, and the user hasn't chosen [alerts] yet. Then this phone doesn't
+     * stay connected to it, because so many are in it who never look there.
+     */
+    val isQuietFromSetup: Boolean = false,
+    /** Its servers and members see the profile picture of the user. */
     val showsMyPicture: Boolean = false,
+    /** The user's account here, which is only for this Space. Nobody here learns the real one. */
+    val me: String = "",
+    /** The user's name here, as its members see it. */
+    val myName: String = "",
 ) {
     val id: String get() = manifest.spaceId
+    /** What really alerts. The owner and admins of a Space should hear of it. */
+    val alertsNow: SpaceAlerts get() = if (isQuietFromSetup && !isAdmin()) SpaceAlerts.NONE else alerts
+    /** The user owns it. */
+    val isMine: Boolean get() = me.isNotEmpty() && me == manifest.founderAccountHex
     /** All hubs in the Space's settings, the one everyone should use first. */
     val listedHubs: List<String> get() = SpaceHubFailoverPolicy.orderedCandidateHubs(manifest.activeHubs, emptyList())
     /** All that may still have it, the main one first. */
@@ -671,15 +697,15 @@ data class BetaSpace(
     internal fun withoutPosts(eventIds: Set<String>): BetaSpace =
         if (waitingPosts.none { it.eventId in eventIds }) this else copy(waitingPosts = waitingPosts.filterNot { it.eventId in eventIds })
 
-    fun isAdmin(accountIdHex: String): Boolean =
+    fun isAdmin(accountIdHex: String = me): Boolean =
         accountIdHex == manifest.founderAccountHex || accountIdHex in manifest.adminAccounts
 
     /** Changes when a message arrives or the settings change. */
     internal val copyVersion: Long get() = manifest.channels.sumOf { it.lastSeq } * 100_003 + manifest.manifestRevision
 
     /** From when on messages may be missing on some of its hubs. */
-    internal fun notCopiedSinceMs(me: String): Long =
-        if (me == manifest.founderAccountHex && !hubsCopiedByOwner) 0L else (hubsCopiedAtMs - SpaceCopy.OVERLAP_MS).coerceAtLeast(0L)
+    internal fun notCopiedSinceMs(): Long =
+        if (isMine && !hubsCopiedByOwner) 0L else (hubsCopiedAtMs - SpaceCopy.OVERLAP_MS).coerceAtLeast(0L)
 
     /** Before a hub gets all of it again. If that stops halfway, nobody could tell later that the hub lacks the older messages. */
     internal fun withNothingCopied(): BetaSpace = copy(hubsCopiedAtMs = 0L, leavingHubs = leavingHubs.mapValues { 0L })
@@ -697,10 +723,10 @@ data class BetaSpace(
         if (mainBackSinceMs == 0L) SpaceCopy.UNCHANGED_MS else (nowMs - mainBackSinceMs).coerceIn(SpaceCopy.UNCHANGED_MS, SpaceCopy.LONGEST_PAUSE_MS)
 
     /**
-     * On the [main] hub, which got everything that was missing there since this Space was as [compared]. Stays if [me] has
+     * On the [main] hub, which got everything that was missing there since this Space was as [compared]. Stays if the user has
      * posted something since, because that may be missing too, or if the Space has moved.
      */
-    internal fun backOn(main: String, compared: BetaSpace, me: String): BetaSpace {
+    internal fun backOn(main: String, compared: BetaSpace): BetaSpace {
         fun BetaSpace.own() = messagesByChannel.values.flatten().filter { it.authorAccountHex == me }.mapTo(HashSet()) { it.eventId }
         return if (activeHubUrl == compared.activeHubUrl && compared.own().containsAll(own())) onHub(main) else this
     }
@@ -843,85 +869,33 @@ data class BetaSpace(
 }
 
 /**
- * Pure-KMP SHA-256 Merkle membership verifier matching `services/haydn-space-node/src/merkle.rs`.
+ * One member in the hash over all of them that hubs compare, see `ownerProof`. Matches `services/haydn-space-node/src/model.rs`
+ * byte for byte. With the length before each field, no two members look the same.
  */
-object SpaceMerkleVerifier {
-    /**
-     * Audit H-06: length-prefixed canonical encoding matching `services/haydn-space-node/src/model.rs`
-     * byte-for-byte (`haydn.space.member.v2|`), preventing delimiter collisions.
-     */
-    fun memberLeafHash(member: SpaceMemberInfo): ByteArray {
-        val sortedRoles = member.roleIds.sorted().joinToString(",")
-        val bannedBit = if (member.banned) "1" else "0"
-        val prefix = "haydn.space.member.v2|".encodeToByteArray()
-        val fields = listOf(
-            member.accountIdHex.encodeToByteArray(),
-            member.displayName.encodeToByteArray(),
-            sortedRoles.encodeToByteArray(),
-            bannedBit.encodeToByteArray(),
-        )
-        val totalLen = prefix.size + fields.sumOf { 4 + it.size }
-        val buf = ByteArray(totalLen)
-        prefix.copyInto(buf, 0)
-        var off = prefix.size
-        for (f in fields) {
-            val len = f.size
-            buf[off++] = ((len ushr 24) and 0xFF).toByte()
-            buf[off++] = ((len ushr 16) and 0xFF).toByte()
-            buf[off++] = ((len ushr 8) and 0xFF).toByte()
-            buf[off++] = (len and 0xFF).toByte()
-            f.copyInto(buf, off)
-            off += len
-        }
-        return PlatformCrypto.sha256(buf)
+internal fun memberLeafHash(member: SpaceMemberInfo): ByteArray {
+    val sortedRoles = member.roleIds.sorted().joinToString(",")
+    val bannedBit = if (member.banned) "1" else "0"
+    val prefix = "haydn.space.member.v2|".encodeToByteArray()
+    val fields = listOf(
+        member.accountIdHex.encodeToByteArray(),
+        member.displayName.encodeToByteArray(),
+        sortedRoles.encodeToByteArray(),
+        bannedBit.encodeToByteArray(),
+    )
+    val totalLen = prefix.size + fields.sumOf { 4 + it.size }
+    val buf = ByteArray(totalLen)
+    prefix.copyInto(buf, 0)
+    var off = prefix.size
+    for (f in fields) {
+        val len = f.size
+        buf[off++] = ((len ushr 24) and 0xFF).toByte()
+        buf[off++] = ((len ushr 16) and 0xFF).toByte()
+        buf[off++] = ((len ushr 8) and 0xFF).toByte()
+        buf[off++] = (len and 0xFF).toByte()
+        f.copyInto(buf, off)
+        off += len
     }
-
-    fun hashNode(depth: Int, index: Long, left: ByteArray, right: ByteArray): ByteArray {
-        val prefix = "haydn.space.merkle.node.v1|".encodeToByteArray()
-        val buf = ByteArray(prefix.size + 4 + 8 + 32 + 32)
-        prefix.copyInto(buf, 0)
-        var off = prefix.size
-        buf[off++] = ((depth ushr 24) and 0xFF).toByte()
-        buf[off++] = ((depth ushr 16) and 0xFF).toByte()
-        buf[off++] = ((depth ushr 8) and 0xFF).toByte()
-        buf[off++] = (depth and 0xFF).toByte()
-        for (shift in 56 downTo 0 step 8) {
-            buf[off++] = ((index ushr shift) and 0xFF).toByte()
-        }
-        left.copyInto(buf, off)
-        right.copyInto(buf, off + 32)
-        return PlatformCrypto.sha256(buf)
-    }
-
-    fun verify(proof: SpaceMerkleProof): Boolean {
-        if (proof.totalLeaves <= 0 || proof.leafIndex < 0 || proof.leafIndex >= proof.totalLeaves) {
-            return false
-        }
-        // The number comes from the hub, and as an Int the width would wrap around to 0 and never reach a large one.
-        var width = 1L
-        var depth = 0
-        while (width < proof.totalLeaves) {
-            width = width shl 1
-            depth++
-        }
-        if (proof.siblingsHex.size != depth) return false
-        var cur = memberLeafHash(proof.member)
-        var idx = proof.leafIndex
-        for (d in 0 until depth) {
-            val sibHex = proof.siblingsHex[d].trim().lowercase()
-            if (sibHex.length != 64 || !sibHex.all { it in '0'..'9' || it in 'a'..'f' }) {
-                return false
-            }
-            val sib = sibHex.hexToBytes()
-            cur = if ((idx and 1) == 0) {
-                hashNode(d, (idx ushr 1).toLong(), cur, sib)
-            } else {
-                hashNode(d, (idx ushr 1).toLong(), sib, cur)
-            }
-            idx = idx ushr 1
-        }
-        return cur.toHexLower() == proof.membershipRootHex.trim().lowercase()
-    }
+    return PlatformCrypto.sha256(buf)
 }
 
 /**
@@ -1017,11 +991,20 @@ object SpaceManifestVerifier {
             if (ch.onlyRoles.isNotEmpty()) {
                 for (field in listOf("only", ch.onlyRoles.size.toString()) + ch.onlyRoles) appendLengthPrefixed(buf, field.encodeToByteArray())
             }
+            if (ch.keepFilesDays != 0) {
+                for (field in listOf("keep", ch.keepFilesDays.toString())) appendLengthPrefixed(buf, field.encodeToByteArray())
+            }
+            if (ch.keepFilesFromMs != 0L) {
+                for (field in listOf("keep-before", ch.keepFilesBefore.toString(), ch.keepFilesFromMs.toString())) appendLengthPrefixed(buf, field.encodeToByteArray())
+            }
         }
         appendLengthPrefixed(buf, manifest.membershipRootHex.encodeToByteArray())
         appendLengthPrefixed(buf, manifest.revocationRootHex.encodeToByteArray())
         appendLengthPrefixed(buf, manifest.memberCount.toString().encodeToByteArray())
         if (manifest.icon.isNotEmpty()) for (field in listOf("icon", manifest.icon)) appendLengthPrefixed(buf, field.encodeToByteArray())
+        if (manifest.newMembersWaitHours != 0) {
+            for (field in listOf("new-members-wait", manifest.newMembersWaitHours.toString())) appendLengthPrefixed(buf, field.encodeToByteArray())
+        }
         return PlatformCrypto.sha256(buf.toByteArray()).toHexLower()
     }
 
@@ -1075,7 +1058,7 @@ object SpaceHubFailoverPolicy {
 
 /**
  * Pure-KMP `haydn://space/{spaceId}?code={inviteCode}&hub={encodedHub}` deep-link builder & parser. The Space's backup hubs
- * follow as `hub2` and `hub3`, so that a link outlives its first hub. Older apps ignore them.
+ * follow as `hub2` and `hub3`, so that a link outlives its first hub.
  */
 data class ParsedSpaceInvite(
     val spaceId: String,
@@ -1191,6 +1174,7 @@ object SpaceInviteLink {
 object SpaceWsFrameCodec {
     const val OPCODE_CONTINUATION: Int = 0x0
     const val OPCODE_TEXT: Int = 0x1
+    const val OPCODE_BINARY: Int = 0x2
     const val OPCODE_CLOSE: Int = 0x8
     const val OPCODE_PING: Int = 0x9
     const val OPCODE_PONG: Int = 0xA
@@ -1243,7 +1227,7 @@ object SpaceWsFrameCodec {
  * Fail-closed rules:
  * - Only active (`!isReadOnlyArchive`), `isLocalCoppiceBacked` group conversations qualify, and none that a channel already uses.
  * - Group owner MUST be the Space founder or an explicit Space admin (`manifest.adminAccounts`).
- * - The group names this channel, or it names none and has the exact [vaultTitle]. A single unambiguous candidate.
+ * - The group names this channel, and no other group does.
  * - Channels with a valid live binding get no offer.
  */
 object SpaceVaultBindingPolicy {
@@ -1254,44 +1238,35 @@ object SpaceVaultBindingPolicy {
         return DisplayNamePolicy.clean(space + channel).orEmpty()
     }
 
-    /** Older apps cut the end off. */
-    private fun oldVaultTitle(spaceName: String, channelName: String) = DisplayNamePolicy.clean("$spaceName · #$channelName")
-
     /** Names a vault in the invitation to its group. The title doesn't after somebody renamed the channel or made it again. */
     fun vaultId(spaceId: String, channelId: String): String = "$spaceId/$channelId"
 
     fun withOffers(
         spaces: List<BetaSpace>,
         conversations: List<BetaConversation>,
-        groupOwnerById: Map<String, String>,
-        /** The [vaultId] by group. Those from older apps have none. */
-        vaultByGroup: Map<String, String> = emptyMap(),
+        /** Who the group's owner is in the vault's Space, as that account signed it. */
+        adminByGroup: Map<String, String>,
+        /** The [vaultId] by group. Most groups have none. */
+        vaultByGroup: Map<String, String>,
     ): List<BetaSpace> {
         val active = conversations.filter { it.isGroup && it.isLocalCoppiceBacked && !it.isReadOnlyArchive }
         val activeIds = active.mapTo(HashSet()) { it.id }
         val used = spaces.flatMapTo(HashSet()) { it.vaultConversationIdByChannel.values }
-        val free = active.filter { it.id !in used && !groupOwnerById[it.id].isNullOrBlank() }
+        val free = active.filter { it.id !in used && !adminByGroup[it.id].isNullOrBlank() }
         return spaces.map { space ->
-            val groups = free.filter { space.isAdmin(groupOwnerById.getValue(it.id).trim().lowercase()) }
+            val groups = free.filter { space.isAdmin(adminByGroup.getValue(it.id).trim().lowercase()) }
             val offers = if (groups.isEmpty()) emptyMap() else space.offersAmong(groups, activeIds, vaultByGroup)
             if (offers == space.offeredVaultByChannel) space else space.copy(offeredVaultByChannel = offers)
         }
     }
 
     private fun BetaSpace.offersAmong(groups: List<BetaConversation>, activeIds: Set<String>, vaultByGroup: Map<String, String>): Map<String, String> {
-        val (named, unnamed) = groups.partition { it.id in vaultByGroup }
-        val byVault = named.groupBy { vaultByGroup[it.id] }
-        val byTitle = unnamed.groupBy { it.title }
+        val byVault = groups.groupBy { vaultByGroup[it.id] }
         val vaults = manifest.channels.filter { it.privacyTier == SpaceChannelPrivacyTier.PRIVATE_VAULT }
-        val oldTitles = if (byTitle.isEmpty()) emptyMap() else vaults.groupingBy { oldVaultTitle(name, it.name) }.eachCount()
         val offers = mutableMapOf<String, String>()
         for (ch in vaults) {
             if (vaultConversationIdByChannel[ch.channelId] in activeIds) continue
-            val matches = byVault[vaultId(id, ch.channelId)] ?: if (byTitle.isEmpty()) continue else {
-                val old = oldVaultTitle(name, ch.name)
-                setOf(vaultTitle(name, ch.name), old.takeIf { oldTitles[it] == 1 }).flatMap { byTitle[it].orEmpty() }
-            }
-            matches.singleOrNull()?.let { offers[ch.channelId] = it.id }
+            byVault[vaultId(id, ch.channelId)]?.singleOrNull()?.let { offers[ch.channelId] = it.id }
         }
         return offers
     }

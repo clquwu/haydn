@@ -43,16 +43,6 @@ class LocalHistoryTest {
     }
 
     @Test
-    fun aGroupMessageOthersStillWaitForStaysInTheState() {
-        val messages = (1..800).map(::message).toMutableList()
-        val partly = messages[1].copy(delivery = BetaDeliveryStatus.SENT_TO_SOME, notSentTo = listOf("bob"))
-        messages[1] = partly.copy(copiesWaiting = true)
-        assertTrue("m2" in splitForHistory(messages).kept.map { it.eventIdHex })
-        messages[1] = partly
-        assertTrue("m2" !in splitForHistory(messages).kept.map { it.eventIdHex }, "nothing is on its way any more")
-    }
-
-    @Test
     fun disappearingMessagesStayUntilTheirTimeAndNoLonger() {
         val all = (1..3_000).map { message(it).copy(expiresAtMs = 10_000L + it) }
         val split = splitForHistory(all)
@@ -134,7 +124,6 @@ class LocalHistoryTest {
             val inPages = bundle.localHistory[chat.id]?.pages.orEmpty().flatMap { files.getValue(it.file) }
             assertEquals(chat.messages, inPages + bundle.kept(chat.id))
         }
-        assertEquals(2L, bundle.localHistory["long 0"]?.sdkUpTo, "nothing older is anywhere else")
 
         // The next messages don't get a page each.
         val before = files.size
@@ -173,7 +162,7 @@ class LocalHistoryTest {
     fun nobodyCanMakeTheStateLargerThanItLooks() {
         val text = message(1).copy(text = "\u0000".repeat(5_000))
         val file = message(1).copy(text = null, senderName = "\"".repeat(64), fileName = "\"".repeat(255), fileMimeType = "\u0001".repeat(128),
-            mediaMirrors = List(4) { "https://${"m".repeat(100)}$it.example" })
+            file = "c".repeat(64).let { ChatFile(it, it, it, Long.MAX_VALUE, List(4) { n -> "https://${"m".repeat(100)}$n.example" }, Int.MAX_VALUE, Int.MAX_VALUE) })
         for ((long, chats, each) in listOf(Triple(text, 5, 400), Triple(file, 30, 700))) {
             val bundle = PersistedBetaBundle(appState = HaydnAppState(conversations = List(chats) { chat ->
                 BetaConversation("$chat", "$chat", "$chat", "$chat", messages = (1..each).map { long.copy(eventIdHex = "m$it", createdAtMs = it.toLong()) })
@@ -189,14 +178,12 @@ class LocalHistoryTest {
         fun kept(second: BetaMessage) = splitForHistory(listOf(all[0], second) + all.drop(2), room = 10).kept.map { it.eventIdHex }
         val stopped = all[1].copy(delivery = BetaDeliveryStatus.QUARANTINED_REVOKED)
         assertEquals(listOf("m2", "m9"), kept(all[1].copy(delivery = BetaDeliveryStatus.QUEUED_OFFLINE)))
-        assertEquals(listOf("m2", "m9"), kept(stopped.copy(notSentTo = listOf("bob"), copiesWaiting = true)))
-        assertEquals(listOf("m9"), kept(stopped.copy(notSentTo = listOf("bob"))), "nothing changes any more in a stopped chat")
+        assertEquals(listOf("m9"), kept(stopped), "nothing changes any more in a stopped chat")
     }
 
     @Test
     fun aStateWithoutItsWitnessIsNotTakenForANewPhone() {
         assertTrue(hasLostItsWitness(listOf("state.lock", "state.g7.0123456789abcdef.enc"), hasKey = true))
-        assertTrue(hasLostItsWitness(listOf("state.g7.enc"), hasKey = true))
         // The first save was cut off, or everything is being erased.
         assertFalse(hasLostItsWitness(listOf("state.lock", "state.g2.0123456789abcdef.enc", "history.a.enc"), hasKey = true))
         assertFalse(hasLostItsWitness(listOf("state.g7.0123456789abcdef.enc"), hasKey = false))
@@ -204,22 +191,16 @@ class LocalHistoryTest {
     }
 
     @Test
-    fun historySavedByAnOlderVersionStillLoads() {
-        assertEquals(LocalHistory(hiddenEventIds = listOf("m1")), Json.decodeFromString("""{"pages":[],"hiddenEventIds":["m1"]}"""))
-    }
-
-    @Test
     fun onlyTheOpenChatsKeepTheirOlderMessagesInMemory() {
         val chats = listOf("open", "vault 1", "vault 2")
         val history = chats.associateWith { LocalHistory(listOf(HistoryPage("$it 1", 1), HistoryPage("$it 2", 2))) }
         val messages = chats.associateWithTo(mutableMapOf()) { listOf(message(1)) }
-        val cursors = chats.associateWithTo(mutableMapOf()) { 5L }
         val loaded = mutableSetOf("open 2", "vault 1 2", "vault 2 2")
-        forgetOtherChats(setOf("open", "vault 2"), history, messages, cursors, loaded)
-        assertEquals(setOf("open", "vault 2") to setOf("open", "vault 2"), messages.keys.toSet() to cursors.keys.toSet())
+        forgetOtherChats(setOf("open", "vault 2"), history, messages, loaded)
+        assertEquals(setOf("open", "vault 2"), messages.keys.toSet())
         assertEquals(setOf("open 2", "vault 2 2"), loaded, "the other vault's page is loaded again when somebody scrolls up there")
-        forgetOtherChats(setOf("new"), history, messages, cursors, loaded)
-        assertTrue(messages.isEmpty() && cursors.isEmpty() && loaded.isEmpty())
+        forgetOtherChats(setOf("new"), history, messages, loaded)
+        assertTrue(messages.isEmpty() && loaded.isEmpty())
     }
 
     @Test
@@ -291,9 +272,8 @@ class LocalHistoryTest {
     fun openingTheSameChatAgainChangesNothing() {
         val chats = listOf("a", "b").map { BetaConversation(it, it, it, it, isLocalCoppiceBacked = it == "a") }
         val open = PersistedBetaBundle(appState = HaydnAppState(conversations = chats)).withOpenChat("a")
-        assertTrue(open.appState.activeConversationId == "a" && open.appState.realCoppiceEncryptionActive)
+        assertEquals("a", open.appState.activeConversationId)
         assertEquals(open, open.withOpenChat("a"), "nothing to write")
-        assertTrue(!open.withOpenChat("b").appState.realCoppiceEncryptionActive)
         // The disk still has the chat before it.
         assertEquals(open, open.withOpenChat("b").stillOpen("a"))
         for (none in listOf(null, "gone")) assertEquals(open, open.stillOpen(none))
@@ -396,27 +376,6 @@ class LocalHistoryTest {
     }
 
     @Test
-    fun aSearchGetsPastRowsThatTheSdkCannotRead() = runBlocking {
-        val unread = mutableSetOf<String>()
-        val broken = 32L until 96L
-        val found = mutableListOf<String>()
-        var incomplete = false
-        suspend fun search(start: Long) = readInSteps(start, 64, { false }, { at, _ ->
-            if (at >= 200) null
-            else sdkStep("dm", at, upTo = 200, unread) {
-                if (at in broken) error("damaged")
-                val rows = (at + 1..minOf(at + SDK_ROWS, 150L)).map { message(it.toInt()) }
-                rows to (rows.lastOrNull()?.createdAtMs ?: at)
-            }.also { incomplete = incomplete || it.incomplete }
-        }) { part -> found += part.map { it.eventIdHex } }
-        assertEquals(32L, search(0), "it is tried once more")
-        assertFalse(incomplete)
-        assertNull(search(32))
-        assertTrue(incomplete)
-        assertEquals(((1..32) + (97..150)).map { "m$it" }, found)
-    }
-
-    @Test
     fun messagesDisappearFromTheScreenWithoutASync() = runBlocking {
         val now = PlatformCrypto.nowEpochMillis()
         val messages = listOf(message(1).copy(expiresAtMs = now + 200), message(2).copy(replyToEventIdHex = "m1", replyPreviewText = "Text 1", replyExpiresAtMs = now + 200),
@@ -435,17 +394,6 @@ class LocalHistoryTest {
         val scrolled = third.withOlder(listOf(second)).withOlder(listOf(first))
         assertEquals(first + second + third, scrolled)
         assertEquals(scrolled, third.withOlder(listOf(second, first)), "a search result loads several at once")
-    }
-
-    @Test
-    fun aChatThatGrewHereNeedsNothingFromTheSdk() {
-        fun save(bundle: PersistedBetaBundle) = bundle.withOlderMessagesInPages { _, _ -> "page" }
-        fun chat(upTo: Int) = HaydnAppState(conversations = listOf(BetaConversation("dm", "dm", "Ada", "ada", messages = (1..upTo).map { message(it).copy(coppiceCursor = it + 2L) })))
-        fun PersistedBetaBundle.from() = localHistory["dm"]?.sdkUpTo
-        var bundle = PersistedBetaBundle(conversationMeta = mapOf("dm" to ConversationCryptoMeta("dm", isOwner = true, ownerContactHex = "", ownerPublicKeyHex = "", peerAccountIdHex = "ada", messageCursor = 802)))
-        for (upTo in listOf(100, 300, 499, 600, 800)) bundle = save(bundle.copy(appState = chat(upTo)))
-        assertEquals(2L, bundle.from())
-        assertEquals(802L, save(PersistedBetaBundle(conversationMeta = bundle.conversationMeta, appState = chat(800))).from(), "an older version may have left some there")
     }
 
     @Test

@@ -31,16 +31,16 @@ class SyncPollingPolicyTest {
         inActiveThread = inActiveThread,
         hasActiveCall = hasActiveCall,
         invitesSheetOpen = invitesSheetOpen,
-        hasPendingWork = SyncPollingPolicy.hasPendingWork(state),
+        hasPendingWork = SyncPollingPolicy.hasPendingWork(state, nowMs = 1_000_000L),
         relayConnected = relayConnected,
         consecutiveOfflinePolls = consecutiveOfflinePolls,
         hasActiveEnrollment = SyncPollingPolicy.hasActiveEnrollment(state),
     )
 
     @Test
-    fun idleInboxIgnoresBlankInviteCodes() {
+    fun anInviteThatWaitsForLongDoesNotCostBattery() {
         assertEquals(3_000L, delayMs())
-        assertEquals(3_000L, delayMs(state = HaydnAppState(activeInviteCode = "  ")))
+        assertEquals(3_000L, delayMs(state = HaydnAppState(activeInviteCode = "token", openInvites = listOf(OpenInvite("token", madeAtMs = 1_000_000L - 900_000L, endsAtMs = 9_000_000L)))))
     }
 
     @Test
@@ -70,7 +70,7 @@ class SyncPollingPolicyTest {
     fun invitesAndContactRequestsPollQuicklyEvenWithTheSheetClosed() {
         val invite = PendingInviteRequest("token", "account", "Jo", status = "pending", updatedAtMs = 0L)
         val handle = PendingHandleRequest(1L, "jo", "account", "Jo", "Hello", createdAtMs = 0L)
-        assertEquals(1_500L, delayMs(state = HaydnAppState(activeInviteCode = "token")))
+        assertEquals(1_500L, delayMs(state = HaydnAppState(openInvites = listOf(OpenInvite("token", madeAtMs = 990_000L, endsAtMs = 9_000_000L)))))
         assertEquals(1_500L, delayMs(state = HaydnAppState(pendingRequests = listOf(invite))))
         assertEquals(1_500L, delayMs(state = HaydnAppState(pendingHandleRequests = listOf(handle))))
     }
@@ -110,7 +110,6 @@ class SyncPollingPolicyTest {
         )
         assertEquals(100L, delayMs(state = HaydnAppState(conversations = listOf(enrolling))))
         assertEquals(3_000L, delayMs(state = HaydnAppState(conversations = listOf(archived))))
-        assertEquals(100L, delayMs(state = HaydnAppState(connectingMembers = true)))
         assertEquals(5_000L, delayMs(state = HaydnAppState(conversations = listOf(enrolling)), relayConnected = false))
     }
 

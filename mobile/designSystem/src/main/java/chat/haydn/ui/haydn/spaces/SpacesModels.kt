@@ -44,6 +44,10 @@ data class SpaceMessage(
     val forMe: Boolean = false,
     val file: FileAttachment? = null,
     val voiceSecs: Int? = null,
+    /** In a vault: who came and went, and other things that nobody wrote. */
+    val isNotice: Boolean = false,
+    /** Such a line that asks to look at who is in the vault. */
+    val opensMembers: Boolean = false,
 ) {
     /** In a line about the message. */
     val summary: String get() = body.ifBlank {
@@ -70,6 +74,8 @@ class ChannelFiles(
     val footer: @Composable () -> Unit = {},
     /** Some of that goes with the next message. */
     val waiting: Boolean = false,
+    /** Shows a photo as large as the screen. */
+    val openPhoto: ((SpaceMessage) -> Unit)? = null,
 )
 
 /** The voice note that plays, if any. */
@@ -217,6 +223,8 @@ class SpacesActions(
     /** Other phones only take a vault's group from an admin. */
     val canActivateVaults: Boolean = false,
     val useOfferedGroup: () -> Unit = {},
+    /** Shows who is in the open vault. */
+    val vaultMembers: () -> Unit = {},
     /** Whether search covers the whole Space. Null when there is only one channel to search. */
     val searchEverywhere: Boolean? = null,
     val setSearchEverywhere: (Boolean) -> Unit = {},
@@ -227,4 +235,6 @@ class SpacesActions(
     val goTo: String? = null,
     val wentTo: () -> Unit = {},
     val files: ChannelFiles? = null,
+    val joinHaydnSpace: () -> Unit = {},
+    val openAllSpaces: () -> Unit = {},
 )

@@ -47,7 +47,7 @@ internal fun AppUpdateRow(updates: AppUpdates) {
         }
         InlineFeedback(state.error, isError = true)
         if (state.canAskSpare) {
-            SheetHint("If your internet works, a spare server of Haydn may have an update and a new list of servers. It sees your IP address, or your proxy’s, but not who you are.")
+            SheetHint("If your internet works, a spare server of Haydn may have an update and a new list of servers. It sees your IP address, or your proxy’s, but isn’t told who you are.")
             FilledTonalButton(onClick = { scope.launch { updates.askSpareServer() } }, enabled = !state.busy, modifier = SheetControl) {
                 Text("Ask the spare server")
             }

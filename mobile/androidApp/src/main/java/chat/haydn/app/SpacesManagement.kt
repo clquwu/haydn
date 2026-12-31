@@ -10,6 +10,8 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import chat.haydn.shared.*
+import chat.haydn.ui.haydn.rememberNow
+import chat.haydn.ui.haydn.rememberZone
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 import java.util.UUID
@@ -23,6 +25,7 @@ internal fun SpaceManagement(
     val manifest = space.manifest
     if (access.admin) {
         ExpandableRow("Name and icon", Icons.Rounded.Edit) { SpaceLook(space, controller, action) }
+        ExpandableRow("Files from new members", Icons.Rounded.Schedule, waitLabel(space.manifest.newMembersWaitHours)) { WaitForFiles(space, controller, action) }
     }
     if (access.channels) {
         ExpandableRow("Order and categories", Icons.Rounded.SwapVert) { SortChannels(space, controller, action) }
@@ -54,26 +57,13 @@ internal fun SpaceManagement(
             SpaceAnchor(space, controller, action, admin = space.isAdmin(me))
         }
     }
-    if (access.admin) {
-        var synced by remember { mutableStateOf<Int?>(null) }
-        FilledTonalButton({
-            synced = null
-            action.run("Syncing backup hubs…", "Could not sync backup hubs.") {
-                synced = controller.replicateSpaceToBackupHubs(space.id).getOrThrow()
-                null
-            }
-        }, SheetControl, enabled = !action.busy) { Text("Sync backup hubs") }
-        synced?.let {
-            SheetHint(if (it == 1) "1 backup hub synced." else "$it backup hubs synced.")
-            if (me != manifest.founderAccountHex) SheetHint("Messages that aren’t signed are only copied by the owner’s phone.")
-        }
-    }
     if (me == manifest.founderAccountHex) {
         SheetHint("Transfer ownership under Members before leaving this Space.")
         DeleteSpace(space, controller, action, close)
     } else {
         var silent by remember { mutableStateOf(false) }
-        ConfirmSpaceAction("Leave Space", "You’ll need an invite to rejoin ${space.name}.", action) {
+        ConfirmSpaceAction("Leave Space", "You’ll need an invite to rejoin ${space.name}." +
+            if (space.manifest.channels.any { it.privacyTier == SpaceChannelPrivacyTier.PRIVATE_VAULT }) " You also leave its private vaults, except those you made." else "", action) {
             action.run("Leaving…", "Could not leave this Space.") {
                 controller.leaveSpace(space.id).onFailure { silent = it is SpaceHubSilentException }.getOrThrow()
                 close()
@@ -165,6 +155,7 @@ private fun ChannelSettings(space: BetaSpace, initial: String?, access: SpaceAcc
         var slow by rememberDraft(channel.slowModeSecs)
         var send by rememberDraft(channel.minSendPerm or SEND)
         var only by rememberDraft(channel.onlyRoles.toSet())
+        var keep by rememberDraft(channel.keepFilesDays)
         val title = name.text.toString().trim()
         val detail = topic.text.toString().trim()
         if (channel.needsUpdate) SheetHint(NEWER_CHANNEL) else {
@@ -189,14 +180,33 @@ private fun ChannelSettings(space: BetaSpace, initial: String?, access: SpaceAcc
                         Modifier.sizeIn(48.dp, 48.dp), enabled = !action.busy)
                 }
             }
+            Text("How long files stay", style = MaterialTheme.typography.titleSmall)
+            val kept = channel.keptDays(rememberNow())
+            SheetHint(keepFilesHint(keep))
+            if (kept != channel.keepFilesDays) {
+                SheetHint("Until ${momentOf(channel.keepFilesFromMs, rememberZone())} it is still “${keepFilesLabel(kept)}”. Nothing is deleted before that.")
+                TextButton({
+                    action.run("Saving…", "Could not update the channel.") {
+                        controller.updateSpaceChannel(space.id, cid, keepFilesDays = kept).getOrThrow()
+                        "Files here stay as long as before."
+                    }
+                }, SheetControl, enabled = !action.busy) { Text("Undo the shorter time") }
+            } else if (isShorterForFiles(kept, keep)) SheetHint("A shorter time starts 24 hours after you save it. Until then you can undo it here.")
+            if (!access.admin) SheetHint("Only admins can make this time shorter.")
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                listOf(1, 7, 30, 365, 0, FILES_FOREVER).forEach { days ->
+                    FilterChip(keep == days, { keep = days }, { Text(keepFilesLabel(days)) }, Modifier.sizeIn(48.dp, 48.dp),
+                        enabled = !action.busy && (access.admin || days == channel.keepFilesDays || !isShorterForFiles(kept, days)))
+                }
+            }
         }
         if (canLimit(channel.channelId, channel.privacyTier) && !channel.needsUpdate) WhoGetsIn(space.manifest, only, access, action) { only = it }
         val changed = only != channel.onlyRoles.toSet() || title != channel.name || detail != channel.topic || slow != channel.slowModeSecs ||
-            send != channel.minSendPerm or SEND
+            send != channel.minSendPerm or SEND || keep != channel.keepFilesDays
         if (!channel.needsUpdate) Button({
             action.run("Saving…", "Could not update the channel.") {
                 controller.updateSpaceChannel(space.id, cid, title, detail, slow, send.takeIf { it != channel.minSendPerm or SEND },
-                    only.toList().takeIf { only != channel.onlyRoles.toSet() }).getOrThrow()
+                    only.toList().takeIf { only != channel.onlyRoles.toSet() }, keep.takeIf { it != channel.keepFilesDays }).getOrThrow()
                 "Channel settings saved."
             }
         }, SheetControl, enabled = changed && !action.busy && title.isShortName &&
@@ -215,6 +225,38 @@ private fun ChannelSettings(space: BetaSpace, initial: String?, access: SpaceAcc
             }
         }
     }
+}
+
+private fun waitLabel(hours: Int) = if (hours == 0) "Off" else lengthOf(hours * 3_600L)
+
+@Composable
+private fun WaitForFiles(space: BetaSpace, controller: HaydnBetaController, action: EditorAction) {
+    val now = space.manifest.newMembersWaitHours
+    SheetHint("How long somebody who joins has to wait before they can send photos and files. They can write at once. Moderators never wait.")
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        listOf(0, 1, 24, 72, 168).forEach { hours ->
+            FilterChip(hours == now, {
+                if (hours != now) action.run("Saving…", "Could not change this Space.") {
+                    controller.updateSpace(space.id, newMembersWaitHours = hours).getOrThrow()
+                    "Saved."
+                }
+            }, { Text(waitLabel(hours)) }, Modifier.sizeIn(48.dp, 48.dp), enabled = !action.busy)
+        }
+    }
+}
+
+internal fun keepFilesLabel(days: Int) = when (days) {
+    0 -> "Automatic"
+    1 -> "1 day"
+    365 -> "1 year"
+    FILES_FOREVER -> "Forever"
+    else -> "$days days"
+}
+
+internal fun keepFilesHint(days: Int) = when (days) {
+    0 -> "Until the Space is full. Then the channel with the most files loses its oldest ones first. Messages and pinned posts always stay."
+    FILES_FOREVER -> "Photos and files here never make room for new ones. One person can use a tenth of the Space’s room this way, admins as much as they want."
+    else -> "Older photos and files are deleted for everyone, also those that are here now. Messages and pinned posts always stay."
 }
 
 internal fun slowModeLabel(seconds: Int) = when {

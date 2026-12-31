@@ -18,7 +18,7 @@ class AddressServerTest {
     /** Which one is chosen while only [up] answer, and who was asked. */
     private fun find(vararg up: String, account: String = "me", own: List<Pair<String, Int>> = ours): Pair<String?, Set<String>> {
         val asked = java.util.Collections.synchronizedSet(mutableSetOf<String>())
-        val found = runBlocking { findAddressServer(own, public, account) { (host, port) -> asked += "$host:$port"; "$host:$port" in up } }
+        val found = runBlocking { findAddressServer(own, public, account, answers = { (host, port) -> asked += "$host:$port"; "$host:$port" in up }) }
         return found to asked
     }
 
@@ -78,5 +78,57 @@ class AddressServerTest {
         assertFalse(listOf(udp).needTcp())
         assertFalse(emptyList<TurnCredentials>().needTcp())
         assertTrue(listOf(udp, server("turn:b.example:3478?transport=udp", "turn:b.example:3478?transport=tcp")).needTcp())
+    }
+
+    /** For a file: a server that keeps the chat could tell by the time which chat it is for. */
+    @Test
+    fun aServerWithoutThisChatIsAskedFirst() {
+        val own = listOf("https://a.example/", "https://b.example")
+        val listed = listOf("https://a.example", "https://b.example", "https://c.example", "https://d.example:8443")
+        for (me in 1..20) {
+            assertEquals(listOf("b.example", "a.example"), placesForAddress(own, emptyList(), listOf("https://A.example"), "$me").map { it.first })
+            val all = placesForAddress(own, listed, own, "$me")
+            assertEquals(setOf("c.example" to 3478, "d.example" to 3478), all.take(2).toSet())
+            assertEquals(4, all.size)
+            assertEquals(all, placesForAddress(own.reversed(), listed.reversed(), own, "$me"), "always the same order")
+        }
+        assertEquals(listOf("::1" to 3478), placesForAddress(listOf("http://[::1]:8787", "nonsense", ""), emptyList(), emptyList(), "me"))
+    }
+
+    /** Our two servers count as one, also when only one of them has the chat, or when that one is down. */
+    @Test
+    fun whoeverPassesOnIsAskedBeforeAllServersOfTheOneWhoKeepsTheChat() {
+        val list = ServerList(1, 1, listOf(
+            ListedServer("https://a.example", "Haydn", identity = "0".repeat(64), known = true), ListedServer("https://b.example", "Haydn", identity = "0".repeat(64), known = true), ListedServer("https://ny.example", "Club", identity = "0".repeat(64)),
+        ))
+        val (a, b, ny) = list.servers.map { it.address }
+        for (me in 1..20) for (down in listOf(null, a)) for (ofChat in listOf(listOf(a), listOf(a, b))) {
+            val isDown = { server: String -> server == down }
+            val asked = placesForAddress(listOf(a, b).filterNot(isDown), list.servers.map { it.address }.filterNot(isDown), ofChat, "$me", ServerChoice(list), isDown).map { it.first }
+            assertEquals("ny.example", asked.first(), "$ofChat without $down")
+            assertEquals(list.servers.map { it.address }.filterNot(isDown).size, asked.size)
+        }
+        // While that one is down, too, one of ours is better than none.
+        assertEquals("b.example", placesForAddress(listOf(b), listOf(b), listOf(a, b), "me", ServerChoice(list)) { it != b }.first().first)
+    }
+
+    @Test
+    fun oneIsAskedAtATimeAndNotForEachFile() = runBlocking {
+        var now = 0L
+        var up = setOf("a.example")
+        val asked = mutableListOf<String>()
+        val address = AddressForFiles({ now }) { (host, _) -> asked += host; host in up }
+        val places = listOf("a.example" to 3478, "b.example" to 3478, "c.example" to 3478, "d.example" to 3478)
+        repeat(5) { assertEquals("a.example:3478", address.find(places, public, "me", network = 1)) }
+        assertEquals(listOf("a.example"), asked)
+        // Another network, a chat on other servers, or after ten minutes.
+        address.find(places, public, "me", network = 2)
+        address.find(places.reversed(), public, "me", network = 2)
+        assertEquals(listOf("a.example", "a.example", "d.example", "c.example", "b.example"), asked.take(5))
+        asked.clear()
+        up = emptySet()
+        now += 10 * 60_000
+        repeat(5) { assertNull(address.find(places, listOf("one.example:3478"), "me", network = 2)) }
+        assertEquals(listOf("a.example", "b.example", "c.example", "one.example"), asked, "the public one last, and nobody again")
     }
 }

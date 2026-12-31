@@ -17,7 +17,7 @@ class KnownServers(context: Context, private val controller: AndroidHaydnBetaCon
     /** Asked too, so that new servers can still be learned of when all of the user's own are gone. */
     private val spareServers: List<String> = emptyList(),
 ) {
-    private val saved = context.applicationContext.getSharedPreferences("haydn_server_list", Context.MODE_PRIVATE)
+    private val saved = context.applicationContext.getSharedPreferences(FILE, Context.MODE_PRIVATE)
     private val _list = MutableStateFlow<ServerList?>(null)
     /** Two checks can get different lists, and the older one must not come last. The first check waits for what is here already. */
     private val checking = Mutex(locked = true)
@@ -65,9 +65,15 @@ class KnownServers(context: Context, private val controller: AndroidHaydnBetaCon
 
     private fun verified(text: String): ServerList? = runCatching { verifiedServerList(text, keys) }.getOrNull()
 
-    private companion object {
-        const val LIST = "list"
-        const val CHECKED = "checked_at_ms"
+    internal companion object {
+        private const val FILE = "haydn_server_list"
+        private const val LIST = "list"
+        private const val CHECKED = "checked_at_ms"
+
+        /** The newest list on this phone, for a process that doesn't open the account. */
+        fun newest(context: Context, builtIn: String, keys: List<String>): ServerList? =
+            listOf(context.getSharedPreferences(FILE, Context.MODE_PRIVATE).getString(LIST, "").orEmpty(), builtIn)
+                .mapNotNull { runCatching { verifiedServerList(it, keys) }.getOrNull() }.maxByOrNull { it.version }
     }
 }
 

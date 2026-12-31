@@ -48,7 +48,7 @@ import chat.haydn.ui.variants.codex.wordNumber
  */
 @Composable
 fun HaydnRecoveryScreen(
-    fixture: HaydnFixture = FixtureState.sample(privacyClaims = true),
+    fixture: HaydnFixture = FixtureState.sample(),
     modifier: Modifier = Modifier,
     darkTheme: Boolean = isSystemInDarkTheme(),
     colorSchemeOverride: ColorScheme? = null,
@@ -151,15 +151,13 @@ fun HaydnRecoveryScreen(
                             ) {
                                 Icon(Icons.Rounded.FileUpload, null, tint = colors.primary)
                                 Text(
-                                    if (fixture.privacyClaims) "Or save an encrypted backup file" else "Or save a backup file",
+                                    "Or save an encrypted backup file",
                                     Modifier.weight(1f).semantics { heading() },
                                     style = type.titleMedium,
                                 )
                             }
                             Text(
-                                if (fixture.privacyClaims) {
-                                    "Save a password-protected .haydn-backup file encrypted on this phone. Your password never leaves this device."
-                                } else "Save your account as a .haydn-backup file.",
+                                "Save a password-protected .haydn-backup file encrypted on this phone. Your password never leaves this device.",
                                 style = type.bodyMedium,
                                 color = colors.onSurfaceVariant,
                             )
@@ -167,7 +165,7 @@ fun HaydnRecoveryScreen(
                                 onClick = onExportEncryptedBackup,
                                 modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
                             ) {
-                                Text(if (fixture.privacyClaims) "Export encrypted backup" else "Export backup")
+                                Text("Export encrypted backup")
                             }
                         }
                     }

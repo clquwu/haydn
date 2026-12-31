@@ -1,29 +1,40 @@
 package chat.haydn.shared
 
 import android.os.SystemClock
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.InputStream
+import java.net.ConnectException
 import java.net.HttpURLConnection
-import java.net.InetSocketAddress
-import java.net.Proxy
 import java.net.SocketTimeoutException
 import java.net.URL
+import java.net.UnknownHostException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+
+private fun Pair<String, Long>?.asHeader() = listOfNotNull(this?.let { (slot, before) -> "X-Haydn-Backup-If" to "$slot=$before" })
 
 /** A request stopped because somebody was waiting for it. */
 internal class GaveWayException : IOException("Something more important came up")
@@ -67,6 +78,17 @@ private class Deadline(conn: HttpURLConnection, ms: Long) {
 /** Enough for 1 MB at 5 KB a second. */
 private const val LONGEST_REQUEST_MS = 4 * 60_000L
 private const val LONGEST_FILE_MS = 30 * 60_000L
+private const val DAY_MS = 24 * 3_600_000L
+/** A phone that changes from Wi-Fi to the mobile network is back much sooner. */
+private const val BACK_ONLINE_MS = 10_000L
+/** Larger ones say more about the connection than about the distance. */
+private const val SMALL_BYTES = 8 * 1024
+
+/** The server in between answered with [code] itself, or got no answer from the other one. */
+private class NotPassedOnException(val code: Int) : IOException("The request was not passed on (HTTP $code)")
+
+/** Only [server] answers, and it would see the IP address and the account together. So this waits for another one. */
+class NoPairException(val server: String, cause: Throwable? = null) : IOException("No other server may pass this on right now", cause)
 
 /**
  * Multi-operator Android HTTP client for `services/haydn-relay` with:
@@ -74,14 +96,15 @@ private const val LONGEST_FILE_MS = 30 * 60_000L
  * - Origin-bound Falcon `RequestProof` signing derived strictly from TLS-authenticated URLs (Audit R3-H01 / R4-M04).
  * - Strict multi-operator AccountStatement agreement & lagging-operator repair (Audit R4-H02).
  * - Strict origin pinning on ALL stateful flows (invites, handles, enrollment mailboxes, owner RPC, delivery — Audit R4-H12 / H-13).
- * - Multi-operator discovery fan-in for `previewInvite`, `lookupExactHandle`, `listInviteRequests`, `listHandleRequests` (Audit Neon L-02).
+ * - Multi-operator discovery fan-in for `previewInvite`, `lookupExactHandle`, `listInviteRequestsChecked`, `listHandleRequestsChecked` (Audit Neon L-02).
  * - Zero cookies, zero redirects, bounded reads, redacted errors.
  */
 class HttpRelayClient(
-    override val operatorUrls: List<String>,
+    val operatorUrls: List<String>,
     val failoverPool: OperatorFailoverPool = OperatorFailoverPool(operatorUrls),
-    val socks5ProxyAddress: String = "",
-    val ohttpGatewayUrl: String = "",
+    /** These two count only without a [liveWay]. */
+    socks5ProxyAddress: String = "",
+    ohttpGatewayUrl: String = "",
     val autoTwoHopOhttp: Boolean = true,
     /** Servers that may pass requests on to each other. Can be more than the ones this client talks to. */
     private val routingUrls: List<String> = operatorUrls,
@@ -93,11 +116,32 @@ class HttpRelayClient(
     private val givesWay: (() -> Boolean)? = null,
     /** How long a request may take in all, except for a file. */
     private val longestMs: Long = LONGEST_REQUEST_MS,
-    /** Kept while the app runs, also when the servers change. */
-    private val ticketServers: TicketServers = TicketServers(),
-    /** Other servers that can pass a request on to this one when none of the user's own answers. */
-    private val spareForwarders: (String) -> List<String> = { emptyList() },
-) : HaydnRelayApi {
+    private val delays: DelayWatch? = null,
+    /** What the servers last said about their room. */
+    private val roomOf: (String) -> Room = { Room.FREE },
+    /** Kept while the app runs, or it would learn nothing. */
+    private val uploads: UploadChoice = UploadChoice(),
+    /** Kept while the app runs, because all clients share these connections. */
+    private val lines: QuestionLines? = null,
+    /**
+     * How long servers take, for files and calls. When a call can't go straight, WebRTC mostly stays with the first server of each phone, even if
+     * another way is faster. With the closest one first on both phones, that is the shortest way for both together, and neither has to
+     * tell the other how far away it is.
+     */
+    private val usualDelays: () -> ServerDelays = { ServerDelays() },
+    /** Kept while the app runs, like [uploads]. */
+    private val downloads: DownloadChoice = DownloadChoice(),
+    /** The same. */
+    private val passing: PassingOn = PassingOn(),
+    /** The network settings as they are now. Each request looks again, because clients are kept for long tasks. */
+    liveWay: (() -> Way)? = null,
+    /** Hears of each request in builds for tests, see `RequestKinds`. */
+    private val seen: ((method: String, url: String, body: ByteArray?) -> Unit)? = null,
+    /** See [AccountWorks]. */
+    private val compute: suspend (accountIdHex: String, bits: Int) -> String? = AccountWork::compute,
+) {
+
+    private val way: () -> Way = liveWay ?: Way(socks5ProxyAddress.trim(), ohttpGatewayUrl.trim()).let { fixed -> { fixed } }
 
     private val json = Json { ignoreUnknownKeys = true }
     /** Servers that miss an account's record, for example since they were restored from a backup, as `server|account`. */
@@ -129,19 +173,8 @@ class HttpRelayClient(
 
     private val cachedTurn = ConcurrentHashMap<String, TurnCredentials>()
 
-    private fun resolveProxy(): Proxy? {
-        val trimmed = socks5ProxyAddress.trim()
-        if (trimmed.isEmpty()) return null
-        val (host, port) = RelayAttestationVerifier.parseSocks5Address(trimmed)
-            ?: throw IOException("Invalid SOCKS5 proxy address: $trimmed")
-        return Proxy(Proxy.Type.SOCKS, InetSocketAddress.createUnresolved(host, port))
-    }
-
-    private fun openDirectConnection(url: String): HttpURLConnection {
-        val proxy = resolveProxy()
-        val u = URL(url)
-        return NetworkWatch.watch((if (proxy != null) u.openConnection(proxy) else u.openConnection()) as HttpURLConnection)
-    }
+    /** Refuses if the settings aren't [way] any more: who passes the request on was decided with them. */
+    private fun openDirectConnection(url: String, way: Way) = WayOut.request(URL(url), way.proxy) { this.way() == way }
 
     /** Up to 1 MiB of a file of an app release. Null when this server doesn't have it. */
     suspend fun fetchReleasePiece(server: String, name: String, from: Long): ByteArray? = withContext(Dispatchers.IO) {
@@ -152,13 +185,6 @@ class HttpRelayClient(
             else -> throw IOException("HTTP $code")
         }
     }
-
-    suspend fun fetchAttestation(operatorUrl: String): RelayAttestationReport =
-        withContext(Dispatchers.IO) {
-            val base = operatorUrl.trim().trimEnd('/')
-            val body = getBytes("$base/v1/attestation", maxResp = MAX_JSON_BYTES)
-            json.decodeFromString<RelayAttestationReport>(body.toString(Charsets.UTF_8))
-        }
 
     suspend fun getPairingRequest(sessionIdHex: String, strictOperatorUrl: String): ByteArray? =
         withContext(Dispatchers.IO) {
@@ -191,7 +217,8 @@ class HttpRelayClient(
 
     /** When something last happened on each of [channels]. */
     suspend fun checkWake(channels: List<String>, relayUrl: String): WakeReport =
-        withContext(Dispatchers.IO) { checkWake(WakeQuestion(channels), relayUrl, null) }
+        if (hasLineTo(relayUrl)) askOnLine(WakeQuestion(channels), relayUrl)
+        else withContext(Dispatchers.IO) { checkWake(WakeQuestion(channels), relayUrl, null) }
 
     /** The same, once something is newer than [since], or after [seconds]. Without [since] the answer comes at once. */
     internal suspend fun awaitWake(channels: List<String>, relayUrl: String, since: Long?, seconds: Int): WakeReport =
@@ -201,6 +228,75 @@ class HttpRelayClient(
         val url = "${relayUrl.trimEnd('/')}/v1/wake/check"
         val reply = postBytes(url, json.encodeToString(question).toByteArray(), "application/json", held = held)
         return json.decodeFromString<WakeReport>(reply.toString(Charsets.UTF_8))
+    }
+
+    /** Whether questions to [relayUrl] can share a connection, one for each chat. Without a server in between that hides nothing. */
+    internal fun hasLineTo(relayUrl: String): Boolean {
+        // A connection of its own would go around the proxy.
+        val way = way()
+        if (lines == null || way.proxy.isNotBlank()) return false
+        return runCatching { forwardersFor(OhttpRoutingPolicy.normalizeOrigin(relayUrl), way) }.getOrDefault(emptyList()).isNotEmpty()
+    }
+
+    /** [question] on the shared connection. The answer comes once there is news, however long that takes. Null [WakeQuestion.since] means now. */
+    internal suspend fun askOnLine(question: WakeQuestion, relayUrl: String): WakeReport =
+        json.decodeFromString(askOnLine(relayUrl, "/v1/wake/check", json.encodeToString(question)))
+
+    internal suspend fun askOnLine(question: ChangeQuestion, relayUrl: String, isDecoy: Boolean = false): ChangeReply =
+        json.decodeFromString(askOnLine(relayUrl, "/v1/changes", json.encodeToString(question), isDecoy))
+
+    private suspend fun askOnLine(relayUrl: String, path: String, question: String, isDecoy: Boolean = false): String = withContext(Dispatchers.IO) {
+        val target = OhttpRoutingPolicy.normalizeOrigin(relayUrl)
+        seen?.invoke("ASK", "$target$path", question.toByteArray())
+        val lines = requireNotNull(lines)
+        requireNoOutage(target)
+        val way = way()
+        val forwarders = forwardersFor(target, way)
+        var error: IOException? = null
+        var refusedBy: String? = null
+        for (forwarder in inOrder(target, forwarders, way, { oursHaveTo(target, way, refusedBy) }) { error !is ServerKeyChangedException }) {
+            if (lines.hasRefused(forwarder, System.currentTimeMillis())) continue
+            try {
+                requireNoOutage(forwarder)
+                // The second time with new keys, if the server has replaced its own.
+                repeat(2) {
+                    val keys = keyring.get(target) ?: lines.keysOf(target) { keysOf(target, forwarder, forwarders, way) }
+                    val request = withContext(Dispatchers.IO) {
+                        SealedRequest(keys, "POST", path, mapOf("content-type" to "application/json"), question.toByteArray())
+                    }
+                    val sentAtMs = System.currentTimeMillis()
+                    val answer = lines.of(forwarder, target).ask(target, request.bytes, isDecoy, { it.proxy == way.proxy && this@HttpRelayClient.way() == way }) {
+                        askAboutNothing({ PlatformCrypto.randomBytes(32).toHexLower() }) { askOnLine(it, target, isDecoy = true) }
+                    }
+                    outages.answered(forwarder, System.currentTimeMillis())
+                    refusedBy = forwarder.takeIf { answer.code != 404 }
+                    when (answer.code) {
+                        200 -> {
+                            val opened = request.open(answer.sealed)
+                            passing.worked(forwarder)
+                            outages.answered(target, System.currentTimeMillis())
+                            outages.passedOn(target)
+                            if (opened.status == 503) throw SubsystemUnavailableException(opened.status)
+                            if (opened.status != 200) throw IOException("Question to ${safeHostLabel(target)} -> HTTP ${opened.status}")
+                            return@withContext opened.body.toString(Charsets.UTF_8)
+                        }
+                        404 -> throw NoLineException(target)
+                        421 -> keyring.forget(target, keys)
+                        else -> {
+                            if (answer.code == 502 || answer.code == 504) outages.failed(target, sentAtMs, System.currentTimeMillis())
+                            throw IOException("The question was not passed on (HTTP ${answer.code})")
+                        }
+                    }
+                }
+                throw IOException("The server's keys keep changing.")
+            } catch (e: NoLineException) {
+                if (e.server == target) throw e
+                lines.noteRefused(e.server, System.currentTimeMillis())
+            } catch (e: IOException) {
+                if (error !is ServerKeyChangedException) error = e
+            }
+        }
+        throw error ?: NoLineException(forwarders.firstOrNull() ?: target)
     }
 
     /** Marks for all [names] at once. See [ChangeReply]. */
@@ -217,15 +313,12 @@ class HttpRelayClient(
         return json.decodeFromString<ChangeReply>(reply.toString(Charsets.UTF_8))
     }
 
-    /** The name for one's own account in [askWhatChanged]. Null from a server that is too old to know. */
-    suspend fun changeName(relayUrl: String, proofForOp: OperatorProofSigner): ChangeName? = withContext(Dispatchers.IO) {
+    /** The name for one's own account in [askWhatChanged]. */
+    suspend fun changeName(relayUrl: String, proofForOp: OperatorProofSigner): ChangeName = withContext(Dispatchers.IO) {
         val base = relayUrl.trimEnd('/')
         val (code, body) = getRaw("$base/v1/changes/name", 1024, extraHeaders = proofHeaderFor(base, proofForOp))
-        when (code) {
-            200 -> json.decodeFromString<ChangeName>(body.toString(Charsets.UTF_8))
-            404 -> null
-            else -> throw IOException("HTTP $code")
-        }
+        if (code != 200) throw IOException("HTTP $code")
+        json.decodeFromString<ChangeName>(body.toString(Charsets.UTF_8))
     }
 
     /** Leaves one sealed message for a linked browser. [to] is `browser` or `phone`. */
@@ -272,21 +365,7 @@ class HttpRelayClient(
                 "/v1/gifs/search?q=$enc&limit=$safeLimit"
             }
             val from = pos?.let { "&pos=" + java.net.URLEncoder.encode(it, "UTF-8") }.orEmpty()
-            var lastError: Throwable? = null
-            for (op in failoverPool.orderedFor(OperatorCapability.EDGE, System.currentTimeMillis())) {
-                ensureActive()
-                val base = op.trim().trimEnd('/')
-                try {
-                    val (code, body) = getRaw("$base$path$from", MAX_JSON_BYTES)
-                    if (code in 200..299) {
-                        return@withContext json.decodeFromString<GifSearchResponse>(body.toString(Charsets.UTF_8))
-                    }
-                    lastError = IOException("GIF search failed (HTTP $code)")
-                } catch (t: Throwable) {
-                    lastError = t
-                }
-            }
-            throw lastError ?: IOException("No relay available for GIF search")
+            fromAGifServer("$path$from", MAX_JSON_BYTES) { json.decodeFromString<GifSearchResponse>(it.toString(Charsets.UTF_8)) }
         }
 
     /**
@@ -297,23 +376,24 @@ class HttpRelayClient(
         withContext(Dispatchers.IO) {
             val relPath = normalizeRelayGifPath(pathOrUrl)
                 ?: throw SecurityException("Refusing non-relay GIF URL")
-            var lastError: Throwable? = null
-            for (op in failoverPool.orderedFor(OperatorCapability.EDGE, System.currentTimeMillis())) {
-                ensureActive()
-                val base = op.trim().trimEnd('/')
-                try {
-                    val (code, body) = getRaw("$base$relPath", MAX_GIF_BYTES)
-                    if (code in 200..299) {
-                        if (body.isEmpty()) throw IOException("Empty GIF response")
-                        return@withContext body
-                    }
-                    lastError = IOException("GIF download failed (HTTP $code)")
-                } catch (t: Throwable) {
-                    lastError = t
-                }
-            }
-            throw lastError ?: IOException("No relay available for GIF download")
+            fromAGifServer(relPath, MAX_GIF_BYTES) { it.also { gif -> if (gif.isEmpty()) throw IOException("Empty GIF response") } }
         }
+
+    /** Asks one server after the other. [failoverPool] doesn't hear how it went, because GIFs come from far away. */
+    private suspend fun <T> fromAGifServer(path: String, maxResp: Int, read: (ByteArray) -> T): T {
+        var lastError: Throwable? = null
+        for (op in failoverPool.orderedFor(OperatorCapability.EDGE, System.currentTimeMillis())) {
+            currentCoroutineContext().ensureActive()
+            try {
+                val (code, body) = getRaw(op.trim().trimEnd('/') + path, maxResp)
+                if (code in 200..299) return read(body)
+                lastError = IOException("GIFs failed (HTTP $code)")
+            } catch (t: Throwable) {
+                lastError = t
+            }
+        }
+        throw lastError ?: IOException("No relay available for GIFs")
+    }
 
     internal fun normalizeRelayGifPath(raw: String): String? {
         val trimmed = raw.trim()
@@ -334,7 +414,14 @@ class HttpRelayClient(
     }
 
     companion object {
+        /** A file that nobody waits for any more ends by itself, because Android can't stop such a request. */
+        private val filesComing = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+        internal fun joinerBody(accountIdHex: String): ByteArray = """{"account":"$accountIdHex"}""".toByteArray()
+
         private const val MAX_JSON_BYTES = 1 * 1024 * 1024
+        /** Half a megabyte, or one long message more. */
+        private const val MAX_BOX_PAGE = 1024 * 1024
         private const val MAX_RPC_BYTES = 8 * 1024 * 1024
         private const val MAX_OWNER_RPC_BYTES = 2 * 1024 * 1024
         internal const val MAX_BLOB_BYTES = 8 * 1024 * 1024
@@ -389,16 +476,10 @@ class HttpRelayClient(
         else failoverPool.orderedFor(OperatorCapability.QUIL_ANCHOR, now)
     }
 
-    private fun isKnownServer(url: String) = url in failoverPool.operators || url in otherChatServers
+    /** Those that have to agree about an account. */
+    internal fun serversForRecords(): List<String> = recordServers(maySkip = operatorUrls.size >= 2)
 
-    private fun orderedWithPreferred(
-        capability: OperatorCapability,
-        preferredOperatorUrl: String?,
-    ): List<String> {
-        val ordered = failoverPool.orderedFor(capability, System.currentTimeMillis())
-        val pref = preferredOperatorUrl?.trim()?.trimEnd('/')?.takeIf { it.isNotEmpty() } ?: return ordered
-        return if (pref in ordered) listOf(pref) + ordered.filterNot { it == pref } else ordered
-    }
+    private fun isKnownServer(url: String) = url in failoverPool.operators || url in otherChatServers
 
     /**
      * Audit R4-H13: when a stateful operation has a recorded issuing operator (`strictOperatorUrl`),
@@ -423,7 +504,7 @@ class HttpRelayClient(
                 throw t
             }
         }
-        return failoverCapabilityBlocking(capability, null, block)
+        return failoverCapabilityBlocking(capability, block)
     }
 
     /**
@@ -488,7 +569,6 @@ class HttpRelayClient(
         val (code, _) = sendRaw("POST", "$server$target", ByteArray(0), null, extraHeaders = proofHeaderFor(server, proofForOp))
         when (code) {
             in 200..299 -> Unit
-            404, 405 -> throw UnknownRequestException()
             else -> throw IOException("POST ${safeHostLabel(server)} -> HTTP $code")
         }
     }
@@ -527,7 +607,7 @@ class HttpRelayClient(
         }
     }
 
-    override suspend fun health(operatorUrl: String, expectedDeploymentHex: String?): RelayHealth =
+    suspend fun health(operatorUrl: String, expectedDeploymentHex: String? = null): RelayHealth =
         withContext(Dispatchers.IO) {
             val base = operatorUrl.trim().trimEnd('/')
             val body = getBytes("$base/v1/health", maxResp = MAX_JSON_BYTES)
@@ -543,15 +623,12 @@ class HttpRelayClient(
             parsed
         }
 
-    override suspend fun exchangeDelivery(requestBytes: ByteArray): ByteArray =
-        withContext(Dispatchers.IO) { exchangeDeliveryBlocking(requestBytes) }
-
-    override suspend fun registerDeliveryGroup(
+    suspend fun registerDeliveryGroup(
         serviceConfigBytes: ByteArray,
         ownerBindingB64: String,
         ownerGroupSigForOrigin: (originAuthority: String) -> String,
         proofForOp: OperatorProofSigner,
-        strictOperatorUrl: String?,
+        strictOperatorUrl: String? = null,
     ) = withContext(Dispatchers.IO) {
         val targets = if (!strictOperatorUrl.isNullOrBlank()) {
             val clean = strictOperatorUrl.trim().trimEnd('/')
@@ -579,10 +656,11 @@ class HttpRelayClient(
         if (!anyOk) throw (lastErr ?: IOException("No relay operators configured"))
     }
 
-    override suspend fun deleteUnfinalizedDeliveryGroup(
+    /** Audit Codex R11-M03: explicit owner cleanup for abandoned never-finalized delivery group. */
+    suspend fun deleteUnfinalizedDeliveryGroup(
         groupIdHex: String,
         proofForOp: OperatorProofSigner,
-        strictOperatorUrl: String?,
+        strictOperatorUrl: String? = null,
     ): Boolean = withContext(Dispatchers.IO) {
         requireHex64(groupIdHex, "groupIdHex")
         executePinnedOrFailoverBlocking(OperatorCapability.EDGE, strictOperatorUrl) { base ->
@@ -602,15 +680,35 @@ class HttpRelayClient(
         }
     }
 
+    /** Lets [accountIdHex] be the other side of a chat. The server takes that from whoever made it, until somebody joined. */
+    suspend fun letIn(groupIdHex: String, accountIdHex: String, proofForOp: OperatorProofSigner, strictOperatorUrl: String?): Unit = withContext(Dispatchers.IO) {
+        requireHex64(groupIdHex, "groupIdHex")
+        requireHex64(accountIdHex, "accountIdHex")
+        executePinnedOrFailoverBlocking(OperatorCapability.EDGE, strictOperatorUrl) { base ->
+            val (code, _) = sendRaw(
+                method = "PUT",
+                url = "$base/v1/delivery/groups/$groupIdHex/joiner",
+                body = joinerBody(accountIdHex),
+                contentType = "application/json",
+                extraHeaders = proofHeaderFor(base, proofForOp),
+            )
+            if (code == 503) throw SubsystemUnavailableException(code)
+            if (code !in 200..299) throw IOException("Letting somebody into a chat failed (HTTP $code)")
+        }
+    }
+
     /**
      * Audit R4-H02: when `requireAllOperators = true` (revocation / restore / multi-op confirmation),
      * EVERY configured anchor operator MUST accept (`200`/`201`) the exact statement!
      */
-    override suspend fun publishAccountStatement(
+    suspend fun publishAccountStatement(
         accountIdHex: String,
         statementJson: String,
-        requireAllOperators: Boolean,
-        allowOutage: Boolean,
+        requireAllOperators: Boolean = false,
+        /** With [requireAllOperators]: a server that can't be reached doesn't count while at least half of them accept it. */
+        allowOutage: Boolean = false,
+        /** It is only for one chat. Those have places of their own on a server. */
+        forChat: Boolean = false,
     ) = withContext(Dispatchers.IO) {
         requireHex64(accountIdHex, "accountIdHex")
         val operators = failoverPool.orderedFor(OperatorCapability.QUIL_ANCHOR, System.currentTimeMillis())
@@ -623,13 +721,14 @@ class HttpRelayClient(
         for (base in operators) {
             try {
                 val url = "$base/v1/accounts/$accountIdHex/statements"
-                var (code, reply) = sendRaw("POST", if (work == null) url else "$url?work=$work", bytes, "application/json", 12_000)
+                fun query() = listOfNotNull("chat=1".takeIf { forChat }, work?.let { "work=$it" }).joinToString("&").let { if (it.isEmpty()) "" else "?$it" }
+                var (code, reply) = sendRaw("POST", url + query(), bytes, "application/json", 12_000)
                 var rounds = 0
                 while (code == 428 && rounds++ < AccountWork.MOST_ROUNDS) {
                     // New here. The same result counts on every server, unless one asks for more.
                     val bits = workAsked(reply) ?: throw IOException("This server didn’t say how much to compute")
-                    work = AccountWork.compute(accountIdHex, bits) ?: throw IOException("This server asks for too much computing")
-                    val next = sendRaw("POST", "$url?work=$work", bytes, "application/json", 12_000)
+                    work = compute(accountIdHex, bits) ?: throw IOException("This server asks for too much computing")
+                    val next = sendRaw("POST", url + query(), bytes, "application/json", 12_000)
                     code = next.first
                     reply = next.second
                 }
@@ -658,11 +757,12 @@ class HttpRelayClient(
      * - When `requireAllOperators == true`: requires EVERY operator to respond cleanly AND either
      *   agree on the exact highest `(revision, digest)` or catch up when single-step lagging!
      */
-    override suspend fun fetchLatestAccountStatementChecked(
+    suspend fun fetchLatestAccountStatementChecked(
         accountIdHex: String,
         verifier: StatementSignatureVerifier,
-        requireAllOperators: Boolean,
-        allowOutage: Boolean,
+        requireAllOperators: Boolean = false,
+        /** With [requireAllOperators]: a server that can't be reached doesn't count while at least half of them answer. */
+        allowOutage: Boolean = false,
     ): StatementFetchResult = withContext(Dispatchers.IO) {
         requireHex64(accountIdHex, "accountIdHex")
         val operators = recordServers(requireAllOperators && allowOutage)
@@ -809,14 +909,15 @@ class HttpRelayClient(
      *   (never assuming an empty suffix implies prior agreement!), repairs any lagging operator consecutively
      *   from its verified head, and confirms exact final `(rev, digest)` readback on EVERY operator!
      */
-    override suspend fun fetchAccountStatementsFromChecked(
+    suspend fun fetchAccountStatementsFromChecked(
         accountIdHex: String,
         fromRevision: Long,
         verifier: StatementSignatureVerifier,
-        requireAllOperators: Boolean,
-        expectedMinRevision: Long,
-        expectedDigestAtMinRev: String?,
-        allowOutage: Boolean,
+        requireAllOperators: Boolean = false,
+        expectedMinRevision: Long = 0L,
+        expectedDigestAtMinRev: String? = null,
+        /** With [requireAllOperators]: a server that can't be reached doesn't count while at least half of them answer. */
+        allowOutage: Boolean = false,
     ): Result<List<String>> = withContext(Dispatchers.IO) {
         runCatching {
             requireHex64(accountIdHex, "accountIdHex")
@@ -1137,7 +1238,7 @@ class HttpRelayClient(
 
     // --- Single-Use NTRU-Sealed Private Invitations (Strict Origin Pinning — Audit M-10 / R4-H13 / Neon L-02) ---
 
-    override suspend fun createInvite(bodyBytes: ByteArray, proofForOp: OperatorProofSigner, strictOperatorUrl: String?): String =
+    suspend fun createInvite(bodyBytes: ByteArray, proofForOp: OperatorProofSigner, strictOperatorUrl: String? = null): String =
         withContext(Dispatchers.IO) {
             executePinnedOrFailoverBlocking(OperatorCapability.EDGE, strictOperatorUrl) { base ->
                 postBytes("$base/v1/invites", bodyBytes, "application/json", extraHeaders = proofHeaderFor(base, proofForOp))
@@ -1145,10 +1246,9 @@ class HttpRelayClient(
             }
         }
 
-    override suspend fun previewInvite(
+    suspend fun previewInvite(
         token: String,
-        preferredOperatorUrl: String?,
-        strictOperatorUrl: String?,
+        strictOperatorUrl: String? = null,
     ): InvitePreview? =
         withContext(Dispatchers.IO) {
             requireHex32(token, "invite token")
@@ -1161,7 +1261,7 @@ class HttpRelayClient(
                 }
                 listOf(clean)
             } else {
-                orderedWithPreferred(OperatorCapability.EDGE, preferredOperatorUrl)
+                failoverPool.orderedFor(OperatorCapability.EDGE, System.currentTimeMillis())
             }
             require(candidates.isNotEmpty()) { "No relay operators configured" }
             var lastErr: Throwable? = null
@@ -1198,11 +1298,11 @@ class HttpRelayClient(
             if (sawNotFound) null else throw (lastErr ?: IOException("Invite preview failed across all operators"))
         }
 
-    override suspend fun reserveInvite(
+    suspend fun reserveInvite(
         token: String,
         bodyBytes: ByteArray,
         proofForOp: OperatorProofSigner,
-        strictOperatorUrl: String?,
+        strictOperatorUrl: String? = null,
     ): Pair<Boolean, String> = withContext(Dispatchers.IO) {
         requireHex32(token, "invite token")
         executePinnedOrFailoverBlocking(OperatorCapability.EDGE, strictOperatorUrl) { base ->
@@ -1222,15 +1322,11 @@ class HttpRelayClient(
         }
     }
 
-    override suspend fun listInviteRequests(
+    suspend fun listInviteRequestsChecked(
         creatorAccount: String,
         proofForOp: OperatorProofSigner,
-    ): List<PendingInviteRequest> = listInviteRequestsChecked(creatorAccount, proofForOp).items
-
-    override suspend fun listInviteRequestsChecked(
-        creatorAccount: String,
-        proofForOp: OperatorProofSigner,
-        chatServerUrls: Set<String>,
+        /** Servers outside the user's own list that also hold invites of this account. */
+        chatServerUrls: Set<String> = emptySet(),
     ): InboxFetchResult<PendingInviteRequest> = withContext(Dispatchers.IO) {
         requireHex64(creatorAccount, "creatorAccount")
         // Audit Neon L-02 / R4-H13 / Codex R11-M05: aggregate invite inbox across ALL healthy operators
@@ -1273,11 +1369,11 @@ class HttpRelayClient(
         )
     }
 
-    override suspend fun decideInvite(
+    suspend fun decideInvite(
         token: String,
         bodyBytes: ByteArray,
         proofForOp: OperatorProofSigner,
-        strictOperatorUrl: String?,
+        strictOperatorUrl: String? = null,
     ) = withContext(Dispatchers.IO) {
         requireHex32(token, "invite token")
         executePinnedOrFailoverBlocking(OperatorCapability.EDGE, strictOperatorUrl) { base ->
@@ -1291,10 +1387,10 @@ class HttpRelayClient(
         Unit
     }
 
-    override suspend fun fetchInviteDecision(
+    suspend fun fetchInviteDecision(
         token: String,
         proofForOp: OperatorProofSigner,
-        strictOperatorUrl: String?,
+        strictOperatorUrl: String? = null,
     ): InviteDecisionResponse? = withContext(Dispatchers.IO) {
         requireHex32(token, "invite token")
         executePinnedOrFailoverBlocking(OperatorCapability.EDGE, strictOperatorUrl) { base ->
@@ -1314,7 +1410,8 @@ class HttpRelayClient(
 
     // --- Optional Exact-Match Public Handles ---
 
-    override suspend fun registerExactHandle(
+    /** Audit Codex R11-H04: returns exact operator origins that confirmed handle registration. */
+    suspend fun registerExactHandle(
         handle: String,
         bodyBytes: ByteArray,
         proofForOp: OperatorProofSigner,
@@ -1334,9 +1431,15 @@ class HttpRelayClient(
                     extraHeaders = proofHeaderFor(base, proofForOp),
                 )
                 if (code == 503) throw SubsystemUnavailableException(code)
+                if (code == 409) {
+                    failoverPool.recordSuccess(base, OperatorCapability.QUIL_ANCHOR)
+                    throw UsernameTakenException(mayHaveIt = operators.takeWhile { it != base })
+                }
                 if (code !in 200..299) throw IOException("Register handle failed (HTTP $code)")
                 failoverPool.recordSuccess(base, OperatorCapability.QUIL_ANCHOR)
                 succeededOrigins.add(base)
+            } catch (taken: UsernameTakenException) {
+                throw taken
             } catch (t: Throwable) {
                 failoverPool.recordFailure(base, OperatorCapability.QUIL_ANCHOR, System.currentTimeMillis())
                 lastErr = t
@@ -1346,7 +1449,8 @@ class HttpRelayClient(
         succeededOrigins
     }
 
-    override suspend fun lookupExactHandleOnOperator(handle: String, originUrl: String): ExactHandleLookup? =
+    /** Audit Codex R12-H04: origin-specific handle lookup for reconciling ambiguous PUT outcomes. */
+    suspend fun lookupExactHandleOnOperator(handle: String, originUrl: String): ExactHandleLookup? =
         withContext(Dispatchers.IO) {
             val clean = HandlePolicy.normalizeExact(handle) ?: return@withContext null
             val base = requireNotNull(canonicalizeOperatorOriginUrl(originUrl)) { "Invalid origin URL" }
@@ -1360,7 +1464,8 @@ class HttpRelayClient(
             }
         }
 
-    override suspend fun fetchOwnHandleOnOperator(
+    /** Audit Neon R13-H02 / Codex R13-H04: authenticated self-discovery of our own published handle by account ID on a specific operator. */
+    suspend fun fetchOwnHandleOnOperator(
         accountIdHex: String,
         originUrl: String,
         proofForOp: OperatorProofSigner,
@@ -1383,7 +1488,10 @@ class HttpRelayClient(
         }
     }
 
-    override suspend fun lookupExactHandle(handle: String): ExactHandleLookup? =
+    /** See [oneAccount]. */
+    suspend fun lookupExactHandle(
+        handle: String, asked: Set<String> = emptySet(), isSameOperator: (String, String) -> Boolean = { _, _ -> false },
+    ): ExactHandleLookup? =
         withContext(Dispatchers.IO) {
             val clean = HandlePolicy.normalizeExact(handle) ?: return@withContext null
             val operators = failoverPool.orderedFor(OperatorCapability.QUIL_ANCHOR, System.currentTimeMillis())
@@ -1392,6 +1500,7 @@ class HttpRelayClient(
             var lastErr: Throwable? = null
             // Each server gives out names by itself, so all of them are asked.
             val found = mutableListOf<ExactHandleLookup>()
+            val answered = mutableSetOf<String>()
             for (base in operators) {
                 ensureActive()
                 try {
@@ -1402,10 +1511,12 @@ class HttpRelayClient(
                             found += json
                                 .decodeFromString<ExactHandleLookup>(body.toString(Charsets.UTF_8))
                                 .copy(originOperatorUrl = base)
+                            answered += base
                         }
                         404 -> {
                             failoverPool.recordSuccess(base, OperatorCapability.QUIL_ANCHOR)
                             sawNotFound = true
+                            answered += base
                         }
                         503 -> {
                             failoverPool.recordFailure(base, OperatorCapability.QUIL_ANCHOR, System.currentTimeMillis())
@@ -1421,18 +1532,11 @@ class HttpRelayClient(
                     lastErr = t
                 }
             }
-            if (found.isNotEmpty()) oneAccount(clean, found, allAnswered = lastErr == null) else if (sawNotFound && lastErr == null) null else throw (lastErr ?: IOException("Handle lookup failed across all operators"))
+            if (found.isNotEmpty()) oneAccount(clean, found, silent = operators - answered, asked, isSameOperator) else if (sawNotFound && lastErr == null) null else throw (lastErr ?: IOException("Handle lookup failed across all operators"))
         }
 
-    override suspend fun deleteExactHandle(handle: String, proofForOp: OperatorProofSigner) =
-        withContext(Dispatchers.IO) {
-            val operators = failoverPool.orderedFor(OperatorCapability.QUIL_ANCHOR, System.currentTimeMillis())
-            require(operators.isNotEmpty()) { "No anchor operators configured" }
-            val (_, failed) = deleteExactHandleOnOperators(handle, operators, proofForOp)
-            if (failed.isNotEmpty()) throw IOException("Could not delete handle on ${failed.size}/${operators.size} operators")
-        }
-
-    override suspend fun deleteExactHandleOnOperators(
+    /** Audit Codex R11-H04: delete handle on explicit target origins (even if removed from active relays), returning (confirmed, failed). */
+    suspend fun deleteExactHandleOnOperators(
         handle: String,
         targetOrigins: List<String>,
         proofForOp: OperatorProofSigner,
@@ -1468,11 +1572,11 @@ class HttpRelayClient(
         confirmed to failed
     }
 
-    override suspend fun submitHandleRequest(
+    suspend fun submitHandleRequest(
         handle: String,
         bodyBytes: ByteArray,
         proofForOp: OperatorProofSigner,
-        strictOperatorUrl: String?,
+        strictOperatorUrl: String? = null,
     ): HandleSubmitResult = withContext(Dispatchers.IO) {
         val clean = requireNotNull(HandlePolicy.normalizeExact(handle)) { "Invalid handle" }
         executePinnedOrFailoverBlocking(OperatorCapability.QUIL_ANCHOR, strictOperatorUrl) { base ->
@@ -1498,12 +1602,7 @@ class HttpRelayClient(
         }
     }
 
-    override suspend fun listHandleRequests(
-        accountIdHex: String,
-        proofForOp: OperatorProofSigner,
-    ): List<PendingHandleRequest> = listHandleRequestsChecked(accountIdHex, proofForOp).items
-
-    override suspend fun listHandleRequestsChecked(
+    suspend fun listHandleRequestsChecked(
         accountIdHex: String,
         proofForOp: OperatorProofSigner,
     ): InboxFetchResult<PendingHandleRequest> = withContext(Dispatchers.IO) {
@@ -1548,11 +1647,11 @@ class HttpRelayClient(
         )
     }
 
-    override suspend fun decideHandleRequest(
+    suspend fun decideHandleRequest(
         reqId: Long,
         bodyBytes: ByteArray,
         proofForOp: OperatorProofSigner,
-        strictOperatorUrl: String?,
+        strictOperatorUrl: String? = null,
     ) = withContext(Dispatchers.IO) {
         executePinnedOrFailoverBlocking(OperatorCapability.QUIL_ANCHOR, strictOperatorUrl) { base ->
             val (code, _) = sendRaw(
@@ -1567,21 +1666,21 @@ class HttpRelayClient(
         }
     }
 
-    /** A server that is older than this keeps its block, and there is nothing to wait for. */
+    /** Requests that were declined from this account may come again. */
     suspend fun unblockSender(accountIdHex: String, proofForOp: OperatorProofSigner, server: String) = withContext(Dispatchers.IO) {
         requireHex64(accountIdHex, "accountIdHex")
         executePinnedOrFailoverBlocking(OperatorCapability.QUIL_ANCHOR, server) { base ->
             val (code, _) = sendRaw("DELETE", "$base/v1/handles/blocks/$accountIdHex", null, null, extraHeaders = proofHeaderFor(base, proofForOp))
             if (code == 503) throw SubsystemUnavailableException(code)
-            if (code !in 200..299 && code != 404 && code != 405) throw IOException("Unblocking failed (HTTP $code)")
+            if (code !in 200..299) throw IOException("Unblocking failed (HTTP $code)")
         }
     }
 
-    override suspend fun fetchHandleDecision(
+    suspend fun fetchHandleDecision(
         handle: String,
         proofForOp: OperatorProofSigner,
-        requestId: String?,
-        strictOperatorUrl: String?,
+        requestId: String? = null,
+        strictOperatorUrl: String? = null,
     ): HandleDecisionResponse? = withContext(Dispatchers.IO) {
         val clean = HandlePolicy.normalizeExact(handle) ?: return@withContext null
         val cleanReqId = requestId?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
@@ -1607,15 +1706,16 @@ class HttpRelayClient(
     /** Where the servers for calls were that this phone was last told about. */
     fun knownCallServers(): List<Pair<String, Int>> = cachedTurn.values.flatMap { it.urls }.mapNotNull(::turnUdpAddress).distinct()
 
-    override suspend fun fetchAllTurnCredentials(accountIdHex: String, proofForOp: OperatorProofSigner): List<TurnCredentials> =
+    /** From the closest operators, and from those that know this account [alsoAt] other servers. */
+    suspend fun fetchAllTurnCredentials(accountIdHex: String, proofForOp: OperatorProofSigner, alsoAt: List<String> = emptyList()): List<TurnCredentials> =
         withContext(Dispatchers.IO) {
             val now = System.currentTimeMillis()
             val sinceStart = SystemClock.elapsedRealtime()
             val signing = Any()
-            val results = firstAnswers(callServers(accountIdHex, failoverPool, now), SERVERS_PER_CALL) { base ->
+            val results = firstAnswers(callServers(accountIdHex, failoverPool, now, keyring.choice, usualDelays(), alsoAt.filterNot { outages.isDown(OhttpRoutingPolicy.normalizeOrigin(it)) }), SERVERS_PER_CALL) { base ->
                 // The relay issues only a few credentials per account in each lifetime, so reuse one
                 // across calls while at least half of its lifetime is left.
-                val held = cachedTurn[base]?.takeIf { sinceStart < it.goodUntilMs - it.ttlSeconds * 1000 / 2 }
+                val held = cachedTurn["$accountIdHex|$base"]?.takeIf { sinceStart < it.goodUntilMs - it.ttlSeconds * 1000 / 2 }
                 if (held != null) return@firstAnswers held
                 runCatching {
                     // Signing uses the account, which only one thread at a time may.
@@ -1627,7 +1727,7 @@ class HttpRelayClient(
                                 .let { it.copy(goodUntilMs = sinceStart + it.ttlSeconds * 1000) }
                             if (creds.urls.isNotEmpty()) {
                                 failoverPool.recordSuccess(base, OperatorCapability.TURN)
-                                cachedTurn[base] = creds
+                                cachedTurn["$accountIdHex|$base"] = creds
                                 return@firstAnswers creds
                             }
                         }
@@ -1639,15 +1739,17 @@ class HttpRelayClient(
                 null
             }
             // Asking over UDP which way works would already go around the proxy.
-            if (socks5ProxyAddress.isNotBlank()) CallTunnels.through(socks5ProxyAddress, results) else withoutNeedlessTcp(results)
+            val proxy = way().proxy
+            if (proxy.isNotBlank()) CallTunnels.through(proxy, results) else withoutNeedlessTcp(results)
         }
 
     // --- Enrollment Mailboxes & Owner RPC Bridge (Strict Origin Pinning — Audit M-05, M-10, R4-H13) ---
 
-    override suspend fun registerMailboxCaps(
+    /** Mailboxes for the setup of a chat, one each way: whoever has the key may use them, and the server doesn't learn which chat they belong to. */
+    suspend fun registerMailboxCaps(
         bodyBytes: ByteArray,
         proofForOp: OperatorProofSigner,
-        strictOperatorUrl: String?,
+        strictOperatorUrl: String? = null,
     ) = withContext(Dispatchers.IO) {
         executePinnedOrFailoverBlocking(OperatorCapability.EDGE, strictOperatorUrl) { base ->
             postBytes(
@@ -1660,22 +1762,16 @@ class HttpRelayClient(
         Unit
     }
 
-    override suspend fun postMailbox(
+    suspend fun postMailbox(
         channelId: String,
         bodyBytes: ByteArray,
-        proofForOp: OperatorProofSigner,
-        strictOperatorUrl: String?,
-        mailboxCapTokenHex: String?,
+        strictOperatorUrl: String? = null,
+        mailboxCapTokenHex: String,
     ): Long = withContext(Dispatchers.IO) {
         require(CHANNEL_SAFE.matches(channelId)) { "Invalid channelId" }
-        val capTok = mailboxCapTokenHex?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
-        if (capTok != null) requireHex64(capTok, "mailboxCapTokenHex")
+        requireHex64(mailboxCapTokenHex, "mailboxCapTokenHex")
         executePinnedOrFailoverBlocking(OperatorCapability.EDGE, strictOperatorUrl) { base ->
-            val headers = if (capTok != null) {
-                mapOf("X-Haydn-Mailbox-Cap" to capTok)
-            } else {
-                proofHeaderFor(base, proofForOp)
-            }
+            val headers = mapOf("X-Haydn-Mailbox-Cap" to mailboxCapTokenHex)
             val resp = postBytes(
                 "$base/v1/mailbox/$channelId",
                 bodyBytes,
@@ -1686,22 +1782,16 @@ class HttpRelayClient(
         }
     }
 
-    override suspend fun pollMailbox(
+    suspend fun pollMailbox(
         channelId: String,
         afterSeq: Long,
-        proofForOp: OperatorProofSigner,
-        strictOperatorUrl: String?,
-        mailboxCapTokenHex: String?,
+        strictOperatorUrl: String? = null,
+        mailboxCapTokenHex: String,
     ): List<MailboxMessage> = withContext(Dispatchers.IO) {
         require(CHANNEL_SAFE.matches(channelId)) { "Invalid channelId" }
-        val capTok = mailboxCapTokenHex?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
-        if (capTok != null) requireHex64(capTok, "mailboxCapTokenHex")
+        requireHex64(mailboxCapTokenHex, "mailboxCapTokenHex")
         executePinnedOrFailoverBlocking(OperatorCapability.EDGE, strictOperatorUrl) { base ->
-            val headers = if (capTok != null) {
-                mapOf("X-Haydn-Mailbox-Cap" to capTok)
-            } else {
-                proofHeaderFor(base, proofForOp)
-            }
+            val headers = mapOf("X-Haydn-Mailbox-Cap" to mailboxCapTokenHex)
             val (code, body) = getRaw(
                 "$base/v1/mailbox/$channelId?after=$afterSeq",
                 MAX_OWNER_RPC_BYTES,
@@ -1713,10 +1803,10 @@ class HttpRelayClient(
         }
     }
 
-    override suspend fun createOwnerRpcSession(
+    suspend fun createOwnerRpcSession(
         groupIdHex: String,
         proofForOp: OperatorProofSigner,
-        strictOperatorUrl: String?,
+        strictOperatorUrl: String? = null,
     ): Pair<String, String> = withContext(Dispatchers.IO) {
         requireHex64(groupIdHex, "groupIdHex")
         executePinnedOrFailoverBlocking(OperatorCapability.EDGE, strictOperatorUrl) { base ->
@@ -1732,19 +1822,10 @@ class HttpRelayClient(
         }
     }
 
-    override suspend fun forwardOwnerRpc(
-        groupIdHex: String,
-        sealedFrame: ByteArray,
-        sessionToken: String,
-        strictOperatorUrl: String?,
-    ): ByteArray = withContext(Dispatchers.IO) {
-        forwardOwnerRpcBlocking(groupIdHex, sealedFrame, sessionToken, strictOperatorUrl)
-    }
-
-    override suspend fun pollPendingOwnerRpcs(
+    suspend fun pollPendingOwnerRpcs(
         groupIdHex: String,
         proofForOp: OperatorProofSigner,
-        strictOperatorUrl: String?,
+        strictOperatorUrl: String? = null,
     ): List<PendingOwnerRpcItem> = withContext(Dispatchers.IO) {
         requireHex64(groupIdHex, "groupIdHex")
         executePinnedOrFailoverBlocking(OperatorCapability.EDGE, strictOperatorUrl) { base ->
@@ -1759,12 +1840,12 @@ class HttpRelayClient(
         }
     }
 
-    override suspend fun replyOwnerRpc(
+    suspend fun replyOwnerRpc(
         groupIdHex: String,
         reqId: Long,
         sealedReply: ByteArray,
         proofForOp: OperatorProofSigner,
-        strictOperatorUrl: String?,
+        strictOperatorUrl: String? = null,
     ) = withContext(Dispatchers.IO) {
         requireHex64(groupIdHex, "groupIdHex")
         executePinnedOrFailoverBlocking(OperatorCapability.EDGE, strictOperatorUrl) { base ->
@@ -1780,67 +1861,285 @@ class HttpRelayClient(
 
     // --- 7-Day Encrypted Media Blobs ---
 
-    override suspend fun putEncryptedBlob(
+    suspend fun putEncryptedBlob(
         objectIdHex: String,
         ciphertext: ByteArray,
         proofForOp: OperatorProofSigner,
-        mirrorAllHealthy: Boolean,
-        recipients: Map<String, Set<String>>,
+        mirrorAllHealthy: Boolean = false,
+        /** The servers each account in the chat uses for it. Fails only when none of them could fetch the file. */
+        recipients: Map<String, Set<String>> = emptyMap(),
+        /** For the account of a chat, which has hardly any room by itself. */
+        payments: FilePayments? = null,
+        partOf: WholeFile? = null,
     ): StoredFile = withContext(Dispatchers.IO) {
         requireHex64(objectIdHex, "objectIdHex")
-        val now = System.currentTimeMillis()
+        val before = partOf?.servers.orEmpty()
+        val lostBy = partOf?.lostBy.orEmpty().mapTo(HashSet()) { OhttpRoutingPolicy.normalizeOrigin(it) }
+        // Small ones go to every server of the chat.
+        val onOne = !mirrorAllHealthy
+        val now = System.currentTimeMillis().let { UploadChoice.Now(it, NetworkWatch.returns.value, ::wayTo, roomOf, keyring.choice::isKnown) }
+        fun works(server: String) = failoverPool.isHealthy(server, OperatorCapability.SIA, now.atMs) && !outages.isDown(OhttpRoutingPolicy.normalizeOrigin(server))
         // The others may not use any of our own servers, but each of them uses the server of the chat with them.
         val placement = MediaPlacement(
             recipients = recipients.mapValues { (_, servers) -> servers.map { it.trim().trimEnd('/') }.filter(::isKnownServer).toSet() },
-            own = failoverPool.orderedFor(OperatorCapability.SIA, now),
-            minCopies = if (mirrorAllHealthy) 2 else 1,
+            own = failoverPool.operators,
+            copies = if (onOne) UploadChoice.COPIES else 2,
+            onAll = !onOne,
+            order = { servers ->
+                // Only the first part of a file is a reason to try another server.
+                uploads.order(servers, if (before.isEmpty()) partOf?.bytes ?: ciphertext.size else 0, now)
+                    .sortedBy { !works(it) }.sortedBy { it !in before }.sortedBy { !uploads.isThere(it, objectIdHex, now.atMs) }
+                    .sortedBy { OhttpRoutingPolicy.normalizeOrigin(it) in lostBy }
+            },
+            mayTake = { works(it) && uploads.mayTake(it, now) },
         )
         var lastError: Throwable? = null
+        var noRoom: NoRoom? = null
+        val refused = mutableListOf<String>()
         while (true) {
             ensureActive()
             val base = placement.next() ?: break
+            if (uploads.isThere(base, objectIdHex, now.atMs) && OhttpRoutingPolicy.normalizeOrigin(base) !in lostBy) {
+                placement.accepted += base
+                continue
+            }
             try {
-                val (code, _) = sendRaw(
-                    method = "PUT",
-                    url = "$base/v1/blobs/$objectIdHex",
-                    body = ciphertext,
-                    contentType = "application/octet-stream",
-                    extraHeaders = proofHeaderFor(base, proofForOp),
-                )
+                val answer = uploads.during(ciphertext.size) { upload ->
+                    val send: suspend (String?) -> UploadAnswer = { vouchers ->
+                        val headers = proofHeaderFor(base, proofForOp) + listOfNotNull(
+                            vouchers?.let { "x-haydn-vouchers" to it },
+                            // Once this person has it, it may go before others when the server runs out of room.
+                            ("x-haydn-readers" to "1").takeIf { recipients.size == 1 },
+                        )
+                        val startedAt = System.nanoTime()
+                        try {
+                            val (code, reply) = sendRaw("PUT", "$base/v1/blobs/$objectIdHex", ciphertext, "application/octet-stream", extraHeaders = headers)
+                            if (code in 200..299) upload.arrived(base, objectIdHex, ciphertext.size, (System.nanoTime() - startedAt) / 1_000_000, now.later())
+                            UploadAnswer(code, if (code == 507) NoRoomAnswer.from(reply.toString(Charsets.UTF_8)).why else null)
+                        } catch (e: IOException) {
+                            if (!onOne || !mayHaveArrived(e) || !hasFile(base, objectIdHex)) throw e
+                            upload.arrived(base, objectIdHex, ciphertext.size, 0, now.later())
+                            UploadAnswer(200)
+                        }
+                    }
+                    if (payments == null) send(null) else payments.sendPaid(base, ciphertext.size, send)
+                }
+                val code = answer.code
                 if (code == 503) throw SubsystemUnavailableException(code)
-                if (code !in 200..299) throw IOException("Blob PUT failed (HTTP $code)")
+                if (code == 507) {
+                    // The server works, there is only no room for this one.
+                    // Of several, a reason that has to do with this account says more than that they are full.
+                    noRoom = listOfNotNull(noRoom, answer.why).firstOrNull { it.message != HaydnErrorCopy.NO_ROOM_ON_SERVERS } ?: answer.why
+                    lastError = NotDoneException((noRoom ?: NoRoom.SERVER_FULL).message)
+                    refused += base
+                    continue
+                }
+                if (code !in 200..299) throw if (code in 400..499 && code != 408 && code != 429) NotTakenException(code) else IOException("Blob PUT failed (HTTP $code)")
                 failoverPool.recordSuccess(base, OperatorCapability.SIA)
                 placement.accepted += base
             } catch (t: Throwable) {
-                failoverPool.recordFailure(base, OperatorCapability.SIA, now)
+                if (t is CancellationException) throw t
+                failoverPool.recordFailure(base, OperatorCapability.SIA, System.currentTimeMillis())
+                refused += base
                 lastError = t
             }
         }
+        if (onOne && placement.accepted.isNotEmpty()) refused.forEach { uploads.refused(it, now.later()) }
         placement.result() ?: throw lastError ?: IOException("No Sia media operators configured")
     }
 
-    override suspend fun getEncryptedBlob(
-        objectIdHex: String,
-        mirrorOperators: List<String>,
-    ): ByteArray? = when (val res = getEncryptedBlobChecked(objectIdHex, mirrorOperators)) {
-        is MediaDownloadResult.Ok -> res.bytes
-        MediaDownloadResult.NotFoundOrExpired -> null
-        is MediaDownloadResult.Corrupted -> throw IOException(res.reason)
-        is MediaDownloadResult.Unavailable -> throw IOException(res.reason)
+    private fun UploadChoice.Now.later() = UploadChoice.Now(System.currentTimeMillis(), network, way, roomOf, isKnown)
+
+    /** The whole way of a file to [server]: whoever usually passes it on, and the server itself. */
+    private fun wayTo(server: String): String = ServerDelays.wayOf(betweenHereAnd(server), server)
+
+    /** Empty if nobody passes requests on. */
+    private fun betweenHereAnd(server: String): String {
+        val target = OhttpRoutingPolicy.normalizeOrigin(server)
+        return runCatching { way().let { inOrder(target, forwardersFor(target, it), it, { true }) { false } }.firstOrNull() }.getOrNull().orEmpty()
+    }
+
+    /** Whether only the answer to an upload could have got lost. */
+    private fun mayHaveArrived(e: IOException): Boolean = when (e) {
+        is ConnectException, is UnknownHostException, is NoPairException, is ServerKeyChangedException -> false
+        is NotPassedOnException -> e.code == 502 || e.code == 504
+        else -> true
+    }
+
+    /** Asks [server] without loading the file. False as well when it can't be asked. */
+    private suspend fun hasFile(server: String, objectIdHex: String): Boolean {
+        // Mostly it was the phone that lost its connection.
+        withTimeoutOrNull(BACK_ONLINE_MS) { NetworkWatch.online.first { it } }
+        repeat(2) { again ->
+            if (again > 0) delay(1_000)
+            try {
+                val url = "$server/v1/blobs/$objectIdHex"
+                val way = way()
+                val between = forwardersFor(url, way)
+                val (code, _) =
+                    if (between.isNotEmpty()) sendSealed(way, between, "HEAD", url, null, null, 10_000, MAX_JSON_BYTES, emptyMap())
+                    else sendRawDirect(way, "HEAD", url)
+                return code == 200
+            } catch (e: IOException) {
+                if (!mayHaveArrived(e) || e is NotPassedOnException) return false
+            }
+        }
+        return false
     }
 
     /**
-     * Audit R7-M20 / R8-M17: verify ciphertext SHA-256 INSIDE the mirror iteration so a corrupted mirror
+     * This phone has these files. A server only needs to know it for files that were for one person, and ignores the rest.
+     * Older ones don't know the question, and nothing depends on the answer.
+     */
+    internal suspend fun noteReceived(objectIds: List<String>, servers: List<String>) = withContext(Dispatchers.IO) {
+        for (server in servers.mapNotNull { canonicalizeOperatorOriginUrl(it, allowLanHttp = true) }.filter(::isKnownServer).distinct()) {
+            for (some in objectIds.chunked(64)) {
+                runCatching { sendRaw("POST", "$server/v1/received-files", json.encodeToString(some).toByteArray(), "application/json") }
+                    .onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }
+            }
+        }
+    }
+
+    /** Only sealed, so it needs another server. [number] is what the phone computed for it. The answer's status. */
+    internal suspend fun sendCrashReport(server: String, report: ByteArray, number: String): Int = withContext(Dispatchers.IO) {
+        sendRaw("POST", "$server/v1/crash-reports", report, "application/json", extraHeaders = mapOf("x-haydn-work" to number)).first
+    }
+
+    /** Null from a server without vouchers. */
+    private fun VoucherKind.offerIn(text: String): VoucherOffer =
+        if (this == VoucherKind.FILES) json.decodeFromString<VoucherOffer>(text) else json.decodeFromString<PassingOffer>(text).asOffer()
+
+    internal suspend fun voucherOffer(server: String, kind: VoucherKind = VoucherKind.FILES): VoucherOffer? = withContext(Dispatchers.IO) {
+        val (code, body) = getRaw(server + kind.path, 1024)
+        when (code) {
+            200 -> kind.offerIn(body.toString(Charsets.UTF_8))
+            404, 405 -> null
+            else -> throw IOException("HTTP $code")
+        }
+    }
+
+    /**
+     * The key of [server], as another server got it once for everybody, so [server] can't make one for this phone alone. If that
+     * one doesn't do this yet, [server] itself is asked by way of it. A null [SeenOffer.offer] means that there are no vouchers.
+     */
+    internal suspend fun lookAtVouchers(server: String, kind: VoucherKind): SeenOffer = withContext(Dispatchers.IO) {
+        val way = way()
+        val target = OhttpRoutingPolicy.normalizeOrigin(server)
+        val between = forwardersFor(server + kind.path, way)
+        var error: IOException? = null
+        var answered = false
+        for (forwarder in inOrder(target, between, way, { oursHaveTo(target, way) }) { !answered }) {
+            val (code, body) = try {
+                sendRawDirect(way, "GET", forwarder + kind.path.replaceFirst("/v1/", "/v1/forward/"), maxResp = 1024, extraHeaders = mapOf(FORWARD_TO to target))
+            } catch (e: OldWayException) {
+                throw e
+            } catch (e: IOException) {
+                error = e
+                continue
+            }
+            when (code) {
+                200 -> return@withContext SeenOffer(kind.offerIn(body.toString(Charsets.UTF_8)), forEverybody = true)
+                204 -> return@withContext SeenOffer(null, forEverybody = true)
+                409 -> throw OtherVoucherKeyException(server)
+                // It doesn't know this question. The other server can't bring that about.
+                404 -> { answered = true; break }
+                else -> error = IOException("HTTP $code")
+            }
+        }
+        if (!answered && between.isNotEmpty()) throw error ?: noPair(target)
+        SeenOffer(voucherOffer(server, kind), forEverybody = false)
+    }
+
+    internal suspend fun askForVouchers(server: String, kind: VoucherKind, week: Long, shown: List<String>, proof: (ByteArray) -> OperatorProofSigner): VoucherAnswer = withContext(Dispatchers.IO) {
+        val ask = if (kind == VoucherKind.FILES) json.encodeToString(VoucherAsk(week, shown)) else json.encodeToString(PassingAsk(week, shown))
+        val body = ask.toByteArray()
+        val (code, reply) = sendRaw("POST", server + kind.path, body, "application/json", extraHeaders = proofHeaderFor(server, proof(body)))
+        val text = reply.toString(Charsets.UTF_8)
+        when (code) {
+            200 -> VoucherAnswer(code, json.decodeFromString<VouchersGiven>(text))
+            507 -> VoucherAnswer(code, null, NoRoomAnswer.from(text))
+            else -> VoucherAnswer(code, null)
+        }
+    }
+
+    /** One piece of a large file that [server] passes on. The answer's status. */
+    internal suspend fun putPiece(server: String, name: String, sealed: ByteArray, voucher: String): Int = withContext(Dispatchers.IO) {
+        sendRaw("PUT", "$server/v1/passing/$name", sealed, "application/octet-stream", extraHeaders = mapOf("x-haydn-voucher" to voucher)).first
+    }
+
+    /** Null if it isn't there any more. */
+    internal suspend fun takePiece(server: String, name: String): ByteArray? = withContext(Dispatchers.IO) {
+        val (code, piece) = getRaw("$server/v1/passing/$name", LargeFileFormat.MOST_SEALED)
+        when (code) {
+            200 -> piece
+            404 -> null
+            else -> throw IOException("HTTP $code")
+        }
+    }
+
+    /** This phone kept it. */
+    internal suspend fun pieceTaken(server: String, name: String) = withContext(Dispatchers.IO) {
+        val code = sendRaw("POST", "$server/v1/passing/$name/taken", ByteArray(0), null).first
+        if (code !in 200..299) throw IOException("HTTP $code")
+    }
+
+    /** How it is with a piece, once it is [awaited] or can't be any more, or after [seconds]. */
+    internal suspend fun awaitPiece(server: String, name: String, awaited: PieceIs, seconds: Int): PieceAnswer = hold(seconds) { held ->
+        val url = "$server/v1/passing/$name/wait?for=${awaited.name.lowercase()}&seconds=$seconds"
+        val (code, reply) = sendRaw("GET", url, null, null, held.readTimeoutMs, extraHeaders = emptyMap(), held = held)
+        if (code != 200) throw IOException("HTTP $code")
+        json.decodeFromString<PieceAnswer>(reply.toString(Charsets.UTF_8))
+    }
+
+    internal suspend fun makeBox(box: GroupBox, proof: (ByteArray) -> OperatorProofSigner) = withContext(Dispatchers.IO) {
+        val token = PlatformCrypto.sha256(box.token.hexToBytes()).toHexLower()
+        val body = buildJsonObject { put("id", box.id); put("token", token) }.toString().toByteArray()
+        val code = sendRaw("POST", "${box.server}/v1/boxes", body, "application/json", extraHeaders = proofHeaderFor(box.server, proof(body))).first
+        if (code != 201) throw IOException("HTTP $code")
+    }
+
+    /** It was replaced, so it makes no more room for new messages by deleting old ones. */
+    internal suspend fun closeBox(box: GroupBox, proof: OperatorProofSigner) = withContext(Dispatchers.IO) {
+        val code = sendRaw("POST", "${box.server}/v1/boxes/${box.id}/close", ByteArray(0), null, extraHeaders = proofHeaderFor(box.server, proof)).first
+        if (code !in 200..299 && code != 404) throw IOException("HTTP $code")
+    }
+
+    /** The number that the message has there. Null if the box is gone. */
+    internal suspend fun postToBox(box: GroupBox, message: ByteArray, keepSeconds: Int): Long? = withContext(Dispatchers.IO) {
+        val url = "${box.server}/v1/boxes/${box.id}/messages" + if (keepSeconds > 0) "?seconds=$keepSeconds" else ""
+        val (code, reply) = sendRaw("POST", url, message, "application/octet-stream", extraHeaders = mapOf("X-Haydn-Box" to box.token))
+        when (code) {
+            200 -> json.parseToJsonElement(reply.toString(Charsets.UTF_8)).jsonObject.getValue("number").jsonPrimitive.content.toLong()
+            404 -> null
+            507 -> throw BoxIsFull()
+            else -> throw IOException("HTTP $code")
+        }
+    }
+
+    /** What came after message number [after]. Null if the box is gone. */
+    internal suspend fun readBox(box: GroupBox, after: Long): GroupBoxFormat.Page? = withContext(Dispatchers.IO) {
+        val (code, reply) = getRaw("${box.server}/v1/boxes/${box.id}/messages?after=$after", MAX_BOX_PAGE, mapOf("X-Haydn-Box" to box.token))
+        when (code) {
+            200 -> try { GroupBoxFormat.page(reply) } catch (e: IllegalArgumentException) { throw IOException("Not an answer from a box", e) }
+            404 -> null
+            else -> throw IOException("HTTP $code")
+        }
+    }
+
+    /**
+     * Audit R7-M20 / R8-M17: check what arrives INSIDE the mirror iteration so a corrupted mirror
      * falls through to healthy mirrors; distinguish authoritative 404/410 from unconfigured mirrors,
      * corruption, and transient operator unavailability!
      */
-    override suspend fun getEncryptedBlobChecked(
+    fun isOut(server: String): Boolean = outages.isDown(OhttpRoutingPolicy.normalizeOrigin(server))
+
+    suspend fun getEncryptedBlobChecked(
         objectIdHex: String,
-        mirrorOperators: List<String>,
-        expectedSha256Hex: String?,
+        mirrorOperators: List<String> = emptyList(),
+        /** Whether this is what was asked for. If not, the next server is asked. */
+        isRight: (ByteArray) -> Boolean,
     ): MediaDownloadResult = withContext(Dispatchers.IO) {
         requireHex64(objectIdHex, "objectIdHex")
-        val normalizedExpectedSha = expectedSha256Hex?.lowercase()?.also { requireHex64(it, "expectedSha256Hex") }
         val now = System.currentTimeMillis()
         // Audit Neon M-07 / R8-M17: NEVER dial arbitrary peer-supplied mirror URLs — strictly intersect with user's configured operators,
         // and track unconfigured mirrors so unrelated operators returning 404 do not falsely claim expiration!
@@ -1850,48 +2149,31 @@ class HttpRelayClient(
         val unconfiguredMirrors = normalizedMirrors.filterNot { it in configuredSet }
         // One that just failed comes last, or every picture of a chat would wait for it again.
         val (failing, others) = safeMirrors.partition { failoverPool.justFailed(it, OperatorCapability.SIA, now) }
-        val candidates = (others + failoverPool.orderedFor(OperatorCapability.SIA, now).filterNot { it in failing } + failing).distinct()
+        val choice = DownloadChoice.Now(now, NetworkWatch.returns.value, ::wayTo) { server -> usualDelays().through(betweenHereAnd(server), server) }
+        val candidates = (downloads.order(others, choice) + failoverPool.orderedFor(OperatorCapability.SIA, now).filterNot { it in failing } + failing).distinct()
         var lastError: Throwable? = null
+        val notThere = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
         var sawNotFound = false
         var hadUnavailable = false
         var hadCorrupted = false
 
-        for (base in candidates) {
-            ensureActive()
-            try {
-                val (code, body) = getRaw("$base/v1/blobs/$objectIdHex", MAX_BLOB_BYTES)
-                when (code) {
-                    200 -> {
-                        if (normalizedExpectedSha != null) {
-                            val actualSha = PlatformCrypto.sha256(body).toHexLower()
-                            if (actualSha != normalizedExpectedSha) {
-                                failoverPool.recordFailure(base, OperatorCapability.SIA, now)
-                                hadCorrupted = true
-                                continue
-                            }
-                        }
-                        failoverPool.recordSuccess(base, OperatorCapability.SIA)
-                        return@withContext MediaDownloadResult.Ok(body)
-                    }
-                    404, 410 -> sawNotFound = true
-                    503 -> {
-                        failoverPool.recordFailure(base, OperatorCapability.SIA, now)
-                        hadUnavailable = true
-                        lastError = SubsystemUnavailableException(code)
-                    }
-                    else -> {
-                        failoverPool.recordFailure(base, OperatorCapability.SIA, now)
-                        hadUnavailable = true
-                        lastError = IOException("Blob GET failed (HTTP $code)")
-                    }
+        val good = downloads.load(
+            candidates, have = others.toSet(), choice, filesComing,
+            ask = { base -> runCatching { blobFrom(base, objectIdHex, isRight, now) }.getOrElse { FromServer.Failed(it) }.also { if (it == FromServer.NotThere) notThere += base } },
+            isGood = { it is FromServer.Good },
+            failed = { got ->
+                when (got) {
+                    is FromServer.Good -> Unit
+                    FromServer.NotThere -> sawNotFound = true
+                    FromServer.Corrupted -> hadCorrupted = true
+                    is FromServer.Failed -> { hadUnavailable = true; lastError = got.error }
                 }
-            } catch (t: Throwable) {
-                failoverPool.recordFailure(base, OperatorCapability.SIA, now)
-                hadUnavailable = true
-                lastError = t
-            }
-        }
+            },
+        )
+        if (good is FromServer.Good) return@withContext MediaDownloadResult.Ok(good.bytes)
         when {
+            // Whether some other server answers doesn't matter then.
+            safeMirrors.isNotEmpty() && unconfiguredMirrors.isEmpty() && notThere.containsAll(safeMirrors) -> MediaDownloadResult.NotFoundOrExpired
             hadUnavailable -> MediaDownloadResult.Unavailable(
                 lastError?.message ?: "Media storage operator temporarily unavailable. Try again shortly.",
             )
@@ -1906,28 +2188,37 @@ class HttpRelayClient(
         }
     }
 
-    override suspend fun siaTicket(objectIdHex: String, mirrorOperators: List<String>, afterFailure: Boolean): Pair<String, ByteArray>? = withContext(Dispatchers.IO) {
-        requireHex64(objectIdHex, "objectIdHex")
-        val now = System.currentTimeMillis()
-        val known = failoverPool.orderedFor(OperatorCapability.SIA, now)
-        val ofChat = mirrorOperators.mapNotNull { canonicalizeOperatorOriginUrl(it, allowLanHttp = true) }.filter { it in known }
-        for (base in (ofChat + known).distinct()) {
-            ensureActive()
-            if (!ticketServers.gives(base) || !afterFailure && failoverPool.justFailed(base, OperatorCapability.SIA, now)) continue
-            val (code, body) = runCatching { getRaw("$base/v1/blobs/$objectIdHex/sia-ticket", MAX_JSON_BYTES) }.getOrNull() ?: continue
-            when (code) {
-                200 -> return@withContext base to body
-                501 -> ticketServers.givesNone(base)
-            }
-        }
-        null
+    private sealed interface FromServer {
+        class Good(val bytes: ByteArray) : FromServer
+        data object NotThere : FromServer
+        data object Corrupted : FromServer
+        class Failed(val error: Throwable) : FromServer
     }
 
-    override suspend fun putBackupSlot(
+    private fun blobFrom(base: String, objectIdHex: String, isRight: (ByteArray) -> Boolean, now: Long): FromServer {
+        val answer = runCatching { getRaw("$base/v1/blobs/$objectIdHex", MAX_BLOB_BYTES) }.mapCatching { (code, body) ->
+            when (code) {
+                200 -> if (isRight(body)) FromServer.Good(body) else FromServer.Corrupted
+                404, 410 -> FromServer.NotThere
+                503 -> throw SubsystemUnavailableException(code)
+                else -> throw IOException("Blob GET failed (HTTP $code)")
+            }
+        }.getOrElse { FromServer.Failed(it) }
+        when (answer) {
+            is FromServer.Good -> failoverPool.recordSuccess(base, OperatorCapability.SIA)
+            is FromServer.Failed, FromServer.Corrupted -> failoverPool.recordFailure(base, OperatorCapability.SIA, now)
+            FromServer.NotThere -> Unit
+        }
+        return answer
+    }
+
+    suspend fun putBackupSlot(
         slotIdHex: String,
         revision: Long,
         ciphertext: ByteArray,
         proofForOp: OperatorProofSigner,
+        /** Fails like an old revision unless this slot still has this revision, 0 for none. */
+        onlyIf: Pair<String, Long>? = null,
     ): List<String> = withContext(Dispatchers.IO) {
         requireHex64(slotIdHex, "slotIdHex")
         require(revision >= 1L) { "Backup slot revision must be >= 1" }
@@ -1953,7 +2244,7 @@ class HttpRelayClient(
                         extraHeaders = mapOf(
                             "X-Haydn-Proof" to proofs.getValue(base).getOrThrow(),
                             "X-Haydn-Backup-Revision" to revision.toString(),
-                        ),
+                        ) + onlyIf.asHeader(),
                     ).first
                 }
             }
@@ -1982,10 +2273,12 @@ class HttpRelayClient(
         succeeded
     }
 
-    override suspend fun getBackupSlotCandidates(
+    /** Returns `(revision, opaqueCiphertext)` candidates from reachable operators sorted highest-revision first. */
+    suspend fun getBackupSlotCandidates(
         slotIdHex: String,
         proofForOp: OperatorProofSigner,
-        onUnreachable: (String) -> Unit,
+        /** Called with each server that didn't say whether it has one. */
+        onUnreachable: (String) -> Unit = {},
     ): List<Pair<Long, ByteArray>> = withContext(Dispatchers.IO) {
         requireHex64(slotIdHex, "slotIdHex")
         val operators = failoverPool.orderedFor(OperatorCapability.SIA, System.currentTimeMillis())
@@ -1999,7 +2292,7 @@ class HttpRelayClient(
                 runCatching {
                     var revision = 0L
                     val (code, body) = getRaw(
-                        "$base/v1/backup/slots/$slotIdHex", 64 * 1024, mapOf("X-Haydn-Proof" to proofs.getValue(base).getOrThrow()),
+                        "$base/v1/backup/slots/$slotIdHex", 256 * 1024, mapOf("X-Haydn-Proof" to proofs.getValue(base).getOrThrow()),
                         onBackupRevision = { revision = it },
                     )
                     Triple(code, body, revision)
@@ -2035,7 +2328,7 @@ class HttpRelayClient(
         candidates.sortedByDescending { it.first }
     }
 
-    override suspend fun deleteBackupSlot(
+    suspend fun deleteBackupSlot(
         slotIdHex: String,
         proofForOp: OperatorProofSigner,
     ): Boolean = withContext(Dispatchers.IO) {
@@ -2061,7 +2354,7 @@ class HttpRelayClient(
         anyOk
     }
 
-    override suspend fun putBackupChunk(
+    suspend fun putBackupChunk(
         objectIdHex: String,
         ciphertext: ByteArray,
         proofForOp: OperatorProofSigner,
@@ -2076,7 +2369,7 @@ class HttpRelayClient(
         for (base in operators) {
             try {
                 val proof = proofForOp(originAuthority(base))
-                val (code, _) = sendRaw(
+                val (code, reply) = sendRaw(
                     method = "PUT",
                     url = "$base/v1/backup/chunks/$objectIdHex",
                     body = ciphertext,
@@ -2091,6 +2384,10 @@ class HttpRelayClient(
                 } else if (code == 409) {
                     failoverPool.recordSuccess(base, OperatorCapability.SIA)
                     conflict = IllegalStateException("${safeHostLabel(base)} has another backup chunk with this name")
+                } else if (code == 507) {
+                    // It works, so it isn't left alone for anything else.
+                    failoverPool.recordSuccess(base, OperatorCapability.SIA)
+                    lastErr = NotDoneException(HaydnErrorCopy.NO_ROOM_FOR_BACKUP)
                 } else {
                     throw IOException("PUT backup chunk -> HTTP $code")
                 }
@@ -2105,12 +2402,14 @@ class HttpRelayClient(
         succeeded
     }
 
-    override suspend fun getBackupChunk(
+    suspend fun getBackupChunk(
         objectIdHex: String,
         proofForOp: OperatorProofSigner,
-        onUnreachable: (String) -> Unit,
-        onFound: (String) -> Unit,
-        expectedSha256Hex: String?,
+        onUnreachable: (String) -> Unit = {},
+        /** Called with the server that had it. */
+        onFound: (String) -> Unit = {},
+        /** With this, a server whose copy is damaged counts as unreachable, and the next one is asked. */
+        expectedSha256Hex: String? = null,
     ): ByteArray? = withContext(Dispatchers.IO) {
         requireHex64(objectIdHex, "objectIdHex")
         val operators = failoverPool.orderedFor(OperatorCapability.SIA, System.currentTimeMillis())
@@ -2149,9 +2448,11 @@ class HttpRelayClient(
         null
     }
 
-    override suspend fun deleteBackupChunk(
+    suspend fun deleteBackupChunk(
         objectIdHex: String,
         proofForOp: OperatorProofSigner,
+        /** False unless this slot still has this revision. */
+        onlyIf: Pair<String, Long>? = null,
     ): Boolean = withContext(Dispatchers.IO) {
         requireHex64(objectIdHex, "objectIdHex")
         var anyOk = false
@@ -2165,7 +2466,7 @@ class HttpRelayClient(
                     contentType = null,
                     readTimeoutMs = 10_000,
                     maxResp = MAX_JSON_BYTES,
-                    extraHeaders = mapOf("X-Haydn-Proof" to proof),
+                    extraHeaders = mapOf("X-Haydn-Proof" to proof) + onlyIf.asHeader(),
                 )
                 if (code == 204 || code == 200 || code == 404) {
                     anyOk = true
@@ -2177,11 +2478,10 @@ class HttpRelayClient(
 
     private fun <T> failoverCapabilityBlocking(
         capability: OperatorCapability,
-        preferredOperatorUrl: String? = null,
         block: (String) -> T,
     ): T {
         val now = System.currentTimeMillis()
-        val urls = orderedWithPreferred(capability, preferredOperatorUrl)
+        val urls = failoverPool.orderedFor(capability, now)
         require(urls.isNotEmpty()) { "No relay operators configured" }
         var lastError: Throwable? = null
         for (url in urls) {
@@ -2213,24 +2513,32 @@ class HttpRelayClient(
     private fun readTimeoutFor(url: String, usual: Int) = if (isFile(url)) maxOf(usual, 75_000) else usual
 
     /** A GIF comes from far away. One that takes long says nothing about the server. */
-    private fun isFile(url: String) = "/v1/blobs/" in url || "/v1/releases/" in url || "/v1/gifs/media" in url
+    private fun isFile(url: String) = "/v1/blobs/" in url || "/v1/releases/" in url || "/v1/gifs/media" in url || PASSED_PIECE.containsMatchIn(url)
 
     private fun requireNoOutage(server: String) {
         if (outages.skip(server, System.currentTimeMillis())) throw IOException("${safeHostLabel(server)} didn't answer a moment ago")
     }
 
-    private fun forwardersFor(url: String): List<String> {
+    private fun forwardersFor(url: String, way: Way): List<String> {
         val forwarders = OhttpRoutingPolicy.resolveGatewaysForTarget(
             targetUrl = url,
             configuredRelayUrls = routingUrls,
-            explicitGatewayUrl = ohttpGatewayUrl,
+            explicitGatewayUrl = way.gateway,
             autoTwoHopEnabled = autoTwoHopOhttp,
-        )
+        ).let { if (way.gateway.isBlank() && autoTwoHopOhttp) it.withThoseWhoPassOn(url) else it }
         // Never directly instead. Only a proxy hides the IP address as well.
-        if (forwarders.isEmpty() && ohttpGatewayUrl.isNotBlank() && socks5ProxyAddress.isBlank()) {
+        if (forwarders.isEmpty() && way.gateway.isNotBlank() && way.proxy.isBlank()) {
             throw IOException("No other server can pass requests on to the gateway ${safeHostLabel(url)}.")
         }
         return forwarders
+    }
+
+    /** Servers on the list that keep nothing and only do this. Somebody with a server that isn't on the list doesn't need them. */
+    private fun List<String>.withThoseWhoPassOn(url: String): List<String> {
+        val target = OhttpRoutingPolicy.normalizeOrigin(url)
+        val choice = keyring.choice
+        if (!choice.isListed(target) || !routingUrls.all(choice::isListed)) return this
+        return (this + choice.passers.filter { it != target && OhttpRoutingPolicy.isProductionHttpsOrigin(it) }).distinct()
     }
 
     private fun getRaw(
@@ -2238,51 +2546,7 @@ class HttpRelayClient(
         maxResp: Int,
         extraHeaders: Map<String, String> = emptyMap(),
         onBackupRevision: (Long) -> Unit = {},
-    ): Pair<Int, ByteArray> {
-        val gateways = forwardersFor(url)
-        if (gateways.isNotEmpty()) {
-            return sendSealed(gateways, "GET", url, null, null, readTimeoutFor(url, 10_000), maxResp, extraHeaders, onBackupRevision)
-        }
-        return getRawDirect(url, maxResp, extraHeaders, onBackupRevision)
-    }
-
-    private fun getRawDirect(
-        url: String,
-        maxResp: Int,
-        extraHeaders: Map<String, String> = emptyMap(),
-        onBackupRevision: (Long) -> Unit = {},
-    ): Pair<Int, ByteArray> {
-        val server = OhttpRoutingPolicy.normalizeOrigin(url)
-        requireNoOutage(server)
-        val conn = openDirectConnection(url).apply {
-            requestMethod = "GET"
-            connectTimeout = outages.timeoutMs(server, connectTimeoutFor(url))
-            readTimeout = if (isFile(url)) readTimeoutFor(url, 10_000) else outages.timeoutMs(server, 10_000)
-            useCaches = false
-            instanceFollowRedirects = false
-            extraHeaders.forEach { (k, v) -> setRequestProperty(k, v) }
-        }
-        val sentAtMs = System.currentTimeMillis()
-        val turn = givesWay?.takeIf { !isFile(url) }?.let { Turn(conn, it) }
-        val deadline = Deadline(conn, if (isFile(url)) LONGEST_FILE_MS else longestMs)
-        return try {
-            val code = conn.responseCode
-            conn.getHeaderField("X-Haydn-Backup-Revision")?.trim()?.toLongOrNull()?.let(onBackupRevision)
-            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-            val body = stream?.use { readBounded(it, maxResp, deadline) } ?: ByteArray(0)
-            // Not before, or a server that stops in the middle each time would always count as working.
-            outages.answered(server, System.currentTimeMillis())
-            code to body
-        } catch (t: Throwable) {
-            runCatching { conn.disconnect() }
-            if (turn?.wasCutOff == true) throw GaveWayException()
-            if (t is IOException && !isFile(url)) outages.failed(server, sentAtMs, System.currentTimeMillis())
-            throw t
-        } finally {
-            turn?.end()
-            deadline.end()
-        }
-    }
+    ): Pair<Int, ByteArray> = sendRaw("GET", url, null, null, maxResp = maxResp, extraHeaders = extraHeaders, onBackupRevision = onBackupRevision)
 
     private fun postBytes(
         url: String,
@@ -2310,31 +2574,39 @@ class HttpRelayClient(
         maxResp: Int = MAX_JSON_BYTES,
         extraHeaders: Map<String, String> = emptyMap(),
         held: HeldQuestion? = null,
+        onBackupRevision: (Long) -> Unit = {},
     ): Pair<Int, ByteArray> {
-        val gateways = forwardersFor(url)
+        seen?.invoke(method, url, body)
+        val way = way()
+        val gateways = forwardersFor(url, way)
         if (gateways.isNotEmpty()) {
-            return sendSealed(gateways, method, url, body, contentType, readTimeoutFor(url, readTimeoutMs), maxResp, extraHeaders, held = held)
+            return sendSealed(way, gateways, method, url, body, contentType, readTimeoutFor(url, readTimeoutMs), maxResp, extraHeaders, onBackupRevision, held)
         }
-        return sendRawDirect(method, url, body, contentType, readTimeoutFor(url, readTimeoutMs), maxResp, extraHeaders, held)
+        return sendRawDirect(way, method, url, body, contentType, readTimeoutFor(url, readTimeoutMs), maxResp, extraHeaders, held, onBackupRevision)
     }
 
     private fun sendRawDirect(
+        way: Way,
         method: String,
         url: String,
-        body: ByteArray?,
-        contentType: String?,
+        body: ByteArray? = null,
+        contentType: String? = null,
         readTimeoutMs: Int = 10_000,
         maxResp: Int = MAX_JSON_BYTES,
         extraHeaders: Map<String, String> = emptyMap(),
         held: HeldQuestion? = null,
+        onBackupRevision: (Long) -> Unit = {},
         /** Through a forwarding server, [url] doesn't say so. */
         isFile: Boolean = isFile(url),
+        /** Also right after a request to it failed. */
+        inAnyCase: Boolean = false,
     ): Pair<Int, ByteArray> {
         val server = OhttpRoutingPolicy.normalizeOrigin(url)
-        requireNoOutage(server)
+        if (!inAnyCase) requireNoOutage(server)
         // Sending something large says little about whether the server is up, and neither does an answer that may take long.
         val quick = held == null && !isFile && (body?.size ?: 0) < 64 * 1024
-        val conn = openDirectConnection(url).apply {
+        val request = openDirectConnection(url, way)
+        val conn = request.connection.apply {
             requestMethod = method
             connectTimeout = outages.timeoutMs(server, connectTimeoutFor(url))
             readTimeout = if (quick) outages.timeoutMs(server, readTimeoutMs) else readTimeoutMs
@@ -2357,13 +2629,16 @@ class HttpRelayClient(
             }
             held?.sent()
             val code = conn.responseCode
+            conn.getHeaderField("X-Haydn-Backup-Revision")?.trim()?.toLongOrNull()?.let(onBackupRevision)
             val stream = if (code in 200..299) conn.inputStream else conn.errorStream
             val resp = stream?.use { readBounded(it, maxResp, deadline) } ?: ByteArray(0)
+            // Not before, or a server that stops in the middle each time would always count as working.
             outages.answered(server, System.currentTimeMillis())
             held?.answered()
             code to resp
         } catch (t: Throwable) {
             runCatching { conn.disconnect() }
+            if (request.isOld) throw OldWayException()
             if (turn?.wasCutOff == true) throw GaveWayException()
             if (held?.arrived == true && t is SocketTimeoutException) throw NoAnswerException()
             if (t is IOException && (quick || held?.arrived == false)) outages.failed(server, sentAtMs, System.currentTimeMillis())
@@ -2371,10 +2646,12 @@ class HttpRelayClient(
         } finally {
             turn?.end()
             deadline.end()
+            request.over()
         }
     }
 
     private fun sendSealed(
+        way: Way,
         forwarders: List<String>,
         method: String,
         targetUrl: String,
@@ -2392,18 +2669,15 @@ class HttpRelayClient(
         val headers = extraHeaders + listOfNotNull(contentType?.let { "content-type" to it })
         var error: IOException? = null
         var answered = false
-        val spare = sequence {
-            if (!answered && error !is ServerKeyChangedException && ohttpGatewayUrl.isBlank()) {
-                OhttpRoutingPolicy.spareForwarder(target, routingUrls, spareForwarders(target))?.let { yield(it) }
-            }
-        }
-        for (forwarder in keyring.othersFirst(target, forwarders).asSequence() + spare) {
+        var refusedBy: String? = null
+        for (forwarder in inOrder(target, forwarders, way, { error !is ServerKeyChangedException && oursHaveTo(target, way, refusedBy) }) { !answered && error !is ServerKeyChangedException }) {
             try {
                 // The second time with new keys, if the server has replaced its own.
                 repeat(2) {
-                    val request = SealedRequest(keysOf(target, forwarder, forwarders), method, path, headers, body ?: ByteArray(0))
+                    val request = SealedRequest(keysOf(target, forwarder, forwarders, way), method, path, headers, body ?: ByteArray(0))
                     val sentAtMs = System.currentTimeMillis()
                     val (code, reply) = sendRawDirect(
+                        way,
                         method = "POST",
                         url = "$forwarder/v1/forward",
                         body = request.bytes,
@@ -2415,19 +2689,28 @@ class HttpRelayClient(
                         isFile = isFile(targetUrl),
                     )
                     answered = true
+                    refusedBy = forwarder
                     if (code == 200) {
+                        if (held == null && way.proxy.isBlank() && request.bytes.size <= SMALL_BYTES && reply.size <= SMALL_BYTES) {
+                            val now = System.currentTimeMillis()
+                            delays?.took(forwarder, target, now - sentAtMs, now / DAY_MS)
+                        }
                         val opened = request.open(reply)
+                        passing.worked(forwarder)
                         if (opened.body.size > maxResp) throw IOException("The reply is too large.")
                         outages.answered(target, System.currentTimeMillis())
+                        outages.passedOn(target)
                         opened.backupRevision.takeIf { it > 0L }?.let(onBackupRevision)
                         return opened.status to opened.body
                     }
                     if (held == null && (code == 502 || code == 504)) outages.failed(target, sentAtMs, System.currentTimeMillis())
-                    if (code != 421) throw IOException("The request was not passed on (HTTP $code)")
+                    if (code != 421) throw NotPassedOnException(code)
                     keyring.forgetCurrent(target)
                 }
                 throw IOException("The server's keys keep changing.")
             } catch (e: GaveWayException) {
+                throw e
+            } catch (e: OldWayException) {
                 throw e
             } catch (e: IOException) {
                 // Through another server it could take as long again.
@@ -2435,14 +2718,78 @@ class HttpRelayClient(
                 if (error !is ServerKeyChangedException) error = e
             }
         }
-        // Never directly: the user asked for the IP address to stay hidden.
-        throw error ?: IOException("No server can pass the request on.")
+        // Never directly: the user asked for the IP address to stay hidden. A proxy hides it from the server itself.
+        if (!answered && error !is ServerKeyChangedException && way.gateway.isBlank() && onlyOneCouldDoIt(target)) {
+            if (way.proxy.isBlank()) throw noPair(target, error)
+            return sendRawDirect(way, method, targetUrl, body, contentType, readTimeoutMs, maxResp, extraHeaders, held, onBackupRevision)
+        }
+        throw error ?: if (way.gateway.isBlank()) noPair(target) else IOException("No server can pass the request on.")
+    }
+
+    private fun noPair(target: String, cause: Throwable? = null): NoPairException {
+        outages.hasNobodyToPassOn(target, System.currentTimeMillis())
+        return NoPairException(target, cause)
+    }
+
+    /** Whoever passes a request on sees the IP address, so [ServerChoice] decides. A gateway named for this client comes first. */
+    private fun inOrder(target: String, forwarders: List<String>, way: Way, mayAskOurs: () -> Boolean, mayAskOthers: () -> Boolean): Sequence<String> =
+        if (way.gateway.isNotBlank()) forwarders.asSequence()
+        else keyring.choice.forwarders(target, routingUrls, mayAskOthers, mayAskOurs, { outages.isSilentNow(it, System.currentTimeMillis()) || !passing.isFit(it) }) { outages.isSilent(it) }
+
+    /**
+     * Threads of their own for questions that a request waits for. Requests already wait on the shared ones, and if many do at
+     * once, none would be left for the answers, and all of them would wait forever.
+     */
+    private fun roomFor(questions: Int) = Dispatchers.IO.limitedParallelism(questions.coerceAtLeast(1))
+
+    /**
+     * Whether one of our servers has to pass a request on to [target], although the same people then see both the IP address and
+     * the chat. Only if those who should do it can't. A phone that had no connection for a moment looks the same, and so does a
+     * server that says that [target] is down. So both are asked for its key, which says nothing about an account. One that only
+     * answers that, but was [refusedBy] and passes no real requests on, is left alone after some times.
+     */
+    private fun oursHaveTo(target: String, way: Way, refusedBy: String? = null): Boolean {
+        val choice = keyring.choice
+        val others = (choice.passers + routingUrls.map(OhttpRoutingPolicy::normalizeOrigin)).distinct().filter { choice.passing(it, target) == Pairing.BEST }
+        val ours = routingUrls.map(OhttpRoutingPolicy::normalizeOrigin).filter { choice.passing(it, target) == Pairing.ONLY_OURS }
+        if (others.isEmpty() || ours.isEmpty() || others.none(passing::isFit)) return true
+        return passing.haveTo(target) {
+            // Really asked, whatever is known about it: one lost request, or another server that couldn't reach it, says too little.
+            fun canPassOn(server: String) = runCatching { askForKeys(server, target, way, inAnyCase = true) }.isSuccess
+            runBlocking {
+                val room = roomFor(others.size + ours.size)
+                val (theirs, own) = listOf(others.filter(passing::isFit), ours).map { some -> some.map { async(room) { canPassOn(it) } } }
+                when {
+                    own.awaitAll().none { it } -> false
+                    theirs.awaitAll().none { it } -> true
+                    else -> false.also { if (refusedBy != null && refusedBy in others) passing.refused(refusedBy) }
+                }
+            }
+        }
+    }
+
+    /** [target] is a server that we don't know, and none that we know answers. */
+    private fun onlyOneCouldDoIt(target: String): Boolean = keyring.choice.run {
+        isListed(target) && !isKnown(target) && routingUrls.filter(::isKnown).all { outages.isSilent(OhttpRoutingPolicy.normalizeOrigin(it)) }
+    }
+
+    /** Whether everybody failed who may pass a request on to [server]. Perhaps it answers all the same, see [answers]. */
+    internal fun nobodyPassesOnTo(server: String): Boolean {
+        if (way().gateway.isNotBlank()) return false
+        val choice = keyring.choice
+        return (choice.passers + routingUrls.map(OhttpRoutingPolicy::normalizeOrigin)).distinct()
+            .filter { choice.passing(it, server) !in setOf(Pairing.NEVER, Pairing.BOTH_OUTSIDE) }.all(outages::isSilent)
+    }
+
+    /** Whether [server] answers, asked as if it should pass something on: it sees the IP address, but nothing about an account. */
+    internal suspend fun answers(server: String): Boolean = withContext(Dispatchers.IO) {
+        try { sendRawDirect(way(), "GET", "$server/v1/sealed/key", maxResp = 8 * 1024).first == 200 } catch (_: IOException) { false }
     }
 
     /** The keys of [target], asked through [forwarder] if this phone already knows which identity belongs to it. */
-    private fun keysOf(target: String, forwarder: String, forwarders: List<String>): SealedServerKeys {
+    private fun keysOf(target: String, forwarder: String, forwarders: List<String>, way: Way): SealedServerKeys {
         keyring.get(target)?.let { return it }
-        val keys = if (keyring.identityOf(target) != null) askForKeys(forwarder, target) else firstKeysOf(target, forwarders)
+        val keys = if (keyring.identityOf(target) != null) askForKeys(forwarder, target, way) else firstKeysOf(target, forwarders, way)
         keyring.remember(target, keys)
         return keys
     }
@@ -2451,27 +2798,31 @@ class HttpRelayClient(
      * One forwarder alone could name its own key, and then read everything. So two have to agree, or one of the user's own
      * servers is asked itself, once. That request says nothing about the account, and TLS shows that it is that server.
      */
-    private fun firstKeysOf(target: String, forwarders: List<String>): SealedServerKeys {
+    private fun firstKeysOf(target: String, forwarders: List<String>, way: Way): SealedServerKeys {
         var error: IOException? = null
-        fun ask(servers: List<String>): List<SealedServerKeys> = runBlocking {
-            servers.map { async(Dispatchers.IO) { runCatching { askForKeys(it, target) } } }.awaitAll()
-        }.mapNotNull { result -> result.getOrElse { error = it as? IOException ?: throw it; null } }
+        fun ask(servers: List<String>): Map<String, SealedServerKeys> = runBlocking {
+            val room = roomFor(servers.size)
+            servers.map { async(room) { it to runCatching { askForKeys(it, target, way) } } }.awaitAll()
+        }.mapNotNull { (server, result) -> result.getOrElse { error = it as? IOException ?: throw it; null }?.let { server to it } }.toMap()
 
         val isOwn = target in routingUrls.map(OhttpRoutingPolicy::normalizeOrigin)
-        // The user chose this one gateway for everything, and nothing may go around it.
-        val trustsOne = ohttpGatewayUrl.isNotBlank()
-        return firstKeys(target, ask(forwarders), trustsOne, if (isOwn && !trustsOne) ({ ask(listOf(target)).firstOrNull() }) else null)
+        // A gateway named for this client is the only way, and nothing may go around it.
+        val trustsOne = way.gateway.isNotBlank()
+        val named = ask(forwarders)
+        fun operators(servers: Collection<String>) = servers.distinctBy(keyring.choice::operatorOf).size
+        val independent = operators(named.keys) >= minOf(2, operators(forwarders))
+        return firstKeys(target, named.values.toList(), trustsOne, independent, if (isOwn && !trustsOne) ({ ask(listOf(target))[target] }) else null)
             ?: throw error ?: IOException("Too few servers could name the keys of ${safeHostLabel(target)}.")
     }
 
     /** [from] passes the question on, unless it is [target] itself. */
-    private fun askForKeys(from: String, target: String): SealedServerKeys {
-        val (code, body) = if (from == target) getRawDirect("$target/v1/sealed/key", 8 * 1024)
-            else getRawDirect("$from/v1/forward/key", 8 * 1024, mapOf(FORWARD_TO to target))
+    private fun askForKeys(from: String, target: String, way: Way, inAnyCase: Boolean = false): SealedServerKeys {
+        val (code, body) = if (from == target) sendRawDirect(way, "GET", "$target/v1/sealed/key", maxResp = 8 * 1024, inAnyCase = inAnyCase)
+            else sendRawDirect(way, "GET", "$from/v1/forward/key", maxResp = 8 * 1024, extraHeaders = mapOf(FORWARD_TO to target), inAnyCase = inAnyCase)
         if (code != 200) throw IOException("The server's keys are not available (HTTP $code)")
         return try {
-            val reply = JSONObject(body.decodeToString())
-            fun key(name: String) = reply.getString(name).also { require(HEX_64.matches(it)) }.hexToBytes()
+            val reply = json.parseToJsonElement(body.decodeToString()).jsonObject
+            fun key(name: String) = reply.getValue(name).jsonPrimitive.content.also { require(HEX_64.matches(it)) }.hexToBytes()
             SealedServerKeys(key("identity_hex"), key("key_hex"))
         } catch (e: Exception) {
             throw IOException("The server's keys can't be read.", e)

@@ -89,7 +89,6 @@ internal fun PersistedBetaBundle.withTimer(conversationId: String, change: Haydn
  * Works offline. A database row that cannot be deleted now stays listed and is tried again.
  */
 internal suspend fun AndroidHaydnBetaController.purgeExpiredMessagesLocked(nowMs: Long) {
-    purgeQueuedGroupEvents(nowMs)
     stopDisappearedSends(nowMs)
     runCatching { settleChanges() }
     runCatching { deleteRowsLocked() }
@@ -210,7 +209,7 @@ internal fun PersistedBetaBundle.withoutStoppedText(): PersistedBetaBundle {
 /** Their numbers are never used again, and the SDK forgets them together with the ones after them. */
 internal fun PersistedBetaBundle.withoutSends(conversationId: String, stopped: List<PersistedOutboxDraft>): PersistedBetaBundle {
     val numbers = stopped.mapTo(HashSet()) { it.sequence }
-    return copy(outboxDrafts = outboxDrafts + (conversationId to outboxDrafts[conversationId].orEmpty().filter { it.sequence !in numbers }))
+    return copy(outboxDrafts = outboxDrafts + (conversationId to outboxDrafts[conversationId].orEmpty().filter { it.sequence !in numbers })).withTakenBack(conversationId, stopped)
 }
 
 /**

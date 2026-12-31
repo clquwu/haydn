@@ -12,7 +12,6 @@ enum class OperatorCapability {
     QUIL_ANCHOR,
     SIA,
     TURN,
-    WAKE,
 }
 
 /**
@@ -63,7 +62,6 @@ class OperatorFailoverPool(
         advertise(OperatorCapability.QUIL_ANCHOR, services.quilAnchor)
         advertise(OperatorCapability.SIA, services.sia)
         advertise(OperatorCapability.TURN, services.turn)
-        advertise(OperatorCapability.WAKE, services.wake)
     }
 
     /** Record a 503 or transport failure for ONLY `(operatorUrl, capability)`. */
@@ -76,6 +74,10 @@ class OperatorFailoverPool(
     /** Return all operators currently healthy for [capability] (used for multi-TURN & dual voice mirroring). */
     fun healthyFor(capability: OperatorCapability, nowMs: Long): List<String> =
         operators.filter { slot(it, capability).isHealthy(nowMs, failureCooldownMs) }
+
+    /** Also for a server that isn't among [operators]. */
+    fun isHealthy(operatorUrl: String, capability: OperatorCapability, nowMs: Long): Boolean =
+        slot(operatorUrl.trim().trimEnd('/'), capability).isHealthy(nowMs, failureCooldownMs)
 
     fun justFailed(operatorUrl: String, capability: OperatorCapability, nowMs: Long): Boolean =
         slot(operatorUrl.trim().trimEnd('/'), capability).coolingDown(nowMs, failureCooldownMs)

@@ -6,6 +6,10 @@ import org.webrtc.MediaStreamTrack
 import android.content.Context
 import android.media.AudioManager
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
 import org.webrtc.AudioSource
 import org.webrtc.AudioTrack
@@ -15,6 +19,11 @@ import org.webrtc.DataChannel
 import org.webrtc.DefaultVideoDecoderFactory
 import org.webrtc.DefaultVideoEncoderFactory
 import org.webrtc.EglBase
+import org.webrtc.FrameCryptor
+import org.webrtc.FrameCryptorAlgorithm
+import org.webrtc.FrameCryptorFactory
+import org.webrtc.FrameCryptorKeyDerivationAlgorithm
+import org.webrtc.FrameCryptorKeyProvider
 import org.webrtc.IceCandidate
 import org.webrtc.MediaConstraints
 import org.webrtc.MediaStream
@@ -40,7 +49,7 @@ import java.util.concurrent.atomic.AtomicBoolean
  * Security & product invariants:
  * - **Strict IP privacy (`AGENTS.md §2.5`):** When `iceMode == IceTransportMode.RELAY_ONLY`, configures
  *   `PeerConnection.IceTransportsType.RELAY` AND double-filters every gathered & received ICE candidate
- *   through [CallStateMachine.allowIceCandidate]. Fails closed if TURN credentials are absent.
+ *   through [isRelayCandidate]. Fails closed if TURN credentials are absent.
  * - **1:1 calls:** Live Audio + Video (camera capturer + local/remote `VideoSink`).
  * - **Group calls:** Everybody connects with everybody (up to 7 peers). Each connection has room for a video from the start,
  *   so turning a camera on needs no new offer. Phones tell each other over it whether theirs is on.
@@ -71,7 +80,7 @@ class AndroidWebRtcEngine(
     private var activeIsGroup: Boolean = false
     // Audit H01/M20: persist mute/speaker preference across lazy audio track creation so muting
     // before the first peer connects NEVER silently unmutes the microphone!
-    private var desiredMuted: Boolean = false
+    private val mute = MuteSwitch<String>(microphone = { localAudioTrack?.setEnabled(it) }, later = ::later)
     private var desiredSpeaker: Boolean? = null
     /** Two engines share the phone's audio. Only the one that set it up may put it back. */
     private var audioConfigured = false
@@ -92,6 +101,43 @@ class AndroidWebRtcEngine(
     private var surfaceTextureHelper: SurfaceTextureHelper? = null
 
     private val peerConnections = ConcurrentHashMap<String, PeerConnection>()
+
+    /** What fits the number of people, and what each connection that stands uses. */
+    private var packetMs = CallSound.SHORT_MS
+    private val packetMsOf = HashMap<String, Int>()
+    private val changes = CoroutineScope(SupervisorJob() + callbacks.asCoroutineDispatcher())
+
+    /** A connection's sound, for [MuteSwitch]. */
+    private inner class SoundLine(private val sender: RtpSender) : MuteSwitch.Line {
+        private var gate: FrameCryptor? = null
+
+        override fun send(on: Boolean) {
+            runCatching {
+                val parameters = sender.parameters
+                parameters.encodings.forEach { it.active = on }
+                sender.setParameters(parameters)
+            }
+        }
+
+        /** WebRTC's own encryption for sound, but without a key: it then lets nothing through. Nothing is encrypted with it here. */
+        override fun drop(on: Boolean) {
+            runCatching {
+                if (on && gate == null) {
+                    gate = FrameCryptorFactory.createFrameCryptorForRtpSender(factory, sender, "", FrameCryptorAlgorithm.AES_GCM, noKeys)
+                }
+                gate?.setEnabled(on)
+            }
+        }
+
+        override fun close() {
+            runCatching { gate?.dispose() }
+            gate = null
+        }
+    }
+
+    private val noKeys: FrameCryptorKeyProvider by lazy {
+        FrameCryptorFactory.createFrameCryptorKeyProvider(false, ByteArray(0), 0, ByteArray(0), -1, 1, false, FrameCryptorKeyDerivationAlgorithm.HKDF)
+    }
 
     /** What a connection in a group call has for video. */
     private class PeerVideo(var sender: RtpSender? = null, var channel: DataChannel? = null, var track: VideoTrack? = null)
@@ -173,7 +219,7 @@ class AndroidWebRtcEngine(
             val aSrc = f.createAudioSource(MediaConstraints())
             audioSource = aSrc
             localAudioTrack = f.createAudioTrack("haydn-audio-0", aSrc).apply {
-                setEnabled(!desiredMuted)
+                setEnabled(!mute.isMuted)
             }
         }
         if (enableVideo && localVideoTrack == null) {
@@ -251,6 +297,8 @@ class AndroidWebRtcEngine(
         ensureLocalMediaLocked(enableVideo)
         val f = requireNotNull(factory)
         peerConnections.remove(peerKey)?.let { previous ->
+            mute.remove(peerKey)
+            packetMsOf.remove(peerKey)
             closeLocked(previous)
             peerVideos.remove(peerKey)
             // Its video is freed with it.
@@ -324,12 +372,13 @@ class AndroidWebRtcEngine(
         ) ?: error("Failed to create WebRTC PeerConnection")
 
         val streamIds = listOf("haydn-stream")
-        localAudioTrack?.let { pc.addTrack(it, streamIds) }
+        localAudioTrack?.let { mute.add(peerKey, SoundLine(pc.addTrack(it, streamIds))) }
         if (enableVideo && !activeIsGroup) {
             localVideoTrack?.let { pc.addTrack(it, streamIds) }
         }
         mine = pc
         peerConnections[peerKey] = pc
+        fitPacketsLocked()
         // Only a server for calls can connect this one, and without an answer from any it would ring for nothing. WebRTC
         // itself says "done" either at once, before it knows of a network, or after 40 seconds.
         if (iceMode == IceTransportMode.RELAY_ONLY) {
@@ -341,7 +390,7 @@ class AndroidWebRtcEngine(
     /** Room for a video in both directions, and a way to say whether the camera is on. [offered] is what the other phone asked for. */
     private fun addRoomForVideoLocked(callIdHex: String, peerKey: String, pc: PeerConnection, offered: String?) {
         if (peerConnections[peerKey] !== pc) return
-        // An older app has no room for it.
+        // Voice channels have no room for it, and then there is none on this side either.
         if (offered != null && ("m=video" !in offered || "m=application" !in offered)) return
         val video = peerVideos.getOrPut(peerKey, ::PeerVideo)
         val transceiver = if (offered == null) {
@@ -416,29 +465,52 @@ class AndroidWebRtcEngine(
         /** Asked in the same step in which the connection is made, so one that is unwanted by then never opens the microphone. */
         isWanted: () -> Boolean = { true },
     ): String {
-        val effectiveVideo = if (isGroupCall) false else video
         val pc = synchronized(lock) {
-            check(callIdHex != endedCallId && isWanted()) { "This call has ended." }
-            if (activeCallId.isNotEmpty() && activeCallId != callIdHex) {
-                endSessionLocked()
-            }
-            activeCallId = callIdHex
-            activeIceMode = iceMode
-            activeIsGroup = isGroupCall
-            configureAudioManager(speaker = desiredSpeaker ?: effectiveVideo)
-            createPeerConnectionLocked(callIdHex, peerKey, iceMode, turnServers, addressServers, effectiveVideo)
+            check(isWanted()) { "This call has ended." }
+            connectLocked(callIdHex, peerKey, video, isGroupCall, iceMode, turnServers, addressServers)
                 .also { if (roomForVideo) addRoomForVideoLocked(callIdHex, peerKey, it, offered = null) }
         }
+        return describeThisPhone(pc, takesVideo = (video && !isGroupCall).takeIf { !roomForVideo }, "createOffer", pc::createOffer)
+    }
+
+    private fun connectLocked(
+        callIdHex: String,
+        peerKey: String,
+        video: Boolean,
+        isGroupCall: Boolean,
+        iceMode: IceTransportMode,
+        turnServers: List<TurnCredentials>,
+        addressServers: List<String>,
+    ): PeerConnection {
+        check(callIdHex != endedCallId) { "This call has ended." }
+        if (activeCallId.isNotEmpty() && activeCallId != callIdHex) endSessionLocked()
+        activeCallId = callIdHex
+        activeIceMode = iceMode
+        activeIsGroup = isGroupCall
+        val withVideo = video && !isGroupCall
+        configureAudioManager(speaker = desiredSpeaker ?: withVideo)
+        return createPeerConnectionLocked(callIdHex, peerKey, iceMode, turnServers, addressServers, withVideo)
+    }
+
+    /**
+     * Has WebRTC [make] the offer or answer of this phone, and returns it once it counts.
+     * Without [takesVideo] the connection says for itself what it takes. "false" would also refuse a video later.
+     */
+    private suspend fun describeThisPhone(
+        pc: PeerConnection,
+        takesVideo: Boolean?,
+        what: String,
+        make: (SdpObserver, MediaConstraints) -> Unit,
+    ): String {
         val constraints = MediaConstraints().apply {
-            // In a group call the connection says for itself what it takes. "false" would also refuse a video later.
-            if (!roomForVideo) {
+            if (takesVideo != null) {
                 mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveAudio", "true"))
-                mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveVideo", if (effectiveVideo) "true" else "false"))
+                mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveVideo", "$takesVideo"))
             }
         }
-        val offer = createOfferAsync(pc, constraints)
-        setLocalDescAsync(pc, offer)
-        return offer.description
+        val description = checkNotNull(sdpStep(what) { make(it, constraints) })
+        sdpStep("setLocalDescription") { pc.setLocalDescription(it, description) }
+        return description.description
     }
 
     /** Accept an incoming WebRTC SDP offer and return the real local SDP answer. */
@@ -454,36 +526,20 @@ class AndroidWebRtcEngine(
         addressServers: List<String> = emptyList(),
         isWanted: () -> Boolean = { true },
     ): String {
-        val effectiveVideo = if (isGroupCall) false else withVideo
         val pc = synchronized(lock) {
-            check(callIdHex != endedCallId && isWanted()) { "This call has ended." }
-            if (activeCallId.isNotEmpty() && activeCallId != callIdHex) {
-                endSessionLocked()
-            }
-            activeCallId = callIdHex
-            activeIceMode = iceMode
-            activeIsGroup = isGroupCall
-            configureAudioManager(speaker = desiredSpeaker ?: effectiveVideo)
-            createPeerConnectionLocked(callIdHex, peerKey, iceMode, turnServers, addressServers, effectiveVideo).also {
+            check(isWanted()) { "This call has ended." }
+            connectLocked(callIdHex, peerKey, withVideo, isGroupCall, iceMode, turnServers, addressServers).also {
                 for ((peer, candidate) in ringingIce.take(callIdHex)) {
                     if (iceMode == IceTransportMode.RELAY_ONLY && !isRelayCandidate(candidate.sdp.orEmpty())) continue
                     pendingRemoteIce.addWaitingIce(peer, candidate)
                 }
             }
         }
-        setRemoteDescAsync(pc, SessionDescription(SessionDescription.Type.OFFER, remoteOfferSdp))
+        val ms = setRemoteDescription(pc, SessionDescription.Type.OFFER, remoteOfferSdp)
         remoteDescriptionIsSet(peerKey, pc)
         if (roomForVideo) synchronized(lock) { addRoomForVideoLocked(callIdHex, peerKey, pc, remoteOfferSdp) }
-        val constraints = MediaConstraints().apply {
-            // In a group call the connection says for itself what it takes. "false" would also refuse a video later.
-            if (!roomForVideo) {
-                mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveAudio", "true"))
-                mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveVideo", if (effectiveVideo) "true" else "false"))
-            }
-        }
-        val answer = createAnswerAsync(pc, constraints)
-        setLocalDescAsync(pc, answer)
-        return answer.description
+        return describeThisPhone(pc, takesVideo = (withVideo && !isGroupCall).takeIf { !roomForVideo }, "createAnswer", pc::createAnswer)
+            .also { connectionStands(peerKey, pc, ms) }
     }
 
     /** Apply a remote WebRTC SDP answer received over Coppice. */
@@ -492,8 +548,40 @@ class AndroidWebRtcEngine(
             if (activeCallId != callIdHex) return
             peerConnections[peerKey] ?: return
         }
-        setRemoteDescAsync(pc, SessionDescription(SessionDescription.Type.ANSWER, answerSdp))
+        val ms = setRemoteDescription(pc, SessionDescription.Type.ANSWER, answerSdp)
         remoteDescriptionIsSet(peerKey, pc)
+        connectionStands(peerKey, pc, ms)
+    }
+
+    private fun connectionStands(peerKey: String, pc: PeerConnection, usesPacketMs: Int) = synchronized(lock) {
+        if (peerConnections[peerKey] !== pc) return
+        packetMsOf[peerKey] = usesPacketMs
+        fitPacketsLocked()
+    }
+
+    /** Changes the connections that stand, when somebody came or left. One that is still being made gets it right by itself. */
+    private fun fitPacketsLocked() {
+        packetMs = CallSound.packetMs(people = peerConnections.size + 1, now = packetMs)
+        for (peerKey in packetMsOf.filterValues { it != packetMs }.keys) {
+            packetMsOf.remove(peerKey)
+            val pc = peerConnections[peerKey] ?: continue
+            changes.launch { runCatching { connectionStands(peerKey, pc, changePackets(pc)) } }
+        }
+    }
+
+    /**
+     * WebRTC only takes a new length together with a description of the connection. So it gets the same ones again, on this
+     * phone only. The sound goes on meanwhile, also if this fails.
+     */
+    private suspend fun changePackets(pc: PeerConnection): Int {
+        val remote = checkNotNull(pc.remoteDescription)
+        check(pc.signalingState() == PeerConnection.SignalingState.STABLE)
+        if (remote.type == SessionDescription.Type.ANSWER) {
+            describeThisPhone(pc, takesVideo = null, "createOffer", pc::createOffer)
+            return setRemoteDescription(pc, remote.type, remote.description)
+        }
+        return setRemoteDescription(pc, remote.type, remote.description)
+            .also { describeThisPhone(pc, takesVideo = null, "createAnswer", pc::createAnswer) }
     }
 
     /** Add a verified remote ICE candidate received over Coppice (filtering non-relay when RELAY_ONLY). */
@@ -534,8 +622,7 @@ class AndroidWebRtcEngine(
 
     fun setMuted(muted: Boolean) {
         synchronized(lock) {
-            desiredMuted = muted
-            localAudioTrack?.setEnabled(!muted)
+            mute.set(muted)
         }
     }
 
@@ -601,7 +688,10 @@ class AndroidWebRtcEngine(
     fun removePeer(callIdHex: String, peerKey: String) {
         synchronized(lock) {
             if (activeCallId != callIdHex) return
+            mute.remove(peerKey)
+            packetMsOf.remove(peerKey)
             peerConnections.remove(peerKey)?.let(::closeLocked)
+            fitPacketsLocked()
             peerVideos.remove(peerKey)
             if (sendsVideo) sendVideoLocked()
             pendingRemoteIce.remove(peerKey)
@@ -625,7 +715,9 @@ class AndroidWebRtcEngine(
         activeIsGroup = false
         peerVideos.clear()
         sendsVideo = false
-        desiredMuted = false
+        mute.end()
+        packetMs = CallSound.SHORT_MS
+        packetMsOf.clear()
         desiredSpeaker = null
         peerConnections.values.forEach(::closeLocked)
         peerConnections.clear()
@@ -673,66 +765,24 @@ class AndroidWebRtcEngine(
         }
     }
 
-    private fun isRelayCandidate(sdp: String): Boolean {
-        val tokens = sdp.trim().lowercase().split(Regex("\\s+"))
-        val idx = tokens.indexOf("typ")
-        return idx >= 0 && tokens.getOrNull(idx + 1) == "relay"
+    /** Returns how long the packets of this connection are from now on. */
+    private suspend fun setRemoteDescription(pc: PeerConnection, type: SessionDescription.Type, sdp: String): Int {
+        val ms = synchronized(lock) { packetMs }
+        sdpStep("setRemoteDescription") { pc.setRemoteDescription(it, SessionDescription(type, CallSound.tuned(sdp, ms))) }
+        return ms
     }
 
-    private suspend fun createOfferAsync(pc: PeerConnection, constraints: MediaConstraints): SessionDescription {
-        val d = CompletableDeferred<SessionDescription>()
-        pc.createOffer(
-            object : SdpObserver {
-                override fun onCreateSuccess(sdp: SessionDescription) { d.complete(sdp) }
-                override fun onCreateFailure(err: String?) { d.completeExceptionally(IllegalStateException(err ?: "createOffer failed")) }
-                override fun onSetSuccess() = Unit
-                override fun onSetFailure(err: String?) = Unit
-            },
-            constraints,
-        )
-        return withTimeout(10_000L) { d.await() }
-    }
-
-    private suspend fun createAnswerAsync(pc: PeerConnection, constraints: MediaConstraints): SessionDescription {
-        val d = CompletableDeferred<SessionDescription>()
-        pc.createAnswer(
-            object : SdpObserver {
-                override fun onCreateSuccess(sdp: SessionDescription) { d.complete(sdp) }
-                override fun onCreateFailure(err: String?) { d.completeExceptionally(IllegalStateException(err ?: "createAnswer failed")) }
-                override fun onSetSuccess() = Unit
-                override fun onSetFailure(err: String?) = Unit
-            },
-            constraints,
-        )
-        return withTimeout(10_000L) { d.await() }
-    }
-
-    private suspend fun setLocalDescAsync(pc: PeerConnection, sdp: SessionDescription) {
-        val d = CompletableDeferred<Unit>()
-        pc.setLocalDescription(
-            object : SdpObserver {
-                override fun onSetSuccess() { d.complete(Unit) }
-                override fun onSetFailure(err: String?) { d.completeExceptionally(IllegalStateException(err ?: "setLocalDescription failed")) }
-                override fun onCreateSuccess(s: SessionDescription) = Unit
-                override fun onCreateFailure(err: String?) = Unit
-            },
-            sdp,
-        )
-        withTimeout(10_000L) { d.await() }
-    }
-
-    private suspend fun setRemoteDescAsync(pc: PeerConnection, sdp: SessionDescription) {
-        val d = CompletableDeferred<Unit>()
-        pc.setRemoteDescription(
-            object : SdpObserver {
-                override fun onSetSuccess() { d.complete(Unit) }
-                override fun onSetFailure(err: String?) { d.completeExceptionally(IllegalStateException(err ?: "setRemoteDescription failed")) }
-                override fun onCreateSuccess(s: SessionDescription) = Unit
-                override fun onCreateFailure(err: String?) = Unit
-            },
-            sdp,
-        )
-        withTimeout(10_000L) { d.await() }
+    /** Has WebRTC do one step and waits for its result, which only an offer or answer that it makes has. */
+    private suspend fun sdpStep(what: String, ask: (SdpObserver) -> Unit): SessionDescription? {
+        val done = CompletableDeferred<SessionDescription?>()
+        fun failed(why: String?) { done.completeExceptionally(IllegalStateException(why ?: "$what failed")) }
+        ask(object : SdpObserver {
+            override fun onCreateSuccess(sdp: SessionDescription) { done.complete(sdp) }
+            override fun onCreateFailure(why: String?) = failed(why)
+            override fun onSetSuccess() { done.complete(null) }
+            override fun onSetFailure(why: String?) = failed(why)
+        })
+        return withTimeout(10_000L) { done.await() }
     }
 
     private companion object {

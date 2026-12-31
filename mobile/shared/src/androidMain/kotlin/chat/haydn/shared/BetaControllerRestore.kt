@@ -1,36 +1,10 @@
 package chat.haydn.shared
 
-import android.content.Context
-import android.os.Build
-import android.util.Base64
-import kotlinx.coroutines.CoroutineDispatcher
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.ExperimentalCoroutinesApi
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.withContext
 import org.coppice.client.CoppiceAccount
-import org.coppice.client.CoppiceApprovalPolicy
-import org.coppice.client.CoppiceBootstrap
-import org.coppice.client.CoppiceByteTransport
-import org.coppice.client.CoppiceEndpoint
 import org.coppice.client.CoppiceFailure
-import org.coppice.client.CoppiceIdentity
 import org.coppice.client.CoppiceKeyStore
-import org.coppice.client.CoppiceOwner
-import org.coppice.client.CoppiceStorage
-import org.json.JSONArray
 import org.json.JSONObject
-import java.io.File
 import java.io.IOException
-import java.text.SimpleDateFormat
-import java.util.Date
 
 /**
  * Audit Codex R10-H01: idempotent, per-destination AccountStatement history backfill!
@@ -214,7 +188,7 @@ internal fun AndroidHaydnBetaController.verifyStagedAccountExists(stagedNamespac
     metaProbe.fill(0)
 
     val lease = accountLeasePath(stagedNamespace)
-    if (cachedAccountNs == stagedNamespace) closeCachedAccount()
+    closeOpenAccount(stagedNamespace)
     val cfg = JSONObject()
         .put("version", 1)
         .put("path", lease.absolutePath)
@@ -225,7 +199,7 @@ internal fun AndroidHaydnBetaController.verifyStagedAccountExists(stagedNamespac
         .toString()
         .toByteArray(Charsets.UTF_8)
     return try {
-        CoppiceAccount.open(cfg, ks).use { acct ->
+        sdkRoom.use("account", make = { CoppiceAccount.open(cfg, ks) }) { acct ->
             val st = decodeOk(acct.call("""{"op":"status"}""".toByteArray()))
             !st.optBoolean("retired", false) && st.optString("device_id") == expectedDeviceIdHex
         }
@@ -252,7 +226,7 @@ internal fun AndroidHaydnBetaController.verifyStagedAccountExists(stagedNamespac
  */
 internal fun AndroidHaydnBetaController.executeStagedNamespaceCleanupOnly(tx: PendingRestoreTransaction) {
     if (tx.stagedNamespace.isBlank()) return
-    if (cachedAccountNs == tx.stagedNamespace) closeCachedAccount()
+    closeOpenAccount(tx.stagedNamespace)
     invalidateCachedKeyStore(tx.stagedNamespace)
     CoppiceKeyStore.eraseNamespace(appContext, tx.stagedNamespace)
     val lease = accountLeasePath(tx.stagedNamespace)
@@ -367,18 +341,11 @@ internal suspend fun AndroidHaydnBetaController.checkAndMaybeAbandonSupersededRe
     return cleanupTx
 }
 
-/**
- * The backup keys of an account whose setup was interrupted. Older versions of the app didn't keep them with the transaction.
- * Without them, a restored account would never get its chats back, so its restore waits until the user enters the words again.
- */
-internal fun PendingRestoreTransaction.backupKeys(
-    saved: () -> Pair<ByteArray, ByteArray>?,
-    words: () -> List<String>?,
-): Pair<ByteArray, ByteArray>? {
-    val keys = backupKeysHex.takeIf { it.isNotEmpty() }?.hexToBytes()?.let { it.copyOf(32) to it.copyOfRange(32, 64) }
-        ?: saved() ?: words()?.let { RecoveryBackupCrypto.deriveSubkeys(Bip39.toSeed64(it)).run { dirKey to archiveKey } }
-    check(keys != null || isFreshCreate) { HaydnErrorCopy.ACCOUNT_UNAVAILABLE }
-    return keys
+/** Without them, a restored account would never get its chats back. */
+internal fun PendingRestoreTransaction.backupKeys(): Pair<ByteArray, ByteArray> {
+    val keys = backupKeysHex.hexToBytes()
+    check(keys.size == 64) { HaydnErrorCopy.ACCOUNT_UNAVAILABLE }
+    return keys.copyOf(32) to keys.copyOfRange(32, 64)
 }
 
 internal suspend fun AndroidHaydnBetaController.resumePendingRestoreTransaction(
@@ -445,13 +412,7 @@ internal suspend fun AndroidHaydnBetaController.resumePendingRestoreTransaction(
         }
     }
 
-    if (!verifyStagedAccountExists(tx.stagedNamespace, tx.accountIdHex, tx.deviceIdHex)) {
-        // Only clear if the staged credential genuinely does not exist in CoppiceKeyStore (and we never confirmed it)
-        if (tx.phase == RestorePhase.STAGED && tx.txId.isNotBlank()) {
-            stateStore.clearPendingRestoreTransaction(expectedTxId = tx.txId)
-        }
-        return false
-    }
+    if (!verifyStagedAccountExists(tx.stagedNamespace, tx.accountIdHex, tx.deviceIdHex)) return false
 
     val requireAll = tx.relayUrls.size >= 2
     if (checkAndMaybeAbandonSupersededRestore(tx, allowAbandon = allowAbandonSuperseded) != null) {
@@ -511,10 +472,9 @@ internal suspend fun AndroidHaydnBetaController.resumePendingRestoreTransaction(
                 val durableChain = orderedAll.values
                     .filter { (info, _) -> info.revision >= chainStartRev }
                     .map { it.second }
-                val nextPhase = if (tx.phase < RestorePhase.CONFIRMED) RestorePhase.CONFIRMED else RestorePhase.CONFIRMED
                 tx = stateStore.savePendingRestoreTransaction(
                     tx.copy(
-                        phase = nextPhase,
+                        phase = RestorePhase.CONFIRMED,
                         publicationConfirmed = true,
                         statementJson = latestStmtJson,
                         expectedRevision = latestInfo.revision,
@@ -540,7 +500,7 @@ internal suspend fun AndroidHaydnBetaController.resumePendingRestoreTransaction(
 
     // Phase CONFIRMED -> OBSERVED: observe strictly consecutive revisions `(curLocalRev + 1)..tx.expectedRevision`!
     val lease = accountLeasePath(tx.stagedNamespace)
-    if (cachedAccountNs == tx.stagedNamespace) closeCachedAccount()
+    closeOpenAccount(tx.stagedNamespace)
     val cfg = JSONObject()
         .put("version", 1)
         .put("path", lease.absolutePath)
@@ -550,7 +510,7 @@ internal suspend fun AndroidHaydnBetaController.resumePendingRestoreTransaction(
         .put("mode", JSONObject().put("kind", "existing").put("account", tx.accountIdHex))
         .toString()
         .toByteArray(Charsets.UTF_8)
-    CoppiceAccount.open(cfg, accountKeyStore(tx.stagedNamespace)).use { acct ->
+    sdkRoom.use("account", make = { CoppiceAccount.open(cfg, accountKeyStore(tx.stagedNamespace)) }) { acct ->
         val st = decodeOk(acct.call("""{"op":"status"}""".toByteArray()))
         var curLocalRev = st.optLong("revision", 0L)
         if (curLocalRev < tx.expectedRevision) {
@@ -605,10 +565,7 @@ internal suspend fun AndroidHaydnBetaController.resumePendingRestoreTransaction(
 
     val cleanName = DisplayNamePolicy.requireValid(tx.displayName)
     // Audit R8-H03 / Neon R8-H01 / Neon R9-H01 / Codex R15-M01:
-    val backupKeys = tx.backupKeys(
-        saved = { runCatching { stateStore.readBackupSubkeys(tx.accountIdHex) }.getOrNull() },
-        words = { runCatching { stateStore.readPendingRecoveryWords(tx.accountIdHex) }.getOrNull() },
-    )
+    val backupKeys = tx.backupKeys()
     // If an interrupted pre-PROMOTED promotion already wrote an active bundle matching `tx.stagedNamespace`
     // (and remote reconciliation above confirmed it is NOT revoked!), preserve its committed `generation` so
     // `commitBundle` cleanly writes `generation + 1` instead of colliding on `generation = 1`!
@@ -652,12 +609,14 @@ internal suspend fun AndroidHaydnBetaController.resumePendingRestoreTransaction(
                 pendingHandlePublications = onboardingPublications(chosenHandle, cleanName, tx.relayUrls),
                 // Audit Codex R12-H04: restored accounts start with handleDiscoveryReconciled=false so we never falsely report invitation-only!
                 handleDiscoveryReconciled = tx.isFreshCreate,
+                askedOwnAccountAtMs = PlatformCrypto.nowEpochMillis(),
+                accountLockHex = tx.accountLockHex,
             ).let { if (tx.isFreshCreate) it else it.withNothingRestoredYet() }
-                .let { if (tx.isFreshCreate || !tx.revokeOtherDevices) it else it.withOtherDevicesRemoved() },
+                .let { if (tx.isFreshCreate) it else if (tx.revokeOtherDevices) it.withOtherDevicesRemoved() else it.copy(oldPhoneStays = true) },
         )
     }
     // The account can't make these again, so it only counts as ready once they are saved.
-    backupKeys?.let { (dir, archive) ->
+    backupKeys.let { (dir, archive) ->
         stateStore.saveBackupSubkeys(tx.accountIdHex, dir, archive)
         dir.fill(0)
         archive.fill(0)
@@ -702,7 +661,7 @@ private fun AndroidHaydnBetaController.checkAccount(loaded: PersistedBetaBundle,
         .put("mode", JSONObject().put("kind", "existing").put("account", app.meAccountIdHex))
         .toString()
         .toByteArray(Charsets.UTF_8)
-    return CoppiceAccount.open(cfg, accountKeyStore(ns)).use { acct ->
+    return sdkRoom.use("account", make = { CoppiceAccount.open(cfg, accountKeyStore(ns)) }) { acct ->
         var status = decodeOk(acct.call("""{"op":"status"}""".toByteArray()))
         check(!status.optBoolean("retired", false)) {
             "Local Coppice account credential is retired; restore with your 24 recovery words."
@@ -755,14 +714,7 @@ private fun AndroidHaydnBetaController.checkAccount(loaded: PersistedBetaBundle,
             reconciled = loaded.copy(
                 myLatestStatementJson = finalJson,
                 pendingOwnAccountStatements = emptyList(),
-                conversationMeta = loaded.conversationMeta.mapValues { (_, m) ->
-                    val existing = m.pendingEndpointStatements[app.meAccountIdHex].orEmpty()
-                    m.copy(
-                        pendingEndpointStatements = m.pendingEndpointStatements +
-                            (app.meAccountIdHex to (existing + sortedPending)),
-                        egressFenced = if (revDetected) true else m.egressFenced,
-                    )
-                },
+                conversationMeta = if (revDetected) loaded.conversationMeta.mapValues { (_, m) -> m.copy(egressFenced = true) } else loaded.conversationMeta,
                 outboxDrafts = reconciledOutbox,
                 appState = if (revDetected) {
                     loaded.appState.copy(

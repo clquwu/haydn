@@ -31,15 +31,11 @@ object WakeUps {
      * [onCall] is the call this phone is on with that person, if any. The other phone doesn't hear which call began or ended.
      */
     fun kindOf(event: HaydnEvent, nowMs: Long, onCall: String?): WakeKind? = if (event.expiresAtMs?.let { it <= nowMs } == true) null else when (val kind = event.kind) {
-        is EventKind.Text, is EventKind.VoiceNote, is EventKind.FileCard, is EventKind.ViewOnce -> WakeKind.MESSAGE
+        is EventKind.Text, is EventKind.VoiceNote, is EventKind.FileCard, is EventKind.LargeFile, is EventKind.ViewOnce -> WakeKind.MESSAGE
         // One that was sent late doesn't ring, but the missed call is news.
         is EventKind.CallOffer -> if (event.isCurrentCall(nowMs) && onCall == kind.callIdHex) WakeKind.CALL else WakeKind.MESSAGE
+        is EventKind.GroupRing -> if (event.isCurrentCall(nowMs)) WakeKind.CALL else WakeKind.MESSAGE
         is EventKind.CallEnd -> WakeKind.CALL_END.takeIf { event.isCurrentCall(nowMs) && (onCall == null || onCall == kind.callIdHex) }
-        // Joining a call that already rang is no reason to ring again.
-        is EventKind.GroupSync -> kind.payloadJson?.takeIf { kind.action == "message" || kind.action == "call" }
-            ?.let { runCatching { HaydnEvent.decode(it.hexToBytes()) }.getOrNull() }
-            ?.takeIf { it.kind !is EventKind.GroupSync }
-            ?.let { kindOf(it, nowMs, onCall) }
         else -> null
     }
 }
@@ -47,6 +43,8 @@ object WakeUps {
 /** Up to when each wake channel was read, by the phone's clock. [behind] are the ones where that is longer ago than [others]. */
 class ReadUpTo(private val others: Long = 0, private val behind: Map<String, Long> = emptyMap()) {
     fun of(channel: String): Long = behind[channel] ?: others
+
+    fun withRead(channel: String, atMs: Long) = ReadUpTo(others, behind + (channel to atMs))
 
     /** After a sync that began at [startedAtMs] and read everything but the [unread] channels. */
     fun after(startedAtMs: Long, unread: Collection<String>) = ReadUpTo(startedAtMs, unread.associateWith(::of))

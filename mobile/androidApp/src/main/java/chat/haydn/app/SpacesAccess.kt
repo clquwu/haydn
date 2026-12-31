@@ -54,21 +54,13 @@ internal fun SpaceManifestInfo.accessOf(member: SpaceMemberInfo): SpaceAccess {
 }
 
 internal suspend fun SpaceManifestInfo.accessFor(
-    me: String, loadPage: suspend (Int) -> SpaceMembersPage?,
+    me: String, loadFirst: suspend () -> SpaceMembersPage?,
 ): SpaceAccess {
     if (me.isBlank()) return SpaceAccess()
     if (founderAccountHex == me || me in adminAccounts) return SpaceAccess(EVERYTHING, owner = founderAccountHex == me)
-    var cursor = 0
-    while (true) {
-        val page = loadPage(cursor) ?: return defaultMemberAccess
-        val member = (listOfNotNull(page.me) + page.members).firstOrNull { it.accountIdHex == me }
-        if (member != null) return accessOf(member)
-        cursor = page.nextCursor?.takeIf { it > cursor && page.members.isNotEmpty() } ?: return SpaceAccess()
-    }
+    val page = loadFirst() ?: return defaultMemberAccess
+    return if (page.me.accountIdHex == me) accessOf(page.me) else SpaceAccess()
 }
-
-internal suspend fun SpaceManifestInfo.canRotateInvite(me: String, loadPage: suspend (Int) -> SpaceMembersPage?) =
-    accessFor(me, loadPage).channels
 
 internal class SpaceRoster(me: String, known: SpaceAccess? = null) {
     var firstPage by mutableStateOf<Result<SpaceMembersPage>?>(null)
@@ -76,13 +68,13 @@ internal class SpaceRoster(me: String, known: SpaceAccess? = null) {
     var loaded = false
 
     /** Without an answer the permissions stay as they were, and it asks again until there is one. */
-    suspend fun load(manifest: SpaceManifestInfo, me: String, retryMs: Long = 5_000, loadPage: suspend (Int) -> Result<SpaceMembersPage>) {
+    suspend fun load(manifest: SpaceManifestInfo, me: String, retryMs: Long = 5_000, loadFirst: suspend () -> Result<SpaceMembersPage>) {
         var pauseMs = retryMs
         while (!loaded) {
             var failed = false
-            val found = manifest.accessFor(me) { cursor ->
-                val result = loadPage(cursor)
-                if (cursor == 0) firstPage = result
+            val found = manifest.accessFor(me) {
+                val result = loadFirst()
+                firstPage = result
                 if (result.isFailure) failed = true
                 result.getOrNull()
             }
@@ -111,7 +103,7 @@ internal fun rememberSpaceRoster(
         if (space == null) return@LaunchedEffect
         val showMembers = request?.page == SpaceSheet.Info
         lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
-            roster.load(space.manifest, me) { controller.spaceMembers(space.id, it) }
+            roster.load(space.manifest, me) { controller.spaceMembers(space.id, 0) }
             known[0] = roster.access
             if (showMembers && roster.firstPage?.isSuccess != true) {
                 roster.firstPage = controller.spaceMembers(space.id, 0)

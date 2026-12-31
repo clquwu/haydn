@@ -32,8 +32,6 @@ object Argon2id {
         outputLength: Int = 32,
         secret: ByteArray = ByteArray(0),
         associatedData: ByteArray = ByteArray(0),
-        /** As in backup files from before December 2026: the first segment took its addresses two places too early. */
-        addressesOfOldFiles: Boolean = false,
     ): ByteArray {
         require(parallelism in 1..255) { "Invalid Argon2id parallelism: $parallelism" }
         require(iterations >= 1) { "Invalid Argon2id iterations: $iterations" }
@@ -126,14 +124,13 @@ object Argon2id {
                             val prevBlockPos = (lane * laneLength + prevOffset) * 128
 
                             val pseudoRand: Long = if (dataIndependent) {
-                                val place = if (addressesOfOldFiles) index - startIndex else index
-                                if (addrCounter == 0L || place % 128 == 0) {
+                                if (addrCounter == 0L || index % 128 == 0) {
                                     addrCounter++
                                     addrInput[6] = addrCounter
                                     compress(zeroBlock, 0, addrInput, 0, addrBlock, 0, tmpR, tmpZ, xorDst = false)
                                     compress(zeroBlock, 0, addrBlock, 0, addrBlock, 0, tmpR, tmpZ, xorDst = false)
                                 }
-                                addrBlock[place % 128]
+                                addrBlock[index % 128]
                             } else {
                                 memory[prevBlockPos]
                             }

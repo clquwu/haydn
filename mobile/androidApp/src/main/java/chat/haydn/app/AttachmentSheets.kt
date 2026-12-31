@@ -10,18 +10,13 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.sizeIn
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -52,7 +47,6 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
 import chat.haydn.shared.VoiceDraftState
 import chat.haydn.ui.haydn.HaydnReveal
-import chat.haydn.ui.haydn.quickReactions
 
 /** A finished voice note is never 0 seconds long. */
 internal fun voiceSeconds(durationMs: Int): Int = (durationMs / 1000).coerceAtLeast(1)
@@ -152,6 +146,8 @@ fun VoiceRecorderBar(
 
 @Composable
 internal fun AttachmentSheet(
+    /** How large a file can be in this chat. */
+    most: String,
     onDismiss: () -> Unit, onPhoto: () -> Unit, onFile: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
@@ -166,11 +162,11 @@ internal fun AttachmentSheet(
             verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
             AttachmentOption(
-                Icons.Rounded.Image, "Photo", "Choose up to $MOST_PHOTOS photos or GIFs",
+                Icons.Rounded.Image, "Photo", "Choose up to $MOST_PHOTOS photos, GIFs or videos",
                 RoundedCornerShape(20.dp, 20.dp, 6.dp, 6.dp), onPhoto,
             )
             AttachmentOption(
-                Icons.Rounded.AttachFile, "File", "Documents, PDFs or other files up to 7 MB",
+                Icons.Rounded.AttachFile, "File", "Documents, PDFs or other files up to $most",
                 RoundedCornerShape(6.dp, 6.dp, 20.dp, 20.dp), onFile,
             )
         }
@@ -200,23 +196,3 @@ private fun AttachmentOption(
     }
 }
 
-@Composable
-internal fun QuickReactions(enabled: Boolean = true, onReact: (String) -> Unit) {
-    Surface(shape = CircleShape, color = MaterialTheme.colorScheme.surfaceContainerHigh) {
-        Row(
-            Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(4.dp),
-            horizontalArrangement = Arrangement.SpaceEvenly,
-        ) {
-            quickReactions.forEach { emoji ->
-                Box(
-                    Modifier.clip(CircleShape)
-                        .clickable(enabled = enabled, role = Role.Button, onClickLabel = "React") { onReact(emoji) }
-                        .sizeIn(minWidth = 48.dp, minHeight = 48.dp).padding(6.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(emoji, style = MaterialTheme.typography.titleLarge)
-                }
-            }
-        }
-    }
-}

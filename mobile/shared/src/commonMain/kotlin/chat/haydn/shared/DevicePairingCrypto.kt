@@ -82,11 +82,15 @@ object DevicePairingCrypto {
         else -> null
     }
 
+    /** The phone and four browsers. The record of an account names all of them, and has to fit into the hello of a new chat. */
+    const val MAX_DEVICES = 5
+    const val TOO_MANY_BROWSERS = "You can link up to 4 browsers. Remove one, then try again."
+
     /** Whether the account has to authorize [publicKey]. An approval that was interrupted finds it among [devices] already. */
     fun mustAuthorize(publicKey: String, devices: List<String>): Boolean {
         require(publicKey.isNotEmpty()) { "The device has no key." }
         if (publicKey in devices) return false
-        require(devices.size < 15) { "Maximum of 15 linked devices reached." }
+        require(devices.size < MAX_DEVICES) { TOO_MANY_BROWSERS }
         return true
     }
 

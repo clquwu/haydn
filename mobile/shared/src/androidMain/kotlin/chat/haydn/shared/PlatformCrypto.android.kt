@@ -1,9 +1,13 @@
 package chat.haydn.shared
 
+import java.security.KeyPairGenerator
 import java.security.MessageDigest
 import java.security.SecureRandom
+import java.security.Signature
+import java.security.spec.ECGenParameterSpec
 import java.text.Normalizer
 import javax.crypto.Cipher
+import javax.crypto.KeyAgreement
 import javax.crypto.SecretKeyFactory
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.PBEKeySpec
@@ -64,4 +68,19 @@ actual object PlatformCrypto {
         Normalizer.normalize(input, Normalizer.Form.NFKD)
 
     actual fun nowEpochMillis(): Long = System.currentTimeMillis()
+
+    actual fun newSigningKey(): SigningKey {
+        val pair = KeyPairGenerator.getInstance("EC").apply { initialize(ECGenParameterSpec("secp256r1"), rng) }.generateKeyPair()
+        return SigningKey(pair.private.encoded, P256.publicBytes(pair.public))
+    }
+
+    actual fun sign(privateKey: ByteArray, data: ByteArray): ByteArray =
+        Signature.getInstance("SHA256withECDSA").run { initSign(P256.privateKey(privateKey), rng); update(data); sign() }
+
+    actual fun verifies(publicKey: ByteArray, data: ByteArray, signature: ByteArray): Boolean = runCatching {
+        Signature.getInstance("SHA256withECDSA").run { initVerify(P256.publicKey(publicKey)); update(data); verify(signature) }
+    }.getOrDefault(false)
+
+    actual fun agree(privateKey: ByteArray, publicKey: ByteArray): ByteArray =
+        KeyAgreement.getInstance("ECDH").run { init(P256.privateKey(privateKey)); doPhase(P256.publicKey(publicKey), true); generateSecret() }
 }

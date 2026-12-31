@@ -10,6 +10,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
@@ -38,7 +39,7 @@ internal fun SpacesSheet(
     val channelId = request.channelId
     val page = request.page
     if (!roster.access.channels && page in setOf(SpaceSheet.Channel, SpaceSheet.Invite) ||
-        page == SpaceSheet.Vault && space?.isAdmin(state.meAccountIdHex) != true) {
+        page == SpaceSheet.Vault && space?.isAdmin() != true) {
         LaunchedEffect(request) { navigate(null) }
         return
     }
@@ -53,11 +54,11 @@ internal fun SpacesSheet(
             SpaceSheet.Add -> {
                 SheetRow("Create Space", Icons.Rounded.Add) { navigate(SpaceSheet.Create) }
                 SheetRow("Join Space", Icons.Rounded.GroupAdd) { navigate(SpaceSheet.Join) }
-                WaitingSpaces(state, controller, action)
+                WaitingSpaces(state, controller, action, joined)
             }
             SpaceSheet.Create, SpaceSheet.Join -> {
                 val create = page == SpaceSheet.Create
-                val fields = remember { SpaceFormFields(hub, invite) }
+                val fields = remember { SpaceFormFields(hub, invite, state.nameInSpaces) }
                 val name = fields.name
                 val detail = fields.detail
                 val address = fields.address
@@ -76,9 +77,15 @@ internal fun SpacesSheet(
                     enabled = !action.busy, singleLine = true, keyboardOptions = keyboard, isError = linkInput && parsed == null)
                 if (create) LimitedField(detail, "Description (optional)", MAX_DESCRIPTION, enabled = !action.busy)
                 else SheetTextField(detail, "Invite code", enabled = !action.busy, singleLine = true, keyboardOptions = keyboard)
-                SheetTextField(address, "Space hub address", enabled = !action.busy, singleLine = true,
-                    isError = origin == null)
+                val myName = fields.myName.value()
+                SheetTextField(fields.myName, "Your name in this Space", enabled = !action.busy, singleLine = true,
+                    isError = myName.isEmpty() || !DisplayNamePolicy.fits(myName), supportingText = { Text("Its members and servers see it.") })
+                var addressFocused by remember { mutableStateOf(false) }
+                Box(Modifier.onFocusChanged { addressFocused = it.hasFocus }) {
+                    SheetTextField(address, "Space hub address", enabled = !action.busy, singleLine = true, isError = origin == null)
+                }
                 if (origin == null) SheetHint("Use an HTTPS address or a local test hub.")
+                val code = if (create) codeForServer(origin, addressFocused, controller, action.busy, asBackup = false) else null
                 val backups = fields.backupsOf(origin)
                 if (!create && backups.isNotEmpty()) {
                     SheetHint("If it doesn’t answer, Haydn asks ${backups.joinToString(" or ") { it.substringAfter("://") }}.")
@@ -87,18 +94,20 @@ internal fun SpacesSheet(
                     else id.matches(Regex("[a-zA-Z0-9_-]{1,64}")) && detail.value().isNotBlank()
                 Button(
                     onClick = {
-                        if (origin != null) action.run("Connecting…", "Check the hub address and Space details.") {
+                        // On a hub that doesn't know this account yet, the phone has to compute something first.
+                        if (origin != null) action.run(if (create) "Creating your Space…" else "Joining the Space…", "Check the hub address and Space details.") {
                             val result = if (create) {
                                 if (state.spaceHubUrls.firstOrNull() != origin) {
                                     controller.setSpaceHubUrls((listOf(origin) + state.spaceHubUrls.drop(1)).distinct()).getOrThrow()
                                 }
-                                controller.createSpace(id, detail.value())
-                            } else controller.joinSpace(id, detail.value(), origin, backups)
+                                controller.createSpace(id, detail.value(), myName, code?.typed.orEmpty())
+                                    .onFailure { if (it is SpaceCodeException) code?.isNeeded = true }
+                            } else controller.joinSpace(id, detail.value(), origin, backups, myName)
                             joined(result.getOrThrow())
                             null
                         }
                     },
-                    modifier = SheetControl, enabled = !action.busy && valid && origin != null,
+                    modifier = SheetControl, enabled = !action.busy && valid && origin != null && myName.isNotEmpty() && DisplayNamePolicy.fits(myName),
                 ) { Text(page.title) }
             }
             SpaceSheet.Channel -> if (space != null) {
@@ -123,14 +132,17 @@ internal fun SpacesSheet(
             SpaceSheet.Invite, SpaceSheet.Info -> if (space != null) {
                 Text(space.name, style = MaterialTheme.typography.titleMedium)
                 if (space.manifest.description.isNotBlank()) SheetHint(space.manifest.description)
-                val me = state.meAccountIdHex
+                val me = space.me
                 val info = page == SpaceSheet.Info
                 val desk = rememberSpaceDesk(space, roster.access, controller, action)
                 if (info) {
+                    if (space.isOverOnMain) SheetHint("The first server of this Space says that it was deleted, or that you aren’t in it any more. Another one hasn’t confirmed that, so what you have stays on this phone. You can leave the Space.")
+                    if (space.isMine && space.id !in state.spacesInBackup) NotInBackup(controller, action)
+                    if (space.isMine) space.hubsShortOfFiles()?.let { SheetHint(it) }
                     AlertsOf(space, controller, action)
                     SettingSwitchRow(
                         title = "Show my profile picture here",
-                        subtitle = if (me in state.pictures) "The members and servers of this Space can see it." else "You have none yet. Choose one in the settings.",
+                        subtitle = if (state.meAccountIdHex in state.pictures) "The members and servers of this Space can see it." else "You have none yet. Choose one in the settings.",
                         checked = space.showsMyPicture, enabled = !action.busy, modifier = Modifier.padding(horizontal = 4.dp),
                     ) { show ->
                         action.run("Saving…", "Could not save that.") {
@@ -145,7 +157,7 @@ internal fun SpacesSheet(
                         if (desk != null) EndingInvites(space, desk, action, share)
                     }
                     ExpandableRow("Hub settings", Icons.Rounded.Settings) {
-                        HubSettings(space, me == space.manifest.founderAccountHex, state.spaceHubUrls, controller, action)
+                        HubSettings(space, space.isMine, controller, action)
                     }
                 } else {
                     InviteDetails(space, action, share)
@@ -154,6 +166,43 @@ internal fun SpacesSheet(
                 }
             }
         }
+    }
+}
+
+/** A server may only take new Spaces with a code from whoever runs it. */
+internal class CodeForServer {
+    val input = TextFieldState()
+    var creators by mutableStateOf<SpaceCreators?>(null)
+    /** It refused, whatever it said before. */
+    var isNeeded by mutableStateOf(false)
+    val typed: String get() = input.value()
+}
+
+/**
+ * Says who may put Spaces on the server at [origin], with a field for the code if it wants one. The code goes with the
+ * address: no other server may get it. Asks once nobody is [typing] in the address any more, so that no other name hears of it.
+ */
+@Composable
+internal fun codeForServer(origin: String?, typing: Boolean, controller: HaydnBetaController, busy: Boolean, asBackup: Boolean): CodeForServer {
+    val code = remember(origin) { CodeForServer() }
+    LaunchedEffect(code, typing) {
+        if (origin != null && !typing && code.creators == null) code.creators = controller.whoCreatesSpaces(origin)
+    }
+    whoCreatesHint(code.creators, asBackup)?.let { SheetHint(it) }
+    if (code.isNeeded || whoCreatesHint(code.creators, asBackup) != null) {
+        SheetTextField(code.input, "Code for this server", enabled = !busy, singleLine = true,
+            keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, keyboardType = KeyboardType.Ascii),
+            supportingText = { Text("You can join Spaces there without one.") })
+    }
+    return code
+}
+
+internal fun whoCreatesHint(creators: SpaceCreators?, asBackup: Boolean): String? {
+    val (alone, invited) = if (asBackup) "put Spaces on it" to "To put a Space on this server" else "create Spaces on it" to "To create a Space on this server"
+    return when (creators) {
+        SpaceCreators.ME -> "Only the person who runs this server can $alone. If that’s you, enter your code. Otherwise, use the address of another server."
+        SpaceCreators.INVITED -> "$invited, you need a code from whoever runs it. Ask them for one, or use the address of another server."
+        SpaceCreators.EVERYBODY, null -> null
     }
 }
 
@@ -175,10 +224,11 @@ internal fun LimitedField(state: TextFieldState, label: String, most: Int, enabl
     SheetTextField(state, label, enabled = enabled, isError = length > most, supportingText = { Text("$length of $most characters") })
 }
 
-internal class SpaceFormFields(private val hub: String, private var invite: ParsedSpaceInvite?) {
+internal class SpaceFormFields(private val hub: String, private var invite: ParsedSpaceInvite?, usualName: String = "") {
     val name = TextFieldState(invite?.spaceId.orEmpty())
     val detail = TextFieldState(invite?.inviteCode.orEmpty())
     val address = TextFieldState(invite?.hubUrl ?: hub)
+    val myName = TextFieldState(usualName)
 
     /** The backup hubs in the link. Nobody there may hear of another Space, or the code for one, that was typed in. */
     fun backupsOf(origin: String?): List<String> = invite
@@ -248,6 +298,29 @@ private fun CreateChannel(space: BetaSpace, access: SpaceAccess, controller: Hay
     }, SheetControl, enabled = valid && access.canLimitTo(limited.toList()) && !action.busy) { Text("Create Channel") }
 }
 
+/** New Spaces are saved some hours later, so that their account and the real one don't act at the same moment. */
+@Composable
+private fun NotInBackup(controller: HaydnBetaController, action: EditorAction) {
+    SheetHint("This Space isn’t in your backup yet. Haydn usually adds it within 8 hours. If you lost this phone before that, you’d lose the Space.")
+    TextButton({
+        action.run("Backing up…", "Could not back up now. Check your connection and try again.") {
+            controller.syncRecoveryDirectoryNow().getOrThrow()
+            "This Space is in your backup."
+        }
+    }, SheetControl, enabled = !action.busy) { Text("Back up now") }
+}
+
+/** For the owner. Null while no hub is too full for its files. */
+internal fun BetaSpace.hubsShortOfFiles(): String? {
+    fun List<String>.names() = joinToString(" and ") { it.substringAfter("://") }
+    val (full, others) = hubs.partition { it in hubsWithoutRoom }
+    return when {
+        full.isEmpty() -> null
+        others.isEmpty() -> "There isn’t room for all files of this Space on its servers. Some older ones are missing."
+        else -> "There isn’t room for all files of this Space on ${full.names()}. Some older ones are only on ${others.names()}."
+    }
+}
+
 @Composable
 private fun InviteDetails(space: BetaSpace, action: EditorAction, share: (String) -> Unit) {
     val context = LocalContext.current
@@ -264,7 +337,7 @@ private fun InviteDetails(space: BetaSpace, action: EditorAction, share: (String
             HaydnQrPlate(payload = link, size = 216.dp, description = "Space invite QR code")
         }
         FilledTonalButton({
-            context.copySensitiveLink("Space invite link", link)
+            context.copySensitive("Space invite link", link)
         }, SheetControl, enabled = !action.busy) {
             Icon(Icons.Rounded.ContentCopy, null)
             Spacer(Modifier.width(8.dp))
@@ -284,7 +357,7 @@ private fun InviteDetails(space: BetaSpace, action: EditorAction, share: (String
                 SheetHint(label)
                 Text(value.ifBlank { "Unavailable" })
             }
-            IconButton({ context.copySensitiveLink(label, value) }, Modifier.size(48.dp),
+            IconButton({ context.copySensitive(label, value) }, Modifier.size(48.dp),
                 enabled = value.isNotBlank() && !action.busy) { Icon(Icons.Rounded.ContentCopy, "Copy $label") }
         }
     }
@@ -314,22 +387,9 @@ private fun RotateInvite(space: BetaSpace, controller: HaydnBetaController, acti
 }
 
 @Composable
-private fun HubSettings(space: BetaSpace, owner: Boolean, urls: List<String>, controller: HaydnBetaController, action: EditorAction) {
+private fun HubSettings(space: BetaSpace, owner: Boolean, controller: HaydnBetaController, action: EditorAction) {
     Text("Space hubs", style = MaterialTheme.typography.titleMedium)
     Text("Active · ${space.activeHubUrl}")
     if (owner) SpaceHubList(space, controller, action)
     else space.listedHubs.filterNot { it == space.activeHubUrl }.forEach { SheetHint("Backup · $it") }
-    val field = remember(urls) { TextFieldState(urls.joinToString("\n")) }
-    SheetTextField(field, "Default and fallback addresses", enabled = !action.busy, minLines = 2,
-        supportingText = { Text("One per line. These apply to all your Spaces.") })
-    val lines = field.value().lines().filter(String::isNotBlank)
-    val cleaned = lines.mapNotNull { canonicalizeOperatorOriginUrl(it) }
-    val valid = lines.isNotEmpty() && cleaned.size == lines.size
-    if (!valid) SheetHint("Enter a valid HTTPS address or a local test hub on each line.")
-    FilledTonalButton({
-        action.run("Saving…", "Could not save the hub addresses.") {
-            controller.setSpaceHubUrls(cleaned).getOrThrow()
-            "Hub addresses saved."
-        }
-    }, SheetControl, enabled = valid && !action.busy && urls != cleaned) { Text("Save hub addresses") }
 }

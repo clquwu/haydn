@@ -6,7 +6,7 @@ import kotlinx.serialization.json.Json
 /*
  * A chat can be on Quilibrium from its first record. Whoever asks for a chat puts a secret into the request, which only the
  * other person can read. Whoever accepts answers with a route that is encrypted with it. From then on, both leave the records of
- * the chat on the nodes, about 500 KB until it is set up. Older apps skip both, and then everything goes over the servers. The few
+ * the chat on the nodes, about 500 KB until it is set up. Without an answer to the secret, everything goes over the servers. The few
  * short letters of the setup always go over a server, because it has to be there for the accounts and the registration anyway.
  */
 

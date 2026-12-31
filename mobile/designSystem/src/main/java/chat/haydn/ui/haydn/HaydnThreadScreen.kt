@@ -39,7 +39,6 @@ import androidx.compose.foundation.text.input.clearText
 import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
-import androidx.compose.material.icons.automirrored.rounded.Reply
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.ArrowDownward
@@ -91,6 +90,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.draw.clip
 import chat.haydn.ui.model.ChatMessage
+import chat.haydn.ui.model.FileNote
 import chat.haydn.ui.model.DeliveryState
 import chat.haydn.ui.model.FixtureState
 import chat.haydn.ui.model.HaydnFixture
@@ -99,7 +99,6 @@ import chat.haydn.ui.model.firstLetter
 import chat.haydn.ui.model.label
 import chat.haydn.ui.variants.codex.LocalShowcase
 import chat.haydn.ui.variants.codex.MessageContent
-import chat.haydn.ui.variants.codex.Mono
 import chat.haydn.ui.variants.codex.Monogram
 import chat.haydn.ui.variants.codex.PixelFrame
 import chat.haydn.ui.variants.codex.TransferStyle
@@ -107,6 +106,7 @@ import chat.haydn.ui.variants.codex.runShape
 import java.time.LocalDate
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlin.math.roundToInt
 import androidx.compose.runtime.rememberCoroutineScope
 
 /**
@@ -118,7 +118,7 @@ import androidx.compose.runtime.rememberCoroutineScope
  */
 @Composable
 fun HaydnThreadScreen(
-    fixture: HaydnFixture = FixtureState.sample(privacyClaims = true),
+    fixture: HaydnFixture = FixtureState.sample(),
     modifier: Modifier = Modifier,
     darkTheme: Boolean = isSystemInDarkTheme(),
     colorSchemeOverride: ColorScheme? = null,
@@ -155,8 +155,13 @@ fun HaydnThreadScreen(
     onReplyToMessage: ((String) -> Unit)? = null,
     imageContent: (@Composable (ChatMessage) -> Unit)? = null,
     onReceiveGifUri: (suspend (Uri) -> Unit)? = null,
+    /** Shows a photo as large as the screen. */
+    onOpenPhoto: ((String) -> Unit)? = null,
     /** Opens a photo that can be viewed once. */
     onOpenOnce: ((String) -> Unit)? = null,
+    /** Where the large files are, by message. A tap on one that has a [FileNote.tapLabel] goes to [onTapFile]. */
+    fileNotes: Map<String, FileNote> = emptyMap(),
+    onTapFile: ((String) -> Unit)? = null,
     composerFooter: (@Composable () -> Unit)? = null,
 ) {
     HaydnTheme(darkTheme = darkTheme, colorSchemeOverride = colorSchemeOverride) {
@@ -280,13 +285,7 @@ fun HaydnThreadScreen(
                         if (onLoadOlder != null && message.id == fixture.messageAfterGap) OlderMessagesRow(older)
                         if (newDay) DayHeader(dayLabel(day, today))
                         if (message.isNotice) {
-                            Text(
-                                message.text.orEmpty(),
-                                Modifier.fillMaxWidth().padding(top = 14.dp),
-                                color = colors.onSurfaceVariant,
-                                style = type.labelMedium,
-                                textAlign = TextAlign.Center,
-                            )
+                            NoticeLine(message.text.orEmpty(), onOpenChatInfo.takeIf { message.opensMembers })
                         } else {
                             val isTarget = message.id == highlight
                             val voiceState = VoiceNoteState.forMessage(
@@ -315,12 +314,17 @@ fun HaydnThreadScreen(
                                         }
                                     },
                                 ) {
-                                    val inlineImage = imageContent != null && message.file?.let { it.isGif || it.isPhoto } == true
+                                    val note = fileNotes[message.id]
+                                    val inlineImage = imageContent != null && message.file?.let { it.isGif || it.isPhoto || it.videoSeconds != null } == true
+                                    val openPhoto = onOpenPhoto?.takeIf { message.file?.isPhoto == true && !message.viewOnce && note?.tapLabel == null }
                                     ReactionCorner(message, open) {
                                         Box {
                                             Surface(
                                                 modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)
-                                                    .messageActions("Message options", open, reply, links = linkActions(message.text))
+                                                    .messageActions(
+                                                        "Message options", open, reply, tapLabel = note?.tapLabel ?: openPhoto?.let { "Open photo" },
+                                                        tap = { if (note?.tapLabel != null) onTapFile?.invoke(message.id) else openPhoto?.invoke(message.id) }, links = linkActions(message.text),
+                                                    )
                                                     .semantics { stateDescription = message.sender(fixture.activeConversationTitle) },
                                                 border = when {
                                                     isTarget -> BorderStroke(2.dp, colors.primary)
@@ -375,7 +379,7 @@ fun HaydnThreadScreen(
                                                         message.voiceCaption?.let { Text(it, style = type.bodyLarge) }
                                                     } else {
                                                         val content = @Composable {
-                                                            MessageContent(fixture, message, TransferStyle.Ring) { text, normal ->
+                                                            MessageContent(fixture, message, TransferStyle.Ring, note) { text, normal ->
                                                                 val style = if (!message.deleted) normal
                                                                     else normal.copy(color = colors.onSurfaceVariant, fontStyle = FontStyle.Italic)
                                                                 if (time != null) TimestampedText(text, style, time)
@@ -385,6 +389,13 @@ fun HaydnThreadScreen(
                                                         if (quotedText) QuotedText(message.replyPreview.orEmpty(), message.fromMe, content)
                                                         else content()
                                                     }
+                                                    // A file and a video say it themselves.
+                                                    if (inlineImage && message.file?.videoSeconds == null || message.viewOnce || message.voiceDurationSecs != null) note?.text?.let {
+                                                        Text(
+                                                            listOfNotNull(it, note.progress?.let { part -> "${(part * 100).roundToInt()}%" }).joinToString(" · "),
+                                                            Modifier.padding(horizontal = 8.dp, vertical = 2.dp), style = type.labelMedium, color = colors.onSurfaceVariant,
+                                                        )
+                                                    }
                                                 }
                                             }
                                             messageBar?.takeIf { it.messageId == message.id }?.let { MessageBar(it, message.fromMe) }
@@ -393,7 +404,7 @@ fun HaydnThreadScreen(
                                 }
 
                                 val delivery = message.delivery
-                                val incomplete = delivery == DeliveryState.Failed || delivery is DeliveryState.SentToSome
+                                val incomplete = delivery == DeliveryState.Failed
                                 if (delivery != null && (message == lastOutgoing || incomplete)) {
                                     DeliveryReceipt(delivery, message.timeLabel, trust is TrustState.KeyChanged)
                                 }
@@ -405,25 +416,20 @@ fun HaydnThreadScreen(
                 if (onLoadOlder != null) item { OlderMessagesRow(older) }
                 item {
                     HaydnReveal(showPrivacyBanner && !paused) {
-                        val privateChat = fixture.privacyClaims && !fixture.hasPreEnrollmentPlaintextIntro
                         Row(
                             Modifier.fillMaxWidth().padding(vertical = 4.dp),
                             horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Icon(
-                                if (privateChat) Icons.Rounded.Lock else Icons.Rounded.Info,
+                                if (fixture.isEnrolling) Icons.Rounded.Info else Icons.Rounded.Lock,
                                 null,
                                 Modifier.size(14.dp),
                                 tint = colors.onSurfaceVariant,
                             )
                             Text(
-                                when {
-                                    fixture.hasPreEnrollmentPlaintextIntro -> "The username service could read the first hello"
-                                    fixture.isEnrolling -> "Your messages will wait on this phone until setup finishes"
-                                    !fixture.privacyClaims -> "Preview · Messages aren’t encrypted"
-                                    else -> "Only people in this chat can read messages"
-                                },
+                                if (fixture.isEnrolling) "Your messages will wait on this phone until setup finishes"
+                                else "Only people in this chat can read messages",
                                 color = colors.onSurfaceVariant,
                                 style = type.labelMedium,
                                 textAlign = TextAlign.Center,
@@ -502,7 +508,6 @@ private fun DeliveryReceipt(delivery: DeliveryState, time: String, keyChanged: B
     val statusText = when (delivery) {
         is DeliveryState.Read -> delivery.label()
         is DeliveryState.Held -> "Held · $time"
-        is DeliveryState.SentToSome -> "${delivery.label()} · $time"
         else -> time
     }
     val a11yLabel = when (delivery) {
@@ -555,6 +560,7 @@ internal fun ChatMessage.spoken(chat: String): String {
         file == null -> null
         file.isGif -> "GIF"
         file.isPhoto -> "Photo"
+        file.videoSeconds != null -> "Video"
         else -> "File ${file.name}"
     }
     val what = listOfNotNull(kind, text ?: voiceCaption).joinToString(", ")

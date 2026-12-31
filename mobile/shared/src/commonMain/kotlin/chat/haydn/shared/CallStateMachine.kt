@@ -57,7 +57,8 @@ data class ActiveCallState(
     val frontCamera: Boolean = true,
     val liveMediaActive: Boolean = false,
     val iceMode: IceTransportMode = IceTransportMode.RELAY_ONLY,
-    val turnServerLabel: String = "",
+    /** The others may see this phone's address. It stays that way when one of them hides theirs and [iceMode] changes. */
+    val showsAddress: Boolean = false,
     val turnServers: List<TurnCredentials> = emptyList(),
     /** `host:port` of the one that tells this phone its address while none of [turnServers] can. Never when it hides that. */
     val addressServers: List<String> = emptyList(),
@@ -70,12 +71,22 @@ data class ActiveCallState(
     val endReason: String? = null,
 ) {
     val hasRoomForCamera: Boolean get() = cameras.size < MAX_CALL_CAMERAS
+
+    /** This phone has begun to connect, so its network settings can't change any more without ending the call. */
+    val isConnecting: Boolean get() = phase == CallPhase.OUTGOING_RINGING || phase == CallPhase.CONNECTING || phase == CallPhase.ACTIVE
 }
 
 /** Each phone sends its video to everybody itself, so more would be too much for it and its connection. */
 const val MAX_CALL_CAMERAS = 4
 
 data class CallCamera(val account: String, val name: String)
+
+/** Whether it leads through a call server, so that it tells nobody this phone's address. */
+internal fun isRelayCandidate(candidate: String): Boolean {
+    val tokens = candidate.trim().lowercase().split(Regex("\\s+"))
+    val typ = tokens.indexOf("typ")
+    return typ >= 0 && tokens.getOrNull(typ + 1) == "relay"
+}
 
 /**
  * Pure KMP WebRTC + TURN call state machine and strict IP-privacy ICE candidate filter.
@@ -92,15 +103,9 @@ class CallStateMachine {
      * `typ host`, `typ srflx`, and `typ prflx` are strictly dropped to prevent IP leakage.
      */
     fun allowIceCandidate(candidate: String, mode: IceTransportMode = current.iceMode): Boolean {
-        val trimmed = candidate.trim()
-        if (trimmed.isEmpty()) return false
         return when (mode) {
-            IceTransportMode.DIRECT_WITH_TURN_FALLBACK -> true
-            IceTransportMode.RELAY_ONLY -> {
-                val tokens = trimmed.lowercase().split(Regex("\\s+"))
-                val typIndex = tokens.indexOf("typ")
-                typIndex >= 0 && tokens.getOrNull(typIndex + 1) == "relay"
-            }
+            IceTransportMode.DIRECT_WITH_TURN_FALLBACK -> candidate.isNotBlank()
+            IceTransportMode.RELAY_ONLY -> isRelayCandidate(candidate)
         }
     }
 
@@ -108,22 +113,6 @@ class CallStateMachine {
      * Start an outgoing voice or video call using all healthy operator TURN servers.
      * Fails closed if [hideIpFromContacts] is true and no TURN server credentials are available!
      */
-    fun startOutgoing(
-        callIdHex: String,
-        conversationId: String,
-        peerName: String,
-        video: Boolean,
-        hideIpFromContacts: Boolean,
-        turn: TurnCredentials?,
-    ): Result<ActiveCallState> = startOutgoingMultiTurn(
-        callIdHex = callIdHex,
-        conversationId = conversationId,
-        peerName = peerName,
-        video = video,
-        hideIpFromContacts = hideIpFromContacts,
-        turnServers = listOfNotNull(turn),
-    )
-
     fun startOutgoingMultiTurn(
         callIdHex: String,
         conversationId: String,
@@ -156,11 +145,6 @@ class CallStateMachine {
                 ),
             )
         }
-        val label = when (validTurn.size) {
-            0 -> ""
-            1 -> "1 call server"
-            else -> "${validTurn.size} call servers"
-        }
         current = ActiveCallState(
             callIdHex = callIdHex,
             conversationId = conversationId,
@@ -172,7 +156,7 @@ class CallStateMachine {
             muted = false,
             speakerOn = effectiveVideo,
             iceMode = iceMode,
-            turnServerLabel = label,
+            showsAddress = iceMode != IceTransportMode.RELAY_ONLY,
             turnServers = validTurn,
             addressServers = addressServers.takeIf { iceMode != IceTransportMode.RELAY_ONLY }.orEmpty(),
             began = TimeSource.Monotonic.markNow(),
@@ -213,20 +197,18 @@ class CallStateMachine {
             videoEnabled = effectiveVideo,
             speakerOn = effectiveVideo,
             iceMode = mode,
+            showsAddress = mode != IceTransportMode.RELAY_ONLY,
             remoteOfferSdp = sdp,
             began = TimeSource.Monotonic.markNow(),
         )
         return current
     }
 
-    /** Accept an incoming ringing call (fails closed if RELAY_ONLY and TURN is missing). */
-    fun acceptIncoming(
-        withVideo: Boolean,
-        turn: TurnCredentials?,
-    ): Result<ActiveCallState> = acceptIncomingMultiTurn(
-        withVideo = withVideo,
-        turnServers = listOfNotNull(turn),
-    )
+    /** While it only rings, nobody has this phone's address yet. If it is answered, it goes through a server for calls. */
+    fun hideAddress(): ActiveCallState {
+        if (current.phase == CallPhase.INCOMING_RINGING) current = current.copy(iceMode = IceTransportMode.RELAY_ONLY, showsAddress = false)
+        return current
+    }
 
     fun acceptIncomingMultiTurn(
         withVideo: Boolean,
@@ -243,18 +225,12 @@ class CallStateMachine {
                 IllegalStateException("Can’t answer. No server is available to hide your IP address."),
             )
         }
-        val label = when (validTurn.size) {
-            0 -> ""
-            1 -> "1 call server"
-            else -> "${validTurn.size} call servers"
-        }
         val effectiveVideo = if (current.isGroupCall) false else withVideo
         current = current.copy(
             phase = CallPhase.CONNECTING,
             remoteVideo = effectiveVideo && current.videoEnabled,
             videoEnabled = effectiveVideo,
             speakerOn = effectiveVideo,
-            turnServerLabel = label,
             turnServers = validTurn,
             addressServers = addressServers.takeIf { current.iceMode != IceTransportMode.RELAY_ONLY }.orEmpty(),
         )
@@ -273,13 +249,6 @@ class CallStateMachine {
             }
             val effectiveMode = if (peerRequestsRelayOnly) IceTransportMode.RELAY_ONLY else current.iceMode
             current = current.copy(phase = CallPhase.CONNECTING, iceMode = effectiveMode, remoteVideo = video && !current.isGroupCall)
-        }
-        return current
-    }
-
-    fun onRemoteAnswer(callIdHex: String, nowMs: Long): ActiveCallState {
-        if (current.callIdHex == callIdHex && current.phase == CallPhase.OUTGOING_RINGING) {
-            current = current.copy(phase = CallPhase.ACTIVE, startedAtMs = nowMs)
         }
         return current
     }

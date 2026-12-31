@@ -21,7 +21,7 @@ internal fun messageTime(sentAtMs: Long, nowMs: Long): Long = maxOf(FIRST_MESSAG
 
 fun BetaMessage.isGif(): Boolean = isGifFile(fileName, fileMimeType)
 
-/** At the end of the name of an animated WebP that somebody chose as a GIF. Older apps show it as a still photo. */
+/** At the end of the name of an animated WebP that somebody chose as a GIF. */
 const val ANIMATED_WEBP = ".gif.webp"
 
 fun isGifFile(name: String?, mime: String?): Boolean =
@@ -30,6 +30,7 @@ fun isGifFile(name: String?, mime: String?): Boolean =
 fun BetaMessage.imageLabel(): String? = when {
     isGif() -> "GIF"
     fileMimeType?.startsWith("image/", ignoreCase = true) == true -> "Photo"
+    video != null -> "Video"
     else -> null
 }
 
@@ -39,13 +40,6 @@ fun BetaMessage.summary(): String? = if (viewOnce) (if (isDeleted) "Photo opened
         voiceDurationMs != null -> "Voice note"
         else -> fileName?.takeIf { it.isNotBlank() }
     }
-
-/** For a message that not everyone in the group has. After a restore it isn't known any more who that was. */
-fun BetaMessage.sentToSomeLabel(): String = when (notSentToNames.size) {
-    0 -> "Sent to some people"
-    1 -> "Not sent to ${notSentToNames.single()}"
-    else -> "Not sent to ${notSentToNames.dropLast(1).joinToString()} and ${notSentToNames.last()}"
-}
 
 /** The message that a reply to [id] quotes, unless it is hidden on this phone. */
 internal fun List<BetaMessage>.quoted(id: String?): BetaMessage? =

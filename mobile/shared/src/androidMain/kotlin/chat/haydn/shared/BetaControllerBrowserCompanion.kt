@@ -210,7 +210,7 @@ private suspend fun AndroidHaydnBetaController.answerBrowserLocked(
     session.shown = null
     val chats = browserChats.of(bundle.appState, nowMs, bundle.reactionIndex)
     val order = chats.map { it.shown.id }
-    val locked = bundle.appState.conversations.filter { it.isLocked && !it.groupOnly }.map { it.id }
+    val locked = bundle.appState.conversations.filter { it.isLocked }.map { it.id }
     val changed = chats.map { it.shown to it.digest }.filter { (chat, digest) -> session.digests[chat.id] != digest }
     fun upToDate() {
         session.shown = now
@@ -244,7 +244,7 @@ private suspend fun AndroidHaydnBetaController.sendForBrowserLocked(deviceId: St
     val link = bundle.browserLinks[deviceId] ?: return false
     if (request.id in link.doneRequestIds) return true
     val chat = bundle.appState.conversations.firstOrNull { it.id == request.chat }
-        ?.takeIf { !it.isLocked && !it.groupOnly && !it.isReadOnlyArchive } ?: return false
+        ?.takeIf { !it.isLocked && !it.isReadOnlyArchive } ?: return false
     fun isSaved() = bundle.appState.conversations.any { it.id == chat.id && it.messages.any { m -> m.eventIdHex == request.id } }
     suspend fun send() = sendTextLocked(chat.id, request.text, request.replyTo, eventId = request.id)
         .orSaved { runCatching { reloadState(); isSaved() } }

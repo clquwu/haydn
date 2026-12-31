@@ -67,13 +67,16 @@ object SyncPollingPolicy {
     }
 
     fun hasActiveEnrollment(state: HaydnAppState): Boolean =
-        state.connectingMembers || state.conversations.any { !it.isReadOnlyArchive && !it.isLocalCoppiceBacked }
+        state.conversations.any { !it.isReadOnlyArchive && !it.isLocalCoppiceBacked }
 
-    fun hasPendingWork(state: HaydnAppState): Boolean =
+    /** Whoever just got an invite often answers at once. It lasts for a week, and asking this often would cost battery all that time. */
+    private const val FAST_AFTER_INVITE_MS = 15 * 60_000L
+
+    fun hasPendingWork(state: HaydnAppState, nowMs: Long): Boolean =
         state.pendingHandlePublishOrigins.isNotEmpty() ||
             state.pendingHandleUnpublishOrigins.isNotEmpty() ||
             state.handleDiscoveryUnknown ||
             state.pendingRequests.isNotEmpty() ||
             state.pendingHandleRequests.isNotEmpty() ||
-            !state.activeInviteCode.isNullOrBlank()
+            state.openInvites.any { nowMs - it.madeAtMs in 0 until FAST_AFTER_INVITE_MS }
 }

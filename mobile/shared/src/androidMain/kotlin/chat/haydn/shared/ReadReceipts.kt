@@ -4,7 +4,7 @@ import kotlinx.coroutines.launch
 
 /** The newest message of the other person in this chat, if they still have to hear that it was read. */
 private fun BetaConversation.unconfirmedRead(): String? =
-    if (isGroup || groupOnly || isReadOnlyArchive) null
+    if (isGroup || isReadOnlyArchive) null
     else messages.lastOrNull { !it.fromMe && !it.isNotice }?.eventIdHex?.takeIf { it != toldReadUpTo }
 
 /** [chatId] was on the screen. One receipt covers everything up to the newest message. */

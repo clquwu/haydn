@@ -159,17 +159,16 @@ class SpaceRetriesTest {
     @Test
     fun aSpaceIsMadeOnlyOnceWhenTheAnswerGetsLost() = runTest {
         fun club(id: String) = SpaceManifestInfo(id, "Club", founderAccountHex = "me")
-        // Made on another phone, with the same name.
-        val hub = mutableListOf(club("old"))
+        // What the account for this Space has there. The next Space has another account.
+        val hub = mutableListOf<SpaceManifestInfo>()
         var saved = Json.encodeToString(PersistedBetaBundle())
-        fun unsure() = Json.decodeFromString<PersistedBetaBundle>(saved).unsureSpaces["hub Club"]
-        fun note(had: Set<String>?) { saved = Json.encodeToString(PersistedBetaBundle(unsureSpaces = if (had == null) emptyMap() else mapOf("hub Club" to had))) }
+        fun unsure() = "hub" in Json.decodeFromString<PersistedBetaBundle>(saved).newSpaces["Club"]?.unsureHubs.orEmpty()
+        fun note(unsure: Boolean) { saved = Json.encodeToString(PersistedBetaBundle(newSpaces = mapOf("Club" to NewSpace(SpaceAccount("secret"), if (unsure) setOf("hub") else emptySet())))) }
         var silent = false
         var closed = false
         suspend fun create(make: () -> SpaceManifestInfo) = makeOnce(
-            unsure(), note = { if (!closed) note(it) }, list = { if (silent) throw IOException("gone") else hub.toList() },
-            isNew = { it.isNewSpace("me", "Club", emptySet()) }, make = make,
-        ).spaceId.also { note(null) }
+            unsure(), note = { if (!closed) note(it) }, made = { if (silent) throw IOException("gone") else hub.firstOrNull() }, make = make,
+        ).spaceId.also { note(false); hub.clear() }
         fun made(id: String) = club(id).also { hub += it }
         assertEquals("one", create { made("one") })
         assertEquals("two", create { made("two"); throw IOException("no answer") })
@@ -186,16 +185,13 @@ class SpaceRetriesTest {
         hub += club("five")
         closed = false
         assertEquals("five", create { error("a second one") })
-
-        val space = SpaceManifestInfo("s", "Club", founderAccountHex = "me")
-        assertTrue(space.isNewSpace("me", "Club", emptySet()))
-        assertFalse(space.isNewSpace("me", "Club", setOf("s")))
-        assertFalse(space.isNewSpace("other", "Club", emptySet()))
-        assertTrue(space.copy(manifestRevision = 2).isNewSpace("me", "Club", emptySet()))
+        // One that was refused before and is down now didn't make it, so another hub may be asked.
+        silent = true
+        assertFalse(assertFailsWith<IOException> { create { error("asked although it is down") } } is NotDoneException)
     }
 
     private fun hubs(vararg servers: ServerSocket) = HttpSpaceClient(
-        tokensByHub = ConcurrentHashMap(servers.associate { "${it.url}|me" to ("token" to Long.MAX_VALUE) }),
+        me = "me", tokensByHub = ConcurrentHashMap(servers.associate { "${it.url}|me" to ("token" to Long.MAX_VALUE) }),
     )
 
     @Test
@@ -211,10 +207,11 @@ class SpaceRetriesTest {
             }
         }
         val (first, second) = Hub() to Hub()
-        val noted = mutableMapOf<String, Set<String>>()
+        val noted = mutableSetOf<String>()
+        val told = mutableSetOf<String>()
         suspend fun create() = hubs(first.server, second.server).createSpace(
-            listOf(first.server.url, second.server.url), "me", "Club", "", "Me", known = emptySet(),
-            unsure = { noted[it] }, note = { attempt, had -> if (had == null) noted -= attempt else noted[attempt] = had },
+            listOf(first.server.url, second.server.url), "Club", "", "Me", unsure = noted.toSet(),
+            beforeAsking = { told += it }, note = { hub, unsure -> if (unsure) noted += hub else noted -= hub },
         )
         first.server.use { second.server.use {
             first.down = true
@@ -224,6 +221,7 @@ class SpaceRetriesTest {
             assertEquals(made, create())
             assertEquals(second.server.url, made.first)
             assertEquals(listOf(0, 1), listOf(first.spaces.size, second.spaces.size))
+            assertEquals(setOf(first.server.url, second.server.url), told, "deleting the account has to reach both")
             // Saved now, so the next one is made on the first hub again.
             noted.clear()
             assertEquals(first.server.url, create().first)
@@ -241,12 +239,13 @@ class SpaceRetriesTest {
             else socket.reply("200 OK", Json.encodeToString(SpaceManifestInfo("s", "Club", founderAccountHex = owner)).toByteArray())
         }
         val client = HttpSpaceClient(
+            me = me,
             proofSigner = { _, _, _, _ -> "proof" },
             tokensByHub = ConcurrentHashMap(listOf(first, second).associate { "${it.url}|$me" to ("token" to Long.MAX_VALUE) }),
         )
         first.use { second.use {
-            assertEquals(403, assertFailsWith<SpaceHttpStatusException> { client.transferOwner(listOf(second.url), me, "s", new) }.statusCode)
-            assertEquals(second.url to new, client.transferOwner(listOf(first.url, second.url), me, "s", new).let { it.first to it.second.founderAccountHex })
+            assertEquals(403, assertFailsWith<SpaceHttpStatusException> { client.transferOwner(listOf(second.url), "s", new) }.statusCode)
+            assertEquals(second.url to new, client.transferOwner(listOf(first.url, second.url), "s", new).let { it.first to it.second.founderAccountHex })
         } }
     }
 
@@ -263,11 +262,11 @@ class SpaceRetriesTest {
             }
         }.use { hub ->
             val client = hubs(hub)
-            val listed = client.listSpaces(listOf(hub.url), "me").second
-            assertEquals("Club", client.findIn(listed, hub.url, "me", "s")?.name)
-            assertTrue(runCatching { client.findIn(listed, hub.url, "me", "new") }.isFailure)
+            val listed = client.listSpaces(listOf(hub.url)).second
+            assertEquals("Club", client.findIn(listed, hub.url, "s")?.name)
+            assertTrue(runCatching { client.findIn(listed, hub.url, "new") }.isFailure)
             isThere = false
-            assertNull(client.findIn(listed, hub.url, "me", "new"))
+            assertNull(client.findIn(listed, hub.url, "new"))
         }
     }
 
@@ -279,15 +278,15 @@ class SpaceRetriesTest {
             socket.reply("200 OK", (if ("/manifest" in head) Json.encodeToString(there) else "[]").toByteArray())
         }.use { hub ->
             val client = hubs(hub)
-            assertEquals(club, client.findIn(emptyList(), hub.url, "me", "s"))
+            assertEquals(club, client.findIn(emptyList(), hub.url, "s"))
             // What a hub tells everybody.
             there = club.copy(inviteCode = "", adminAccounts = emptyList())
-            assertNull(client.findIn(emptyList(), hub.url, "me", "s"))
+            assertNull(client.findIn(emptyList(), hub.url, "s"))
         }
     }
 
     @Test
-    fun anOlderHubDoesNotSilentlyLetEverybodyPost() {
+    fun aHubDoesNotSilentlyLetEverybodyPost() {
         fun space(needs: Long) = SpaceManifestInfo("s", "Club", channels = listOf(SpaceChannelInfo("news", "News", minSendPerm = needs)))
         val (everyone, admins) = 2L to 128L
         assertTrue(space(admins or everyone).lets(admins, "news") && space(everyone).lets(everyone, "news"))
@@ -303,9 +302,42 @@ class SpaceRetriesTest {
             bodies += body
             socket.reply("200 OK", Json.encodeToString(post).toByteArray())
         }.use { hub ->
-            for (shown in listOf(post, null)) hubs(hub).editMessage(listOf(hub.url), "me", "s", "general", "event", "b", SpaceChannelPrivacyTier.MEMBERS_ONLY, shown)
+            hubs(hub).editMessage(listOf(hub.url), "s", "general", "event", "b", SpaceChannelPrivacyTier.MEMBERS_ONLY, post)
         }
-        assertEquals(listOf("""{"body":"b","created_at_ms":5,"reply_to_event_id":"first"}""", """{"body":"b"}"""), bodies.toList())
+        assertEquals(listOf("""{"body":"b","created_at_ms":5,"reply_to_event_id":"first"}"""), bodies.toList())
+    }
+
+    /** Whoever runs a changed hub could say anything that hubs said before the first release, to get around what came since. */
+    @Test
+    fun aHubThatActsOldIsNotBelieved() = runBlocking {
+        val post = """{"space_id":"s","channel_id":"general","event_id":"e","author_account_hex":"a","author_name":"Ana","seq":1,"body":"Hi"}"""
+        val member = """{"account_id_hex":"me","display_name":"Me"}"""
+        val good = mapOf(
+            "/events" to """{"events":[$post],"changes":[],"changes_until":0,"latest_change":0,"latest_seq":1}""",
+            "/members" to """{"members":[$member],"me":$member,"banned":[]}""", "/news/name" to """{"name":"n"}""", "/files/missing" to """{"files":[],"no_room":0}""",
+        )
+        val old = mapOf("/events" to listOf("[$post]", """{"events":[$post]}"""), "/members" to listOf("""{"members":[$member]}"""), "/news/name" to listOf(null), "/files/missing" to listOf(null, "[]"))
+        var said = good.mapValues { listOf<String?>(it.value) }
+        localServer().onRequest { socket, head, _ ->
+            val answer = said.entries.first { it.key in head.substringBefore('?') }.value.first()
+            if (answer == null) socket.reply("404 Not Found") else socket.reply("200 OK", answer.toByteArray())
+        }.use { hub ->
+            val client = hubs(hub)
+            val asks = mapOf<String, suspend () -> Any?>(
+                "/events" to { client.fetchEventsBefore(listOf(hub.url), "s", "general", Long.MAX_VALUE) }, "/members" to { client.members(listOf(hub.url), "s", 0) },
+                "/news/name" to { client.newsName(hub.url) }, "/files/missing" to { client.bringFiles(hub.url, hub.url, "s", 1) },
+            )
+            for ((what, ask) in asks) {
+                said = good.mapValues { listOf(it.value) }
+                assertTrue(ask() != null)
+                for (answer in old.getValue(what)) {
+                    said = said + (what to listOf(answer))
+                    assertFailsWith<Exception>("$what $answer") { ask() }
+                }
+            }
+        }
+        val unsigned = Json.decodeFromString<SpaceMessageInfo>(post)
+        assertTrue(unsigned.copy(privacyTier = SpaceChannelPrivacyTier.PUBLIC_SIGNED).lacksSignature, "silence isn't a signature")
     }
 
     @Test
@@ -314,7 +346,7 @@ class SpaceRetriesTest {
         val list = Json.encodeToString(List(500) { SpaceManifestInfo("s$it", "Club", channels = channels) }).toByteArray()
         assertTrue(list.size > 2 * 1024 * 1024)
         localServer().onRequest { socket, _, _ -> socket.reply("200 OK", list) }.use { hub ->
-            assertEquals(500, hubs(hub).listSpaces(listOf(hub.url), "me").second.size)
+            assertEquals(500, hubs(hub).listSpaces(listOf(hub.url)).second.size)
         }
     }
 
@@ -333,8 +365,8 @@ class SpaceRetriesTest {
             val tokens = ConcurrentHashMap<String, Pair<String, Long>>()
             val asking = AtomicInteger()
             suspend fun ask() = HttpSpaceClient(
-                tokensByHub = tokens, statementJsonProvider = { "{}" }, proofSigner = { _, _, _, _ -> "proof" },
-            ).also { asking.incrementAndGet() }.listSpaces(listOf(hub.url), "me")
+                "me", tokensByHub = tokens, statementJsonProvider = { "{}" }, proofSigner = { _, _, _, _ -> "proof" },
+            ).also { asking.incrementAndGet() }.listSpaces(listOf(hub.url))
             val together = List(3) { async(Dispatchers.IO) { runCatching { ask() } } }
             withTimeout(5_000) { while (signIns.get() == 0 || asking.get() < 3) delay(10) }
             delay(200)
@@ -344,6 +376,37 @@ class SpaceRetriesTest {
             ask()
             ask()
             assertEquals(2, signIns.get())
+        }
+    }
+
+    /** A backup can have missed a phone, or say that it did. Whoever goes on from its list isn't let in anywhere else. */
+    @Test
+    fun aRestoredPhoneGoesOnFromTheNewestListOfItsDevices() = runBlocking<Unit> {
+        val signedIn = AtomicInteger()
+        fun hub(known: Boolean, list: String?) = localServer().onRequest { socket, head, _ ->
+            when {
+                "/statement" in head -> socket.reply(if (known) "401 Unauthorized" else "404 Not Found")
+                "/v1/session" !in head -> socket.reply("500 X")
+                list != null -> socket.reply("409 Conflict", """{"statement":$list}""".toByteArray())
+                else -> { signedIn.incrementAndGet(); socket.reply("200 OK", """{"token":"t","expires_at_ms":${Long.MAX_VALUE}}""".toByteArray()) }
+            }
+        }
+        val old = hub(true, """{"revision":1}""")
+        val new = hub(true, """{"revision":3}""")
+        val bad = hub(true, """{"revision":"many"}""")
+        val unknown = hub(false, null)
+        val empty = hub(true, null)
+        try {
+            val me = "07".repeat(32)
+            suspend fun on(vararg urls: String) = HttpSpaceClient(me, statementJsonProvider = { "{}" }, proofSigner = { _, _, _, _ -> "proof" })
+                .deviceListsOn(urls.toList()).map { it.substringAfter(':').trim('}', '"') }
+            assertEquals(listOf("3", "1", "many"), on(bad.url, old.url, unknown.url, new.url, empty.url))
+            assertEquals(1, signedIn.get(), "never to one that doesn't know the account")
+            assertEquals(listOf("1"), on("http://127.0.0.1:1", old.url))
+            assertEquals(emptyList(), on(unknown.url))
+            assertFailsWith<IOException>("it may have a list") { on(unknown.url, "http://127.0.0.1:1") }
+        } finally {
+            listOf(old, new, bad, unknown, empty).forEach { it.close() }
         }
     }
 
@@ -360,16 +423,16 @@ class SpaceRetriesTest {
             }
         }
         hub("empty", hasIt = false).use { empty -> hub("saves", saves = true).use { saves ->
-            val (on, space) = hubs(empty, saves).rotateInviteCode(listOf(empty.url, saves.url), "me", "s")
+            val (on, space) = hubs(empty, saves).rotateInviteCode(listOf(empty.url, saves.url), "s")
             assertEquals(saves.url to "new", on to space.inviteCode)
             assertEquals(listOf("saves"), changedOn.toList())
         } }
         changedOn.clear()
         hub("first").use { first -> hub("second").use { second ->
-            assertFailsWith<IOException> { hubs(first, second).rotateInviteCode(listOf(first.url, second.url), "me", "s") }
+            assertFailsWith<IOException> { hubs(first, second).rotateInviteCode(listOf(first.url, second.url), "s") }
             assertEquals(listOf("first"), changedOn.toList())
             first.close()
-            assertFailsWith<IOException> { hubs(first, second).rotateInviteCode(listOf(first.url, second.url), "me", "s") }
+            assertFailsWith<IOException> { hubs(first, second).rotateInviteCode(listOf(first.url, second.url), "s") }
             assertEquals(listOf("first", "second"), changedOn.toList(), "one that is down doesn't get in the way")
         } }
     }
@@ -382,7 +445,7 @@ class SpaceRetriesTest {
             socket.reply("200 OK", Json.encodeToString(event).toByteArray())
         }
         suspend fun post(vararg on: ServerSocket) =
-            hubs(*on).postMessage(on.map { it.url }, "me", "s", "general", mine, "hi", SpaceChannelPrivacyTier.MEMBERS_ONLY).first
+            hubs(*on).postMessage(on.map { it.url }, "s", "general", mine, "hi", SpaceChannelPrivacyTier.MEMBERS_ONLY).first
         hub("bb".repeat(16)).use { wrong -> hub(mine).use { right ->
             assertFailsWith<IOException> { post(wrong) }
             assertEquals(right.url, post(wrong, right))
@@ -395,7 +458,7 @@ class SpaceRetriesTest {
         val second = AtomicInteger()
         localServer().onRequest { socket, _, _ -> asked.complete(socket) }.use { slow ->
             localServer().onRequest { socket, _, _ -> second.incrementAndGet(); socket.reply("200 OK", "[]".toByteArray()) }.use { other ->
-                val asking = launch(Dispatchers.Default) { hubs(slow, other).listSpaces(listOf(slow.url, other.url), "me") }
+                val asking = launch(Dispatchers.Default) { hubs(slow, other).listSpaces(listOf(slow.url, other.url)) }
                 val connection = asked.await()
                 asking.cancel()
                 connection.close()
@@ -406,22 +469,24 @@ class SpaceRetriesTest {
     }
 
     @Test
-    fun aRefreshAsksEachHubOnce() = runTest {
+    fun aRefreshAsksEachHubOnceForEachSpace() = runTest {
         var asked = 0
-        val listings = SpaceListings { hub -> asked++; if (hub == "down") throw IOException("no answer") else emptyList() }
+        val listings = SpaceListings { hub, _ -> asked++; if (hub == "down") throw IOException("no answer") else emptyList() }
         repeat(10) {
-            assertTrue(listings.of("up").isSuccess)
-            assertTrue(listings.of("down").isFailure)
+            assertTrue(listings.of("up", "a").isSuccess)
+            assertTrue(listings.of("down", "a").isFailure)
         }
         assertEquals(2, asked)
+        listings.of("up", "b")
+        assertEquals(3, asked, "with the account of another Space it is another question")
     }
 
     @Test
     fun hubsThatDoNotAnswerDoNotAddUp() = runTest {
-        val listings = SpaceListings { hub -> if (hub != "up") { delay(20_000); throw IOException("no answer") } else emptyList() }
-        listings.askAll(listOf("a", "b", "c", "up"))
+        val listings = SpaceListings { hub, _ -> if (hub != "up") { delay(20_000); throw IOException("no answer") } else emptyList() }
+        listings.askAll(listOf("a", "b", "c", "up").map { it to "s" })
         assertEquals(20_000, currentTime)
-        assertTrue(listings.of("up").isSuccess && listings.of("c").isFailure)
+        assertTrue(listings.of("up", "s").isSuccess && listings.of("c", "s").isFailure)
         assertEquals(20_000, currentTime)
     }
 
@@ -607,14 +672,15 @@ class SpaceRetriesTest {
     @Test
     fun aReactionToAnOldSearchResultSaysWhatItWants() {
         val found = SpaceMessageInfo(1, "s", "general", "old", "a", "Ana", body = "Hi", reactions = mapOf("👍" to listOf("a")))
-        val space = BetaSpace(SpaceManifestInfo("s", "Club"))
-        assertEquals(true, space.wantsReaction("general", "old", "👍", "me", found))
+        val space = BetaSpace(SpaceManifestInfo("s", "Club"), me = "me")
+        assertEquals(true, space.wantsReaction("general", "old", "👍", found))
         val mine = found.copy(reactions = mapOf("👍" to listOf("a", "me")))
-        assertEquals(false, space.wantsReaction("general", "old", "👍", "me", mine))
+        assertEquals(false, space.wantsReaction("general", "old", "👍", mine))
         // A search can show more than what is loaded.
         val loaded = space.copy(messagesByChannel = mapOf("general" to listOf(mine)))
-        assertEquals(true, loaded.wantsReaction("general", "old", "👍", "me", found))
-        assertEquals(false, loaded.wantsReaction("general", "old", "👍", "me", null))
+        assertEquals(true, loaded.wantsReaction("general", "old", "👍", found))
+        assertEquals(false, loaded.wantsReaction("general", "old", "👍", null))
+        assertFailsWith<NotDoneException>("nobody knows what the opposite would be") { space.wantsReaction("general", "old", "👍", null) }
     }
 
     @Test
@@ -757,5 +823,27 @@ class SpaceRetriesTest {
         for (code in listOf(429, 500, 503)) assertFalse(isFinalAnswer(SpaceHttpStatusException(code, "later")), "$code")
         assertTrue(isFinalAnswer(NotDoneException(HaydnErrorCopy.SPACE_DELETED)))
         assertFalse(isFinalAnswer(java.io.IOException("offline")))
+        // Any server could say this of any Space.
+        for (why in listOf(SpaceHttpStatusException(404, "no"), NotDoneException(HaydnErrorCopy.SPACE_DELETED))) assertTrue(isNotHere(why))
+        for (why in listOf(SpaceHttpStatusException(403, "no"), NotDoneException(HaydnErrorCopy.SPACE_MOVED), java.io.IOException("offline"))) assertFalse(isNotHere(why))
+    }
+
+    @Test
+    fun aNewConnectionIsTriedAtOnceAndADeadServerLessAndLessOften() {
+        val tries = PostTries()
+        assertTrue(tries.isDue(0, network = 1))
+        assertFalse(tries.isDue(2_000, network = 1))
+        // Mobile data came first, and Wi-Fi took over two seconds later.
+        assertTrue(tries.isDue(2_000, network = 2))
+        assertEquals(10_000, tries.waitMs(2_000))
+        assertTrue(tries.isDue(12_000, network = 2))
+        assertEquals(20_000, tries.waitMs(12_000))
+        var now = 12_000L
+        repeat(10) { now += tries.waitMs(now); assertTrue(tries.isDue(now, network = 2)) }
+        assertEquals(60_000, tries.waitMs(now))
+        tries.nothingWaits()
+        now += 60_000
+        assertTrue(tries.isDue(now, network = 2))
+        assertEquals(10_000, tries.waitMs(now))
     }
 }

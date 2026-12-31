@@ -11,6 +11,10 @@ class MediaCache(private val folder: File, private val maxBytes: Long = MAX_BYTE
     private var secret: ByteArray? = null
     private var size = -1L
 
+    /** What still has to be sent from here stays, however much there is. */
+    @Volatile
+    var waiting: () -> Collection<String> = { emptyList() }
+
     /** Another number after [clear]. */
     @Volatile
     var turn = 0
@@ -50,7 +54,8 @@ class MediaCache(private val folder: File, private val maxBytes: Long = MAX_BYTE
                 if (size <= maxBytes) return@quietly
                 // A bit more than needed, so this doesn't happen again with the next picture.
                 // Each file is asked for its time once, because sorting compares it many times.
-                for ((old) in files.map { it to it.lastModified() }.sortedBy { it.second }) {
+                val needed = waiting().mapTo(hashSetOf(file)) { file(it, secret) }
+                for ((old) in files.filterNot(needed::contains).map { it to it.lastModified() }.sortedBy { it.second }) {
                     if (size <= maxBytes * 9 / 10) break
                     remove(old)
                 }
@@ -65,7 +70,10 @@ class MediaCache(private val folder: File, private val maxBytes: Long = MAX_BYTE
 
     @Synchronized
     fun keepOnly(ids: Collection<String>) {
-        quietly { secret -> files().filter { it !in ids.mapTo(HashSet()) { id -> file(id, secret) } }.forEach(::remove) }
+        quietly { secret ->
+            val kept = ids.mapTo(HashSet()) { file(it, secret) }
+            files().filterNot(kept::contains).forEach(::remove)
+        }
     }
 
     /** For a wiped account. The next one gets another key. */

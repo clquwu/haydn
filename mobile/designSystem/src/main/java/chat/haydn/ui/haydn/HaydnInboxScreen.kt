@@ -82,7 +82,7 @@ import chat.haydn.ui.variants.codex.PixelFrame
  */
 @Composable
 fun HaydnInboxScreen(
-    fixture: HaydnFixture = FixtureState.sample(privacyClaims = true),
+    fixture: HaydnFixture = FixtureState.sample(),
     modifier: Modifier = Modifier,
     darkTheme: Boolean = isSystemInDarkTheme(),
     colorSchemeOverride: ColorScheme? = null,
@@ -205,7 +205,6 @@ fun HaydnInboxScreen(
                             InboxEmptyState(
                                 modifier = Modifier.animateItem(),
                                 firstChat = fixture.conversations.isEmpty() && filter == ChatFilter.All,
-                                privacyClaims = fixture.privacyClaims,
                                 onNewChat = onNewChat,
                             )
                         }
@@ -323,7 +322,6 @@ private object EmptyInboxArrangement : Arrangement.Vertical {
 internal fun InboxEmptyState(
     modifier: Modifier = Modifier,
     firstChat: Boolean = false,
-    privacyClaims: Boolean = false,
     onNewChat: (() -> Unit)? = null,
 ) {
     val colors = MaterialTheme.colorScheme
@@ -345,8 +343,7 @@ internal fun InboxEmptyState(
         )
         if (firstChat) {
             Text(
-                if (privacyClaims) "Share a private invite link or paste one from a friend to start chatting."
-                else "Share an invite link or paste one from a friend to start chatting.",
+                "Share a private invite link or paste one from a friend to start chatting.",
                 modifier = Modifier.widthIn(max = 300.dp),
                 color = colors.onSurfaceVariant,
                 style = MaterialTheme.typography.bodyMedium,

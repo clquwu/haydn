@@ -40,29 +40,18 @@ internal fun AndroidHaydnBetaController.addNoteLocked(text: String, replyTo: Str
 }
 
 /** Keeps [content] encrypted on this phone only. [note] fills in what it is. */
-internal suspend fun AndroidHaydnBetaController.addNoteFile(account: String, content: ByteArray, note: BetaMessage.(EncryptedMediaRef) -> BetaMessage) {
+internal suspend fun AndroidHaydnBetaController.addNoteFile(account: String, content: ByteArray, isPhoto: Boolean = false, note: BetaMessage.(ChatFile) -> BetaMessage) {
     val files = stateStore.noteFiles
     val turn = files.turn
-    val id = PlatformCrypto.randomBytes(32).toHexLower()
-    val key = PlatformCrypto.randomBytes(32)
-    val padded = MediaBlobPadding.pad(content)
-    val (keyHex, sealed) = try {
-        key.toHexLower() to PlatformCrypto.aes256GcmEncrypt(key, padded, mediaAad(NOTES_CHAT, id))
-    } finally {
-        key.fill(0)
-        padded.fill(0)
-        content.fill(0)
-    }
-    files.put("file:$id", sealed, turn)
-    if (!files.has("file:$id")) error(HaydnErrorCopy.PHONE_FULL)
-    val ref = EncryptedMediaRef(transport = "sia", objectId = id, keyHex = keyHex, ciphertextSha256Hex = PlatformCrypto.sha256(sealed).toHexLower())
+    val sealed = sealFile(NOTES_CHAT, content, isPhoto)
     try {
+        check(files.keep(sealed, turn)) { HaydnErrorCopy.PHONE_FULL }
         serializedTx {
             check(bundle.appState.meAccountIdHex == account) { "The account changed." }
-            commitBundle(bundle.withNote(newNote().note(ref)))
+            commitBundle(bundle.withNote(newNote().note(sealed.file)))
         }
     } catch (e: Throwable) {
-        files.forget("file:$id")
+        stateStore.forgetFile(NOTES_CHAT, sealed.file)
         throw e
     }
 }

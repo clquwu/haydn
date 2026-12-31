@@ -53,6 +53,9 @@ internal fun BetaSpace.vaultConversation(channelId: String, conversations: List<
         conversations.firstOrNull { it.id == id && it.isLocalCoppiceBacked }
     }
 
+/** The first few, because a vault can have a few hundred. */
+internal fun List<String>.shortList(): String = if (size <= 6) joinToString() else "${take(5).joinToString()} and ${size - 5} more"
+
 /** A vault's messages are in its group. Its hub knows nothing about them. */
 private fun BetaSpace.unread(channel: SpaceChannelInfo, conversations: List<BetaConversation>) =
     if (channel.privacyTier != SpaceChannelPrivacyTier.PRIVATE_VAULT) channel.unreadCount
@@ -101,7 +104,7 @@ internal fun BetaSpace.toSpace(
                     else -> emptyList()
                 },
                 offeredGroup = offeredVaultByChannel[ch.channelId]?.let { id -> conversations.firstOrNull { it.id == id } }
-                    ?.let { "The encrypted group “${it.title}” is meant for this vault. In it: ${it.memberNames.joinToString()}." },
+                    ?.let { "The encrypted group “${it.title}” is meant for this vault. In it: ${it.memberNames.shortList()}." },
                 privacyClaims = vault != null && vault.trustStatus != BetaTrustStatus.KEY_CHANGED,
                 canReadHosted = ch.hostedText && access.canRead(ch),
                 readOnly = when (kind) {
@@ -135,7 +138,7 @@ internal fun SpaceMessageInfo.toMessage(manifest: SpaceManifestInfo, byId: Map<S
             else -> "${original.authorName} · ${original.summary.take(120)}"
         }
     }
-    val attached = attached()?.whole
+    val attached = attached()?.message
     return SpaceMessage(authorName, time, if (deleted) "" else body, tag, authorAccountHex, createdAtMs, eventId,
         file = attached?.toAttachment(), voiceSecs = attached?.voiceDurationMs?.let(::voiceSeconds),
         replyPreview = preview.takeUnless { deleted },
@@ -150,7 +153,7 @@ internal fun SpaceMessageInfo.toMessage(manifest: SpaceManifestInfo, byId: Map<S
 internal fun BetaSpace.waitingMessages(channelId: String, me: String, myName: String, byId: Map<String, SpaceMessageInfo>): List<SpaceMessage> =
     waitingPosts.filter { it.channelId == channelId && it.eventId !in byId }.map { post ->
         SpaceMessageInfo(0, id, channelId, post.eventId, me, myName, createdAtMs = post.atMs, body = post.body, replyToEventId = post.replyToEventId, mentions = post.mentions, files = post.files)
-            .toMessage(manifest, byId).copy(waiting = true, problem = post.problem, fromMe = true)
+            .toMessage(manifest, byId).copy(waiting = true, unsigned = false, problem = post.problem, fromMe = true)
     }
 
 private val messageTime = DateTimeFormatter.ofPattern("HH:mm")
@@ -238,8 +241,11 @@ internal fun BetaConversation.vaultMessages(query: String, myName: String = ""):
     if (!isLocalCoppiceBacked || isLocked) return emptyList()
     val names = memberNames + myName
     val hidden = messages.filter { it.hiddenLocally }.map { it.eventIdHex }.toSet()
-    return messages.asSequence().filterNot { it.hiddenLocally || it.isPreEnrollmentPlaintextIntro }
+    return messages.asSequence().filterNot { it.hiddenLocally }
         .distinctBy { it.eventIdHex }.map { msg ->
+            if (msg.isNotice) return@map SpaceMessage(
+                "", clockTimeOf(msg.createdAtMs), msg.text.orEmpty(), authorId = "notice", timestamp = msg.createdAtMs, id = msg.eventIdHex, isNotice = true, opensMembers = msg.opensMembers,
+            )
             val author = if (msg.fromMe) "You" else msg.senderName ?: "Member"
             SpaceMessage(
                 author, clockTimeOf(msg.createdAtMs), msg.text ?: msg.voiceCaption
@@ -252,5 +258,5 @@ internal fun BetaConversation.vaultMessages(query: String, myName: String = ""):
                 mentions = names, forMe = !msg.fromMe && Mentions.find(msg.text.orEmpty(), listOf(myName)).isNotEmpty(),
                 edited = msg.editedAtMs != null, deleted = msg.isDeleted,
             )
-        }.filter { query.isBlank() || !it.deleted && matchesSearch(query, it.summary, it.author) }.toList()
+        }.filter { query.isBlank() || !it.deleted && !it.isNotice && matchesSearch(query, it.summary, it.author) }.toList()
 }

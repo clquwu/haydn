@@ -31,6 +31,15 @@ class SpaceInviteTest {
         }
     }
 
+    @Test fun theOwnerSeesWhichHubHasNoRoomForAllFiles() {
+        val (a, b) = "https://a.example" to "https://b.example"
+        val space = BetaSpace(SpaceManifestInfo("s", "Space", activeHubs = listOf(a, b)))
+        assertEquals(null, space.hubsShortOfFiles())
+        assertEquals(null, space.copy(hubsWithoutRoom = setOf("https://left.example")).hubsShortOfFiles())
+        assertEquals("There isn’t room for all files of this Space on b.example. Some older ones are only on a.example.", space.copy(hubsWithoutRoom = setOf(b)).hubsShortOfFiles())
+        assertEquals("There isn’t room for all files of this Space on its servers. Some older ones are missing.", space.copy(hubsWithoutRoom = setOf(a, b)).hubsShortOfFiles())
+    }
+
     @Test fun backupHubsBelongToTheHubOfTheLink() {
         val hubs = listOf("https://a.example", "https://b.example")
         val fields = SpaceFormFields(defaultHub, SpaceInviteLink.parse(SpaceInviteLink.build("sp-1", code, hubs[0], hubs)))
@@ -60,28 +69,32 @@ class SpaceInviteTest {
 
     @Test fun founderAndListedAdminsDoNotNeedAMemberLookup() = runBlocking {
         for (me in listOf("owner", "admin")) {
-            assertTrue(manifest.canRotateInvite(me) { error("Unexpected lookup") })
+            assertTrue(manifest.accessFor(me) { error("Unexpected lookup") }.channels)
         }
-        assertFalse(manifest.copy(founderAccountHex = "").canRotateInvite("") { error("No account") })
+        assertFalse(manifest.copy(founderAccountHex = "").accessFor("") { error("No account") }.channels)
     }
 
-    @Test fun onlyMyActiveRolesAndTheirPermissionBitsCountAcrossPages() = runBlocking {
+    @Test fun onlyMyActiveRolesAndTheirPermissionBitsCount() = runBlocking {
         for (role in listOf("organizer", "manager", "moderator", "unknown")) {
-            val allowed = manifest.canRotateInvite("me") { cursor ->
-                when (cursor) {
-                    0 -> SpaceMembersPage(listOf(SpaceMemberInfo("other", "Other", listOf("manager"))), 1)
-                    1 -> SpaceMembersPage(listOf(SpaceMemberInfo("me", "Me", listOf("member", role))))
-                    else -> error("Unexpected cursor")
-                }
-            }
+            val allowed = manifest.accessFor("me") {
+                pageFor(SpaceMemberInfo("me", "Me", listOf("member", role)), SpaceMemberInfo("other", "Other", listOf("manager")))
+            }.channels
             assertEquals(role == "organizer" || role == "manager", allowed)
         }
     }
 
-    @Test fun bannedMembersMissingPagesAndStalledCursorsCannotEnableRotation() = runBlocking {
+    @Test fun bannedMembersMissingPagesAndOtherPeopleCannotEnableRotation() = runBlocking {
         val banned = SpaceMemberInfo("me", "Me", listOf("manager"), banned = true)
-        assertFalse(manifest.canRotateInvite("me") { SpaceMembersPage(listOf(banned)) })
-        assertFalse(manifest.canRotateInvite("me") { null })
-        assertFalse(manifest.canRotateInvite("me") { SpaceMembersPage(listOf(banned.copy(accountIdHex = "other")), 0) })
+        assertFalse(manifest.accessFor("me") { pageFor(banned) }.channels)
+        assertFalse(manifest.accessFor("me") { null }.channels)
+        assertFalse(manifest.accessFor("me") { pageFor(banned.copy(accountIdHex = "other", banned = false)) }.channels)
+    }
+
+    @Test fun aServerOnlyAsksForACodeIfItsOperatorLimitsWhoCreatesSpaces() {
+        for (asBackup in listOf(false, true)) {
+            for (creators in listOf(null, SpaceCreators.EVERYBODY)) assertNull(whoCreatesHint(creators, asBackup))
+            assertTrue(whoCreatesHint(SpaceCreators.ME, asBackup)!!.contains("enter your code"))
+            assertTrue(whoCreatesHint(SpaceCreators.INVITED, asBackup)!!.contains("you need a code"))
+        }
     }
 }

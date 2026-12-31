@@ -1,8 +1,6 @@
 package chat.haydn.app
 
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.text.input.TextFieldState
-import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Person
@@ -32,7 +30,6 @@ internal fun SpaceMembers(
     val page = result?.getOrNull()
     if (result?.isFailure == true) SheetHint("Could not load members.") else if (page == null) SheetHint("Loading members…")
     val access = roster.access
-    val bannedAccount = remember(space.id) { TextFieldState() }
     page?.members?.forEach { member ->
         val id = member.accountIdHex
         val roles = member.roleIds.joinToString(" · ") { rid ->
@@ -45,7 +42,7 @@ internal fun SpaceMembers(
                     SelectionContainer { SheetHint(id) }
                     if (access.canChangeRolesOf(them)) AssignRoles(space, member, access, controller, action)
                     if (desk != null && access.canRemove(them)) Timeout(member, desk, action)
-                    MemberActions(space, member, access, access.canRemove(them), controller, action, bannedAccount)
+                    MemberActions(space, member, access, access.canRemove(them), controller, action)
                 }
             }
         } else {
@@ -79,18 +76,6 @@ internal fun SpaceMembers(
             }
         }
     }
-    // An older hub doesn't say who is banned.
-    if (access.members && page != null && banned == null) {
-        val account = bannedAccount.text.toString().trim().lowercase()
-        SheetTextField(bannedAccount, "Banned account ID", singleLine = true, enabled = !action.busy)
-        OutlinedButton({
-            action.run("Removing ban…", "Could not remove the ban. Check the account ID.") {
-                controller.unbanSpaceMember(space.id, account).getOrThrow()
-                bannedAccount.setTextAndPlaceCursorAtEnd("")
-                "Ban removed."
-            }
-        }, SheetControl, enabled = !action.busy && account.matches(Regex("[0-9a-f]+"))) { Text("Unban member") }
-    }
 }
 
 @Composable
@@ -119,14 +104,13 @@ private fun AssignRoles(
 @Composable
 private fun MemberActions(
     space: BetaSpace, member: SpaceMemberInfo, access: SpaceAccess, canRemove: Boolean,
-    controller: HaydnBetaController, action: EditorAction, bannedAccount: TextFieldState,
+    controller: HaydnBetaController, action: EditorAction,
 ) {
     val id = member.accountIdHex
     val who = "${member.displayName} at ${space.name}\n$id"
     if (canRemove) {
-        val vaultNote = if (space.vaultConversationIdByChannel.isNotEmpty()) {
-            "\n\nNote: Removing this member from the Space does not automatically remove them from linked " +
-                "Private Vault chats. Remove them in those vault chats too if needed."
+        val vaultNote = if (space.manifest.channels.any { it.privacyTier == SpaceChannelPrivacyTier.PRIVATE_VAULT }) {
+            "\nPrivate vaults are separate. If they are in one, whoever made it has to remove them there."
         } else ""
         ConfirmSpaceAction("Kick member", "Remove $who\nThey can rejoin with an invite.$vaultNote", action) {
             action.run("Removing…", "Could not remove this member.") {
@@ -134,11 +118,17 @@ private fun MemberActions(
                 "Member removed."
             }
         }
-        ConfirmSpaceAction("Ban member", "Block $who\nThey cannot rejoin until you remove the ban.$vaultNote", action) {
+        val files = "Delete their photos and files too. Pinned ones stay."
+        val invites = "End all invites and make a new link."
+        ConfirmSpaceAction("Ban member", "Block $who\nThis account can’t rejoin until you remove the ban. With an invite, the same person can come back with a new account.$vaultNote",
+            listOfNotNull(files.takeIf { access.messages }, invites.takeIf { access.channels }), action) { chosen ->
             action.run("Banning…", "Could not ban this member.") {
-                controller.banSpaceMember(space.id, id).getOrThrow()
-                bannedAccount.setTextAndPlaceCursorAtEnd(id)
-                "Member banned."
+                controller.banSpaceMember(space.id, id, files in chosen).getOrThrow()
+                when {
+                    invites !in chosen -> "Member banned."
+                    controller.replaceSpaceInvites(space.id).isSuccess -> "Member banned, and the old invites don’t work any more."
+                    else -> "Member banned. Could not end all invites. Try it again under Invite people."
+                }
             }
         }
     }

@@ -1,7 +1,9 @@
 package chat.haydn.app
 
+import chat.haydn.shared.HaydnErrorCopy
 import chat.haydn.shared.HaydnKeyBackup
 import chat.haydn.shared.MessageBackupResult
+import chat.haydn.shared.NotDoneException
 import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
@@ -22,7 +24,7 @@ import org.junit.Test
 class BackupFilesTest {
     private val app = "chat.haydn.app"
     // A header fixture only. Authentication and word validation happen at unlock.
-    private val header = """{"magic":"haydn.keybackup.v1","version":1,"kdf":"argon2id-v1","saltHex":"00","ciphertextHex":"00"}"""
+    private val header = """{"magic":"haydn.keybackup.v1","version":2,"kdf":"argon2id-v1","saltHex":"00","ciphertextHex":"00"}"""
 
     @Test
     fun aBackupThatIsNotFinishedIsNotCalledUpToDate() {
@@ -64,9 +66,6 @@ class BackupFilesTest {
             .forEach { input ->
                 assertThrows(IllegalArgumentException::class.java) { runBlocking { readPasswordBackup(input.byteInputStream()) } }
             }
-        assertThrows(BackupFileError::class.java) {
-            runBlocking { readPasswordBackup(header.replace("argon2id-v1", "passkey-prf-v1").byteInputStream()) }
-        }
         assertThrows(IOException::class.java) {
             runBlocking { readPasswordBackup(ByteArrayInputStream(byteArrayOf(0xFF.toByte()))) }
         }
@@ -88,6 +87,16 @@ class BackupFilesTest {
         assertFalse(removeUnfinishedBackup({ throw IOException() }) { deleted++; true })
         assertEquals(2, deleted)
         assertFalse(removeUnfinishedBackup({ readPasswordBackup("".byteInputStream()) }) { throw SecurityException() })
+    }
+
+    @Test
+    fun aBackupOfAnotherVersionSaysSoAndIsNeverDeleted() = runBlocking {
+        for ((version, reason) in listOf(1 to HaydnErrorCopy.OLD_BACKUP, 3 to HaydnErrorCopy.NEWER_BACKUP)) {
+            val other = header.replace("\"version\":2", "\"version\":$version")
+            val refused = runCatching { readPasswordBackup(other.byteInputStream()) }.exceptionOrNull()
+            assertEquals("before anybody asks for the password", reason, (refused as NotDoneException).userMessage)
+            assertTrue(removeUnfinishedBackup({ readPasswordBackup(other.byteInputStream()) }) { error("It is somebody's only backup") })
+        }
     }
 
     @Test

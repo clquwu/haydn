@@ -7,7 +7,7 @@ import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 class BrowserCompanionTest {
-    private val link = BrowserLink("11".repeat(32), "22".repeat(32), "https://relay.example")
+    private val link = BrowserLink("11".repeat(32), "22".repeat(32), "https://relay.example", used = true)
     private val epoch = "ab".repeat(16)
 
     private fun message(id: String, text: String = id, at: Long = 1, expires: Long? = null, hidden: Boolean = false) =
@@ -72,7 +72,6 @@ class BrowserCompanionTest {
         ).encode()
         event("x".repeat(HaydnEvent.MAX_TEXT_BODY_BYTES))
         event("\n".repeat(15_999))
-        assertTrue(event("x".repeat(7_698)).size * 2 <= HaydnEvent.MAX_TEXT_BODY_BYTES)
     }
 
     @Test

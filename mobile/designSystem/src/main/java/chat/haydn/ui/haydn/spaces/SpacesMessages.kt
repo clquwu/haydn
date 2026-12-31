@@ -22,6 +22,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import chat.haydn.ui.haydn.linkActions
 import chat.haydn.ui.haydn.DayHeader
+import chat.haydn.ui.haydn.NoticeLine
 import chat.haydn.ui.haydn.HaydnFloatingComposer
 import chat.haydn.ui.haydn.MessageBar
 import chat.haydn.ui.haydn.OlderMessagesRow
@@ -30,10 +31,10 @@ import chat.haydn.ui.haydn.dayLabel
 import chat.haydn.ui.haydn.rememberToday
 import chat.haydn.ui.haydn.dayOf
 import chat.haydn.ui.haydn.messageActions
+import chat.haydn.ui.haydn.spokenTap
 import chat.haydn.ui.haydn.rememberOlderMessages
 import chat.haydn.ui.haydn.wantsOlder
 import kotlinx.coroutines.launch
-import java.time.LocalDate
 
 @Composable
 internal fun ColumnScope.ChannelChat(
@@ -143,7 +144,7 @@ internal fun ColumnScope.ChannelChat(
             val new = if (query.isBlank()) postsAfter(messages, followed) else emptyList()
             // Nothing else tells a screen reader that somebody wrote.
             @Suppress("DEPRECATION")
-            if (new.isNotEmpty()) view.announceForAccessibility(new.takeLast(3).joinToString(". ") { "${it.author}: ${it.summary}" })
+            if (new.isNotEmpty()) view.announceForAccessibility(new.takeLast(3).joinToString(". ") { if (it.isNotice) it.body else "${it.author}: ${it.summary}" })
             followed = newest
             if (follow) list.scrollToItem(0)
         }
@@ -169,6 +170,10 @@ internal fun ColumnScope.ChannelChat(
                 Column {
                     if (loadOlder != null && !searching && message.id == actions.channel?.messageAfterGap) OlderMessagesRow(older)
                     if (newDay && day != null) DayHeader(dayLabel(day, today), Modifier.padding(top = 12.dp))
+                    if (message.isNotice) {
+                        NoticeLine(message.body, actions.vaultMembers.takeIf { message.opensMembers })
+                        return@Column
+                    }
                     val found = message.foundIn
                     MessageRow(
                         message, grouped, actions.files, actions.channel.takeIf { (channel.canReact || message.waiting) && found == null },
@@ -246,8 +251,10 @@ private fun MessageRow(
     val type = MaterialTheme.typography
     val available = actions?.takeUnless { message.deleted || message.waiting }
     val reply = available?.reply?.let { start -> { start(message) } }
+    // While searching, a tap goes to the message.
+    val openPhoto = files?.openPhoto?.takeIf { message.file?.isPhoto == true && available != null && openFound == null }?.let { open -> { open(message) } }
     val interaction = when {
-        available != null -> Modifier.heightIn(min = 48.dp).messageActions("Message actions", { available.openMessage(message) }, reply,
+        available != null -> Modifier.spokenTap("Open photo", openPhoto).heightIn(min = 48.dp).messageActions("Message actions", { available.openMessage(message) }, reply,
             openLabel.takeIf { openFound != null }, openFound ?: {}, linkActions(message.body))
         openFound != null -> Modifier.heightIn(min = 48.dp).clickable(role = Role.Button, onClickLabel = openLabel, onClick = openFound)
         else -> Modifier
@@ -276,7 +283,7 @@ private fun MessageRow(
                     Text(time, style = type.labelMedium, color = c.onSurfaceVariant)
                     message.foundIn?.let { Text("#${it.name}", style = type.labelMedium, color = c.primary) }
                 }
-                SpaceMessageBody(message, actions, files)
+                SpaceMessageBody(message, actions, files, openPhoto)
             }
         }
     }

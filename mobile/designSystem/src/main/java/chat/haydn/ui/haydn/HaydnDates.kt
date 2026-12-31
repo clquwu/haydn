@@ -37,6 +37,10 @@ internal fun rememberToday(): LocalDate = lookEveryMinute { LocalDate.now() }
 @Composable
 fun rememberZone(): ZoneId = lookEveryMinute { ZoneId.systemDefault() }
 
+/** The time in milliseconds, for what changes within minutes. */
+@Composable
+fun rememberNow(): Long = lookEveryMinute { System.currentTimeMillis() }
+
 @Composable
 private fun <T> lookEveryMinute(look: () -> T): T {
     var value by remember { mutableStateOf(look()) }

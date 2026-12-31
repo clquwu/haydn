@@ -44,6 +44,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearWavyProgressIndicator
 import androidx.compose.material3.MaterialShapes
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -65,6 +66,8 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import chat.haydn.shared.ChatInput
 import chat.haydn.shared.DisplayNamePolicy
 import chat.haydn.shared.HandlePolicy
@@ -93,12 +96,14 @@ internal class ImportedField(private val initial: String = "") {
 /** One question at a time. [progress] is how much of its way is done. */
 internal enum class SetupStep(val progress: Float, val restoring: Boolean = false) {
     Welcome(0f),
-    Name(1 / 3f), Username(2 / 3f), Invite(1f),
-    Words(1 / 2f, restoring = true), Finish(1f, restoring = true);
+    Name(1 / 4f), Username(2 / 4f), Invite(3 / 4f),
+    Words(1 / 3f, restoring = true), Finish(2 / 3f, restoring = true),
+    /** The account is there already, so nothing leads back from here. */
+    Lock(1f);
 
     val before: SetupStep?
         get() = when (this) {
-            Welcome -> null
+            Welcome, Lock -> null
             Name, Words -> Welcome
             Username -> Name
             Invite -> Username
@@ -121,6 +126,10 @@ fun HaydnOnboardingScreen(
     /** Haydn's own Space, or empty. */
     haydnSpace: String,
     storageLockedOrCorrupted: Boolean,
+    /** The account is whole, but its keys only open after the next PIN or fingerprint. */
+    waitsForUnlock: Boolean,
+    /** Only then may somebody start over. */
+    accountLost: Boolean,
     hasPendingRestore: Boolean = false,
     busy: Boolean,
     errorText: String?,
@@ -130,6 +139,13 @@ fun HaydnOnboardingScreen(
     onStartOver: () -> Unit,
     onRestoreVisibleChanged: (Boolean) -> Unit,
     onImportBackup: ImportBackup,
+    /** Runs while a new account is being set up and Haydn is open. */
+    onPrepare: suspend () -> Unit = {},
+    onStopPreparing: () -> Unit = {},
+    /** The account is there. Only the question about a lock for Haydn is left. */
+    offersLock: Boolean = false,
+    onUseLock: suspend () -> Unit = {},
+    onDeclineLock: () -> Unit = {},
     onComplete: (
         name: String,
         restoreWords: List<String>?,
@@ -153,7 +169,9 @@ fun HaydnOnboardingScreen(
     val importedServers = remember(defaultRelayUrl) { ImportedField(defaultRelayUrl) }
     val relayUrl = importedServers.state
     val relayEdited = relayUrl.text.toString().trim() != defaultRelayUrl.trim()
-    var step by remember { mutableStateOf(SetupStep.Welcome) }
+    var chosen by remember { mutableStateOf(SetupStep.Welcome) }
+    val step = if (offersLock) SetupStep.Lock else chosen
+    val locking = rememberEditorAction()
     val restoring = step.restoring
     val usernameInvalid = !HandlePolicy.isValidOptional(username.text.toString())
     // Audit M-03 & H-06: use remember (RAM-only), NEVER rememberSaveable for 24-word seed!
@@ -176,14 +194,17 @@ fun HaydnOnboardingScreen(
 
     // The words were forgotten meanwhile, and without them there is nothing to finish.
     LaunchedEffect(step, restoreWordsInput.text.isEmpty(), busy) {
-        if (step == SetupStep.Finish && !busy && restoreWordsInput.text.isEmpty()) step = SetupStep.Words
+        if (step == SetupStep.Finish && !busy && restoreWordsInput.text.isEmpty()) chosen = SetupStep.Words
     }
+    LaunchedEffect(offersLock) { if (offersLock) restoreWordsInput.clearText() }
     // Audit R8-M19: bind invite preview strictly to the exact unmodified initial invite input!
     val activePreview = invitePreview?.takeIf {
         !initialInviteToken.isNullOrBlank() && inviteCode.text.toString().trim() == initialInviteToken.trim()
     }
     // Audit R8-H04: refuse unrelated fresh Continue while a pending restore transaction is unresolved!
-    val blocked = storageLockedOrCorrupted || hasPendingRestore
+    val blocked = storageLockedOrCorrupted || waitsForUnlock || hasPendingRestore
+    // Trying again never helps then.
+    val tooOld = storageLockedOrCorrupted && errorText == HaydnErrorCopy.OLD_ACCOUNT
     val wordCount = RecoveryWord.findAll(restoreWordsInput.text).count()
     val ready = when (step) {
         SetupStep.Welcome -> !blocked
@@ -192,6 +213,7 @@ fun HaydnOnboardingScreen(
         SetupStep.Invite -> !blocked && !usernameInvalid && displayName.text.isNotBlank()
         SetupStep.Words -> !importPending && wordCount == 24
         SetupStep.Finish -> displayName.text.isNotBlank() && restoreWordsInput.text.isNotBlank()
+        SetupStep.Lock -> false
     } && !busy
 
     fun finish() {
@@ -212,21 +234,29 @@ fun HaydnOnboardingScreen(
     fun goOn() {
         if (!ready) return
         when (step) {
-            SetupStep.Welcome -> step = SetupStep.Name
-            SetupStep.Name -> step = SetupStep.Username
-            SetupStep.Username -> step = SetupStep.Invite
-            SetupStep.Words -> step = SetupStep.Finish
+            SetupStep.Welcome -> chosen = SetupStep.Name
+            SetupStep.Name -> chosen = SetupStep.Username
+            SetupStep.Username -> chosen = SetupStep.Invite
+            SetupStep.Words -> chosen = SetupStep.Finish
             SetupStep.Invite, SetupStep.Finish -> finish()
+            SetupStep.Lock -> Unit
         }
     }
 
     fun goBack() {
+        if (step == SetupStep.Lock && !locking.busy) onDeclineLock()
         val before = step.before ?: return
         if (busy) return
         if (step == SetupStep.Words) forgetBackup()
-        step = before
+        chosen = before
     }
     BackHandler(enabled = step != SetupStep.Welcome) { goBack() }
+
+    if (!blocked && step in listOf(SetupStep.Name, SetupStep.Username, SetupStep.Invite)) {
+        val lifecycle = LocalLifecycleOwner.current.lifecycle
+        LaunchedEffect(lifecycle) { lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) { onPrepare() } }
+        DisposableEffect(Unit) { onDispose(onStopPreparing) }
+    }
 
     // Keep FLAG_SECURE through the final frame of the outgoing restore form.
     val restoreSteps = remember { AtomicInteger() }
@@ -251,7 +281,7 @@ fun HaydnOnboardingScreen(
                         AnimatedContent(
                             targetState = step,
                             transitionSpec = {
-                                motion.haydnHorizontalSlide(if (targetState.before == initialState) 1 else -1)
+                                motion.haydnHorizontalSlide(if (targetState == SetupStep.Lock || targetState.before == initialState) 1 else -1)
                             },
                             label = "Account setup",
                         ) { shown ->
@@ -267,12 +297,15 @@ fun HaydnOnboardingScreen(
                             ) {
                                 val who = activePreview?.creatorDisplayName
                                 when (shown) {
-                                    SetupStep.Welcome -> when {
-                                        who != null -> SetupTitle("Chat with $who", "$who invited you to Haydn. All you need is a name.", large = true)
-                                        // Its server isn't known yet, so neither is who made it.
-                                        inviteCode.text.isNotBlank() ->
-                                            SetupTitle("You’re invited", "Create an account to say hello. All you need is a name.", large = true)
-                                        else -> SetupTitle("Chat without a phone number.", "No number, no email. All you need is a name.", large = true)
+                                    SetupStep.Welcome -> {
+                                        when {
+                                            who != null -> SetupTitle("Chat with $who", "$who invited you to Haydn. All you need is a name.", large = true)
+                                            // Its server isn't known yet, so neither is who made it.
+                                            inviteCode.text.isNotBlank() ->
+                                                SetupTitle("You’re invited", "Create an account to say hello. All you need is a name.", large = true)
+                                            else -> SetupTitle("Chat without a phone number.", "No number, no email. All you need is a name.", large = true)
+                                        }
+                                        Text(BETA_NOTE, color = muted, style = MaterialTheme.typography.bodyMedium, textAlign = TextAlign.Center)
                                     }
                                     SetupStep.Name -> {
                                         SetupTitle("What’s your name?", "A first name or nickname is enough.")
@@ -322,7 +355,7 @@ fun HaydnOnboardingScreen(
                                         }
                                         if (haydnSpace.isNotEmpty()) SettingSwitchRow(
                                             title = "Join the Haydn Space",
-                                            subtitle = "News and help. Everybody there can see your name.",
+                                            subtitle = "News and help. Haydn joins it for you within a few hours. Members see your name. Its server sees your IP address and an account made only for this Space.",
                                             checked = joinsHaydnSpace,
                                             onCheckedChange = { joinsHaydnSpace = it },
                                             enabled = current,
@@ -359,13 +392,20 @@ fun HaydnOnboardingScreen(
                                             title = "Remove all other devices",
                                             subtitle = if (revokeOtherDevices) {
                                                 (if (BuildConfig.LINKED_BROWSER) "Your old phone and linked browsers lose access." else "Your old phone loses access.") +
-                                                    " Your contacts start a new chat with this phone."
+                                                    " Your chats go on here, each within some hours or when you open it."
                                             } else {
                                                 "Your contacts keep writing to your old phone. Those messages won’t arrive here. Only choose this if you still use it."
                                             },
                                             checked = revokeOtherDevices,
                                             onCheckedChange = { revokeOtherDevices = it },
                                             enabled = current,
+                                        )
+                                    }
+                                    SetupStep.Lock -> {
+                                        SetupTitle("Lock Haydn too?", "Somebody with your unlocked phone can’t open your chats without your fingerprint or PIN.")
+                                        Text(
+                                            "Haydn asks when you open it, or come back after more than 30 seconds. Alerts won’t show who wrote or what.",
+                                            color = muted, style = MaterialTheme.typography.bodyLarge, textAlign = TextAlign.Center,
                                         )
                                     }
                                 }
@@ -379,19 +419,35 @@ fun HaydnOnboardingScreen(
                     ) {
                         InlineFeedback(
                             when {
+                                step == SetupStep.Lock -> null
                                 screenLockMissing -> if (storageLockedOrCorrupted) HaydnErrorCopy.KEY_ERASED else HaydnErrorCopy.NEEDS_SCREEN_LOCK
                                 step == SetupStep.Name || step == SetupStep.Username -> null
                                 else -> errorText
                             },
-                            isError = !screenLockMissing || storageLockedOrCorrupted, centered = true,
+                            isError = !waitsForUnlock && (!screenLockMissing || storageLockedOrCorrupted), centered = true,
                         )
                         if (step == SetupStep.Invite) Text(
                             "Next, save your recovery words in “You”. Until then, this phone is the only way into your account.",
                             Modifier.padding(bottom = 8.dp), color = muted, style = MaterialTheme.typography.bodySmall, textAlign = TextAlign.Center,
                         )
                         // Audit H-07 / Neon R7 Info #3: protect existing storage & resume pending restore cleanly!
-                        if (screenLockMissing) Button(onSetUpScreenLock, SetupControl, enabled = !busy) {
+                        if (step == SetupStep.Lock) {
+                            locking.Feedback(centered = true)
+                            Text(
+                                "You can change this in the settings.",
+                                Modifier.padding(bottom = 8.dp), color = muted, style = MaterialTheme.typography.bodySmall, textAlign = TextAlign.Center,
+                            )
+                            Button({
+                                locking.run("Confirm your identity…", "Couldn’t turn on the lock. Try again.") {
+                                    onUseLock()
+                                    null
+                                }
+                            }, SetupControl, enabled = !locking.busy) { Text("Use fingerprint or PIN") }
+                            OutlinedButton(onDeclineLock, SetupControl, enabled = !locking.busy) { Text("Not now") }
+                        } else if (screenLockMissing) Button(onSetUpScreenLock, SetupControl, enabled = !busy) {
                             Text("Set up screen lock")
+                        } else if (tooOld && step == SetupStep.Welcome) Button({ chosen = SetupStep.Words }, SetupControl, enabled = !busy) {
+                            Text("Restore with my 24 words")
                         } else if (blocked && !restoring) Button(onRetryUnlockStorage, SetupControl, enabled = !busy) {
                             Text(if (hasPendingRestore && !storageLockedOrCorrupted) "Resume account setup" else "Try opening my account again")
                         } else Button(::goOn, SetupControl, enabled = ready) {
@@ -406,16 +462,16 @@ fun HaydnOnboardingScreen(
                                 },
                             )
                         }
-                        if (step == SetupStep.Welcome) TextButton({ step = SetupStep.Words }, SetupControl, enabled = !busy) {
+                        if (step == SetupStep.Welcome && !tooOld && !waitsForUnlock) TextButton({ chosen = SetupStep.Words }, SetupControl, enabled = !busy) {
                             Text("I already have an account")
                         }
-                        if (step == SetupStep.Welcome && storageLockedOrCorrupted && !screenLockMissing) StartOver(enabled = !busy, onStartOver)
+                        if (step == SetupStep.Welcome && accountLost && !screenLockMissing) StartOver(enabled = !busy, onStartOver)
                     }
                 }
             }
         }
         if (showNetwork) EditorSheet("Network settings", busy = false, onDismiss = { showNetwork = false }) {
-            Text("Haydn uses these servers for your account. Only change them if somebody gave you their own.", color = muted, style = MaterialTheme.typography.bodyMedium)
+            Text("Haydn uses these servers for your account. Only use others if you trust whoever runs them. A server that we didn’t check can’t read your private chats. But it may keep a record of your IP address, of when you write, and of how much, and it can lose or hold back messages.", color = muted, style = MaterialTheme.typography.bodyMedium)
             SheetTextField(
                 state = relayUrl,
                 label = "Server addresses (comma-separated)",
@@ -449,6 +505,9 @@ private fun StartOver(enabled: Boolean, confirmed: () -> Unit) {
     )
 }
 
+/** True until an outside expert has checked it, see AGENTS.md. Then this goes from here, the settings and the documents. */
+internal const val BETA_NOTE = "Haydn is a beta. No outside expert has checked its encryption yet."
+
 private val SetupControl = Modifier.fillMaxWidth().heightIn(min = 56.dp)
 
 @Composable
@@ -459,12 +518,14 @@ private fun SetupTopBar(step: SetupStep, enabled: Boolean, onBack: () -> Unit, o
         verticalAlignment = Alignment.CenterVertically,
     ) {
         val first = step == SetupStep.Welcome
-        if (first) Spacer(Modifier.size(48.dp))
+        val last = step == SetupStep.Lock
+        if (first || last) Spacer(Modifier.size(48.dp))
         else IconButton(onBack, Modifier.size(48.dp), enabled = enabled) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, "Back") }
         Box(Modifier.weight(1f)) {
             if (!first) LinearWavyProgressIndicator(progress = { progress.coerceIn(0f, 1f) }, modifier = Modifier.fillMaxWidth())
         }
-        IconButton(onNetwork, Modifier.size(48.dp), enabled = enabled) {
+        if (last) Spacer(Modifier.size(48.dp))
+        else IconButton(onNetwork, Modifier.size(48.dp), enabled = enabled) {
             Icon(Icons.Rounded.Dns, "Network settings", tint = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }

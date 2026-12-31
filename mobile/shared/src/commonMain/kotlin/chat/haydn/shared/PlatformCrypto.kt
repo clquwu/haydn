@@ -13,7 +13,17 @@ expect object PlatformCrypto {
     fun aes256GcmDecrypt(key32: ByteArray, nonceAndCiphertext: ByteArray, aad: ByteArray = ByteArray(0)): ByteArray
     fun normalizeNfkd(input: String): String
     fun nowEpochMillis(): Long
+
+    /** For signing and for [agree], on the curve P-256. */
+    fun newSigningKey(): SigningKey
+    fun sign(privateKey: ByteArray, data: ByteArray): ByteArray
+    /** False also for anything that isn't a key or a signature. */
+    fun verifies(publicKey: ByteArray, data: ByteArray, signature: ByteArray): Boolean
+    /** The secret that two keys share: one's private with the other's public. Throws if [publicKey] isn't one. */
+    fun agree(privateKey: ByteArray, publicKey: ByteArray): ByteArray
 }
+
+class SigningKey(val privateKey: ByteArray, val publicKey: ByteArray)
 
 /** Truncate a UTF-8 string strictly within [maxBytes] without splitting multi-byte codepoints (Audit L-01). */
 fun String.truncateUtf8Bytes(maxBytes: Int): String {

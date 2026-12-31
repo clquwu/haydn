@@ -28,24 +28,35 @@ import java.util.concurrent.Executors
 internal class Drafts : ViewModel() {
     private data class Place(val account: String, val space: String?, val chat: String)
 
+    /** By chat, its first number. It gets another one after somebody set up Haydn on a new phone, and what was typed stays. */
+    private val firstIds = HashMap<String, String>()
+
+    private fun placeOf(account: String, chat: String) = Place(account, null, firstIds[chat] ?: chat)
+
     private val texts = HashMap<Place, TextFieldState>()
     private val sending = mutableStateListOf<TextFieldState>()
 
     private val photos = HashMap<Place, ChosenPhotos>()
 
     /** Chosen for the next message in this chat or channel. */
-    fun photosIn(account: String, chat: String) = photos.getOrPut(Place(account, null, chat)) { ChosenPhotos() }
+    fun photosIn(account: String, chat: String) = photos.getOrPut(placeOf(account, chat)) { ChosenPhotos() }
 
     /** A photo that was opened once, for as long as it is on the screen. Turning the phone doesn't take it away. */
     var openedOnce by mutableStateOf<OpenedOnce?>(null)
 
+    /** A video that is being watched. It goes on when the phone is turned, and closes when the app locks. */
+    var openedVideo by mutableStateOf<OpenedVideo?>(null)
+
+    /** A photo that fills the screen. It is loaded again when the phone is turned, and closes when the app locks. */
+    var openedPhoto by mutableStateOf<OpenedPhoto?>(null)
+
     private var reply by mutableStateOf<Pair<Place, String>?>(null)
 
     /** The message that the next one in this chat answers. */
-    fun replyIn(account: String, chat: String?): String? = reply?.takeIf { it.first == Place(account, null, chat.orEmpty()) }?.second
+    fun replyIn(account: String, chat: String?): String? = reply?.takeIf { it.first == placeOf(account, chat.orEmpty()) }?.second
 
     fun startReply(account: String, chat: String, to: String) {
-        reply = Place(account, null, chat) to to
+        reply = placeOf(account, chat) to to
     }
 
     fun forgetReply() {
@@ -60,14 +71,15 @@ internal class Drafts : ViewModel() {
         if (reply?.second == to) reply = null
     }
 
-    fun inChat(account: String, chat: String) = texts.getOrPut(Place(account, null, chat)) { TextFieldState() }
+    fun inChat(account: String, chat: String) = texts.getOrPut(placeOf(account, chat)) { TextFieldState() }
 
     fun inSpace(account: String, space: String, channel: String) = texts.getOrPut(Place(account, space, channel)) { TextFieldState() }
 
     /** Drops those of chats, channels and accounts that are gone. */
     fun keepOnly(state: HaydnAppState) {
         val account = state.meAccountIdHex
-        val chats = state.conversations.map { Place(account, null, it.id) }
+        for (chat in state.conversations) if (chat.firstId.isNotEmpty()) firstIds[chat.id] = chat.firstId
+        val chats = state.conversations.map { placeOf(account, it.id) }
         val channels = state.spaces.flatMap { space -> space.manifest.channels.map { Place(account, space.id, it.channelId) } }
         texts.keys.retainAll((chats + channels).toSet())
         photos.keys.retainAll { it.account == account && (it in chats || SpaceChat.of(it.chat) != null) }
@@ -78,6 +90,8 @@ internal class Drafts : ViewModel() {
         texts.values.retainAll { it in sending }
         photos.clear()
         openedOnce = null
+        openedVideo = null
+        openedPhoto = null
         reply = null
     }
 

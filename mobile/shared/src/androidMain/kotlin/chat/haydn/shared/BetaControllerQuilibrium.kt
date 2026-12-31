@@ -23,7 +23,6 @@ internal fun readAgainAfterMs(serversTell: Boolean, quietForMs: Long): Long = wh
 
 /** After all nodes of a chat were silent. */
 private const val READ_SILENT_AGAIN_MS = 2 * MINUTE_MS
-private const val OPEN_GROUP_AGAIN_MS = 15_000L
 private const val TRY_LATE_AGAIN_MS = 10 * MINUTE_MS
 private const val CLEAN_UP_AFTER_MS = 6 * 3_600_000L
 private const val COPIES = 2
@@ -99,7 +98,6 @@ internal suspend fun AndroidHaydnBetaController.settleQuilibrium(group: String) 
         }
         val now = PlatformCrypto.nowEpochMillis()
         val servers = listOf(meta.originOperatorUrl, meta.secondOperatorUrl).filter { it.isNotEmpty() }
-        // Older apps only read the servers in this, which are the ones they know.
         val revision = maxOf(meta.serversRevision, 1L)
         val event = HaydnEvent(
             eventIdHex = PlatformCrypto.randomBytes(16).toHexLower(), createdAtMs = now,
@@ -160,13 +158,13 @@ internal fun AndroidHaydnBetaController.noteQuilibriumWord(before: ConversationC
 
 /** The names that an open phone asks its server about, by chat. A chat over Quilibrium only leaves a wake-up there. */
 internal fun AndroidHaydnBetaController.quilibriumChannels(chats: List<ConversationCryptoMeta>): Map<String, String> =
-    chats.filter { it.readsQuilibrium() }.associate { wakeChannel(it.groupIdHex, bundle.appState.meAccountIdHex) to it.groupIdHex }
+    chats.filter { it.readsQuilibrium() }.associate { bundle.ownWakeChannel(it.groupIdHex) to it.groupIdHex }
 
 /** Something is on the nodes, or came in and wasn't read yet. */
 internal fun AndroidHaydnBetaController.quilibriumHasNews(group: String, news: News): Boolean {
     if (bundle.conversationMeta[group]?.readsQuilibrium() != true) return false
     if (group in quilibriumMemory.news) return true
-    val channel = wakeChannel(group, bundle.appState.meAccountIdHex)
+    val channel = bundle.ownWakeChannel(group)
     return news.chats[channel]?.let { changeMemory.watch.hasNews(channel, it) } == true
 }
 
@@ -196,7 +194,7 @@ internal suspend fun AndroidHaydnBetaController.syncQuilibrium(news: News?) {
         // Also when the last chat was deleted, so that nothing of it stays.
         val cleanUp = now - memory.cleanedUpAtMs !in 0 until CLEAN_UP_AFTER_MS || !reading.containsAll(memory.reading)
         if (cleanUp) {
-            runCatching { quilibrium.forgetAllBut(reading.toSet() + late + newsBoxes() + bundle.chatsStartingOnNodes().keys) }.onSuccess {
+            runCatching { quilibrium.forgetAllBut(reading.toSet() + late + newsBoxes() + groupBoxesOnNodes() + bundle.chatsStartingOnNodes().keys) }.onSuccess {
                 memory.cleanedUpAtMs = now
                 memory.reading = reading.toSet()
             }
@@ -205,12 +203,11 @@ internal suspend fun AndroidHaydnBetaController.syncQuilibrium(news: News?) {
         // Also without a chat to read. Otherwise the first one would lose the connections that it just began with.
         val returned = NetworkWatch.returns.value != memory.networkReturns
         memory.networkReturns = NetworkWatch.returns.value
-        if (returned && (reading.isNotEmpty() || newsBoxes().isNotEmpty())) quilibrium.networkChanged()
+        if (returned && (reading.isNotEmpty() || newsBoxes().isNotEmpty() || groupBoxesOnNodes().isNotEmpty())) quilibrium.networkChanged()
         if (reading.isEmpty() && leaving.isEmpty()) return@serializedTx null
         val serversTell = news != null && news.silent.isEmpty()
         val newest = app.conversations.associate { chat -> chat.id to (chat.messages.maxOfOrNull { it.createdAtMs } ?: 0L) }
-        val inOpenGroup = chatsOfOpenGroup()
-        fun wait(group: String) = readAgainAfterMs(serversTell, now - (newest[group] ?: 0L)).let { if (group in inOpenGroup) minOf(it, OPEN_GROUP_AGAIN_MS) else it }
+        fun wait(group: String) = readAgainAfterMs(serversTell, now - (newest[group] ?: 0L))
         val cameEarlier = cameWhileLocked.toSet().also { cameWhileLocked -= it }
         val inCall = if (serversTell) emptySet() else chatsOfCall()
         fun isTime(group: String) = group in cameEarlier || group in inCall || now - (memory.readAtMs[group] ?: 0L) !in 0 until wait(group)
@@ -236,7 +233,7 @@ internal suspend fun AndroidHaydnBetaController.syncQuilibrium(news: News?) {
         quilibriumMemory.news += round.news
         if (testBuild && round != QuilibriumRound()) android.util.Log.i("HaydnQuilibrium", "new in ${round.news.size}, unread ${round.unread.size}, to send ${round.toSend.size}")
         for ((group, wait) in due.chats) {
-            val channel = wakeChannel(group, bundle.appState.meAccountIdHex)
+            val channel = bundle.ownWakeChannel(group)
             news?.chats?.get(channel)?.let { changeMemory.watch.looked(channel, it, finished = group !in round.unread) }
             if (group in round.unread) readSoonAgain(group, wait)
         }
@@ -258,14 +255,11 @@ internal suspend fun AndroidHaydnBetaController.syncQuilibrium(news: News?) {
     }
 }
 
-/** The chats that bring what the members of the group on the screen write. */
-private fun AndroidHaydnBetaController.chatsOfOpenGroup(): Set<String> = chatsOfGroup(foregroundThreadConversationId)
-
 /** Where the others in the current call answer or hang up, or somebody takes a file. */
 private fun AndroidHaydnBetaController.chatsOfCall(): Set<String> {
     val call = activeCall.value
     if (call.phase == CallPhase.IDLE || call.phase == CallPhase.ENDED) return setOfNotNull(directFiles.chatOnNodes)
-    return setOfNotNull(directFiles.chatOnNodes) + chatsOfGroup(call.conversationId) + call.conversationId
+    return setOfNotNull(directFiles.chatOnNodes, call.conversationId)
 }
 
 /** Whether this sync leaves the servers out, see [SyncPollingPolicy.onlyReadsCall]. */
@@ -277,20 +271,12 @@ internal fun AndroidHaydnBetaController.onlyReadsCall(): Boolean {
     return only
 }
 
-private fun AndroidHaydnBetaController.chatsOfGroup(group: String?): Set<String> {
-    val members = bundle.smallGroups[group]?.memberAccountIds ?: return emptySet()
-    return bundle.conversationMeta.values.filter { it.peerAccountIdHex in members && it.readsQuilibrium() }.mapTo(HashSet()) { it.groupIdHex }
-}
-
 /**
  * Whether the chat on the screen has to look at its nodes by itself now. Servers only hear about messages, and not that
  * something about them changed, such as a reaction or that they were read.
  */
-internal fun AndroidHaydnBetaController.readsOpenChatNow(): Boolean {
-    if (bundle.conversationMeta[foregroundThreadConversationId]?.readsQuilibrium() == true) return true
-    val now = PlatformCrypto.nowEpochMillis()
-    return chatsOfOpenGroup().any { now - (quilibriumMemory.readAtMs[it] ?: 0L) !in 0 until OPEN_GROUP_AGAIN_MS }
-}
+internal fun AndroidHaydnBetaController.readsOpenChatNow(): Boolean =
+    bundle.conversationMeta[foregroundThreadConversationId]?.readsQuilibrium() == true || groupsAreDueOnNodes()
 
 /** The last look at [group] didn't work, and normally the next one is after [waitMs]. */
 private fun AndroidHaydnBetaController.readSoonAgain(group: String, waitMs: Long) {
@@ -411,14 +397,17 @@ internal suspend fun AndroidHaydnBetaController.areAccountsChecked(meta: Convers
     if (goesOnWithoutServers(meta) { serverOutages.isSilentNow(it, now) }) return true
     return runCatching {
         refreshStatementsStrict(meta.peerAccountIdHex)
-    }.onSuccess { noteAccountsChecked(meta) }.isSuccess || goesOnWithoutServers(meta)
+    }.onSuccess { noteAccountsChecked(meta, ageMs = ownAccount.ageMs(ownClock.activeSinceMs)) }.isSuccess || goesOnWithoutServers(meta)
 }
 
-/** Both answers have to be from just now. */
-internal fun AndroidHaydnBetaController.noteAccountsChecked(meta: ConversationCryptoMeta) {
+/** Both answers have to be from just now, or no older than [ageMs]. */
+internal fun AndroidHaydnBetaController.noteAccountsChecked(meta: ConversationCryptoMeta, ageMs: Long = 0) {
     if (!meta.isOnQuilibrium()) return
-    val now = PlatformCrypto.nowEpochMillis()
-    if (now - (bundle.accountsCheckedAtMs[meta.groupIdHex] ?: 0L) in 0 until SAVE_CHECKS_AFTER_MS) return
+    // Until a server had it, the other person's record is only as new as the chat.
+    val age = if (bundle.isCheckOpen(meta.groupIdHex)) (PlatformCrypto.nowEpochMillis() - meta.startedAtMs).coerceAtLeast(ageMs) else ageMs
+    val now = PlatformCrypto.nowEpochMillis() - age
+    val before = bundle.accountsCheckedAtMs[meta.groupIdHex] ?: 0L
+    if (now - before in 0 until SAVE_CHECKS_AFTER_MS || before - now in 0..age) return
     val chats = bundle.accountsCheckedAtMs.filterKeys { it in bundle.conversationMeta }
     commitBundle(bundle.copy(accountsCheckedAtMs = chats + (meta.groupIdHex to now)))
 }
@@ -432,7 +421,7 @@ internal fun AndroidHaydnBetaController.goesOnWithoutServers(
         WithoutServers.goesOn(checkedAt, newsReadAt, PlatformCrypto.nowEpochMillis()) &&
         // One that answers, whatever it says, has to be heard.
         (bundle.appState.relayUrls + meta.originOperatorUrl + meta.secondOperatorUrl).filter { it.isNotBlank() }
-            .all { isSilent(OhttpRoutingPolicy.normalizeOrigin(it)) }
+            .all { isSilent(OhttpRoutingPolicy.normalizeOrigin(it)) || bundle.appState.waitsForServers && serverChoice.isListed(it) && !serverChoice.isKnown(it) }
 }
 
 /** Nodes just showed no change of the account of [contact], and no server answers. */

@@ -152,6 +152,14 @@ class GifUiTest {
         cache.close()
     }
 
+    @Test fun aPhotoHasItsShapeBeforeItIsThere() {
+        assertEquals(4f / 3, photoShape(4000, 3000), 0.001f)
+        assertEquals(0.75f, photoShape(3000, 4000), 0.001f)
+        assertEquals(1.6f, photoShape(100_000, 1), 0.001f)
+        assertEquals(0.6f, photoShape(1, 100_000), 0.001f)
+        for ((width, height) in listOf(0 to 0, 0 to 5, -4 to 3)) assertEquals(1f, photoShape(width, height), 0f)
+    }
+
     @Test fun aLateDownloadCannotRepopulateABackgroundedCache() {
         val cache = GifCache()
         cache.close()

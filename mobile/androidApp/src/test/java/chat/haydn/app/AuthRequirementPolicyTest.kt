@@ -4,6 +4,7 @@ import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricPrompt
 import chat.haydn.shared.HaydnAppState
 import chat.haydn.shared.StorageInitState
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -45,9 +46,11 @@ class AuthRequirementPolicyTest {
     @Test
     fun sensitiveActionsAlwaysAskOnceAndOnlyForThePasskeyWhenThereIsOne() {
         val actions = listOf(
-            AuthAction.LOGIN_RESTORE, AuthAction.LINK_DEVICE, AuthAction.RECOVERY_WORDS,
+            AuthAction.LINK_DEVICE, AuthAction.RECOVERY_WORDS,
             AuthAction.BACKUP_ACCESS, AuthAction.SECURITY_SETTINGS,
         )
+        // Nothing else asks. A phone without a screen lock couldn't restore an account otherwise.
+        assertEquals(AuthAction.entries - AuthAction.APP_OPEN, actions)
         val fresh = HaydnAppState(storageInitState = StorageInitState.FRESH)
         for (action in actions) {
             for (state in listOf(ready, ready.copy(appLockEnabled = true), fresh)) {
@@ -129,6 +132,53 @@ class AuthRequirementPolicyTest {
         assertTrue(session.requiresUnlock(locked))
         assertNull(session.unlockedAccount)
         assertEquals(1, session.generation)
+    }
+
+    /** For a new account and for a restored one. */
+    @Test
+    fun theSetupOffersTheLockOnceAndOnlyWithAScreenLock() {
+        val session = AuthSession()
+        assertFalse(session.offersLock)
+        session.setupDone(ready, hasScreenLock = false)
+        assertFalse(session.offersLock)
+        session.setupDone(HaydnAppState(hasPendingRestore = true), hasScreenLock = true)
+        assertFalse("the restore isn't finished", session.offersLock)
+        session.setupDone(ready.copy(appLockEnabled = true), hasScreenLock = true)
+        assertFalse(session.offersLock)
+        session.setupDone(ready, hasScreenLock = true)
+        assertTrue(session.offersLock)
+        session.stop(0)
+        session.start(60_000)
+        assertTrue("still there after a look at another app", session.offersLock)
+        session.declineLock()
+        assertFalse(session.offersLock)
+        assertFalse("whoever opens the app again starts with a new session", AuthSession().offersLock)
+    }
+
+    @Test
+    fun takingTheLockAsksOnceAndCancellingChangesNothing() = runBlocking {
+        val session = AuthSession()
+        session.setupDone(ready, hasScreenLock = true)
+        var asked = 0
+        val saved = mutableListOf<Boolean>()
+        val cancelled = runCatching {
+            session.changeLock("account", true, { asked++; throw AuthError("Cancelled") }) { saved += it; Result.success(Unit) }
+        }
+        assertTrue(cancelled.exceptionOrNull() is AuthError)
+        assertTrue("back to the step", session.offersLock)
+        assertNull(session.unlockedAccount)
+        val failed = runCatching { session.changeLock("account", true, { asked++ }) { Result.failure(java.io.IOException()) } }
+        assertTrue(failed.isFailure && session.offersLock)
+
+        asked = 0
+        session.changeLock("account", true, { asked++ }) {
+            assertFalse("it doesn't ask again while it saves", session.requiresUnlock(ready.copy(appLockEnabled = true)))
+            saved += it
+            Result.success(Unit)
+        }
+        assertEquals(listOf(true) to 1, saved to asked)
+        assertFalse(session.offersLock)
+        assertFalse(session.requiresUnlock(ready.copy(appLockEnabled = true)))
     }
 
     @Test

@@ -3,7 +3,7 @@
 # mobile/release/release.sh compares it. Usage: quil_built_from.sh LIBRARY
 set -eu
 core=$(cd "$(dirname "$0")/.." && pwd)
-source="haydn-quil-client haydn-quil-delivery haydn-sia-reader Cargo.toml Cargo.lock"
+source="haydn-quil-client haydn-quil-delivery Cargo.toml Cargo.lock"
 git -C "$core/vendor/coppice-client" rev-parse HEAD
 # On lines of their own, because only there a failure of Git ends the script.
 changes=$(git -C "$core" status --porcelain -- $source vendor/coppice-client)

@@ -688,8 +688,12 @@ impl Inner {
     /// Whether it is new, or `None` for a record that makes no sense.
     fn keep_letter(&mut self, group: Id, kind: u8, body: &[u8]) -> Result<Option<bool>> {
         let waiting: u64 = self.db.query_row("SELECT count(*) FROM letters WHERE grp = ?1", [group], |row| row.get(0))?;
-        if kind != LETTER || waiting >= MOST_LETTERS {
+        if kind != LETTER {
             return Ok(None);
+        }
+        // Not the letter's fault. Reading stops here, and goes on at the same place once some were taken.
+        if waiting >= MOST_LETTERS {
+            return Err(Error::Other("the letterbox is full"));
         }
         self.db.execute("INSERT OR IGNORE INTO letters(grp, item, body) VALUES(?1, ?2, ?3)", params![group, item_id(kind, body), body])?;
         Ok(Some(true))

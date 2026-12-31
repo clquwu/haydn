@@ -7,18 +7,24 @@ internal fun AndroidHaydnBetaController.updateDisplayNameLocked(newName: String)
     val updated = bundle.appState.withUpdatedDisplayName(newName)
     if (updated.meName == bundle.appState.meName) return
     commitBundle(
-        bundle.copy(appState = updated, chatsWithOldName = bundle.conversationMeta.keys)
+        laterFor(bundle.copy(appState = updated, chatsWithOldName = bundle.conversationMeta.keys), bundle.chatsToTell())
             .withNameInGroups(updated.meAccountIdHex, updated.meName),
     )
 }
+
+/** A new chat that is still to hear of them the first time doesn't wait. */
+private fun PersistedBetaBundle.chatsToTell(): List<String> = conversationMeta.keys.filterNot(::owesProfile)
 
 private val PersistedBetaBundle.myPicture get() = appState.pictures[appState.meAccountIdHex].orEmpty()
 
 /** The other person hasn't got this account's name or picture as they are now. */
 internal fun PersistedBetaBundle.owesProfile(chatId: String): Boolean = chatId in chatsWithOldName || owesPicture(chatId)
 
+/** And it is time to send them. */
+internal fun PersistedBetaBundle.owesProfileNow(chatId: String): Boolean = chatId !in tellLaterAtMs && owesProfile(chatId)
+
 private fun PersistedBetaBundle.owesPicture(chatId: String): Boolean =
-    pictureSentTo[chatId].orEmpty() != myPicture && appState.conversations.none { it.id == chatId && it.blocked }
+    !isCheckOpen(chatId) && pictureSentTo[chatId].orEmpty() != myPicture && appState.conversations.none { it.id == chatId && it.blocked }
 
 /** Sends the name inside the encrypted chat, like a message, and the picture if it changed. Offline it waits in the outbox. */
 internal suspend fun AndroidHaydnBetaController.sendProfile(meta: ConversationCryptoMeta) {
@@ -42,7 +48,9 @@ internal suspend fun AndroidHaydnBetaController.sendProfile(meta: ConversationCr
 
 internal suspend fun AndroidHaydnBetaController.setProfilePictureLocked(picture: ByteArray?) {
     require(picture == null || picture.size in 1..EventKind.Profile.MAX_PICTURE_BYTES) { "The picture is too large." }
-    changePicture(bundle.appState.meAccountIdHex, picture ?: ByteArray(0)) { commitBundle(bundle.withPicture(bundle.appState.meAccountIdHex, it)) }
+    changePicture(bundle.appState.meAccountIdHex, picture ?: ByteArray(0)) {
+        commitBundle(laterFor(bundle.withPicture(bundle.appState.meAccountIdHex, it), bundle.chatsToTell()))
+    }
 }
 
 /** Saves [picture] before [commit] names it, and deletes the one before after that. */
@@ -97,41 +105,19 @@ internal fun AndroidHaydnBetaController.updateNeededNotice(eventIdHex: String, w
     isNotice = true,
 )
 
-/** Names from others that an older version saved as they came. */
-internal fun PersistedBetaBundle.withCleanNames(): PersistedBetaBundle {
-    fun clean(name: String) = if (name.isBlank()) name else DisplayNamePolicy.clean(name) ?: NEW_CONTACT
-    // Of two members with the same name, one has a number behind it.
-    fun inGroup(name: String) = if (name.isBlank()) name else DisplayNamePolicy.clean(name, maxBytes = 80) ?: NEW_CONTACT
-    return copy(
-        smallGroups = smallGroups.mapValues { (_, group) ->
-            group.copy(title = clean(group.title), memberDisplayNames = group.memberDisplayNames.mapValues { inGroup(it.value) })
-        },
-        verifiedIntroductions = verifiedIntroductions.mapValues { it.value.copy(senderDisplayName = clean(it.value.senderDisplayName)) },
-        appState = appState.copy(
-            conversations = appState.conversations.map { chat ->
-                chat.copy(
-                    title = clean(chat.title),
-                    memberNames = chat.memberNames.map(::inGroup),
-                    messages = chat.messages.map { message ->
-                        val name = message.senderName?.let(::inGroup)
-                        if (name == message.senderName) message else message.copy(senderName = name)
-                    },
-                )
-            },
-            pendingRequests = appState.pendingRequests.map { it.copy(joinerDisplayName = clean(it.joinerDisplayName)) },
-            pendingHandleRequests = appState.pendingHandleRequests.map { it.copy(senderDisplayName = clean(it.senderDisplayName)) },
-        ),
-    )
-}
-
 /**
  * [notice] goes into every group the account is in. There, a name that looks like another member's gets a number.
+ * In a group of this account, everybody else hears of it with a new list of members.
  */
 internal fun PersistedBetaBundle.withNameInGroups(account: String, newName: String, notice: ((before: String, now: String) -> BetaMessage)? = null): PersistedBetaBundle {
     val groups = smallGroups.mapValues { (_, group) ->
         if (account !in group.memberAccountIds) return@mapValues group
         val name = DisplayNamePolicy.distinctFrom(newName, (group.memberDisplayNames - account).values)
-        group.copy(memberDisplayNames = group.memberDisplayNames + (account to name))
+        val isNews = name != group.memberDisplayNames[account] && group.ownerAccountIdHex == appState.meAccountIdHex
+        group.copy(
+            memberDisplayNames = group.memberDisplayNames + (account to name),
+            shared = group.shared.let { if (isNews) it.copy(plans = it.plans.copy(roster = true)) else it },
+        )
     }
     val chats = appState.conversations.map { chat ->
         val group = groups[chat.id] ?: return@map chat

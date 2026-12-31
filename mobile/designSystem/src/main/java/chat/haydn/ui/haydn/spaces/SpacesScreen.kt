@@ -40,11 +40,23 @@ fun HaydnSpacesScreen(
     colorSchemeOverride: ColorScheme? = null,
     voiceJoinError: String? = null,
     waitingSpaces: Int = 0,
+    /** It is joined by itself later. */
+    joinsHaydnSpace: Boolean = false,
+    joining: Boolean = false,
+    /** Some from a restore open by themselves later. */
+    spacesOpenLater: Boolean = false,
+    opening: Boolean = false,
 ) {
     HaydnTheme(colorSchemeOverride = colorSchemeOverride) {
         PixelFrame(Modifier.fillMaxSize()) {
             val space = spaces.find { it.id == spaceId } ?: spaces.firstOrNull()
+            @Composable fun Later() {
+                if (joinsHaydnSpace) LaterLine("You’ll join the Haydn Space within a few hours.", if (joining) "Joining…" else "Join now", !joining, actions.joinHaydnSpace)
+                if (spacesOpenLater || opening) LaterLine("Your Spaces open over the next hours, so they’re harder to connect.",
+                    if (opening) "Opening…" else "Open all now", !opening, actions.openAllSpaces)
+            }
             if (space == null) {
+                Later()
                 WelcomeCard(hub, onHubChange, waitingSpaces, actions)
                 SpacesToolbar(actions)
                 return@PixelFrame
@@ -75,6 +87,7 @@ fun HaydnSpacesScreen(
                 Column(Modifier.fillMaxSize()) {
                     if (page == 0) {
                         SpaceStrip(spaces, space, actions)
+                        Later()
                         if (voiceJoinError != null) {
                             val colors = MaterialTheme.colorScheme
                             Text(
@@ -100,6 +113,15 @@ fun HaydnSpacesScreen(
                 }
             }
         }
+    }
+}
+
+/** About something that happens by itself, for those who don't want to wait. */
+@Composable
+private fun LaterLine(text: String, action: String, enabled: Boolean, onClick: () -> Unit) {
+    Row(Modifier.fillMaxWidth().padding(start = 20.dp, end = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+        Text(text, Modifier.weight(1f), color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
+        TextButton(onClick, Modifier.heightIn(min = 48.dp), enabled = enabled) { Text(action) }
     }
 }
 

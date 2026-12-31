@@ -12,6 +12,7 @@ import kotlinx.serialization.Serializable
 internal const val MAX_ARCHIVE_CHUNKS = 64
 
 private const val MAX_REPLACED_CHUNKS = 64
+private const val MAX_DRAFT_CHUNKS = 16
 
 private const val MONTH_MS = 30 * 24 * 3_600_000L
 /** A server deletes the chunks of an account that wasn't used for a year, but not the list. A month less, because of [BackupCopy.seenAtMs]. */
@@ -28,11 +29,26 @@ private const val FAIR_SHARE = 8
 
 internal const val EVERY_CHAT = ""
 
+/** What the backup, the contact list, older pages and files call this chat, on both phones. It never changes. */
+internal fun PersistedBetaBundle.nameOf(chat: String): String = firstIds[chat] ?: chat
+
+/** The chat that is called this now. */
+internal fun PersistedBetaBundle.chatNamed(name: String): String = firstIds.entries.firstOrNull { it.value == name }?.key ?: name
+
 /** Stands for a chat in [backupId]. The whole ID would make the saved state much larger. */
 internal fun backupChat(conversationId: String): String = PlatformCrypto.sha256(conversationId.encodeToByteArray()).toHexLower().take(16)
 
-/** The name of a message in the notes about the backup. Its sender picks the ID, so two chats can have the same one. Older versions only noted the ID. */
+/** The name of a message in the notes about the backup. Its sender picks the ID, so two chats can have the same one. */
 internal fun backupId(conversationId: String, eventIdHex: String): String = "${backupChat(conversationId)}:$eventIdHex"
+
+/** Stands for every message of a chat up to then, in the same lists as the name of a single one. */
+internal fun wholeChat(conversationId: String, untilMs: Long): String = "${backupChat(conversationId)}:*$untilMs"
+
+internal fun isWholeChat(hidden: String): Boolean = ":*" in hidden
+
+/** Up to when chats were deleted, by [backupChat]. */
+internal fun Collection<String>.wholeChats(): Map<String, Long> = filter(::isWholeChat).groupBy({ it.substringBefore(':') }, { it.substringAfter(":*").toLongOrNull() ?: 0L })
+    .mapValues { (_, times) -> times.max() }
 
 internal val ArchivedTextMessage.backupId: String get() = backupId(conversationId, eventIdHex)
 
@@ -66,7 +82,85 @@ data class PendingBackup(
     val pages: List<String> = emptyList(),
     /** By chat, up to which SDK message its older history is in the backup with this list. */
     val history: Map<String, Long> = emptyMap(),
+    /** It has every message up to then, as far as they belong into a backup. 0 if some are missing. */
+    val upToMs: Long = 0L,
 )
+
+/**
+ * A save of the message backup that was packed and signed, and goes out later, see [SavePace]. It only counts once a server has its
+ * list. Until then the phone goes on with the backup as it was, and the next use packs another one instead.
+ */
+@Serializable
+data class DraftBackup(
+    val pending: PendingBackup,
+    /** Messages for which a full backup had no room. */
+    val left: List<String> = emptyList(),
+    /** Up to when messages had to leave, by chat. */
+    val until: Map<String, Long> = emptyMap(),
+    /** Messages that aren't in it any more, and those that are still looked for. */
+    val hiddenGone: Set<String> = emptySet(),
+    val hiddenLeft: Map<String, Long> = emptyMap(),
+    /** Messages with a new text. */
+    val corrected: Set<String> = emptySet(),
+    val replaced: List<String> = emptyList(),
+    val overLimit: List<ArchiveChunkRef> = emptyList(),
+    val chunkText: Map<String, Map<String, Int>> = emptyMap(),
+    val chunkBytes: Map<String, Int> = emptyMap(),
+)
+
+/** What packing changed from [before] to [after]. */
+internal fun draftOf(before: PersistedBetaBundle, after: PersistedBetaBundle): DraftBackup? = after.pendingBackup?.let { pending ->
+    DraftBackup(
+        pending,
+        left = after.archivedMessageEventIds - before.archivedMessageEventIds.toSet(),
+        until = after.backupKeepsSince.filter { (chat, ms) -> before.backupKeepsSince[chat] != ms },
+        hiddenGone = before.hiddenInBackup.keys - after.hiddenInBackup.keys,
+        hiddenLeft = after.hiddenInBackup,
+        corrected = before.partlySentInBackup - after.partlySentInBackup,
+        replaced = before.archivedChunkRefs.ids().minus(pending.chunks.ids()).toList(),
+        overLimit = after.chunksOverLimit,
+        chunkText = after.backupChunkText,
+        chunkBytes = after.backupChunkBytes,
+    )
+}
+
+/** Whether the backup is still the one that the draft was made from. */
+private fun PersistedBetaBundle.fits(draft: DraftBackup) = pendingBackup == null && archiveManifestRevision + 1 == draft.pending.revision
+
+/** A server has it. */
+internal fun PersistedBetaBundle.withDraftSent(): PersistedBetaBundle {
+    val draft = draftBackup ?: return this
+    if (!fits(draft)) return withoutDraft()
+    return withMessagesLeaving(draft.until).withReplaced(draft.replaced).copy(
+        draftBackup = null,
+        pendingBackup = draft.pending,
+        archivedMessageEventIds = (archivedMessageEventIds + draft.left).distinct(),
+        // Also what somebody deleted meanwhile.
+        hiddenInBackup = hiddenInBackup - draft.hiddenGone + draft.hiddenLeft,
+        hiddenFromBackup = hiddenFromBackup + draft.hiddenGone,
+        chunksOverLimit = draft.overLimit,
+        backupChunkText = draft.chunkText,
+        backupChunkBytes = draft.chunkBytes,
+    )
+}
+
+/** It never went out, or at least its list didn't. Some server may still have a part of it, or answer later that it has all, unless [neverSent]. */
+internal fun PersistedBetaBundle.withoutDraft(neverSent: Boolean = false): PersistedBetaBundle {
+    val draft = draftBackup ?: return this
+    val new = draft.pending.chunks.ids() - backupList.ids()
+    val notThere = draft.pending.messageIds.toSet() - archivedMessageEventIds.toSet()
+    val next = copy(
+        draftBackup = null, partlySentInBackup = partlySentInBackup + draft.corrected,
+        hiddenInBackup = if (neverSent) hiddenInBackup.filterKeys { it !in notThere } else hiddenInBackup,
+    )
+    if (neverSent) return next
+    return appState.relayUrls.map { it.trim().trimEnd('/') }.distinct().fold(next) { all, server -> all.withBackupCopy(server) { it.copy(unsure = it.unsure + new) } }
+        .copy(draftChunks = (draftChunks + new).takeLast(MAX_DRAFT_CHUNKS))
+}
+
+/** The messages that are in the backup, or in a save that may be on its way there. */
+internal fun PersistedBetaBundle.isNotedInBackup(backupId: String): Boolean =
+    backupId in archivedMessageEventIds || backupId in pendingBackup?.messageIds.orEmpty() || backupId in draftBackup?.pending?.messageIds.orEmpty()
 
 internal val PersistedBetaBundle.backupList: List<ArchiveChunkRef>
     get() = pendingBackup?.chunks ?: archivedChunkRefs
@@ -94,6 +188,7 @@ internal fun PersistedBetaBundle.withListOn(server: String): PersistedBetaBundle
         archiveManifestRevision = pending.revision,
         archivedMessageEventIds = (archivedMessageEventIds + pending.messageIds).distinct(),
         pendingBackup = null,
+        appState = if (pending.upToMs == 0L) appState else appState.copy(messagesSavedUpToMs = pending.upToMs),
     ).withHistoryInBackup(pending.pages, pending.history)
     return current.withBackupCopy(server) { it.copy(revision = current.archiveManifestRevision) }.withBackupChecked(server)
 }
@@ -195,22 +290,23 @@ private fun PersistedBetaBundle.withPartsOf(list: ArchiveManifestPayload?): Pers
 internal fun PersistedBetaBundle.withStoredList(server: String, found: ArchiveManifestPayload?, nowMs: Long): PersistedBetaBundle {
     val revision = found?.revision ?: 0L
     val stored = found?.chunks.orEmpty()
+    // It went out, and then the app was ended or the answer got lost.
+    if (draftBackup?.pending?.let { it.revision == revision && it.chunks.ids() == stored.ids() } == true) {
+        val sent = withDraftSent()
+        if (sent.pendingBackup != null) return sent.withStoredList(server, found, nowMs)
+    }
     val mine = pendingBackup?.revision ?: archiveManifestRevision
     // No list at all has the number 0, but there can be one without chunks.
     if (revision == mine && revision > 0 && stored.ids() == backupList.ids()) {
         // It should have them all, so it is asked before anything is uploaded again.
         return withPartsOf(found).withReplaced(found!!.replaced).withListOn(server).withBackupCopy(server) { it.copy(unsure = it.unsure + (stored.ids() - it.chunks)) }
     }
-    val known = backupList.ids() + chunksOverLimit.ids() + replacedChunks + backupCopies.values.flatMap { it.chunks + it.unsure }
+    val known = backupList.ids() + chunksOverLimit.ids() + replacedChunks + backupCopies.values.flatMap { it.chunks + it.unsure } -
+        // A list can name one that this phone gave up on, and then it has something that nobody noted here.
+        (draftChunks.toSet() - backupList.ids())
     val unknown = stored.filter { it.objectIdHex !in known }
-    val adopt = unknown.isNotEmpty() && when {
-        // Each phone goes on counting by itself, so only its own number says anything.
-        found!!.writer.isNotEmpty() -> revision > if (found.writer == directoryWriter) mine else archiveSeen[found.writer] ?: 0L
-        // From an older app. The restored list and those before it only have chunks that were replaced since, with what the
-        // user hid. If it isn't complete, it is from another restore that didn't know the other servers.
-        server in backupUnchecked -> revision > restoredBackupRevision || !found.complete
-        else -> revision > archiveManifestRevision
-    }
+    // Each phone goes on counting by itself, so only its own number says anything.
+    val adopt = unknown.isNotEmpty() && revision > if (found!!.writer == directoryWriter) mine else archiveSeen[found.writer] ?: 0L
     // Only when what they were replaced with is on this list as well, or their messages would be missing.
     val replaced = found?.replaced.orEmpty().toSet().takeIf { replaced ->
         val left = backupList.count { it.objectIdHex !in replaced }
@@ -274,7 +370,7 @@ internal fun PersistedBetaBundle.withServersLeavingBackup(removed: List<String>,
 
 /** Forgets the backup here at once and keeps a note of everything to delete on the servers. */
 internal fun PersistedBetaBundle.withoutMessageBackup(servers: List<String>, nowMs: Long): PersistedBetaBundle {
-    val listed = archivedChunkRefs.ids() + backupList.ids()
+    val listed = archivedChunkRefs.ids() + backupList.ids() + draftBackup?.pending?.chunks.orEmpty().ids()
     return copy(
         backupCopies = (servers + backupUnchecked + backupCopies.keys).distinct().associateWith { server ->
             val old = backupCopies[server] ?: BackupCopy()
@@ -290,6 +386,8 @@ internal fun PersistedBetaBundle.withoutMessageBackup(servers: List<String>, now
         backupChunkBytes = emptyMap(),
         restoredBackupRevision = 0L,
         pendingBackup = null,
+        draftBackup = null,
+        draftChunks = emptyList(),
         missingBackupChunks = emptyMap(),
         chunksOverLimit = emptyList(),
         replacedChunks = emptyList(),
@@ -297,7 +395,7 @@ internal fun PersistedBetaBundle.withoutMessageBackup(servers: List<String>, now
         backupUnchecked = emptyList(),
         hiddenFromBackup = hiddenFromBackup + hiddenInBackup.keys,
         localHistory = localHistory.withPagesToBackUp(),
-        appState = appState.copy(messageBackupEnabled = false, messageBackupKeepsSinceMs = 0L, messageBackupFailsSinceMs = 0L, olderMessagesUnreadSinceMs = 0L, restoringMessages = false),
+        appState = appState.copy(messageBackupEnabled = false, messageBackupKeepsSinceMs = 0L, messagesSavedUpToMs = 0L, messageBackupFailsSinceMs = 0L, olderMessagesUnreadSinceMs = 0L, restoringMessages = false),
     )
 }
 
@@ -310,8 +408,9 @@ internal fun PersistedBetaBundle.withBackupFoundOff(servers: List<String>, nowMs
 
 internal fun List<ArchivedTextMessage>.without(hidden: Set<String>): List<ArchivedTextMessage> {
     if (hidden.isEmpty()) return this
+    val deleted = hidden.wholeChats()
     fun isHidden(chat: String, id: String) = id in hidden || backupId(chat, id) in hidden
-    return filterNot { isHidden(it.conversationId, it.eventIdHex) }
+    return filterNot { isHidden(it.conversationId, it.eventIdHex) || deleted.isNotEmpty() && it.createdAtMs <= (deleted[backupChat(it.conversationId)] ?: -1L) }
         .map { m -> if (m.replyToEventIdHex?.let { isHidden(m.conversationId, it) } == true) m.copy(replyPreviewText = null) else m }
 }
 
@@ -320,8 +419,7 @@ internal fun hiddenFrom(createdAtMs: Long): Long = createdAtMs - CLOCKS_DIFFER_M
 
 /** Whether a message that the user hides has to be looked for in the backup. */
 internal fun PersistedBetaBundle.mayBeInBackup(conversationId: String, eventIdHex: String): Boolean {
-    val noted = archivedMessageEventIds + pendingBackup?.messageIds.orEmpty()
-    if (backupId(conversationId, eventIdHex) in noted || eventIdHex in noted) return true
+    if (isNotedInBackup(backupId(nameOf(conversationId), eventIdHex)) || isNotedInBackup(eventIdHex)) return true
     if (!appState.messageBackupEnabled) return false
     val loaded = appState.conversations.firstOrNull { it.id == conversationId }?.messages.orEmpty()
     // Of older messages, nobody keeps track. And a file isn't backed up, but a reply quotes its name, also one in an older page.
@@ -345,7 +443,8 @@ internal fun List<ArchivedTextMessage>.textByChat(): Map<String, Int> {
  * and restored chats stand for themselves.
  */
 internal fun PersistedBetaBundle.whoFills(chat: String): String {
-    val person = smallGroups[chat]?.ownerAccountIdHex ?: appState.conversations.firstOrNull { it.id == chat }?.peerAccountIdHex
+    val now = chatNamed(chat)
+    val person = smallGroups[now]?.ownerAccountIdHex ?: appState.conversations.firstOrNull { it.id == now }?.peerAccountIdHex
     return person?.takeIf { it.isNotEmpty() && it != appState.meAccountIdHex } ?: chat
 }
 
@@ -393,26 +492,23 @@ internal fun planChunks(
     hidden: Set<String>,
     /** Chat and ID of messages that make room for others. */
     leaving: Set<Pair<String, String>>,
+    /** This one is packed in any case. */
+    again: ArchiveChunkRef? = null,
 ): ChunkPlan {
     val newKeys = new.mapTo(HashSet()) { it.key }
     val packed = RecoveryBackupCrypto.batchMessagesForChunks(
         (reopened.flatMap { it.second.without(hidden) }.filterNot { it.key in newKeys } + new.sortedBy { it.createdAtMs })
             .distinctBy { it.key }.filterNot { it.key in leaving },
     )
-    val unchanged = reopened.filter { (_, messages) -> messages in packed }
+    val unchanged = reopened.filter { (ref, messages) -> ref != again && messages in packed }
     val kept = refs - (reopened - unchanged.toSet()).map { it.first }.toSet()
     return ChunkPlan(kept, packed - unchanged.map { it.second }.toSet())
 }
 
-/** Up to when messages of a chat don't come back into the full backup. Older versions had one time for all chats. */
-internal val PersistedBetaBundle.messagesLeftBackup: Map<String, Long>
-    get() = backupKeepsSince.ifEmpty { mapOf(EVERY_CHAT to appState.messageBackupKeepsSinceMs) }
-
 internal fun PersistedBetaBundle.withMessagesLeaving(until: Map<String, Long>): PersistedBetaBundle {
     if (until.isEmpty()) return this
-    val before = messagesLeftBackup
     return copy(
-        backupKeepsSince = before + until.mapValues { (chat, ms) -> maxOf(ms, before[chat] ?: 0L) },
+        backupKeepsSince = backupKeepsSince + until.mapValues { (chat, ms) -> maxOf(ms, backupKeepsSince[chat] ?: 0L) },
         appState = appState.copy(messageBackupKeepsSinceMs = maxOf(appState.messageBackupKeepsSinceMs, until.values.max())),
     )
 }

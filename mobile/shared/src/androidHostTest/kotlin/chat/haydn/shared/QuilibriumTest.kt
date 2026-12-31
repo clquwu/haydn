@@ -52,7 +52,7 @@ class QuilibriumTest {
         val (owner, joiner) = Phone(isOwner = true, wants = true) to Phone(isOwner = false, wants = true)
         val phones = listOf(owner, joiner).onEach { it.now = System.currentTimeMillis() }
         fun toNodes(phone: Phone) = (0..3).filter { kind ->
-            ConversationCryptoMeta("c", phone.isOwner, "", "", "bb", quilibrium = phone.use).usesQuilibriumFor(ByteArray(8).also { it[4] = kind.toByte() })
+            ConversationCryptoMeta("c", phone.isOwner, "", "", "bb", quilibrium = phone.use, me = testMe, peerSide = "side", peerDeviceIdHex = "phone").usesQuilibriumFor(ByteArray(8).also { it[4] = kind.toByte() })
         }
         settle(owner, joiner)
         for (phone in phones) assertEquals(listOf(0, 1, 2, 3), toNodes(phone))
@@ -198,7 +198,7 @@ class QuilibriumTest {
     }
 
     @Test
-    fun olderAppsOnlySeeTheServers() {
+    fun aChatWithoutQuilibriumSaysNothingAboutIt() {
         fun event(word: QuilibriumWord?) =
             HaydnEvent(eventIdHex = "b".repeat(32), createdAtMs = 1, kind = EventKind.ChatServers(listOf("https://a.example"), 3, word))
         val sent = event(QuilibriumWord(true, 1, route))
@@ -213,6 +213,6 @@ class QuilibriumTest {
     fun theSecretForAccountNewsIsKept() {
         val heard = QuilibriumUse().afterHearing(QuilibriumWord(on = true, news = "ab"), isOwner = true, nowMs = 1)
         assertEquals("ab", heard.news)
-        assertEquals("ab", heard.afterHearing(QuilibriumWord(on = false), isOwner = true, nowMs = 2).news, "older apps and \"off\" don't say it")
+        assertEquals("ab", heard.afterHearing(QuilibriumWord(on = false), isOwner = true, nowMs = 2).news, "\"off\" doesn't say it")
     }
 }

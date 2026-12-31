@@ -3,6 +3,7 @@ package chat.haydn.shared
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertTrue
 
 class NewNameTest {
     private fun event(name: String) = HaydnEvent(eventIdHex = "a".repeat(32), createdAtMs = 1, kind = EventKind.Profile(name))
@@ -23,7 +24,7 @@ class NewNameTest {
         fun chat(id: String, names: List<String>) =
             BetaConversation(id = id, coppiceGroupIdHex = id, title = id, peerAccountIdHex = "", isGroup = true, memberNames = names)
         fun group(id: String, members: Map<String, String>) =
-            SmallGroupMeta(id, id, "me", members.keys.toList(), members)
+            SmallGroupMeta(id, id, "me", members.keys.toList(), members, shared = testSecrets)
         val before = PersistedBetaBundle(
             smallGroups = mapOf(
                 "with" to group("with", mapOf("me" to "Me", "bob" to "Bob", "carol" to "Carol")),
@@ -59,33 +60,26 @@ class NewNameTest {
         for (nothing in listOf("", " \n", "\u200B\u2060", "\u200D")) assertEquals(null, DisplayNamePolicy.clean(nothing))
     }
 
-    /** The invite is never dropped from the queue, so one that can't be sent would hold up every group message behind it. */
+    /** The key is never dropped from the queue, so one that can't be sent would hold up what is behind it. */
     @Test
     fun aGroupWithLongNamesCanStillBeSent() {
         val ids = List(8) { "$it$it".repeat(32) }
         val long = "Bob" + "\u0001".repeat(6_000)
         val vault = SpaceVaultBindingPolicy.vaultId("s".repeat(64), "c".repeat(64))
-        val group = SmallGroupMeta("ab".repeat(32), "王".repeat(22), ids[0], ids, ids.associateWith { long + "x".repeat(100) }, vault = vault)
-        val invite = WaitingGroupEvent(group.groupIdHex, "i", "", action = GROUP_CREATE)
-        val sent = HaydnEvent.decode(invite.wrapped(group)!!.encode()).kind as EventKind.GroupSync
+        val group = SmallGroupMeta("ab".repeat(32), "王".repeat(22), ids[0], ids, ids.associateWith { long + "x".repeat(100) }, vault = vault,
+            shared = testSecrets.copy(boxes = listOf(KnownBox(GroupBox("https://relay.example", "b".repeat(64), "f".repeat(64)))), slots = mapOf(ids[1] to "c".repeat(64))))
+        val key = WaitingGroupEvent(group.groupIdHex, "i", "", GROUP_KEYS)
+        val sent = HaydnEvent.decode(key.wrapped(group, ids[1])!!.encode()).kind as EventKind.GroupKeys
         assertEquals("王".repeat(21), sent.title)
-        assertEquals(8, sent.memberNames.size)
         assertEquals(vault, sent.vault)
-        assertEquals(null, WaitingGroupEvent(group.groupIdHex, "m", "0".repeat(40_000)).wrapped(group), "what can never be sent is let go")
-
-        val saved = PersistedBetaBundle(
-            smallGroups = mapOf("g" to group),
-            appState = HaydnAppState(
-                conversations = listOf(
-                    BetaConversation("c", "c", long, "bob", messages = listOf(BetaMessage("m", fromMe = false, senderName = long, text = "Hi", createdAtMs = 1, timeLabel = ""))),
-                    BetaConversation("g", "g", "Trip", "", isGroup = true, memberNames = listOf("Ann", "Ann (2)")),
-                ),
-            ),
-        ).withCleanNames()
-        assertEquals("Bob", saved.appState.conversations[0].title)
-        assertEquals("Bob", saved.appState.conversations[0].messages.single().senderName)
-        assertEquals(listOf("Ann", "Ann (2)"), saved.appState.conversations[1].memberNames)
-        assertEquals(saved, saved.withCleanNames())
+        // As large as a proof can be: the record with every device it may have, and a signature.
+        val proof = "x".repeat(ChatIdentity.MAX_RECORD_BYTES + 8_000)
+        val proven = key.wrapped(group, ids[1]) { proof }!!
+        assertEquals(proof, (HaydnEvent.decode(proven.encode()).kind as EventKind.GroupKeys).vaultAdmin, "it fits")
+        assertEquals(8, group.roster().members.size)
+        assertTrue(group.roster().members.all { it.name.startsWith("Bobx") && it.name.encodeToByteArray().size <= 64 })
+        assertEquals(null, WaitingGroupEvent(group.groupIdHex, "m", "0".repeat(40_000), GROUP_ASK).wrapped(group, ids[1]), "what can never be sent is let go")
+        assertEquals(null, WaitingGroupEvent(group.groupIdHex, "m", "", "message").wrapped(group, ids[1]), "nothing else goes through a private chat")
     }
 
     /** Somebody could send a message with the ID that their new name comes with later. */
@@ -94,7 +88,7 @@ class NewNameTest {
         val message = BetaMessage("n", fromMe = false, senderName = "Bob", text = "Hi", createdAtMs = 1, timeLabel = "")
         val chats = listOf("g", "h").map { BetaConversation(it, it, it, "", isGroup = true, memberNames = listOf("Me", "Bob"), messages = listOf(message)) }
         val before = PersistedBetaBundle(
-            smallGroups = chats.associate { it.id to SmallGroupMeta(it.id, it.id, "me", listOf("me", "bob"), mapOf("me" to "Me", "bob" to "Bob")) },
+            smallGroups = chats.associate { it.id to SmallGroupMeta(it.id, it.id, "me", listOf("me", "bob"), mapOf("me" to "Me", "bob" to "Bob"), shared = testSecrets) },
             appState = HaydnAppState(conversations = chats),
         )
         val messages = before.withNameInGroups("bob", "Robert") { old, now -> newNameNotice(old, now, 2, "") }.appState.conversations.flatMap { it.messages }

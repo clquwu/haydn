@@ -14,10 +14,11 @@ import chat.haydn.shared.HaydnBetaController
 import chat.haydn.shared.decodePhoto
 import chat.haydn.ui.haydn.LocalPictures
 import chat.haydn.shared.BetaSpace
+import chat.haydn.shared.loadSpacePictures
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
 
@@ -82,14 +83,8 @@ internal fun ProvideSpacePictures(space: BetaSpace?, mine: String?, controller: 
     val asked = remember(shown) { HashSet<String>() }
     LaunchedEffect(shown) {
         if (id == null) return@LaunchedEffect
-        while (true) {
-            val some = hashSetOf(wanted.receive())
-            // A screen shows many people at once, and one question is enough for all of them.
-            delay(200)
-            while (true) some += wanted.tryReceive().getOrNull() ?: break
-            for ((account, picture) in controller.spacePictures(id, some)) {
-                withContext(Dispatchers.Default) { decodePhoto(picture, side = 192)?.asImageBitmap() }?.let { shown[account] = it }
-            }
+        loadSpacePictures(wanted, { HaydnConnectionService.appInFront.first { it } }, { controller.spacePictures(id, it) }) { account, picture ->
+            withContext(Dispatchers.Default) { decodePhoto(picture, side = 192)?.asImageBitmap() }?.let { shown[account] = it }
         }
     }
     val of: @Composable (String) -> ImageBitmap? = remember(shown) {

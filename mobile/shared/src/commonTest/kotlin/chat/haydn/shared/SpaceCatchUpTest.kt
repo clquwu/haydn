@@ -56,32 +56,21 @@ class SpaceCatchUpTest {
         assertFalse(SpaceCatchUp(listOf(message(1)), 1, 0).run(hub), "too much is missing")
         assertFalse(SpaceCatchUp(listOf(message(1_400)), 1_400, 0).run(hub), "the hub lost messages")
         assertFalse(SpaceCatchUp(listOf(message(1_300)), 1_300, 5).run(hub), "the hub lost changes")
-        assertFalse(SpaceCatchUp(listOf(message(1_300)), 1_300, null).run(hub), "saved by an older app")
+        assertFalse(SpaceCatchUp(listOf(message(1_300)), 1_300, null).run(hub), "nobody knows which changes it has seen")
         assertTrue(SpaceCatchUp(listOf(message(1_300)), 1_300, 0).run(hub))
     }
 
     @Test
     fun messagesTheHubCannotReadDoNotHideNewerOnes() {
         val phone = SpaceCatchUp((1L..10L).map(::message), 10, 0)
-        assertFalse(phone.add(SpaceEventsPage(emptyList(), latestSeq = 70)))
+        assertFalse(phone.add(SpaceEventsPage(emptyList(), emptyList(), 0, 0, latestSeq = 70)))
         // The last message comes again, and nothing after it.
-        assertFalse(SpaceCatchUp((1L..10L).map(::message), 10, 0).add(SpaceEventsPage(listOf(message(10)), latestSeq = 70)))
+        assertFalse(SpaceCatchUp((1L..10L).map(::message), 10, 0).add(SpaceEventsPage(listOf(message(10)), emptyList(), 0, 0, latestSeq = 70)))
     }
 
     @Test
     fun aChannelThatWasMadeAnewDoesNotMixWithTheOldOne() {
         val new = (1L..20L).map { message(it).copy(eventId = "new$it") }
         assertFalse(SpaceCatchUp((1L..10L).map(::message), 10, 0).run(Hub(new, emptyList())))
-    }
-
-    @Test
-    fun anOlderHubStillWorks() {
-        val phone = SpaceCatchUp(listOf(message(1)), 1, null)
-        assertTrue(phone.add(SpaceEventsPage((2L..51L).map(::message))))
-        assertFalse(phone.isDone)
-        assertTrue(phone.add(SpaceEventsPage(listOf(message(1, "edited"), message(52)))))
-        assertTrue(phone.isDone)
-        assertEquals("edited", phone.messages(200).first().body)
-        assertEquals(52L, phone.seq)
     }
 }

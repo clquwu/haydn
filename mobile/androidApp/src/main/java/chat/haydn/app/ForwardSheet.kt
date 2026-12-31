@@ -28,6 +28,7 @@ import chat.haydn.shared.HaydnAppState
 import chat.haydn.shared.HaydnBetaController
 import chat.haydn.shared.HaydnErrorCopy
 import chat.haydn.shared.HaydnEvent
+import java.io.ByteArrayInputStream
 import kotlinx.coroutines.CancellationException
 
 /** Something another app gave to Haydn. */
@@ -91,39 +92,36 @@ internal fun ChatPickerSheet(
 
 /** What is left of [message] to send on, or null for a line about the chat itself or a file that is gone. */
 internal fun BetaMessage.canBeForwarded(): Boolean = !isNotice && !hiddenLocally && !isDeleted && !viewOnce && when {
-    voiceDurationMs != null -> !voiceObjectIdHex.isNullOrBlank() && !voiceKeyHex.isNullOrBlank() && !voiceSha256Hex.isNullOrBlank()
-    fileName != null -> !fileObjectIdHex.isNullOrBlank() && !fileKeyHex.isNullOrBlank() && !fileSha256Hex.isNullOrBlank()
+    voiceDurationMs != null || fileName != null -> file != null
     else -> !text.isNullOrBlank()
 }
 
 /**
  * Sends [message] again as a new one, without saying who wrote it. A file is fetched once and encrypted anew for each chat,
- * so nobody there can tell where else it is. Returns what to tell the user, or null if everybody gets it.
+ * so nobody there can tell where else it is. Returns what to tell the user: who didn't get it and why, or nothing.
  */
-internal suspend fun HaydnBetaController.forward(from: BetaConversation, message: BetaMessage, to: List<String>): String? {
-    suspend fun fetch(id: String?, key: String?, sha: String?) =
-        downloadAndDecryptMedia(from.coppiceGroupIdHex, id.orEmpty(), key.orEmpty(), sha.orEmpty(), message.mediaMirrors)
+internal suspend fun HaydnBetaController.forward(from: BetaConversation, message: BetaMessage, to: List<String>): List<String> {
     val voice = message.voiceDurationMs
     val file = message.fileName
-    val bytes = when {
-        voice != null -> fetch(message.voiceObjectIdHex, message.voiceKeyHex, message.voiceSha256Hex)
-        file != null -> fetch(message.fileObjectIdHex, message.fileKeyHex, message.fileSha256Hex)
-        else -> null
-    }?.getOrElse { return HaydnErrorCopy.download(it) }
+    val bytes = message.file?.let { stored -> loadFile(from.coppiceGroupIdHex, stored).getOrElse { return listOf(HaydnErrorCopy.download(it)) } }
     try {
-        val failed = to.filter { chat ->
+        val problems = LinkedHashMap<String, List<String>>()
+        for (chat in to) {
+            val mime = message.fileMimeType ?: "application/octet-stream"
             // Whoever sends the bytes may clear them.
-            val sent = when {
-                voice != null -> sendVoiceNote(chat, bytes!!.copyOf(), voice, emptyList(), message.voiceCaption)
-                file != null -> sendFile(chat, file, message.fileMimeType ?: "application/octet-stream", bytes!!.copyOf(), message.text.orEmpty())
-                else -> sendText(chat, message.text.orEmpty())
+            val problem = when {
+                voice != null -> sendVoiceAndCheck(chat, bytes!!.copyOf(), voice, emptyList(), message.voiceCaption)
+                // From a Space, where files can be larger than what goes into a chat as a whole.
+                file != null && bytes!!.size > mostAtOnce(chat) -> state.value.tooLargeFor(chat, bytes.size.toLong()) ?: ByteArrayInputStream(bytes).let { whole ->
+                    sendLargeFile(chat, file, mime, bytes.size.toLong(), message.text.orEmpty(), message.video) { part, at, length -> whole.read(part, at, length) }
+                        .exceptionOrNull()?.let { if (it is CancellationException) throw it else sendError(it, "Couldn’t send your file. Check the chat before trying again.") }
+                }
+                file != null -> sendFileAndCheck(chat, file, mime, bytes!!.copyOf(), message.text.orEmpty())
+                else -> sendTextAndCheck(chat, message.text.orEmpty())
             }
-            sent.exceptionOrNull()?.let { if (it is CancellationException) throw it }
-            sent.isFailure
+            if (problem != null) problems[problem] = problems[problem].orEmpty() + (state.value.conversations.firstOrNull { it.id == chat }?.title ?: "A chat")
         }
-        if (failed.isEmpty()) return null
-        val names = state.value.conversations.filter { it.id in failed }.joinToString { it.title }
-        return "Couldn’t forward this to $names. Check the chat before trying again."
+        return problems.map { (problem, names) -> "${names.joinToString()}: $problem" }
     } finally {
         bytes?.fill(0)
     }

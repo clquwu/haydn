@@ -35,7 +35,7 @@ internal fun AndroidHaydnBetaController.settled(next: PersistedBetaBundle): Pers
 /** The caller gave up before this phone was unlocked, so it read the call and its end at once and never declined it here. */
 private fun AndroidHaydnBetaController.wasTurnedAway(call: RingingCall): Boolean {
     val caller = call.notice.senderAccount ?: bundle.conversationMeta.values.firstOrNull { it.groupIdHex == call.conversationId }?.peerAccountIdHex
-    return caller != null && isTurnedAway(caller, call.notice.createdAtMs)
+    return caller != null && isTurnedAway(caller, call.notice.createdAtMs, call.conversationId)
 }
 
 /**

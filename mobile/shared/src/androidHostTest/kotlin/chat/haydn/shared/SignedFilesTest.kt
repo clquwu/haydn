@@ -15,6 +15,10 @@ import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 
 class SignedFilesTest {
     private fun signer(): KeyPair = KeyPairGenerator.getInstance("EC").apply { initialize(ECGenParameterSpec("secp256r1")) }.generateKeyPair()
@@ -42,7 +46,7 @@ class SignedFilesTest {
     fun theServerListNeedsMostOfItsSigners() {
         val (a, b, c) = listOf(signer(), signer(), signer())
         val keys = listOf(a, b, c).map { it.shown }
-        val text = """{"version":2,"made_at_ms":1,"servers":[{"address":"https://fi.example","operator":"Haydn","identity":"${"0a".repeat(32)}"}]}"""
+        val text = """{"version":2,"made_at_ms":1,"servers":[{"address":"https://fi.example","operator":"Haydn","identity":"${"0a".repeat(32)}","known":true}]}"""
         fun file(vararg signatures: String) = """{"list":"${text.toByteArray().base64()}","signatures":[${signatures.joinToString { "\"$it\"" }}]}"""
         assertEquals(2, assertNotNull(verifiedServerList(file(a.sign("list", text), c.sign("list", text)), keys)).version)
         assertNull(verifiedServerList(file(a.sign("list", text)), keys), "only one")
@@ -55,7 +59,7 @@ class SignedFilesTest {
     @Test
     fun aListThatPhonesWouldRefuseIsNotAccepted() {
         val a = signer()
-        val server = """{"address":"https://fi.example","operator":"Haydn","identity":"${"0a".repeat(32)}"}"""
+        val server = """{"address":"https://fi.example","operator":"Haydn","identity":"${"0a".repeat(32)}","known":true}"""
         fun accepts(vararg servers: String): Boolean {
             val text = """{"version":2,"made_at_ms":1,"servers":[${servers.joinToString()}]}"""
             return verifiedServerList("""{"list":"${text.toByteArray().base64()}","signatures":["${a.sign("list", text)}"]}""", listOf(a.shown)) != null
@@ -71,8 +75,15 @@ class SignedFilesTest {
     @Test
     fun theListForARelease() {
         val list = File(System.getenv("HAYDN_CHECK_LIST") ?: return)
-        val servers = verifiedServerList(list.readText(), System.getenv("HAYDN_CHECK_LIST_KEYS").split(','))?.servers
+        val verified = verifiedServerList(list.readText(), System.getenv("HAYDN_CHECK_LIST_KEYS").split(','))
+        val servers = verified?.servers
         assertTrue(!servers.isNullOrEmpty(), "Phones would refuse this list")
+        val file = Json.parseToJsonElement(list.readText()).jsonObject.getValue("list").jsonPrimitive.content
+        val signed = Json.parseToJsonElement(Base64.getDecoder().decode(file).decodeToString()).jsonObject.getValue("servers").jsonArray
+        assertEquals(signed.size, servers.size, "Phones would leave out a server of this list")
+        // Those of somebody else that pass requests on to ours.
+        val between = ServerChoice(verified).run { passers.filterNot(::isKnown) }
+        File("$list.between").writeText(between.joinToString())
         File("$list.accepted").writeText(servers.joinToString { it.address })
     }
 
@@ -166,6 +177,15 @@ class SignedFilesTest {
             val files = File(folder, "media").listFiles()!!.toList()
             assertTrue(files.sumOf { it.length() } <= 10_000)
             assertTrue(files.none { "cat" in it.readText(Charsets.ISO_8859_1) || "p" in it.name })
+
+            // What still has to be sent isn't deleted, even if it is the oldest.
+            val sending = MediaCache(File(folder, "sending"), maxBytes = 10_000) { ByteArray(32) { 5 } }
+            sending.waiting = { listOf("w1") }
+            sending.put("w1", picture)
+            for (n in 2..9) sending.put("w$n", picture)
+            assertContentEquals(picture, sending.get("w1"))
+            assertNull(sending.get("w2"))
+            assertNotNull(sending.get("w9"))
 
             files.forEach { it.writeBytes(it.readBytes().apply { this[20] = (this[20] + 1).toByte() }) }
             assertNull(cache.get("p6"), "damaged")

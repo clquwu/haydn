@@ -3,8 +3,8 @@ package chat.haydn.shared
 /**
  * Who this phone is connected to in a group call.
  *
- * Every two people in the call have their own connection. The caller offers one to each member. Whoever
- * answers then offers one to the other members, and those already in the call answer it.
+ * Every two people in the call have their own connection. Whoever answers says so to everybody, and those who are in the
+ * call then offer them one.
  * Not thread-safe: only used while the controller holds its lock.
  */
 internal class GroupCallPeers(private val maxCalls: Int = 4) {
@@ -21,19 +21,24 @@ internal class GroupCallPeers(private val maxCalls: Int = 4) {
     /** Offers from members who joined before this phone answered. */
     private val early = LinkedHashMap<String, MutableMap<String, Offer>>()
 
+    /** When this phone answered. Those who are there need a moment to offer it a connection. */
+    private var cameAtMs = 0L
+
     fun startCall(callIdHex: String, members: Collection<String>) {
         begin(callIdHex)
         ringing += members
     }
 
-    /** This phone answered [caller]. Returns the offers from members who joined earlier, to answer now. */
-    fun answerCall(callIdHex: String, caller: String): Map<String, Offer> {
+    /** This phone answered. Returns the offers that came before, to answer now. The others still have to offer theirs. */
+    fun answerCall(callIdHex: String): Map<String, Offer> {
         begin(callIdHex)
-        joined += caller
-        return early[callIdHex].orEmpty().minus(caller).also { early.clear() }
+        return early[callIdHex].orEmpty().toMap().also { early.clear() }
     }
 
     fun isIn(callIdHex: String): Boolean = callIdHex.isNotEmpty() && callIdHex == this.callIdHex
+
+    /** Whether this phone is connected to [account], or tries to be. */
+    fun knows(account: String): Boolean = account in joined || account in offered || account in ringing
 
     fun needsOffer(account: String): Boolean = account !in joined && account !in offered
 
@@ -71,6 +76,9 @@ internal class GroupCallPeers(private val maxCalls: Int = 4) {
     /** False once [from] left or offered again. */
     fun stillWants(callIdHex: String, from: String, offer: Offer): Boolean = isIn(callIdHex) && toAnswer[from] === offer
 
+    /** Those in this call who are no longer among [members] of the group. */
+    fun strangers(members: Collection<String>): Set<String> = ringing + joined + offered + toAnswer.keys - members.toSet()
+
     fun left(callIdHex: String, account: String) {
         early[callIdHex]?.remove(account)
         if (!isIn(callIdHex)) return
@@ -85,6 +93,28 @@ internal class GroupCallPeers(private val maxCalls: Int = 4) {
 
     fun hasJoined(): Boolean = joined.isNotEmpty()
 
+    fun came(nowMs: Long) {
+        cameAtMs = nowMs
+    }
+
+    /** Whether [account] was offered a connection, and hasn't answered yet. */
+    fun waitsFor(callIdHex: String, account: String): Boolean = isIn(callIdHex) && account in offered
+
+    /** How long the call still has to wait for somebody who is in it, but not connected yet. Null once nobody is. */
+    fun waitsMs(nowMs: Long): Long? = when {
+        joined.isNotEmpty() || offered.isNotEmpty() -> Long.MAX_VALUE
+        cameAtMs != 0L && nowMs - cameAtMs in 0 until SETTLE_MS -> SETTLE_MS - (nowMs - cameAtMs)
+        else -> null
+    }
+
+    /** Every two have a connection of their own, so each one more costs every phone in the call. */
+    fun hasRoom(): Boolean = joined.size + offered.size < MOST_IN_CALL - 1
+
+    companion object {
+        const val MOST_IN_CALL = 8
+        private const val SETTLE_MS = 8_000L
+    }
+
     fun endCall() = begin("")
 
     private fun begin(callIdHex: String) {
@@ -93,5 +123,6 @@ internal class GroupCallPeers(private val maxCalls: Int = 4) {
         joined.clear()
         offered.clear()
         toAnswer.clear()
+        cameAtMs = 0L
     }
 }

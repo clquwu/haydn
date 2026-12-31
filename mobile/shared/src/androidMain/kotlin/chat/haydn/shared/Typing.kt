@@ -88,7 +88,8 @@ internal class Typing {
 suspend fun AndroidHaydnBetaController.tellTyping(conversationId: String) {
     val app = state.value
     val chat = app.conversations.firstOrNull { it.id == conversationId } ?: return
-    if (!app.typingIndicatorEnabled || !app.relayConnected || chat.isGroup || chat.groupOnly || chat.isReadOnlyArchive || chat.blocked) return
+    prepareToSend(conversationId)
+    if (!app.typingIndicatorEnabled || !app.relayConnected || chat.isGroup || chat.isReadOnlyArchive || chat.blocked) return
     val overNodes = bundle.conversationMeta[conversationId]?.isOnQuilibrium() ?: return
     if (!typing.mayTell(conversationId, overNodes, SystemClock.elapsedRealtime())) return
     controllerScope.launch {

@@ -13,8 +13,8 @@ data class BrowserLink(
     val relayUrl: String,
     /** Send requests already carried out, so a repeated request never sends twice. */
     val doneRequestIds: List<String> = emptyList(),
-    /** Whether the browser has ever used this channel. Older links are not marked and count as used. */
-    val used: Boolean = true,
+    /** Whether the browser has ever used this channel. */
+    val used: Boolean,
 )
 
 /** What a linked browser asks the phone to do. */
@@ -198,7 +198,6 @@ object BrowserCompanion {
             at = m.createdAtMs,
             status = if (!m.fromMe || m.isNotice) null else when (m.delivery) {
                 BetaDeliveryStatus.SENT_TO_RELAY, BetaDeliveryStatus.DELIVERED_TO_DEVICE, null -> "Sent"
-                BetaDeliveryStatus.SENT_TO_SOME -> m.sentToSomeLabel()
                 BetaDeliveryStatus.SENDING, BetaDeliveryStatus.QUEUED_OFFLINE -> "Sending"
                 else -> "Not sent"
             },
@@ -230,7 +229,7 @@ internal class BrowserChats {
 
     /** See [BrowserCompanion.chatsFor]. */
     fun of(state: HaydnAppState, nowMs: Long, reactions: Map<String, Map<String, Map<String, String>>>): List<Entry> {
-        entries = state.conversations.filter { !it.isLocked && !it.groupOnly && !it.isNotes }.associate { chat ->
+        entries = state.conversations.filter { !it.isLocked && !it.isNotes }.associate { chat ->
             chat.id to (entries[chat.id]?.takeIf { it.isFor(chat, reactions[chat.id], nowMs) } ?: Entry(chat, reactions[chat.id], nowMs))
         }
         return entries.values.sortedByDescending { it.lastAtMs }

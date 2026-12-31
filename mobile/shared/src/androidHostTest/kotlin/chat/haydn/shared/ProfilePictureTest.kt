@@ -35,7 +35,7 @@ class ProfilePictureTest {
     @Test
     fun aTooLargePictureIsSkippedQuietly() {
         val json = """{"version":${HaydnConstants.EVENT_ENVELOPE_VERSION},"event_id":"${"a".repeat(32)}","created_at_ms":1,"kind":{"type":"profile","display_name":"A","picture":"${"A".repeat(9_000)}"}}"""
-        val event = HaydnEvent.decode(json.encodeToByteArray())
+        val event = HaydnEvent.decode(HaydnEvent.padEventJson(json.encodeToByteArray()))
         assertEquals(EventKind.Unknown, event.kind)
         assertFalse(event.important)
     }

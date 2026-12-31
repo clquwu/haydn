@@ -1,5 +1,6 @@
 package chat.haydn.shared
 
+import java.io.IOException
 import java.net.ServerSocket
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedQueue
@@ -7,10 +8,10 @@ import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
-import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
@@ -22,23 +23,40 @@ class SpaceFilesTest {
     @AfterTest
     fun close() = servers.forEach { it.close() }
 
-    private fun client(vararg urls: String) = HttpSpaceClient(tokensByHub = ConcurrentHashMap(urls.associate { "$it|me" to ("token" to Long.MAX_VALUE) }))
+    private fun client(vararg urls: String) = HttpSpaceClient("me", tokensByHub = ConcurrentHashMap(urls.associate { "$it|me" to ("token" to Long.MAX_VALUE) }))
 
-    /** Keeps files by their name, like a hub. */
+    /** Keeps files by their name and part, like a hub. */
     private inner class Hub(var isFull: Boolean = false) {
         val files = ConcurrentHashMap<String, String>()
+        val parts = ConcurrentHashMap<String, String>()
         /** Named by posts here. */
         val wanted = ConcurrentHashMap<String, Long>()
+        /** Deleted, or without room for it here. */
+        val gone = ConcurrentHashMap.newKeySet<String>()
+        var noRoom = 0
+        /** What it says is missing, if it lies. */
+        var lie: (() -> String)? = null
+        val ended = ConcurrentLinkedQueue<String>()
         val asked = ConcurrentLinkedQueue<String>()
         val bodies = ConcurrentLinkedQueue<String>()
         val url = localServer().onRequest { socket, head, body ->
             val (method, path) = head.split(" ")
-            val id = path.substringAfterLast("/")
+            val (id, part) = path.substringBefore("?").substringAfterLast("/files/").split("/").let { it[0] to it.getOrNull(1)?.toIntOrNull() }
             asked += "$method ${path.substringAfterLast("/channels/general/")}"
             when {
+                path.endsWith("/desk") -> socket.reply("200 OK", """{"invites":[{"code":"of${files.size}","ends_ms":5,"by":"me"}]}""".toByteArray())
+                path.endsWith("/end") -> socket.reply("204 No Content").also { ended += path.substringAfter("/invites/") }
+                lie != null && path.endsWith("/files/missing") -> socket.reply("200 OK", """{"files":[${lie!!()}],"no_room":0}""".toByteArray())
                 path.endsWith("/files/missing") -> socket.reply("200 OK", (wanted - files.keys).entries
-                    .joinToString(",", "[", "]") { """{"channel_id":"general","id":"${it.key}","size":${it.value}}""" }.toByteArray())
-                method == "PUT" -> if (isFull) socket.reply("507 Insufficient Storage") else { files[id] = body; socket.reply("201 Created") }
+                    .joinToString(",", """{"files":[""", """],"no_room":$noRoom}""") { """{"channel_id":"general","id":"${it.key}","size":${it.value}}""" }.toByteArray())
+                id in gone -> socket.reply("410 Gone")
+                method == "PUT" -> if (isFull) socket.reply("507 Insufficient Storage") else {
+                    val count = FilePieces.partsIn(path.substringAfter("?size=").toLong())
+                    if (part == 0 || parts.containsKey("$id/0")) parts["$id/$part"] = body
+                    val missing = (0 until count).filterNot { parts.containsKey("$id/$it") }
+                    if (missing.isEmpty()) files[id] = (0 until count).joinToString("") { parts.getValue("$id/$it") }
+                    socket.reply("201 Created", """{"missing":$missing}""".toByteArray())
+                }
                 "/files/" in path -> files[id]?.let { socket.reply("200 OK", it.toByteArray()) } ?: socket.reply("404 Not Found")
                 else -> {
                     bodies += body
@@ -55,15 +73,20 @@ class SpaceFilesTest {
     private fun file(content: String) = SpacePostFile(idOf(content), content.length.toLong(), "about")
 
     private suspend fun post(hub: Hub, vararg contents: String, lost: Boolean = false) = client(hub.url).postMessage(
-        listOf(hub.url), "me", "s", "general", EVENT, "", SpaceChannelPrivacyTier.MEMBERS_ONLY, files = contents.map(::file),
-        contentOf = { wanted -> contents.first { idOf(it) == wanted.id }.encodeToByteArray().takeUnless { lost } },
+        listOf(hub.url), "s", "general", EVENT, "", SpaceChannelPrivacyTier.MEMBERS_ONLY, files = contents.map(::file),
+        partOf = { wanted, part -> partOf(contents.first { idOf(it) == wanted.id }, part).takeUnless { lost } },
     )
+
+    private fun partOf(content: String, part: Int): ByteArray = content.encodeToByteArray().let { all ->
+        fun start(n: Int) = if (n == 0) 0 else FilePieces.FIRST_PART + (n - 1) * FilePieces.PART
+        all.copyOfRange(start(part), minOf(start(part + 1), all.size))
+    }
 
     @Test
     fun aFileIsSentOnceAndOnlyIfTheHubLacksIt() = runBlocking {
         val hub = Hub()
         post(hub, "photo", "preview")
-        assertEquals(listOf("POST events", "PUT files/${idOf("photo")}", "PUT files/${idOf("preview")}", "POST events"), hub.asked.toList())
+        assertEquals(listOf("POST events", "PUT files/${idOf("photo")}/0?size=5", "PUT files/${idOf("preview")}/0?size=7", "POST events"), hub.asked.toList())
         hub.asked.clear()
         // The answer got lost, so the phone tries again.
         post(hub, "photo", "preview")
@@ -87,15 +110,33 @@ class SpaceFilesTest {
     }
 
     @Test
+    fun anUploadGoesOnWithThePartsThatAreMissing() = runBlocking {
+        val hub = Hub()
+        // Four parts.
+        val video = "v".repeat(FilePieces.FIRST_PART + 2 * FilePieces.PART + 10)
+        for (part in listOf(0, 2)) hub.parts["${idOf(video)}/$part"] = partOf(video, part).decodeToString()
+        post(hub, video)
+        assertEquals(listOf(0, 1, 3), hub.asked.filter { it.startsWith("PUT") }.map { it.substringBefore("?").substringAfterLast("/").toInt() })
+        assertEquals(video, hub.files[idOf(video)])
+    }
+
+    private suspend fun HttpSpaceClient.first(hubs: List<String>, content: String) =
+        filePart(hubs, "s", "general", idOf(content), 0) { it.decodeToString() == content }
+
+    @Test
     fun aFileComesFromWhicheverHubHasIt() = runBlocking {
         val (first, second, third) = listOf(Hub(), Hub(), Hub())
         first.files[idOf("photo")] = "something else"
         third.files[idOf("photo")] = "photo"
         val hubs = listOf(first.url, second.url, third.url)
-        assertEquals("photo", client(*hubs.toTypedArray()).file(hubs, "me", "s", "general", idOf("photo"))?.decodeToString())
-        assertNull(client(*hubs.toTypedArray()).file(hubs, "me", "s", "general", idOf("other")))
+        assertEquals("photo", client(*hubs.toTypedArray()).first(hubs, "photo")?.decodeToString())
+        assertNull(client(*hubs.toTypedArray()).first(hubs, "other"), "one of them can still get it")
+        first.gone += idOf("photo")
+        assertEquals("photo", client(*hubs.toTypedArray()).first(hubs, "photo")?.decodeToString(), "another one still has it")
+        second.gone += idOf("other")
+        assertEquals(410, assertFailsWith<SpaceHttpStatusException> { client(*hubs.toTypedArray()).first(hubs, "other") }.statusCode)
         assertFailsWith<Exception>("one that doesn't answer may have it") {
-            client(second.url).file(listOf(second.url, "http://127.0.0.1:1"), "me", "s", "general", idOf("other"))
+            client(second.url).first(listOf(second.url, "http://127.0.0.1:1"), "other")
         }
         Unit
     }
@@ -108,11 +149,44 @@ class SpaceFilesTest {
             backup.wanted[idOf(content)] = content.length.toLong()
         }
         val client = client(main.url, backup.url)
-        assertFalse(client.bringFiles(main.url, backup.url, "me", "s", mostBytes = 8))
+        assertEquals(BroughtFiles(isAll = false, hadNoRoom = false), client.bringFiles(main.url, backup.url, "s", mostBytes = 8))
         assertTrue(backup.files.size < 3)
         backup.wanted[idOf("nobody has it")] = 1
-        assertTrue(client.bringFiles(main.url, backup.url, "me", "s", mostBytes = 100))
-        assertEquals(main.files.toMap(), backup.files.toMap())
+        // Neither a deleted file nor one without room there holds up the others.
+        listOf("no room", "deleted").forEach { backup.wanted[idOf(it)] = 7 }
+        main.files[idOf("no room")] = "no room"
+        backup.gone += idOf("no room")
+        main.gone += idOf("deleted")
+        backup.noRoom = 1
+        assertEquals(BroughtFiles(isAll = true, hadNoRoom = true), client.bringFiles(main.url, backup.url, "s", mostBytes = 100))
+        assertEquals(main.files - idOf("no room"), backup.files.toMap())
+        assertTrue(main.files.containsKey(idOf("no room")), "the main hub keeps it")
+    }
+
+    @Test
+    fun aHubThatAsksForFilesWithoutEndIsLeftAlone() = runBlocking {
+        val (main, bad) = listOf(Hub(), Hub())
+        main.files[idOf("photo")] = "photo"
+        val client = client(main.url, bad.url)
+        // Each of them would make room for more.
+        bad.lie = { """{"channel_id":"general","id":"${idOf("photo")}","size":-5000000}""" }
+        assertFailsWith<IOException> { withTimeout(20_000) { client.bringFiles(main.url, bad.url, "s", mostBytes = 100) } }
+        assertTrue(bad.files.isEmpty())
+        var asked = 0
+        bad.lie = { List(100) { """{"channel_id":"general","id":"${idOf("${asked++}")}","size":1}""" }.joinToString(",") }
+        assertFailsWith<IOException> { withTimeout(20_000) { client.bringFiles(main.url, bad.url, "s", mostBytes = 100) } }
+        assertTrue(asked in 1_000..5_000, "$asked")
+    }
+
+    @Test
+    fun invitesEndOnEveryHub() = runBlocking {
+        val (main, backup) = listOf(Hub(), Hub())
+        backup.files["f"] = "another number of files, so another invite"
+        client(main.url, backup.url).endAllInvites(listOf(main.url, backup.url), "s")
+        assertEquals(listOf("of0/end"), main.ended.toList())
+        assertEquals(listOf("of1/end"), backup.ended.toList())
+        assertFailsWith<Exception>("the user has to know") { client(main.url).endAllInvites(listOf("http://127.0.0.1:1", main.url), "s") }
+        assertEquals(2, main.ended.size, "the others end theirs all the same")
     }
 
     @Test
@@ -120,25 +194,26 @@ class SpaceFilesTest {
         val hub = Hub()
         hub.files[idOf("photo")] = "photo"
         val shown = SpaceMessageInfo(1, "s", "general", EVENT, "me", "Me", body = "Old", files = listOf(file("photo")))
-        client(hub.url).editMessage(listOf(hub.url), "me", "s", "general", EVENT, "New", SpaceChannelPrivacyTier.MEMBERS_ONLY, shown)
+        client(hub.url).editMessage(listOf(hub.url), "s", "general", EVENT, "New", SpaceChannelPrivacyTier.MEMBERS_ONLY, shown)
         assertEquals("""[{"id":"${idOf("photo")}","size":5,"info":"about"}]""", Json.parseToJsonElement(hub.bodies.single()).jsonObject["files"].toString())
     }
 
     @Test
     fun whatOthersWroteAboutAFileIsCheckedBeforeItIsShown() {
-        val (id, small, key) = listOf("a", "b", "c").map { it.repeat(64) }
-        fun shown(info: String, vararg more: SpacePostFile) = (listOf(SpacePostFile(id, 9, info)) + more).attached("e", 5)
+        val (id, key) = listOf("a", "c").map { it.repeat(64) }
+        fun shown(info: String, size: Long = FilePieces.SLOT.toLong()) = listOf(SpacePostFile(id, size, info)).attached("e", 5)
         assertNull(shown("{}"))
         assertNull(shown("no JSON"))
         assertNull(shown("""{"key":"../../x"}"""))
-        assertNull(shown("""{"key":"$key","voice_ms":-1}"""))
-        assertEquals(1500, shown("""{"key":"$key","voice_ms":1500,"later":true}""")?.voiceDurationMs)
-        val photo = shown(SpaceFileInfo(key, "../\u202Egnp.exe", "image/png", 2048, preview = SpaceFileInfo.Preview(small, key)).encode())!!
+        assertNull(shown("""{"key":"$key","bytes":9,"voice_ms":-1}"""))
+        assertEquals(1500, shown("""{"key":"$key","bytes":9,"voice_ms":1500,"later":true}""")?.voiceDurationMs)
+        val photo = shown(SpaceFileInfo(key, "../\u202Egnp.exe", "image/png", 2048, width = 40, height = 30).encode())!!
         assertEquals("__gnp.exe" to "2 KB", photo.fileName to photo.fileSizeLabel)
         assertEquals("Photo", photo.attachmentLabel())
-        val files = listOf(SpacePostFile(small, 3), SpacePostFile(id, 9, SpaceFileInfo(key, "a.png", "image/png", 9, preview = SpaceFileInfo.Preview(small, key)).encode()))
-        assertEquals(small, files.previewOf(files.attached("e", 5)!!).fileObjectIdHex)
-        assertEquals(id, files.drop(1).run { previewOf(attached("e", 5)!!) }.fileObjectIdHex, "a preview that isn't part of the post")
+        assertEquals(ChatFile(id, key, listHash = id, sizeBytes = 2048, width = 40, height = 30), photo.file)
+        // What it says has to fit what the hub has.
+        for (bytes in listOf(-1L, 0L, 100_000L, 30_000_000L)) assertNull(shown("""{"key":"$key","bytes":$bytes}"""), "$bytes")
+        assertNull(shown("""{"key":"$key","bytes":9}""", size = 9))
     }
 
     @Test

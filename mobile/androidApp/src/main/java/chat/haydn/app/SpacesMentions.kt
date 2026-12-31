@@ -54,7 +54,7 @@ internal fun rememberMentioning(
         val start = typed?.trim().orEmpty()
         if (!active || isVault || start.isEmpty()) return@LaunchedEffect
         delay(200)
-        val me = controller.state.value.meAccountIdHex
+        val me = controller.state.value.spaces.firstOrNull { it.id == spaceId }?.me
         controller.findSpaceMembers(spaceId, start).onSuccess { page ->
             found = (page.filterNot { it.banned || it.accountIdHex == me }.map { Mentionable(it.accountIdHex, it.displayName) } + found).distinctBy { it.id }.take(100)
         }
@@ -74,11 +74,11 @@ private val SpaceAlerts.label get() = when (this) {
 
 @Composable
 internal fun AlertsOf(space: BetaSpace, controller: HaydnBetaController, action: EditorAction) {
-    ExpandableRow("Alerts", Icons.Rounded.Notifications, space.alerts.label) {
+    ExpandableRow("Alerts", Icons.Rounded.Notifications, space.alertsNow.label) {
         Column(Modifier.selectableGroup()) {
             SpaceAlerts.entries.forEach { alerts ->
                 Row(
-                    Modifier.fillMaxWidth().heightIn(min = 48.dp).selectable(space.alerts == alerts, enabled = !action.busy, role = Role.RadioButton) {
+                    Modifier.fillMaxWidth().heightIn(min = 48.dp).selectable(space.alertsNow == alerts, enabled = !action.busy, role = Role.RadioButton) {
                         action.run("Saving…", "Could not save that.") {
                             controller.setSpaceAlerts(space.id, alerts).getOrThrow()
                             null
@@ -86,12 +86,13 @@ internal fun AlertsOf(space: BetaSpace, controller: HaydnBetaController, action:
                     }.padding(horizontal = 4.dp),
                     verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    RadioButton(space.alerts == alerts, onClick = null, enabled = !action.busy)
+                    RadioButton(space.alertsNow == alerts, onClick = null, enabled = !action.busy)
                     Text(alerts.label)
                 }
             }
         }
         SheetHint("Everything else still counts as unread. An alert never shows who wrote or what.")
         SheetHint("For this, your phone stays connected to the server of this Space while Haydn is closed.")
+        SheetHint("When Haydn starts or your network changes, alerts from Spaces can come up to 15 minutes later.")
     }
 }

@@ -41,8 +41,8 @@ class QuilibriumSetupTest {
     }
 
     @Test fun requestsCarryIt() {
-        assertEquals(offered.offer, SealedIntroCrypto.setupIn(SealedIntroCrypto.encodeInviteIntroV2("Bob", "Hi", offered.offer)))
-        assertNull(SealedIntroCrypto.setupIn(SealedIntroCrypto.encodeInviteIntroV2("Bob", "Hi")))
-        assertNull(SealedIntroCrypto.setupIn("Hi"))
+        val who = WhoIAm("ab".repeat(32), proof = kotlinx.serialization.json.JsonObject(emptyMap()), record = kotlinx.serialization.json.JsonObject(emptyMap()))
+        assertEquals(offered.offer, SealedIntroCrypto.openInviteIntro(SealedIntroCrypto.encodeInviteIntro("Bob", "Hi", who, offered.offer))!!.setup)
+        assertNull(SealedIntroCrypto.openInviteIntro(SealedIntroCrypto.encodeInviteIntro("Bob", "Hi", who))!!.setup)
     }
 }

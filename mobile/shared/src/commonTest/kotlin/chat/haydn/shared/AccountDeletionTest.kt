@@ -101,6 +101,6 @@ class AccountDeletionTest {
         val again = asked.orNew(listOf("a"))
         assertEquals(setOf("own", "new"), again.agreed)
         assertEquals(emptyMap(), again.handedOver)
-        assertEquals(null, AccountDeletion(listOf("a")).orNew(listOf("a")).agreed, "an older version began it")
+        assertEquals(emptySet(), null.orNew(listOf("a")).agreed, "nobody agreed to anything")
     }
 }

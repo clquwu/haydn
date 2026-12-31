@@ -51,23 +51,21 @@ private const val CLOCKS_DIFFER_MS = 24 * 3_600_000L
 
 /** A photo or voice note has no text that could be another one. */
 val BetaMessage.hasEditableText: Boolean
-    get() = !isDeleted && !isNotice && !viewOnce && !text.isNullOrBlank() && fileName == null && voiceDurationMs == null && !isPreEnrollmentPlaintextIntro
+    get() = !isDeleted && !isNotice && !viewOnce && !text.isNullOrBlank() && fileName == null && voiceDurationMs == null
 
 /** Somebody else may have it, so there is something to delete for everyone. */
 val BetaMessage.canBeDeletedForEveryone: Boolean
-    get() = fromMe && !isDeleted && !isNotice && !isPreEnrollmentPlaintextIntro &&
+    get() = fromMe && !isDeleted && !isNotice &&
         delivery != BetaDeliveryStatus.FAILED && delivery != BetaDeliveryStatus.QUARANTINED_REVOKED
 
 /** What a sender keeps of a photo that can be viewed once: that there was one. */
 internal fun BetaMessage.asSentOnce() = copy(
-    viewOnce = true, text = null, fileName = null, fileMimeType = null, fileSizeLabel = null, isSmallPhoto = false,
-    fileObjectIdHex = null, fileKeyHex = null, fileSha256Hex = null, mediaMirrors = emptyList(),
+    viewOnce = true, text = null, fileName = null, fileMimeType = null, fileSizeLabel = null, video = null, file = null,
 )
 
 /** The same on the phone that can open it. */
 internal fun BetaMessage.asOnceFrom(photo: EventKind.FileCard) = copy(
-    viewOnce = true, text = photo.caption, fileObjectIdHex = photo.objectRef.objectId, fileKeyHex = photo.objectRef.keyHex,
-    fileSha256Hex = photo.objectRef.ciphertextSha256Hex, mediaMirrors = photo.objectRef.mirrors,
+    viewOnce = true, text = photo.caption, file = photo.file,
 )
 
 internal fun BetaMessage.withoutContent() = BetaMessage(
@@ -128,50 +126,37 @@ private fun PersistedBetaBundle.withTraceOf(
 ): PersistedBetaBundle {
     if (message.isDeleted) return this
     val id = message.eventIdHex
-    val noted = backupId(conversationId, id)
+    val noted = backupId(nameOf(conversationId), id)
     if (change.text != null) {
-        val inBackup = noted in before.archivedMessageEventIds || noted in before.pendingBackup?.messageIds.orEmpty()
-        return if (inBackup) copy(partlySentInBackup = partlySentInBackup + noted) else this
+        return if (before.isNotedInBackup(noted)) copy(partlySentInBackup = partlySentInBackup + noted) else this
     }
     val rows = RowsToDelete(change.target, message.fromMe, message.createdAtMs)
-    return copy(
+    if (message.fromMe && smallGroups[conversationId]?.shared?.posts.orEmpty().any { it.eventIdHex == change.target && it.isUnsent }) {
+        return withSecrets(conversationId) { it.withoutPost(conversationId, appState.meAccountIdHex, change.target) }.withTraceOf(conversationId, message, change, before)
+    }
+    return withoutLargeFiles { it.chat == conversationId && it.message == id }.copy(
         unnotifiedIncomingKeys = unnotifiedIncomingKeys - "msg|$conversationId|$id",
         reactionIndex = reactionIndex[conversationId]?.let { reactionIndex + (conversationId to it - id) } ?: reactionIndex,
         hiddenInBackup = if (before.mayBeInBackup(conversationId, id)) hiddenInBackup + (noted to hiddenFrom(message.createdAtMs)) else hiddenInBackup,
         partlySentInBackup = partlySentInBackup - noted,
-        rowsToDelete = chatsWithRowsOf(conversationId, change).fold(rowsToDelete) { all, chat ->
-            all + (chat to (all[chat].orEmpty() + rows).takeLast(MOST_ROWS_TO_DELETE))
-        },
+        // The SDK never sees what goes through the boxes of a group.
+        rowsToDelete = if (conversationId in smallGroups) rowsToDelete
+        else rowsToDelete + (conversationId to (rowsToDelete[conversationId].orEmpty() + rows).takeLast(MOST_ROWS_TO_DELETE)),
         outboxDrafts = outboxDrafts.mapValues { (_, drafts) ->
             if (!message.fromMe) drafts else drafts.map { if (!it.isWaiting && it.isPartOf(change.target)) it.copy(eventBytesB64 = "") else it }
         },
-        waitingGroupEvents = if (!message.fromMe || conversationId !in smallGroups) waitingGroupEvents else waitingGroupEvents.mapValues { (_, events) ->
-            events.filterNot { it.groupIdHex == conversationId && it.isPartOf(change.target) }
-        }.filterValues { it.isNotEmpty() },
         appState = appState.copy(
             conversations = appState.conversations.map { if (it.id == conversationId) it.withoutUnread(setOf(id)) else it },
         ),
     )
 }
 
-/** A group message travels in the private chats between its members. */
-private fun PersistedBetaBundle.chatsWithRowsOf(conversationId: String, change: MessageChange): List<String> {
-    val group = smallGroups[conversationId] ?: return listOf(conversationId)
-    val people = if (change.mine) group.memberAccountIds.toSet() else setOfNotNull(change.sender)
-    return appState.conversations.filter { !it.isGroup && it.peerAccountIdHex in people && it.id in conversationMeta }.map { it.id }
-}
-
-/** The message [target] itself or a later text of it, alone or as a copy for a group. */
-private fun HaydnEvent.isPartOf(target: String): Boolean = when (val k = kind) {
+/** The message [target] itself or a later text of it. */
+internal fun HaydnEvent.isPartOf(target: String): Boolean = when (val k = kind) {
     is EventKind.Edit -> k.targetIdHex == target
-    is EventKind.GroupSync -> k.action == "message" && k.payloadJson?.let { runCatching { HaydnEvent.decode(it.hexToBytes()) }.getOrNull() }
-        ?.let { it.kind !is EventKind.GroupSync && it.isPartOf(target) } == true
     is EventKind.Delete -> false
     else -> eventIdHex == target
 }
-
-private fun WaitingGroupEvent.isPartOf(target: String): Boolean =
-    payloadHex.isNotEmpty() && runCatching { HaydnEvent.decode(payloadHex.hexToBytes()).isPartOf(target) }.getOrDefault(false)
 
 private fun PersistedOutboxDraft.isPartOf(target: String): Boolean =
     eventBytesB64.isNotEmpty() && runCatching { HaydnEvent.decode(java.util.Base64.getDecoder().decode(eventBytesB64)).isPartOf(target) }.getOrDefault(false)
@@ -194,7 +179,7 @@ internal fun PersistedBetaBundle.withChangesInPages(
         if (next === messages) return@map page
         val editedInBackup = page.inBackup && changes.any { it.text != null && messages.any(it::isAbout) }
         // The page is looked at once more. Only what was edited is new in it.
-        if (editedInBackup) archived = (archived + messages.map { backupId(conversationId, it.eventIdHex) }).distinct()
+        if (editedInBackup) archived = (archived + messages.map { backupId(nameOf(conversationId), it.eventIdHex) }).distinct()
         page.writtenTo(write(conversationId, next).also { rewritten(page.file, it) }).copy(inBackup = page.inBackup && !editedInBackup)
     }
     if (pages == local.pages) return this
@@ -278,12 +263,7 @@ internal suspend fun AndroidHaydnBetaController.deleteRowsLocked() {
     }
 }
 
-private fun HaydnEvent.isEditOf(target: String): Boolean = when (val k = kind) {
-    is EventKind.Edit -> k.targetIdHex == target
-    is EventKind.GroupSync -> k.payloadJson?.let { runCatching { HaydnEvent.decode(it.hexToBytes()) }.getOrNull() }
-        ?.let { it.kind !is EventKind.GroupSync && it.isEditOf(target) } == true
-    else -> false
-}
+private fun HaydnEvent.isEditOf(target: String): Boolean = (kind as? EventKind.Edit)?.targetIdHex == target
 
 private fun AndroidHaydnBetaController.myMessage(conversationId: String, eventIdHex: String): BetaMessage {
     val chat = bundle.appState.conversations.firstOrNull { it.id == conversationId } ?: error("Chat not found.")
@@ -320,11 +300,7 @@ internal suspend fun AndroidHaydnBetaController.deleteMessageLocked(conversation
         val event = HaydnEvent(eventIdHex = PlatformCrypto.randomBytes(16).toHexLower(), createdAtMs = nowMs, kind = EventKind.Delete(target))
         sendChange(conversationId, event, MessageChange(target, mine = true, atMs = nowMs))
     }
-    for (id in listOfNotNull(message.voiceObjectIdHex, message.fileObjectIdHex)) {
-        stateStore.mediaCache.forget("file:$id")
-        stateStore.directFiles.forget("file:$id")
-        stateStore.noteFiles.forget("file:$id")
-    }
+    message.file?.let { stateStore.forgetFile(conversationId, it) }
 }
 
 /** True if no server has the message yet. Then nobody has to hear of it, and it is gone here too. */
@@ -337,7 +313,8 @@ private fun AndroidHaydnBetaController.takeBackUnsent(conversationId: String, ta
         withEndpointOffline(meta) { ep -> parts.sortedByDescending { it.sequence }.filter { part -> runCatching { takeBack(ep, part.sequence) }.getOrDefault(false) } }
     }.getOrDefault(emptyList())
     val left = bundle.withoutSends(conversationId, stopped)
-    if (stopped.none { it.eventIdHex == target }) {
+    // One that is sent again may have arrived the first time.
+    if (stopped.none { it.eventIdHex == target && !it.otherWay }) {
         if (stopped.isNotEmpty()) commitBundle(left)
         return false
     }
@@ -370,15 +347,17 @@ internal suspend fun AndroidHaydnBetaController.sendQuietly(
 ) {
     // Audit Codex R10-M08: validate & prepare outbox admission BEFORE mutating local state,
     // and commit BOTH the projection AND immutable control draft in ONE atomic commitBundle!
-    val encodedB64 = Base64.encodeToString(event.encode(), Base64.NO_WRAP)
+    val counted = bundle.counted(conversationId, event, PlatformCrypto.nowEpochMillis())
+    val encodedB64 = Base64.encodeToString(counted.bytes, Base64.NO_WRAP)
     prepareOutboxAdmission(conversationId, candidateDraftB64Len = encodedB64.length)
     val meta = ensureConversationLocallySendable(conversationId, candidateDraftB64Len = encodedB64.length)
     val chat = meta.groupIdHex
     val draft = PersistedOutboxDraft(
         sequence = meta.nextOutboxSequence, eventIdHex = event.eventIdHex, eventBytesB64 = encodedB64, status = "queued", expiresAtMs = event.expiresAtMs,
+        number = counted.number,
     )
-    val next = meta.copy(nextOutboxSequence = meta.nextOutboxSequence + 1, unretiredSinceLastRetire = meta.unretiredSinceLastRetire + 1)
-    val changed = alongside(bundle)
+    val next = meta.copy(nextOutboxSequence = meta.nextOutboxSequence + 1)
+    val changed = alongside(bundle).let { it.copy(messageCounts = it.messageCounts + (chat to counted.counts)) }
     commitBundle(
         changed.copy(
             conversationMeta = changed.conversationMeta + (chat to next),
@@ -395,9 +374,8 @@ internal suspend fun AndroidHaydnBetaController.openPhotoOnce(conversationId: St
     fun find() = (bundle.appState.conversations.firstOrNull { it.id == conversationId }?.messages.orEmpty() + hydratedOlderMessages[conversationId].orEmpty())
         .firstOrNull { it.eventIdHex == eventIdHex && it.viewOnce && !it.fromMe && !it.isDeleted && !it.isExpired(PlatformCrypto.nowEpochMillis()) }
     val message = requireNotNull(find()) { HaydnErrorCopy.PHOTO_GONE }
-    val photo = downloadAndDecryptMedia(
-        chat.coppiceGroupIdHex, message.fileObjectIdHex.orEmpty(), message.fileKeyHex.orEmpty(), message.fileSha256Hex.orEmpty(), message.mediaMirrors,
-    ).getOrThrow()
+    val file = requireNotNull(message.file) { HaydnErrorCopy.PHOTO_GONE }
+    val photo = loadFileNow(chat.coppiceGroupIdHex, file).getOrThrow()
     try {
         // First it is gone, then it shows. Otherwise closing the app at the right moment would keep it.
         serializedTx {
@@ -412,10 +390,7 @@ internal suspend fun AndroidHaydnBetaController.openPhotoOnce(conversationId: St
             if (!told) commitBundle(change(bundle))
             settleChanges()
             check(find() == null) { "Couldn’t open the photo. Try again." }
-            message.fileObjectIdHex?.let {
-                stateStore.mediaCache.forget("file:$it")
-                stateStore.directFiles.forget("file:$it")
-            }
+            stateStore.forgetFile(chat.coppiceGroupIdHex, file)
             runCatching { deleteRowsLocked() }
         }
         photo

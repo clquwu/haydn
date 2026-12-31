@@ -73,7 +73,7 @@ class NewerAppsTest {
 
     @Test
     fun aServersAnswerAboutTheUsernameCountsForThatServerOnly() = runBlocking {
-        fun found(name: String, server: String, account: String = "me") = ExactHandleLookup(name, account, "", originOperatorUrl = server)
+        fun found(name: String, server: String, account: String = "me") = ExactHandleLookup(name, account, originOperatorUrl = server)
         fun has(name: String, server: String) = PublishedHandleBinding(name, server, 5)
         val renewed = mutableListOf<Pair<String, String>>()
         var problems = 0
@@ -84,7 +84,7 @@ class NewerAppsTest {
             return checkUsernames(
                 answers.map { it.first }, before, nowMs = 9,
                 ask = { server -> chosenUsername("me", before.map { it.handle }.toSet(), answers.toMap()[server]) { check(it.handle in signed) } },
-                needsNewProof = { it.handle in old }, renew = { server, name -> renewed += server to name }, onProblem = { problems++ },
+                needsNewProof = { it.handle in old }, isChosenElsewhere = { false }, renew = { server, name -> renewed += server to name }, onProblem = { problems++ },
             ).published
         }
         val both = listOf(has("ada", "a"), has("ada.b", "b"))
@@ -187,12 +187,12 @@ class NewerAppsTest {
 
     @Test
     fun twoPeopleWithOneNameAreNeverMixedUp() {
-        fun at(server: String, account: String) = ExactHandleLookup(handle = "alice", accountId = account, displayName = "", originOperatorUrl = server)
+        fun at(server: String, account: String) = ExactHandleLookup(handle = "alice", accountId = account, originOperatorUrl = server)
         val ada = at("https://a.example", "aa".repeat(32))
         assertSame(ada, oneAccount("alice", listOf(ada, at("https://b.example", "AA".repeat(32)))))
         val error = assertFails { oneAccount("alice", listOf(ada, at("https://b.example", "bb".repeat(32)))) }
         assertTrue("@alice@a.example or @alice@b.example" in error.message!!, error.message)
-        val unsure = assertFailsWith<NotDoneException> { oneAccount("alice", listOf(ada), allAnswered = false) }
+        val unsure = assertFailsWith<NotDoneException> { oneAccount("alice", listOf(ada), silent = listOf("https://b.example")) }
         assertTrue("@alice@a.example" in unsure.userMessage, unsure.userMessage)
     }
 
@@ -209,12 +209,38 @@ class NewerAppsTest {
         } } }
     }
 
+    @Test
+    fun oneServerIsEnoughForANameIfTheOtherHasTheSameOperator() {
+        val (ada, bob) = listOf("aa", "bb").map { it.repeat(32) }
+        fun name(account: String) = """{"handle":"alice","account_id":"$account","display_name":""}"""
+        fun serving(status: String, body: String = "") = localServer().onRequest { socket, _, _ -> socket.reply(status, body.toByteArray()) }
+        serving("200 OK", name(ada)).use { knows -> serving("200 OK", name(bob)).use { knowsBob -> serving("404 Not Found").use { none ->
+            serving("503 Down").use { down -> serving("503 Down").use { stranger ->
+                val ours = setOf(knows, knowsBob, none, down).map { it.url }
+                fun look(vararg on: java.net.ServerSocket, asked: Set<String> = emptySet()) = runBlocking {
+                    HttpRelayClient(on.map { it.url }, autoTwoHopOhttp = false).lookupExactHandle("alice", asked) { one, other -> one in ours && other in ours }
+                }
+                assertEquals(ada, look(knows, down)?.accountId)
+                assertEquals(ada, look(down, knows)?.accountId)
+                assertEquals(ada, look(knows, down, asked = setOf(ada))?.accountId)
+                assertFailsWith<NotDoneException>("somebody else's server is silent") { look(knows, stranger) }
+                assertFailsWith<NotDoneException> { look(knows, down, stranger) }
+                assertFailsWith<NotDoneException>("the two disagree") { look(knows, knowsBob, down) }
+                assertFails("nobody knows whether the name exists") { look(none, down) }
+                // The first server is back and names somebody else than the one who was asked.
+                assertFailsWith<NotDoneException> { look(knowsBob, down, asked = setOf(ada)) }
+                assertFailsWith<NotDoneException> { look(knows, knowsBob, asked = setOf(ada)) }
+                assertEquals(bob, look(knowsBob, none, asked = setOf(ada))?.accountId, "both answered, so the name has a new owner")
+            } }
+        } } }
+    }
+
     /** The hub keeps the name and the posts, so deleting the account has to reach it. */
     @Test
     fun theHubOfASpaceThatWasLeftIsRemembered() {
         val space = BetaSpace(SpaceManifestInfo(spaceId = "s", name = "S", founderAccountHex = "aa"), activeHubUrl = "https://hub.example")
-        val inside = PersistedBetaBundle(appState = HaydnAppState(spaces = listOf(space))).rememberingSpaceHubs()
-        assertEquals(listOf("https://hub.example"), inside.copy(appState = HaydnAppState()).rememberingSpaceHubs().knownSpaceHubs)
+        val inside = PersistedBetaBundle(appState = HaydnAppState(spaces = listOf(space)), spaceAccounts = mapOf("s" to SpaceAccount("secret"))).rememberingSpaceHubs()
+        assertEquals(listOf("https://hub.example"), inside.copy(appState = HaydnAppState()).rememberingSpaceHubs().spaceAccounts.getValue("s").hubs)
         assertSame(inside, inside.rememberingSpaceHubs())
     }
 }

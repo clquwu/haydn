@@ -12,8 +12,6 @@ data class LocalHistory(
     val pages: List<HistoryPage> = emptyList(),
     /** Messages in [pages] that were hidden on this phone. */
     val hiddenEventIds: List<String> = emptyList(),
-    /** Earlier versions left older messages only in the SDK. Those are up to this cursor, among others that are here too. */
-    val sdkUpTo: Long = 0L,
 )
 
 @Serializable
@@ -40,10 +38,13 @@ private const val MOST_IN_STATE = 16_000_000L
 /** What stays in the saved state, and the older messages that move to pages, oldest first. */
 internal class HistorySplit(val kept: List<BetaMessage>, val pages: List<List<BetaMessage>>)
 
+/** The ID, the key and the hash. */
+private const val FILE_LENGTH = 250L
+
 /** About as long as in the saved state. */
 private val BetaMessage.length: Long
     get() = 500L + saved(text) + saved(voiceCaption) + saved(replyPreviewText) + saved(senderName) + saved(fileName) + saved(fileMimeType) +
-        mediaMirrors.sumOf { it.length }
+        (file?.run { FILE_LENGTH + servers.sumOf { it.length } } ?: 0)
 
 private fun saved(text: String?): Long = text?.savedLength ?: 0
 
@@ -111,12 +112,8 @@ internal fun PersistedBetaBundle.withOlderMessagesInPages(
     val room = roomForEach(appState.conversations, most)
     val chats = appState.conversations.map { chat ->
         val split = splitForHistory(chat.messages, room)
-        if (chat.id !in history && chat.messages.size < KEPT_IN_STATE && (chat.messages.size >= HISTORY_PAGE_SIZE || split.pages.isNotEmpty())) {
-            // What came after its first message is all here. With more messages, that can't be told from what an earlier version left.
-            chat.messages.mapNotNull { it.coppiceCursor }.minOrNull()?.let { history[chat.id] = LocalHistory(sdkUpTo = it - 1) }
-        }
         if (split.pages.isEmpty()) return@map chat
-        val before = history[chat.id] ?: LocalHistory(sdkUpTo = conversationMeta[chat.id]?.messageCursor ?: 0L)
+        val before = history[chat.id] ?: LocalHistory()
         val now = reactions[chat.id].orEmpty()
         val pages = split.pages.map { page ->
             val messages = page.map { message -> now[message.eventIdHex]?.let { message.copy(reactions = message.reactions.changedBy(it)) } ?: message }
@@ -227,7 +224,7 @@ internal fun expireHistoryPages(
 private fun HistoryPage.isDue(nowMs: Long) = expiresAtMs?.let { it <= nowMs } == true
 
 internal val BetaMessage.isUnderway: Boolean
-    get() = fromMe && (delivery == BetaDeliveryStatus.QUEUED_OFFLINE || delivery == BetaDeliveryStatus.SENDING || copiesWaiting)
+    get() = fromMe && (delivery == BetaDeliveryStatus.QUEUED_OFFLINE || delivery == BetaDeliveryStatus.SENDING)
 
 /** Encrypted files next to the saved state. Each is bound to its chat and its own name. */
 internal class HistoryPageFiles(private val dir: File, private val namespace: String) {
@@ -280,7 +277,6 @@ internal fun PersistedBetaBundle.hiddenMessageIds(conversationId: String): Set<S
 internal fun PersistedBetaBundle.withOpenChat(conversationId: String) = copy(
     appState = appState.copy(
         activeConversationId = conversationId,
-        realCoppiceEncryptionActive = appState.conversations.any { it.id == conversationId && it.isLocalCoppiceBacked },
     ),
 )
 
@@ -293,11 +289,9 @@ internal fun forgetOtherChats(
     open: Set<String>,
     history: Map<String, LocalHistory>,
     messages: MutableMap<String, List<BetaMessage>>,
-    cursors: MutableMap<String, Long>,
     loadedPages: MutableSet<String>,
 ) {
     messages.keys.retainAll(open)
-    cursors.keys.retainAll(open)
     loadedPages.retainAll(open.flatMapTo(HashSet()) { chat -> history[chat]?.pages.orEmpty().map { it.file } })
 }
 
@@ -338,23 +332,6 @@ internal class ShownChats {
  */
 internal fun readOrSkip(file: String, unread: MutableSet<String>, read: (file: String) -> List<BetaMessage>?): List<BetaMessage>? =
     read(file)?.also { unread -= file } ?: if (unread.add(file)) null else emptyList()
-
-/** How many rows one step of a search reads from the SDK. */
-internal const val SDK_ROWS = 32
-
-/**
- * For a search: up to [SDK_ROWS] messages after [cursor] that only the SDK has, up to the row [upTo]. [read] also returns where
- * the next ones begin, and throws when it can't. Like a page, they are tried once more and then skipped. [SearchStep.next] is a row.
- */
-internal fun sdkStep(chat: String, cursor: Long, upTo: Long, unread: MutableSet<String>, read: () -> Pair<List<BetaMessage>, Long>): SearchStep {
-    val key = "sdk|$chat"
-    var next = cursor + SDK_ROWS
-    val messages = readOrSkip(key, unread) {
-        // Without any progress, the last rows are gone.
-        runCatching(read).getOrNull()?.also { next = if (it.second > cursor) it.second else upTo }?.first
-    } ?: return SearchStep(null, cursor)
-    return SearchStep(messages, next, incomplete = key in unread)
-}
 
 /** The pages a search reads next: the first one after [at], and any others that end at the same time. */
 internal fun List<HistoryPage>.nextAfter(at: Long): List<HistoryPage> {

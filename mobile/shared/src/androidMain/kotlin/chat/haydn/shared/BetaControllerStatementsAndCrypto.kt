@@ -1,42 +1,18 @@
 package chat.haydn.shared
 
-import android.content.Context
-import android.os.Build
-import android.util.Base64
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CoroutineDispatcher
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.ExperimentalCoroutinesApi
-import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.coppice.client.CoppiceAccount
-import org.coppice.client.CoppiceApprovalPolicy
-import org.coppice.client.CoppiceBootstrap
-import org.coppice.client.CoppiceByteTransport
-import org.coppice.client.CoppiceEndpoint
-import org.coppice.client.CoppiceFailure
 import org.coppice.client.CoppiceIdentity
-import org.coppice.client.CoppiceKeyStore
-import org.coppice.client.CoppiceOwner
-import org.coppice.client.CoppiceStorage
-import org.json.JSONArray
 import org.json.JSONObject
-import java.io.File
 import java.io.IOException
-import java.text.SimpleDateFormat
-import java.util.Date
 
 /**
  * Audit H-01, R2-C02, R2-H05, R4-H01, R4-H03: strictly refresh our own AccountStatement chain,
@@ -132,18 +108,10 @@ internal suspend fun AndroidHaydnBetaController.refreshOwnStatementsStrict() {
         }
     }
 
-    // Audit H-01 / R4-H03: commit statement advancement + clear pendingOwnAccountStatements +
-    // pendingEndpointStatements + egress fences + quarantined drafts + KEY_CHANGED in ONE ATOMIC commitBundle!
+    // Audit H-01 / R4-H03: commit statement advancement + clear pendingOwnAccountStatements + egress fences + quarantined drafts + KEY_CHANGED in ONE ATOMIC commitBundle!
     val revokeReason = "Own account device authorization revoked. Egress fenced."
-    val updatedMetaMap = bundle.conversationMeta.mapValues { (_, m) ->
-        val existing = m.pendingEndpointStatements[me].orEmpty()
-        m.copy(
-            pendingEndpointStatements = if (verifiedChain.isNotEmpty()) {
-                m.pendingEndpointStatements + (me to (existing + verifiedChain))
-            } else m.pendingEndpointStatements,
-            egressFenced = if (revocationDetected) true else m.egressFenced,
-        )
-    }
+    val updatedMetaMap =
+        if (revocationDetected) bundle.conversationMeta.mapValues { (_, m) -> m.copy(egressFenced = true) } else bundle.conversationMeta
     val updatedOutbox = if (revocationDetected) {
         bundle.outboxDrafts.mapValues { (_, drafts) ->
             drafts.map { d ->
@@ -177,19 +145,19 @@ internal suspend fun AndroidHaydnBetaController.refreshOwnStatementsStrict() {
             pendingOwnAccountStatements = emptyList(),
             conversationMeta = updatedMetaMap,
             outboxDrafts = updatedOutbox,
-            appState = bundle.appState.copy(conversations = updatedConvos),
+            appState = bundle.appState.copy(
+                conversations = updatedConvos,
+                replacedAtMs = if (revocationDetected && bundle.appState.replacedAtMs == 0L) PlatformCrypto.nowEpochMillis() else bundle.appState.replacedAtMs,
+            ),
         ),
     )
 }
 
-/** Both accounts of a chat. Their servers are asked at the same time, because every message waits for this. */
-internal suspend fun AndroidHaydnBetaController.refreshStatementsStrict(peerAccount: String) = coroutineScope {
-    val peers = async { fetchPeerStatements(peerAccount) }
-    refreshOwnStatementsStrict()
-    refreshPeerStatementsStrict(peerAccount, peers.await())
-}
-
-private class PeerStatements(val cachedJson: String?, val newer: Result<List<String>>, val isDeleted: Boolean)
+private class PeerStatements(
+    val cachedJson: String?, val newer: Result<List<String>>, val isDeleted: Boolean,
+    /** Every server said that it doesn't know them, and that may be so for a new contact, see `RecordsLater.kt`. */
+    val isUnknown: Boolean = false,
+)
 
 private suspend fun AndroidHaydnBetaController.fetchPeerStatements(peerAccount: String): PeerStatements {
     val cachedJson = bundle.peerStatementsJson[peerAccount]
@@ -208,7 +176,9 @@ private suspend fun AndroidHaydnBetaController.fetchPeerStatements(peerAccount: 
             expectedMinRevision = currentRev,
             expectedDigestAtMinRev = cachedInfo?.digestHex,
         )
-        PeerStatements(cachedJson, newer, relay.saysDeleted(peerAccount))
+        val isUnknown = newer.isFailure && bundle.mayBeUnknown(peerAccount, PlatformCrypto.nowEpochMillis()) &&
+            relay.fetchLatestAccountStatementChecked(peerAccount, statementVerifier(), requireAllOperators = false, allowOutage = false) is StatementFetchResult.NotFound
+        PeerStatements(cachedJson, newer, relay.saysDeleted(peerAccount), isUnknown)
     } catch (e: CancellationException) {
         throw e
     } catch (e: Exception) {
@@ -221,12 +191,34 @@ private suspend fun AndroidHaydnBetaController.fetchPeerStatements(peerAccount: 
  * consecutive `follows` digests, queueing EVERY intermediate revision for ordered endpoint
  * observation, and atomically fencing affected conversations (live + durable) if ANY peer device was revoked!
  */
-internal suspend fun AndroidHaydnBetaController.refreshPeerStatementsStrict(peerAccount: String) =
-    refreshPeerStatementsStrict(peerAccount, fetchPeerStatements(peerAccount))
+internal suspend fun AndroidHaydnBetaController.refreshPeerStatementsStrict(peerAccount: String) {
+    if (!bundle.isTooEarlyToAsk(peerAccount, PlatformCrypto.nowEpochMillis())) noteFromServers(peerAccount, fetchPeerStatements(peerAccount))
+}
+
+private suspend fun AndroidHaydnBetaController.noteFromServers(peerAccount: String, fetched: PeerStatements) {
+    if (fetched.isUnknown) return
+    refreshPeerStatementsStrict(peerAccount, fetched)
+    settleChecks(peerAccount)
+}
 
 /** The same with statements that came another way. They need the same signatures. */
 internal suspend fun AndroidHaydnBetaController.noteStatements(peerAccount: String, newer: List<String>) =
     refreshPeerStatementsStrict(peerAccount, PeerStatements(bundle.peerStatementsJson[peerAccount], Result.success(newer), isDeleted = false))
+
+/** The chats whose phone on the other side isn't among [keptDeviceIds] any more. */
+internal fun PersistedBetaBundle.chatsStoppedBy(contact: String, keptDeviceIds: Set<String>): Set<String> = conversationMeta.filterValues { chat ->
+    chat.peerAccountIdHex == contact && chat.peerDeviceIdHex !in keptDeviceIds
+}.keys
+
+/**
+ * The phones [before] became [kept]. Somebody whose chats are all archived is only cut off in groups if the phone of such a chat
+ * went just now. Otherwise each browser that they remove would do it, long after they gave the group to a new phone.
+ */
+internal fun PersistedBetaBundle.withListOf(contact: String, before: Set<String>, kept: Set<String>): PersistedBetaBundle {
+    val stopped = chatsStoppedBy(contact, kept)
+    val wentNow = before.isEmpty() || stopped.any { conversationMeta.getValue(it).peerDeviceIdHex in before }
+    return if (stopped.isEmpty() || !wentNow && contact in archivedMembers()) this else withoutLostPhone(contact, kept)
+}
 
 private suspend fun AndroidHaydnBetaController.refreshPeerStatementsStrict(peerAccount: String, fetched: PeerStatements) {
     val cachedJson = fetched.cachedJson
@@ -234,7 +226,8 @@ private suspend fun AndroidHaydnBetaController.refreshPeerStatementsStrict(peerA
     check(bundle.peerStatementsJson[peerAccount] == cachedJson) { "The account changed meanwhile" }
     if (fetched.isDeleted && noteDeletedContact(peerAccount)) throw IOException("The account was deleted")
     val newer = fetched.newer.getOrThrow()
-    val prevDevices = cachedJson?.let { verifyStatementJsonAndMeta(peerAccount, it, previousJson = null) }?.devicePubKeys ?: emptySet()
+    val before = cachedJson?.let { verifyStatementJsonAndMeta(peerAccount, it, previousJson = null) }
+    val prevDevices = before?.devicePubKeys ?: emptySet()
     if (newer.isEmpty()) return
     var prev = cachedJson
     var prevDevs = prevDevices
@@ -252,29 +245,17 @@ private suspend fun AndroidHaydnBetaController.refreshPeerStatementsStrict(peerA
         verifiedChain += stmtStr
     }
     if (prev != null && prev != cachedJson) {
-        val affectedIds = bundle.conversationMeta.filterValues { it.peerAccountIdHex == peerAccount }.keys
         // Removing a linked browser must not pause chats it was never part of.
-        val fencedIds = if (!revocationDetected) emptySet() else affectedIds.filter {
-            peerDeviceRemoved(bundle.conversationMeta[it]?.peerBindingJson, keptDeviceIds.orEmpty())
-        }.toSet()
+        val fencedIds = if (!revocationDetected) emptySet() else bundle.chatsStoppedBy(peerAccount, keptDeviceIds.orEmpty())
         // Audit R4-H01: engage live in-memory fence IMMEDIATELY BEFORE disk commit!
         fencedIds.forEach { liveFencedConversations.add(it) }
         // Audit H-01: commit statement advancement + egress fences + quarantined drafts + KEY_CHANGED atomically!
         val revokeReason = "Peer device authorization revoked. Verify contact devices."
-        val updatedMetaMap = bundle.conversationMeta.mapValues { (cid, m) ->
-            if (cid !in affectedIds) m
-            else {
-                val existing = m.pendingEndpointStatements[peerAccount].orEmpty()
-                m.copy(
-                    pendingEndpointStatements = m.pendingEndpointStatements +
-                        (peerAccount to (existing + verifiedChain)),
-                    egressFenced = if (cid in fencedIds) true else m.egressFenced,
-                )
-            }
-        }
+        val updatedMetaMap = bundle.conversationMeta.mapValues { (cid, m) -> if (cid in fencedIds) m.copy(egressFenced = true) else m }
         val updatedOutbox = if (fencedIds.isNotEmpty()) {
             bundle.outboxDrafts.mapValues { (cid, drafts) ->
-                if (cid !in fencedIds) drafts
+                // In a chat that goes on with the new phone, they wait for that.
+                if (cid !in fencedIds || !bundle.isArchived(cid)) drafts
                 else drafts.map { d ->
                     if (d.status == "queued" || d.status == "prepared") {
                         d.copy(status = "quarantined", quarantineReason = revokeReason)
@@ -307,8 +288,8 @@ private suspend fun AndroidHaydnBetaController.refreshPeerStatementsStrict(peerA
             conversationMeta = updatedMetaMap,
             outboxDrafts = updatedOutbox,
             appState = bundle.appState.copy(conversations = updatedConvos),
-        )
-        commitBundle(if (fencedIds.isEmpty()) next else next.withoutLostPhone(peerAccount))
+        ).withNewPhone(fencedIds.filterNotTo(HashSet()) { bundle.isArchived(it) }, PlatformCrypto.nowEpochMillis())
+        commitWithRecordOf(peerAccount, if (fencedIds.isEmpty()) next else next.withListOf(peerAccount, before?.deviceIds.orEmpty(), keptDeviceIds.orEmpty()))
     }
 }
 
@@ -369,9 +350,9 @@ internal class ServerHealth(
     /** The settings that it was asked with. */
     val askedWith: List<Any>,
     val connected: Boolean,
+    /** See [HaydnAppState.waitsForServers]. */
+    val waits: Boolean,
     val label: String,
-    val attestation: RelayAttestationStatus,
-    val attestationSummary: String,
     val all: AllHealthy?,
 )
 
@@ -385,7 +366,7 @@ internal suspend fun AndroidHaydnBetaController.checkServers() = withContext(sin
     }
 }
 
-private fun HaydnAppState.serverSettings(): List<Any> = listOf(meAccountIdHex, relayUrls, socks5ProxyAddress, ohttpGatewayUrl, pinnedTeeMeasurements)
+private fun HaydnAppState.serverSettings(): List<Any> = listOf(meAccountIdHex, relayUrls, socks5ProxyAddress)
 
 /** The same for somebody who has the turn already. */
 internal suspend fun AndroidHaydnBetaController.checkRelayHealthInternal() = noteHealth(askServers())
@@ -397,34 +378,19 @@ private suspend fun AndroidHaydnBetaController.askServers(): ServerHealth {
     val relay = relayClient()
     var healthyCount = 0
     var firstOp = "Server"
-    var firstHealthyUrl: String? = null
     // All at once: everything else waits for this.
     val answers = coroutineScope {
         relay.operatorUrls.map { url -> async { url to runCatching { relay.health(url, expectedDeploymentHex = deploymentHex) } } }.awaitAll()
     }
     for ((url, answer) in answers) {
         answer.onSuccess { h ->
+            rooms[url.trim().trimEnd('/')] = Room.of(h.room)
             // Audit R7-L08 / R8-L05 / Neon R8-L02: require ok == true, edge active, and EXACT build deployment!
             val depOk = h.deployment.equals(deploymentHex, ignoreCase = true)
             if (h.ok && h.services.edge && depOk) {
-                if (healthyCount == 0) {
-                    firstOp = h.operator
-                    firstHealthyUrl = url
-                }
+                if (healthyCount == 0) firstOp = h.operator
                 healthyCount++
             }
-        }
-    }
-    var attStatus = bundle.appState.relayAttestationStatus
-    var attSummary = bundle.appState.relayAttestationSummary
-    if (firstHealthyUrl != null) {
-        runCatching { relay.fetchAttestation(firstHealthyUrl!!) }.onSuccess { report ->
-            val (st, summary) = RelayAttestationVerifier.evaluate(report, bundle.appState.pinnedTeeMeasurements)
-            attStatus = st
-            attSummary = summary
-        }.onFailure {
-            attStatus = RelayAttestationStatus.UNATTESTED_SOFTWARE
-            attSummary = "Standard relay (attestation endpoint unavailable)"
         }
     }
     val total = relay.operatorUrls.size
@@ -434,29 +400,37 @@ private suspend fun AndroidHaydnBetaController.askServers(): ServerHealth {
             .getOrNull()?.let { it.ok && it.services.edge && it.deployment.equals(deploymentHex, ignoreCase = true) } == true
     }
     val connected = healthyCount > 0 || onlyChats
+    // Asked again directly, without the account, to tell this from a phone that has no connection.
+    val alone = if (connected) null else answers.firstOrNull { (server, answer) ->
+        (answer.exceptionOrNull() is NoPairException || answer.isFailure && relay.nobodyPassesOnTo(server)) && relay.answers(server)
+    }?.first
+    // Another one answers that keeps no chats and could only pass requests on.
+    val onlyOthers = !connected && relay.operatorUrls.all { serverChoice.isListed(it) && isDown(it) }
+    val waits = onlyOthers || alone != null
     val label = when {
+        waits && alone != null -> "Only ${alone.substringAfter("://")} answers, so Haydn waits for another server"
+        waits -> "Haydn’s servers don’t answer right now, so Haydn waits for them"
         onlyChats -> "Your servers don’t answer (0 of $total). Only chats on other servers go on."
         healthyCount == 0 -> "No servers connected (0 of $total)"
         healthyCount < total -> "$firstOp · Only $healthyCount of $total servers connected"
         else -> "$firstOp · Connected ($healthyCount of $total)"
     }
     val all = if (total > 0 && healthyCount == total) AllHealthy(relay.operatorUrls, networkReturns, System.nanoTime()) else null
-    return ServerHealth(askedWith, connected, label, attStatus, attSummary, all)
+    return ServerHealth(askedWith, connected, waits, label, all)
 }
 
 private fun AndroidHaydnBetaController.noteHealth(health: ServerHealth) {
     val next = bundle.appState.copy(
         relayConnected = health.connected,
+        waitsForServers = health.waits,
         relayOperatorLabel = health.label,
-        relayAttestationStatus = health.attestation,
-        relayAttestationSummary = health.attestationSummary,
     )
     if (next != bundle.appState) commitBundle(bundle.copy(appState = next))
     allHealthy = health.all
 }
 
 internal fun AndroidHaydnBetaController.bindGroupOffer(statementJson: String, groupIdHex: String, offerHex: String): String =
-    withAccount { acct ->
+    withAccount(bundle.accountOf(groupIdHex)) { acct ->
         val cmd = JSONObject()
             .put("op", "bind_group")
             .put("statement", JSONObject(statementJson))

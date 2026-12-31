@@ -26,6 +26,11 @@ android {
         // Public keys of the people who sign the list of servers, separated by commas. Most of them have to sign.
         // The list itself is servers.json in the folder haydn.serverList, see release/release.sh.
         buildConfigField("String", "LIST_KEYS", "\"${providers.gradleProperty("haydn.listKeys").getOrElse("")}\"")
+        // The one server that gets crash reports, and others that pass them on. Without it, the app has nothing about them.
+        val crashServer = providers.gradleProperty("haydn.crashServer").getOrElse("").trim().trimEnd('/')
+        val forwarders = providers.gradleProperty("haydn.crashForwarders").getOrElse(releaseServers).split(',').map { it.trim().trimEnd('/') }
+        buildConfigField("String", "CRASH_SERVER", "\"$crashServer\"")
+        buildConfigField("String", "CRASH_FORWARDERS", "\"${forwarders.filter { it.isNotEmpty() && it != crashServer }.joinToString(",")}\"")
         // Link to Haydn's own Space. Whoever sets up a new account joins it, unless they turn that off.
         buildConfigField("String", "HAYDN_SPACE", "\"${providers.gradleProperty("haydn.space").getOrElse("")}\"")
         // Not in the first version. For tests: -Phaydn.linkedBrowser=true

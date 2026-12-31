@@ -32,6 +32,8 @@ Upstream `d26be6f` plus all of our open pull requests, each merged as it is ther
 
 **A new fix** goes into its own branch and pull request for upstream, and is merged into `haydn`. **When upstream moves on**, merge its `master` into `haydn`. In both cases update the commit here and in `core/scripts/verify_coppice_pin.py`, in both repositories.
 
+The app also needs `forgetKeys`. Until our fork has it and the submodule points there, a fresh copy of this repository doesn't build.
+
 ## Engine Origin Verification
 Verified against `core/vendor/coppice-client/engine-origin.json` (LF checkout):
 - **392** original pinned engine files matched SHA-256

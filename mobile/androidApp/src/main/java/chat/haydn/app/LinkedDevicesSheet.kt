@@ -249,7 +249,7 @@ private fun PairingCode(link: String, busy: Boolean) {
         Text(link.substringBefore('#'), maxLines = 1, overflow = TextOverflow.Ellipsis, fontFamily = Mono)
         FilledTonalButton(
             onClick = {
-                context.copySensitiveLink("Haydn device link", link)
+                context.copySensitive("Haydn device link", link)
                 copied = true
             },
             modifier = SheetControl, enabled = !busy,

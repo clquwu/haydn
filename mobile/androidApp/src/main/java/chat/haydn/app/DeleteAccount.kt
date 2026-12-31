@@ -20,7 +20,7 @@ import chat.haydn.ui.haydn.HaydnTheme
 internal fun DeleteAccountSheet(state: HaydnAppState, controller: HaydnBetaController, onDismiss: () -> Unit) {
     val activity = LocalActivity.current as MainActivity
     val action = rememberEditorAction()
-    val owned = state.spaces.filter { it.manifest.founderAccountHex == state.meAccountIdHex }
+    val owned = state.spaces.filter { it.isMine }
     val ownedIds = owned.map { it.id }.toSet()
     // Both start again when a Space comes or goes while this is open.
     var agreed by remember(ownedIds) { mutableStateOf(owned.isEmpty()) }
@@ -31,7 +31,7 @@ internal fun DeleteAccountSheet(state: HaydnAppState, controller: HaydnBetaContr
         Part("What goes", "Your account, username, requests, invites, backups and files on the servers this phone knows. " +
             "Your name and what you wrote in other people’s Spaces. Everything Haydn keeps on this phone.")
         Part("What stays", "Messages and files that people already received. " +
-            "Servers keep your account ID and nothing else, so the account can’t come back. Their encrypted backups are gone after about 9 days.")
+            "Haydn’s program on the servers keeps only your account ID, so the account can’t come back. Their encrypted backups are gone after about 9 days.")
         Part("You can’t undo this", "Your 24 recovery words won’t bring the account back.")
         if (owned.isNotEmpty()) {
             Part("Spaces you own", owned.joinToString("\n") { it.name })
@@ -94,7 +94,7 @@ internal fun AccountDeletionScreen(deletion: AccountDeletion, controller: HaydnB
                 if (!deletion.onlyPhoneIsLeft) {
                     Text("These servers didn’t confirm it, so they may still have your account:")
                     deletion.waitingFor.forEach { Text(it, style = MaterialTheme.typography.titleMedium) }
-                    SheetHint("A server may be down, or too old to delete accounts. You can try again later. Until then, Haydn doesn’t send or receive anything.")
+                    SheetHint("A server may be down. You can try again later. Until then, Haydn doesn’t send or receive anything.")
                 }
                 if (deletion.handedOver.isNotEmpty()) {
                     Text("You are now also the owner of ${deletion.handedOver.values.joinToString()}. “Try again” deletes ${if (deletion.handedOver.size == 1) "it" else "them"} for all members too.")

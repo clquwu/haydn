@@ -9,6 +9,7 @@
 
 #[cfg(target_os = "android")]
 mod android;
+pub mod blind;
 pub mod packet;
 mod store;
 mod sync;

@@ -15,6 +15,9 @@ sealed interface TrustState {
 
     data object Unverified : TrustState
 
+    /** The user checked the security code when this person had another phone. */
+    data object NewPhone : TrustState
+
     /** Sending is paused until the user starts a new chat. */
     data class KeyChanged(val detail: String) : TrustState
 }
@@ -22,6 +25,7 @@ sealed interface TrustState {
 /** Thread-header / contact-page wording for a trust state. */
 fun TrustState.label(): String = when (this) {
     is TrustState.Verified, TrustState.Unverified -> "Chat"
+    TrustState.NewPhone -> "New phone, not checked yet"
     is TrustState.KeyChanged -> "Device changed. Sending paused"
 }
 
@@ -29,11 +33,11 @@ fun TrustState.label(): String = when (this) {
 @Immutable
 sealed interface DeliveryState {
     data object WaitingForConnection : DeliveryState
+
+    /** The chat gets new keys first, since one of the two has a new phone. */
+    data object WaitingForPhone : DeliveryState
     data object Sending : DeliveryState
     data object Sent : DeliveryState
-
-    /** Not everyone in the group has it. [text] says who doesn't. */
-    data class SentToSome(val text: String) : DeliveryState
     data object Delivered : DeliveryState
     data class Read(val time: String) : DeliveryState
 
@@ -46,9 +50,9 @@ sealed interface DeliveryState {
 /** Tail-line wording for a delivery state. */
 fun DeliveryState.label(): String = when (this) {
     DeliveryState.WaitingForConnection -> "Waiting for connection"
+    DeliveryState.WaitingForPhone -> "Waiting"
     DeliveryState.Sending -> "Sending…"
     DeliveryState.Sent -> "Sent"
-    is DeliveryState.SentToSome -> text
     DeliveryState.Delivered -> "Delivered"
     is DeliveryState.Read -> "Read $time"
     is DeliveryState.Held -> "Held for $recipientFirstName"
@@ -79,12 +83,25 @@ sealed interface FileTransport {
 }
 
 @Immutable
+data class FileNote(
+    /** Next to its size, such as "Tap to get it". */
+    val text: String?,
+    /** 0..1 while it moves. */
+    val progress: Float? = null,
+    /** What a tap does, and how a screen reader says it. Null if it does nothing. */
+    val tapLabel: String? = null,
+)
+
+/** One file in a chat. [FileNote] says where a large one is right now. */
+@Immutable
 data class FileAttachment(
     val name: String,
     val sizeLabel: String,
     val transport: FileTransport,
     val isGif: Boolean = false,
     val isPhoto: Boolean = false,
+    /** It can be played in the chat. */
+    val videoSeconds: Int? = null,
 ) {
     /** Short upper-case type label for the file tile ("PDF", "ZIP"); empty when there is no extension. */
     val typeLabel: String
@@ -141,6 +158,8 @@ data class ChatMessage(
     val replyPreview: String? = null,
     /** A centered line about the chat, such as a timer change. */
     val isNotice: Boolean = false,
+    /** Such a line that asks to look at who is in the group. */
+    val opensMembers: Boolean = false,
     /** 0 when unknown. */
     val sentAtMs: Long = 0,
     val edited: Boolean = false,
@@ -180,9 +199,6 @@ data class LinkedDevice(
 
 /**
  * Everything one render of the Haydn screens needs.
- *
- * [privacyClaims] is the honesty flag from ui-proposals.md §1: every privacy or encryption claim goes
- * through the helpers below, so the prototype (which has no encryption yet) never states one.
  */
 @Immutable
 data class HaydnFixture(
@@ -196,19 +212,23 @@ data class HaydnFixture(
     val conversations: List<ConversationItem>,
     val activeConversationTitle: String,
     val activeConversationTrust: TrustState,
-    val activeConversationDevicesLabel: String,
     val threadMessages: List<ChatMessage>,
     /** Right above it, messages are missing until they are loaded. Null if that is only above all of them. */
     val messageAfterGap: String? = null,
     val parkedNote: String,
     val recoveryWords: List<String>,
     val devices: List<LinkedDevice>,
-    val privacyClaims: Boolean,
-    val hasPreEnrollmentPlaintextIntro: Boolean = false,
     val isReadOnlyArchive: Boolean = false,
     /** Why it is read-only, if there is more to say than that. */
     val archiveNote: String? = null,
+    /** None of this chat's servers can be used any more, and nothing else reaches the other person. */
+    val isCutOff: Boolean = false,
+    /** The chat is still being set up. What is written waits on this phone. */
     val isEnrolling: Boolean = false,
+    /** One of the two has a new phone since a week, and the other phone didn't answer. */
+    val isUnanswered: Boolean = false,
+    /** The account was set up on another phone, and this one can only be read. */
+    val isReplaced: Boolean = false,
     /** The other person, right now. */
     val isTyping: Boolean = false,
     /** The chat with nobody else. */
@@ -224,14 +244,17 @@ data class HaydnFixture(
 
     val chatStatus: String
         get() = when {
+            isReplaced -> "Your account is on another phone now"
             isReadOnlyArchive -> archiveNote ?: "Archived · Read only"
             activeConversationTrust is TrustState.KeyChanged -> activeConversationTrust.label()
+            isCutOff -> "This chat’s servers are gone. Send a new invite to go on."
+            isUnanswered -> "Their phone hasn’t answered yet. You can also send a new invite."
             isEnrolling -> "Setting up private chat…"
             isTyping -> "Writing…"
             isNotes -> "Only for you"
             groupMemberNames != null -> "${groupMemberNames.size} members"
-            privacyClaims -> "Private chat"
-            else -> "Chat preview"
+            activeConversationTrust is TrustState.NewPhone -> activeConversationTrust.label()
+            else -> "Private chat"
         }
 
     /** First name of the open conversation ("Jonas"), used in wording such as "Jonas's phone". */
@@ -239,45 +262,23 @@ data class HaydnFixture(
         get() = activeConversationTitle.substringBefore(' ')
 
     /** Note shown once at the top of a conversation's history (Audit R8-M20). */
-    fun openingNote(): String = when {
-        isNotes -> "Nobody else gets what you write here. With message backup on, text is backed up. Photos and files stay on this phone only."
-        privacyClaims && hasPreEnrollmentPlaintextIntro -> OPENING_NOTE_WITH_HANDLE_INTRO_CLAIM
-        privacyClaims -> OPENING_NOTE_CLAIM
-        else -> TEST_BUILD_NOTE
-    }
+    fun openingNote(): String =
+        if (isNotes) "Nobody else gets what you write here. With message backup on, text is backed up. Photos and files stay on this phone only."
+        else "Only the people in this chat can read your messages."
 
     fun composerPlaceholder(name: String): String {
         if (isNotes) return "Write a note"
         val recipient = if (groupMemberNames != null) "group" else name
-        return if (privacyClaims) "Message $recipient privately" else "Message $recipient"
+        return if (isEnrolling) "Message $recipient" else "Message $recipient privately"
     }
-
-    fun fileSiaLabel(expiry: String): String =
-        if (privacyClaims) "Stored encrypted until $expiry" else "Stored until $expiry"
-
-    fun qrCaption(): String = if (privacyClaims) "Scan to add me privately" else "Scan to add me"
-
-    fun welcomeHeadline(): String =
-        if (privacyClaims) "Private messages.\nNo phone number." else "Messages.\nNo phone number."
-
-    /** Extra line on the welcome screen while the flag is off; null when claims are on. */
-    fun welcomeNote(): String? = if (privacyClaims) null else TEST_BUILD_NOTE
 
     /** The single meta line of a file card: size (or progress) and how the file travels. */
     fun fileMetaLabel(file: FileAttachment): String = when (val transport = file.transport) {
         FileTransport.Direct -> "${file.sizeLabel} · Sent directly"
         FileTransport.Relay -> "${file.sizeLabel} · Sent through a server"
         is FileTransport.Sia ->
-            "${transport.progressLabel ?: file.sizeLabel} · ${fileSiaLabel(transport.expiryLabel)}"
+            "${transport.progressLabel ?: file.sizeLabel} · Stored encrypted until ${transport.expiryLabel}"
         FileTransport.Expired -> "No longer available (files are kept 7 days)"
-    }
-
-    companion object {
-        const val OPENING_NOTE_CLAIM: String =
-            "Only the people in this chat can read your messages."
-        const val OPENING_NOTE_WITH_HANDLE_INTRO_CLAIM: String =
-            "Only people in this chat can read new messages. The username service could read the first hello."
-        const val TEST_BUILD_NOTE: String = "Preview only. Messages aren’t encrypted."
     }
 }
 

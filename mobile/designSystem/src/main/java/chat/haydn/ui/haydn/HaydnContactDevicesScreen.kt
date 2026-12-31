@@ -35,7 +35,7 @@ import chat.haydn.ui.variants.codex.PixelFrame
  */
 @Composable
 fun HaydnContactDevicesScreen(
-    fixture: HaydnFixture = FixtureState.sample(privacyClaims = true),
+    fixture: HaydnFixture = FixtureState.sample(),
     modifier: Modifier = Modifier,
     darkTheme: Boolean = isSystemInDarkTheme(),
     colorSchemeOverride: ColorScheme? = null,
@@ -125,7 +125,7 @@ fun DeviceChangedCard(name: String, onNewChat: (() -> Unit)? = null) {
                 Text("Check it’s $name", Modifier.semantics { heading() }, style = MaterialTheme.typography.titleMedium)
             }
             Text(
-                "$name’s device changed. Sending is paused until you start a new chat.",
+                "$name has a new phone, or somebody else got into the account. Ask $name in a call or in person. The security code can’t tell you, because it stays the same. Sending is paused until you start a new chat.",
                 style = MaterialTheme.typography.bodyMedium,
             )
             if (onNewChat != null) {

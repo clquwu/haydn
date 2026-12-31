@@ -2,7 +2,6 @@ package chat.haydn.shared
 
 import android.util.Base64
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /** As many as a hub answers at once, with this account among them. */
@@ -22,39 +21,38 @@ internal suspend fun AndroidHaydnBetaController.showPictureInSpaceNow(spaceId: S
     val app = state.value
     val space = app.spaces.firstOrNull { it.id == spaceId } ?: throw NotDoneException("This Space is gone.")
     val picture = myPictureFor(space, show)
-    val results = space.hubsToAsk(app).map { hub -> runCatching { spaceClient().putFace(hub, app.meAccountIdHex, spaceId, picture) } }
+    val results = space.hubsToAsk(app).map { hub -> runCatching { spaceClient(spaceId).putFace(hub, spaceId, picture) } }
     val failures = results.mapNotNull { it.exceptionOrNull() }
-    // An old hub never had one.
-    val isOld = { e: Throwable -> e is SpaceHttpStatusException && (e.statusCode == 404 || e.statusCode == 405) }
-    if (show && failures.size == results.size) throw if (failures.any(isOld)) NotDoneException(HaydnErrorCopy.OLD_HUB_SORT) else failures.first()
-    // Said again until each one has taken it away.
-    if (!show && !failures.all(isOld)) throw NotDoneException("One of this Space’s servers didn’t answer and may still show your picture. Try again later.")
+    if (show && failures.size == results.size) throw failures.first()
+    // Said again until each one has taken it away. One without the Space has no pictures of it either.
+    if (!show && !failures.all { it is SpaceHttpStatusException && it.statusCode == 404 }) throw NotDoneException("One of this Space’s servers didn’t answer and may still show your picture. Try again later.")
     serializedTx { changeSpaceLocked(spaceId) { it.copy(showsMyPicture = show) } }
 }
 
-/** After this account got another picture. A hub that doesn't answer now gets it when the Space is opened. */
-internal fun AndroidHaydnBetaController.updateFacesSoon() {
+/** A hub that doesn't answer now gets it when the Space is opened. */
+internal suspend fun AndroidHaydnBetaController.sendMyPicture(spaceId: String) {
     val app = state.value
-    for (space in app.spaces.filter { it.showsMyPicture }) controllerScope.launch {
-        val picture = myPictureFor(space)
-        for (hub in space.hubsToAsk(app)) quietly { spaceClient().putFace(hub, app.meAccountIdHex, space.id, picture) }
-    }
+    val space = app.spaces.firstOrNull { it.id == spaceId && it.showsMyPicture } ?: return
+    val picture = myPictureFor(space)
+    for (hub in space.hubsToAsk(app)) quietly { spaceClient(spaceId).putFace(hub, spaceId, picture) }
 }
 
 /** Only reads, so it doesn't take the transaction lock. */
-internal suspend fun AndroidHaydnBetaController.spacePicturesNow(spaceId: String, accounts: Set<String>): Map<String, ByteArray> {
+internal suspend fun AndroidHaydnBetaController.spacePicturesNow(spaceId: String, accounts: Set<String>): SpacePictures {
     val app = state.value
-    val me = app.meAccountIdHex
-    val space = app.spaces.firstOrNull { it.id == spaceId } ?: return emptyMap()
+    val space = app.spaces.firstOrNull { it.id == spaceId } ?: return SpacePictures(emptyMap(), emptySet())
+    val me = space.me
     val mine = myPictureFor(space)
     val cache = stateStore.mediaCache
     fun name(account: String) = "face:$spaceId:$account"
     val found = withContext(Dispatchers.IO) { (accounts - me).associateWith { cache.get(name(it)) ?: ByteArray(0) } }.toMutableMap()
+    val unanswered = found.keys.toHashSet()
     for (some in found.keys.toList().chunked(FACES_AT_ONCE - 1).ifEmpty { listOf(emptyList()) }) {
         val known = some.associateWith { hashOf(found.getValue(it)) } + (me to hashOf(mine))
-        val (hub, changed) = quietly { spaceClient().changedFaces(space.hubsToAsk(app), me, spaceId, known) } ?: break
+        val (hub, changed) = quietly { spaceClient(spaceId).changedFaces(space.hubsToAsk(app), spaceId, known) } ?: break
+        unanswered -= some.toSet()
         // It was away when this account changed it, or lost it.
-        if (me in changed) quietly { spaceClient().putFace(hub, me, spaceId, mine) }
+        if (me in changed) quietly { spaceClient(spaceId).putFace(hub, spaceId, mine) }
         withContext(Dispatchers.IO) {
             for ((account, text) in changed) if (account in some) {
                 val picture = runCatching { Base64.decode(text, Base64.NO_WRAP) }.getOrNull()?.takeIf { it.size <= MAX_FACE_BYTES } ?: continue
@@ -65,5 +63,5 @@ internal suspend fun AndroidHaydnBetaController.spacePicturesNow(spaceId: String
         }
     }
     if (me in accounts) found[me] = mine
-    return found.filterValues { it.isNotEmpty() }
+    return SpacePictures(found.filterValues { it.isNotEmpty() }, unanswered)
 }

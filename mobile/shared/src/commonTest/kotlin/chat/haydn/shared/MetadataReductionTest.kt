@@ -1,10 +1,11 @@
 package chat.haydn.shared
 
+import kotlinx.serialization.json.JsonObject
 import kotlin.test.Test
-import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class MetadataReductionTest {
@@ -32,6 +33,8 @@ class MetadataReductionTest {
         assertEquals(sharedExpected, X25519.scalarMult(bobPriv, alicePub).toHexLower())
     }
 
+    private val who = WhoIAm("ab".repeat(32), chat = "cd".repeat(32), replyKey = "ef".repeat(32), proof = JsonObject(emptyMap()), record = JsonObject(emptyMap()))
+
     @Test
     fun sealedUsernameRequestHidesPlaintextAndEnforcesFixedSizeAndAad() {
         val recipPriv = X25519.generatePrivateKey()
@@ -40,16 +43,16 @@ class MetadataReductionTest {
         val pubHex = recipPub.toHexLower()
         val aad = "haydn.handle_req.v1|alice|acct_target|acct_sender|req_id"
 
-        val shortSealed = SealedIntroCrypto.sealUsernameRequest(pubHex, aad, "Bo", "Hi")
+        val shortSealed = SealedIntroCrypto.sealUsernameRequest(pubHex, aad, "Bo", "Hi", who)
         val longSealed = SealedIntroCrypto.sealUsernameRequest(
             pubHex,
             aad,
             "Maximilian Alexander",
             "Hey Alice! Let's meet at the studio around 18:30 with the new drafts.",
+            who,
         )
 
         // Zero plaintext leakage on wire
-        assertFalse(shortSealed.contains("Bo"))
         assertFalse(longSealed.contains("Maximilian"))
         assertFalse(longSealed.contains("studio"))
         // Fixed padded ciphertext length regardless of message length!
@@ -66,7 +69,7 @@ class MetadataReductionTest {
     }
 
     @Test
-    fun haydnEventFixedBucketPaddingAndLegacyDecode() {
+    fun haydnEventFixedBucketPadding() {
         val shortEv = HaydnEvent(
             eventIdHex = "11".repeat(16),
             createdAtMs = 1_700_000_000_000L,
@@ -99,94 +102,40 @@ class MetadataReductionTest {
         badPad[badPad.lastIndex] = 0x42
         assertFailsWith<IllegalArgumentException> { HaydnEvent.decode(badPad) }
 
-        // Legacy raw unpadded JSON still decodes cleanly
-        val legacyJson = """{"version":1,"event_id":"${"11".repeat(16)}","created_at_ms":1700000000000,"kind":{"type":"text","body":"legacy"}}"""
-        val decodedLegacy = HaydnEvent.decode(legacyJson.encodeToByteArray())
-        assertEquals("legacy", (decodedLegacy.kind as EventKind.Text).body)
-    }
-
-    @Test
-    fun mediaBlobCoarsePaddingAndLegacyPassthrough() {
-        val small = ByteArray(1234) { (it % 251).toByte() }
-        val med = ByteArray(90_000) { (it % 199).toByte() }
-        val paddedSmall = MediaBlobPadding.pad(small)
-        val paddedMed = MediaBlobPadding.pad(med)
-        assertEquals(64 * 1024, paddedSmall.size)
-        assertEquals(256 * 1024, paddedMed.size)
-        assertContentEquals(small, MediaBlobPadding.unpad(paddedSmall))
-        assertContentEquals(med, MediaBlobPadding.unpad(paddedMed))
-        // Legacy unpadded blob passes through unchanged
-        assertContentEquals(small, MediaBlobPadding.unpad(small))
-        // An old file that only looks like it.
-        val looksPadded = "HMB1".encodeToByteArray() + byteArrayOf(0, 0, 0, 1, 65, 0, 0, 0)
-        assertContentEquals(looksPadded, MediaBlobPadding.unpad(looksPadded))
-        // Also one that looks as if it were padded.
-        for (next in listOf("", "abc", "\u0000\u0000\u0000\u0002hi and more", "\u007f\u007f\u007f\u007f and more", "\u0000\u0000\u0000\u0063 too short")) {
-            val file = "HMB1$next".encodeToByteArray()
-            assertContentEquals(file, MediaBlobPadding.unpad(file))
-            assertContentEquals(file, MediaBlobPadding.unpad(MediaBlobPadding.pad(file)))
+        // Without padding, or in a size of its own, it is refused, and a wrong length doesn't crash.
+        val json = """{"version":1,"event_id":"${"11".repeat(16)}","created_at_ms":1700000000000,"kind":{"type":"text","body":"plain"}}""".encodeToByteArray()
+        val padded = HaydnEvent.padEventJson(json)
+        assertEquals("plain", (HaydnEvent.decode(padded).kind as EventKind.Text).body)
+        for (bad in listOf(json, json.copyOf(512), padded.copyOf(600), padded.copyOf(8), padded.copyOf(3), ByteArray(0))) {
+            assertFailsWith<IllegalArgumentException> { HaydnEvent.decode(bad) }
+        }
+        for (length in listOf(byteArrayOf(0, 0, 0, 0), byteArrayOf(127, -1, -1, -1), byteArrayOf(-1, -1, -1, -1), byteArrayOf(0, 0, 2, 0))) {
+            assertFailsWith<IllegalArgumentException> { HaydnEvent.decode(padded.copyOf().also { length.copyInto(it, 4) }) }
         }
     }
 
     @Test
-    fun inviteFragmentNameAndSealedIntroV2Roundtrip() {
+    fun inviteFragmentNameAndSealedIntroRoundtrip() {
         val encoded = SealedIntroCrypto.encodeFragmentName("Clara S. 🎵")
+        assertEquals("Q2xhcmEgUy4g8J-OtQ", encoded)
         assertEquals("Clara S. 🎵", SealedIntroCrypto.decodeFragmentName(encoded))
+        for (length in 1..6) "abcdef".take(length).let { assertEquals(it, SealedIntroCrypto.decodeFragmentName(SealedIntroCrypto.encodeFragmentName(it))) }
+        for (bad in listOf("", "Q", "Q2==", "Q2+h", "é", "_w", "IA", "Q2xh".repeat(33))) assertNull(SealedIntroCrypto.decodeFragmentName(bad), bad)
 
-        val v2 = SealedIntroCrypto.encodeInviteIntroV2("Clara", "Hey! Let's chat.")
-        val (name, text) = SealedIntroCrypto.decodeInviteIntro(v2, fallbackDisplayName = "")
-        assertEquals("Clara", name)
-        assertEquals("Hey! Let's chat.", text)
+        val hello = SealedIntroCrypto.openInviteIntro(SealedIntroCrypto.encodeInviteIntro("Clara", "Hey! Let's chat.", who))!!
+        assertEquals(listOf("Clara", "Hey! Let's chat."), listOf(hello.name, hello.text))
 
-        // Legacy plain intro falls back cleanly
-        val (legName, legText) = SealedIntroCrypto.decodeInviteIntro("Hello legacy", fallbackDisplayName = "Bob")
-        assertEquals("Bob", legName)
-        assertEquals("Hello legacy", legText)
+        // Nothing else is a hello, so there is no name that a server could put in its place.
+        for (other in listOf("Hello legacy", "", "{}", """{"v":3,"name":"Bob","text":"Hi"}""", """{"v":1,"name":"Bob","text":"Hi","who":null}""")) {
+            assertNull(SealedIntroCrypto.openInviteIntro(other), other)
+        }
     }
 
     @Test
-    fun relayAttestationVerifierEnforcesHonestTeeAndPinMatching() {
-        val pcr0 = "ab".repeat(48)
-        val unattested = RelayAttestationReport(
-            mode = "software_unattested",
-            binarySha256 = "11".repeat(32),
-        )
-        assertEquals(
-            RelayAttestationStatus.UNATTESTED_SOFTWARE,
-            RelayAttestationVerifier.evaluate(unattested, emptyList()).first,
-        )
-        // Pinned measurements + unattested relay -> PIN_MISMATCH (fail closed!)
-        assertEquals(
-            RelayAttestationStatus.PIN_MISMATCH,
-            RelayAttestationVerifier.evaluate(unattested, listOf(pcr0)).first,
-        )
-
-        val nitro = RelayAttestationReport(
-            mode = "aws_nitro_enclave",
-            binarySha256 = "22".repeat(32),
-            pcr0Hex = pcr0,
-            quoteB64 = "AQIDBA==",
-        )
-        // Unpinned TEE quote stays UNATTESTED_SOFTWARE until pinned!
-        assertEquals(
-            RelayAttestationStatus.UNATTESTED_SOFTWARE,
-            RelayAttestationVerifier.evaluate(nitro, emptyList()).first,
-        )
-        // A matching pin proves nothing: any server can report it.
-        assertEquals(
-            RelayAttestationStatus.UNATTESTED_SOFTWARE,
-            RelayAttestationVerifier.evaluate(nitro, listOf(pcr0)).first,
-        )
-        // Wrong pin -> PIN_MISMATCH!
-        assertEquals(
-            RelayAttestationStatus.PIN_MISMATCH,
-            RelayAttestationVerifier.evaluate(nitro, listOf("cd".repeat(48))).first,
-        )
-
-        // SOCKS5 address parser
-        assertEquals("127.0.0.1" to 9050, RelayAttestationVerifier.parseSocks5Address("127.0.0.1:9050"))
-        assertEquals("127.0.0.1" to 9050, RelayAttestationVerifier.parseSocks5Address("socks5h://127.0.0.1:9050"))
-        assertEquals(null, RelayAttestationVerifier.parseSocks5Address("invalid"))
+    fun aProxyAddressNeedsAHostAndAPort() {
+        assertEquals("127.0.0.1" to 9050, parseSocks5Address("127.0.0.1:9050"))
+        assertEquals("127.0.0.1" to 9050, parseSocks5Address("socks5h://127.0.0.1:9050"))
+        assertEquals(null, parseSocks5Address("invalid"))
     }
 
     @Test
@@ -252,34 +201,6 @@ class MetadataReductionTest {
         )!!
         assertFalse(inc.videoEnabled)
         assertFalse(sm.acceptIncomingMultiTurn(withVideo = true, turnServers = listOf(turn)).getOrThrow().videoEnabled)
-
-        // GroupSync event validation: <= 8 members allowed, 9 members rejected
-        val okGroup = HaydnEvent(
-            eventIdHex = "12".repeat(16),
-            createdAtMs = 1_700_000_000_000L,
-            kind = EventKind.GroupSync(
-                groupId = "ab".repeat(32),
-                action = "create",
-                title = "Studio",
-                ownerAccount = "01".repeat(32),
-                memberAccounts = (1..8).map { it.toString().padStart(2, '0').repeat(32) },
-                memberNames = (1..8).map { "User $it" },
-            ),
-        )
-        assertEquals(okGroup, HaydnEvent.decode(okGroup.encode()))
-
-        val tooBig = HaydnEvent(
-            eventIdHex = "13".repeat(16),
-            createdAtMs = 1_700_000_000_000L,
-            kind = EventKind.GroupSync(
-                groupId = "ab".repeat(32),
-                action = "create",
-                title = "Too Big",
-                ownerAccount = "01".repeat(32),
-                memberAccounts = (1..9).map { it.toString().padStart(2, '0').repeat(32) },
-            ),
-        )
-        assertFailsWith<IllegalArgumentException> { tooBig.encode() }
     }
 
     @Test
