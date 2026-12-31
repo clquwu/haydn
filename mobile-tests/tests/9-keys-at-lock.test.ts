@@ -3,6 +3,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { addressServer } from './support/address-server';
 import { talks } from './support/calls';
 import { APP, expect, serial, test, type Phone } from './support/phones';
 import { adb, lock, lockedCallButton, notifications, openChat, openClub, openFiles, openTab, pushFile, send, servers, text, unlock } from './support/haydn';
@@ -16,20 +17,27 @@ test.describe.configure({ mode: 'serial' });
 const tag = Date.now().toString(36).slice(-4);
 const MINUTES = Number(process.env.HAYDN_LOCKED_MINUTES ?? 7);
 const MB = 1024 * 1024;
+const PORT = 3491;
+let address: Awaited<ReturnType<typeof addressServer>>;
 const wait = (seconds: number) => new Promise((done) => setTimeout(done, seconds * 1_000));
 const open = (phone: Phone) => adb(phone, 'shell', `am start -n ${APP}/.MainActivity`);
 const speed = (phone: Phone, kbits: number | 'full') => execFileSync('adb', ['-s', serial(phone), 'emu', 'network', 'speed', `${kbits}`]);
 const folder = mkdtempSync(join(tmpdir(), 'haydn-lock-'));
 const crashes = (phone: Phone) => adb(phone, 'shell', 'logcat -d -s AndroidRuntime:E').split('\n').filter((line) => line.includes('FATAL')).length;
 
+test.beforeAll(async ({ phones: { alice, bob } }) => {
+  address = await addressServer(PORT);
+  for (const phone of [alice, bob]) adb(phone, 'shell', `run-as ${APP} sh -c 'echo 10.0.2.2:${PORT} > files/address-servers'`);
+});
 test.beforeEach(({ phones: { alice, bob } }) => { for (const phone of [alice, bob]) open(phone); });
 test.afterAll(async ({ phones: { alice, bob } }) => {
   servers('resume', 'space');
   for (const phone of [alice, bob]) {
     speed(phone, 'full');
-    adb(phone, 'shell', 'rm -f /sdcard/Download/locked-*');
+    adb(phone, 'shell', `run-as ${APP} rm -f files/address-servers; rm -f /sdcard/Download/locked-*`);
     await unlock(phone);
   }
+  await address?.stop();
   rmSync(folder, { recursive: true, force: true });
 });
 
