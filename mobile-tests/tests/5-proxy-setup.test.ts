@@ -15,6 +15,7 @@ let forwardPort = 0;
 let forwarded = 0;
 const forwardSockets = new Set<Socket>();
 
+// Note: signed requests would fail behind the forwarder (origin port mismatch -> 401); setup and restore here use unsigned requests only.
 function startForwarder(): Promise<void> {
   forwarder = createServer((client) => {
     forwarded++;
@@ -87,7 +88,7 @@ test('setup sends requests through the proxy and keeps it afterwards', async ({ 
   await text(alice, 'Finish').tap();
   await skipLockStep(alice);
   expect(forwarded).toBeGreaterThan(0);
-  expect(forwarded).toBe(proxy.ports.filter((port) => port === forwardPort).length);
+  await expect.poll(() => forwarded === proxy.ports.filter((port) => port === forwardPort).length, { timeout: 10_000 }).toBe(true);
   await expectSavedProxy(alice, PROXY);
 });
 
@@ -120,6 +121,6 @@ test('restore sends requests through the proxy, keeps it, and stops when the pro
   await text(alice, 'Restore Haydn account').tap();
   await skipLockStep(alice, alice.screen.getByLabel('New chat'), 60_000);
   expect(forwarded).toBeGreaterThan(0);
-  expect(forwarded).toBe(proxy.ports.filter((port) => port === forwardPort).length);
+  await expect.poll(() => forwarded === proxy.ports.filter((port) => port === forwardPort).length, { timeout: 10_000 }).toBe(true);
   await expectSavedProxy(alice, PROXY);
 });
