@@ -27,7 +27,7 @@ files3 https 1- 5-hide-in-the-middle 5-mobile-data 7-closed-in-the-middle
 photos https 1- 9-harmful-photos 9-many-photos 9-slow-photo
 nolock https 9-restore-without-lock
 last https 1- 9-blocking 9-saved-later 9-no-screen-lock
-rest https 1- 5-proxy 5-switches 5-restarted-phone
+rest https 1- 5-proxy.test 5-switches 5-restarted-phone
 screens https 1- 4-groups 2-photo-view 2-pictures 2-sizes 2-turning 2-review-turned 5-accessibility 5-sheets
 restart https HAYDN_RESTARTS=48 HAYDN_ACCOUNT_WORK=5 1- 5-restart-many
 

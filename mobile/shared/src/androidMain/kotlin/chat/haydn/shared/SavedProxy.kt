@@ -18,3 +18,7 @@ internal class SavedProxy(private val folder: File, private val pid: () -> Int =
         if (!new.renameTo(file)) throw IOException("Can't save the proxy")
     }
 }
+
+/** A non-empty saved proxy wins over the state, in case it was set while the account couldn't be read or the app ended early. */
+internal fun proxyToUse(saved: String?, inState: String): String =
+    saved.orEmpty().trim().ifEmpty { inState.trim() }

@@ -1151,6 +1151,8 @@ class AndroidHaydnBetaController(
                     }.getOrDefault(false)
                     cleanupStillPending = !erasedAndAbsent
                 }
+                // Newer than the state if it was set while the account couldn't be read, or if the app ended before the state was saved.
+                val proxy = proxyToUse(savedProxy.read(), reconciled.appState.socks5ProxyAddress)
                 val readyBundle = reconcileVaultBindings(
                     syncLinkedDevicesState(
                         syncHandleDiscoveryFields(
@@ -1158,6 +1160,7 @@ class AndroidHaydnBetaController(
                                 recoveryCleanupPending = cleanupStillPending,
                                 appState = reconciled.appState.copy(
                                     storageInitState = StorageInitState.READY,
+                                    socks5ProxyAddress = proxy,
                                     hasPendingRestore = false,
                                     lastError = null,
                                 ).withServersFrom(serverList),
@@ -1167,7 +1170,8 @@ class AndroidHaydnBetaController(
                 )
                 if (reconciled.pendingOwnAccountStatements != loaded.pendingOwnAccountStatements ||
                     cleanupStillPending != loaded.recoveryCleanupPending ||
-                    readyBundle.appState.spaces != loaded.appState.spaces
+                    readyBundle.appState.spaces != loaded.appState.spaces ||
+                    readyBundle.appState.socks5ProxyAddress != loaded.appState.socks5ProxyAddress
                 ) {
                     commitBundle(readyBundle)
                 } else {

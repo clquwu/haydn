@@ -209,7 +209,7 @@ class VouchersTest {
     }
 
     @Test
-    fun `a broken voucher answer or bad hex throws an IOException`() = runBlocking {
+    fun `a broken voucher answer or bad hex throws an IOException`() = runBlocking<Unit> {
         val before = WayOut.now
         WayOut.now = Way()
         val server = java.net.ServerSocket(0, 10, java.net.InetAddress.getByName("127.0.0.1"))

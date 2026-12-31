@@ -31,4 +31,14 @@ class SavedProxyTest {
         File(folder, "proxy").mkdir()
         assertNull(saved.read())
     }
+
+    @Test
+    fun nonEmptySavedProxyWinsOverState() {
+        assertEquals("127.0.0.1:9050", proxyToUse("127.0.0.1:9050", ""))
+        assertEquals("127.0.0.1:9051", proxyToUse("127.0.0.1:9051", "127.0.0.1:9050"))
+        assertEquals("127.0.0.1:9050", proxyToUse("", "127.0.0.1:9050"))
+        assertEquals("127.0.0.1:9050", proxyToUse(null, "127.0.0.1:9050"))
+        assertEquals("", proxyToUse("", ""))
+        assertEquals("", proxyToUse(null, "  "))
+    }
 }

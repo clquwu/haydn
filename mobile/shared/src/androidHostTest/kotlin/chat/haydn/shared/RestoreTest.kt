@@ -59,7 +59,7 @@ class RestoreTest {
         assertNull(
             savedInThisForm {
                 json.decodeFromString<PendingRestoreTransaction>(
-                    json.parseToJsonElement(json.encodeToString(setup("00"))).jsonObject.without(emptyList(), "socks5ProxyAddress").toString(),
+                    json.parseToJsonElement(json.encodeToString(setup("00").copy(socks5ProxyAddress = "127.0.0.1:9050"))).jsonObject.without(emptyList(), "socks5ProxyAddress").toString(),
                 )
             }.socks5ProxyAddress,
         )
