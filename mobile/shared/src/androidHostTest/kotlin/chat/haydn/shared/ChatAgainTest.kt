@@ -191,4 +191,20 @@ class ChatAgainTest {
         assertFalse(ada in withSlot.shared.withoutSlot(ada).again)
         assertFalse(ada in withSlot.shared.withKeysOnlyOf(emptySet(), now).again)
     }
+
+    @Test
+    fun oneDeadOrFailingServerDoesNotStopOtherChatsFromRenewing() = kotlinx.coroutines.test.runTest {
+        val dead = "https://dead.example"
+        val live = "https://live.example"
+        val renewed = mutableListOf<String>()
+        renewEach(mapOf("a" to listOf(dead), "b" to listOf(live)), isDown = { it == dead }) { renewed += it }
+        assertEquals(listOf("b"), renewed)
+
+        renewed.clear()
+        renewEach(mapOf("a" to listOf(live), "b" to listOf(live)), isDown = { false }) { chat ->
+            if (chat == "a") throw java.io.IOException("timeout")
+            renewed += chat
+        }
+        assertEquals(listOf("b"), renewed)
+    }
 }

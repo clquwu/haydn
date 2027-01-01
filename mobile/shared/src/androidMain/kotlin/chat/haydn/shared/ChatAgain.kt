@@ -289,14 +289,19 @@ private suspend fun AndroidHaydnBetaController.offerAgain(chat: String) {
     publishOffer(token, me, now + WEEK_MS, again = chat)
 }
 
-/** Those of restored chats whose week is over, or that no server took yet. */
-internal suspend fun AndroidHaydnBetaController.renewOffers() {
-    for ((chat, restored) in bundle.restoredChats) if (restored.keys != null) try {
-        offerAgain(chat)
+/** Those of restored chats whose week is over, or that no server took yet. What fails for one says nothing about the others. */
+internal suspend fun AndroidHaydnBetaController.renewOffers() = renewEach(
+    bundle.restoredChats.mapNotNull { (chat, it) -> it.keys?.let { me -> chat to me.on } }.toMap(),
+    isDown = { serverOutages.isDown(OhttpRoutingPolicy.normalizeOrigin(it)) },
+) { chat -> skipUnlessUnsaved { offerAgain(chat) } }
+
+internal suspend fun renewEach(chats: Map<String, List<String>>, isDown: (String) -> Boolean, renew: suspend (String) -> Unit) {
+    for ((chat, servers) in chats) if (servers.isEmpty() || !servers.all(isDown)) try {
+        renew(chat)
     } catch (e: CancellationException) {
         throw e
     } catch (_: IOException) {
-        return
+        Unit
     }
 }
 
