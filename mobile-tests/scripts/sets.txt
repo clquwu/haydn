@@ -67,13 +67,13 @@ quil quil 1- 5-quilibrium.test 9-new-chat.test 9-account-news
 weeks quil 1- 9-weeks-without-servers
 
 # Three phones
-three2 https third 1- 4-groups three-devices three-servers three-split three-restore
+three2 https third 1- 4-groups three-devices three-split three-restore
 three3 https third three-people three-requests three-username three-group-changes three-picture three-lost-file three-declined
 deletechat https third three-delete-chat
 mutedthree https third three-muted
 goeson3 https third three-goes-on
 attack third attack three-attacks
-three1b third 1- 4-groups three-permissions three-bans three-vaults three-waiting three-more
+three1b third 1- 4-groups three-permissions three-bans three-vaults three-waiting three-more three-servers.test
 
 # Spaces
 spaceadmin https 1- 4-groups 5-space-admin 5-space-first-hubs

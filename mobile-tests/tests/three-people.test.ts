@@ -20,7 +20,10 @@ test('three people can chat in a group', async ({ phones: { alice, bob }, carol 
   await text(alice, 'Carol').last().tap();
   await expect(text(alice, /^2 (of 7 )?selected$/)).toBeVisible();
   await text(alice, 'Create group').last().tap();
-  for (const phone of [bob, carol]) await text(phone, 'Three of us').first().tap();
+  for (const phone of [bob, carol]) {
+    await expect(text(phone, 'Three of us').first()).toBeVisible({ timeout: 90_000 });
+    await text(phone, 'Three of us').first().tap();
+  }
 
   const people = [[alice, 'Alice'], [bob, 'Bob'], [carol, 'Carol']] as const;
   for (const [phone, name] of people) {

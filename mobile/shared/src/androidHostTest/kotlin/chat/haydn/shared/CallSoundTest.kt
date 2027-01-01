@@ -36,6 +36,13 @@ class CallSoundTest {
     }
 
     @Test
+    fun pausesCanBeTurnedOffForSilentTestPhones() {
+        val always = CallSound.tuned(sdp, CallSound.SHORT_MS, pauses = false)
+        assertTrue("usedtx=0;cbr=1;maxaveragebitrate=32000" in always)
+        assertFalse("usedtx=1" in always)
+    }
+
+    @Test
     fun aDescriptionWithoutOpusStaysAsItIs() {
         assertEquals("v=0\r\nm=audio 9 X 0\r\n", CallSound.tuned("v=0\r\nm=audio 9 X 0\r\n", CallSound.LONG_MS))
     }

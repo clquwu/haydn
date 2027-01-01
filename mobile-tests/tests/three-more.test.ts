@@ -21,7 +21,12 @@ test('three people can react and share files in a group, also after one of them 
   await text(alice, 'Bob').last().tap();
   await text(alice, 'Carol').last().tap();
   await text(alice, 'Create group').last().tap();
-  for (const phone of [bob, carol]) await text(phone, 'Three of us').first().tap();
+  for (const phone of [bob, carol]) {
+    const began = Date.now();
+    await expect(text(phone, 'Three of us').first()).toBeVisible({ timeout: 90_000 });
+    console.log(`Three of us visible after ${Date.now() - began} ms`);
+    await text(phone, 'Three of us').first().tap();
+  }
   for (const [phone, name] of [[alice, 'Alice'], [bob, 'Bob'], [carol, 'Carol']] as const) {
     await send(phone, `${name} is here`);
     for (const other of [alice, bob, carol]) await expect(text(other, `${name} is here`)).toHaveCount(1, { timeout: 60_000 });

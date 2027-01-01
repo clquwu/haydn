@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { join } from 'node:path';
 import { APP, expect, test } from './support/phones';
@@ -7,8 +8,11 @@ import { adb, openChat, openTab, send, text } from './support/haydn';
 // go on without them. Takes about 8 minutes.
 const LOST = 270;
 const tag = Date.now().toString(36).slice(-4);
-const server = (question: string) =>
-  execFileSync('sqlite3', ['-cmd', '.timeout 5000', join(__dirname, '../.run/relay-data/coppice_replica.sqlite'), question], { encoding: 'utf8' }).trim();
+const relayDbs = ['relay-data', 'relay2-data']
+  .map((dir) => join(__dirname, '../.run', dir, 'coppice_replica.sqlite'))
+  .filter((path) => existsSync(path));
+const server = (db: string, question: string) =>
+  execFileSync('sqlite3', ['-cmd', '.timeout 5000', db, question], { encoding: 'utf8' }).trim();
 
 test('a chat goes on after the server lost more messages than the SDK looks for', async ({ phones: { alice, bob } }) => {
   test.setTimeout(1_500_000);
@@ -17,13 +21,15 @@ test('a chat goes on after the server lost more messages than the SDK looks for'
   await expect(text(bob, `Before ${tag}`)).toBeVisible();
   adb(bob, 'shell', 'am', 'force-stop', APP);
 
-  const last = Number(server('SELECT max(sequence) FROM replica_mail'));
+  const lasts = relayDbs.map((db) => ({ db, last: Number(server(db, 'SELECT max(sequence) FROM replica_mail') || '0') }));
   for (let i = 1; i <= LOST; i++) await send(alice, `Lost ${i} ${tag}`);
-  const count = () => Number(server(`SELECT count(*) FROM replica_mail WHERE sequence > ${last}`));
-  await expect.poll(count, { timeout: 120_000 }).toBeGreaterThanOrEqual(LOST);
-  const ids = `(SELECT id FROM replica_mail WHERE sequence > ${last})`;
-  server(['objects', 'indexes', 'gossip', 'mail'].map((t) => `DELETE FROM replica_${t} WHERE id IN ${ids};`).join(' '));
-  expect(count()).toBe(0);
+  for (const { db, last } of lasts) {
+    const count = () => Number(server(db, `SELECT count(*) FROM replica_mail WHERE sequence > ${last}`));
+    await expect.poll(count, { timeout: 120_000 }).toBeGreaterThanOrEqual(LOST);
+    const ids = `(SELECT id FROM replica_mail WHERE sequence > ${last})`;
+    server(db, ['objects', 'indexes', 'gossip', 'mail'].map((t) => `DELETE FROM replica_${t} WHERE id IN ${ids};`).join(' '));
+    expect(count()).toBe(0);
+  }
 
   await send(alice, `After ${tag}`);
   await bob.launchApp(APP);

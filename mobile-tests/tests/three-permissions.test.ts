@@ -1,5 +1,5 @@
 import { expect, type Phone } from './support/phones';
-import { adb, createAccount, fill, joinSpace, offers, openActions, openChannel, openTab, send, text, tapAction } from './support/haydn';
+import { adb, createAccount, fill, fillInSheet, joinSpace, offers, openActions, openChannel, openTab, rowInSheet, send, text, tapAction } from './support/haydn';
 import { befriend, startOver, test } from './support/three';
 
 startOver();
@@ -68,8 +68,11 @@ test('a moderator manages members, but not the owner and not the roles', async (
   await openInfo(bob, 'Members');
   await tap(bob, 'Carol');
   // Only the owner gives roles or the Space away.
-  await expect(text(bob, 'Kick member')).toBeVisible();
+  await rowInSheet(bob, 'Timeout');
   await expect(text(bob, 'Save roles')).not.toBeVisible();
+  await expect(await rowInSheet(bob, 'Kick member')).toBeVisible();
+  await rowInSheet(bob, 'Ban member');
+  await bob.screen.swipe('up');
   await expect(text(bob, 'Transfer ownership')).not.toBeVisible();
   await tap(bob, 'Kick member');
   await tap(bob, 'Kick member', true);
@@ -129,7 +132,7 @@ for (const [permission, name] of [['Moderate members', 'Guard'], ['Manage messag
   test(`a role with only “${permission}” gives just that`, async ({ phones: { alice, bob }, carol }) => {
     test.setTimeout(400_000);
     await openInfo(alice, 'Roles');
-    await fill(alice.screen.getByRole('textfield').first(), `${name} ${tag}`);
+    await fillInSheet(alice, alice.screen.getByRole('textfield').first(), `${name} ${tag}`);
     await alice.screen.keyboard.hide();
     await tap(alice, permission);
     await tap(alice, 'Create role');
@@ -165,6 +168,7 @@ for (const [permission, name] of [['Moderate members', 'Guard'], ['Manage messag
     if (messages) {
       await expect(text(bob, 'Carol').first()).toBeVisible();
       await tap(bob, 'Carol');
+      await bob.screen.swipe('up');
       await expect(text(bob, 'Kick member')).not.toBeVisible();
       await expect(text(bob, 'Ban member')).not.toBeVisible();
       await closeSheet(bob);

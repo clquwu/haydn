@@ -1,5 +1,5 @@
 import { APP, expect, type Phone } from './support/phones';
-import { adb, createAccount, fill, joinSpace, openChannel, openTab, tapInSheet, text } from './support/haydn';
+import { adb, allow, createAccount, fill, joinSpace, openChannel, openTab, tapInSheet, text } from './support/haydn';
 import { befriend, startOver, test } from './support/three';
 
 startOver();
@@ -77,6 +77,7 @@ test('a moderator bans two people', async ({ phones: { alice, bob }, carol }) =>
     if (name === 'Carla') {
       adb(carol, 'shell', 'pm', 'clear', APP);
       await carol.launchApp(APP);
+      allow(carol);
     }
     await createAccount(carol, name);
     await carol.openUrl(link);

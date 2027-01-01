@@ -768,7 +768,8 @@ class AndroidWebRtcEngine(
     /** Returns how long the packets of this connection are from now on. */
     private suspend fun setRemoteDescription(pc: PeerConnection, type: SessionDescription.Type, sdp: String): Int {
         val ms = synchronized(lock) { packetMs }
-        sdpStep("setRemoteDescription") { pc.setRemoteDescription(it, SessionDescription(type, CallSound.tuned(sdp, ms))) }
+        val pauses = !(appContext.isTestBuild() && java.io.File(appContext.filesDir, "sound-always").exists())
+        sdpStep("setRemoteDescription") { pc.setRemoteDescription(it, SessionDescription(type, CallSound.tuned(sdp, ms, pauses = pauses))) }
         return ms
     }
 

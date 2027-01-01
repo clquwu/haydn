@@ -1,5 +1,5 @@
 import { APP, expect, test, type Phone } from './support/phones';
-import { adb, fill, openTab, text } from './support/haydn';
+import { adb, fill, openTab, settingsRow, text } from './support/haydn';
 
 // Needs an account on Alice's phone. Settings that are filled in wrongly, and the rows that only explain something.
 const wait = (seconds: number) => new Promise((done) => setTimeout(done, seconds * 1_000));
@@ -29,24 +29,20 @@ test('the settings explain who sees what and show the licenses', async ({ phones
 
 test('a wrong proxy can’t be saved, and the sheet says what is wrong', async ({ phones: { alice } }) => {
   test.setTimeout(200_000);
-  await openTab(alice, 'You');
-  await (await find(alice, /^Network privacy/)).tap();
+  await (await settingsRow(alice, /^Network privacy/)).tap();
   const boxes = alice.screen.getByRole('textfield');
-  await expect(text(alice, 'SOCKS5 proxy')).toBeVisible();
-  // The last field is below the edge at first.
-  await alice.screen.swipe('up');
+  // "SOCKS5 proxy" is also the subtitle of the settings row; wait for the sheet's own button.
+  await expect(text(alice, 'Save network settings')).toBeVisible();
   for (const [index, wrong, message] of [
     [0, 'not a proxy', 'Enter a host and port, like 127.0.0.1:9050.'],
     [0, '127.0.0.1:99999', 'Enter a host and port, like 127.0.0.1:9050.'],
   ] as const) {
-    // The ones further down can be below the edge again.
-    for (let i = 0; i < 4 && (await boxes.count()) <= index; i++) await alice.screen.swipe('up');
     await fill(boxes.nth(index), wrong);
     await alice.screen.keyboard.hide();
     await expect(text(alice, message)).toBeVisible();
     // A swipe while the keyboard still closes does nothing.
     await wait(1);
-    await (await find(alice, 'Save network settings', 4)).tap();
+    await text(alice, 'Save network settings').tap();
     await wait(1);
     // Still open: nothing was saved.
     await expect(text(alice, message)).toBeVisible();

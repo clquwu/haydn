@@ -180,7 +180,7 @@ Already covered on two phones: setup, invites, text, reply, reaction, offline se
 - [x] Transferring a Space while the first server is off: the old owner tells it once it is back, and the new owner brings the proof if the old one is offline
 - [x] Stage channels: moved on and off the stage by a moderator
 - [x] Unread counts
-- [ ] Unread counts of Spaces that aren't open (U)
+- [x] Unread counts of Spaces that aren't open (U)
 - [x] A private vault with three or more people (N)
 - [x] The app closed while a private vault is being made: there is one group, and the channel uses it (N)
 - [x] A voice channel that somebody joins after more than ten minutes, through the relay only (U)

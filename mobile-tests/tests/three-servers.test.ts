@@ -7,6 +7,8 @@ startOver();
 // Alice only uses the first server, Bob and Carol only the second one.
 const HERS = 'http://10.0.2.2:8787';
 const THEIRS = 'http://10.0.2.2:8791';
+// Over https the app adds the other server from the signed list, so they would have both in common. See 9-one-listed-server.
+test.skip(!!process.env.HAYDN_LOCAL_HTTPS, 'needs servers that are on no list');
 
 /** Opens an invite of Alice on a phone that doesn't know her server. */
 async function accept(alice: Phone, guest: Phone, name: string) {
@@ -106,6 +108,7 @@ test('group members on different servers find each other', async ({ phones: { al
   await text(alice, 'Create group').last().tap();
   for (const phone of [bob, carol]) {
     await openTab(phone, 'Chats');
+    await expect(text(phone, 'Two servers').first()).toBeVisible({ timeout: 90_000 });
     await text(phone, 'Two servers').first().tap();
   }
   const people = [[alice, 'Alice'], [bob, 'Bob'], [carol, 'Carol']] as const;

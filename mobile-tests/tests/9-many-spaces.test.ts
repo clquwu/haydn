@@ -51,18 +51,25 @@ async function create(phone: Phone, name: string, hub: string, myName: string) {
   await closeSheet(phone);
   return `haydn://space/${id}?code=${code}&hub=${encodeURIComponent(hub)}`;
 }
-/** Its name is in the row of Spaces, which can be longer than the screen. */
+/** Its name is in the row of Spaces across the top, which can be wider than the screen. */
 async function openSpace(phone: Phone, name: string) {
   await openTab(phone, 'Spaces');
   await showChannels(phone);
   const row = text(phone, name).first();
-  await row.scrollIntoViewIfNeeded({ maxSwipes: 20 });
+  if (!(await row.isVisible())) {
+    const [, w = '1080', h = '2400'] = adb(phone, 'shell', 'wm size').match(/(\d+)x(\d+)/) ?? [];
+    const [width, height] = [Number(w), Number(h)];
+    const [left, right, y] = [Math.round(width * 0.15), Math.round(width * 0.85), Math.round(height * 0.10)];
+    for (let i = 0; i < 6 && !(await row.isVisible()); i++) adb(phone, 'shell', `input swipe ${left} ${y} ${right} ${y} 250`);
+    for (let i = 0; i < 12 && !(await row.isVisible()); i++) adb(phone, 'shell', `input swipe ${right} ${y} ${left} ${y} 250`);
+  }
+  await expect(row).toBeVisible({ timeout: 10_000 });
   await row.tap();
   await openChannel(phone, 'general');
 }
 
-test.beforeAll(({ phones: { alice, bob } }) => {
-  startOver(alice, bob);
+test.beforeAll(async ({ phones: { alice, bob } }) => {
+  await startOver(alice, bob);
   for (const phone of [alice, bob]) { adb(phone, 'logcat', '-G', '16M'); adb(phone, 'logcat', '-c'); }
 });
 

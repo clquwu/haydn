@@ -53,7 +53,7 @@ test('after a start, an alert from a Space waits', async ({ phones: { alice, bob
 test('whoever opens the Spaces doesn’t wait', async ({ phones: { alice, bob } }) => {
   await bob.launchApp(APP);
   const began = await startAnew(bob);
-  await openTab(bob, 'Spaces');
+  await openClub(bob);
   await expect(text(bob, `Early ${tag}`)).toBeVisible({ timeout: 20_000 });
   adb(bob, 'shell', 'input keyevent KEYCODE_HOME');
   await wait(3);

@@ -72,6 +72,8 @@ test('without the microphone or camera no call starts and nobody rings', async (
   await alice.screen.getByLabel('Answer with audio').tap();
   await talks(alice);
   await bob.screen.getByLabel('End call').tap();
+  // The next test stops Bob's app, and then Alice would never hear that he hung up.
+  await expect(alice.screen.getByLabel('End call')).not.toBeVisible({ timeout: 15_000 });
 });
 
 test('without notifications the app still works, and alerts come once they are allowed', async ({ phones: { alice, bob } }) => {

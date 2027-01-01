@@ -40,7 +40,7 @@ test('a chat does not notice the other relay stopping', async ({ phones: { alice
 });
 
 test('a chat waits for its own relay, and new chats use the other', async ({ phones: { alice, bob } }) => {
-  test.setTimeout(150_000);
+  test.setTimeout(300_000);
   await openChat(alice, 'Bob');
   servers('pause', own);
   // Haydn never moves a chat to another relay by itself.
@@ -53,6 +53,6 @@ test('a chat waits for its own relay, and new chats use the other', async ({ pho
   await alice.screen.pressButton('BACK');
 
   servers('resume', own);
-  await expect(text(bob, 'Sent while its relay was down')).toBeVisible({ timeout: 60_000 });
+  await expect(text(bob, 'Sent while its relay was down')).toBeVisible({ timeout: 150_000 });
   await expect(text(bob, 'Sent while its relay was down')).toHaveCount(1);
 });

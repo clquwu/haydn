@@ -22,9 +22,9 @@ internal object CallSound {
      * - Next to nothing is sent while nobody speaks.
      * - No loudness: it would be readable outside the encryption, and nothing here uses it.
      */
-    fun tuned(sdp: String, packetMs: Int): String {
+    fun tuned(sdp: String, packetMs: Int, pauses: Boolean = true): String {
         val opus = Regex("(?m)^a=rtpmap:(\\d+) opus/48000", RegexOption.IGNORE_CASE).find(sdp)?.groupValues?.get(1) ?: return sdp
-        val own = "usedtx=1;cbr=1;maxaveragebitrate=${if (packetMs == LONG_MS) 20_000 else 32_000}"
+        val own = "usedtx=${if (pauses) 1 else 0};cbr=1;maxaveragebitrate=${if (packetMs == LONG_MS) 20_000 else 32_000}"
         val out = StringBuilder(sdp.length + 100)
         var inAudio = false
         for (line in sdp.lineSequence().map { it.trimEnd('\r') }.filter { it.isNotEmpty() }) {
