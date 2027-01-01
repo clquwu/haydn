@@ -5,7 +5,9 @@ import java.nio.file.Files
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertNull
+import kotlin.test.assertTrue
 
 class SavedProxyTest {
     private fun withFolder(block: (File) -> Unit) {
@@ -21,6 +23,7 @@ class SavedProxyTest {
     fun readsMissingEmptySavedAndUnreadableProxy() = withFolder { folder ->
         val saved = SavedProxy(folder) { 42 }
         assertNull(saved.read())
+        assertTrue(saved.isMissing())
 
         saved.write("")
         assertEquals("", saved.read())
@@ -31,6 +34,7 @@ class SavedProxyTest {
         File(folder, "proxy").delete()
         File(folder, "proxy").mkdir()
         assertNull(saved.read())
+        assertFalse(saved.isMissing())
     }
 
     @Test

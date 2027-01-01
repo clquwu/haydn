@@ -10,6 +10,8 @@ internal class SavedProxy(private val folder: File, private val pid: () -> Int =
     /** Empty means no proxy. Null means that nobody knows, because the file is missing or can't be read. */
     fun read(): String? = runCatching { file.readText().trim() }.getOrNull()
 
+    fun isMissing(): Boolean = !file.exists()
+
     fun write(address: String) {
         if (read() == address) return
         folder.mkdirs()

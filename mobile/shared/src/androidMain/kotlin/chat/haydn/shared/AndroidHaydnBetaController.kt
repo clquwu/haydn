@@ -1215,15 +1215,16 @@ class AndroidHaydnBetaController(
                 } else {
                     loaded.appState.relayUrls
                 }
-                val proxy = savedProxy.read().orEmpty()
-                WayOut.use(Way(proxy))
+                // A file that is there but can't be read could name a proxy. Then nothing goes out until the user says so.
+                val proxy = savedProxy.read() ?: if (savedProxy.isMissing()) "" else null
+                if (proxy != null) WayOut.use(Way(proxy))
                 bundle = loaded.copy(
                     appState = loaded.appState.copy(
                         storageInitState = StorageInitState.FRESH,
                         relayUrls = smartDefaultRelays,
-                        socks5ProxyAddress = proxy,
+                        socks5ProxyAddress = proxy.orEmpty(),
                         hasPendingRestore = false,
-                        lastError = restoreErrorMsg,
+                        lastError = restoreErrorMsg ?: HaydnErrorCopy.PROXY_UNKNOWN.takeIf { proxy == null },
                     ).withServersFrom(serverList),
                 )
                 _state.value = bundle.appState
