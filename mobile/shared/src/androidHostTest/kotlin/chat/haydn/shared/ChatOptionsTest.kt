@@ -119,6 +119,19 @@ class ChatOptionsTest {
     }
 
     @Test
+    fun decliningAndBlockingSavesBlockAndName() {
+        val request = PendingHandleRequest(
+            id = 9, handle = "me", senderAccount = bob, senderDisplayName = "Bob", introText = "", createdAtMs = 1,
+        )
+        val blocked = before.withBlockedAsker(request)
+        assertTrue(bob in blocked.blockedAccounts)
+        assertEquals("Bob", blocked.blockedNames[bob])
+        val nameless = before.withBlockedAsker(request.copy(senderDisplayName = ""))
+        assertTrue(bob in nameless.blockedAccounts)
+        assertFalse(bob in nameless.blockedNames)
+    }
+
+    @Test
     fun openingAChatTakesTheMarkAway() {
         val marked = before.withChat("eve") { it.copy(markedUnread = true) }
         assertTrue(marked.chat("eve").markedUnread)

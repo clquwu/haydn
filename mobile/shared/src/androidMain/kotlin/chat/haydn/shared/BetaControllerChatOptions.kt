@@ -57,6 +57,12 @@ internal fun PersistedBetaBundle.withUnblocked(id: String): PersistedBetaBundle 
 private const val MOST_ASKERS = 8
 private const val MOST_DECLINED = 200
 
+/** Saves the block before telling the server, so a lost reply can’t lose it. */
+internal fun PersistedBetaBundle.withBlockedAsker(request: PendingHandleRequest): PersistedBetaBundle = copy(
+    blockedAccounts = blockedAccounts + request.senderAccount,
+    blockedNames = if (request.senderDisplayName.isNotBlank()) blockedNames + (request.senderAccount to request.senderDisplayName) else blockedNames,
+)
+
 /** [request] was declined. Whoever asks again sends the same one, and the server goes on declining it until it hears otherwise. */
 internal fun PersistedBetaBundle.withDeclined(request: PendingHandleRequest): PersistedBetaBundle {
     val askers = declinedAskers[request.senderAccount].orEmpty()

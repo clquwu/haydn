@@ -2243,7 +2243,8 @@ class AndroidHaydnBetaController(
             }.getOrNull()
 
             if (!accept) {
-                // An account that was only made for asking is never seen again, so this phone keeps the block to itself.
+                // First, because the answer of the server can get lost. A sync declines what blocked people ask.
+                if (blockSender) commitBundle(bundle.withBlockedAsker(request))
                 declineOnServer(relayClient(), request)
                 val nextReplayMap = bundle.usedScopedReplayNonces
                     .filterValues { it >= nowSecs }
@@ -2256,10 +2257,6 @@ class AndroidHaydnBetaController(
                 commitBundle(
                     bundle.withDeclined(request).copy(
                         usedScopedReplayNonces = nextReplayMap,
-                        blockedAccounts = if (blockSender) bundle.blockedAccounts + request.senderAccount else bundle.blockedAccounts,
-                        blockedNames = if (blockSender && request.senderDisplayName.isNotBlank()) {
-                            bundle.blockedNames + (request.senderAccount to request.senderDisplayName)
-                        } else bundle.blockedNames,
                         pendingGroupRegistrations = bundle.pendingGroupRegistrations - decisionKey,
                         unnotifiedIncomingKeys = bundle.unnotifiedIncomingKeys.filterNot {
                             it == "hreq|${request.originOperatorUrl}|${request.id}"
