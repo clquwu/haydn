@@ -142,4 +142,25 @@ class AccountLockTest {
         key.forget()
         assertNull(key.get(11))
     }
+
+    @Test fun restoredChatsWithoutKeySaySoAndGetSpreadTurnsWhenOpened() {
+        val ids = listOf("1".repeat(64), "2".repeat(64), "3".repeat(64))
+        val entries = ids.map { id ->
+            RecoveryContactEntry(
+                id, "bb".repeat(32), "Bob",
+                goesOn = GoesOn(account, tied(at = AccountLock.chat(id)), listOf("https://a.example"), "a1".repeat(32)),
+            )
+        }
+        val payload = RecoveryDirectoryPayload(revision = 1, updatedAtMs = 5, contacts = entries, writer = "")
+        val before = PersistedBetaBundle(accountLockHex = public, appState = HaydnAppState(isOnboarded = true, meAccountIdHex = account))
+            .withDirectory(payload, late = false, nowMs = 100L)
+        assertEquals(ids.toSet(), before.chatsNeedingWords())
+
+        var step = 0L
+        val opened = before.openingAccounts(words).withOpenedChatTurns(before, nowMs = 5_000L) { ++step * 1_000L }
+        assertEquals(emptySet(), opened.chatsNeedingWords())
+        assertTrue(ids.all { opened.restoredChats.getValue(it).sinceMs == 5_000L })
+        val turns = ids.map { opened.spaceTurns().getValue(goOn(it)) }
+        assertEquals(3, turns.toSet().size)
+    }
 }

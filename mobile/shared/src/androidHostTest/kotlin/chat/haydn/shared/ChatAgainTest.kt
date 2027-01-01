@@ -82,10 +82,12 @@ class ChatAgainTest {
         val payload = RecoveryDirectoryPayload(revision = 1, updatedAtMs = 5, contacts = listOf(entry, RecoveryContactEntry(other, bob, "Bob")), writer = "")
         val restored = PersistedBetaBundle(appState = HaydnAppState(isOnboarded = true, meAccountIdHex = me)).withDirectory(payload, late = false, nowMs = now)
         assertEquals(now, restored.waitsSinceMs(old))
+        assertEquals(setOf(old), restored.chatsNeedingWords())
         assertNull(restored.waitsSinceMs(other), "there is nothing to go on with")
         assertEquals(on, restored.goesOn(restored.appState.conversations.first { it.id == old }), "another restore finds it too")
-        val shown = restored.appState.conversations.first { it.id == old }.waiting(restored.waitsSinceMs(old))
+        val shown = restored.appState.conversations.first { it.id == old }.waiting(restored.waitsSinceMs(old), needsWords = true)
         assertFalse(shown.isReadOnlyArchive || shown.isLocalCoppiceBacked)
+        assertTrue(shown.needsWords)
 
         // The user still uses the phone before, so its chats stay there.
         val both = PersistedBetaBundle(appState = HaydnAppState(isOnboarded = true, meAccountIdHex = me), oldPhoneStays = true)

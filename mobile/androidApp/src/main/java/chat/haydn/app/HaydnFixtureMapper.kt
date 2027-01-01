@@ -99,6 +99,7 @@ object HaydnFixtureMapper {
             activeAccount = active?.takeUnless { it.isGroup }?.peerAccountIdHex,
             syncStatus = when {
                 state.replacedAtMs > 0L -> "Your account was set up on another phone, and this one can only be read now. If that wasn’t you, somebody has your 24 words. Tell your contacts, and make a new account."
+                state.conversations.any { it.needsWords } -> "Enter your 24 recovery words to go on with restored chats."
                 state.relayConnected -> null
                 state.waitsForServers -> "Some servers don’t answer. What you write goes out by itself once they do."
                 else -> "Offline"
@@ -128,7 +129,8 @@ object HaydnFixtureMapper {
             archiveNote = active?.archiveDividerNote?.takeIf { it == HaydnErrorCopy.CONTACT_DELETED || it == HaydnErrorCopy.GROUP_OWNER_LOST },
             isEnrolling = active?.isLocalCoppiceBacked == false,
             isReplaced = state.replacedAtMs > 0L,
-            isUnanswered = active != null && active.waitsSinceMs > 0 && System.currentTimeMillis() - active.waitsSinceMs > 7 * 24 * 3_600_000L,
+            needsWords = active?.needsWords == true,
+            isUnanswered = active != null && !active.needsWords && active.waitsSinceMs > 0 && System.currentTimeMillis() - active.waitsSinceMs > 7 * 24 * 3_600_000L,
             isNotes = active?.isNotes == true,
         )
     }

@@ -74,6 +74,19 @@ class GroupAndCallTest {
     }
 
     @Test
+    fun aRestoredChatThatNeedsWordsDoesNotSayUnanswered() {
+        val waiting = dm.copy(
+            waitsSinceMs = System.currentTimeMillis() - 10 * 24 * 3_600_000L,
+            needsWords = true,
+        )
+        val fixture = HaydnFixtureMapper.toFixture(state.copy(activeConversationId = waiting.id, conversations = listOf(waiting)))
+        assertFalse(fixture.isUnanswered)
+        assertTrue(fixture.needsWords)
+        assertEquals("Enter your 24 recovery words to go on with this chat.", fixture.chatStatus)
+        assertEquals("Enter your 24 recovery words to go on with restored chats.", fixture.syncStatus)
+    }
+
+    @Test
     fun theChatWithTheLatestMessageComesFirst() {
         fun at(time: Long) = listOf(BetaMessage("m$time", fromMe = true, senderName = null, text = "Hi", createdAtMs = time, timeLabel = ""))
         val chats = listOf(

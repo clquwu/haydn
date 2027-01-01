@@ -322,6 +322,8 @@ data class BetaConversation(
     val ownsGroup: Boolean = false,
     /** One of the two has a new phone since then, and the chat gets new keys. What is written now waits. Only for the screen. */
     val waitsSinceMs: Long = 0L,
+    /** Restored without the key for late lists, so the 24 words are needed to go on. Only for the screen. */
+    val needsWords: Boolean = false,
     /** The number that this chat had at first. It gets another one with new keys. Only for the screen. */
     val firstId: String = "",
 )

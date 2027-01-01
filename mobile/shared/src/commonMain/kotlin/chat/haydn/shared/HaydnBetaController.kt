@@ -74,6 +74,8 @@ interface HaydnBetaController {
     suspend fun setAppLockEnabled(enabled: Boolean): Result<Unit>
     /** For a passkey that the phone destroyed. Only works with the words of this account. */
     suspend fun turnOffLostPasskey(words: List<String>): Result<Unit>
+    /** Opens restored chats that waited for the 24 recovery words. */
+    suspend fun openChatsWithWords(words: List<String>): Result<Unit>
     suspend fun setPasskeyAuthConfig(
         enabled: Boolean,
         label: String = "",

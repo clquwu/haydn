@@ -64,13 +64,30 @@ internal fun PersistedBetaBundle.withAccountLock(privateHalf: ByteArray): Persis
     )
 }
 
+/** Restored chats that nobody can open without the 24 words. */
+internal fun PersistedBetaBundle.chatsNeedingWords(): Set<String> = restoredChats.filterValues { chat ->
+    val on = chat.goesOn
+    chat.sinceMs > 0 && on != null && on.locked.isNotEmpty() && on.side.isNotEmpty() && chat.keys == null && chat.opened.isEmpty()
+}.keys
+
+/** Starts the waiting clock and spreads turns for chats that were just opened with the 24 words. */
+internal fun PersistedBetaBundle.withOpenedChatTurns(
+    before: PersistedBetaBundle, nowMs: Long, laterMs: () -> Long,
+): PersistedBetaBundle {
+    val opened = before.chatsNeedingWords() - chatsNeedingWords()
+    if (opened.isEmpty()) return this
+    return copy(
+        restoredChats = restoredChats.mapValues { (id, chat) -> if (id in opened) chat.copy(sinceMs = nowMs) else chat },
+    ).withTurns(opened.map(::goOn), nowMs, laterMs)
+}
+
 /** Whenever somebody enters the 24 words. Also opens what a restore found too late. Says so if something changed the key on this phone. */
 internal fun AndroidHaydnBetaController.checkAccountLockLocked(rootSeed64: ByteArray) {
     val key = AccountLock.privateHalf(rootSeed64)
     try {
         val before = bundle
         val repaired = before.withAccountLock(key)
-        val next = (repaired ?: before).openingAccounts(key)
+        val next = (repaired ?: before).openingAccounts(key).withOpenedChatTurns(before, System.currentTimeMillis(), ::laterMs)
         if (next != before) commitBundle(next)
         if (repaired != null && before.accountLockHex.isNotEmpty()) throw NotDoneException(HaydnErrorCopy.ACCOUNT_LOCK_CHANGED)
     } finally {

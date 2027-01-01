@@ -585,6 +585,7 @@ class AndroidHaydnBetaController(
     }
 
     internal fun buildUiStateFromBundle(b: PersistedBetaBundle): HaydnAppState {
+        val needingWords = b.chatsNeedingWords()
         val mergedConvos = shownChats.of(
             b.appState.conversations,
             PlatformCrypto.nowEpochMillis(),
@@ -613,7 +614,7 @@ class AndroidHaydnBetaController(
                 val recentWithReactions = chat.messages.map { applyReactionOverlay(it, chatReactions) }
                 (filteredOlder + recentWithReactions).sortedBy { it.createdAtMs }
             }
-            chat.waiting(b.waitsSinceMs(chat.id)).copy(
+            chat.waiting(b.waitsSinceMs(chat.id), needsWords = chat.id in needingWords).copy(
                 firstId = b.nameOf(chat.id),
                 messages = baseMsgs.withQuotes(b.hiddenMessageIds(chat.id)),
                 hasOlderMessages = hasOlder,
@@ -1438,6 +1439,20 @@ class AndroidHaydnBetaController(
             serializedTx { checkAccountLockLocked(words) }
         }
             .mapCatching { setPasskeyAuthConfig(false).getOrThrow() }
+    }
+
+    override suspend fun openChatsWithWords(words: List<String>): Result<Unit> {
+        val account = bundle.appState.meAccountIdHex
+        return runCatching {
+            val checked = withContext(Dispatchers.Default) { checkRecoveryWords(account, words) }
+            val opened = serializedTx {
+                val before = bundle.chatsNeedingWords()
+                checkAccountLockLocked(checked)
+                before - bundle.chatsNeedingWords()
+            }
+            val openChat = state.value.activeConversationId
+            if (openChat != null && openChat in opened) goOnSoon(openChat)
+        }
     }
 
     override suspend fun setPasskeyAuthConfig(

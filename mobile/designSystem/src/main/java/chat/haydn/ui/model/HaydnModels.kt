@@ -227,6 +227,8 @@ data class HaydnFixture(
     val isEnrolling: Boolean = false,
     /** One of the two has a new phone since a week, and the other phone didn't answer. */
     val isUnanswered: Boolean = false,
+    /** Restored chats need the 24 recovery words before they can go on. */
+    val needsWords: Boolean = false,
     /** The account was set up on another phone, and this one can only be read. */
     val isReplaced: Boolean = false,
     /** The other person, right now. */
@@ -248,6 +250,7 @@ data class HaydnFixture(
             isReadOnlyArchive -> archiveNote ?: "Archived · Read only"
             activeConversationTrust is TrustState.KeyChanged -> activeConversationTrust.label()
             isCutOff -> "This chat’s servers are gone. Send a new invite to go on."
+            needsWords -> "Enter your 24 recovery words to go on with this chat."
             isUnanswered -> "Their phone hasn’t answered yet. You can also send a new invite."
             isEnrolling -> "Setting up private chat…"
             isTyping -> "Writing…"

@@ -2248,6 +2248,38 @@ private fun HaydnBetaApp(
                                     Box(Modifier.padding(horizontal = 16.dp)) {
                                         InlineFeedback(activity.drafts.problem?.takeIf { it.first === draft }?.second, isError = true)
                                     }
+                                    if (activeThreadConvo?.needsWords == true) {
+                                        var showWords by remember(activeThreadConvo.id) { mutableStateOf(false) }
+                                        val action = rememberEditorAction()
+                                        Column(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .background(MaterialTheme.colorScheme.surfaceContainerLow)
+                                                .padding(horizontal = 16.dp, vertical = 10.dp),
+                                        ) {
+                                            Text(
+                                                "Enter your 24 recovery words to go on with this chat.",
+                                                style = MaterialTheme.typography.bodySmall,
+                                            )
+                                            if (showWords) {
+                                                DeviceConfirmation(
+                                                    label = "Go on",
+                                                    wordsSaved = true,
+                                                    busy = action.busy,
+                                                    onCancel = { showWords = false },
+                                                ) { words ->
+                                                    action.run("Checking your words…", "Check your 24 words and try again.") {
+                                                        controller.openChatsWithWords(words.orEmpty()).getOrThrow()
+                                                        showWords = false
+                                                        null
+                                                    }
+                                                }
+                                                action.Feedback()
+                                            } else {
+                                                TextButton(onClick = { showWords = true }) { Text("Enter 24 words") }
+                                            }
+                                        }
+                                    }
                                     SendingFile()
                                     ChosenPhotos()
                                     HaydnReveal(replyTargetMessageId != null) {

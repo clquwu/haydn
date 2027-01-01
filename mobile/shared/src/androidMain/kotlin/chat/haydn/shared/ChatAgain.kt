@@ -50,8 +50,9 @@ internal fun PersistedBetaBundle.accountForAgain(chat: String): ChatAccount =
     conversationMeta[chat]?.me ?: restoredChats[chat]?.keys ?: throw IOException("This chat has no account")
 
 /** For the screen: somebody can go on writing in it. */
-internal fun BetaConversation.waiting(sinceMs: Long?): BetaConversation = if (sinceMs == null || isGroup || blocked) this else copy(
+internal fun BetaConversation.waiting(sinceMs: Long?, needsWords: Boolean = false): BetaConversation = if (sinceMs == null || isGroup || blocked) this else copy(
     isReadOnlyArchive = false, archiveDividerNote = null, isLocalCoppiceBacked = false, waitsSinceMs = sinceMs,
+    needsWords = needsWords,
     trustStatus = if (trustStatus == BetaTrustStatus.KEY_CHANGED) BetaTrustStatus.UNVERIFIED else trustStatus,
 )
 
