@@ -57,6 +57,8 @@ test('a chat with 21 photos scrolls', async ({ phones: { alice, bob } }) => {
     console.log(`${what}: ${frames(alice)}, memory ${memory(alice)} KB`);
   }
   for (let i = 0; i < 6; i++) { scroll(alice, false); await wait(1500); }
+  // The swipes can end at the start of the chat, above all photos.
+  for (let i = 0; i < 10 && !(await loaded(alice).first().isVisible()); i++) { scroll(alice, true); await wait(1500); }
   await expect(loaded(alice).first()).toBeVisible({ timeout: 60_000 });
   expect(adb(alice, 'shell', `pidof ${APP}`).trim()).not.toBe('');
 });

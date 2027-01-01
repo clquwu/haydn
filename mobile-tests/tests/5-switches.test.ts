@@ -1,6 +1,6 @@
 import { talks } from './support/calls';
 import { APP, expect, test, type Phone } from './support/phones';
-import { adb, lock, notifications, openChat, openTab, send, settingsRow, text, unlock } from './support/haydn';
+import { adb, isOn, lock, notifications, openChat, openTab, send, settingsRow, text, unlock } from './support/haydn';
 
 // Needs the chat between Alice and Bob from 1-chat.test.ts. The privacy switches of the settings that no other test uses.
 const tag = Date.now().toString(36).slice(-4);
@@ -8,8 +8,11 @@ const wait = (seconds: number) => new Promise((done) => setTimeout(done, seconds
 const back = async (phone: Phone) => { adb(phone, 'shell', 'input keyevent KEYCODE_BACK'); await wait(1); };
 
 async function flip(phone: Phone, title: string) {
-  await (await settingsRow(phone, title)).tap();
-  await wait(1);
+  const row = await settingsRow(phone, title);
+  const was = isOn(phone, title);
+  await row.tap();
+  // The switch only moves once the change is saved.
+  await expect.poll(() => isOn(phone, title), { timeout: 30_000 }).toBe(!was);
   await back(phone);
 }
 

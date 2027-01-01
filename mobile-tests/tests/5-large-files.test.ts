@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { addressServer } from './support/address-server';
 import { APP, expect, test, type Phone } from './support/phones';
-import { adb, openChat, openFiles, openTab, pushFile, servers, setOffline, settingsRow, text } from './support/haydn';
+import { adb, isOn, openChat, openFiles, openTab, pushFile, servers, setOffline, settingsRow, text } from './support/haydn';
 import { open } from './support/quilibrium';
 
 // Needs the chat between Alice and Bob from 1-chat.test.ts. Files over 7 MB go in pieces.
@@ -163,32 +163,12 @@ const sees = (phone: Phone, line: RegExp, ms: number) => looks(ms, (left) => exp
 
 const HIDE = 'Hide my IP address from contacts';
 
-type Seen = { text?: string; checked?: boolean; children?: Seen[] };
-
-/**
- * Whether the switch in the settings is on. The row has to be on the screen. This reads with Mobilewright's own program: Android
- * ends every other one while that is connected. It only names switches that are on, so setHiding() looks again after its tap.
- */
-function isHiding(phone: Phone) {
-  const program = `mobilecli-${process.platform}-${process.arch === 'x64' ? 'amd64' : process.arch}`;
-  const cli = join(__dirname, '../node_modules/@mobilenext', program, program);
-  const screen = JSON.parse(execFileSync(cli, ['dump', 'ui', '--device', phone.id], { encoding: 'utf8', timeout: 30_000, stdio: 'pipe' }));
-  let found: boolean | undefined;
-  const look = (one: Seen, on: boolean) => {
-    if (one.text === HIDE) found = on || one.checked === true;
-    one.children?.forEach((child) => look(child, on || one.checked === true));
-  };
-  screen.data.elements.forEach((one: Seen) => look(one, false));
-  if (found === undefined) throw new Error(`"${HIDE}" is not on the screen`);
-  return found;
-}
-
 /** Only taps if it isn't like that already. */
 async function setHiding(phone: Phone, other: string, on: boolean) {
   const row = await looks(60_000, () => settingsRow(phone, HIDE));
-  if (await looks(30_000, async () => isHiding(phone)) !== on) {
+  if (await looks(30_000, async () => isOn(phone, HIDE)) !== on) {
     await row.tap();
-    await looks(30_000, (left) => expect.poll(() => isHiding(phone), { timeout: left }).toBe(on));
+    await looks(30_000, (left) => expect.poll(() => isOn(phone, HIDE), { timeout: left }).toBe(on));
   }
   await openTab(phone, 'Chats');
   await openChat(phone, other);

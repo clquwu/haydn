@@ -455,3 +455,23 @@ export async function unlock(phone: Phone) {
     return false;
   }, { timeout: 30_000 }).toBe(true);
 }
+
+type SeenNode = { text?: string; checked?: boolean; children?: SeenNode[] };
+
+/**
+ * Whether the switch in the settings is on. The row has to be on the screen. This reads with Mobilewright's own program: Android
+ * ends every other one while that is connected. It only names switches that are on, so callers wait after tapping.
+ */
+export function isOn(phone: Phone, title: string) {
+  const program = `mobilecli-${process.platform}-${process.arch === 'x64' ? 'amd64' : process.arch}`;
+  const cli = join(__dirname, '../../node_modules/@mobilenext', program, program);
+  const screen = JSON.parse(execFileSync(cli, ['dump', 'ui', '--device', phone.id], { encoding: 'utf8', timeout: 30_000, stdio: 'pipe' }));
+  let found: boolean | undefined;
+  const look = (one: SeenNode, on: boolean) => {
+    if (one.text === title) found = on || one.checked === true;
+    one.children?.forEach((child) => look(child, on || one.checked === true));
+  };
+  screen.data.elements.forEach((one: SeenNode) => look(one, false));
+  if (found === undefined) throw new Error(`"${title}" is not on the screen`);
+  return found;
+}
