@@ -66,7 +66,7 @@ class HaydnSharedTest {
         val shown = listOf(
             EMPTY_RECORDING, LONG_RECORDING, EMPTY_FILE, LARGE_FILE, TOO_LARGE_FILE, LARGE_FILE_IN_GROUP, LARGE_FILE_IN_SPACE, LARGE_FILE_IN_NOTES,
             FILE_GONE, UNREADABLE_VIDEO, TRIMMED_VIDEO, ARCHIVED, CONTACT_DELETED, SENDING_PAUSED, PHONE_FULL, FULL_QUEUE, ALREADY_ASKED,
-            CLOCK_WRONG,
+            CLOCK_WRONG, PROXY_SILENT,
             FILE_COMES_AGAIN, FILE_EXPIRED, FILE_UNAVAILABLE, SPACE_FILE_GONE, PHOTO_GONE,
             send(IllegalArgumentException("not a JPEG"), ""), download(IllegalStateException()),
         ) + NoRoom.entries.map { it.message }

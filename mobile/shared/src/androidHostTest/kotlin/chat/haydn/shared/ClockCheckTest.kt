@@ -1,9 +1,13 @@
 package chat.haydn.shared
 
+import java.io.IOException
+import java.net.ConnectException
 import java.security.cert.CertificateExpiredException
 import java.security.cert.CertificateNotYetValidException
 import kotlin.test.Test
+import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class ClockCheckTest {
@@ -54,5 +58,17 @@ class ClockCheckTest {
         val expired = ClockCheck()
         assertFalse(expired.failed("a", CertificateExpiredException(), steadyMs = 0))
         assertTrue(expired.failed("b", CertificateExpiredException(), steadyMs = 0))
+    }
+
+    @Test
+    fun why_unreachable_reports_silent_proxy() {
+        val withProxy = HaydnAppState(socks5ProxyAddress = "127.0.0.1:9050", isOnboarded = false, relayConnected = false)
+        val noProxy = HaydnAppState(socks5ProxyAddress = "", isOnboarded = true, relayConnected = false)
+        assertNull(whyUnreachable(noProxy, clockWrong = false, online = true))
+        assertNull(whyUnreachable(withProxy, clockWrong = false, online = false))
+        assertNull(whyUnreachable(withProxy.copy(isOnboarded = true, relayConnected = true), clockWrong = false, online = true))
+        assertEquals(HaydnErrorCopy.PROXY_SILENT, whyUnreachable(withProxy, ConnectException("refused"), clockWrong = false, online = true))
+        assertNull(whyUnreachable(withProxy, IOException("HTTP 500"), clockWrong = false, online = true))
+        assertEquals(HaydnErrorCopy.PROXY_SILENT, whyUnreachable(withProxy.copy(isOnboarded = true), IOException("HTTP 500"), clockWrong = false, online = true))
     }
 }

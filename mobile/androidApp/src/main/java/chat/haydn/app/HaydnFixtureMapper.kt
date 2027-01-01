@@ -105,7 +105,7 @@ object HaydnFixtureMapper {
                 clockWrong -> HaydnErrorCopy.CLOCK_WRONG
                 state.relayConnected -> null
                 state.waitsForServers -> "Some servers don’t answer. What you write goes out by itself once they do."
-                else -> "Offline"
+                else -> if (state.socks5ProxyAddress.isNotBlank() && online) HaydnErrorCopy.PROXY_SILENT else "Offline"
             },
             contactRequestsCount = state.pendingRequests.size + state.pendingHandleRequests.size,
             wordsSaved = state.wordsSaved,

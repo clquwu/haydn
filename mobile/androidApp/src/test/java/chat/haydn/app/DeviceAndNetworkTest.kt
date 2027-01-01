@@ -70,6 +70,14 @@ class DeviceAndNetworkTest {
     }
 
     @Test
+    fun mapperShowsSilentProxyWhenOfflineWithProxy() {
+        val withProxy = HaydnAppState(relayConnected = false, socks5ProxyAddress = "127.0.0.1:9050")
+        assertEquals(HaydnErrorCopy.PROXY_SILENT, HaydnFixtureMapper.toFixture(withProxy, online = true).syncStatus)
+        assertEquals("Offline", HaydnFixtureMapper.toFixture(withProxy, online = false).syncStatus)
+        assertEquals("Offline", HaydnFixtureMapper.toFixture(HaydnAppState(relayConnected = false), online = true).syncStatus)
+    }
+
+    @Test
     fun approvalRequiresSameUnexpiredRequestAndSession() {
         val request = CompanionLinkRequest(deviceLabel = "Laptop", deviceIdHex = "other", authorizedDeviceJson = "{}")
         val session = DeviceLinkSession("id", "key", "link", "origin", 100, request)

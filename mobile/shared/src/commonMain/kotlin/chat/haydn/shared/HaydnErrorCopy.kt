@@ -59,6 +59,7 @@ object HaydnErrorCopy {
     const val CLOCK_WRONG = "This phone’s date and time are wrong. Set them to automatic, then try again."
     internal const val ACCOUNT_DELETED = "This account was deleted. It can’t be restored."
     const val PROXY_UNKNOWN = "Haydn doesn’t know if you used a proxy. Open Network settings at the top, check them and tap Done."
+    const val PROXY_SILENT = "Haydn can’t connect through your proxy. Check that it’s running."
     const val CONTACT_DELETED = "This person deleted their account."
     const val GROUP_OWNER_LOST = "The person who made this group has a new phone. The group goes on once your chat with them is set up again."
 

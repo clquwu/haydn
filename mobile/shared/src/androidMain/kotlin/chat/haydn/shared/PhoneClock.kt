@@ -1,5 +1,7 @@
 package chat.haydn.shared
 
+import java.net.SocketException
+import java.net.SocketTimeoutException
 import java.security.cert.CertificateExpiredException
 import java.security.cert.CertificateNotYetValidException
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -66,5 +68,9 @@ fun whyUnreachable(
     online: Boolean = NetworkWatch.online.value,
 ): String? = when {
     clockWrong -> HaydnErrorCopy.CLOCK_WRONG
-    else -> null // A6 adds the proxy
+    state.socks5ProxyAddress.isBlank() || !online -> null
+    error == null || state.isOnboarded -> HaydnErrorCopy.PROXY_SILENT.takeIf { !state.relayConnected }
+    // During the setup nothing else says whether there is a connection. An answer with an error is an IOException too.
+    error.causes().any { it is SocketException || it is SocketTimeoutException } -> HaydnErrorCopy.PROXY_SILENT
+    else -> null
 }
