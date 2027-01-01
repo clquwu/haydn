@@ -22,6 +22,7 @@ internal suspend fun AndroidHaydnBetaController.replaceSpaceInvitesNow(spaceId: 
     rotateSpaceInviteCodeNow(spaceId)
     // The other hubs take the old link until they hear of the new one.
     spaceHubUpkeep.nextAtMs.set(0)
+    copyToOtherHubsNow(spaceId)
     spaceClient(spaceId).endAllInvites(state.value.spaces.firstOrNull { it.id == spaceId }?.hubs.orEmpty(), spaceId)
 }
 

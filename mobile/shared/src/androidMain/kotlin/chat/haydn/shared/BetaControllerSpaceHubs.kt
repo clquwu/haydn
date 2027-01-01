@@ -70,6 +70,8 @@ internal class SpaceHubUpkeep {
     val lock = Mutex()
     @Volatile var background: Job? = null
     @Volatile var calls = RunningCalls()
+    /** Spaces to copy to their other hubs right away, drained by [keepSpaceHubsInStep]. */
+    val copySoon: MutableSet<String> = ConcurrentHashMap.newKeySet()
 
     /** For what the user asked for. The upkeep goes on later. */
     suspend fun <T> forUser(work: suspend () -> T): T {
@@ -166,15 +168,17 @@ internal fun AndroidHaydnBetaController.keepSpaceHubsInStep() {
         (app.spaces.any { it.leavingHubs.isNotEmpty() } || app.deletedSpaces.any { it.waitingFor.isNotEmpty() } || bundle.spaceAccounts.values.any { it.isOver })
     if ((app.spaces.none { it.hubs.size > 1 } && !cleanUp) || now < spaceHubUpkeep.nextAtMs.get()) return
     val wait = spaceNews.wait
-    if (wait.quietMs(now) > 0L) return
+    val urgent = spaceHubUpkeep.copySoon.isNotEmpty()
+    if (!urgent && wait.quietMs(now) > 0L) return
     if (!spaceHubUpkeep.running.compareAndSet(false, true)) return
     spaceHubUpkeep.nextAtMs.set(now + SpaceCopy.CHECK_EVERY_MS)
     val calls = RunningCalls()
     spaceHubUpkeep.calls = calls
     val job = controllerScope.launch(start = CoroutineStart.LAZY) {
+        var cancelled = false
         try {
             quietly {
-                delay(wait.asideMs())
+                if (!urgent) delay(wait.asideMs())
                 spaceHubUpkeep.lock.withLock {
                     // First, because a hub that was taken off must not get the Space back from an old list.
                     if (cleanUp) {
@@ -187,15 +191,31 @@ internal fun AndroidHaydnBetaController.keepSpaceHubsInStep() {
                     }
                     val listings = spaceListings(calls)
                     for (space in state.value.spaces.filter { it.hubs.size > 1 && it.interruptedHubs.isEmpty() }) {
-                        if (wait.isOpen || !space.isLeftAlone(SystemClock.elapsedRealtime(), wait)) {
+                        val forced = spaceHubUpkeep.copySoon.remove(space.id)
+                        if (forced || wait.isOpen || !space.isLeftAlone(SystemClock.elapsedRealtime(), wait)) {
                             runCatching { keepInStep(space.id, listings, calls) }.onFailure { err -> if (err is CancellationException) throw err }
+                        }
+                    }
+                    while (true) {
+                        val again = spaceHubUpkeep.copySoon.toList()
+                        if (again.isEmpty()) break
+                        spaceHubUpkeep.copySoon.removeAll(again.toSet())
+                        for (id in again) {
+                            val s = state.value.spaces.firstOrNull { it.id == id } ?: continue
+                            if (s.hubs.size > 1 && s.interruptedHubs.isEmpty()) {
+                                runCatching { keepInStep(id, listings, calls) }.onFailure { err -> if (err is CancellationException) throw err }
+                            }
                         }
                     }
                 }
             }
+        } catch (e: CancellationException) {
+            cancelled = true
+            throw e
         } finally {
             if (spaceHubUpkeep.background === coroutineContext[Job]) spaceHubUpkeep.background = null
             spaceHubUpkeep.running.set(false)
+            if (!cancelled && spaceHubUpkeep.copySoon.isNotEmpty()) keepSpaceHubsInStep()
         }
     }
     spaceHubUpkeep.background = job
@@ -205,24 +225,14 @@ internal fun AndroidHaydnBetaController.keepSpaceHubsInStep() {
 /** Whether the user would have to open the Spaces first, see [SpaceNewsWait]. */
 internal fun BetaSpace.isLeftAlone(nowMs: Long, wait: SpaceNewsWait): Boolean = alertsNow == SpaceAlerts.NONE && isQuietFromSetup || hubs.any { wait.leftMs(it, nowMs) > 0L }
 
-/** Copies a Space to its other hubs right away after a kick or ban, instead of waiting for the next background round. */
+/** Copies a Space to its other hubs right away after a kick, ban, or invite rotation, via [keepSpaceHubsInStep] so [SpaceHubUpkeep.forUser] can cancel it. */
 internal fun AndroidHaydnBetaController.copyToOtherHubsNow(spaceId: String) {
     val space = state.value.spaces.firstOrNull { it.id == spaceId } ?: return
     if (space.hubs.size <= 1 || !space.isAdmin() || space.interruptedHubs.isNotEmpty()) return
-    controllerScope.launch {
-        quietly {
-            spaceHubUpkeep.lock.withLock {
-                val nowSpace = serializedTx { bundle.appState.spaces.firstOrNull { it.id == spaceId } } ?: return@withLock
-                if (nowSpace.hubs.size <= 1 || !nowSpace.isAdmin() || nowSpace.interruptedHubs.isNotEmpty()) return@withLock
-                val first = nowSpace.hubs.first()
-                if (nowSpace.activeHubUrl.isNotBlank() && nowSpace.activeHubUrl != first) return@withLock
-                val now = System.currentTimeMillis()
-                val version = nowSpace.copyVersion
-                val complete = copyBetweenHubs(nowSpace, first) == nowSpace.hubs.size - 1
-                spaceHubUpkeep.copies[spaceId] = SpaceCopy(version, now, complete)
-            }
-        }
-    }
+    spaceHubUpkeep.copySoon.add(spaceId)
+    spaceHubUpkeep.copies.remove(spaceId)
+    spaceHubUpkeep.nextAtMs.set(0L)
+    keepSpaceHubsInStep()
 }
 
 private suspend fun AndroidHaydnBetaController.keepInStep(spaceId: String, listings: SpaceListings, calls: RunningCalls) {
