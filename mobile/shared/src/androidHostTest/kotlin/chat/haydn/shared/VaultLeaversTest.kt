@@ -111,4 +111,21 @@ class VaultLeaversTest {
         looks.lookAgain("space")
         assertTrue(looks.isDue(space(1), 1), "this phone banned somebody")
     }
+
+    @Test
+    fun an_entry_a_year_ahead_does_not_hide_a_later_ban_and_an_old_mark_heals() {
+        did("ban", "future", now + 365 * day)
+        did("ban", "sam", 2 * day)
+        val after = bundle().look(now)
+        assertEquals(listOf<String?>("Sam was banned from this Space. If they are in this vault, remove them here."), after.lines())
+        assertEquals(2 * day, after.smallGroups.getValue("g").leavers.readUntilMs[hub])
+
+        // An old mark already stored a year ahead heals and picks up the ban.
+        val poisoned = bundle().let { b ->
+            val meta = b.smallGroups.getValue("g")
+            b.copy(smallGroups = mapOf("g" to meta.copy(leavers = VaultLeavers(readUntilMs = mapOf(hub to now + 365 * day)))))
+        }
+        val healed = poisoned.look(now)
+        assertEquals(listOf<String?>("Sam was banned from this Space. If they are in this vault, remove them here."), healed.lines())
+    }
 }

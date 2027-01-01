@@ -126,13 +126,16 @@ class AccountLockTest {
         assertEquals(changed.copy(accountLockHex = "nonsense"), changed.copy(accountLockHex = "nonsense").tyingAccounts())
     }
 
-    @Test fun theKeyForLateListsGoes() {
-        val key = KeyForLateLists()
+    @Test fun theKeyForLateListsGoes() = kotlinx.coroutines.test.runTest {
+        val key = KeyForLateLists(backgroundScope)
         assertNull(key.get(1))
         key.keep(words, nowMs = 10)
         assertContentEquals(words, key.get(11))
         assertNull(key.get(10 + 3_600_001))
         assertNull(key.get(11))
+        key.keep(words, nowMs = 10)
+        kotlinx.coroutines.test.advanceTimeBy(KeyForLateLists.KEPT_MS + 1)
+        assertNull(key.get(11), "gone after an hour even without asking")
         key.keep(words, nowMs = 10)
         key.forget()
         assertNull(key.get(11))

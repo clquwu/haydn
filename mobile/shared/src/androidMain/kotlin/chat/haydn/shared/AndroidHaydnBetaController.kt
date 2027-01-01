@@ -842,7 +842,7 @@ class AndroidHaydnBetaController(
 
     internal val lateSaves = LateSaves()
     internal val holdUps = HoldUps()
-    internal val keyForLateLists = KeyForLateLists()
+    internal val keyForLateLists = KeyForLateLists(controllerScope)
 
     /** How often the state couldn't be saved, see [skipUnlessUnsaved]. */
     private var failedSaves = 0

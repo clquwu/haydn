@@ -23,6 +23,7 @@ data class VaultLeavers(
 
 private const val ONE_LINE_FOR_MS = 24L * 3_600_000
 private const val MOST_NAMES = 200
+private const val CLOCK_OFF_MS = 10L * 60_000
 
 /**
  * Reads what the [log] of [hub] says since the last time. Those who are gone share one line a day, so that a hub that
@@ -31,7 +32,9 @@ private const val MOST_NAMES = 200
 internal fun PersistedBetaBundle.withLeaversNoted(group: String, hub: String, log: SpaceDesk, nowMs: Long): PersistedBetaBundle {
     val meta = smallGroups[group] ?: return this
     val before = meta.leavers
-    val news = log.log.filter { it.atMs > (before.readUntilMs[hub] ?: meta.createdAtMs) }.sortedByDescending { it.atMs }
+    val latest = nowMs + CLOCK_OFF_MS
+    val since = before.readUntilMs[hub]?.takeIf { it <= latest } ?: meta.createdAtMs
+    val news = log.log.filter { it.atMs in since + 1..latest }.sortedByDescending { it.atMs }
     if (news.isEmpty()) return this
     val read = before.copy(readUntilMs = before.readUntilMs + (hub to news.first().atMs))
     // What was done last to each of them counts.

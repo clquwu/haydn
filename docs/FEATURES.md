@@ -43,7 +43,7 @@
 - Roles and permissions, channels for some roles only, slow mode
 - Mentions, alerts per Space (after a start or a change of network they can come up to 15 minutes later), pinned messages, search, reactions, photos, videos and files up to 20 MB, GIFs and voice notes
 - Invites that end, kick, ban (also with their files, and with a new invite link), timeout, reports, a log for moderators
-- A ban doesn't reach into private vaults. Whoever made one gets a line in it with the name, and removes the person there. Whoever leaves the Space leaves its vaults too
+- A ban doesn't reach into private vaults. If whoever made one is a moderator there, they get a line in it with the name, and remove the person there. Whoever leaves the Space leaves its vaults too
 - Each channel says how long its files stay, from a day to forever. New members can be asked to wait before they send files
 - Whoever runs a server of a Space can read it, except private vaults, and change it, see [PRIVACY](PRIVACY.md#spaces). With several servers, one alone can't end a Space
 - Icon, moving a Space to other servers, handing it to somebody else, backup servers

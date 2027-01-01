@@ -162,8 +162,7 @@ internal suspend fun AndroidHaydnBetaController.restoreDirectoryAndArchiveFromRe
 }
 
 /**
- * Honor AGENTS.md §2.5 (no silent group recreation on lost device): restored conversations appear as read-only history
- * with contact identity preserved, ready for the user to start a fresh private chat whenever they choose.
+ * Restores contacts and chats from the directory. Chats and the user's own groups go on by themselves from here, see `ChatAgain.kt`.
  */
 private fun AndroidHaydnBetaController.restoreDirectory(stored: StoredDirectory, late: Boolean) {
     val directory = stored.payload ?: return

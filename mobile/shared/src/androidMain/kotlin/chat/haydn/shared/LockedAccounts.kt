@@ -1,5 +1,10 @@
 package chat.haydn.shared
 
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+
 /*
  * The accounts of chats, groups and Spaces outlive this phone: with its secret, a restored phone takes such an account over.
  * So nobody may find these secrets on a phone. They are locked with [AccountLock] as soon as they are made, and only opened
@@ -82,14 +87,22 @@ internal fun AndroidHaydnBetaController.checkAccountLockLocked(words: List<Strin
  * The private half of [AccountLock] while a restore still waits for a server that didn't answer. Only in memory, and for an
  * hour at most: whatever the contact list of that server has can't be opened later without the 24 words.
  */
-internal class KeyForLateLists {
+internal class KeyForLateLists(
+    private val scope: CoroutineScope,
+    private val wait: suspend (Long) -> Unit = { delay(it) },
+) {
     private var key: ByteArray? = null
     private var untilMs = 0L
+    private var clearJob: Job? = null
 
     @Synchronized fun keep(privateHalf: ByteArray, nowMs: Long) {
         forget()
         key = privateHalf.copyOf()
         untilMs = nowMs + KEPT_MS
+        clearJob = scope.launch {
+            wait(KEPT_MS)
+            forget()
+        }
     }
 
     /** The caller erases it. */
@@ -99,9 +112,11 @@ internal class KeyForLateLists {
     }
 
     @Synchronized fun forget() {
+        clearJob?.cancel()
+        clearJob = null
         key?.fill(0)
         key = null
     }
 
-    private companion object { const val KEPT_MS = 3_600_000L }
+    internal companion object { const val KEPT_MS = 3_600_000L }
 }
