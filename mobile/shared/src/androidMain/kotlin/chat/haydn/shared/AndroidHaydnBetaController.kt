@@ -422,7 +422,7 @@ class AndroidHaydnBetaController(
     @Volatile internal var foundRequests: FoundRequests? = null
     internal val aheadMemory = AheadMemory()
     internal val missingRecords = MissingRecords(android.os.SystemClock::elapsedRealtime)
-    private fun isPhoneLocked() = appContext.getSystemService(android.app.KeyguardManager::class.java)?.isDeviceLocked == true
+    internal fun isPhoneLocked() = appContext.getSystemService(android.app.KeyguardManager::class.java)?.isDeviceLocked == true
     @Volatile internal var preparedAtMs = 0L
 
     private suspend fun askOnLine(server: String, question: ChangeQuestion): ChangeReply =
@@ -3463,6 +3463,7 @@ class AndroidHaydnBetaController(
         spreadInBackground()
         keepSpaceHubsInStep()
         takeSpaceTurn()
+        takeChatTurns()
         sendAllWaitingPosts()
     }
 

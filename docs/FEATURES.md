@@ -7,7 +7,7 @@
 **Account**
 - Only a display name. A username is optional, and people can also be found on other servers as `@name@server`
 - 24 recovery words, or a backup file with a password
-- After a restore, chats and groups go on by themselves within hours, with the messages from before. Private channels of Spaces can only be read then
+- After a restore, chats and groups go on by themselves within hours, or days if you only use your phone for seconds at a time, with the messages from before. Private channels of Spaces can only be read then
 - Profile picture, encrypted to contacts
 - Screen lock with fingerprint, PIN, pattern or password. Offered once at the end of setup
 - Ask all servers to delete the account, from inside the app

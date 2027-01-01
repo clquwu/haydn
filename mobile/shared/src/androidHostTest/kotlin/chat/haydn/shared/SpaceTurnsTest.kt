@@ -5,6 +5,9 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.test.currentTime
+import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 
@@ -86,5 +89,78 @@ class SpaceTurnsTest {
         assertEquals(mapOf(newPicture("a") to hour, newPicture("b") to 2 * hour), again.spaceTurns(), "another picture doesn't put it off")
         assertEquals(newPicture("a"), again.dueTurn(hour, never))
         assertNull(again.withoutTurn(newPicture("a")).dueTurn(hour, never))
+    }
+
+    @Test
+    fun onlyChatsHaveTheShortPause() {
+        val pauses = List(500) { chatPauseMs(Random(it)) }
+        assertTrue(pauses.all { it in 5_000L..<30_000L } && pauses.toSet().size > 400)
+        val phone = PersistedBetaBundle(
+            pendingSpaceRestores = listOf(RecoverySpaceEntry("a", "https://a.example")),
+            restoredChats = mapOf("c" to RestoredChat(sinceMs = 1, opened = "secret")),
+        )
+        assertEquals(setOf<String?>(goOn("c")), List(50) { phone.dueChatTurn(hour, never, Random(it)) }.toSet())
+        assertEquals(setOf<String?>(openAgain("a")), List(50) { phone.dueSpaceTurn(hour, never, Random(it)) }.toSet())
+    }
+
+    @Test
+    fun takeAllDueSpacesOutChatsStopsWhenLockedAndTriesEachOnce() = runTest {
+        val random = Random(7)
+        val remaining = (1..30).map { "c$it" }.toMutableList()
+        val done = mutableListOf<Pair<Long, String>>()
+        takeAllDue(
+            isDue = { tried -> remaining.any { it !in tried } },
+            pause = { delay(chatPauseMs(random)) },
+            one = { tried ->
+                val next = remaining.firstOrNull { it !in tried } ?: return@takeAllDue null
+                remaining -= next
+                done += currentTime to next
+                next
+            },
+        )
+        assertEquals(30, done.size)
+        assertTrue(currentTime <= 15 * 60_000L, "took ${currentTime}ms")
+        assertTrue(done.first().first in 5_000L..<30_000L)
+        done.zipWithNext { a, b -> assertTrue(b.first - a.first in 5_000L..<30_000L) }
+
+        // Stops when locked after the fifth; next run does the rest.
+        val left = (1..10).map { "c$it" }.toMutableList()
+        var locked = false
+        val firstRun = mutableListOf<String>()
+        takeAllDue(
+            isDue = { tried -> !locked && left.any { it !in tried } },
+            pause = { delay(chatPauseMs(random)) },
+            one = { tried ->
+                val next = left.firstOrNull { it !in tried } ?: return@takeAllDue null
+                left -= next
+                firstRun += next
+                if (firstRun.size == 5) locked = true
+                next
+            },
+        )
+        assertEquals(5, firstRun.size)
+        locked = false
+        val secondRun = mutableListOf<String>()
+        takeAllDue(
+            isDue = { tried -> left.any { it !in tried } },
+            pause = { delay(chatPauseMs(random)) },
+            one = { tried ->
+                val next = left.firstOrNull { it !in tried } ?: return@takeAllDue null
+                left -= next
+                secondRun += next
+                next
+            },
+        )
+        assertEquals(5, secondRun.size)
+        assertTrue(left.isEmpty())
+
+        // A chat that stays due is tried once so the loop ends.
+        var attempts = 0
+        takeAllDue(
+            isDue = { tried -> "stuck" !in tried },
+            pause = { delay(5_000L) },
+            one = { attempts++; "stuck" },
+        )
+        assertEquals(1, attempts)
     }
 }

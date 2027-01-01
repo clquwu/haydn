@@ -25,10 +25,11 @@ class ShortUsesTest {
     private val day = 24 * hour
 
     /** Somebody who only ever opens the phone for 15 seconds, and what their server hears of the account. */
-    private inner class Person(private val scope: TestScope, seed: Int, private val isEnded: Boolean = false, private val refuses: Boolean = false) : ShortUses.Ways {
+    private inner class Person(private val scope: TestScope, seed: Int, private val isEnded: Boolean = false, private val refuses: Boolean = false, private var dueChats: Int = 0) : ShortUses.Ways {
         val random = Random(seed)
         val uses = mutableListOf<Long>()
         val heard = mutableListOf<Pair<Long, String>>()
+        val chatsAt = mutableListOf<Long>()
         private var locked = true
         private var process = newProcess()
         private var shortUses = newUses()
@@ -101,6 +102,14 @@ class ShortUsesTest {
                 OwnWork.REQUESTS -> show(arrivedAt.size)
                 OwnWork.SAVE -> { arrive(list); noteSaved(list) }
                 OwnWork.USERNAME -> Unit
+            }
+        }
+
+        override suspend fun oneChat() {
+            check(!locked)
+            if (dueChats > 0) {
+                dueChats--
+                chatsAt += now()
             }
         }
 
@@ -312,6 +321,24 @@ class ShortUsesTest {
             u.signsSaveAgain(hasDeleted = true)
             advanceTimeBy(3 * hour)
             assertTrue(out.isEmpty(), mode)
+        }
+    }
+
+    @Test
+    fun aRestoredChatGoesOnInEachFreeUse() {
+        for (isEnded in listOf(false, true)) for (seed in 1..40) runTest {
+            val person = Person(this, seed, isEnded, dueChats = 30)
+            person.week(newContacts = false)
+            val what = "$seed, ended after each use: $isEnded"
+            assertEquals(30, person.chatsAt.size, what)
+            assertTrue(person.chatsAt.max() - person.uses.first() < 3 * day, "$what: took ${(person.chatsAt.max() - person.uses.first()) / hour}h")
+            val inUse = person.heard.filter { !it.second.startsWith("asked") && it.second != "sent" }
+            for (at in person.uses) {
+                val c = person.chatsAt.count { it in at until at + 15 * second }
+                val w = inUse.count { it.first in at until at + 15 * second }
+                assertTrue(c <= 1, "$what: $c chats in one use")
+                assertTrue(c == 0 || w == 0, "$what: chat and real account work in same use")
+            }
         }
     }
 }

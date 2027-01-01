@@ -24,6 +24,7 @@ import kotlinx.coroutines.sync.withLock
  *   anew with what is new by then, and only the last one goes out. See [Ahead].
  * - Everything else is done during a use, once it is overdue for hours, and only the one thing that is overdue the longest. So is
  *   what didn't get through in the first way, for example because Android ends the app each time.
+ * - If the real account does nothing in a use, one restored chat whose time has come goes on.
  */
 
 /** What the account does by itself, and how long after it is due it no longer waits for a longer use. */
@@ -62,6 +63,8 @@ internal class ShortUses(
         /** In how long the next save is due. */
         suspend fun nextSaveInMs(): Long = Long.MAX_VALUE
         suspend fun work(on: OwnWork)
+        /** One restored chat whose time has come goes on. */
+        suspend fun oneChat() {}
     }
 
     /** Something that is signed already. It needs no key any more, so a locked phone can do it. [ask] fails if something didn't get through. */
@@ -104,7 +107,9 @@ internal class ShortUses(
         signing.withLock {
             for (work in AHEAD) if (work != now && mayReplace(work)) signs(work)
         }
-        if (now != null && !isLocked()) ways.work(now)
+        if (isLocked()) return
+        // Never both in one use, or the time would show whose chat it is.
+        if (now != null) ways.work(now) else ways.oneChat()
     }
 
     private suspend fun signs(work: OwnWork) {
@@ -232,6 +237,8 @@ internal class ControllerShortUses(private val app: AndroidHaydnBetaController) 
     }
 
     override suspend fun nextSaveInMs(): Long = app.bundle.nextSaveAtMs - PlatformCrypto.nowEpochMillis()
+
+    override suspend fun oneChat() { app.oneChatGoesOn() }
 
     private fun wantedUploads() = app.bundle.appState.run { Triple(meAccountIdHex, messageBackupEnabled, relayUrls) }
 

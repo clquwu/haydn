@@ -12,10 +12,11 @@ import kotlinx.coroutines.sync.withPermit
 
 /*
  * What this phone does by itself in a Space after something the real account did: joining the Space chosen while setting up
- * the account, opening those from a backup again, and showing a new profile picture there. Also going on with restored chats and groups. The real account only talks to
+ * the account, opening those from a backup again, and showing a new profile picture there. The real account only talks to
  * its servers through another one, but a Space's server sees the IP address. If both happened in the same moment, whoever
- * runs all of these servers could tell from the time alone whose IP address it is. So each has a random time of its own,
- * some hours later, unless the user is waiting for it and asks for it.
+ * runs all of these servers could tell from the time alone whose IP address it is. So each Space turn has a random time of
+ * its own, some hours later, unless the user is waiting for it and asks for it. Restored chats and own groups have their own
+ * loop with a shorter pause, see [chatPauseMs].
  */
 internal const val JOIN_CHOSEN = "join"
 
@@ -58,8 +59,8 @@ internal fun PersistedBetaBundle.askAgainSeldom(name: String, nowMs: Long, rando
 )
 
 /**
- * Syncs notice that a time has come, and in them the real account talks to its servers. So there is another short wait, and
- * only one turn at a time. A phone that never leaves the app that long only waits for [quietMs] after a day, see
+ * Syncs notice that a time has come, and in them the real account talks to its servers. So for Spaces there is another short
+ * wait, and only one turn at a time. A phone that never leaves the app that long only waits for [quietMs] after a day, see
  * [SpaceNewsWait.quietMs].
  */
 internal fun turnPauseMs(atMs: Long, nowMs: Long, quietMs: Long, random: Random = Random.Default): Long =
@@ -70,7 +71,7 @@ private const val DAY_MS = 24 * 60 * MINUTE_MS
 
 /** Called with every sync, and doesn't hold it up. */
 internal fun AndroidHaydnBetaController.takeSpaceTurn() {
-    fun due() = bundle.dueTurn(System.currentTimeMillis(), { !spaceHubUpkeep.restorePauses.isOver(it, System.currentTimeMillis()) })
+    fun due() = System.currentTimeMillis().let { now -> bundle.dueSpaceTurn(now, { !spaceHubUpkeep.restorePauses.isOver(it, now) }) }
     val first = due() ?: return
     if (!state.value.isOnboarded || !spaceHubUpkeep.takingTurn.compareAndSet(false, true)) return
     controllerScope.launch {
@@ -85,10 +86,7 @@ internal fun AndroidHaydnBetaController.takeSpaceTurn() {
                     state.value.accountDeletion != null -> Unit
                     name == JOIN_CHOSEN -> joinChosenSpace(byHand = false)
                     entry != null -> spaceHubUpkeep.restoring.withLock { openAgainNow(entry) }
-                    name.startsWith(KEYS) || chatOfTurn(name) != null -> {
-                        val made = quietly { chatOfTurn(name)?.let { goOnNow(it) } ?: spaceKeys(name.removePrefix(KEYS)) } != null
-                        if (made) spaceHubUpkeep.restorePauses.end(name) else spaceHubUpkeep.restorePauses.failed(name, System.currentTimeMillis(), offline = !state.value.relayConnected)
-                    }
+                    name.startsWith(KEYS) -> tryTurn(name) { spaceKeys(name.removePrefix(KEYS)) }
                     else -> showNewPicture(name)
                 }
             }
@@ -96,6 +94,56 @@ internal fun AndroidHaydnBetaController.takeSpaceTurn() {
             spaceHubUpkeep.takingTurn.set(false)
         }
     }
+}
+
+internal fun PersistedBetaBundle.dueSpaceTurn(nowMs: Long, isPaused: (String) -> Boolean, random: Random = Random.Default): String? =
+    dueTurn(nowMs, { chatOfTurn(it) != null || isPaused(it) }, random)
+
+internal fun PersistedBetaBundle.dueChatTurn(nowMs: Long, isPaused: (String) -> Boolean, random: Random = Random.Default): String? =
+    dueTurn(nowMs, { chatOfTurn(it) == null || isPaused(it) }, random)
+
+/** Servers can link chats already, because the phone asks about all of them at each unlock. So this is shorter than for Spaces. */
+internal fun chatPauseMs(random: Random = Random.Default): Long = random.nextLong(5_000L, 30_000L)
+
+/** Each one is tried once. [one] gives its name, or null if nothing may go on now. */
+internal suspend fun takeAllDue(isDue: (tried: Set<String>) -> Boolean, pause: suspend () -> Unit, one: suspend (tried: Set<String>) -> String?) {
+    val tried = HashSet<String>()
+    while (isDue(tried)) {
+        pause()
+        tried += one(tried) ?: return
+    }
+}
+
+/** Called with every sync, and doesn't hold it up. */
+internal fun AndroidHaydnBetaController.takeChatTurns() {
+    if (dueChat() == null || !spaceHubUpkeep.takingChats.compareAndSet(false, true)) return
+    controllerScope.launch {
+        try {
+            quietly { takeAllDue({ dueChat(it) != null }, { if (laterMs() > 0) delay(chatPauseMs()) }, ::oneChatGoesOn) }
+        } finally {
+            spaceHubUpkeep.takingChats.set(false)
+        }
+    }
+}
+
+/** Null if none is due, the phone is locked, or the account is being deleted. */
+private fun AndroidHaydnBetaController.dueChat(tried: Set<String> = emptySet()): String? {
+    if (!state.value.isOnboarded || state.value.accountDeletion != null || isPhoneLocked()) return null
+    val now = System.currentTimeMillis()
+    return bundle.dueChatTurn(now, { it in tried || !spaceHubUpkeep.restorePauses.isOver(it, now) })
+}
+
+internal suspend fun AndroidHaydnBetaController.oneChatGoesOn(tried: Set<String> = emptySet()): String? = spaceHubUpkeep.chatTurn.withLock {
+    val name = dueChat(tried) ?: return@withLock null
+    tryTurn(name) { goOnNow(chatOfTurn(name)!!) }
+    name
+}
+
+/** If the phone was locked meanwhile, that says nothing about the server. */
+private suspend fun AndroidHaydnBetaController.tryTurn(name: String, work: suspend () -> Unit) {
+    val pauses = spaceHubUpkeep.restorePauses
+    if (quietly { work() } != null) pauses.end(name)
+    else pauses.failed(name, System.currentTimeMillis(), offline = !state.value.relayConnected || isPhoneLocked())
 }
 
 /** The Space that somebody chose while setting up the account. Its server may not answer yet. */

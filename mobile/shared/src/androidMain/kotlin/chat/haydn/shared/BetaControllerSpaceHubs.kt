@@ -78,6 +78,10 @@ internal class SpaceHubUpkeep {
     val restorePauses = RestorePauses()
     /** See `SpaceTurns.kt`. */
     val takingTurn = AtomicBoolean()
+    /** Restored chats don't wait for Spaces. */
+    val takingChats = AtomicBoolean()
+    /** Only one chat at a time, also if a short use begins meanwhile. */
+    val chatTurn = Mutex()
     /** Spaces whose hub just left a request without an answer, while their open channel may still wait for it. */
     val unanswered = MutableSharedFlow<String>(extraBufferCapacity = 16, onBufferOverflow = BufferOverflow.DROP_OLDEST)
 
