@@ -336,6 +336,34 @@ class QuestionLineTest {
         job.cancel()
     }
 
+    @Test fun unreadableAnswersCountAsNoAnswer() {
+        localServer().onRequest { socket, _, _ -> socket.reply("200 OK", "{}".toByteArray()) }.use { server ->
+            val client = HttpRelayClient(listOf(server.url))
+            assertFailsWith<IOException> { runBlocking { client.askWhatChanged(listOf("a"), server.url) } }
+        }
+        localServer().onRequest { socket, _, _ -> socket.reply("200 OK", "{}".toByteArray()) }.use { server ->
+            val client = HttpRelayClient(listOf(server.url))
+            assertFailsWith<IOException> { runBlocking { client.checkWake(listOf("a"), server.url) } }
+        }
+    }
+
+    @Test fun askingAboutNothingTriesAgainAfterBadJson() = runTest {
+        var calls = 0
+        val job = async {
+            askAboutNothing({ "random" }) {
+                calls++
+                if (calls == 1) throw kotlinx.serialization.SerializationException("bad json")
+                awaitCancellation()
+            }
+        }
+        runCurrent()
+        assertEquals(1, calls)
+        testScheduler.advanceTimeBy(40_001)
+        runCurrent()
+        assertEquals(2, calls)
+        job.cancel()
+    }
+
     @Test fun aTooLargePingOnlyEndsTheConnection() = Between().use { between ->
         val uncaught = java.util.concurrent.ConcurrentLinkedQueue<Throwable>()
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default + CoroutineExceptionHandler { _, t -> uncaught += t })

@@ -224,10 +224,13 @@ class HttpRelayClient(
     internal suspend fun awaitWake(channels: List<String>, relayUrl: String, since: Long?, seconds: Int): WakeReport =
         hold(if (since == null) 0 else seconds) { checkWake(WakeQuestion(channels, since, seconds), relayUrl, it) }
 
+    private inline fun <reified T> read(text: String): T =
+        try { json.decodeFromString<T>(text) } catch (e: IllegalArgumentException) { throw IOException("The server’s answer can’t be read", e) }
+
     private fun checkWake(question: WakeQuestion, relayUrl: String, held: HeldQuestion?): WakeReport {
         val url = "${relayUrl.trimEnd('/')}/v1/wake/check"
         val reply = postBytes(url, json.encodeToString(question).toByteArray(), "application/json", held = held)
-        return json.decodeFromString<WakeReport>(reply.toString(Charsets.UTF_8))
+        return read<WakeReport>(reply.toString(Charsets.UTF_8))
     }
 
     /** Whether questions to [relayUrl] can share a connection, one for each chat. Without a server in between that hides nothing. */
@@ -240,10 +243,10 @@ class HttpRelayClient(
 
     /** [question] on the shared connection. The answer comes once there is news, however long that takes. Null [WakeQuestion.since] means now. */
     internal suspend fun askOnLine(question: WakeQuestion, relayUrl: String): WakeReport =
-        json.decodeFromString(askOnLine(relayUrl, "/v1/wake/check", json.encodeToString(question)))
+        read(askOnLine(relayUrl, "/v1/wake/check", json.encodeToString(question)))
 
     internal suspend fun askOnLine(question: ChangeQuestion, relayUrl: String, isDecoy: Boolean = false): ChangeReply =
-        json.decodeFromString(askOnLine(relayUrl, "/v1/changes", json.encodeToString(question), isDecoy))
+        read(askOnLine(relayUrl, "/v1/changes", json.encodeToString(question), isDecoy))
 
     private suspend fun askOnLine(relayUrl: String, path: String, question: String, isDecoy: Boolean = false): String = withContext(Dispatchers.IO) {
         val target = OhttpRoutingPolicy.normalizeOrigin(relayUrl)
@@ -310,7 +313,7 @@ class HttpRelayClient(
     private fun askWhatChanged(question: ChangeQuestion, relayUrl: String, held: HeldQuestion?): ChangeReply {
         val url = "${relayUrl.trimEnd('/')}/v1/changes"
         val reply = postBytes(url, json.encodeToString(question).toByteArray(), "application/json", held = held)
-        return json.decodeFromString<ChangeReply>(reply.toString(Charsets.UTF_8))
+        return read<ChangeReply>(reply.toString(Charsets.UTF_8))
     }
 
     /** The name for one's own account in [askWhatChanged]. */
@@ -318,7 +321,7 @@ class HttpRelayClient(
         val base = relayUrl.trimEnd('/')
         val (code, body) = getRaw("$base/v1/changes/name", 1024, extraHeaders = proofHeaderFor(base, proofForOp))
         if (code != 200) throw IOException("HTTP $code")
-        json.decodeFromString<ChangeName>(body.toString(Charsets.UTF_8))
+        read<ChangeName>(body.toString(Charsets.UTF_8))
     }
 
     /** Leaves one sealed message for a linked browser. [to] is `browser` or `phone`. */

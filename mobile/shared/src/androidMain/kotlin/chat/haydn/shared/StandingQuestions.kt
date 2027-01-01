@@ -139,7 +139,9 @@ internal suspend fun askAboutNothing(random: () -> String, ask: suspend (ChangeQ
             val reply = ask(ChangeQuestion(name, known?.since, known?.marks.orEmpty(), HoldTimes.MOST_SECONDS))
             known = reply
             if (!reply.waits) delay(Random.nextLong(20_000L, 40_000L))
-        } catch (_: IOException) {
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
             delay(Random.nextLong(20_000L, 40_000L))
         }
     }
