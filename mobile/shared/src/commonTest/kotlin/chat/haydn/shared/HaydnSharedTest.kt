@@ -44,6 +44,16 @@ class HaydnSharedTest {
         val paused = IllegalArgumentException(HaydnErrorCopy.SENDING_PAUSED)
         assertTrue(HaydnErrorCopy.send(paused, "Couldn’t send.").contains("Ask if it’s theirs"))
         assertTrue(HaydnErrorCopy.download(IllegalStateException(HaydnErrorCopy.FILE_EXPIRED)).contains("7 days"))
+        for (text in listOf("ENOSPC", "No space left on device", "database or disk is full")) {
+            val direct = IllegalStateException(text)
+            val nested = IllegalStateException("outer", RuntimeException("middle", direct))
+            assertTrue(direct.saysPhoneFull(), text)
+            assertTrue(nested.saysPhoneFull(), text)
+            assertEquals(HaydnErrorCopy.PHONE_FULL, HaydnErrorCopy.account(nested, restoring = true))
+            assertEquals(HaydnErrorCopy.PHONE_FULL, HaydnErrorCopy.send(nested, "Couldn’t send."))
+        }
+        assertFalse(unexpected.saysPhoneFull())
+        assertEquals("Couldn’t send.", HaydnErrorCopy.send(unexpected, "Couldn’t send."))
     }
 
     /** Android cuts off a short note (Toast) after two lines. On most phones 86 letters are the most that fit. */

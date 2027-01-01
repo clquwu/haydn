@@ -63,6 +63,7 @@ object HaydnErrorCopy {
     const val GROUP_OWNER_LOST = "The person who made this group has a new phone. The group goes on once your chat with them is set up again."
 
     fun account(error: Throwable, restoring: Boolean, reason: String? = null): String {
+        if (error.saysPhoneFull()) return PHONE_FULL
         val message = error.message
         return when (message) {
             CHECK_CONNECTION, SETUP_PENDING -> reason ?: message
@@ -131,11 +132,12 @@ object HaydnErrorCopy {
     internal const val FULL_QUEUE = "Too many messages are waiting. Go online and let them send first."
 
     fun send(error: Throwable, fallback: String): String {
+        if (error.saysPhoneFull()) return PHONE_FULL
         val message = error.message.orEmpty()
         return when {
             message == EMPTY_RECORDING || message == LONG_RECORDING || message == EMPTY_FILE ||
                 message == LARGE_FILE || message == TOO_LARGE_FILE || message == LARGE_FILE_IN_GROUP || message == FILE_GONE || message == UNREADABLE_VIDEO || message == UNREADABLE_PHOTO || message == TRIMMED_VIDEO || message == ARCHIVED || message == CHAT_WAITS || message == CONTACT_DELETED ||
-                message == SENDING_PAUSED || message == UNLOCK_ONCE || message == PHONE_FULL || message == SAVE_UNKNOWN || NoRoom.entries.any { it.message == message } -> message
+                message == SENDING_PAUSED || message == UNLOCK_ONCE || message == SAVE_UNKNOWN || NoRoom.entries.any { it.message == message } -> message
             message.startsWith(FULL_QUEUE) -> FULL_QUEUE
             message.startsWith("text body must be") -> "This message is too long. Send it in shorter parts."
             message == "voice note duration out of bounds" -> "Record a voice note up to 30 minutes long."
@@ -146,7 +148,7 @@ object HaydnErrorCopy {
         }
     }
 
-    internal const val PHONE_FULL = "There isn’t enough free space on this phone."
+    internal const val PHONE_FULL = "There isn’t enough free space on this phone. Free some space and try again."
     internal const val PHOTO_GONE = "This photo is no longer here."
     internal const val FILE_EXPIRED = "This file is no longer available. Servers only keep files for a while, usually 7 days."
     internal const val FILE_UNAVAILABLE = "Can’t reach the file server. Try again later."
@@ -168,3 +170,11 @@ object HaydnErrorCopy {
         else -> "Couldn’t verify or open this file. Ask the sender to send it again."
     }
 }
+
+/** Android, Java and SQLite each say it in their own way. */
+internal fun Throwable.saysPhoneFull(): Boolean = generateSequence(this) { it.cause }.take(16).any { error ->
+    val says = error.message.orEmpty()
+    says == HaydnErrorCopy.PHONE_FULL || FULL.any { says.contains(it, ignoreCase = true) }
+}
+
+private val FULL = listOf("ENOSPC", "No space left on device", "database or disk is full")
