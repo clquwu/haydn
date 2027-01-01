@@ -35,6 +35,8 @@ internal class Drafts : ViewModel() {
 
     private val texts = HashMap<Place, TextFieldState>()
     private val sending = mutableStateListOf<TextFieldState>()
+    /** Why the last send in a chat didn't go through, kept here so turning the phone doesn't hide it. */
+    var problem by mutableStateOf<Pair<TextFieldState, String>?>(null)
 
     private val photos = HashMap<Place, ChosenPhotos>()
 
@@ -82,12 +84,14 @@ internal class Drafts : ViewModel() {
         val chats = state.conversations.map { placeOf(account, it.id) }
         val channels = state.spaces.flatMap { space -> space.manifest.channels.map { Place(account, space.id, it.channelId) } }
         texts.keys.retainAll((chats + channels).toSet())
+        if (problem?.first !in texts.values) problem = null
         photos.keys.retainAll { it.account == account && (it in chats || SpaceChat.of(it.chat) != null) }
     }
 
     /** One that is being sent stays until that worked. */
     fun clear() {
         texts.values.retainAll { it in sending }
+        problem = null
         photos.clear()
         openedOnce = null
         openedVideo = null
@@ -103,6 +107,7 @@ internal class Drafts : ViewModel() {
      */
     fun send(draft: TextFieldState, scope: CoroutineScope = viewModelScope, work: suspend () -> Unit) {
         if (isSending(draft)) return
+        if (problem?.first === draft) problem = null
         sending += draft
         scope.launch {
             try {

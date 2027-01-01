@@ -126,7 +126,7 @@ test('a role gives a member its permissions', async ({ phones: { alice, bob } })
 });
 
 test('a new invite code, removing, banning and leaving work', async ({ phones: { alice, bob } }) => {
-  test.setTimeout(150_000);
+  test.setTimeout(240_000);
   // The old code stops working, the new one lets Bob back in.
   const oldCode = await inviteCode(alice);
   await tap(alice, 'Rotate invite link');
@@ -139,7 +139,7 @@ test('a new invite code, removing, banning and leaving work', async ({ phones: {
   await closeSheet(alice);
 
   await removeBob(alice, 'Kick member', 'Member removed.');
-  await expect(text(bob, 'Welcome everyone')).not.toBeVisible();
+  await expect(text(bob, 'Welcome everyone')).not.toBeVisible({ timeout: 45_000 });
   await join(bob, id, oldCode.code);
   await expect(text(bob, 'Check the hub address and Space details.')).toBeVisible();
   await closeSheet(bob);

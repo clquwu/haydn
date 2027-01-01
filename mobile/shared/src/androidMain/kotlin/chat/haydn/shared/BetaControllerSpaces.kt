@@ -627,7 +627,7 @@ private suspend fun AndroidHaydnBetaController.takeNewsOf(app: HaydnAppState, pl
     lookForLeavers()
 }
 
-/** The main hub says that a Space is over. The others are asked after a minute again, then after twice as long each time, up to an hour. */
+/** The main hub says that a Space is over. The others are asked again after 15 seconds, then after twice as long each time, up to an hour. */
 internal suspend fun AndroidHaydnBetaController.isOverOnOthers(client: HttpSpaceClient, space: BetaSpace, main: String): Boolean {
     // This phone asked for it, and goes on asking those that haven't done it yet.
     if (space.isMine && space.deletionAsked) return true
@@ -635,7 +635,7 @@ internal suspend fun AndroidHaydnBetaController.isOverOnOthers(client: HttpSpace
     if (!spaceHubUpkeep.restorePauses.isOver(name, System.currentTimeMillis())) return false
     val isOver = client.isOverOn(space.hubs - main, space.id)
     if (isOver) spaceHubUpkeep.restorePauses.end(name)
-    else spaceHubUpkeep.restorePauses.failed(name, System.currentTimeMillis(), offline = !state.value.relayConnected)
+    else spaceHubUpkeep.restorePauses.failed(name, System.currentTimeMillis(), offline = !state.value.relayConnected, firstMs = 15_000L)
     return isOver
 }
 
@@ -659,6 +659,7 @@ internal class SpaceListings(private val ask: suspend (hub: String, spaceId: Str
 internal suspend fun AndroidHaydnBetaController.banSpaceMemberNow(spaceId: String, targetAccountIdHex: String, deleteFiles: Boolean) {
     changeSettings(spaceId) { (_, hubs) -> banMember(hubs, spaceId, targetAccountIdHex, deleteFiles) }
     leaversLooks.lookAgain(spaceId)
+    copyToOtherHubsNow(spaceId)
 }
 
 internal suspend fun AndroidHaydnBetaController.rotateSpaceInviteCodeNow(spaceId: String): SpaceManifestInfo =
@@ -996,6 +997,7 @@ internal suspend fun AndroidHaydnBetaController.assignSpaceMemberRolesNow(spaceI
 internal suspend fun AndroidHaydnBetaController.kickSpaceMemberNow(spaceId: String, targetAccountIdHex: String) {
     changeSettings(spaceId) { (_, hubs) -> kickMember(hubs, spaceId, targetAccountIdHex) }
     leaversLooks.lookAgain(spaceId)
+    copyToOtherHubsNow(spaceId)
 }
 
 internal suspend fun AndroidHaydnBetaController.unbanSpaceMemberNow(spaceId: String, targetAccountIdHex: String) {

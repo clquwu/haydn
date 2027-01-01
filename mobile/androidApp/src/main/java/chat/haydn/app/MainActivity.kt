@@ -1363,12 +1363,6 @@ private fun HaydnBetaApp(
         val (chat, shared) = sharingTo ?: return@LaunchedEffect
         if (chat != attachmentThreadId) return@LaunchedEffect
         sharingTo = null
-        shared.text?.let { text ->
-            activity.drafts.inChat(state.meAccountIdHex, chat).edit {
-                if (length > 0) append("\n")
-                append(text)
-            }
-        }
         if (shared.files.isNotEmpty()) {
             pickingFor = chat
             onAttachmentPicked(shared.files, chat, pickerScope)
@@ -2124,7 +2118,10 @@ private fun HaydnBetaApp(
                             val draft = chatId?.let { activity.drafts.inChat(state.meAccountIdHex, it) }
                             LaunchedEffect(draft, chatId) {
                                 // What was there before, from an earlier visit, isn't being written now.
-                                if (draft != null && chatId != null) snapshotFlow { draft.text.toString() }.drop(1).collect { if (it.isNotBlank()) controller.tellTyping(chatId) }
+                                if (draft != null && chatId != null) snapshotFlow { draft.text.toString() }.drop(1).collect {
+                                    if (activity.drafts.problem?.first === draft) activity.drafts.problem = null
+                                    if (it.isNotBlank()) controller.tellTyping(chatId)
+                                }
                             }
                             Box(Modifier.fillMaxSize()) {
                             HaydnThreadScreen(
@@ -2155,10 +2152,9 @@ private fun HaydnBetaApp(
                                         activity.drafts.endReply(reply)
                                         clearDraft()
                                     }
-                                    fun say(text: String) = Toast.makeText(context.applicationContext, text, Toast.LENGTH_LONG).show()
                                     activity.drafts.send(draft) {
                                         val problem = controller.sendTextAndCheck(chatId, text, reply)
-                                        if (problem == null) sent() else say(problem)
+                                        if (problem == null) sent() else activity.drafts.problem = draft to problem
                                     }
                                 },
                                 onAttachFile = { openAttachmentSheet(gifs = false) },
@@ -2249,6 +2245,9 @@ private fun HaydnBetaApp(
                                     }
                                 },
                                 composerFooter = {
+                                    Box(Modifier.padding(horizontal = 16.dp)) {
+                                        InlineFeedback(activity.drafts.problem?.takeIf { it.first === draft }?.second, isError = true)
+                                    }
                                     SendingFile()
                                     ChosenPhotos()
                                     HaydnReveal(replyTargetMessageId != null) {
@@ -2608,7 +2607,13 @@ private fun HaydnBetaApp(
         waiting.shared?.takeIf { state.isOnboarded }?.let { shared ->
             ChatPickerSheet("Send to", "Continue", state, most = 1, onDismiss = { waiting.shared = null }) { (chat) ->
                 waiting.shared = null
-                sharingTo = chat to shared
+                shared.text?.let { text ->
+                    activity.drafts.inChat(state.meAccountIdHex, chat).edit {
+                        if (length > 0) append("\n")
+                        append(text)
+                    }
+                }
+                if (shared.files.isNotEmpty()) sharingTo = chat to shared
                 if (attachmentThreadId != chat) {
                     screen = BetaScreen.Inbox
                     openChat(chat)

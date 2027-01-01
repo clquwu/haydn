@@ -136,7 +136,11 @@ test('a post that slow mode refused can be sent again or deleted', async ({ phon
   await expect(text(bob, `Slow 3 ${tag}`)).not.toBeVisible();
   // Turned off again, two in a row go through.
   await openInfo(alice, 'Channel settings');
-  await tap(alice, 'Off');
+  // "Files from new members" further up says "Off" too.
+  await text(alice, /^15\ss$/).scrollIntoViewIfNeeded();
+  await tap(alice, 'Off', true);
+  await text(alice, 'Save channel').scrollIntoViewIfNeeded();
+  await wait(1);
   await tap(alice, 'Save channel');
   await expect(text(alice, 'Channel settings saved.')).toBeVisible();
   await closeSheet(alice);

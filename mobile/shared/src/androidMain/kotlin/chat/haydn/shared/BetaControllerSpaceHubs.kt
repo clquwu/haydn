@@ -110,9 +110,9 @@ internal class RestorePauses {
     fun isOver(name: String, nowMs: Long): Boolean = pauses[name]?.let { nowMs - it.sinceMs !in 0..<it.lengthMs } ?: true
 
     /** While the phone is [offline] nobody can answer, which says nothing about the hub. */
-    fun failed(name: String, nowMs: Long, offline: Boolean) {
+    fun failed(name: String, nowMs: Long, offline: Boolean, firstMs: Long = FIRST_MS) {
         val before = pauses[name]?.lengthMs
-        pauses[name] = Pause(nowMs, if (before == null) FIRST_MS else if (offline) before else minOf(before * 2, LONGEST_MS))
+        pauses[name] = Pause(nowMs, if (before == null) firstMs else if (offline) before else minOf(before * 2, LONGEST_MS))
     }
 
     fun end(name: String) { pauses.remove(name) }
@@ -185,6 +185,26 @@ internal fun AndroidHaydnBetaController.keepSpaceHubsInStep() {
 
 /** Whether the user would have to open the Spaces first, see [SpaceNewsWait]. */
 internal fun BetaSpace.isLeftAlone(nowMs: Long, wait: SpaceNewsWait): Boolean = alertsNow == SpaceAlerts.NONE && isQuietFromSetup || hubs.any { wait.leftMs(it, nowMs) > 0L }
+
+/** Copies a Space to its other hubs right away after a kick or ban, instead of waiting for the next background round. */
+internal fun AndroidHaydnBetaController.copyToOtherHubsNow(spaceId: String) {
+    val space = state.value.spaces.firstOrNull { it.id == spaceId } ?: return
+    if (space.hubs.size <= 1 || !space.isAdmin() || space.interruptedHubs.isNotEmpty()) return
+    controllerScope.launch {
+        quietly {
+            spaceHubUpkeep.lock.withLock {
+                val nowSpace = serializedTx { bundle.appState.spaces.firstOrNull { it.id == spaceId } } ?: return@withLock
+                if (nowSpace.hubs.size <= 1 || !nowSpace.isAdmin() || nowSpace.interruptedHubs.isNotEmpty()) return@withLock
+                val first = nowSpace.hubs.first()
+                if (nowSpace.activeHubUrl.isNotBlank() && nowSpace.activeHubUrl != first) return@withLock
+                val now = System.currentTimeMillis()
+                val version = nowSpace.copyVersion
+                val complete = copyBetweenHubs(nowSpace, first) == nowSpace.hubs.size - 1
+                spaceHubUpkeep.copies[spaceId] = SpaceCopy(version, now, complete)
+            }
+        }
+    }
+}
 
 private suspend fun AndroidHaydnBetaController.keepInStep(spaceId: String, listings: SpaceListings) {
     quietly { finishHandover(spaceId, listings) }
