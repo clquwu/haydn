@@ -776,4 +776,15 @@ class SentDraftsTest {
         assertTrue(after.smallGroups.getValue("g2").ownerLostReadOnly)
         assertTrue(after.smallGroups.getValue("g2").shared.boxes.single().gone)
     }
+
+    @Test
+    fun reloadIfReloadsOnlyWhenNeededAndReportsFailure() = runBlocking {
+        var calls = 0
+        assertTrue(reloadIf({ false }) { calls++ }.isSuccess)
+        assertEquals(0, calls)
+        assertTrue(reloadIf({ true }) { calls++ }.isSuccess)
+        assertEquals(1, calls)
+        val failed = reloadIf({ true }) { throw IOException("disk full") }
+        assertTrue(failed.exceptionOrNull() is IOException)
+    }
 }

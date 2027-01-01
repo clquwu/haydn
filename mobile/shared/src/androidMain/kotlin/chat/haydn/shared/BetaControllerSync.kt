@@ -33,12 +33,12 @@ private class SyncRound(
  */
 internal suspend fun AndroidHaydnBetaController.syncNowInternal(): Result<Unit> = orFailure {
     syncMutex.withLock {
+        // First, because nothing is asked or read before. If it fails, [beginSync] says why.
+        reloadIfCutOff()
         if (state.value.accountDeletion != null) return@withLock Result.success(Unit)
         ownClock.touch()
         val startedAtMs = android.os.SystemClock.elapsedRealtime()
         checkIfOtherHungUp()
-        // First, because nothing is asked or read before. If it fails, [beginSync] says why.
-        reloadIfCutOff()
         val forCall = serializedTx { onlyReadsCall() }
         if (forCall) return@withLock syncTheRest(null, emptyMap(), startedAtMs, forCall = true)
         val (news, mail) = coroutineScope {
@@ -54,10 +54,12 @@ internal suspend fun AndroidHaydnBetaController.syncNowInternal(): Result<Unit> 
     }
 }.onFailure { if (testBuild) android.util.Log.w("HaydnSync", "round failed", it) }
 
+internal suspend fun reloadIf(needed: () -> Boolean, reload: suspend () -> Unit): Result<Unit> =
+    if (!needed()) Result.success(Unit) else runCatching { reload() }.onFailure { if (it is CancellationException) throw it }
+
 /** A save was cut off, for example by locking the phone. Only the disk knows whether it went through. */
-private suspend fun AndroidHaydnBetaController.reloadIfCutOff(): Result<Unit> =
-    if (!stateStore.needsReload) Result.success(Unit)
-    else serializedTx { runCatching { if (stateStore.needsReload) reloadState() } }
+internal suspend fun AndroidHaydnBetaController.reloadIfCutOff(): Result<Unit> =
+    reloadIf({ stateStore.needsReload }) { serializedTx { if (stateStore.needsReload) reloadState() } }
 
 /** New messages, before anything else that a round does. What doesn't work here, the rest of the round tries again and reports. */
 private suspend fun AndroidHaydnBetaController.readFirst(news: News) {

@@ -125,6 +125,7 @@ private fun AndroidHaydnBetaController.inSpaces(): List<InSpace> =
 
 /** [agreed] are the Spaces that the user was asked about, or null when trying again. */
 internal suspend fun AndroidHaydnBetaController.deleteAccountNow(agreed: Set<String>? = null) = syncMutex.withLock {
+    reloadIfCutOff().getOrThrow()
     val me = state.value.meAccountIdHex
     check(state.value.isOnboarded && me.isNotBlank()) { "No account to delete" }
     val (hubs, relays) = serializedTx { bundle.hubsOfAccount() to bundle.relaysOfAccount() }
@@ -167,6 +168,7 @@ internal suspend fun AndroidHaydnBetaController.startOverNow() = syncMutex.withL
 
 /** A server may have deleted the account although its answer got lost. Then there is no way back. */
 internal suspend fun AndroidHaydnBetaController.keepAccountNow() = syncMutex.withLock {
+    reloadIfCutOff().getOrThrow()
     val relays = serializedTx { bundle.relaysOfAccount() }
     for (server in state.value.accountDeletion?.unsure.orEmpty()) {
         val answers = inSpaces().filter { server in it.hubs }.map { answerOf { stateOnHub(it.client(), server) } } +
@@ -326,6 +328,7 @@ private suspend fun AndroidHaydnBetaController.deleteOnHub(account: InSpace, hub
 }
 
 internal suspend fun AndroidHaydnBetaController.eraseThisPhoneNow() {
+    if (!erasure.unfinished) reloadIfCutOff().getOrThrow()
     if (state.value.accountDeletion == null) throw IOException("Nothing to erase")
     runCatching { leaveSpaceVoice() }
     runCatching { endActiveCall() }
