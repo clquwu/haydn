@@ -193,4 +193,49 @@ class LargeFilesTest {
         for (kind in listOf(card, voice, EventKind.ViewOnce(card))) assertEquals(kind, HaydnEvent.decode(sent(kind)).kind)
         assertFalse("comes_later" in sent(card.copy(comesLater = false)).decodeToString())
     }
+
+    @Test
+    fun knows_pictures_by_bytes_type_or_name() {
+        val tiffLe = byteArrayOf(0x49, 0x49, 0x2A, 0x00, 8, 0, 0, 0)
+        val tiffBe = byteArrayOf(0x4D, 0x4D, 0x00, 0x2A, 0, 0, 0, 8)
+        val avif = byteArrayOf(0, 0, 0, 16) + "ftypavif".encodeToByteArray() + byteArrayOf(0, 0, 0, 0)
+        val heic = byteArrayOf(0, 0, 0, 16) + "ftypheic".encodeToByteArray() + byteArrayOf(0, 0, 0, 0)
+        val crx = byteArrayOf(0, 0, 0, 16) + "ftypcrx ".encodeToByteArray() + byteArrayOf(0, 0, 0, 0)
+        val jpeg = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xE0.toByte())
+        assertTrue(ExifStripper.isImage(tiffLe, "application/octet-stream", "a.dng"))
+        assertTrue(ExifStripper.isImage(tiffBe, "application/octet-stream", "a.bin"))
+        assertTrue(ExifStripper.isImage(avif, "application/octet-stream", "a.bin"))
+        assertTrue(ExifStripper.isImage(heic, "application/octet-stream", "a.bin"))
+        assertTrue(ExifStripper.isImage(crx, "application/octet-stream", "a.bin"))
+        assertTrue(ExifStripper.isImage(jpeg, "application/octet-stream", "a.bin"))
+        for (ext in listOf("cr3", "crw", "x3f", "nef", "svg")) {
+            assertTrue(ExifStripper.isImage(ByteArray(16), "application/octet-stream", "photo.$ext"), ext)
+        }
+        assertFalse(ExifStripper.isImage("%PDF-1.7".encodeToByteArray(), "application/pdf", "doc.pdf"))
+        assertFalse(ExifStripper.isImage("ID3\u0003\u0000\u0000".encodeToByteArray(), "audio/mpeg", "song.mp3"))
+        assertFalse(ExifStripper.isImage(byteArrayOf(0, 0, 0, 16) + "ftypisom".encodeToByteArray() + byteArrayOf(0, 0, 0, 0), "video/mp4", "clip.mp4"))
+        assertFalse(ExifStripper.isImage(byteArrayOf(0x50, 0x4B, 0x03, 0x04), "application/zip", "all.zip"))
+    }
+
+    @Test
+    fun startingWith_returns_everything_once_and_in_order() = runTest {
+        val all = ByteArray(10_000) { (it * 31).toByte() }
+        val start = all.copyOf(4096)
+        for (chunk in listOf(1, 100, 10_000)) {
+            var pos = start.size
+            val whole = startingWith(start) { to, at, length ->
+                if (pos >= all.size) -1
+                else minOf(length, all.size - pos).also { all.copyInto(to, at, pos, pos + it); pos += it }
+            }
+            val got = ByteArray(all.size)
+            var out = 0
+            while (out < got.size) {
+                val n = whole(got, out, minOf(chunk, got.size - out))
+                assertTrue(n > 0)
+                out += n
+            }
+            assertEquals(-1, whole(ByteArray(4), 0, 4))
+            assertTrue(all.contentEquals(got), "chunk=$chunk")
+        }
+    }
 }

@@ -253,6 +253,27 @@ internal suspend fun AndroidHaydnBetaController.putAside(
     inBackground { bringToOthers(entry.id) }
 }
 
+private const val START_BYTES = 4096
+
+private suspend fun fillFrom(read: suspend (ByteArray, Int, Int) -> Int, piece: ByteArray) {
+    var at = 0
+    while (at < piece.size) {
+        currentCoroutineContext().ensureActive()
+        val got = read(piece, at, piece.size - at)
+        if (got <= 0) throw IOException("The file ended too early")
+        at += got
+    }
+}
+
+/** Gives out [start] first, because it was read already. */
+internal fun startingWith(start: ByteArray, read: suspend (ByteArray, Int, Int) -> Int): suspend (ByteArray, Int, Int) -> Int {
+    var used = 0
+    return { to, at, length ->
+        if (used == start.size) read(to, at, length)
+        else minOf(length, start.size - used).also { start.copyInto(to, at, used, used + it); used += it }
+    }
+}
+
 /**
  * [read] gives the next part of the file, and -1 at its end. The file is encrypted into this app's storage first, because
  * the original can change or go while it waits.
@@ -275,20 +296,16 @@ internal suspend fun AndroidHaydnBetaController.sendLargeFileNow(
             require(!isGroup || sizeBytes <= LargeFileFormat.MOST_ON_SERVERS) { HaydnErrorCopy.LARGE_FILE_IN_GROUP }
             require(stateStore.freeBytes() > sizeBytes + KEEP_FREE_BYTES) { HaydnErrorCopy.PHONE_FULL }
             if (!isGroup) urgentTx { ensureAuthorizedForCall(conversationId) }
+            // Whatever screen it comes from: large files aren't cleaned, so no picture may go this way.
+            val start = ByteArray(minOf(START_BYTES.toLong(), sizeBytes).toInt()).also { fillFrom(read, it) }
+            require(!ExifStripper.isImage(start, mimeType, displayName)) { HaydnErrorCopy.UNREADABLE_PHOTO }
+            val whole = startingWith(start, read)
             val eventId = PlatformCrypto.randomBytes(16).toHexLower()
             val begun = LargeFile(id, conversationId, eventId, mine = true, sizeBytes, key.toHexLower())
             count = begun.pieces
             val chatName = bundle.nameOf(conversationId)
             largeFileWork.alone(id, eventId) {
-                suspend fun fill(piece: ByteArray) {
-                    var at = 0
-                    while (at < piece.size) {
-                        currentCoroutineContext().ensureActive()
-                        val got = read(piece, at, piece.size - at)
-                        if (got <= 0) throw IOException("The file ended too early")
-                        at += got
-                    }
-                }
+                suspend fun fill(piece: ByteArray) = fillFrom(whole, piece)
                 fun keep(index: Int, sealed: ByteArray) {
                     store.put(pieceName(id, index), sealed, turn)
                     if (!store.has(pieceName(id, index))) error(HaydnErrorCopy.PHONE_FULL)

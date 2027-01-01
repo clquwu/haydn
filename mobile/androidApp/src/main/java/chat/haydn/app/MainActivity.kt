@@ -479,13 +479,16 @@ private suspend fun loadAttachment(
     }.getOrNull()
     val most = mostAtOnce(conversationId)
     val bytes = (resolver.openInputStream(uri) ?: throw IOException()).use { it.readAtMost(most) }
-    val mime = bytes?.takeUnless { keyboardGif }?.let(::imageTypeOf) ?: announced
+    // Also for a large one, because its type can be missing or wrong.
+    val start = bytes ?: startOf(resolver, uri)
+    val mime = if (keyboardGif) announced else imageTypeOf(start) ?: announced
     val name = attachmentDisplayName(displayName ?: uri.lastPathSegment?.substringAfterLast('/'), mime)
     if (bytes == null || isHeif(bytes, mime)) {
-        if (bytes == null && (keyboardGif || !isInlinePhotoType(mime))) {
-            if (keyboardGif) throw AttachmentReadError("That GIF is larger than ${most / (1024 * 1024)} MB.")
+        if (bytes == null && (keyboardGif || !isInlinePhotoType(mime) && !isHeif(start, mime))) {
+            if (mime == "image/gif") throw AttachmentReadError("That GIF is larger than ${most / (1024 * 1024)} MB.")
+            if (ExifStripper.isImage(start, mime, name)) throw AttachmentReadError(HaydnErrorCopy.UNREADABLE_PHOTO)
             // It would go as it is, and videos often say where they were made. The ones that this phone can read went the other way.
-            if (isVideoFile(startOf(resolver, uri), mime, name)) throw AttachmentReadError(HaydnErrorCopy.UNREADABLE_VIDEO)
+            if (isVideoFile(start, mime, name)) throw AttachmentReadError(HaydnErrorCopy.UNREADABLE_VIDEO)
             return PendingAttachmentConfirm(conversationId, conversationTitle, name, mime, ByteArray(0), null, large = LargeChoice(uri, sizeOf(context, uri)))
         }
         // Converted before the user confirms the name and the size.
@@ -502,7 +505,7 @@ private suspend fun loadAttachment(
         decodePhoto(bytes, side = 512, isOwn = true) ?: run {
             bytes.fill(0)
             // Sending would refuse it too, because Haydn can't remove what may be hidden in it.
-            throw AttachmentReadError(if (isInlinePhotoType(mime)) "Couldn’t read that photo." else "Haydn can’t send this kind of picture. Choose a JPEG, PNG, WebP or GIF.")
+            throw AttachmentReadError(if (isInlinePhotoType(mime)) "Couldn’t read that photo." else HaydnErrorCopy.UNREADABLE_PHOTO)
         }
     } else null
     return PendingAttachmentConfirm(conversationId, conversationTitle, name, mime, bytes, preview, preview != null && ExifStripper.hasPlace(bytes))

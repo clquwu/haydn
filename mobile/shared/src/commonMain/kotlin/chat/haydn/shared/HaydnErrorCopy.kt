@@ -104,6 +104,7 @@ object HaydnErrorCopy {
     internal const val EMPTY_RECORDING = "This voice note is empty. Record it again."
     const val TRIMMED_VIDEO = "This phone can’t leave out what you cut off. “Original quality” sends all of it."
     const val UNREADABLE_VIDEO = "Haydn can’t send this kind of video. Save it as MP4 (H.264) and try again."
+    const val UNREADABLE_PHOTO = "Haydn can’t send this kind of picture. Choose a JPEG, PNG, WebP or GIF."
     internal const val LONG_RECORDING = "This voice note is too large. Try a shorter recording."
     internal const val EMPTY_FILE = "This file is empty. Choose another file."
     internal const val LARGE_FILE = "This is too large. Choose a smaller file."
@@ -127,7 +128,7 @@ object HaydnErrorCopy {
         val message = error.message.orEmpty()
         return when {
             message == EMPTY_RECORDING || message == LONG_RECORDING || message == EMPTY_FILE ||
-                message == LARGE_FILE || message == TOO_LARGE_FILE || message == LARGE_FILE_IN_GROUP || message == FILE_GONE || message == UNREADABLE_VIDEO || message == TRIMMED_VIDEO || message == ARCHIVED || message == CHAT_WAITS || message == CONTACT_DELETED ||
+                message == LARGE_FILE || message == TOO_LARGE_FILE || message == LARGE_FILE_IN_GROUP || message == FILE_GONE || message == UNREADABLE_VIDEO || message == UNREADABLE_PHOTO || message == TRIMMED_VIDEO || message == ARCHIVED || message == CHAT_WAITS || message == CONTACT_DELETED ||
                 message == SENDING_PAUSED || message == UNLOCK_ONCE || message == PHONE_FULL || message == SAVE_UNKNOWN || NoRoom.entries.any { it.message == message } -> message
             message.startsWith(FULL_QUEUE) -> FULL_QUEUE
             message.startsWith("text body must be") -> "This message is too long. Send it in shorter parts."

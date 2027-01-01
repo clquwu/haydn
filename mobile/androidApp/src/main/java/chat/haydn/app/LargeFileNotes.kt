@@ -92,7 +92,7 @@ internal fun HaydnAppState.tooLargeFor(chat: String, sizeBytes: Long): String? =
 
 /** Enough to tell what kind of file it is. */
 internal fun startOf(resolver: ContentResolver, uri: Uri): ByteArray = (resolver.openInputStream(uri) ?: throw IOException()).use { input ->
-    val start = ByteArray(16)
+    val start = ByteArray(4096)
     var size = 0
     while (size < start.size) size += input.read(start, size, start.size - size).takeIf { it > 0 } ?: break
     start.copyOf(size)

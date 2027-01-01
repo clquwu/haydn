@@ -49,8 +49,89 @@ object ExifStripper {
 
     private val UNSAFE_BMFF_BRANDS = setOf(
         "heic", "heix", "hevc", "hevx", "heim", "heis", "hevm", "hevs",
-        "mif1", "msf1", "avif", "avis",
+        "mif1", "msf1", "avif", "avis", "crx ",
     )
+
+    private val IMAGE_EXTS = setOf(
+        "jpg", "jpeg", "png", "webp", "heic", "heif", "avif", "tif", "tiff", "dng",
+        "gif", "bmp", "svg", "jxl", "ico", "cr2", "cr3", "crw", "nef", "arw", "orf", "rw2", "raf", "x3f",
+    )
+
+    /** Whether this is a picture, by its first bytes, its type or its name. [start] should have 4 KB if the file has that much. */
+    fun isImage(start: ByteArray, mimeType: String?, name: String?): Boolean =
+        isJpeg(start) || isPng(start) || isWebP(start) || isGif(start) || isTiff(start) || hasHeifBrand(start) || isNamedImage(mimeType, name)
+
+    private fun isJpeg(bytes: ByteArray): Boolean = bytes.size >= 4 &&
+        (bytes[0].toInt() and 0xff) == 0xFF &&
+        (bytes[1].toInt() and 0xff) == 0xD8
+
+    private fun isPng(bytes: ByteArray): Boolean = bytes.size >= 8 &&
+        (bytes[0].toInt() and 0xff) == 0x89 &&
+        bytes[1] == 'P'.code.toByte() &&
+        bytes[2] == 'N'.code.toByte() &&
+        bytes[3] == 'G'.code.toByte() &&
+        (bytes[4].toInt() and 0xff) == 0x0D &&
+        (bytes[5].toInt() and 0xff) == 0x0A &&
+        (bytes[6].toInt() and 0xff) == 0x1A &&
+        (bytes[7].toInt() and 0xff) == 0x0A
+
+    private fun isWebP(bytes: ByteArray): Boolean = bytes.size >= 12 &&
+        bytes[0] == 'R'.code.toByte() &&
+        bytes[1] == 'I'.code.toByte() &&
+        bytes[2] == 'F'.code.toByte() &&
+        bytes[3] == 'F'.code.toByte() &&
+        bytes[8] == 'W'.code.toByte() &&
+        bytes[9] == 'E'.code.toByte() &&
+        bytes[10] == 'B'.code.toByte() &&
+        bytes[11] == 'P'.code.toByte()
+
+    private fun isGif(bytes: ByteArray): Boolean = bytes.size >= 6 &&
+        bytes[0] == 'G'.code.toByte() &&
+        bytes[1] == 'I'.code.toByte() &&
+        bytes[2] == 'F'.code.toByte() &&
+        bytes[3] == '8'.code.toByte() &&
+        (bytes[4] == '7'.code.toByte() || bytes[4] == '9'.code.toByte()) &&
+        bytes[5] == 'a'.code.toByte()
+
+    private fun isTiff(bytes: ByteArray): Boolean {
+        if (bytes.size < 4) return false
+        val b0 = bytes[0].toInt() and 0xff
+        val b1 = bytes[1].toInt() and 0xff
+        val b2 = bytes[2].toInt() and 0xff
+        val b3 = bytes[3].toInt() and 0xff
+        val isLittleTiff = b0 == 0x49 && b1 == 0x49 && (b2 == 0x2A || b2 == 0x2B) && b3 == 0x00
+        val isBigTiff = b0 == 0x4D && b1 == 0x4D && b2 == 0x00 && (b3 == 0x2A || b3 == 0x2B)
+        return isLittleTiff || isBigTiff
+    }
+
+    private fun hasHeifBrand(bytes: ByteArray): Boolean {
+        if (bytes.size < 12 ||
+            bytes[4] != 'f'.code.toByte() ||
+            bytes[5] != 't'.code.toByte() ||
+            bytes[6] != 'y'.code.toByte() ||
+            bytes[7] != 'p'.code.toByte()
+        ) return false
+        val boxSize = ((bytes[0].toInt() and 0xff) shl 24) or
+            ((bytes[1].toInt() and 0xff) shl 16) or
+            ((bytes[2].toInt() and 0xff) shl 8) or
+            (bytes[3].toInt() and 0xff)
+        val scanLimit = if (boxSize in 12..bytes.size) boxSize else minOf(bytes.size, 64)
+        val majorBrand = bytes.copyOfRange(8, 12).decodeToString()
+        if (majorBrand in UNSAFE_BMFF_BRANDS) return true
+        var off = 16
+        while (off + 4 <= scanLimit) {
+            val compatBrand = bytes.copyOfRange(off, off + 4).decodeToString()
+            if (compatBrand in UNSAFE_BMFF_BRANDS) return true
+            off += 4
+        }
+        return false
+    }
+
+    private fun isNamedImage(mimeType: String?, name: String?): Boolean {
+        val lowerMime = mimeType?.trim()?.lowercase().orEmpty()
+        val lowerExt = name?.trim()?.lowercase()?.substringAfterLast('.', "").orEmpty()
+        return lowerMime.startsWith("image/") || lowerExt in IMAGE_EXTS
+    }
 
     /**
      * Whether the photo says where it was taken. Android itself empties that in photos from its photo picker. Looks everywhere
@@ -92,98 +173,27 @@ object ExifStripper {
         declaredMimeType: String? = null,
         declaredFileName: String? = null,
     ): ByteArray {
-        if (bytes.size >= 4 &&
-            (bytes[0].toInt() and 0xff) == 0xFF &&
-            (bytes[1].toInt() and 0xff) == 0xD8
-        ) {
-            return stripJpeg(bytes)
-        }
-        if (bytes.size >= 8 &&
-            (bytes[0].toInt() and 0xff) == 0x89 &&
-            bytes[1] == 'P'.code.toByte() &&
-            bytes[2] == 'N'.code.toByte() &&
-            bytes[3] == 'G'.code.toByte() &&
-            (bytes[4].toInt() and 0xff) == 0x0D &&
-            (bytes[5].toInt() and 0xff) == 0x0A &&
-            (bytes[6].toInt() and 0xff) == 0x1A &&
-            (bytes[7].toInt() and 0xff) == 0x0A
-        ) {
-            return stripPng(bytes)
-        }
-        if (bytes.size >= 12 &&
-            bytes[0] == 'R'.code.toByte() &&
-            bytes[1] == 'I'.code.toByte() &&
-            bytes[2] == 'F'.code.toByte() &&
-            bytes[3] == 'F'.code.toByte() &&
-            bytes[8] == 'W'.code.toByte() &&
-            bytes[9] == 'E'.code.toByte() &&
-            bytes[10] == 'B'.code.toByte() &&
-            bytes[11] == 'P'.code.toByte()
-        ) {
-            return stripWebP(bytes)
-        }
-        if (bytes.size >= 6 &&
-            bytes[0] == 'G'.code.toByte() &&
-            bytes[1] == 'I'.code.toByte() &&
-            bytes[2] == 'F'.code.toByte() &&
-            bytes[3] == '8'.code.toByte() &&
-            (bytes[4] == '7'.code.toByte() || bytes[4] == '9'.code.toByte()) &&
-            bytes[5] == 'a'.code.toByte()
-        ) {
-            return stripGif(bytes)
-        }
+        if (isJpeg(bytes)) return stripJpeg(bytes)
+        if (isPng(bytes)) return stripPng(bytes)
+        if (isWebP(bytes)) return stripWebP(bytes)
+        if (isGif(bytes)) return stripGif(bytes)
         // Audit Neon M-07 / Codex M-13: fail closed on TIFF & Android RAW DNG (classic & BigTIFF)!
-        if (bytes.size >= 4) {
-            val b0 = bytes[0].toInt() and 0xff
-            val b1 = bytes[1].toInt() and 0xff
-            val b2 = bytes[2].toInt() and 0xff
-            val b3 = bytes[3].toInt() and 0xff
-            val isLittleTiff = b0 == 0x49 && b1 == 0x49 && (b2 == 0x2A || b2 == 0x2B) && b3 == 0x00
-            val isBigTiff = b0 == 0x4D && b1 == 0x4D && b2 == 0x00 && (b3 == 0x2A || b3 == 0x2B)
-            if (isLittleTiff || isBigTiff) {
-                throw IllegalArgumentException(
-                    "TIFF/DNG raw image metadata cannot be safely stripped directly. Convert to JPEG or PNG first.",
-                )
-            }
+        if (isTiff(bytes)) {
+            throw IllegalArgumentException(
+                "TIFF/DNG raw image metadata cannot be safely stripped directly. Convert to JPEG or PNG first.",
+            )
         }
         // Audit Neon M-07 / Codex M-13: reject raw HEIC/HEIF/AVIF checking BOTH major brand AND compatible brands!
-        if (bytes.size >= 12 &&
-            bytes[4] == 'f'.code.toByte() &&
-            bytes[5] == 't'.code.toByte() &&
-            bytes[6] == 'y'.code.toByte() &&
-            bytes[7] == 'p'.code.toByte()
-        ) {
-            val boxSize = ((bytes[0].toInt() and 0xff) shl 24) or
-                ((bytes[1].toInt() and 0xff) shl 16) or
-                ((bytes[2].toInt() and 0xff) shl 8) or
-                (bytes[3].toInt() and 0xff)
-            val scanLimit = if (boxSize in 12..bytes.size) boxSize else minOf(bytes.size, 64)
-            val majorBrand = bytes.copyOfRange(8, 12).decodeToString()
-            if (majorBrand in UNSAFE_BMFF_BRANDS) {
-                throw IllegalArgumentException(
-                    "HEIC/HEIF/AVIF image metadata cannot be safely stripped directly. Convert to JPEG or PNG first.",
-                )
-            }
-            var off = 16
-            while (off + 4 <= scanLimit) {
-                val compatBrand = bytes.copyOfRange(off, off + 4).decodeToString()
-                if (compatBrand in UNSAFE_BMFF_BRANDS) {
-                    throw IllegalArgumentException(
-                        "HEIC/HEIF/AVIF image metadata cannot be safely stripped directly. Convert to JPEG or PNG first.",
-                    )
-                }
-                off += 4
-            }
+        if (hasHeifBrand(bytes)) {
+            throw IllegalArgumentException(
+                "HEIC/HEIF/AVIF image metadata cannot be safely stripped directly. Convert to JPEG or PNG first.",
+            )
         }
         // Audit R5-M12: if caller declared an image MIME type or image filename extension and magic bytes
         // did not match our allowlisted JPEG/PNG/WebP containers, fail closed rather than forwarding unstripped metadata!
         val lowerMime = declaredMimeType?.trim()?.lowercase().orEmpty()
         val lowerExt = declaredFileName?.trim()?.lowercase()?.substringAfterLast('.', "").orEmpty()
-        val imageExts = setOf(
-            "jpg", "jpeg", "png", "webp", "heic", "heif", "avif", "tif", "tiff", "dng",
-            "gif", "bmp", "svg", "jxl", "ico", "cr2", "nef", "arw", "orf", "rw2", "raf",
-        )
-        if (lowerMime.startsWith("image/") || lowerExt in imageExts) {
+        if (isNamedImage(lowerMime, declaredFileName)) {
             throw IllegalArgumentException(
                 "Unsupported image format for metadata stripping. Convert to JPEG, PNG, or WebP first.",
             )
