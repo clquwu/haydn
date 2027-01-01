@@ -248,7 +248,8 @@ data class HaydnAppState(
         ),
         PrivacyObserverRow(
             observer = "Spaces",
-            visibility = "The servers of a Space can read its channels and could listen to its voice channels. Only private vaults are encrypted like your chats. Everybody in a Space can see your name there.",
+            visibility = "The servers of a Space can read its channels and could listen to its voice channels. Only private vaults are encrypted like your chats. Everybody in a Space can see your name there." +
+                " The servers also see " + (if (socks5ProxyAddress.isNotBlank()) "your proxy’s address." else "your IP address."),
         ),
         PrivacyObserverRow(
             observer = "Hidden details in files",

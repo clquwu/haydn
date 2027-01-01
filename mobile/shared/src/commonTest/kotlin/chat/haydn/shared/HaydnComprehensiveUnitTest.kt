@@ -247,6 +247,10 @@ class HaydnComprehensiveUnitTest {
         assertTrue(ipRow.visibility.contains("Messages never show it", ignoreCase = true))
         val userRow = liveRows.first { it.observer == "Finding you by username" }
         assertTrue(userRow.visibility.contains("@alex", ignoreCase = true))
+        val spacesDirect = defaultState.privacyTransparencyRows().first { it.observer == "Spaces" }
+        assertTrue(spacesDirect.visibility.contains("The servers also see your IP address."))
+        val spacesProxy = defaultState.copy(socks5ProxyAddress = "127.0.0.1:9050").privacyTransparencyRows().first { it.observer == "Spaces" }
+        assertTrue(spacesProxy.visibility.contains("The servers also see your proxy’s address."))
     }
 
     @Test
