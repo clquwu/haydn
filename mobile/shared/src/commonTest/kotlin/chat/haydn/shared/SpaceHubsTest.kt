@@ -40,6 +40,18 @@ class SpaceHubsTest {
     }
 
     @Test
+    fun theQuietHaydnSpaceIsOnlyAskedWhenOpenedOrAlertingOrForItsAdmin() {
+        val other = space.copy(manifest = space.manifest.copy(spaceId = "other"))
+        val quiet = space.copy(manifest = space.manifest.copy(spaceId = "haydn", founderAccountHex = "owner"), me = "member", isQuietFromSetup = true)
+        fun asked(s: BetaSpace, open: String?) = listOf(other, s).toAsk(open, emptyMap(), 100_000L).map { it.id }
+        assertEquals(listOf("other"), asked(quiet, "other"))
+        assertEquals(listOf("other", "haydn"), asked(quiet, "haydn"))
+        assertEquals(listOf("other", "haydn"), asked(quiet, null))
+        assertEquals(listOf("other", "haydn"), asked(quiet.copy(isQuietFromSetup = false, alerts = SpaceAlerts.MENTIONS), "other"))
+        assertEquals(listOf("other", "haydn"), asked(quiet.copy(me = "owner"), "other"))
+    }
+
+    @Test
     fun aSpaceThatItsHubLostGoesOnWhereACopyIs() {
         val app = HaydnAppState(spaces = listOf(space))
         val refresh = SpacesRefresh(app.spaces).apply { movedTo["s"] = second }

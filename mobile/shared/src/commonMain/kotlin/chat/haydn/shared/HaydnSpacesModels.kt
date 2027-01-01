@@ -263,8 +263,11 @@ internal const val OTHER_SPACES_MS = 60_000L
 
 /** Which Spaces to ask now. The [open] one each time, or all of them if it is null. A new one never waits. */
 internal fun List<BetaSpace>.toAsk(open: String?, askedAtMs: Map<String, Long>, nowMs: Long): List<BetaSpace> = filter { space ->
+    if (open == null || space.id == open) return@filter true
+    // The Haydn Space from the setup isn't asked by itself. PRIVACY.md says so.
+    if (space.isQuietFromSetup && space.alertsNow == SpaceAlerts.NONE) return@filter false
     val asked = askedAtMs[space.id]
-    open == null || space.id == open || asked == null || nowMs - asked !in 0 until OTHER_SPACES_MS
+    asked == null || nowMs - asked !in 0 until OTHER_SPACES_MS
 }
 
 /** Seven days. Without this, members never learn of a move once the main hub is gone for good. */
