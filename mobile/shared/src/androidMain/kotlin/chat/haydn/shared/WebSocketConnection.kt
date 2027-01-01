@@ -58,6 +58,11 @@ internal class WebSocketConnection(
 
     class WsFrame(val fin: Boolean, val opcode: Int, val payload: ByteArray)
 
+    companion object {
+        /** Only test builds and host tests have servers without TLS. The controller turns this off in all others. */
+        @Volatile internal var allowsPlain = true
+    }
+
     private val rng = SecureRandom()
     private val writes = WatchedWrites()
     private val writeLock = Any()
@@ -69,6 +74,7 @@ internal class WebSocketConnection(
     fun connect(url: String, path: String, readTimeoutMs: Int) {
         val parsed = URL(url.trim().trimEnd('/'))
         val isTls = parsed.protocol.equals("https", ignoreCase = true)
+        if (!isTls && !allowsPlain) throw IOException("Only over TLS")
         val host = parsed.host
         val port = if (parsed.port > 0) parsed.port else if (isTls) 443 else 80
         val hostHeader = if ((isTls && port == 443) || (!isTls && port == 80)) host else "$host:$port"

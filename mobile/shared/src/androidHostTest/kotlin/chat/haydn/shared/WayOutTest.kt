@@ -272,4 +272,15 @@ class WayOutTest {
         }
         assertEquals(listOf(proxy.address), heard)
     }
+
+    @Test fun webSocketRefusesPlainHttpWhenDisallowed() {
+        val before = WebSocketConnection.allowsPlain
+        try {
+            WebSocketConnection.allowsPlain = false
+            val ws = WebSocketConnection()
+            noneAtTheServer { ws.connect("http://${server.address}", "/", 1_000) }
+        } finally {
+            WebSocketConnection.allowsPlain = before
+        }
+    }
 }

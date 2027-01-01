@@ -89,6 +89,7 @@ class AndroidHaydnBetaController(
     internal val appContext = context.applicationContext.also(NetworkWatch::start)
     internal val stateStore = AndroidEncryptedStateStore(appContext)
     init {
+        WebSocketConnection.allowsPlain = appContext.isTestBuild()
         stateStore.mediaCache.waiting = { state.value.spaces.flatMap { space -> space.waitingPosts.flatMap { post -> post.files.flatMap { file -> (0 until FilePieces.partsIn(file.size)).map { partName(file.id, it) } } } } }
     }
     private val sdkLog: (String) -> Unit = { if (testBuild) android.util.Log.w("HaydnSdk", it) }
