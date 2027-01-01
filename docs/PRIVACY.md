@@ -255,7 +255,7 @@ The secrets of these accounts are in your encrypted contact list, so that a new 
 - **Its servers know whom a message mentions or answers,** because they tell that phone.
 - Voice channels in a Space aren't end-to-end encrypted: the Space's server hands out their keys, so whoever runs it could listen.
 
-Posts and edits in public channels carry a signature of their author. So whoever kept a copy can prove who wrote it, also after it was deleted. The Space's servers check these signatures, your phone doesn't. So in every channel that isn't a private vault, you rely on the server for who wrote a message and what it says.
+Posts and edits in public channels carry a signature of their author. So whoever kept a copy can prove who wrote it, also after it was deleted. The Space's servers check these signatures, your phone doesn't. So in every channel that isn't a private vault, you rely on the server for who wrote a message and what it says. The owner of a Space can also bring posts without a valid signature to a server, because a Space with older posts couldn't move otherwise, so a dishonest owner could add or change posts in somebody's name.
 
 Our program deletes what people edit or delete in a Space, also a photo or a file, from the server's disk within a few minutes, and from its backups after about 9 days.
 
