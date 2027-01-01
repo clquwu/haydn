@@ -670,6 +670,23 @@ class OnlyServerIsTheGatewayTest {
     fun postToBoxOmitsWakeHeaderWithoutAlong() {
         assertNull(postToBoxWakeHeader(null))
     }
+
+    @Test
+    fun onlyAnAccountDeletionSendsTheNote() {
+        val seen = Collections.synchronizedList(mutableListOf<String?>())
+        localServer().onRequest { socket, head, _ ->
+            seen += head.lineSequence().firstOrNull { it.startsWith("$DELETION_NOTE_HEADER:", ignoreCase = true) }?.substringAfter(':')?.trim()
+            socket.reply("204 No Content")
+        }.use { server ->
+            val relay = HttpRelayClient(listOf(server.url), autoTwoHopOhttp = false)
+            runBlocking {
+                relay.deleteAccount(server.url, testMe.accountIdHex, note = "bm90ZQ==") { "proof" }
+                relay.deleteAccount(server.url, testMe.accountIdHex) { "proof" }
+                assertTrue(relay.deletesAccount(server.url, testMe) { "proof" })
+            }
+        }
+        assertEquals(listOf("bm90ZQ==", null, null), seen)
+    }
 }
 
 class SentDraftsTest {

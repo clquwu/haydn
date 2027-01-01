@@ -167,10 +167,15 @@ class HttpRelayClient(
         }
     }
 
-    /** The answer's status. */
-    internal suspend fun deleteAccount(server: String, accountIdHex: String, proofForOp: OperatorProofSigner): Int = withContext(Dispatchers.IO) {
+    /** The answer's status. [note] is sent with the user's own account only, never with a chat's. */
+    internal suspend fun deleteAccount(
+        server: String,
+        accountIdHex: String,
+        note: String? = null,
+        proofForOp: OperatorProofSigner,
+    ): Int = withContext(Dispatchers.IO) {
         requireHex64(accountIdHex, "accountIdHex")
-        val headers = proofHeaderFor(server, proofForOp)
+        val headers = proofHeaderFor(server, proofForOp) + listOfNotNull(note?.let { DELETION_NOTE_HEADER to it })
         sendRaw("POST", "$server/v1/accounts/$accountIdHex/delete", ByteArray(0), null, readTimeoutMs = 30_000, extraHeaders = headers).first
     }
 

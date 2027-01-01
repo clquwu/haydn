@@ -340,12 +340,12 @@ internal val ACCOUNT_IS_GONE = setOf(204, 404, 410)
 /** Whether [server] no longer has this [account]. A 401 can also mean that it has an older list of phones, or that a clock is wrong. */
 internal suspend fun HttpRelayClient.deletesAccount(server: String, account: ChatAccount, proof: OperatorProofSigner): Boolean {
     val id = account.accountIdHex
-    val code = deleteAccount(server, id, proof)
+    val code = deleteAccount(server, id, proofForOp = proof)
     if (code != 401) return code in ACCOUNT_IS_GONE
     when (accountStatus(server, id)) {
         404, 410 -> return true
         200 -> publishAccountStatement(id, account.statementJson, requireAllOperators = true, allowOutage = false, forChat = true)
         else -> return false
     }
-    return deleteAccount(server, id, proof) in ACCOUNT_IS_GONE
+    return deleteAccount(server, id, proofForOp = proof) in ACCOUNT_IS_GONE
 }

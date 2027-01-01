@@ -241,7 +241,8 @@ private suspend fun AndroidHaydnBetaController.deleteOwnOnRelay(server: String):
             shareAccountToDelete(server)
         }
         changeDeletion { it?.asking(server) }
-        when (relay.deleteAccount(server, me, proofSigner("POST", route))) {
+        val note = serializedTx { signDeletionNote(server) }
+        when (relay.deleteAccount(server, me, note, proofSigner("POST", route))) {
             204, 410 -> return DeletionAnswer.DELETED
             401, 404, 409 -> Unit
             else -> return DeletionAnswer.NOT_CONFIRMED
