@@ -140,11 +140,7 @@ internal fun SpaceDesk.sentence(entry: SpaceDesk.Entry, channels: List<SpaceChan
     val channel = "#" + (channels.find { it.channelId == entry.channelId }?.name ?: entry.detail.ifBlank { "a deleted channel" })
     val here = "#" + (channels.find { it.channelId == entry.channelId }?.name ?: "a deleted channel")
     return when (entry.what) {
-        "ban" -> when (entry.detail) {
-            "files" -> "$by banned $whom and deleted their files"
-            "files_later" -> "$by banned $whom. Their files are deleted after a day, unless the ban is removed"
-            else -> "$by banned $whom"
-        }
+        "ban" -> if (entry.detail == "files") "$by banned $whom and deleted their files" else "$by banned $whom"
         "unban" -> "$by removed the ban of $whom"
         "kick" -> "$by removed $whom"
         "timeout" -> "$by put $whom in timeout for ${lengthOf(entry.detail.toLongOrNull() ?: 0)}"
