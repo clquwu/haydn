@@ -11,7 +11,7 @@ import kotlin.test.assertTrue
  * RFC vector verification, security negative-path tests for:
  * - Layer 1: RFC 9106 Argon2id + `.haydn-backup` password identity backup
  * - Layer 2: RFC 5869 HKDF-SHA256 + fixed-size 16 KiB padded recovery directory
- * - Layer 3: Fixed-size 64 KiB padded encrypted message archive chunks & 16 KiB manifest
+ * - Layer 3: Fixed-size 64 KiB padded encrypted message archive chunks & 64 KiB manifest
  */
 class HaydnBackupCryptoTest {
 

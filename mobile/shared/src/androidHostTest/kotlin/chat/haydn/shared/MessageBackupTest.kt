@@ -725,11 +725,11 @@ class MessageBackupTest {
     @Test
     fun aFullBackupKeepsTheNewestMessages() {
         val phone = phone(A)
-        phone.write(*Array(70) { big("m$it", it + 1L) })
+        phone.write(*Array(MAX_ARCHIVE_CHUNKS + 6) { big("m$it", it + 1L) })
         phone.sync()
-        assertEquals((6 until 70).map { "m$it" }.toSet(), restorable(a))
+        assertEquals((6 until MAX_ARCHIVE_CHUNKS + 6).map { "m$it" }.toSet(), restorable(a))
         assertEquals(6L, phone.bundle.appState.messageBackupKeepsSinceMs)
-        phone.write(big("newest", 100))
+        phone.write(big("newest", MAX_ARCHIVE_CHUNKS + 100L))
         phone.sync()
         assertTrue("newest" in restorable(a) && "m6" !in restorable(a))
         assertEquals(MAX_ARCHIVE_CHUNKS, a.chunks.size)
@@ -739,7 +739,7 @@ class MessageBackupTest {
     @Test
     fun onlyMessagesThatStayInTheFullBackupAreCounted() {
         val phone = phone(A)
-        repeat(64) { phone.write(big("m$it", 100L + it)) }
+        repeat(MAX_ARCHIVE_CHUNKS) { phone.write(big("m$it", 100L + it)) }
         phone.sync()
         phone.write(big("late 1", 1), big("late 2", 2), big("new 1", 1_000), big("new 2", 1_001))
         assertEquals(2, phone.sync())
@@ -782,15 +782,16 @@ class MessageBackupTest {
         phone.sync()
         val before = a.uploads
         // Dated a little ahead, as far as a sender can.
-        phone.writeTo("loud", *Array(125) { big("m$it", 1_000_000L + it) })
+        val floodCount = MAX_ARCHIVE_CHUNKS + 61
+        phone.writeTo("loud", *Array(floodCount) { big("m$it", 1_000_000L + it) })
         phone.sync()
         phone.writeTo("c", message("small 6", at = 900))
         phone.sync()
         val kept = restorableMessages(a)
         assertEquals(small.map { it.eventIdHex }.toSet() + "small 6", kept.filter { it.conversationId == "c" }.map { it.eventIdHex }.toSet())
         assertTrue(kept.count { it.conversationId == "loud" } >= MAX_ARCHIVE_CHUNKS - 2, "the rest of the room is still used")
-        assertTrue("m124" in kept.map { it.eventIdHex } && "m0" !in kept.map { it.eventIdHex })
-        assertTrue(a.uploads - before <= 125 + 10, "packing the others again costs little: ${a.uploads - before}")
+        assertTrue("m${floodCount - 1}" in kept.map { it.eventIdHex } && "m0" !in kept.map { it.eventIdHex })
+        assertTrue(a.uploads - before <= floodCount + 10, "packing the others again costs little: ${a.uploads - before}")
         assertEquals(MAX_ARCHIVE_CHUNKS, a.chunks.size)
         val uploads = a.uploads
         assertEquals(0, phone.sync(), "the old ones don't come back")
@@ -811,11 +812,12 @@ class MessageBackupTest {
             val phone = phone(A)
             phone.write(message("old", at = 1))
             phone.sync()
-            phone.flood(groups, 0 until 260)
+            val floodCount = MAX_ARCHIVE_CHUNKS * 3 + 40
+            phone.flood(groups, 0 until floodCount)
             phone.sync()
             val kept = restorable(a)
-            assertTrue("old" in kept && "m259" in kept && "m0" !in kept, "$groups groups")
-            assertTrue(kept.size > 150, "the rest of the room is still used: ${kept.size}")
+            assertTrue("old" in kept && "m${floodCount - 1}" in kept && "m0" !in kept, "$groups groups")
+            assertTrue(kept.size > MAX_ARCHIVE_CHUNKS * 2, "the rest of the room is still used: ${kept.size}")
             assertEquals(0, phone.sync(), "the old ones don't come back")
         }
     }
@@ -1103,9 +1105,9 @@ class MessageBackupTest {
         for (now in listOf(true, false)) {
             servers.values.forEach { it.up = true; it.list = null; it.chunks.clear(); it.broken.clear() }
             val old = phone(B)
-            repeat(64) { old.write(big("m$it", it + 1L)) }
+            repeat(MAX_ARCHIVE_CHUNKS) { old.write(big("m$it", it + 1L)) }
             old.sync()
-            assertEquals(64, b.chunks.size)
+            assertEquals(MAX_ARCHIVE_CHUNKS, b.chunks.size)
             val chunks = b.chunks.toMap()
             val list = b.list
             val oldest = old.bundle.archivedChunkRefs.minBy { it.maxCreatedAtMs }.objectIdHex
@@ -1141,8 +1143,8 @@ class MessageBackupTest {
                 server.chunks += itsChunks
             }
 
-            val all = (0..63).map { "m$it" }.toSet() + "new"
-            syncs(if (now) 2 else 12)
+            val all = (0 until MAX_ARCHIVE_CHUNKS).map { "m$it" }.toSet() + "new"
+            syncs(if (now) 2 else MAX_ARCHIVE_CHUNKS / 8 + 15)
             assertTrue(messages().containsAll(all.map { it.take(3) }), "$now")
             assertTrue(new.bundle.missingBackupChunks.isEmpty() && new.bundle.chunksOverLimit.isEmpty())
             for (server in listOf(a, b)) assertTrue(restorable(server).containsAll(all), "$now")
@@ -1153,12 +1155,12 @@ class MessageBackupTest {
     @Test
     fun aMessageIsAlsoHiddenInAChunkThatStillWaitsForRoom() {
         val old = phone(B)
-        repeat(64) { old.write(big("m$it", it + 1_000L)) }
+        repeat(MAX_ARCHIVE_CHUNKS) { old.write(big("m$it", it + 1_000L)) }
         old.sync()
         b.up = false
         val new = phone(A, B)
         new.commitBundle(new.bundle.withNothingRestoredYet())
-        repeat(64) { new.write(big("n$it", it + 1L)) }
+        repeat(MAX_ARCHIVE_CHUNKS) { new.write(big("n$it", it + 1L)) }
         new.sync()
         b.up = true
         fun waiting() = new.bundle.chunksOverLimit.filter { it.objectIdHex !in new.bundle.missingBackupChunks }
@@ -1172,16 +1174,16 @@ class MessageBackupTest {
         assertTrue(waiting().size >= 40)
         val at = waiting().last().maxCreatedAtMs
         new.hide("m${at - 1_000}")
-        repeat(150) { new.sync(now = false) }
+        repeat(MAX_ARCHIVE_CHUNKS + 100) { new.sync(now = false) }
         assertTrue(new.bundle.chunksOverLimit.isEmpty() && new.bundle.hiddenInBackup.isEmpty())
-        for (server in listOf(a, b)) assertEquals((0..63).map { "m$it" }.toSet() - "m${at - 1_000}", restorable(server).filter { it.startsWith("m") }.toSet())
+        for (server in listOf(a, b)) assertEquals((0 until MAX_ARCHIVE_CHUNKS).map { "m$it" }.toSet() - "m${at - 1_000}", restorable(server).filter { it.startsWith("m") }.toSet())
     }
 
     /** One old chunk that never comes must not keep new messages out of the backup for ever. */
     @Test
     fun afterADayTheBackupGoesOnWithoutAChunkThatFoundNoRoom() {
         val old = phone(B)
-        repeat(64) { old.write(big("m$it", it + 1L)) }
+        repeat(MAX_ARCHIVE_CHUNKS) { old.write(big("m$it", it + 1L)) }
         old.sync()
         val oldest = old.bundle.archivedChunkRefs.minBy { it.maxCreatedAtMs }.objectIdHex
         b.up = false

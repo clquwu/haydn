@@ -17,7 +17,7 @@ import kotlinx.serialization.json.Json
  *   AES-256-GCM + AAD binding `(accountIdHex, slotIdHex, revision)`.
  * - Layer 3 Encrypted Message Archive (on unless the user turns it off): fixed-size 64 KiB padded text chunks with unique
  *   per-chunk keys `HKDF-SHA256(archiveKey, chunkObjectIdHex, "haydn.archive.chunk.v1")` +
- *   16 KiB padded encrypted manifest slot.
+ *   64 KiB padded encrypted manifest slot.
  */
 object RecoveryBackupCrypto {
     const val DIRECTORY_BUCKET_BYTES: Int = 16_384
@@ -26,7 +26,8 @@ object RecoveryBackupCrypto {
      * sees about how long a list is. With 28 bytes of encryption, the last one is the most that a server takes.
      */
     val DIRECTORY_FURTHER_BUCKETS: List<Int> = listOf(32, 64, 128, 256).map { it * 1024 - 28 }
-    const val ARCHIVE_MANIFEST_BUCKET_BYTES: Int = 16_384
+    const val ARCHIVE_MANIFEST_BUCKET_BYTES: Int = 65_536
+    private const val LEGACY_ARCHIVE_MANIFEST_BUCKET_BYTES: Int = 16_384
     const val ARCHIVE_CHUNK_BUCKET_BYTES: Int = 65_536
 
     private val json = Json {
@@ -478,7 +479,10 @@ object RecoveryBackupCrypto {
             aad = archiveManifestAad(accountIdHex, slotIdHex, revision),
         )
         val raw = try {
-            unpadFixedBucket(padded, ARCHIVE_MANIFEST_BUCKET_BYTES)
+            unpadFixedBucket(
+                padded,
+                if (padded.size == LEGACY_ARCHIVE_MANIFEST_BUCKET_BYTES) LEGACY_ARCHIVE_MANIFEST_BUCKET_BYTES else ARCHIVE_MANIFEST_BUCKET_BYTES,
+            )
         } finally {
             padded.fill(0)
         }

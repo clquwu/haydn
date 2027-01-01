@@ -8,8 +8,8 @@ import kotlinx.serialization.Serializable
  * remembers which server has which chunk, and a server only gets the list once it has every chunk on it.
  */
 
-/** The list of chunks has a fixed size and holds about 67. */
-internal const val MAX_ARCHIVE_CHUNKS = 64
+/** Matches the server's cap of 256 chunks (16 MB). The manifest bucket holds all 256. */
+internal const val MAX_ARCHIVE_CHUNKS = 256
 
 private const val MAX_REPLACED_CHUNKS = 64
 private const val MAX_DRAFT_CHUNKS = 16
