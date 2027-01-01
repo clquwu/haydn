@@ -9,16 +9,21 @@ import java.io.ByteArrayOutputStream
 /** Writes progressive JPEGs with jpegli: about a sixth smaller than Android's, and a blurry picture is there long before the
  * whole file. Only writes. Photos of other people are opened by Android. See core/haydn-photo. */
 internal object PhotoWriter {
+    @Volatile internal var logs = false
+    private fun say(text: String, error: Throwable? = null) {
+        if (logs) Log.w("HaydnPhoto", text, error)
+    }
+
     private val isLoaded by lazy {
-        runCatching { System.loadLibrary("haydn_photo") }.onFailure { Log.w("HaydnPhoto", "No library for photos, Android writes them", it) }.isSuccess
+        runCatching { System.loadLibrary("haydn_photo") }.onFailure { say("No library for photos, Android writes them", it) }.isSuccess
     }
 
     /** Null if it doesn't work here. Then Android has to write the photo. */
     fun jpeg(bitmap: Bitmap, quality: Int, fullColor: Boolean): ByteArray? {
         if (!isLoaded || !isSound(bitmap)) return null
         val written = runCatching { write(bitmap, bitmap.allocationByteCount, quality, fullColor, requireNotNull(profile(bitmap.colorSpace)) { "no color profile" }) }
-            .onFailure { Log.w("HaydnPhoto", "A photo couldn't be written, Android writes it", it) }.getOrNull()
-        return written?.takeIf { it.isPictureOf(bitmap.width, bitmap.height) }.also { if (it == null) Log.w("HaydnPhoto", "Android writes this photo") }
+            .onFailure { say("A photo couldn't be written, Android writes it", it) }.getOrNull()
+        return written?.takeIf { it.isPictureOf(bitmap.width, bitmap.height) }.also { if (it == null) say("Android writes this photo") }
     }
 
     private fun isSound(bitmap: Bitmap): Boolean = !bitmap.isRecycled && bitmap.config == Bitmap.Config.ARGB_8888 &&
