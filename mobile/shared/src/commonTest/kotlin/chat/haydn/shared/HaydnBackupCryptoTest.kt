@@ -11,7 +11,7 @@ import kotlin.test.assertTrue
  * RFC vector verification, security negative-path tests for:
  * - Layer 1: RFC 9106 Argon2id + `.haydn-backup` password identity backup
  * - Layer 2: RFC 5869 HKDF-SHA256 + fixed-size 16 KiB padded recovery directory
- * - Layer 3: Fixed-size 64 KiB padded encrypted message archive chunks & 64 KiB manifest
+ * - Layer 3: Fixed-size 64 KiB padded encrypted message archive chunks & 16 KiB / 64 KiB manifest
  */
 class HaydnBackupCryptoTest {
 
@@ -280,7 +280,7 @@ class HaydnBackupCryptoTest {
             slotIdHex = keys.archiveManifestSlotIdHex,
             manifest = manifest,
         )
-        assertEquals(RecoveryBackupCrypto.ARCHIVE_MANIFEST_BUCKET_BYTES + 28, mCt.size)
+        assertEquals(RecoveryBackupCrypto.LEGACY_ARCHIVE_MANIFEST_BUCKET_BYTES + 28, mCt.size)
         val openedManifest = RecoveryBackupCrypto.openArchiveManifest(
             archiveKey = keys.archiveKey,
             accountIdHex = acct,
@@ -300,6 +300,24 @@ class HaydnBackupCryptoTest {
             ).messages
         }
         assertEquals(msgs, recovered)
+
+        // Switching from 48 to 49 chunks steps the manifest bucket from 16 KiB to 64 KiB, and both open.
+        fun ref(n: Int) = ArchiveChunkRef(
+            objectIdHex = n.toString(16).padStart(64, '0'),
+            sha256Hex = n.toString(16).padStart(64, 'a'),
+            messageCount = 1,
+            minCreatedAtMs = 1_766_000_000_000L + n,
+            maxCreatedAtMs = 1_766_000_000_000L + n,
+        )
+        val at48 = manifest.copy(revision = 2, chunks = List(48, ::ref))
+        val sealed48 = RecoveryBackupCrypto.sealArchiveManifest(keys.archiveKey, acct, keys.archiveManifestSlotIdHex, at48)
+        assertEquals(RecoveryBackupCrypto.LEGACY_ARCHIVE_MANIFEST_BUCKET_BYTES + 28, sealed48.size)
+        assertEquals(at48, RecoveryBackupCrypto.openArchiveManifest(keys.archiveKey, acct, keys.archiveManifestSlotIdHex, 2, sealed48))
+
+        val at49 = manifest.copy(revision = 3, chunks = List(49, ::ref))
+        val sealed49 = RecoveryBackupCrypto.sealArchiveManifest(keys.archiveKey, acct, keys.archiveManifestSlotIdHex, at49)
+        assertEquals(RecoveryBackupCrypto.ARCHIVE_MANIFEST_BUCKET_BYTES + 28, sealed49.size)
+        assertEquals(at49, RecoveryBackupCrypto.openArchiveManifest(keys.archiveKey, acct, keys.archiveManifestSlotIdHex, 3, sealed49))
 
         // Swapping chunk ciphertext to another objectId MUST fail SHA-256 + AAD!
         val firstRef = refs.first()

@@ -827,12 +827,14 @@ class MessageBackupTest {
         val phone = phone(A)
         phone.write(message("old", at = 1))
         phone.sync()
-        phone.flood(3, 0 until 180)
+        val before = (MAX_ARCHIVE_CHUNKS - 4) * 3
+        val all = MAX_ARCHIVE_CHUNKS * 3 + 68
+        phone.flood(3, 0 until before)
         phone.sync()
         val list = a.list
         phone.memory = BackupMemory()
         a.broken += a.chunks.keys
-        phone.flood(3, 180 until 260)
+        phone.flood(3, before until all)
         repeat(3) { assertEquals(MessageBackupResult(0, unreadHistory = true, changesWait = true), phone.check(), "it waits") }
         assertEquals(list, a.list)
         fun failsSince() = phone.bundle.appState.messageBackupFailsSinceMs
@@ -846,7 +848,7 @@ class MessageBackupTest {
         a.broken.clear()
         phone.sync()
         assertEquals(0L, failsSince())
-        assertTrue("old" in restorable(a) && "m259" in restorable(a))
+        assertTrue("old" in restorable(a) && "m${all - 1}" in restorable(a))
     }
 
     @Test
@@ -1906,6 +1908,37 @@ class MessageBackupTest {
         a.takesMore = Int.MAX_VALUE
         phone.sync(now = false)
         assertEquals(setOf("first", "m0", "m1", "m2"), restorable(a))
+    }
+
+    @Test
+    fun aFullBackupFitsWithin320ServerChunksAcrossSavesAndManualSync() {
+        a.room = 320
+        val phone = phone(A)
+        phone.write(*Array(MAX_ARCHIVE_CHUNKS) { big("m$it", it + 1L) })
+        phone.sync()
+        assertEquals(MAX_ARCHIVE_CHUNKS, a.chunks.size)
+
+        // Several normal saves replace chunks without exceeding the server cap.
+        repeat(5) {
+            phone.write(big("n$it", 1_000L + it))
+            phone.sync()
+        }
+        assertEquals(MAX_ARCHIVE_CHUNKS, a.chunks.size)
+
+        // Several signed-ahead saves also stay within the spare room.
+        phone.waits = true
+        repeat(5) {
+            phone.write(big("s$it", 2_000L + it))
+            phone.save()
+        }
+        assertTrue(a.chunks.size <= 320)
+
+        // A large manual backup (>64 new chunks) deletes unused chunks between rounds.
+        phone.waits = false
+        phone.write(*Array(80) { big("l$it", 3_000L + it) })
+        phone.sync()
+        assertEquals(MAX_ARCHIVE_CHUNKS, a.chunks.size)
+        assertTrue("l79" in restorable(a))
     }
 
     @Test

@@ -17,7 +17,7 @@ import kotlinx.serialization.json.Json
  *   AES-256-GCM + AAD binding `(accountIdHex, slotIdHex, revision)`.
  * - Layer 3 Encrypted Message Archive (on unless the user turns it off): fixed-size 64 KiB padded text chunks with unique
  *   per-chunk keys `HKDF-SHA256(archiveKey, chunkObjectIdHex, "haydn.archive.chunk.v1")` +
- *   64 KiB padded encrypted manifest slot.
+ *   16 KiB (up to 48 chunks) or 64 KiB padded encrypted manifest slot.
  */
 object RecoveryBackupCrypto {
     const val DIRECTORY_BUCKET_BYTES: Int = 16_384
@@ -27,7 +27,8 @@ object RecoveryBackupCrypto {
      */
     val DIRECTORY_FURTHER_BUCKETS: List<Int> = listOf(32, 64, 128, 256).map { it * 1024 - 28 }
     const val ARCHIVE_MANIFEST_BUCKET_BYTES: Int = 65_536
-    private const val LEGACY_ARCHIVE_MANIFEST_BUCKET_BYTES: Int = 16_384
+    const val LEGACY_ARCHIVE_MANIFEST_BUCKET_BYTES: Int = 16_384
+    const val SMALL_ARCHIVE_MANIFEST_CHUNKS: Int = 48
     const val ARCHIVE_CHUNK_BUCKET_BYTES: Int = 65_536
 
     private val json = Json {
@@ -446,12 +447,18 @@ object RecoveryBackupCrypto {
     ): ByteArray {
         require(archiveKey.size == 32) { "Archive key must be 32 bytes" }
         require(manifest.revision >= 1L) { "Archive manifest revision must be >= 1" }
+        // Keep manifests up to 48 chunks in the 16 KiB bucket so older servers and smaller backups stay compact.
+        val bucketBytes = if (manifest.chunks.size <= SMALL_ARCHIVE_MANIFEST_CHUNKS) {
+            LEGACY_ARCHIVE_MANIFEST_BUCKET_BYTES
+        } else {
+            ARCHIVE_MANIFEST_BUCKET_BYTES
+        }
         // The chunks go first. Of what was hidden and then of what was replaced, the newest that still fit.
-        fun ArchiveManifestPayload.room() = ARCHIVE_MANIFEST_BUCKET_BYTES - 4 - json.encodeToString(this).encodeToByteArray().size
+        fun ArchiveManifestPayload.room() = bucketBytes - 4 - json.encodeToString(this).encodeToByteArray().size
         val bare = manifest.copy(hidden = emptyList(), replaced = emptyList())
         val withHidden = bare.copy(hidden = manifest.hidden.asReversed().fitting(bare.room()).asReversed())
         val raw = json.encodeToString(withHidden.copy(replaced = manifest.replaced.asReversed().fitting(withHidden.room()).asReversed())).encodeToByteArray()
-        val padded = padToFixedBucket(raw, ARCHIVE_MANIFEST_BUCKET_BYTES)
+        val padded = padToFixedBucket(raw, bucketBytes)
         try {
             return PlatformCrypto.aes256GcmEncrypt(
                 key32 = archiveKey,
