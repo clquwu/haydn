@@ -49,16 +49,18 @@ class LostMessagesTest {
         assertEquals("both", read(null, forgot = false))
         assertEquals("first", read(CoppiceCommandError("transport_unavailable"), forgot = false), "it may still have them")
         assertEquals("given up", read(CoppiceCommandError("transport_unavailable"), forgot = true))
-        assertFailsWith<CoppiceCommandError> { read(CoppiceCommandError("unauthorized"), forgot = true) }
+        assertEquals("given up", read(CoppiceCommandError("unauthorized"), forgot = true))
+        assertEquals("first", read(CoppiceCommandError("unauthorized"), forgot = false))
+        assertFailsWith<AccountPinConflict> { read(AccountPinConflict(), forgot = true) }
     }
 
     @Test
     fun workThatTheSdkPutOffIsFinished() {
-        fun retries(vararg unfinished: Boolean, problem: String? = null): Int {
+        fun retries(vararg unfinished: Boolean, problem: Exception? = null): Int {
             var n = 0
             finishWork(unfinished[0], { it }) { op ->
                 assertEquals("retry", op)
-                problem?.let { throw CoppiceCommandError(it) }
+                problem?.let { throw it }
                 unfinished.getOrElse(++n) { false }
             }
             return n
@@ -66,8 +68,18 @@ class LostMessagesTest {
         assertEquals(0, retries(false))
         assertEquals(2, retries(true, true, false))
         assertEquals(4, retries(true, true, true, true, true, true), "not for ever")
-        assertEquals(0, retries(true, problem = "transport_unavailable"))
-        assertFailsWith<CoppiceCommandError> { retries(true, problem = "conflict") }
+        assertEquals(0, retries(true, problem = CoppiceCommandError("transport_unavailable")))
+        assertEquals(0, retries(true, problem = CoppiceCommandError("unauthorized")))
+        assertFailsWith<AccountPinConflict> { retries(true, problem = AccountPinConflict()) }
+    }
+
+    @Test
+    fun onlyAccountPinConflictIsAPinProblem() {
+        for (code in listOf("unauthorized", "conflict", "malformed", "authentication", "transport_unavailable", "limit")) {
+            assertFalse(CoppiceCommandError(code).isPinProblem(), code)
+            assertFalse(org.coppice.client.CoppiceFailure(code, "msg").isPinProblem(), code)
+        }
+        assertTrue(AccountPinConflict().isPinProblem())
     }
 
     @Test

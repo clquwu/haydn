@@ -463,6 +463,12 @@ internal suspend fun AndroidHaydnBetaController.reconcileOutboxDrafts(
     return !isQuarantined && !isConversationFenced(meta.groupIdHex)
 }
 
+/** This phone and the SDK know different device lists of one account. Nothing a server says alone leads to this. */
+internal class AccountPinConflict(cause: Throwable? = null) : IllegalStateException("The device lists don’t match", cause)
+
+internal val Throwable.sdkCode: String? get() = (this as? CoppiceFailure)?.code ?: (this as? CoppiceCommandError)?.code
+internal fun Throwable.isPinProblem(): Boolean = this is AccountPinConflict
+
 /**
  * Audit M-02 / R3-M02 / R4-H03 / R5-H09: verify & reconcile native endpoint pins for BOTH self & peer
  * BEFORE any flush-capable endpoint operation (`send`, `poll_delivery`, `retire_sends`), observing any
@@ -493,12 +499,12 @@ internal fun AndroidHaydnBetaController.reconcileEndpointAccountPins(
     if (meNativeRev > myLatestMeta.revision ||
         (meNativeRev == myLatestMeta.revision && meNativeDigest.isNotEmpty() && meNativeDigest != myLatestMeta.digestHex)
     ) {
-        throw CoppiceCommandError("conflict")
+        throw AccountPinConflict()
     }
     if (peerNativeRev > peerLatestMeta.revision ||
         (peerNativeRev == peerLatestMeta.revision && peerNativeDigest.isNotEmpty() && peerNativeDigest != peerLatestMeta.digestHex)
     ) {
-        throw CoppiceCommandError("conflict")
+        throw AccountPinConflict()
     }
 
     val myNews = myStmt.takeIf { myLatestMeta.revision > meNativeRev }
@@ -516,7 +522,12 @@ internal fun AndroidHaydnBetaController.reconcileEndpointAccountPins(
     }
 
     for (s in listOfNotNull(myNews, peerNews)) {
-        decodeOk(ep.call(JSONObject().put("op", "observe_account").put("statement", JSONObject(s)).toString().toByteArray()))
+        try {
+            decodeOk(ep.call(JSONObject().put("op", "observe_account").put("statement", JSONObject(s)).toString().toByteArray()))
+        } catch (e: Exception) {
+            if (e.sdkCode in setOf("unauthorized", "conflict")) throw AccountPinConflict(e)
+            throw e
+        }
     }
 
     // Audit R5-H09: mandatory post-observe exact `(revision, digest)` verification!
@@ -526,7 +537,7 @@ internal fun AndroidHaydnBetaController.reconcileEndpointAccountPins(
     val mePostRev = mePostPin?.optLong("revision", 0L) ?: 0L
     val mePostDigest = mePostPin?.optString("digest", "").orEmpty()
     if (mePostRev != myLatestMeta.revision || mePostDigest != myLatestMeta.digestHex) {
-        throw CoppiceCommandError("conflict")
+        throw AccountPinConflict()
     }
     val peerPostPin = decodeOk(
         ep.call(JSONObject().put("op", "account_status").put("account", meta.peerSide).toString().toByteArray()),
@@ -534,7 +545,7 @@ internal fun AndroidHaydnBetaController.reconcileEndpointAccountPins(
     val peerPostRev = peerPostPin?.optLong("revision", 0L) ?: 0L
     val peerPostDigest = peerPostPin?.optString("digest", "").orEmpty()
     if (peerPostRev != peerLatestMeta.revision || peerPostDigest != peerLatestMeta.digestHex) {
-        throw CoppiceCommandError("conflict")
+        throw AccountPinConflict()
     }
 }
 
@@ -555,16 +566,9 @@ internal suspend fun AndroidHaydnBetaController.retireContiguousPrefixOnEndpoint
             reconcileEndpointAccountPins(ep, meta, myStmt, peerStmt)
             decodeOk(ep.call(JSONObject().put("op", "retire_sends").put("through", throughSeq).toString().toByteArray()))
         }
-    } catch (cf: CoppiceFailure) {
-        if (cf.code == "unauthorized" || cf.code == "conflict") {
-            engageEgressFenceAndKeyChanged(meta.groupIdHex, "Account pin conflict during retire_sends")
-        }
-        throw cf
-    } catch (ce: CoppiceCommandError) {
-        if (ce.code == "unauthorized" || ce.code == "conflict") {
-            engageEgressFenceAndKeyChanged(meta.groupIdHex, "Account pin conflict during retire_sends")
-        }
-        throw ce
+    } catch (e: AccountPinConflict) {
+        engageEgressFenceAndKeyChanged(meta.groupIdHex, "Account pin conflict during retire_sends")
+        throw e
     }
 }
 
@@ -577,9 +581,6 @@ internal suspend fun AndroidHaydnBetaController.transmitImmutableDraft(
     meta: ConversationCryptoMeta,
     draft: PersistedOutboxDraft,
 ): SendTry {
-    fun failed(code: String) =
-        if (code == "unauthorized" || code == "conflict") SendTry(BetaDeliveryStatus.QUARANTINED_REVOKED, draft.coppiceMessageIdHex)
-        else SendTry(BetaDeliveryStatus.QUEUED_OFFLINE, draft.coppiceMessageIdHex)
     if (isConversationFenced(meta.groupIdHex)) {
         return SendTry(BetaDeliveryStatus.QUARANTINED_REVOKED, draft.coppiceMessageIdHex)
     }
@@ -649,7 +650,7 @@ internal suspend fun AndroidHaydnBetaController.transmitImmutableDraft(
             )
             val existingOp = if (existingRes.isNull("operation")) null else existingRes.getJSONObject("operation")
             if (existingOp != null && existingOp.optBoolean("abandoned", false)) {
-                throw CoppiceCommandError("conflict")
+                return@withEndpoint null
             }
             val existingMsgId = if (existingOp != null && !existingOp.isNull("message_id")) {
                 existingOp.optString("message_id", "")
@@ -675,12 +676,9 @@ internal suspend fun AndroidHaydnBetaController.transmitImmutableDraft(
         val status = if (sent) BetaDeliveryStatus.SENT_TO_RELAY else BetaDeliveryStatus.QUEUED_OFFLINE
         if (sent) wakePeer(meta, exactEventBytes)
         SendTry(status, msgId)
-    } catch (cf: CoppiceFailure) {
-        logSendFailure(draft.sequence, cf)
-        failed(cf.code)
-    } catch (ce: CoppiceCommandError) {
-        logSendFailure(draft.sequence, ce)
-        failed(ce.code)
+    } catch (e: AccountPinConflict) {
+        logSendFailure(draft.sequence, e)
+        SendTry(BetaDeliveryStatus.QUARANTINED_REVOKED, draft.coppiceMessageIdHex)
     } catch (t: Throwable) {
         logSendFailure(draft.sequence, t)
         SendTry(BetaDeliveryStatus.QUEUED_OFFLINE, draft.coppiceMessageIdHex)
@@ -748,9 +746,6 @@ internal fun <T> finishWork(report: T, isUnfinished: (T) -> Boolean, endpoint: (
     }
 }
 
-private fun Throwable.isPinProblem(): Boolean =
-    ((this as? CoppiceFailure)?.code ?: (this as? CoppiceCommandError)?.code) in setOf("unauthorized", "conflict")
-
 /**
  * After [first], the messages of a chat's first server, asks the other server for the missing ones before they are given
  * up. [again] gives them up at the first one, because the other server [forgotIt]: it doesn't know the chat any more.
@@ -814,7 +809,7 @@ internal suspend fun AndroidHaydnBetaController.pollConversationMessages(meta: C
                 try {
                     allRead = readAll() && allRead
                 } catch (e: CoppiceFailure) {
-                    if (!isLast || e.code == "unauthorized" || e.code == "conflict") throw e
+                    if (!isLast) throw e
                     everyoneAnswered = false
                     // Once it is back, it says whether it has anything.
                     allRead = allRead && serverOutages.isSilent(OhttpRoutingPolicy.normalizeOrigin(server ?: meta.originOperatorUrl))
@@ -843,24 +838,18 @@ internal suspend fun AndroidHaydnBetaController.pollConversationMessages(meta: C
                 page, { readFrom(other, isLast = true, others = true) }, { readFrom(inboxes[0], isLast = false, others = true) },
             ) { without.lastOrNull() == true }
         } catch (e: Exception) {
-            if (inboxes.size < 2 || without.isEmpty() || e.isPinProblem()) throw e
-            val page = runCatching { readFrom(inboxes[1], isLast = true, others = without.last() || isGivenUp(inboxes[0].trim().trimEnd('/'))) }
+            val isBadAnswer = e.sdkCode in setOf("unauthorized", "conflict", "malformed", "authentication")
+            if (inboxes.size < 2 || e.isPinProblem() || (without.isEmpty() && !isBadAnswer)) throw e
+            val page = runCatching { readFrom(inboxes[1], isLast = true, others = without.lastOrNull() == true || isGivenUp(inboxes[0].trim().trimEnd('/'))) }
             when {
                 without == listOf(true, true) -> refusedChats += meta.groupIdHex
                 without == listOf(false, true) || (without == listOf(true) && page.isSuccess) -> chatsLostByServer += meta.groupIdHex
             }
             page.getOrThrow()
         }
-    } catch (cf: CoppiceFailure) {
-        if (cf.code == "unauthorized" || cf.code == "conflict") {
-            engageEgressFenceAndKeyChanged(meta.groupIdHex, "Account pin conflict during message poll")
-        }
-        throw cf
-    } catch (ce: CoppiceCommandError) {
-        if (ce.code == "unauthorized" || ce.code == "conflict") {
-            engageEgressFenceAndKeyChanged(meta.groupIdHex, "Account pin conflict during message poll")
-        }
-        throw ce
+    } catch (e: AccountPinConflict) {
+        engageEgressFenceAndKeyChanged(meta.groupIdHex, "Account pin conflict during message poll")
+        throw e
     } finally {
         // Saved, because the SDK only says it once.
         if (hasGap != (meta.groupIdHex in bundle.chatsWithGap)) runCatching {
