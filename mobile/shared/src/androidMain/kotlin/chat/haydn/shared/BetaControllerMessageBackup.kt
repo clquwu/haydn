@@ -23,7 +23,7 @@ private const val LONGEST_RESTORE_RETRY_MS = 3_600_000L
 private const val HOUR_MS = 3_600_000L
 private const val DAY_MS = 24 * HOUR_MS
 /** In the background, each chunk comes up once in so many days. */
-private const val CHECK_CHUNKS_IN_DAYS = 40
+internal const val CHECK_CHUNKS_IN_DAYS = 40
 /** A server that was restored from its own backup can miss what it once confirmed. */
 private const val LOOK_AGAIN_MS = DAY_MS
 private const val DELETE_DAILY_AFTER_MS = 30 * DAY_MS

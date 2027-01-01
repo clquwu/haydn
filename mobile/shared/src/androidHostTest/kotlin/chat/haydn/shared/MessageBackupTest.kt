@@ -420,10 +420,10 @@ class MessageBackupTest {
     @Test
     fun aLostPartIsNoticedInTheBackground() {
         val phone = phone(A, B)
-        repeat(31) { phone.write(big("m$it", it + 1L)) }
+        repeat(CHECK_CHUNKS_IN_DAYS + 1) { phone.write(big("m$it", it + 1L)) }
         phone.sync()
         // Each day, others are looked at.
-        val today = (PlatformCrypto.nowEpochMillis() / (24 * 3_600_000L) % 30).toInt()
+        val today = (PlatformCrypto.nowEpochMillis() / (24 * 3_600_000L) % CHECK_CHUNKS_IN_DAYS).toInt()
         val lost = phone.bundle.archivedChunkRefs[today].objectIdHex
         val chunk = a.chunks.getValue(lost)
         a.chunks.remove(lost)
@@ -436,7 +436,7 @@ class MessageBackupTest {
         a.broken.clear()
         phone.memory = BackupMemory()
         phone.sync(now = false)
-        assertEquals(31, restorable(a).size, "the day only counts once the server answered")
+        assertEquals(CHECK_CHUNKS_IN_DAYS + 1, restorable(a).size, "the day only counts once the server answered")
         assertTrue(chunk.contentEquals(a.chunks[lost]))
         a.requests = 0
         repeat(5) {
