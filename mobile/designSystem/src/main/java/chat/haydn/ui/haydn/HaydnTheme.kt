@@ -17,6 +17,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.InterceptPlatformTextInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.Font
 import androidx.compose.ui.text.font.FontFamily
@@ -206,7 +207,7 @@ fun HaydnTheme(
                 extraLarge = RoundedCornerShape(28.dp),
             ),
             motionScheme = MotionScheme.expressive(),
-            content = content,
+            content = { InterceptPlatformTextInput(NoLearning, content) },
         )
     }
 }

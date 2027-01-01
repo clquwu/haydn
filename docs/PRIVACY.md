@@ -294,6 +294,8 @@ Messages and keys are stored encrypted, and Android leaves them out of its cloud
 
 **Editing a message, or deleting it for everyone,** changes it on every phone in the chat as soon as that phone is online. The message backups change with the next one that each phone makes, usually within 8 hours, so that the servers can't tell from the time who is in the chat. Everybody sees that a message was edited or deleted. Somebody may have read it before, or kept a copy. The servers keep the encrypted message or file, which they can't read, for as long as the table above says.
 
+**Your keyboard app sees what you type,** in Haydn as in every app. Haydn asks it not to learn from that. Most keyboards follow this, but Haydn can't check it. So use a keyboard that you trust.
+
 ## Crash reports
 
 After Haydn failed, it asks whether it may send a report. **Nothing is sent before you say yes.** **See what’s in it** shows the whole report first.
