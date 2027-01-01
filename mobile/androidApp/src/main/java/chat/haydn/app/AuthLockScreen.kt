@@ -136,7 +136,7 @@ internal fun HaydnAuthLockScreen(
                 ) {
                     Text("Unlock Haydn", textAlign = TextAlign.Center)
                 }
-                if (failure?.passkeyLost == true || wordsInstead) {
+                if (failure?.passkeyLost == true || (wordsInstead && state.passkeyEnabled)) {
                     Column(
                         Modifier.widthIn(max = 400.dp),
                         verticalArrangement = Arrangement.spacedBy(12.dp),

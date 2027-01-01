@@ -58,11 +58,6 @@ internal class WebSocketConnection(
 
     class WsFrame(val fin: Boolean, val opcode: Int, val payload: ByteArray)
 
-    companion object {
-        /** Only test builds and host tests have servers without TLS. The controller turns this off in all others. */
-        @Volatile internal var allowsPlain = true
-    }
-
     private val rng = SecureRandom()
     private val writes = WatchedWrites()
     private val writeLock = Any()
@@ -270,5 +265,8 @@ internal class WebSocketConnection(
 
     companion object {
         private const val WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+        /** Only test builds and host tests have servers without TLS. The controller turns this off in all others. */
+        @Volatile internal var allowsPlain = true
     }
 }

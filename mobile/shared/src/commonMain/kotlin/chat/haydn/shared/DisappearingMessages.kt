@@ -35,7 +35,7 @@ object DisappearingMessages {
     fun endedEarly(event: HaydnEvent, nowMs: Long): Long? {
         val expires = event.expiresAtMs ?: return null
         val lasts = expires - event.createdAtMs
-        val isMessage = event.kind is EventKind.Text || event.kind is EventKind.VoiceNote || event.kind is EventKind.ViewOnce || event.kind is EventKind.FileCard
+        val isMessage = event.kind is EventKind.Text || event.kind is EventKind.VoiceNote || event.kind is EventKind.ViewOnce || event.kind is EventKind.FileCard || event.kind is EventKind.LargeFile
         return if (isMessage && lasts > 0 && expires <= nowMs) nowMs + lasts else null
     }
 

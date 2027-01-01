@@ -1121,7 +1121,11 @@ class AndroidHaydnBetaController(
                 val resumed = resumeRes.getOrDefault(false)
                 resumeRes.exceptionOrNull()?.let {
                     if (it.saysKeysWait() || stateStore.keysWait()) throw it
-                    restoreErrorMsg = HaydnErrorCopy.account(it, restoring = true, reason = whyUnreachable(_state.value, it))
+                    restoreErrorMsg = HaydnErrorCopy.account(
+                        it,
+                        restoring = true,
+                        reason = whyUnreachable(_state.value.copy(socks5ProxyAddress = WayOut.now?.proxy.orEmpty()), it),
+                    )
                 }
                 restoreStillPending = !resumed && stateStore.readPendingRestoreTransaction() != null
             }

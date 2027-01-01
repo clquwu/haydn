@@ -43,7 +43,7 @@ internal fun AskBeforeLinks(asks: Boolean, content: @Composable () -> Unit) {
         AlertDialog(
             onDismissRequest = { gate.answer(false) },
             title = { Text("Open this link?") },
-            text = { Text("$address\n\nIt opens in your browser, not through Haydn. The website then sees your IP address.") },
+            text = { Text("It opens in your browser, not through Haydn. The website then sees your IP address.\n\n$address") },
             confirmButton = {
                 TextButton({
                     if (!gate.answer(true)) {
