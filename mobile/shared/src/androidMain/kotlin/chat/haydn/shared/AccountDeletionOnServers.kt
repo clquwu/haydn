@@ -50,9 +50,7 @@ internal suspend fun AndroidHaydnBetaController.noteDeletedContact(accountIdHex:
 /** Their servers said that the account was deleted, and all of them have it after all. What wasn't sent stays unsent. */
 internal fun PersistedBetaBundle.withContactBack(
     account: String,
-    devicesOf: (String) -> Set<String> = { id ->
-        peerStatementsJson[id]?.let { runCatching { verifyStatementJsonAndMeta(id, it, previousJson = null).deviceIds }.getOrNull() }.orEmpty()
-    },
+    devicesOf: (String) -> Set<String>,
 ): PersistedBetaBundle {
     val reopened = appState.conversations.filter {
         !it.isGroup && it.peerAccountIdHex == account && it.archiveDividerNote == HaydnErrorCopy.CONTACT_DELETED
@@ -98,7 +96,11 @@ internal suspend fun AndroidHaydnBetaController.lookAgainForDeletedContacts() {
         val servers = chats.values.flatMap { listOf(it.originOperatorUrl, it.secondOperatorUrl) }
             .map { it.trim().trimEnd('/') }.filter { it.isNotEmpty() }.distinct()
         if (!saysAccountIsThere(servers.map { relayClientForChat(it).accountStatus(it, account) })) continue
-        val updated = bundle.withContactBack(account)
+        val updated = bundle.withContactBack(account) { id ->
+            bundle.peerStatementsJson[id]
+                ?.let { runCatching { verifyStatementJsonAndMeta(id, it, previousJson = null).deviceIds }.getOrNull() }
+                .orEmpty()
+        }
         if (updated !== bundle) {
             commitBundle(updated)
             chats.keys.filter { updated.conversationMeta[it]?.egressFenced != true }.forEach { liveFencedConversations -= it }
