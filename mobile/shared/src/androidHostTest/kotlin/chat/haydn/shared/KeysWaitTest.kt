@@ -57,4 +57,13 @@ class KeysWaitTest {
         assertFalse(HaydnAppState(storageInitState = StorageInitState.WAITS_FOR_UNLOCK).accountLost)
         assertFalse(HaydnAppState(storageInitState = StorageInitState.LOCKED_OR_CORRUPTED).accountLost)
     }
+
+    @Test
+    fun a_full_phone_never_loses_the_account() {
+        val unknown = IllegalStateException("unknown")
+        assertTrue(unknown.losesAccount(isFull = false) { it is NotAuthenticated })
+        assertFalse(unknown.losesAccount(isFull = true) { it is NotAuthenticated })
+        assertFalse(IOException("boom").losesAccount(isFull = false) { it is NotAuthenticated })
+        assertFalse(IOException("boom").losesAccount(isFull = true) { it is NotAuthenticated })
+    }
 }

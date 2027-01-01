@@ -1134,7 +1134,7 @@ class AndroidHaydnBetaController(
                     hasPendingRestore = true,
                     // Otherwise it opens once the servers answer.
                     accountLost = hasState && (pendingRestore?.wasLockedOrCorrupted == true ||
-                        (stateStore.loadResult() as? BundleLoadResult.Unreadable)?.cause?.leavesAccountWhole() == false),
+                        (stateStore.loadResult() as? BundleLoadResult.Unreadable)?.cause?.let { it.losesAccount(it.saysPhoneFull()) } == true),
                     relayUrls = txRelays,
                     socks5ProxyAddress = WayOut.now?.proxy.orEmpty(),
                     lastError = restoreErrorMsg ?: HaydnErrorCopy.SETUP_PENDING,
@@ -1236,12 +1236,20 @@ class AndroidHaydnBetaController(
             serverKeyring.clear()
             _state.value = if (t.saysKeysWait() || isPhoneLocked() || stateStore.keysWait()) {
                 HaydnAppState(storageInitState = StorageInitState.WAITS_FOR_UNLOCK, socks5ProxyAddress = proxy, lastError = HaydnErrorCopy.UNLOCK_ONCE)
-            } else HaydnAppState(
-                storageInitState = StorageInitState.LOCKED_OR_CORRUPTED,
-                accountLost = !t.leavesAccountWhole(),
-                socks5ProxyAddress = proxy,
-                lastError = if (t is OldAccountException) t.userMessage else HaydnErrorCopy.ACCOUNT_UNAVAILABLE,
-            )
+            } else {
+                // SQLite and the SDK don't always say it.
+                val isFull = t.saysPhoneFull() || runCatching { stateStore.freeBytes() < 10L * 1024 * 1024 }.getOrDefault(false)
+                HaydnAppState(
+                    storageInitState = StorageInitState.LOCKED_OR_CORRUPTED,
+                    accountLost = t.losesAccount(isFull),
+                    socks5ProxyAddress = proxy,
+                    lastError = when {
+                        t is OldAccountException -> t.userMessage
+                        isFull -> HaydnErrorCopy.PHONE_FULL
+                        else -> HaydnErrorCopy.ACCOUNT_UNAVAILABLE
+                    },
+                )
+            }
         }
     }
 
