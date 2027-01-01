@@ -369,6 +369,8 @@ class HttpSpaceClient(
         block: suspend (hub: String) -> T,
     ): Pair<String, T> = withContext(Dispatchers.IO) {
         var lastErr: Throwable? = null
+        /** "Full" is an answer, so a later server that is down doesn't hide it. */
+        fun note(e: Throwable) { if ((lastErr as? SpaceHttpStatusException)?.statusCode != 507) lastErr = e }
         for (rawHub in hubs) {
             val hub = rawHub.trim().trimEnd('/')
             if (hub.isEmpty()) continue
@@ -384,22 +386,22 @@ class HttpSpaceClient(
                         return@withContext hub to block(hub)
                     } catch (retryErr: SpaceHttpStatusException) {
                         if (retryErr.statusCode in 400..499) throw retryErr
-                        lastErr = retryErr
+                        note(retryErr)
                         continue
                     } catch (retryErr: NotDoneException) {
                         throw retryErr
                     } catch (retryErr: Throwable) {
-                        lastErr = retryErr
+                        note(retryErr)
                         continue
                     }
                 }
                 // Audit H12: NEVER fail over deterministic 4xx client/permission/rate-limit errors to another hub!
                 if (e.statusCode in 400..499) throw e
-                lastErr = e
+                note(e)
             } catch (e: NotDoneException) {
                 throw e
             } catch (t: Throwable) {
-                lastErr = t
+                note(t)
             }
         }
         throw lastErr ?: IOException("No reachable Space hub configured")

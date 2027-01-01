@@ -89,6 +89,7 @@ object HaydnErrorCopy {
     internal const val MOST_FOREVER = "Not sent. You have no room left in channels that keep files forever. Use another channel, or delete some of your files here."
     internal const val NEW_HERE = "Not sent. This Space asks new members to wait before they send files. You can write already."
     internal const val NO_ROOM = "Not sent. This Space has no room for more files."
+    internal const val SPACE_FULL = "Not sent. This Space is full. Its admins can make room."
     internal const val NO_ROOM_ON_SERVERS = "Not sent. Your servers have no room for it now. Try later or send a smaller one."
     internal const val NO_ROOM_FOR_ME = "Not sent. Your files fill all your room on the servers. The oldest go after a week."
     internal const val SERVER_SHOWED_OTHER_KEY = "Not sent. Haydn doesn’t trust a server of yours with files now. Try another server."

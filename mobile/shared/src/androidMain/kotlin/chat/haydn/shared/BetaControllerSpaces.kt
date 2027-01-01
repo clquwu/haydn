@@ -449,6 +449,7 @@ internal suspend fun sendInOrder(
                 423 -> refuse(post, timeout())
                 401, 408 -> return false
                 in 400..499 -> refuse(post, HaydnErrorCopy.NOT_POSTED)
+                507 -> refuse(post, HaydnErrorCopy.SPACE_FULL)
                 else -> return false
             }
         } catch (e: NotDoneException) {

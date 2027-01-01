@@ -130,6 +130,59 @@ class SpaceRetriesTest {
     }
 
     @Test
+    fun aPostToAFullSpaceSaysSoAndDoesNotHoldUpTheNext() = runTest {
+        val waiting = mutableListOf(
+            WaitingPost("general", "first", eventId = "e1", atMs = 1),
+            WaitingPost("general", "second", eventId = "e2", atMs = 2),
+        )
+        val refused = mutableListOf<Pair<String, String>>()
+        val sent = mutableListOf<String>()
+        assertTrue(
+            sendInOrder(
+                next = { waiting.firstOrNull { it.problem == null } },
+                send = { post ->
+                    waiting.remove(post)
+                    if (post.eventId == "e1") throw SpaceHttpStatusException(507, "")
+                    sent += post.eventId
+                },
+                refuse = { post, why ->
+                    refused += post.eventId to why
+                    waiting += post.copy(problem = why)
+                },
+                tooFast = { HaydnErrorCopy.TOO_FAST },
+            ),
+        )
+        assertEquals(listOf("e1" to HaydnErrorCopy.SPACE_FULL), refused)
+        assertEquals(listOf("e2"), sent)
+    }
+
+    @Test
+    fun aFullServerAnswerIsNotHiddenByADeadBackup() = runBlocking {
+        val mine = "aa".repeat(16)
+        val full = localServer().onRequest { socket, _, _ -> socket.reply("507 Insufficient Storage") }
+        val ok = localServer().onRequest { socket, _, _ ->
+            val event = SpaceMessageInfo(seq = 1, spaceId = "s", channelId = "general", eventId = mine, authorAccountHex = "me", authorName = "Me", body = "hi", createdAtMs = 1)
+            socket.reply("200 OK", Json.encodeToString(event).toByteArray())
+        }
+        val down = localServer()
+        val downClient = hubs(full, down)
+        val downUrl = down.url
+        down.close()
+        full.use { ok.use {
+            assertEquals(
+                507,
+                assertFailsWith<SpaceHttpStatusException> {
+                    downClient.postMessage(listOf(full.url, downUrl), "s", "general", mine, "hi", SpaceChannelPrivacyTier.MEMBERS_ONLY)
+                }.statusCode,
+            )
+            assertEquals(
+                ok.url,
+                hubs(full, ok).postMessage(listOf(full.url, ok.url), "s", "general", mine, "hi", SpaceChannelPrivacyTier.MEMBERS_ONLY).first,
+            )
+        } }
+    }
+
+    @Test
     fun postsWrittenWhileAHubFailsDoNotAllTryAtOnce() = runTest {
         val waiting = ArrayDeque<Int>()
         val arrived = mutableListOf<Int>()
