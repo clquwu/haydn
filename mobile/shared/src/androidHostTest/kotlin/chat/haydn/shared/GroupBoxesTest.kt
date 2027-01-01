@@ -597,4 +597,51 @@ class GroupBoxesTest {
         assertEquals("stmt", old.statement)
         assertEquals("proof", old.proof)
     }
+
+    @Test
+    fun aMessageIsOnlyMarkedSeenOnceTakenIn() = runBlocking {
+        var marked = false
+        assertFailsWith<kotlinx.coroutines.CancellationException> {
+            takenIn({ throw kotlinx.coroutines.CancellationException("closed") }) { marked = true }
+        }
+        assertFalse(marked)
+        assertFailsWith<IOException> {
+            takenIn({ throw IOException("save failed") }) { marked = true }
+        }
+        assertFalse(marked)
+        assertTrue(takenIn({ true }) { marked = true })
+        assertTrue(marked)
+    }
+
+    @Test
+    fun heldPostsStayWhenStoppedOrHeldAgain() = runBlocking {
+        val p1 = HeldPost("m1", 1, 1)
+        val p2 = HeldPost("m2", 2, 2)
+        val p3 = HeldPost("m3", 3, 3)
+        val held = mutableListOf(p1, p2, p3)
+        val looking = HashSet<String>()
+        assertFailsWith<IOException> {
+            handleHeld(
+                posts = held.toList(),
+                lookingAt = looking,
+                handle = { post ->
+                    if (post == p2) throw IOException("stopped")
+                    true
+                },
+                remove = { post -> held.removeAll { it.message == post.message } },
+            )
+        }
+        assertEquals(listOf("m2", "m3"), held.map { it.message })
+        assertTrue(looking.isEmpty())
+
+        // A post that is held again stays.
+        handleHeld(
+            posts = held.toList(),
+            lookingAt = looking,
+            handle = { post -> post != p2 },
+            remove = { post -> held.removeAll { it.message == post.message } },
+        )
+        assertEquals(listOf("m2"), held.map { it.message })
+        assertTrue(looking.isEmpty())
+    }
 }

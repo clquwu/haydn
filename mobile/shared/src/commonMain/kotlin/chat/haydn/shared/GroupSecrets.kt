@@ -328,7 +328,9 @@ data class GroupSecrets(
 
     fun withHeld(message: ByteArray, atMs: Long, nowMs: Long, needsKeyOf: String = "", fromNodes: Boolean = false): GroupSecrets {
         val text = Base64.encode(message)
-        if (held.any { it.message == text }) return this
+        if (held.any { it.message == text }) {
+            return copy(held = held.map { if (it.message == text) it.copy(needsKeyOf = needsKeyOf) else it })
+        }
         var chars = 0
         return copy(held = (held + HeldPost(text, atMs, nowMs, needsKeyOf, fromNodes)).takeLast(MOST_HELD_POSTS).takeLastWhile { chars += it.message.length; chars <= MOST_HELD_CHARS })
     }

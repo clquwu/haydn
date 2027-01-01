@@ -326,4 +326,13 @@ class GroupSecretsTest {
         assertEquals(listOf(listOf(box(3)), listOf(box(1), box(2))), secrets.boxesToWake(now + 1))
         assertEquals(listOf(listOf(box(3))), secrets.boxesToWake(now + 3L * 24 * 3_600_000))
     }
+
+    @Test
+    fun holdingTheSameMessageAgainUpdatesNeedsKeyOf() {
+        val message = byteArrayOf(1, 2, 3)
+        val first = started(bob).withHeld(message, atMs = 10, nowMs = 20, needsKeyOf = "")
+        val second = first.withHeld(message, atMs = 10, nowMs = 30, needsKeyOf = bob)
+        assertEquals(1, second.held.size)
+        assertEquals(bob, second.held.single().needsKeyOf)
+    }
 }

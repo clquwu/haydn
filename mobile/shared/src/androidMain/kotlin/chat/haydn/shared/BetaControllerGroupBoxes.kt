@@ -628,25 +628,39 @@ internal fun PersistedBetaBundle.withMissedNoted(group: String, nowMs: Long): Pe
 /** What somebody writes who was blocked here isn't shown, and their calls don't ring. The group itself goes on. */
 internal fun GroupLetter.isHiddenIfBlocked(): Boolean = this is GroupLetter.Event || this is GroupLetter.Private
 
-/** [again]: it was held before. */
-internal suspend fun AndroidHaydnBetaController.receiveFromBox(group: String, message: ByteArray, atMs: Long, again: Boolean = false, fromNodes: Boolean = false) {
+/** [again]: it was held before. Returns false if it has to wait here. */
+internal suspend fun AndroidHaydnBetaController.receiveFromBox(group: String, message: ByteArray, atMs: Long, again: Boolean = false, fromNodes: Boolean = false): Boolean {
+    val secrets = bundle.openGroups().firstOrNull { it.groupIdHex == group }?.shared ?: return true
+    val hash = secrets.hashOf(message)
+    if (!again && secrets.hasSeen(hash) || GroupBoxFormat.tagOf(message) == null) return true
+    // Only marked afterwards: if the app is closed in between, the message comes again.
+    return takenIn({ handleFromBox(group, message, atMs, fromNodes) }) {
+        if (!again) keepOutcome(bundle.withSecrets(group) { it.withSeen(hash) }, savedLater = true)
+    }
+}
+
+internal suspend fun takenIn(handle: suspend () -> Boolean, mark: () -> Unit): Boolean = handle().also { mark() }
+
+private suspend fun AndroidHaydnBetaController.handleFromBox(group: String, message: ByteArray, atMs: Long, fromNodes: Boolean): Boolean {
     // It can become read-only between two messages.
-    val meta = bundle.openGroups().firstOrNull { it.groupIdHex == group } ?: return
+    val meta = bundle.openGroups().firstOrNull { it.groupIdHex == group } ?: return true
     val secrets = meta.shared
     val me = bundle.appState.meAccountIdHex
-    val hash = secrets.hashOf(message)
-    if (!again && secrets.hasSeen(hash)) return
     val now = PlatformCrypto.nowEpochMillis()
     fun keep(change: (GroupSecrets) -> GroupSecrets) = keepOutcome(bundle.withSecrets(group, change), savedLater = true)
-    if (GroupBoxFormat.tagOf(message) == null) return
-    val (key, letter) = secrets.open(group, message) ?: return keep { it.withSeen(hash).withHeld(message, atMs, now, fromNodes = fromNodes) }
-    keep { it.withSeen(hash) }
+    val (key, letter) = secrets.open(group, message) ?: run {
+        keep { it.withHeld(message, atMs, now, fromNodes = fromNodes) }
+        return false
+    }
     val sender = letter.sender
-    if (sender == me) return
+    if (sender == me) return true
     if (sender !in meta.memberAccountIds) {
         // Somebody new, whose message overtook the list with them in it. Whoever was removed doesn't have the newest key.
-        if (key.number == secrets.key.number) keep { it.withHeld(message, atMs, now, needsKeyOf = sender, fromNodes = fromNodes) }
-        return
+        if (key.number == secrets.key.number) {
+            keep { it.withHeld(message, atMs, now, needsKeyOf = sender, fromNodes = fromNodes) }
+            return false
+        }
+        return true
     }
     val shown = letter.publicKey
     if (shown != null && !(secrets.signingKeyOf(sender)?.contentEquals(shown) ?: false) && letter.isSignedWith(shown)) {
@@ -654,10 +668,13 @@ internal suspend fun AndroidHaydnBetaController.receiveFromBox(group: String, me
             keep { if (it.mayBeKeyOf(sender, until, phone, isOwner = sender == meta.ownerAccountIdHex)) it.withKeyOf(sender, shown, until, phone) else it }
         }
     }
-    val theirs = bundle.smallGroups[group]?.shared?.signingKeyOf(sender) ?: return askForKeyOf(group, sender, message, atMs, fromNodes)
-    if (!letter.isSignedWith(theirs)) return
+    val theirs = bundle.smallGroups[group]?.shared?.signingKeyOf(sender) ?: run {
+        askForKeyOf(group, sender, message, atMs, fromNodes)
+        return false
+    }
+    if (!letter.isSignedWith(theirs)) return true
     noteCount(group, sender, letter, atMs, now, fromNodes)
-    if (sender in bundle.blockedAccounts && letter.letter.isHiddenIfBlocked()) return
+    if (sender in bundle.blockedAccounts && letter.letter.isHiddenIfBlocked()) return true
     val isOwner = sender == meta.ownerAccountIdHex
     if (isOwner && shown != null && letter.intro != null && shown.contentEquals(theirs)) {
         val encoded = Base64.encode(theirs)
@@ -666,7 +683,7 @@ internal suspend fun AndroidHaydnBetaController.receiveFromBox(group: String, me
     when (val what = letter.letter) {
         is GroupLetter.Event -> receiveInGroup(group, sender, what.bytes)
         is GroupLetter.Private -> if (what.to == me) {
-            val event = GroupBoxFormat.openFrom(group, key.keyHex.hexToBytes(), key.number, sender, theirs, me, secrets.ownKey(), what) ?: return
+            val event = GroupBoxFormat.openFrom(group, key.keyHex.hexToBytes(), key.number, sender, theirs, me, secrets.ownKey(), what) ?: return true
             receiveInGroup(group, sender, event)
         }
         is GroupLetter.NewKey -> if (isOwner) receiveNewKey(group, what)
@@ -690,6 +707,7 @@ internal suspend fun AndroidHaydnBetaController.receiveFromBox(group: String, me
         GroupLetter.MyKey, GroupLetter.Unknown -> Unit
     }
     if (shown != null) lookAtHeld(group) { it.needsKeyOf == sender }
+    return true
 }
 
 private fun AndroidHaydnBetaController.noteCount(group: String, sender: String, letter: SignedLetter, atMs: Long, nowMs: Long, fromNodes: Boolean) {
@@ -727,12 +745,38 @@ private suspend fun AndroidHaydnBetaController.receiveNewKey(group: String, lett
     lookAtHeld(group) { it.needsKeyOf.isEmpty() }
 }
 
+internal suspend fun handleHeld(
+    posts: List<HeldPost>,
+    lookingAt: MutableSet<String>,
+    handle: suspend (HeldPost) -> Boolean,
+    remove: (HeldPost) -> Unit,
+) {
+    for (post in posts) {
+        if (!lookingAt.add(post.message)) continue
+        try {
+            if (handle(post)) remove(post)
+        } finally {
+            lookingAt -= post.message
+        }
+    }
+}
+
 @OptIn(ExperimentalEncodingApi::class)
 private suspend fun AndroidHaydnBetaController.lookAtHeld(group: String, which: (HeldPost) -> Boolean) {
     val now = bundle.smallGroups[group]?.shared?.held.orEmpty().filter(which)
     if (now.isEmpty()) return
-    commitBundle(bundle.withSecrets(group) { it.copy(held = it.held - now.toSet()) })
-    for (post in now) skipUnlessUnsaved { receiveFromBox(group, Base64.decode(post.message), post.atMs, again = true, fromNodes = post.fromNodes) }
+    handleHeld(
+        posts = now,
+        lookingAt = lookingAtHeld,
+        handle = { post ->
+            var isDone = true
+            skipUnlessUnsaved { isDone = receiveFromBox(group, Base64.decode(post.message), post.atMs, again = true, fromNodes = post.fromNodes) }
+            isDone
+        },
+        remove = { post ->
+            keepOutcome(bundle.withSecrets(group) { it.copy(held = it.held.filter { held -> held.message != post.message }) }, savedLater = true)
+        },
+    )
 }
 
 // --- Who is in it ---
