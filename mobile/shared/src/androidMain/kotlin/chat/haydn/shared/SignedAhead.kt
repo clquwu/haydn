@@ -104,6 +104,8 @@ internal abstract class Ahead(protected val memory: AheadMemory) {
         if (failed.isNotEmpty()) throw IOException("${failed.size} servers didn’t get everything")
     }
 
+    protected open fun noRoomOn(server: String) = Unit
+
     /** After something failed, the rest for this server would make no sense: a list could name a part that isn't there. */
     protected suspend fun attempt(server: String, work: suspend () -> Unit) {
         if (server in failed) return
@@ -111,7 +113,8 @@ internal abstract class Ahead(protected val memory: AheadMemory) {
             work()
         } catch (e: CancellationException) {
             throw e
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            if (e is NotDoneException) noRoomOn(server)
             failed += server
             // Nobody knows what it has now.
             memory.forget(server)
@@ -178,7 +181,10 @@ internal class AheadBackup(private val phone: BackupPhone, private val slotId: S
     private val newParts = linkedMapOf<Pair<String, String>, ByteArray>()
     private val newLists = linkedMapOf<String, Pair<AheadPage, OnlyIf>>()
     private val unused = linkedMapOf<Pair<String, String>, OnlyIf>()
+    /** Servers without room for the old backup and the new one. They get the list first, once another server has it. */
+    private val listFirst = linkedSetOf<String>()
     override val isAhead get() = true
+    override fun noRoomOn(server: String) { syncMemory.full += server }
     private var draft: PersistedBetaBundle? = null
     private val isTaken = AtomicBoolean()
     /** Until [prepare] is over, what the last chunk was before, and then the one of this save. */
@@ -219,6 +225,8 @@ internal class AheadBackup(private val phone: BackupPhone, private val slotId: S
             newParts[address to id] = sealed
             later()
         }
+
+        override fun took(id: String) = address to id in memory.taken && address to id !in memory.deleted
 
         override suspend fun deleteChunk(id: String) {
             if (address to id in memory.deleted) return
@@ -261,14 +269,19 @@ internal class AheadBackup(private val phone: BackupPhone, private val slotId: S
         val pending = bundle.pendingBackup ?: return
         // What was only on the list before this one.
         newParts.keys.removeAll { (_, id) -> id !in pending.chunks.ids() }
-        for (server in known) {
-            if (bundle.chunksMissingOn(server).any { server to it.objectIdHex !in newParts }) continue
-            val (revision, sealed) = sync.listAhead(server) ?: continue
+        fun isWhole(server: String) = bundle.chunksMissingOn(server).all { server to it.objectIdHex in newParts }
+        fun addList(server: String): Boolean {
+            val (revision, sealed) = sync.listAhead(server) ?: return false
             newLists[server] = AheadPage(slotId, revision, sealed) to has(server)
-            val copy = bundle.backupCopies[server] ?: BackupCopy()
-            for (id in copy.chunks + copy.unsure - pending.chunks.ids() - bundle.chunksOverLimit.ids() - bundle.missingBackupChunks.keys) {
-                unused[server to id] = slotId to revision
-            }
+            for (id in bundle.leftoversOn(server)) unused[server to id] = slotId to revision
+            return true
+        }
+        val (tight, others) = known.partition { bundle.isTightOn(it, it in syncMemory.full) }
+        val isSafe = others.filter { isWhole(it) && addList(it) }.isNotEmpty()
+        for (server in tight) {
+            // What is still missing there comes with the next saves.
+            if (isSafe) { if (addList(server)) listFirst += server }
+            else if (isWhole(server)) addList(server)
         }
     }
 
@@ -302,22 +315,32 @@ internal class AheadBackup(private val phone: BackupPhone, private val slotId: S
     override suspend fun uploadAll(servers: AheadServers) {
         // Otherwise a part would stay on the server that is on no list.
         if (!isTaken.compareAndSet(false, true)) throw IOException("Something newer took its place")
-        for ((part, sealed) in newParts) attempt(part.first) {
-            if (!servers.putChunk(part.first, part.second, sealed)) refused()
-            memory.taken += part
+        suspend fun putParts(isFirst: Boolean) {
+            for ((part, sealed) in newParts) if ((part.first in listFirst) == isFirst) attempt(part.first) {
+                if (!servers.putChunk(part.first, part.second, sealed)) refused()
+                memory.taken += part
+            }
         }
-        for ((server, list) in newLists) attempt(server) {
-            val (page, onlyIf) = list
-            if (!servers.put(server, page, onlyIf)) refused()
-            memory.slots[server to slotId] = AheadMemory.Answer(page.revision to page.sealed)
-            // They were only needed to get here.
-            memory.chunks.keys.removeIf { it.first == server }
-            savedOn += server
+        suspend fun putLists(isFirst: Boolean) {
+            for ((server, list) in newLists) if ((server in listFirst) == isFirst) attempt(server) {
+                val (page, onlyIf) = list
+                if (!servers.put(server, page, onlyIf)) refused()
+                memory.slots[server to slotId] = AheadMemory.Answer(page.revision to page.sealed)
+                // They were only needed to get here. What was just asked is for the next save.
+                memory.chunks.keys.removeIf { it.first == server && it !in parts }
+                if (!isFirst) savedOn += server
+            }
         }
-        for ((part, onlyIf) in unused) attempt(part.first) {
-            if (!servers.deleteChunk(part.first, part.second, onlyIf)) refused()
-            memory.deleted += part
+        suspend fun deleteUnused(isFirst: Boolean) {
+            for ((part, onlyIf) in unused) if ((part.first in listFirst) == isFirst) attempt(part.first) {
+                if (!servers.deleteChunk(part.first, part.second, onlyIf)) refused()
+                memory.deleted += part
+            }
         }
+        putParts(false); putLists(false); deleteUnused(false)
+        // Nothing old leaves unless another server just took this list.
+        if (savedOn.isEmpty()) return
+        putLists(true); deleteUnused(true); putParts(true)
     }
 }
 
@@ -340,7 +363,7 @@ internal fun AndroidHaydnBetaController.sign(parts: List<Ahead>, atMs: Long, que
             work()
             true
         } catch (e: IllegalStateException) {
-            if (e is CancellationException) throw e
+            if (e is CancellationException || e is NotDoneException) throw e
             false
         }
 

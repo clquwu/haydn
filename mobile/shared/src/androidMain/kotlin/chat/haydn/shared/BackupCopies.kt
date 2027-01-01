@@ -5,11 +5,13 @@ import kotlinx.serialization.Serializable
 
 /*
  * The message backup is a list of encrypted chunks. Each server can only give back what it holds itself, so the app
- * remembers which server has which chunk, and a server only gets the list once it has every chunk on it.
+ * remembers which server has which chunk. A server normally gets the list last; [ArchiveSync.makeRoom] is the exception.
  */
 
 /** The app keeps up to 256 chunks (16 MB); the server allows 320 so new chunks can be uploaded before old ones are deleted. */
 internal const val MAX_ARCHIVE_CHUNKS = 256
+/** What a server takes at most: a whole backup, and 64 more to replace parts of it. */
+internal const val MAX_SERVER_CHUNKS = 320
 
 private const val MAX_REPLACED_CHUNKS = 64
 private const val MAX_DRAFT_CHUNKS = 16
@@ -127,11 +129,19 @@ internal fun draftOf(before: PersistedBetaBundle, after: PersistedBetaBundle): D
 /** Whether the backup is still the one that the draft was made from. */
 private fun PersistedBetaBundle.fits(draft: DraftBackup) = pendingBackup == null && archiveManifestRevision + 1 == draft.pending.revision
 
+/** Any of the user's servers may have got these. */
+private fun PersistedBetaBundle.withUnsure(chunks: Set<String>) =
+    appState.relayUrls.map { it.trim().trimEnd('/') }.distinct().fold(this) { all, server ->
+        all.withBackupCopy(server) { it.copy(unsure = it.unsure + (chunks - it.chunks)) }
+    }
+
 /** A server has it. */
 internal fun PersistedBetaBundle.withDraftSent(): PersistedBetaBundle {
     val draft = draftBackup ?: return this
     if (!fits(draft)) return withoutDraft()
-    return withMessagesLeaving(draft.until).withReplaced(draft.replaced).copy(
+    // Also for a server that is behind: once they leave the list, they have to be deleted there.
+    val new = draft.pending.chunks.ids() - backupList.ids()
+    return withUnsure(new).withMessagesLeaving(draft.until).withReplaced(draft.replaced).copy(
         draftBackup = null,
         pendingBackup = draft.pending,
         archivedMessageEventIds = (archivedMessageEventIds + draft.left).distinct(),
@@ -175,6 +185,22 @@ internal fun PersistedBetaBundle.chunksMissingOn(server: String): List<ArchiveCh
     val there = backupCopies[server]?.chunks.orEmpty()
     return backupList.filter { it.objectIdHex !in there && it.objectIdHex !in missingBackupChunks }
 }
+
+/** Chunks that [server] may have and that the list doesn't name. [coming] ones are only on their way. */
+internal fun PersistedBetaBundle.leftoversOn(server: String, coming: Set<String> = emptySet()): Set<String> {
+    val copy = backupCopies[server] ?: return emptySet()
+    return copy.chunks + copy.unsure - coming - backupList.ids() - chunksOverLimit.ids() - missingBackupChunks.keys
+}
+
+/** How many have to go before the [coming] ones fit. Counts everything that may be there. */
+internal fun PersistedBetaBundle.tooManyOn(server: String, coming: Set<String>): Int {
+    val copy = backupCopies[server] ?: return 0
+    return (copy.chunks + copy.unsure + coming).size - MAX_SERVER_CHUNKS
+}
+
+/** Whether the rest of the list doesn't fit next to what is there. [isFull] if the server said so: a nearly full one gives less. */
+internal fun PersistedBetaBundle.isTightOn(server: String, isFull: Boolean): Boolean =
+    tooManyOn(server, chunksMissingOn(server).ids()) > 0 || isFull && leftoversOn(server).isNotEmpty()
 
 internal fun PersistedBetaBundle.isBackupCurrentOn(server: String): Boolean =
     pendingBackup == null && backupCopies[server]?.let { it.revision == archiveManifestRevision && !it.wipe } == true &&

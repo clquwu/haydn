@@ -60,7 +60,8 @@ class MessageBackupTest {
         override suspend fun putChunk(id: String, sealed: ByteArray): Boolean {
             check()
             sent++
-            if (!takesChunks || takesMore <= 0 || (chunks.size >= room && id !in chunks)) throw IOException("503")
+            if (chunks.size >= room && id !in chunks) throw NotDoneException(HaydnErrorCopy.NO_ROOM_FOR_BACKUP)
+            if (!takesChunks || takesMore <= 0) throw IOException("503")
             chunks[id]?.let { return it.contentEquals(sealed) }
             takesMore--
             chunks[id] = sealed
@@ -1925,7 +1926,7 @@ class MessageBackupTest {
         }
         assertEquals(MAX_ARCHIVE_CHUNKS, a.chunks.size)
 
-        // Several signed-ahead saves also stay within the spare room.
+        // Several background saves also stay within the spare room.
         phone.waits = true
         repeat(5) {
             phone.write(big("s$it", 2_000L + it))
@@ -2248,7 +2249,7 @@ class MessageBackupTest {
             runCatching { ahead.send(this@Ahead) }.isSuccess.also { assertEquals(saves, phone.saves, "a locked phone can't save anything") }
         }
         /** Until every server has everything. Returns how many saves that took. */
-        fun all(): Int = (0..40).first {
+        fun all(most: Int = 40): Int = (0..most).first {
             val next = prepare()
             val current = servers.keys.all { phone.bundle.isBackupCurrentOn(it) } && phone.bundle.appState.conversations.all { chat -> chat.messages.all { backupId(chat.id, it.eventIdHex) in phone.bundle.archivedMessageEventIds } }
             if (!current) send(next)
@@ -2433,5 +2434,146 @@ class MessageBackupTest {
         repeat(8) { ahead.send(ahead.prepare()) }
         ahead.prepare()
         assertBackedUp(phone, setOf("one", "two"))
+    }
+
+    private fun emptyServers() = servers.values.forEach {
+        it.list = null; it.chunks.clear(); it.up = true; it.room = 320; it.takesMore = Int.MAX_VALUE
+    }
+
+    /** The chunks on its list, whether they are there or not. */
+    private fun named(server: FakeServer): Set<String> = server.list?.let { (revision, sealed) ->
+        RecoveryBackupCrypto.openArchiveManifest(key, "aa".repeat(32), slot, revision, sealed).chunks.ids()
+    }.orEmpty()
+
+    /** Each chunk has one message of both chats, and no room for a third. */
+    private fun Phone.fillWithTwoChats(chunks: Int) {
+        for (some in (0 until chunks).chunked(4)) {
+            for (i in some) {
+                writeTo("gone", message("gone $i", "x".repeat(15_000), at = 2L * i + 1))
+                writeTo("c", message("c $i", "x".repeat(40_000), at = 2L * i + 2))
+            }
+            sync()
+        }
+        assertEquals(chunks, listed().size)
+        assertTrue(restorableMessages(a).chunked(2).all { two -> two.map { it.conversationId }.toSet() == setOf("gone", "c") })
+    }
+
+    private fun Phone.deleteChat(chat: String) = commitBundle(bundle.copy(
+        archivedMessageEventIds = bundle.archivedMessageEventIds.filterNot { it.startsWith("${backupChat(chat)}:") },
+        hiddenInBackup = mapOf(wholeChat(chat, 1_000_000L) to 0L),
+        appState = bundle.appState.copy(conversations = bundle.appState.conversations.filterNot { it.id == chat }),
+    ))
+
+    /** B misses that a chat was deleted, which changes every chunk. Returns the old chunks. */
+    private fun Phone.leaveBehind(chunks: Int = MAX_ARCHIVE_CHUNKS): Set<String> {
+        fillWithTwoChats(chunks)
+        val old = listed()
+        b.up = false
+        deleteChat("gone")
+        sync()
+        b.up = true
+        memory.serverRetryAtMs.clear()
+        assertEquals(old, named(b))
+        assertEquals(old, b.chunks.keys.toSet())
+        assertEquals(listed(), a.chunks.keys.toSet())
+        assertTrue(listed().none { it in old })
+        return old
+    }
+
+    private fun kept(chunks: Int = MAX_ARCHIVE_CHUNKS) = (0 until chunks).map { "c $it" }.toSet()
+
+    @Test
+    fun aServerThatFellFarBehindCatchesUpWithin320Chunks() {
+        for ((now, restarted, urls) in listOf(
+            Triple(true, false, arrayOf(A, B)), Triple(true, true, arrayOf(B, A)),
+            Triple(false, false, arrayOf(B, A)), Triple(false, true, arrayOf(A, B)),
+        )) {
+            emptyServers()
+            val phone = phone(*urls)
+            val old = phone.leaveBehind()
+            if (restarted) phone.memory = BackupMemory()
+            phone.sync(now)
+            assertTrue(named(b).none { it in old }, "the deleted chat leaves its list at once")
+            if (!now) repeat(40) { phone.sync(now = false) }
+            assertBackedUp(phone, kept(), "now: $now, restarted: $restarted")
+        }
+    }
+
+    @Test
+    fun aServerThatFellBehindKeepsTheOldBackupUntilAnotherOneAnswers() {
+        emptyServers()
+        val phone = phone(A, B)
+        val old = phone.leaveBehind()
+        val list = b.list
+        a.up = false
+        runCatching { phone.sync() }
+        assertEquals(list, b.list)
+        assertTrue(b.chunks.keys.containsAll(old), "it may be the only backup")
+        a.up = true
+        phone.memory = BackupMemory()
+        phone.sync()
+        assertBackedUp(phone, kept())
+    }
+
+    @Test
+    fun aServerThatGivesLessRoomThanUsualCatchesUpToo() {
+        emptyServers()
+        val phone = phone(A, B)
+        phone.leaveBehind(12)
+        b.room = 16
+        phone.sync()
+        assertBackedUp(phone, kept(12))
+    }
+
+    @Test
+    fun theBackgroundDeletesAsManyLeftoversAsTheNewChunksNeed() {
+        emptyServers()
+        val phone = phone(A)
+        phone.fillWithTwoChats(MAX_ARCHIVE_CHUNKS)
+        val left = (0 until 64).map { it.toString(16).padStart(64, '0') }
+        left.forEach { a.chunks[it] = ByteArray(1) }
+        phone.commitBundle(phone.bundle.withBackupCopy(A) { it.copy(unsure = it.unsure + left) })
+        // Nine new chunks in one round, and only eight leftovers go before it.
+        phone.deleteChat("gone")
+        phone.sync(now = false)
+        assertNull(phone.bundle.pendingBackup)
+        assertEquals(phone.listed(), named(a))
+    }
+
+    @Test
+    fun aServerThatFellFarBehindCatchesUpWithSavesSignedAhead() {
+        for ((restarted, cutOff) in listOf(false to false, false to true, true to false)) {
+            emptyServers()
+            val phone = phone(B, A)
+            val old = phone.leaveBehind()
+            if (restarted) phone.memory = BackupMemory()
+            val ahead = Ahead(phone)
+            // First it only asks, after a restart also for the last chunk.
+            repeat(if (restarted) 2 else 1) { ahead.send(ahead.prepare()) }
+            if (cutOff) b.takesMore = 20
+            assertEquals(!cutOff, ahead.send(ahead.prepare()))
+            assertTrue((named(b) + b.chunks.keys).none { it in old }, "the deleted chat is gone with the first save")
+            b.takesMore = Int.MAX_VALUE
+            ahead.all(100)
+            assertBackedUp(phone, kept(), "restarted: $restarted, cut off: $cutOff")
+        }
+    }
+
+    @Test
+    fun aSignedSaveLeavesTheOldBackupAloneIfNoOtherServerTookTheNewOne() {
+        emptyServers()
+        val phone = phone(A, B)
+        val old = phone.leaveBehind()
+        val list = b.list
+        val ahead = Ahead(phone)
+        ahead.send(ahead.prepare())
+        val signed = ahead.prepare()
+        a.up = false
+        assertFalse(ahead.send(signed))
+        assertEquals(list, b.list)
+        assertEquals(old, b.chunks.keys.toSet())
+        a.up = true
+        ahead.all()
+        assertBackedUp(phone, kept())
     }
 }

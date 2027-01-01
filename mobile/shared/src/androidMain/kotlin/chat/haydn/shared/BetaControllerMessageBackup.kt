@@ -72,6 +72,8 @@ internal class BackupMemory {
     val unreadable = mutableMapOf<String, Int>()
     /** The last round had new messages, but no room for them, because a part of the backup couldn't be read. */
     var newMessagesWait = false
+    /** Servers that had no room for a chunk, until their leftovers are deleted. */
+    val full: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
 
     /** Call it before anything else looks at the backup. */
     fun settleDraft(phone: BackupPhone) {
@@ -108,6 +110,8 @@ internal interface BackupServer {
     suspend fun chunk(id: String): ByteArray?
     /** False if the server has something else under this name. It never replaces a chunk. */
     suspend fun putChunk(id: String, sealed: ByteArray): Boolean
+    /** It took this chunk from a save that was signed ahead. */
+    fun took(id: String): Boolean = false
     suspend fun deleteChunk(id: String)
 }
 
@@ -196,7 +200,7 @@ private class RelayBackupServer(
         relay.putBackupChunk(id, sealed, app.proofSigner("PUT", chunkPath(id), sealed))
         true
     } catch (e: IllegalStateException) {
-        if (e is CancellationException) throw e
+        if (e is CancellationException || e is NotDoneException) throw e
         false
     }
 
@@ -272,11 +276,8 @@ internal suspend fun AndroidHaydnBetaController.prepareMessageBackup(): AheadBac
     }
 }
 
-internal fun PersistedBetaBundle.unusedChunksOn(server: String): Set<String> {
-    if (!isBackupCurrentOn(server)) return emptySet()
-    val copy = backupCopies.getValue(server)
-    return copy.chunks + copy.unsure - archivedChunkRefs.ids() - chunksOverLimit.ids() - missingBackupChunks.keys
-}
+internal fun PersistedBetaBundle.unusedChunksOn(server: String): Set<String> =
+    if (isBackupCurrentOn(server)) leftoversOn(server) else emptySet()
 
 private fun archiveListSlotId(archiveKey: ByteArray) =
     RecoveryBackupCrypto.hmacSha256(archiveKey, "haydn.archive.manifest.slot.v1".encodeToByteArray()).toHexLower()
@@ -485,8 +486,17 @@ internal class ArchiveSync(
             throw e
         } catch (e: Exception) {
             failures[server] = (failures[server] ?: 0) + 1
-            if (e is NotDoneException) noRoom = e
-            memory.serverRetryAtMs[server] = memory.nowMs() + if (e is DamagedListException || e is NotDoneException) HOUR_MS else SERVER_RETRY_MS
+            var pauseMs = if (e is DamagedListException || e is NotDoneException) HOUR_MS else SERVER_RETRY_MS
+            if (e is NotDoneException) {
+                noRoom = e
+                memory.full += server
+                // The next turn makes room first, see [makeRoom].
+                if (!app.bundle.isBackupCurrentOn(server) && app.bundle.isTightOn(server, isFull = true) && isAnotherCurrent(server)) {
+                    repairGoesOn = true
+                    pauseMs = SERVER_RETRY_MS
+                }
+            }
+            memory.serverRetryAtMs[server] = memory.nowMs() + pauseMs
         }
     }
 
@@ -674,7 +684,8 @@ internal class ArchiveSync(
         var added = 0
         // Twice, because a server can answer with a newer list that has to be merged first.
         repeat(2) {
-            for (server in own.sortedBy { keepsItsList(it) }) {
+            // One without enough room comes last, because it needs another one that is up to date.
+            for (server in own.sortedWith(compareBy<String>({ keepsItsList(it) }, { app.bundle.isTightOn(it, it in memory.full) }))) {
                 if (app.bundle.isBackupCurrentOn(server)) continue
                 do {
                     repairGoesOn = false
@@ -687,6 +698,7 @@ internal class ArchiveSync(
                                 chunksUnchecked = true
                                 return@atServer
                             }
+                            if (!makeRoom(server)) return@atServer
                             if (!copyChunksTo(server) || app.bundle.isBackupCurrentOn(server)) return@atServer
                             added += putList(server)
                         }
@@ -697,6 +709,63 @@ internal class ArchiveSync(
             if (app.bundle.pendingBackup == null) return added
         }
         return added
+    }
+
+    private fun isAnotherCurrent(server: String) = own.any { it != server && app.bundle.isBackupCurrentOn(it) }
+
+    /** Whether another of the user's servers has everything, and says right now that it has the newest list. */
+    private suspend fun isSafeWithout(server: String) = own.any { other ->
+        other != server && app.bundle.isBackupCurrentOn(other) &&
+            runCatching { app.server(other).list()?.first }
+                .onFailure { if (it is CancellationException || it is GaveWayException) throw it }
+                .getOrNull() == app.bundle.archiveManifestRevision
+    }
+
+    private fun nextFor(server: String) = app.bundle.chunksMissingOn(server).take(if (now) CHUNKS_PER_SYNC else chunksLeft)
+
+    /**
+     * A server that was away for long may not have room for the old backup and the new one. Then it gets the new list first and
+     * lets go of what isn't on it, and [copyChunksTo] brings the rest. Until then only another server has all of it, so nothing
+     * leaves unless that one is up to date. False if it goes on with another turn.
+     */
+    private suspend fun makeRoom(server: String): Boolean {
+        if (!app.bundle.isTightOn(server, server in memory.full) || !isSafeWithout(server)) return true
+        if (app.bundle.backupCopies[server]?.revision != app.bundle.archiveManifestRevision) {
+            // [AheadBackup.prepare] does it with the list that is still to come.
+            if (app.isAhead) return true
+            putList(server)
+            // Another phone was faster, and both lists become one first.
+            if (app.bundle.pendingBackup != null || app.bundle.backupCopies[server]?.revision != app.bundle.archiveManifestRevision) return false
+        }
+        return freeRoom(server, nextFor(server).ids(), atLeast = CHUNKS_PER_SYNC).also { if (!it) repairGoesOn = true }
+    }
+
+    /** Deletes leftovers until the [coming] chunks fit. While the user waits, a few in each turn. False if more have to go. */
+    private suspend fun freeRoom(server: String, coming: Set<String>, atLeast: Int = 0): Boolean {
+        val leftovers = app.bundle.leftoversOn(server, coming)
+        // Ahead, they are gone by now or only noted.
+        val needed = if (app.isAhead || server in memory.full) leftovers.size
+            else app.bundle.tooManyOn(server, coming).coerceIn(0, leftovers.size)
+        val count = maxOf(needed, atLeast)
+        val deleted = deleteChunks(server, leftovers.take(if (now) minOf(count, CHUNKS_PER_SYNC) else count))
+        if (deleted < needed) return false
+        memory.full -= server
+        return true
+    }
+
+    /** What is gone is noted even if this is cut off, or the next turn would begin with the same ones. */
+    private suspend fun deleteChunks(server: String, ids: List<String>): Int {
+        val deleted = mutableSetOf<String>()
+        try {
+            for (id in ids) {
+                app.server(server).deleteChunk(id)
+                deleted += id
+                if (app.someoneWaits()) break
+            }
+        } finally {
+            if (deleted.isNotEmpty()) app.commitBundle(app.bundle.withBackupCopy(server) { it.copy(chunks = it.chunks - deleted, unsure = it.unsure - deleted) })
+        }
+        return deleted.size
     }
 
     /**
@@ -718,13 +787,20 @@ internal class ArchiveSync(
     private suspend fun copyChunksTo(server: String): Boolean {
         val lost = mutableSetOf<String>()
         val copied = mutableSetOf<String>()
-        val wanted = app.bundle.chunksMissingOn(server).take(if (now) CHUNKS_PER_SYNC else chunksLeft)
+        // Ahead, some arrived while the phone was locked.
+        val arrived = app.bundle.chunksMissingOn(server).ids().filterTo(mutableSetOf()) { app.server(server).took(it) }
+        if (arrived.isNotEmpty()) {
+            seenOn(server) += arrived
+            app.commitBundle(app.bundle.withBackupCopy(server) { it.copy(chunks = it.chunks + arrived, unsure = it.unsure - arrived) })
+        }
+        val wanted = nextFor(server)
         // Noted once before and once after, not for each chunk, because every save writes the whole state.
         val noted = app.bundle.backupCopies[server]?.unsure.orEmpty()
         if (!noted.containsAll(wanted.ids())) app.commitBundle(app.bundle.withBackupCopy(server) { it.copy(unsure = it.unsure + wanted.ids()) })
         if (!now) chunksLeft -= wanted.size
+        var later: IOException? = null
         try {
-            for (ref in wanted) {
+            for (ref in wanted) try {
                 val id = ref.objectIdHex
                 if (id in noted && id !in fresh && isOn(server, ref)) {
                     copied += id
@@ -738,10 +814,15 @@ internal class ArchiveSync(
                 upload(server, id, bytes)
                 copied += id
                 if (app.someoneWaits()) break
+            } catch (e: IOException) {
+                // Ahead, it was only noted, and the others can be as well.
+                if (!app.isAhead) throw e
+                later = e
             }
         } finally {
             if (copied.isNotEmpty()) app.commitBundle(app.bundle.withBackupCopy(server) { it.copy(chunks = it.chunks + copied, unsure = it.unsure - copied) })
         }
+        later?.let { throw it }
         if (lost.isNotEmpty()) {
             // The messages that are still on this phone go into the backup again. That takes a look at every chunk, so all that are gone are noted at once.
             val failsSinceMs = app.bundle.appState.messageBackupFailsSinceMs
@@ -963,11 +1044,18 @@ internal class ArchiveSync(
             if (app.isAhead) break
             // One server is enough to go on. The others get it in turns of their own.
             if (app.someoneWaits() && placed.values.none { it.isEmpty() }) break
-            atServer(server) { for ((id, servers) in placed) {
-                val sealed = fresh.getValue(id)
-                upload(server, id, sealed)
-                servers += server
-            } }
+            val isCurrent = app.bundle.isBackupCurrentOn(server)
+            // [publish] brings them, after it made room for the rest as well.
+            val needs = app.bundle.chunksMissingOn(server).ids() + new.ids()
+            if (!isCurrent && app.bundle.tooManyOn(server, needs) > 0 && isAnotherCurrent(server)) continue
+            atServer(server) {
+                if (isCurrent) freeRoom(server, new.ids())
+                for ((id, servers) in placed) {
+                    val sealed = fresh.getValue(id)
+                    upload(server, id, sealed)
+                    servers += server
+                }
+            }
         }
         val uploaded = own.fold(app.bundle) { next, server ->
             val here = placed.filterValues { server in it }.keys
@@ -1167,17 +1255,9 @@ internal class ArchiveSync(
     private suspend fun deleteUnusedOn(server: String): Boolean {
         val unused = app.bundle.unusedChunksOn(server)
         if (unused.isEmpty()) return false
-        val deleted = mutableSetOf<String>()
-        atServer(server) {
-            for (id in unused.take(CHUNKS_PER_SYNC)) {
-                app.server(server).deleteChunk(id)
-                deleted += id
-                if (app.someoneWaits()) break
-            }
-        }
-        if (deleted.isEmpty()) return false
-        app.commitBundle(app.bundle.withBackupCopy(server) { it.copy(chunks = it.chunks - deleted, unsure = it.unsure - deleted) })
-        return deleted.size < unused.size
+        var deleted = 0
+        atServer(server) { deleted = deleteChunks(server, unused.take(CHUNKS_PER_SYNC)) }
+        return deleted in 1 until unused.size
     }
 
     /** Once everything is on the user's own servers, the ones they left can go. */
