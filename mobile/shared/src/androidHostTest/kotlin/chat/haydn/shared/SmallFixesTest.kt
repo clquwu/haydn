@@ -646,4 +646,28 @@ class SentDraftsTest {
         assertEquals(emptyList(), pool.withoutRecentFailure(OperatorCapability.TURN, 10_010_000))
         assertEquals(listOf("https://a.example"), pool.withoutRecentFailure(OperatorCapability.TURN, 1_000_000))
     }
+
+    @Test
+    fun newestActiveDmMetaPicksNewestReadyChatForContactAndPhone() {
+        fun dm(id: String, archived: Boolean = false) = BetaConversation(
+            id = id, title = "Alice", coppiceGroupIdHex = id, peerAccountIdHex = "alice", isReadOnlyArchive = archived,
+        )
+        fun meta(id: String, startedAtMs: Long, phone: String = "phone1", enrolled: Boolean = true) = ConversationCryptoMeta(
+            id, isOwner = true, ownerContactHex = "", ownerPublicKeyHex = "", peerAccountIdHex = "alice",
+            enrollmentComplete = enrolled, me = testMe, peerSide = "side", peerDeviceIdHex = phone, startedAtMs = startedAtMs,
+        )
+        val bundle = PersistedBetaBundle(
+            appState = HaydnAppState(conversations = listOf(dm("unenrolled"), dm("new"), dm("old"), dm("archived", archived = true))),
+            conversationMeta = mapOf(
+                "old" to meta("old", startedAtMs = 100L),
+                "new" to meta("new", startedAtMs = 200L),
+                "archived" to meta("archived", startedAtMs = 300L),
+                "otherPhone" to meta("otherPhone", startedAtMs = 400L, phone = "phone2"),
+                "unenrolled" to meta("unenrolled", startedAtMs = 500L, enrolled = false),
+            ),
+        )
+        assertEquals("new", bundle.newestActiveDmMeta("alice", "phone1")?.groupIdHex)
+        assertEquals("old", bundle.newestActiveDmMeta("alice", "phone1") { it == "new" }?.groupIdHex)
+        assertNull(bundle.newestActiveDmMeta("alice", "phone3"))
+    }
 }

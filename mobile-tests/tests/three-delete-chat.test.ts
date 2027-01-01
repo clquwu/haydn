@@ -199,6 +199,13 @@ test('somebody deletes a group and leaves it with that, and its maker closes it'
   test.setTimeout(420_000);
   // They need a chat for it, and Alice has just deleted hers. Bob makes the group, because Alice's chat with Carol is an old one.
   await chatAgain(alice, bob);
+  // Until the new chat finishes setting up, the picker could still offer an older one that Alice deleted.
+  await send(alice, `Ready2 ${tag}`);
+  await expect.poll(async () => {
+    await openTab(bob, 'Chats');
+    await row(bob, 'Alice').first().tap();
+    return expect(text(bob, `Ready2 ${tag}`)).toBeVisible({ timeout: 8_000 }).then(() => true, () => false);
+  }, { timeout: 90_000 }).toBe(true);
   await openTab(bob, 'Chats');
   await bob.screen.getByLabel('New chat').tap();
   await text(bob, 'New group').first().tap();

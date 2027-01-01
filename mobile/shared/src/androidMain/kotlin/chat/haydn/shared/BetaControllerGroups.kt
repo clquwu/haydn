@@ -9,17 +9,25 @@ package chat.haydn.shared
  * - Group calls have no video.
  */
 
-/** [phone]: only one with this phone of theirs. */
-internal fun AndroidHaydnBetaController.findActiveDmMetaForAccount(accountIdHex: String, phone: String? = null): ConversationCryptoMeta? {
-    val activeConvos = bundle.appState.conversations
+/** [phone]: only one with this phone of theirs. Picks the newest: nobody is told when the other person deleted an older one. */
+internal fun PersistedBetaBundle.newestActiveDmMeta(
+    accountIdHex: String,
+    phone: String? = null,
+    isFenced: (String) -> Boolean = { false },
+): ConversationCryptoMeta? {
+    val activeConvos = appState.conversations
         .filter { !it.isGroup && !it.isReadOnlyArchive && it.peerAccountIdHex == accountIdHex }
         .map { it.id }
         .toSet()
-    return bundle.conversationMeta.values.firstOrNull { meta ->
-        meta.groupIdHex in activeConvos && meta.enrollmentComplete && !isConversationFenced(meta.groupIdHex) &&
+    return conversationMeta.values.filter { meta ->
+        meta.groupIdHex in activeConvos && meta.enrollmentComplete && !isFenced(meta.groupIdHex) &&
             (phone == null || meta.peerDeviceIdHex.equals(phone, ignoreCase = true))
-    }
+    }.maxByOrNull { it.startedAtMs }
 }
+
+/** [phone]: only one with this phone of theirs. */
+internal fun AndroidHaydnBetaController.findActiveDmMetaForAccount(accountIdHex: String, phone: String? = null): ConversationCryptoMeta? =
+    bundle.newestActiveDmMeta(accountIdHex, phone, ::isConversationFenced)
 
 internal suspend fun AndroidHaydnBetaController.createSmallGroupInternal(
     title: String,
