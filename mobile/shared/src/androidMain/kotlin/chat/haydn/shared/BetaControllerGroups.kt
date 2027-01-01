@@ -269,7 +269,6 @@ internal suspend fun AndroidHaydnBetaController.receiveGroupEvent(group: SmallGr
     val nowMs = PlatformCrypto.nowEpochMillis()
     val safeTs = messageTime(innerEvent.createdAtMs, nowMs)
     val expiresAt = DisappearingMessages.localDeadline(innerEvent, nowMs)
-    if (expiresAt != null && expiresAt <= nowMs) return
     // Goes through every loaded message, and most of what a call sends doesn't need it.
     val known by lazy { GroupMessages(group, meAcct, hydratedOlderMessages[gid].orEmpty() + groupConvo.messages) }
     var newId: String? = null
@@ -285,6 +284,15 @@ internal suspend fun AndroidHaydnBetaController.receiveGroupEvent(group: SmallGr
     fun show(message: BetaMessage) = keep(
         bundle.withIncomingMessage(gid, message.copy(senderAccount = sender), open = foregroundThreadConversationId == gid).withChangesMade(gid),
     )
+
+    if (expiresAt != null && expiresAt <= nowMs) {
+        val until = DisappearingMessages.endedEarly(innerEvent, nowMs) ?: return
+        if (groupConvo.messages.lastOrNull()?.text == DisappearingMessages.ENDED_EARLY) return
+        val notice = groupNotice(newId() ?: return, DisappearingMessages.ENDED_EARLY, nowMs, formatTime(nowMs)).copy(expiresAtMs = until)
+        val chat = groupConvo.copy(messages = groupConvo.messages + notice)
+        keep(bundle.copy(appState = bundle.appState.copy(conversations = bundle.appState.conversations.map { if (it.id == gid) chat else it })))
+        return
+    }
 
     when (val k = innerEvent.kind) {
         is EventKind.Text -> {

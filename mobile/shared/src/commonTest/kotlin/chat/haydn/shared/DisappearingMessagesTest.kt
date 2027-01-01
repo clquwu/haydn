@@ -63,4 +63,19 @@ class DisappearingMessagesTest {
         assertEquals("quote" to 10L, inBrowser.quote to inBrowser.quoteExpires)
         assertNull(BrowserCompanion.chatsFor(state, nowMs = 10).single().messages.single().quote)
     }
+
+    @Test
+    fun endedEarlyReturnsDeadlineOnlyForExpiredMessages() {
+        val ended = HaydnEvent(eventIdHex = id, createdAtMs = 100, expiresAtMs = 700, kind = EventKind.Text("hi"))
+        assertEquals(1_600L, DisappearingMessages.endedEarly(ended, nowMs = 1_000))
+        assertEquals(1_300L, DisappearingMessages.endedEarly(ended, nowMs = 700))
+        assertNull(DisappearingMessages.endedEarly(ended, nowMs = 699))
+        assertNull(DisappearingMessages.endedEarly(ended.copy(expiresAtMs = null), nowMs = 1_000))
+        assertNull(DisappearingMessages.endedEarly(ended.copy(kind = EventKind.Reaction(id, "👍")), nowMs = 1_000))
+        assertNull(DisappearingMessages.endedEarly(ended.copy(kind = EventKind.ReadReceipt(id)), nowMs = 1_000))
+        val notice = message("notice", expires = DisappearingMessages.endedEarly(ended, nowMs = 1_000))
+        val chat = BetaConversation("c", "c", "Ada", "ada", messages = listOf(notice))
+        assertNull(chat.withoutExpired(1_599))
+        assertEquals(emptyList(), chat.withoutExpired(1_600)!!.messages)
+    }
 }

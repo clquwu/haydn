@@ -925,7 +925,14 @@ internal suspend fun AndroidHaydnBetaController.pollConversationMessages(meta: C
         val expiresAt = DisappearingMessages.localDeadline(decoded, nowMs)
         if (expiresAt != null) {
             newExpiringRows[m.getString("id")] = expiresAt
-            if (expiresAt <= nowMs) continue
+            if (expiresAt <= nowMs) {
+                val until = DisappearingMessages.endedEarly(decoded, nowMs)
+                // One line is enough for many in a row.
+                if (until != null && decoded.eventIdHex !in liveMeta.hiddenEventIds &&
+                    mutableMsgs.lastOrNull()?.text != DisappearingMessages.ENDED_EARLY && existingIds.add(decoded.eventIdHex)
+                ) mutableMsgs.add(groupNotice(decoded.eventIdHex, DisappearingMessages.ENDED_EARLY, nowMs, formatTime(nowMs)).copy(expiresAtMs = until))
+                continue
+            }
         }
         if (!existingIds.add(decoded.eventIdHex)) continue
 

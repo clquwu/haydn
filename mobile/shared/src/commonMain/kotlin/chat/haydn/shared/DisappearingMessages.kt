@@ -29,6 +29,16 @@ object DisappearingMessages {
     fun deadline(createdAtMs: Long, timerSeconds: Int): Long? =
         if (timerSeconds > 0) createdAtMs + timerSeconds * 1_000L else null
 
+    const val ENDED_EARLY = "A disappearing message ended before it arrived. If that seems wrong, check the time on both phones."
+
+    /** Until when the note about it stays: as long as the message would have. Null if there is nothing to say. */
+    fun endedEarly(event: HaydnEvent, nowMs: Long): Long? {
+        val expires = event.expiresAtMs ?: return null
+        val lasts = expires - event.createdAtMs
+        val isMessage = event.kind is EventKind.Text || event.kind is EventKind.VoiceNote || event.kind is EventKind.ViewOnce || event.kind is EventKind.FileCard
+        return if (isMessage && lasts > 0 && expires <= nowMs) nowMs + lasts else null
+    }
+
     /**
      * The deadline a receiving phone uses. The sender's clock may run ahead, so a message never stays
      * longer than its own timer after it arrives. [knownMs] is the deadline from when it did, if this isn't the first time.
