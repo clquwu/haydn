@@ -52,14 +52,18 @@ class KnownServers(context: Context, private val controller: AndroidHaydnBetaCon
     /** False if no server has a list of ours. */
     suspend fun checkNow(): Boolean = checking.withLock {
         val servers = (controller.state.value.relayUrls + spareServers).map { it.trim().trimEnd('/') }.distinct()
+        var found = false
         // Only a list with our signatures counts as an answer. Otherwise the next check doesn't wait a day.
-        val (list, text) = controller.releaseFileFromEach(servers, "servers.json")
-            .mapNotNull { text -> verified(text)?.let { it to text } }.maxByOrNull { it.first.version } ?: return@withLock false
+        fromEach(servers, { controller.releasePiece(it, "servers.json", 0) }) { text ->
+            val list = verified(text) ?: return@fromEach
+            found = true
+            if (list.version <= (_list.value?.version ?: 0)) return@fromEach
+            saved.edit().putString(LIST, text).apply()
+            _list.value = list
+            controller.useServerList(list)
+        }
+        if (!found) return@withLock false
         saved.edit().putLong(CHECKED, System.currentTimeMillis()).apply()
-        if (list.version <= (_list.value?.version ?: 0)) return@withLock true
-        saved.edit().putString(LIST, text).apply()
-        _list.value = list
-        controller.useServerList(list)
         true
     }
 

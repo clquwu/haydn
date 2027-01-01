@@ -78,6 +78,8 @@ private class Deadline(conn: HttpURLConnection, ms: Long) {
 /** Enough for 1 MB at 5 KB a second. */
 private const val LONGEST_REQUEST_MS = 4 * 60_000L
 private const val LONGEST_FILE_MS = 30 * 60_000L
+/** A signed list is small. */
+private const val LONGEST_LIST_MS = 25_000L
 private const val DAY_MS = 24 * 3_600_000L
 /** A phone that changes from Wi-Fi to the mobile network is back much sooner. */
 private const val BACK_ONLINE_MS = 10_000L
@@ -116,6 +118,7 @@ class HttpRelayClient(
     private val givesWay: (() -> Boolean)? = null,
     /** How long a request may take in all, except for a file. */
     private val longestMs: Long = LONGEST_REQUEST_MS,
+    private val longestListMs: Long = LONGEST_LIST_MS,
     private val delays: DelayWatch? = null,
     /** What the servers last said about their room. */
     private val roomOf: (String) -> Room = { Room.FREE },
@@ -2517,8 +2520,15 @@ class HttpRelayClient(
     /** A large file on a slow connection takes a while, and the server may have to fetch it from elsewhere first. */
     private fun readTimeoutFor(url: String, usual: Int) = if (isFile(url)) maxOf(usual, 75_000) else usual
 
+    private fun isList(url: String) = "/v1/releases/" in url && url.substringBefore('?').endsWith(".json")
+    private fun longestFor(url: String): Long = when {
+        isList(url) -> longestListMs
+        isFile(url) -> LONGEST_FILE_MS
+        else -> longestMs
+    }
+
     /** A GIF comes from far away. One that takes long says nothing about the server. */
-    private fun isFile(url: String) = "/v1/blobs/" in url || "/v1/releases/" in url || "/v1/gifs/media" in url || PASSED_PIECE.containsMatchIn(url)
+    private fun isFile(url: String) = !isList(url) && ("/v1/blobs/" in url || "/v1/releases/" in url || "/v1/gifs/media" in url || PASSED_PIECE.containsMatchIn(url))
 
     private fun requireNoOutage(server: String) {
         if (outages.skip(server, System.currentTimeMillis())) throw IOException("${safeHostLabel(server)} didn't answer a moment ago")
@@ -2605,6 +2615,7 @@ class HttpRelayClient(
         isFile: Boolean = isFile(url),
         /** Also right after a request to it failed. */
         inAnyCase: Boolean = false,
+        longest: Long = longestFor(url),
     ): Pair<Int, ByteArray> {
         val server = OhttpRoutingPolicy.normalizeOrigin(url)
         if (!inAnyCase) requireNoOutage(server)
@@ -2626,7 +2637,7 @@ class HttpRelayClient(
         }
         val sentAtMs = System.currentTimeMillis()
         val turn = givesWay?.takeIf { held == null && !isFile }?.let { Turn(conn, it) }
-        val deadline = Deadline(conn, if (isFile) LONGEST_FILE_MS else longestMs + (held?.readTimeoutMs ?: 0))
+        val deadline = Deadline(conn, longest + (held?.readTimeoutMs ?: 0))
         return try {
             held?.started(conn)
             if (body != null) {
@@ -2692,6 +2703,7 @@ class HttpRelayClient(
                         extraHeaders = mapOf(FORWARD_TO to target) + listOfNotNull(held?.let { WAIT_HEADER to "${HoldTimes.MOST_SECONDS}" }),
                         held = held,
                         isFile = isFile(targetUrl),
+                        longest = longestFor(targetUrl),
                     )
                     answered = true
                     refusedBy = forwarder

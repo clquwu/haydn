@@ -243,4 +243,44 @@ class NewerAppsTest {
         assertEquals(listOf("https://hub.example"), inside.copy(appState = HaydnAppState()).rememberingSpaceHubs().spaceAccounts.getValue("s").hubs)
         assertSame(inside, inside.rememberingSpaceHubs())
     }
+
+    @Test
+    fun eachSignedListIsTakenInAsSoonAsItArrives() = runBlocking {
+        val taken = mutableListOf<String>()
+        val gotOne = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val job = kotlinx.coroutines.launch {
+            fromEach(
+                listOf("slow", "fast"),
+                ask = { server -> if (server == "slow") kotlinx.coroutines.awaitCancellation() else "list".toByteArray() },
+                arrived = { text -> taken += text; gotOne.complete(Unit) },
+            )
+        }
+        gotOne.await()
+        job.cancel()
+        job.join()
+        assertEquals(listOf("list"), taken)
+    }
+
+    @Test
+    fun aSlowListTimesOutBeforeAnApkPiece() {
+        localServer().onRequest { socket, _, _ ->
+            socket.use {
+                runCatching {
+                    val out = it.getOutputStream()
+                    out.write("HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\n".toByteArray())
+                    out.flush()
+                    repeat(4) { i ->
+                        out.write(byteArrayOf(('a'.code + i).toByte()))
+                        out.flush()
+                        Thread.sleep(600)
+                    }
+                }
+            }
+        }.use { server ->
+            val client = HttpRelayClient(listOf(server.url), autoTwoHopOhttp = false, longestListMs = 800L)
+            assertFails { runBlocking { client.fetchReleasePiece(server.url, "latest.json", 0L) } }
+            val apk = runBlocking { client.fetchReleasePiece(server.url, "haydn-7.apk", 0L) }
+            assertEquals("abcd", apk?.decodeToString())
+        }
+    }
 }

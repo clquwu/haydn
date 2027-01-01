@@ -107,15 +107,19 @@ class AppUpdates(
     }
 
     private suspend fun check() {
+        var found = false
         // A server without releases is no error, but it can't tell us that there are none.
-        val answers = controller.releaseFileFromEach(servers(_state.value.release), "latest.json")
-        if (answers.isEmpty() && !controller.asksSpareDirectly && spareServers.isNotEmpty()) throw NobodyAnswered()
-        val found = answers.mapNotNull { text -> verified(text)?.let { it to text } }.maxByOrNull { it.first.versionCode }
-            ?: throw IOException("No server has a release of ours")
-        // A server may show an old release that we signed. The newest one ever seen counts.
-        if (found.first.versionCode >= (saved.getString(RELEASE, null)?.let(::verified)?.versionCode ?: 0)) {
-            saved.edit().putString(RELEASE, found.second).apply()
+        val answered = fromEach(servers(_state.value.release), { controller.releasePiece(it, "latest.json", 0) }) { text ->
+            val release = verified(text) ?: return@fromEach
+            found = true
+            // A server may show an old release that we signed. The newest one ever seen counts.
+            if (release.versionCode >= (saved.getString(RELEASE, null)?.let(::verified)?.versionCode ?: 0)) {
+                saved.edit().putString(RELEASE, text).apply()
+            }
+            known()?.let(::show)
         }
+        if (answered == 0 && !controller.asksSpareDirectly && spareServers.isNotEmpty()) throw NobodyAnswered()
+        if (!found) throw IOException("No server has a release of ours")
         val now = System.currentTimeMillis()
         saved.edit().putLong(CHECKED, now).apply()
         val newest = known()
@@ -363,15 +367,17 @@ internal suspend fun fetchRelease(release: AppRelease, apk: File, servers: List<
     return false
 }
 
-/** What each of [servers] that answers has under [name]. All are asked at once, so the ones that are down cost their time only once. */
-internal suspend fun AndroidHaydnBetaController.releaseFileFromEach(servers: List<String>, name: String): List<String> = coroutineScope {
+/** Asks all at once. [arrived] gets each answer right away, one after the other. Returns how many answered. */
+internal suspend fun fromEach(servers: List<String>, ask: suspend (String) -> ByteArray?, arrived: suspend (String) -> Unit): Int = coroutineScope {
+    val turn = Mutex()
     servers.map { server ->
         async {
-            runCatching { releasePiece(server, name, 0) }
-                .onFailure { if (it is CancellationException) throw it }
-                .getOrNull()?.toString(Charsets.UTF_8)
+            val text = runCatching { ask(server) }.onFailure { if (it is CancellationException) throw it }.getOrNull()?.toString(Charsets.UTF_8)
+                ?: return@async false
+            turn.withLock { arrived(text) }
+            true
         }
-    }.awaitAll().filterNotNull()
+    }.awaitAll().count { it }
 }
 
 /** Null when [server] doesn't have it. */
