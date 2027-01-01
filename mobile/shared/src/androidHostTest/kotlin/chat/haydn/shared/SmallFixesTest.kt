@@ -732,4 +732,48 @@ class SentDraftsTest {
         assertEquals("old", bundle.newestActiveDmMeta("alice", "phone1") { it == "new" }?.groupIdHex)
         assertNull(bundle.newestActiveDmMeta("alice", "phone3"))
     }
+
+    @Test
+    fun aContactThatReturnsReopensOnlyWhatWasClosedForThem() {
+        fun meta(id: String) = ConversationCryptoMeta(id, isOwner = true, ownerContactHex = "me", ownerPublicKeyHex = "pk", peerAccountIdHex = "bob", egressFenced = true)
+        fun secrets(phone: String) = GroupSecrets(
+            keys = emptyList(),
+            boxes = listOf(KnownBox(GroupBox("https://a.example", "box", "tok"), gone = true)),
+            privateKey = "",
+            publicKey = "",
+            keyPhones = mapOf("bob" to KeyPhone(phone, 1)),
+        )
+        fun group(id: String, phone: String) = SmallGroupMeta(id, "G", "bob", listOf("me", "bob"), ownerLostReadOnly = true, shared = secrets(phone))
+        val openChat = BetaConversation("open", "open", "Bob", peerAccountIdHex = "bob", isReadOnlyArchive = true, archiveDividerNote = HaydnErrorCopy.CONTACT_DELETED)
+        val keyChanged = BetaConversation("changed", "changed", "Bob", peerAccountIdHex = "bob", trustStatus = BetaTrustStatus.KEY_CHANGED, isReadOnlyArchive = true, archiveDividerNote = HaydnErrorCopy.CONTACT_DELETED)
+        val archived = BetaConversation("old", "old", "Bob", peerAccountIdHex = "bob", isReadOnlyArchive = true, archiveDividerNote = "Old device")
+        val groupWithDevice = BetaConversation("g1", "g1", "G1", isGroup = true, isReadOnlyArchive = true, archiveDividerNote = HaydnErrorCopy.GROUP_OWNER_LOST)
+        val groupWithoutDevice = BetaConversation("g2", "g2", "G2", isGroup = true, isReadOnlyArchive = true, archiveDividerNote = HaydnErrorCopy.GROUP_OWNER_LOST)
+        val before = PersistedBetaBundle(
+            appState = HaydnAppState(conversations = listOf(openChat, keyChanged, archived, groupWithDevice, groupWithoutDevice)),
+            conversationMeta = mapOf("open" to meta("open"), "changed" to meta("changed"), "old" to meta("old")),
+            smallGroups = mapOf("g1" to group("g1", "dev1"), "g2" to group("g2", "dev-gone")),
+        )
+        val after = before.withContactBack("bob") { setOf("dev1") }
+        val byId = after.appState.conversations.associateBy { it.id }
+        assertFalse(byId.getValue("open").isReadOnlyArchive)
+        assertNull(byId.getValue("open").archiveDividerNote)
+        assertFalse(after.conversationMeta.getValue("open").egressFenced)
+
+        assertFalse(byId.getValue("changed").isReadOnlyArchive)
+        assertTrue(after.conversationMeta.getValue("changed").egressFenced)
+
+        assertTrue(byId.getValue("old").isReadOnlyArchive)
+        assertEquals("Old device", byId.getValue("old").archiveDividerNote)
+        assertTrue(after.conversationMeta.getValue("old").egressFenced)
+
+        assertFalse(byId.getValue("g1").isReadOnlyArchive)
+        assertNull(byId.getValue("g1").archiveDividerNote)
+        assertFalse(after.smallGroups.getValue("g1").ownerLostReadOnly)
+        assertFalse(after.smallGroups.getValue("g1").shared.boxes.single().gone)
+
+        assertTrue(byId.getValue("g2").isReadOnlyArchive)
+        assertTrue(after.smallGroups.getValue("g2").ownerLostReadOnly)
+        assertTrue(after.smallGroups.getValue("g2").shared.boxes.single().gone)
+    }
 }

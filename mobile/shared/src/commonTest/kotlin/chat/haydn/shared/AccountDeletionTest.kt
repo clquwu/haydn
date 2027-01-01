@@ -51,12 +51,18 @@ class AccountDeletionTest {
     @Test
     fun aContactIsGoneOnceNoServerShowsThem() {
         assertTrue(saysAccountDeleted(listOf(410)))
+        assertTrue(saysAccountDeleted(listOf(410, 410)))
         assertFalse(saysAccountDeleted(listOf(410, null)), "the other server may still have it")
-        assertTrue(saysAccountDeleted(listOf(404, 410)))
+        assertFalse(saysAccountDeleted(listOf(404, 410)))
         assertFalse(saysAccountDeleted(listOf(410, 200)))
         assertFalse(saysAccountDeleted(listOf(410, 409)))
         assertFalse(saysAccountDeleted(listOf(404, null)))
         assertFalse(saysAccountDeleted(emptyList()))
+        assertTrue(saysAccountIsThere(listOf(200)))
+        assertTrue(saysAccountIsThere(listOf(200, 200)))
+        assertFalse(saysAccountIsThere(listOf(200, 410)))
+        assertFalse(saysAccountIsThere(listOf(200, null)))
+        assertFalse(saysAccountIsThere(emptyList()))
     }
 
     @Test

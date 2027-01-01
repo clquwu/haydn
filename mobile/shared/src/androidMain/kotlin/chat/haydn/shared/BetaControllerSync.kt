@@ -295,6 +295,7 @@ private val accountSteps: List<suspend AndroidHaydnBetaController.(FullSync) -> 
     { sync -> if (sync.ownFresh) lookForNewPhones() },
     { checkNewContacts() },
     { checkArchivedMembers() },
+    { lookAgainForDeletedContacts() },
     { sendHeldInviteRequests(it.issues) },
     { advanceOutgoingInvites(relayClient(), bundle.appState, PlatformCrypto.nowEpochMillis(), it.issues, it.asksAll) },
     { advanceOutgoingHandles(relayClient(), bundle.appState, PlatformCrypto.nowEpochMillis(), it.issues, it.hasNews) },

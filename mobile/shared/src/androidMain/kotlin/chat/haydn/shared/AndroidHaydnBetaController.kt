@@ -256,6 +256,7 @@ class AndroidHaydnBetaController(
             }
         }
     internal var usernamesLeftBehindAskedAtMs = 0L
+    internal val deletedCheckedAtMs = java.util.concurrent.ConcurrentHashMap<String, Long>()
     /** Only touched while holding [callSm]. */
     internal var callOver: CallOver? = null
     /** One question at a time. */

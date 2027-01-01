@@ -9,23 +9,26 @@ import java.security.KeyStore
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.sync.withLock
 
-/** True once every chat with this person was closed because they deleted their account. */
+/** True once every chat with this person was closed because they deleted their account (or was already archived before). */
 internal fun AndroidHaydnBetaController.isDeletedContact(accountIdHex: String): Boolean {
     val chats = bundle.conversationMeta.filterValues { it.peerAccountIdHex == accountIdHex }.keys
-    val closed = bundle.appState.conversations.filter { it.archiveDividerNote == HaydnErrorCopy.CONTACT_DELETED }.map { it.id }.toSet()
-    return chats.isNotEmpty() && closed.containsAll(chats)
+    val found = bundle.appState.conversations.filter { it.id in chats }
+    return found.isNotEmpty() && found.all { it.isReadOnlyArchive } &&
+        found.any { it.archiveDividerNote == HaydnErrorCopy.CONTACT_DELETED }
 }
 
 /**
- * One of the servers said that this person deleted their account. It counts once every server of the chats with them says
- * so or never had it, because a closed chat never opens again. One that has been gone for days isn't waited for. The
- * user's other servers don't count: they may only have it because this phone copied it there.
+ * One of the servers said that this person deleted their account. It counts only once every server of the chats with them says
+ * 410. Chats that were archived before keep their own note. The user's other servers don't count: they may only have it
+ * because this phone copied it there.
  */
 internal suspend fun AndroidHaydnBetaController.noteDeletedContact(accountIdHex: String): Boolean {
     if (isDeletedContact(accountIdHex)) return true
-    val chats = bundle.conversationMeta.filterValues { it.peerAccountIdHex == accountIdHex }
-    val servers = chats.values.flatMap { listOf(it.originOperatorUrl, it.secondOperatorUrl) }.map { it.trim().trimEnd('/') }.filter { it.isNotEmpty() }.distinct()
-    if (!saysAccountDeleted(servers.filterNot(::isGivenUp).map { relayClientForChat(it).accountStatus(it, accountIdHex) })) return false
+    val allChats = bundle.conversationMeta.filterValues { it.peerAccountIdHex == accountIdHex }
+    val servers = allChats.values.flatMap { listOf(it.originOperatorUrl, it.secondOperatorUrl) }.map { it.trim().trimEnd('/') }.filter { it.isNotEmpty() }.distinct()
+    if (!saysAccountDeleted(servers.map { relayClientForChat(it).accountStatus(it, accountIdHex) })) return false
+    val archivedIds = bundle.appState.conversations.filter { it.isReadOnlyArchive }.map { it.id }.toSet()
+    val chats = allChats.filterKeys { it !in archivedIds }
     liveFencedConversations += chats.keys
     if (cachedEndpointKey?.groupIdHex in chats) closeCachedEndpoint()
     val app = bundle.appState
@@ -42,6 +45,67 @@ internal suspend fun AndroidHaydnBetaController.noteDeletedContact(accountIdHex:
     // Nobody can change who is in their groups any more.
     bundle.smallGroups.values.filter { it.ownerAccountIdHex == accountIdHex }.forEach { markSmallGroupOwnerLostReadOnly(it.groupIdHex) }
     return true
+}
+
+/** Their servers said that the account was deleted, and all of them have it after all. What wasn't sent stays unsent. */
+internal fun PersistedBetaBundle.withContactBack(
+    account: String,
+    devicesOf: (String) -> Set<String> = { id ->
+        peerStatementsJson[id]?.let { runCatching { verifyStatementJsonAndMeta(id, it, previousJson = null).deviceIds }.getOrNull() }.orEmpty()
+    },
+): PersistedBetaBundle {
+    val reopened = appState.conversations.filter {
+        !it.isGroup && it.peerAccountIdHex == account && it.archiveDividerNote == HaydnErrorCopy.CONTACT_DELETED
+    }
+    val keyChanged = reopened.filter { it.trustStatus == BetaTrustStatus.KEY_CHANGED }.map { it.id }.toSet()
+    val reopenIds = reopened.map { it.id }.toSet()
+    val unfenceIds = reopenIds - keyChanged
+    val devices = devicesOf(account)
+    val reopenedGroups = smallGroups.values.filter {
+        it.ownerAccountIdHex == account && it.ownerLostReadOnly && it.shared.isFromOneOf(account, devices)
+    }.map { it.groupIdHex }.toSet()
+    if (reopenIds.isEmpty() && reopenedGroups.isEmpty()) return this
+    return copy(
+        conversationMeta = conversationMeta.mapValues { (id, meta) ->
+            if (id in unfenceIds) meta.copy(egressFenced = false) else meta
+        },
+        smallGroups = smallGroups.mapValues { (id, group) ->
+            if (id !in reopenedGroups) group
+            else group.copy(ownerLostReadOnly = false, shared = group.shared.copy(boxes = group.shared.boxes.map { it.copy(gone = false) }))
+        },
+        appState = appState.copy(
+            conversations = appState.conversations.map { chat ->
+                when (chat.id) {
+                    in reopenIds, in reopenedGroups -> chat.copy(isReadOnlyArchive = false, archiveDividerNote = null)
+                    else -> chat
+                }
+            },
+        ),
+    )
+}
+
+/** Once a day per contact, asks whether servers that said deleted actually have the account after all. */
+internal suspend fun AndroidHaydnBetaController.lookAgainForDeletedContacts() {
+    val now = android.os.SystemClock.elapsedRealtime()
+    val deleted = bundle.appState.conversations
+        .filter { !it.isGroup && it.archiveDividerNote == HaydnErrorCopy.CONTACT_DELETED && it.peerAccountIdHex.isNotEmpty() }
+        .map { it.peerAccountIdHex }.distinct()
+    for (account in deleted) {
+        val last = deletedCheckedAtMs[account]
+        if (last != null && now - last in 0 until 24 * 3_600_000L) continue
+        deletedCheckedAtMs[account] = now
+        val chats = bundle.conversationMeta.filterValues { it.peerAccountIdHex == account }
+        val servers = chats.values.flatMap { listOf(it.originOperatorUrl, it.secondOperatorUrl) }
+            .map { it.trim().trimEnd('/') }.filter { it.isNotEmpty() }.distinct()
+        if (!saysAccountIsThere(servers.map { relayClientForChat(it).accountStatus(it, account) })) continue
+        serializedTx {
+            val updated = bundle.withContactBack(account)
+            if (updated !== bundle) {
+                commitBundle(updated)
+                chats.keys.filter { updated.conversationMeta[it]?.egressFenced != true }.forEach { liveFencedConversations -= it }
+            }
+        }
+    }
 }
 
 /** Every relay that has something of this account, as far as this phone knows. The account's own ones come last: they still help the others. */

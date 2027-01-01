@@ -38,7 +38,9 @@ internal fun AccountDeletion.after(server: String, answers: List<DeletionAnswer>
 )
 
 /** What the servers of a chat answer (HTTP status, null without an answer) when asked for the other person's account. */
-internal fun saysAccountDeleted(answers: List<Int?>): Boolean = 410 in answers && answers.all { it == 410 || it == 404 }
+internal fun saysAccountDeleted(answers: List<Int?>): Boolean = answers.isNotEmpty() && answers.all { it == 410 }
+
+internal fun saysAccountIsThere(answers: List<Int?>): Boolean = answers.isNotEmpty() && answers.all { it == 200 }
 
 /** A deleted account's chats stay on the phone, but nothing can be sent any more. */
 internal fun BetaConversation.withDeletedContact(): BetaConversation = copy(
