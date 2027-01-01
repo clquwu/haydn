@@ -863,6 +863,7 @@ data class BetaSpace(
 
     /** With the settings that [hub] answered, unless newer ones came since this Space was [asked] about. */
     internal fun withAnswer(asked: BetaSpace, hub: String, manifest: SpaceManifestInfo): BetaSpace {
+        if (manifest.spaceId != id) return this
         if (activeHubUrl != hub && activeHubUrl != asked.activeHubUrl) return this
         // A backup hub can be behind.
         val newest = if (manifest.manifestRevision < this.manifest.manifestRevision) this else copy(manifest = manifest)

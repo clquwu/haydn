@@ -411,6 +411,14 @@ class HttpSpaceClient(
     private suspend inline fun <reified T> ask(hubs: List<String>, path: String): Pair<String, T> =
         withHubFailover(hubs) { json.decodeFromString<T>(requestJson("GET", "$it$path", null, sessionTokenFor(it))) }
 
+    private class WrongSpaceException : IOException("The hub answered about another Space")
+
+    private fun SpaceManifestInfo.about(spaceId: String): SpaceManifestInfo =
+        also { if (it.spaceId != spaceId) throw WrongSpaceException() }
+
+    private suspend fun changeSettings(hubs: List<String>, spaceId: String, path: String, body: String = "{}"): Pair<String, SpaceManifestInfo> =
+        withHubFailover(hubs) { json.decodeFromString<SpaceManifestInfo>(requestJson("POST", "$it$path", body, sessionTokenFor(it))).about(spaceId) }
+
     private suspend inline fun <reified T> change(hubs: List<String>, path: String, body: String = "{}"): Pair<String, T> =
         withHubFailover(hubs) { json.decodeFromString<T>(requestJson("POST", "$it$path", body, sessionTokenFor(it))) }
 
@@ -482,7 +490,7 @@ class HttpSpaceClient(
             }
             json.decodeFromString<JoinResponseWire>(raw)
         }
-        return Triple(hub, resp.manifest, resp.proof.member)
+        return Triple(hub, resp.manifest.about(safeSpaceId), resp.proof.member)
     }
 
     suspend fun rotateInviteCode(
@@ -498,7 +506,7 @@ class HttpSpaceClient(
             withHubFailover(listOf(answering)) { hub ->
                 val tok = sessionTokenFor(hub)
                 val raw = requestJson("POST", "$hub/v1/spaces/$safeSpaceId/invite/rotate", "{}", tok)
-                json.decodeFromString<SpaceManifestInfo>(raw)
+                json.decodeFromString<SpaceManifestInfo>(raw).about(safeSpaceId)
             }
         } catch (e: CancellationException) {
             throw e
@@ -520,13 +528,16 @@ class HttpSpaceClient(
     }
 
     /** True only if this hub still has the Space, which anyone may ask. */
-    suspend fun hasSpace(hubUrl: String, spaceId: String): Boolean =
+    suspend fun hasSpace(hubUrl: String, spaceId: String): Boolean = try {
         manifest(hubUrl, spaceId).spaceId == spaceId
+    } catch (_: WrongSpaceException) {
+        false
+    }
 
     suspend fun manifest(hubUrl: String, spaceId: String): SpaceManifestInfo = withContext(Dispatchers.IO) {
         val hub = hubUrl.trim().trimEnd('/')
         val raw = requestJson("GET", "$hub${inSpace(spaceId)}/manifest", null, sessionTokenFor(hub))
-        json.decodeFromString<SpaceManifestInfo>(raw)
+        json.decodeFromString<SpaceManifestInfo>(raw).about(spaceId)
     }
 
     /** Signed itself, not only sent with a session: this can't be undone. */
@@ -567,7 +578,7 @@ class HttpSpaceClient(
             if (leaving != null) put("leaving", leaving)
         }
         val route = "${inSpace(spaceId)}/hubs"
-        json.decodeFromString<SpaceManifestInfo>(signed(origin, route, body.toString().toByteArray(Charsets.UTF_8)))
+        json.decodeFromString<SpaceManifestInfo>(signed(origin, route, body.toString().toByteArray(Charsets.UTF_8))).about(spaceId)
     }.second
 
     suspend fun members(
@@ -752,12 +763,12 @@ class HttpSpaceClient(
         if (newMembersWaitHours != null) req.put("new_members_wait_hours", newMembersWaitHours)
         if (icon != null) req.put("icon", if (icon.isEmpty()) "" else putPicture(hub, spaceId, icon))
         val raw = requestJson("POST", "$hub${inSpace(spaceId)}/update", req.toString(), sessionTokenFor(hub))
-        json.decodeFromString<SpaceManifestInfo>(raw)
+        json.decodeFromString<SpaceManifestInfo>(raw).about(spaceId)
     }
 
     internal suspend fun sortChannels(
         hubs: List<String>, spaceId: String, channels: List<PlacedChannel>,
-    ): Pair<String, SpaceManifestInfo> = change(hubs, "${inSpace(spaceId)}/channels/sort", "{\"channels\":${json.encodeToString(channels)}}")
+    ): Pair<String, SpaceManifestInfo> = changeSettings(hubs, spaceId, "${inSpace(spaceId)}/channels/sort", "{\"channels\":${json.encodeToString(channels)}}")
 
     internal suspend fun missingFiles(hub: String, spaceId: String): MissingFiles =
         ask<MissingFiles>(listOf(hub), "${inSpace(spaceId)}/files/missing").second
@@ -850,7 +861,7 @@ class HttpSpaceClient(
             .put("kind", kindStr)
             .put("privacy_tier", tierStr)
             .apply { if (onlyRoles.isNotEmpty()) put("only_roles", JSONArray(onlyRoles)) }
-        return change(hubs, "${inSpace(spaceId)}/channels", req.toString())
+        return changeSettings(hubs, spaceId, "${inSpace(spaceId)}/channels", req.toString())
     }
 
     suspend fun search(
@@ -902,7 +913,7 @@ class HttpSpaceClient(
         deleteFiles: Boolean,
     ): Pair<String, SpaceManifestInfo> {
         val req = JSONObject().put("account_id_hex", requireHexAccount(targetAccountIdHex, "targetAccountIdHex")).put("delete_files", deleteFiles)
-        return change(hubs, "${inSpace(spaceId)}/bans", req.toString())
+        return changeSettings(hubs, spaceId, "${inSpace(spaceId)}/bans", req.toString())
     }
 
     suspend fun unbanMember(
@@ -910,7 +921,7 @@ class HttpSpaceClient(
         spaceId: String,
         targetAccountIdHex: String,
     ): Pair<String, SpaceManifestInfo> =
-        change(hubs, "${inSpace(spaceId)}/unban", JSONObject().put("account_id_hex", requireHexAccount(targetAccountIdHex, "targetAccountIdHex")).toString())
+        changeSettings(hubs, spaceId, "${inSpace(spaceId)}/unban", JSONObject().put("account_id_hex", requireHexAccount(targetAccountIdHex, "targetAccountIdHex")).toString())
 
     suspend fun desk(hubs: List<String>, spaceId: String): Pair<String, SpaceDesk> = ask(hubs, "${inSpace(spaceId)}/desk")
 
@@ -927,7 +938,7 @@ class HttpSpaceClient(
         spaceId: String,
         targetAccountIdHex: String,
     ): Pair<String, SpaceManifestInfo> =
-        change(hubs, "${inSpace(spaceId)}/kick", JSONObject().put("account_id_hex", requireHexAccount(targetAccountIdHex, "targetAccountIdHex")).toString())
+        changeSettings(hubs, spaceId, "${inSpace(spaceId)}/kick", JSONObject().put("account_id_hex", requireHexAccount(targetAccountIdHex, "targetAccountIdHex")).toString())
 
     /** How many handovers the Space had, from the first hub where this account owns it. Null if it owns it on none that answers. */
     internal suspend fun handoverStep(hubs: List<String>, spaceId: String): Int? {
@@ -975,7 +986,7 @@ class HttpSpaceClient(
             try {
                 // Not the owner any more, so nothing is signed. An earlier try may have worked, see below.
                 if (step == null) throw SpaceHttpStatusException(403, "Not the owner of this Space")
-                json.decodeFromString<SpaceManifestInfo>(signed(hub, route, req))
+                json.decodeFromString<SpaceManifestInfo>(signed(hub, route, req)).about(safeSpaceId)
             } catch (e: SpaceHttpStatusException) {
                 // An earlier try may have worked although its answer got lost. Then only the new owner could do it again.
                 if (e.statusCode != 403) throw e
@@ -1004,14 +1015,14 @@ class HttpSpaceClient(
             if (minSendPerm != null) put("min_send_perm", minSendPerm)
             if (onlyRoles != null) put("only_roles", JSONArray(onlyRoles))
         }
-        return change(hubs, "${inChannel(spaceId, channelId)}/update", req.toString())
+        return changeSettings(hubs, spaceId, "${inChannel(spaceId, channelId)}/update", req.toString())
     }
 
     suspend fun deleteChannel(
         hubs: List<String>,
         spaceId: String,
         channelId: String,
-    ): Pair<String, SpaceManifestInfo> = change(hubs, "${inChannel(spaceId, channelId)}/delete")
+    ): Pair<String, SpaceManifestInfo> = changeSettings(hubs, spaceId, "${inChannel(spaceId, channelId)}/delete")
 
     suspend fun upsertRole(
         hubs: List<String>,
@@ -1023,11 +1034,11 @@ class HttpSpaceClient(
             .put("name", role.name)
             .put("permissions", role.permissions)
             .put("position", role.position)
-        return change(hubs, "${inSpace(spaceId)}/roles", req.toString())
+        return changeSettings(hubs, spaceId, "${inSpace(spaceId)}/roles", req.toString())
     }
 
     suspend fun deleteRole(hubs: List<String>, spaceId: String, roleId: String): Pair<String, SpaceManifestInfo> =
-        change(hubs, "${inSpace(spaceId)}/roles/${requireSafeId(roleId, "roleId")}/delete")
+        changeSettings(hubs, spaceId, "${inSpace(spaceId)}/roles/${requireSafeId(roleId, "roleId")}/delete")
 
     suspend fun assignMemberRoles(
         hubs: List<String>,
@@ -1036,7 +1047,7 @@ class HttpSpaceClient(
         roleIds: List<String>,
     ): Pair<String, SpaceManifestInfo> {
         val target = requireHexAccount(targetAccountIdHex, "targetAccountIdHex")
-        return change(hubs, "${inSpace(spaceId)}/members/$target/roles", JSONObject().put("role_ids", JSONArray(roleIds)).toString())
+        return changeSettings(hubs, spaceId, "${inSpace(spaceId)}/members/$target/roles", JSONObject().put("role_ids", JSONArray(roleIds)).toString())
     }
 
     internal suspend fun exportReplicationSnapshot(
@@ -1049,7 +1060,7 @@ class HttpSpaceClient(
         val hub = hubUrl.trim().trimEnd('/')
         val tok = sessionTokenFor(hub)
         val raw = requestJson("GET", "$hub/v1/spaces/$safeSpaceId/replicate?since_ms=$sinceMs&page=${URLEncoder.encode(page, "UTF-8")}", null, tok, maxBytes = 32 * 1024 * 1024)
-        SpaceExport(raw, json.decodeFromString<SpaceExport.Head>(raw))
+        SpaceExport(raw, json.decodeFromString<SpaceExport.Head>(raw).also { it.manifest.about(safeSpaceId) })
     }
 
     /** Returns the settings that the hub has afterwards, and how much of the copy it didn't take. */
@@ -1065,7 +1076,7 @@ class HttpSpaceClient(
         val hub = hubUrl.trim().trimEnd('/')
         val tok = sessionTokenFor(hub)
         val raw = requestJson("POST", "$hub/v1/spaces/$safeSpaceId/replicate?messages_only=$messagesOnly&no_new_rights=$noNewRights", snapshotJson, tok, code = code)
-        json.decodeFromString<SpaceManifestInfo>(raw) to json.decodeFromString<LeftOut>(raw).leftOut
+        json.decodeFromString<SpaceManifestInfo>(raw).about(safeSpaceId) to json.decodeFromString<LeftOut>(raw).leftOut
     }
 
     suspend fun fetchStageSfuGrant(

@@ -276,6 +276,7 @@ class SpaceHubsTest {
         assertEquals(moved, moved.withAnswer(space, second, settings(2, "Mine")))
         val behind = renamed.withAnswer(renamed, second, settings(2, "Mine"))
         assertEquals("Renamed" to second, behind.name to behind.activeHubUrl)
+        assertEquals(renamed, renamed.withAnswer(renamed, first, settings(99, "Other").copy(spaceId = "b")))
     }
 
     @Test

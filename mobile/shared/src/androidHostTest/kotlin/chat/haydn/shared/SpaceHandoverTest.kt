@@ -182,4 +182,18 @@ class SpaceHandoverTest {
         val loaded = Json.decodeFromString<SpaceHandover>("""{"to":"$bob","waitingFor":["https://a.example"]}""")
         assertEquals(SpaceHandover(bob, listOf("https://a.example"), 0), loaded)
     }
+
+    @Test
+    fun refusesSettingsOfAnotherSpace() = runBlocking {
+        val other = SpaceManifestInfo("b", "Other", founderAccountHex = bob, manifestRevision = 99)
+        localServer().onRequest { socket, _, _ ->
+            socket.reply("200 OK", Json.encodeToString(other).toByteArray())
+        }.use { hub ->
+            val client = client(hub.url)
+            assertFailsWith<IOException> { client.manifest(hub.url, "s") }
+            assertFailsWith<IOException> { client.updateSpace(listOf(hub.url), "s", "New", null, null, null) }
+            assertFailsWith<IOException> { client.deleteChannel(listOf(hub.url), "s", "c") }
+            assertFalse(client.hasSpace(hub.url, "s"))
+        }
+    }
 }
