@@ -1,7 +1,6 @@
 package chat.haydn.shared
 
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -37,7 +36,7 @@ internal suspend fun HttpSpaceClient.isDeletedOnAll(hubs: List<String>, spaceId:
 /** Deletes a Space of this account on every hub. Hubs that don't answer are asked again later. */
 internal suspend fun AndroidHaydnBetaController.deleteSpaceNow(spaceId: String) = spaceHubUpkeep.forUser {
     val app = state.value
-    val space = app.spaces.firstOrNull { it.id == spaceId } ?: return@withLock
+    val space = app.spaces.firstOrNull { it.id == spaceId } ?: return@forUser
     if (!space.isMine) throw NotDoneException("Only the owner can delete a Space.")
     val hubs = space.hubsWithCopy
     val proof = if (hubs.size == 1) "" else (listOf(space.activeHubUrl).filter { it in hubs } + hubs).distinct()
@@ -63,9 +62,9 @@ internal suspend fun AndroidHaydnBetaController.deleteSpaceNow(spaceId: String) 
 /** Once every hub deleted the Space. */
 private fun PersistedBetaBundle.accountOver(spaceId: String, waiting: List<String>) = if (waiting.isEmpty()) withSpaceAccount(spaceId) { it.copy(isOver = true) } else this
 
-internal suspend fun AndroidHaydnBetaController.finishDeletingSpaces() {
+internal suspend fun AndroidHaydnBetaController.finishDeletingSpaces(calls: RunningCalls? = null) {
     for (space in state.value.deletedSpaces.filter { it.waitingFor.isNotEmpty() }) {
-        val waiting = space.waitingFor.filterNot { deleteSpaceOn(it, space.id, space.ownerProof) == DELETED }
+        val waiting = space.waitingFor.filterNot { deleteSpaceOn(it, space.id, space.ownerProof, calls) == DELETED }
         if (waiting == space.waitingFor) continue
         serializedTx { commitBundle(bundle.copy(appState = bundle.appState.updateDeletedSpace(space.id) { it.stillWaitingFor(waiting) }).accountOver(space.id, waiting)) }
     }
@@ -100,8 +99,8 @@ internal fun PersistedBetaBundle.withoutSpace(spaceId: String): PersistedBetaBun
     )
 }
 
-private suspend fun AndroidHaydnBetaController.deleteSpaceOn(hub: String, spaceId: String, ownerProof: String): Int =
-    spaceClient(spaceId).deleteSpaceOn(hub, spaceId, ownerProof)
+private suspend fun AndroidHaydnBetaController.deleteSpaceOn(hub: String, spaceId: String, ownerProof: String, calls: RunningCalls? = null): Int =
+    spaceClient(spaceId, calls).deleteSpaceOn(hub, spaceId, ownerProof)
 
 /** [DELETED] once [hub] doesn't have the Space any more, or what it said instead. 0 if it didn't say anything. */
 internal suspend fun HttpSpaceClient.deleteSpaceOn(hub: String, spaceId: String, ownerProof: String): Int {

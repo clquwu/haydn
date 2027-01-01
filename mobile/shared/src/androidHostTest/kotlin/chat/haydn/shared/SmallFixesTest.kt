@@ -77,7 +77,7 @@ class LostMessagesTest {
     fun onlyAccountPinConflictIsAPinProblem() {
         for (code in listOf("unauthorized", "conflict", "malformed", "authentication", "transport_unavailable", "limit")) {
             assertFalse(CoppiceCommandError(code).isPinProblem(), code)
-            assertFalse(org.coppice.client.CoppiceFailure(code, "msg").isPinProblem(), code)
+            assertFalse(org.coppice.client.CoppiceFailure(1, code).isPinProblem(), code)
         }
         assertTrue(AccountPinConflict().isPinProblem())
     }
@@ -735,7 +735,7 @@ class SentDraftsTest {
 
     @Test
     fun aContactThatReturnsReopensOnlyWhatWasClosedForThem() {
-        fun meta(id: String) = ConversationCryptoMeta(id, isOwner = true, ownerContactHex = "me", ownerPublicKeyHex = "pk", peerAccountIdHex = "bob", egressFenced = true)
+        fun meta(id: String) = ConversationCryptoMeta(id, isOwner = true, ownerContactHex = "me", ownerPublicKeyHex = "pk", peerAccountIdHex = "bob", me = testMe, peerSide = "side", peerDeviceIdHex = "phone", egressFenced = true)
         fun secrets(phone: String) = GroupSecrets(
             keys = emptyList(),
             boxes = listOf(KnownBox(GroupBox("https://a.example", "box", "tok"), gone = true)),
@@ -747,8 +747,8 @@ class SentDraftsTest {
         val openChat = BetaConversation("open", "open", "Bob", peerAccountIdHex = "bob", isReadOnlyArchive = true, archiveDividerNote = HaydnErrorCopy.CONTACT_DELETED)
         val keyChanged = BetaConversation("changed", "changed", "Bob", peerAccountIdHex = "bob", trustStatus = BetaTrustStatus.KEY_CHANGED, isReadOnlyArchive = true, archiveDividerNote = HaydnErrorCopy.CONTACT_DELETED)
         val archived = BetaConversation("old", "old", "Bob", peerAccountIdHex = "bob", isReadOnlyArchive = true, archiveDividerNote = "Old device")
-        val groupWithDevice = BetaConversation("g1", "g1", "G1", isGroup = true, isReadOnlyArchive = true, archiveDividerNote = HaydnErrorCopy.GROUP_OWNER_LOST)
-        val groupWithoutDevice = BetaConversation("g2", "g2", "G2", isGroup = true, isReadOnlyArchive = true, archiveDividerNote = HaydnErrorCopy.GROUP_OWNER_LOST)
+        val groupWithDevice = BetaConversation("g1", "g1", "G1", "", isGroup = true, isReadOnlyArchive = true, archiveDividerNote = HaydnErrorCopy.GROUP_OWNER_LOST)
+        val groupWithoutDevice = BetaConversation("g2", "g2", "G2", "", isGroup = true, isReadOnlyArchive = true, archiveDividerNote = HaydnErrorCopy.GROUP_OWNER_LOST)
         val before = PersistedBetaBundle(
             appState = HaydnAppState(conversations = listOf(openChat, keyChanged, archived, groupWithDevice, groupWithoutDevice)),
             conversationMeta = mapOf("open" to meta("open"), "changed" to meta("changed"), "old" to meta("old")),

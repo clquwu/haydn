@@ -7,6 +7,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -170,7 +171,7 @@ internal fun AndroidHaydnBetaController.keepSpaceHubsInStep() {
     spaceHubUpkeep.nextAtMs.set(now + SpaceCopy.CHECK_EVERY_MS)
     val calls = RunningCalls()
     spaceHubUpkeep.calls = calls
-    val job = controllerScope.launch {
+    val job = controllerScope.launch(start = CoroutineStart.LAZY) {
         try {
             quietly {
                 delay(wait.asideMs())
@@ -181,8 +182,8 @@ internal fun AndroidHaydnBetaController.keepSpaceHubsInStep() {
                         state.value.spaces.filter { it.leavingHubs.isNotEmpty() }.forEach {
                             runCatching { finishLeaving(it.id, calls) }.onFailure { err -> if (err is CancellationException) throw err }
                         }
-                        finishDeletingSpaces()
-                        dropAccountsOfDeletedSpaces()
+                        finishDeletingSpaces(calls)
+                        dropAccountsOfDeletedSpaces(calls)
                     }
                     val listings = spaceListings(calls)
                     for (space in state.value.spaces.filter { it.hubs.size > 1 && it.interruptedHubs.isEmpty() }) {
@@ -193,11 +194,12 @@ internal fun AndroidHaydnBetaController.keepSpaceHubsInStep() {
                 }
             }
         } finally {
-            spaceHubUpkeep.background = null
+            if (spaceHubUpkeep.background === coroutineContext[Job]) spaceHubUpkeep.background = null
             spaceHubUpkeep.running.set(false)
         }
     }
     spaceHubUpkeep.background = job
+    job.start()
 }
 
 /** Whether the user would have to open the Spaces first, see [SpaceNewsWait]. */
@@ -574,7 +576,7 @@ internal suspend fun AndroidHaydnBetaController.changeSpaceHubsNow(spaceId: Stri
         val space = state.value.spaces.firstOrNull { it.id == spaceId } ?: throw NotDoneException("This Space is gone.")
         if (!space.isMine) throw NotDoneException("Only the owner can change the servers of a Space.")
         val before = space.listedHubs.ifEmpty { listOf(space.activeHubUrl) }
-        if (hubs == before) return
+        if (hubs == before) return@forUser
         // Before they hear of the account, so that deleting it reaches all of them.
         serializedTx { commitBundle(bundle.withSpaceAccount(spaceId) { hubs.fold(it, SpaceAccount::knownAt) }) }
         val client = spaceClient(spaceId)

@@ -1,5 +1,6 @@
 package chat.haydn.shared
 
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -248,7 +249,7 @@ class NewerAppsTest {
     fun eachSignedListIsTakenInAsSoonAsItArrives() = runBlocking {
         val taken = mutableListOf<String>()
         val gotOne = kotlinx.coroutines.CompletableDeferred<Unit>()
-        val job = kotlinx.coroutines.launch {
+        val job = launch {
             fromEach(
                 listOf("slow", "fast"),
                 ask = { server -> if (server == "slow") kotlinx.coroutines.awaitCancellation() else "list".toByteArray() },

@@ -308,7 +308,14 @@ class SpaceHubsTest {
         // A new main hub that is behind doesn't bring the old list back.
         val moved = base.copy(manifest = base.manifest.copy(activeHubs = listOf(second), manifestRevision = 10), agreedHubs = listOf(second), manifestHub = second)
         val oldFromNewMain = moved.manifest.copy(activeHubs = listOf(first, second), manifestRevision = 5)
-        assertEquals(listOf(second), moved.takingSettings(second, oldFromNewMain, nowMs = 1_000L).manifest.activeHubs)
+        val keptMoved = moved.takingSettings(second, oldFromNewMain, nowMs = 1_000L)
+        assertEquals(listOf(second), keptMoved.manifest.activeHubs)
+        assertEquals(10L, keptMoved.manifest.manifestRevision)
+        assertEquals(second, keptMoved.manifestHub)
+        val movedKeepingOld = base.copy(manifest = base.manifest.copy(activeHubs = listOf(second, first), manifestRevision = 10), agreedHubs = listOf(second, first), manifestHub = second)
+        val keptBoth = movedKeepingOld.takingSettings(second, oldFromNewMain, nowMs = 1_000L)
+        assertEquals(listOf(second, first), keptBoth.manifest.activeHubs)
+        assertEquals(10L, keptBoth.manifest.manifestRevision)
 
         // The user's own handover, answered by a backup, counts right away. The main hub with its lower number doesn't undo it.
         val handed = base.manifest.copy(manifestRevision = 20_000, founderAccountHex = "bob")

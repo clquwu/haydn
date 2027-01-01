@@ -167,9 +167,9 @@ internal suspend fun AndroidHaydnBetaController.accountForVoice(spaceId: String)
 }
 
 /** After the user deleted a Space. A hub that doesn't answer is asked again later. */
-internal suspend fun AndroidHaydnBetaController.dropAccountsOfDeletedSpaces() {
+internal suspend fun AndroidHaydnBetaController.dropAccountsOfDeletedSpaces(calls: RunningCalls? = null) {
     for ((spaceId, account) in bundle.spaceAccounts.filterValues { it.isOver }) {
-        val client = quietly { spaceClientOf(spaceKeys(spaceId)) } ?: continue
+        val client = quietly { spaceClientOf(spaceKeys(spaceId), calls) } ?: continue
         val left = client.deleteOn(account.hubs, spaceId)
         serializedTx { commitBundle(bundle.withAccountLeftOn(spaceId, left)) }
     }

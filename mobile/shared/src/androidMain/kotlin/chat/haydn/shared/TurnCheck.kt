@@ -68,9 +68,10 @@ internal suspend fun withoutNeedlessTcp(
         servers.map { server ->
             async {
                 val udp = server.urls.filter { turnUdpAddress(it) != null }
+                if (udp.size >= server.urls.size) return@async server to Long.MAX_VALUE
                 val started = System.nanoTime()
                 val answered = udp.any { System.nanoTime() - started < 2_000_000_000L && answers(turnUdpAddress(it)!!) }
-                if (udp.size < server.urls.size && answered) server.copy(urls = udp) to System.nanoTime() - started
+                if (answered) server.copy(urls = udp) to System.nanoTime() - started
                 else server to Long.MAX_VALUE
             }
         }.awaitAll()

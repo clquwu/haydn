@@ -2251,17 +2251,26 @@ private fun HaydnBetaApp(
                                     if (activeThreadConvo?.needsWords == true) {
                                         var showWords by remember(activeThreadConvo.id) { mutableStateOf(false) }
                                         val action = rememberEditorAction()
-                                        Column(
+                                        Row(
                                             modifier = Modifier
                                                 .fillMaxWidth()
                                                 .background(MaterialTheme.colorScheme.surfaceContainerLow)
-                                                .padding(horizontal = 16.dp, vertical = 10.dp),
+                                                .padding(horizontal = 16.dp, vertical = 6.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
                                         ) {
                                             Text(
                                                 "Enter your 24 recovery words to go on with this chat.",
                                                 style = MaterialTheme.typography.bodySmall,
+                                                modifier = Modifier.weight(1f),
                                             )
-                                            if (showWords) {
+                                            TextButton(onClick = { showWords = true }) { Text("Enter 24 words") }
+                                        }
+                                        if (showWords) {
+                                            EditorSheet(
+                                                title = "Enter your 24 recovery words",
+                                                busy = action.busy,
+                                                onDismiss = { showWords = false },
+                                            ) {
                                                 DeviceConfirmation(
                                                     label = "Go on",
                                                     wordsSaved = true,
@@ -2275,8 +2284,6 @@ private fun HaydnBetaApp(
                                                     }
                                                 }
                                                 action.Feedback()
-                                            } else {
-                                                TextButton(onClick = { showWords = true }) { Text("Enter 24 words") }
                                             }
                                         }
                                     }

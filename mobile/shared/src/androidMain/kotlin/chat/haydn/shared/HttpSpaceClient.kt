@@ -141,6 +141,8 @@ internal class RunningCalls {
     private val open = mutableSetOf<java.net.HttpURLConnection>()
     private var cut = false
 
+    val isCut: Boolean get() = synchronized(this) { cut }
+
     fun add(conn: java.net.HttpURLConnection): Boolean = synchronized(this) {
         if (cut) false else { open += conn; true }
     }
@@ -171,7 +173,7 @@ internal class SpaceExport(val raw: String, val head: Head) {
     )
 }
 
-class HttpSpaceClient(
+class HttpSpaceClient internal constructor(
     /** Who signs in: the user's account in one Space. For another Space there is another client, so that two never mix. */
     internal val me: String,
     /** As it is now. Each request looks again, because clients are kept for long tasks. */
@@ -285,7 +287,7 @@ class HttpSpaceClient(
         if (runningCalls != null && !runningCalls.add(conn)) {
             runCatching { conn.disconnect() }
             request.over()
-            throw CancellationException("The background call was stopped")
+            throw IOException("The background call was stopped")
         }
         val hub = url.substringBefore("/v1/")
         val sentAtMs = System.currentTimeMillis()
@@ -324,7 +326,7 @@ class HttpSpaceClient(
         } catch (e: IOException) {
             if (request.isOld) throw OldWayException()
             if (held?.arrived == true && e is java.net.SocketTimeoutException) throw NoAnswerException()
-            if (quick && e !is SpaceHttpStatusException) outages.failed(hub, sentAtMs, System.currentTimeMillis())
+            if (quick && e !is SpaceHttpStatusException && runningCalls?.isCut != true) outages.failed(hub, sentAtMs, System.currentTimeMillis())
             throw e
         } finally {
             runningCalls?.remove(conn)

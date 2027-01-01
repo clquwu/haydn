@@ -10,6 +10,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -518,7 +519,7 @@ class SpaceCopiesTest {
     }
 
     @Test
-    fun copyStopsWhenAHubRepeatsAPage() = runBlocking {
+    fun copyStopsWhenAHubRepeatsAPage() = runBlocking<Unit> {
         val looper = localServer().onRequest { socket, head, _ ->
             if (head.startsWith("GET") && "/replicate" in head) {
                 val body = buildJsonObject {
@@ -586,7 +587,7 @@ class SpaceCopiesTest {
             tokensByHub = ConcurrentHashMap(mapOf("${hub.url}|me" to ("token" to Long.MAX_VALUE))),
             runningCalls = calls,
         )
-        val bg = kotlinx.coroutines.launch(kotlinx.coroutines.Dispatchers.IO) {
+        val bg = launch(kotlinx.coroutines.Dispatchers.IO) {
             try {
                 upkeep.lock.lock()
                 try {
@@ -604,5 +605,33 @@ class SpaceCopiesTest {
             upkeep.forUser { "done" }
         }
         assertEquals("done", gotTurn)
+    }
+
+    @Test
+    fun cuttingCleanupCallStopsItWithoutRecordingOutage() = runBlocking<Unit> {
+        val entered = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val hub = localServer().onRequest { socket, _, _ ->
+            entered.complete(Unit)
+            Thread.sleep(10_000)
+            runCatching { socket.reply("200 OK", Json.encodeToString(space).toByteArray()) }
+        }.also { servers += it }
+        val calls = RunningCalls()
+        val outages = ServerOutages()
+        val client = HttpSpaceClient(
+            me = "me",
+            tokensByHub = ConcurrentHashMap(mapOf("${hub.url}|me" to ("token" to Long.MAX_VALUE))),
+            outages = outages,
+            runningCalls = calls,
+        )
+        val job = launch(kotlinx.coroutines.Dispatchers.IO) {
+            runCatching { client.manifest(hub.url, "s") }
+        }
+        entered.await()
+        calls.cut()
+        kotlinx.coroutines.withTimeout(2_000) { job.join() }
+        assertFalse(outages.isDown(hub.url), "intentionally cut call must not record an outage")
+        assertFailsWith<java.io.IOException> {
+            client.manifest(hub.url, "s")
+        }
     }
 }

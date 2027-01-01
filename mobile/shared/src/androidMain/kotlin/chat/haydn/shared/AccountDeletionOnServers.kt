@@ -98,12 +98,10 @@ internal suspend fun AndroidHaydnBetaController.lookAgainForDeletedContacts() {
         val servers = chats.values.flatMap { listOf(it.originOperatorUrl, it.secondOperatorUrl) }
             .map { it.trim().trimEnd('/') }.filter { it.isNotEmpty() }.distinct()
         if (!saysAccountIsThere(servers.map { relayClientForChat(it).accountStatus(it, account) })) continue
-        serializedTx {
-            val updated = bundle.withContactBack(account)
-            if (updated !== bundle) {
-                commitBundle(updated)
-                chats.keys.filter { updated.conversationMeta[it]?.egressFenced != true }.forEach { liveFencedConversations -= it }
-            }
+        val updated = bundle.withContactBack(account)
+        if (updated !== bundle) {
+            commitBundle(updated)
+            chats.keys.filter { updated.conversationMeta[it]?.egressFenced != true }.forEach { liveFencedConversations -= it }
         }
     }
 }
@@ -415,6 +413,7 @@ internal fun AndroidHaydnBetaController.eraseEverythingLocked() = erasure.run {
     refusedChats.clear()
     closeRetryAtMs.clear()
     handleAskedAtMs.clear()
+    deletedCheckedAtMs.clear()
     openInviteAskedAtMs.clear()
     sentInviteAskedAtMs.clear()
     backupMemory = BackupMemory()
