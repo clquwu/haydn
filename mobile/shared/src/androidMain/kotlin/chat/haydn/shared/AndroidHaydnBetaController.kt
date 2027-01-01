@@ -1392,9 +1392,9 @@ class AndroidHaydnBetaController(
                     "SOCKS5 proxy must be in host:port format (for example 127.0.0.1:9050)."
                 }
             }
-            // First, so that no start in between goes around it.
-            savedProxy.write(cleanSocks)
             if (!cur.isOnboarded || cur.storageInitState != StorageInitState.READY) {
+                // First, so that no start in between goes around it.
+                savedProxy.write(cleanSocks)
                 // The state is never written before the setup is done.
                 WayOut.use(Way(cleanSocks))
                 bundle = bundle.copy(appState = cur.copy(socks5ProxyAddress = cleanSocks))
@@ -1404,15 +1404,17 @@ class AndroidHaydnBetaController(
                 WayOut.awaitOnlyNew()
                 return@runCatching
             }
-            cachedRelayClient = null
-            commitBundle(
-                bundle.copy(
-                    appState = cur.copy(
-                        socks5ProxyAddress = cleanSocks,
-                        lastError = null,
+            savedProxy.around(cleanSocks, cur.socks5ProxyAddress.trim()) {
+                cachedRelayClient = null
+                commitBundle(
+                    bundle.copy(
+                        appState = cur.copy(
+                            socks5ProxyAddress = cleanSocks,
+                            lastError = null,
+                        ),
                     ),
-                ),
-            )
+                )
+            }
             // Requests that still run with the old settings end by themselves.
             WayOut.awaitOnlyNew()
             runCatching { checkRelayHealthInternal() }

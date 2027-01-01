@@ -19,6 +19,12 @@ internal class SavedProxy(private val folder: File, private val pid: () -> Int =
     }
 }
 
+/** If [save] fails, the old address counts again. Otherwise the next start would use one that the app said it didn't save. */
+internal inline fun <T> SavedProxy.around(address: String, before: String, save: () -> T): T {
+    write(address)
+    try { return save() } catch (t: Throwable) { runCatching { write(before) }; throw t }
+}
+
 /** A non-empty saved proxy wins over the state, in case it was set while the account couldn't be read or the app ended early. */
 internal fun proxyToUse(saved: String?, inState: String): String =
     saved.orEmpty().trim().ifEmpty { inState.trim() }
