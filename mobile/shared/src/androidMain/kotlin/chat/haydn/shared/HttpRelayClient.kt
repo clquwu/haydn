@@ -2105,10 +2105,11 @@ class HttpRelayClient(
         if (code !in 200..299 && code != 404) throw IOException("HTTP $code")
     }
 
-    /** The number that the message has there. Null if the box is gone. */
-    internal suspend fun postToBox(box: GroupBox, message: ByteArray, keepSeconds: Int): Long? = withContext(Dispatchers.IO) {
+    /** The number that the message has there. Null if the box is gone. The server wakes [along] once it has saved it. */
+    internal suspend fun postToBox(box: GroupBox, message: ByteArray, keepSeconds: Int, along: WakeAlong? = null): Long? = withContext(Dispatchers.IO) {
         val url = "${box.server}/v1/boxes/${box.id}/messages" + if (keepSeconds > 0) "?seconds=$keepSeconds" else ""
-        val (code, reply) = sendRaw("POST", url, message, "application/octet-stream", extraHeaders = mapOf("X-Haydn-Box" to box.token))
+        val headers = mapOf("X-Haydn-Box" to box.token) + listOfNotNull(along?.let { "X-Haydn-Wake" to it.header })
+        val (code, reply) = sendRaw("POST", url, message, "application/octet-stream", extraHeaders = headers)
         when (code) {
             200 -> json.parseToJsonElement(reply.toString(Charsets.UTF_8)).jsonObject.getValue("number").jsonPrimitive.content.toLong()
             404 -> null

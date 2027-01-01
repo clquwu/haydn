@@ -198,31 +198,48 @@ internal suspend fun AndroidHaydnBetaController.postToBoxes(group: String) {
     var isFull = false
     groupWork.posting(group).withLock {
         coroutineScope {
-            for (box in secrets()?.boxes.orEmpty().map { it.box }) launch {
-                if (!mayContact(box.server) || waitsForNodesInstead(group, box.server)) return@launch
-                while (true) {
-                    val post = secrets()?.nextFor(box.id) ?: return@launch
-                    val number = try {
-                        relayClientForChat(box.server).postToBox(box, Base64.decode(post.message), post.keepSeconds)
-                    } catch (_: BoxIsFull) {
-                        val skipped = serializedTx {
-                            val next = bundle.withSecrets(group) { it.withFullBox(box.id, post) }
-                            (secrets() != null && next != bundle).also { if (it) commitBundle(next) }
+            val boxes = secrets()?.boxes.orEmpty().map { it.box }
+            val wakes = RoundWakes(boxes)
+            for (box in boxes) launch {
+                try {
+                    if (!mayContact(box.server) || waitsForNodesInstead(group, box.server)) return@launch
+                    while (true) {
+                        val post = secrets()?.nextFor(box.id) ?: return@launch
+                        val channels = channelsToWake(group)
+                        val along = wakes.along(post, clean(box.server), channels.places())
+                        // The server wakes before its answer is here.
+                        if (along != null) ignoreOwnWake(channels.keys)
+                        val number = try {
+                            relayClientForChat(box.server).postToBox(box, Base64.decode(post.message), post.keepSeconds, along)
+                        } catch (_: BoxIsFull) {
+                            val skipped = serializedTx {
+                                val next = bundle.withSecrets(group) { it.withFullBox(box.id, post) }
+                                (secrets() != null && next != bundle).also { if (it) commitBundle(next) }
+                            }
+                            if (skipped) continue
+                            isFull = true
+                            return@launch
+                        } catch (_: IOException) {
+                            return@launch
                         }
-                        if (skipped) continue
-                        isFull = true
-                        return@launch
-                    } catch (_: IOException) {
-                        return@launch
+                        val isFirst = serializedTx {
+                            if (secrets() == null) return@serializedTx false
+                            val isFirst = number != null && secrets()!!.posts.any { it.message == post.message && !it.sent }
+                            // Before others can see that it was sent, or the second server would take it for an old one.
+                            if (isFirst) wakes.isOut(post)
+                            keepOutcome(bundle.withPosted(group, box.id, post, number), savedLater = false)
+                            isFirst
+                        }
+                        if (number != null) {
+                            wakes.taken(post, clean(box.server), along)
+                            if (along != null) ignoreOwnWake(channels.keys)
+                        }
+                        if (isFirst) tellOthers(group, wakes)
+                        if (isFirst && post.isRoster) inviteNewMembers(group)
                     }
-                    val isFirst = serializedTx {
-                        if (secrets() == null) return@serializedTx false
-                        val isFirst = number != null && secrets()!!.posts.any { it.message == post.message && !it.sent }
-                        keepOutcome(bundle.withPosted(group, box.id, post, number), savedLater = false)
-                        isFirst
-                    }
-                    if (isFirst && post.wakes.isNotEmpty()) wakeGroup(group, WakeKind.valueOf(post.wakes))
-                    if (isFirst && post.isRoster) inviteNewMembers(group)
+                } finally {
+                    wakes.isDone(box)
+                    tellOthers(group, wakes)
                 }
             }
         }
@@ -271,18 +288,25 @@ internal fun PersistedBetaBundle.withPostsSettled(group: String): PersistedBetaB
     }
 }
 
-/** Both servers know, because other phones may only reach one of them. */
-private fun AndroidHaydnBetaController.wakeGroup(group: String, kind: WakeKind) {
-    val secrets = bundle.smallGroups[group]?.shared ?: return
-    val relay = relayClient()
-    for ((channel, servers) in secrets.channelsToWake(PlatformCrypto.nowEpochMillis(), ::mayContact)) {
-        // This phone listens there too, and has nothing to tell its user.
-        readUpTo = readUpTo.withRead(channel, android.os.SystemClock.elapsedRealtime() + OWN_WAKE_MS)
-        for (server in servers) controllerScope.launch { tellUntilHeard({ kind }) { relay.postWake(channel, it, server) } }
-    }
+/** Where this group's phones may listen, see 007 for channels without servers. */
+private fun AndroidHaydnBetaController.channelsToWake(group: String): Map<String, List<String>> =
+    bundle.smallGroups[group]?.shared?.channelsToWake(PlatformCrypto.nowEpochMillis(), ::mayContact).orEmpty()
+
+/** This phone listens there too, and has nothing to tell its user. */
+private fun AndroidHaydnBetaController.ignoreOwnWake(channels: Collection<String>) {
+    for (channel in channels) readUpTo = readUpTo.withRead(channel, android.os.SystemClock.elapsedRealtime() + OWN_WAKE_MS)
 }
 
-/** A server hears of a wake-up a little after the message was sent. */
+/** Servers that don't get the message itself, because other phones may only reach one of those. */
+private fun AndroidHaydnBetaController.tellOthers(group: String, wakes: RoundWakes) {
+    val channels = channelsToWake(group)
+    val toTell = wakes.toTell(channels.places()).ifEmpty { return }
+    ignoreOwnWake(channels.keys)
+    val relay = relayClient()
+    for ((at, kind) in toTell) controllerScope.launch { tellUntilHeard({ kind }) { relay.postWake(at.channel, it, at.server) } }
+}
+
+/** A server wakes a little after the message was sent. */
 private const val OWN_WAKE_MS = 3_000L
 
 /** The key goes to them through the encrypted chat that the owner has with each. Whoever has none now waits for one. */

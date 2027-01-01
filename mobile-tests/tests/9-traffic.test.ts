@@ -1,6 +1,6 @@
 import { createServer, request, type Server } from 'node:http';
 import { expect, test } from './support/phones';
-import { adb, createAccount, lock, openTab, inviteLink, send, servers, text, unlock } from './support/haydn';
+import { adb, createAccount, fill, lock, openTab, inviteLink, send, servers, text, unlock } from './support/haydn';
 
 // Counts what the app asks a server for. Starts over with two new accounts, and needs a relay on port HAYDN_COUNTED
 // that was started with `--public-origin 10.0.2.2:8796`. Everything passes through a counter on port 8796.
@@ -112,4 +112,29 @@ test('a phone with nothing to do asks for little', async ({ phones: { alice, bob
   expect(locked).toBeLessThan(5);
   expect(glances).toBeLessThan(4);
   expect(openInvitePolls).toBeLessThanOrEqual(1);
+});
+
+test('group messages bring their wake-up along', async ({ phones: { alice, bob } }) => {
+  test.setTimeout(300_000);
+  const group = `Traffic ${Date.now().toString(36)}`;
+  for (const phone of [alice, bob]) await openTab(phone, 'Chats');
+  await alice.screen.getByLabel('New chat').tap();
+  await text(alice, 'New group').first().tap();
+  await fill(alice.screen.getByRole('textfield').first(), group);
+  await alice.screen.keyboard.hide();
+  await text(alice, 'Bob').last().tap();
+  await text(alice, 'Create group').last().tap();
+  await text(bob, group).first().tap({ timeout: 90_000 });
+  // What follows setting up the group is not what this counts.
+  await new Promise((done) => setTimeout(done, 30_000));
+  seen = [];
+  for (let i = 1; i <= 3; i++) {
+    await send(alice, `Group wake ${i}`);
+  }
+  await expect(text(bob, 'Group wake 3')).toBeVisible({ timeout: 60_000 });
+  const posts = seen.filter((line) => line === 'POST /v1/boxes/*/messages').length;
+  const wakes = seen.filter((line) => line === 'POST /v1/wake').length;
+  console.log(`Group messages: ${posts} posts, ${wakes} wakes`);
+  expect(posts).toBe(3);
+  expect(wakes).toBe(0);
 });

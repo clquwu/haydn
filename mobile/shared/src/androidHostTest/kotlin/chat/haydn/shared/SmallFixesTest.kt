@@ -10,6 +10,7 @@ import java.util.Collections
 import java.util.Locale
 import java.util.TimeZone
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.concurrent.thread
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -607,6 +608,31 @@ class OnlyServerIsTheGatewayTest {
             )) assertFailsWith<IOException> { runBlocking { ask(relay) } }
             assertEquals(0, requests.get())
         }
+    }
+
+    private fun postToBoxWakeHeader(along: WakeAlong?): String? {
+        val seen = AtomicReference<String?>()
+        localServer().onRequest { socket, head, _ ->
+            seen.set(head.lineSequence().firstOrNull { it.startsWith("x-haydn-wake:", ignoreCase = true) }?.substringAfter(':')?.trim())
+            socket.reply("200 OK", """{"number":1}""".toByteArray())
+        }.use { server ->
+            val relay = HttpRelayClient(listOf(server.url), autoTwoHopOhttp = false)
+            val number = runBlocking {
+                relay.postToBox(GroupBox(server.url, "aa".repeat(32), "bb".repeat(32)), byteArrayOf(1, 2, 3), 0, along)
+            }
+            assertEquals(1L, number)
+        }
+        return seen.get()
+    }
+
+    @Test
+    fun postToBoxSendsWakeHeaderWithAlong() {
+        assertEquals("call aa,bb", postToBoxWakeHeader(WakeAlong(WakeKind.CALL, listOf("aa", "bb"))))
+    }
+
+    @Test
+    fun postToBoxOmitsWakeHeaderWithoutAlong() {
+        assertNull(postToBoxWakeHeader(null))
     }
 }
 
