@@ -71,6 +71,8 @@ object HaydnFixtureMapper {
         pendingRecoveryWords: List<String> = emptyList(),
         chats: List<ConversationItem> = chats(state.conversations),
         thread: Thread = thread(state.activeConversation),
+        clockWrong: Boolean = false,
+        online: Boolean = true,
     ): HaydnFixture {
         val meName = state.meName.ifBlank { "You" }
         val meInitials = initialsFor(meName)
@@ -100,6 +102,7 @@ object HaydnFixtureMapper {
             syncStatus = when {
                 state.replacedAtMs > 0L -> "Your account was set up on another phone, and this one can only be read now. If that wasn’t you, somebody has your 24 words. Tell your contacts, and make a new account."
                 state.conversations.any { it.needsWords } -> "Enter your 24 recovery words to go on with restored chats."
+                clockWrong -> HaydnErrorCopy.CLOCK_WRONG
                 state.relayConnected -> null
                 state.waitsForServers -> "Some servers don’t answer. What you write goes out by itself once they do."
                 else -> "Offline"

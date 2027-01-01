@@ -2645,6 +2645,7 @@ class HttpRelayClient(
             }
             held?.sent()
             val code = conn.responseCode
+            PhoneClock.heard(server, conn.date, sentAtMs)
             conn.getHeaderField("X-Haydn-Backup-Revision")?.trim()?.toLongOrNull()?.let(onBackupRevision)
             val stream = if (code in 200..299) conn.inputStream else conn.errorStream
             val resp = stream?.use { readBounded(it, maxResp, deadline) } ?: ByteArray(0)
@@ -2653,6 +2654,7 @@ class HttpRelayClient(
             held?.answered()
             code to resp
         } catch (t: Throwable) {
+            PhoneClock.failed(server, t)
             runCatching { conn.disconnect() }
             if (request.isOld) throw OldWayException()
             if (turn?.wasCutOff == true) throw GaveWayException()

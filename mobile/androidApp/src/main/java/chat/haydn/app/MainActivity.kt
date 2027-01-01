@@ -97,6 +97,8 @@ import androidx.lifecycle.viewModelScope
 import chat.haydn.shared.AndroidHaydnBetaController
 import chat.haydn.shared.AppUpdates
 import chat.haydn.shared.NetworkWatch
+import chat.haydn.shared.PhoneClock
+import chat.haydn.shared.whyUnreachable
 import chat.haydn.shared.CrashStep
 import chat.haydn.shared.CrashTrail
 import chat.haydn.shared.awaitNews
@@ -795,7 +797,7 @@ private fun HaydnBetaApp(
                 throw cancelled
             } catch (error: Exception) {
                 val problem = when (error) {
-                    is java.io.IOException -> "Couldn’t reach the server. Check your connection and try again."
+                    is java.io.IOException -> whyUnreachable(controller.state.value, error) ?: "Couldn’t reach the server. Check your connection and try again."
                     is IllegalArgumentException -> when {
                         error.message == "Invalid username format" -> HandlePolicy.FORMAT_ERROR
                         error.message == "Invite not found or expired." || error.message == "This invitation has expired." -> "This invite has expired or is no longer available."
@@ -1823,7 +1825,7 @@ private fun HaydnBetaApp(
                             inviteError = it
                         }
                     }
-                    res.onFailure { onboardingError = HaydnErrorCopy.account(it, restoring = words != null) }
+                    res.onFailure { onboardingError = HaydnErrorCopy.account(it, restoring = words != null, reason = whyUnreachable(controller.state.value, it)) }
                     onboardingBusy = false
                 }
             },
@@ -1848,6 +1850,8 @@ private fun HaydnBetaApp(
     val zone = rememberZone()
     val typingChats by controller.typingChats.collectAsState()
     val largeFileProgress by controller.largeFileProgress.collectAsState()
+    val clockWrong by PhoneClock.isWrong.collectAsState()
+    val online by NetworkWatch.online.collectAsState()
     val chats = remember(state.conversations, zone, typingChats) {
         HaydnFixtureMapper.chats(state.conversations).map { if (it.id in typingChats) it.copy(previewText = "Writing…", previewSender = null) else it }
     }
@@ -1855,8 +1859,8 @@ private fun HaydnBetaApp(
     val chatState = state.copy(spaces = emptyList())
     // Without the messages of the open chat, which only its own screen needs.
     val noThread = remember { HaydnFixtureMapper.thread(null) }
-    val mainFixture = remember(chatState, pendingRecoveryWords, chats) {
-        HaydnFixtureMapper.toFixture(chatState, pendingRecoveryWords, chats, noThread)
+    val mainFixture = remember(chatState, pendingRecoveryWords, chats, clockWrong, online) {
+        HaydnFixtureMapper.toFixture(chatState, pendingRecoveryWords, chats, noThread, clockWrong = clockWrong, online = online)
     }
 
     HaydnTheme {
@@ -1994,8 +1998,8 @@ private fun HaydnBetaApp(
                                 activeThreadConvo.fileNotes(state.largeFiles, largeFileProgress, isMetered)
                             }
                             val isTyping = activeThreadConvo?.id in typingChats
-                            val fixture = remember(chatState, pendingRecoveryWords, chats, thread, isTyping) {
-                                HaydnFixtureMapper.toFixture(chatState, pendingRecoveryWords, chats, thread).copy(isTyping = isTyping)
+                            val fixture = remember(chatState, pendingRecoveryWords, chats, thread, isTyping, clockWrong, online) {
+                                HaydnFixtureMapper.toFixture(chatState, pendingRecoveryWords, chats, thread, clockWrong = clockWrong, online = online).copy(isTyping = isTyping)
                             }
                             val chatId = activeThreadConvo?.id
                             var showChatInfo by remember(chatId) { mutableStateOf(chatId != null && chatId == membersOf) }

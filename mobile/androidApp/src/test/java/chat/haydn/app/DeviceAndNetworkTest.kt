@@ -11,6 +11,7 @@ import chat.haydn.shared.BetaMessage
 import chat.haydn.shared.CompanionLinkRequest
 import chat.haydn.shared.DeviceLinkSession
 import chat.haydn.shared.HaydnAppState
+import chat.haydn.shared.HaydnErrorCopy
 import chat.haydn.shared.LinkedDeviceInfo
 import chat.haydn.shared.HandlePolicy
 import chat.haydn.shared.VoiceDraftState
@@ -59,6 +60,13 @@ class DeviceAndNetworkTest {
         assertTrue(devices.first().isCurrent)
         assertFalse(devices.last().isCurrent)
         assertEquals("Laptop", devices.last().name)
+    }
+
+    @Test
+    fun mapperShowsClockWrongEvenWhileConnected() {
+        val state = HaydnAppState(relayConnected = true)
+        assertEquals(HaydnErrorCopy.CLOCK_WRONG, HaydnFixtureMapper.toFixture(state, clockWrong = true).syncStatus)
+        assertNull(HaydnFixtureMapper.toFixture(state, clockWrong = false).syncStatus)
     }
 
     @Test

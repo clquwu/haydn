@@ -16,7 +16,7 @@ internal fun Throwable.saysKeysWait(notAuthenticated: (Throwable) -> Boolean = {
 internal fun Throwable.leavesAccountWhole(notAuthenticated: (Throwable) -> Boolean = { it is UserNotAuthenticatedException }): Boolean =
     saysKeysWait(notAuthenticated) || causes().any { it is IOException || it is OutOfMemoryError }
 
-private fun Throwable.causes(): Sequence<Throwable> = generateSequence(this) { it.cause }.take(16)
+internal fun Throwable.causes(): Sequence<Throwable> = generateSequence(this) { it.cause }.take(16)
 
 /** What the SDK's key store says on a locked phone. */
 private const val PHONE_LOCKED = "Device is locked"

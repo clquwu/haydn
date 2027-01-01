@@ -56,19 +56,24 @@ object HaydnErrorCopy {
     internal const val ACCOUNT_FORGOTTEN = "Haydn’s servers don’t know this account. They delete accounts that weren’t used for a long time. If you used other servers, enter them under Network settings. Otherwise, go back and make a new account."
     internal const val ACCOUNT_NOT_FOUND_YET = "Some servers didn’t answer, and the others don’t know this account. Try again later, or enter the servers you used before under Network settings."
 
+    const val CLOCK_WRONG = "This phone’s date and time are wrong. Set them to automatic, then try again."
     internal const val ACCOUNT_DELETED = "This account was deleted. It can’t be restored."
     const val PROXY_UNKNOWN = "Haydn doesn’t know if you used a proxy. Open Network settings at the top, check them and tap Done."
     const val CONTACT_DELETED = "This person deleted their account."
     const val GROUP_OWNER_LOST = "The person who made this group has a new phone. The group goes on once your chat with them is set up again."
 
-    fun account(error: Throwable, restoring: Boolean): String = when (val message = error.message) {
-        SERVER_ADDRESS, SETUP_PENDING, NEEDS_SCREEN_LOCK, ACCOUNT_UNAVAILABLE, UNLOCK_ONCE, OLD_ACCOUNT, ACCOUNT_NOT_ON_SERVERS, ACCOUNT_FORGOTTEN, ACCOUNT_NOT_FOUND_YET, RESTORED_ELSEWHERE, DEVICE_REMOVED,
-        ALREADY_OPEN, STILL_OPENING, STILL_ERASING, CHECK_WORDS, ACCOUNT_DELETED, OTHER_ACCOUNT, CONFLICTING_RECORDS, CHECK_CONNECTION, PROXY_UNKNOWN,
-        HandlePolicy.FORMAT_ERROR, "Enter a display name", "Enter a shorter display name" -> message
-        else -> if (restoring) {
-            "Couldn’t finish restoring your account. Check your connection and try again."
-        } else {
-            "Couldn’t finish setting up your account. Check your connection and try again."
+    fun account(error: Throwable, restoring: Boolean, reason: String? = null): String {
+        val message = error.message
+        return when (message) {
+            CHECK_CONNECTION, SETUP_PENDING -> reason ?: message
+            SERVER_ADDRESS, NEEDS_SCREEN_LOCK, ACCOUNT_UNAVAILABLE, UNLOCK_ONCE, OLD_ACCOUNT, ACCOUNT_NOT_ON_SERVERS, ACCOUNT_FORGOTTEN, ACCOUNT_NOT_FOUND_YET, RESTORED_ELSEWHERE, DEVICE_REMOVED,
+            ALREADY_OPEN, STILL_OPENING, STILL_ERASING, CHECK_WORDS, ACCOUNT_DELETED, OTHER_ACCOUNT, CONFLICTING_RECORDS, PROXY_UNKNOWN,
+            HandlePolicy.FORMAT_ERROR, "Enter a display name", "Enter a shorter display name" -> message
+            else -> reason ?: if (restoring) {
+                "Couldn’t finish restoring your account. Check your connection and try again."
+            } else {
+                "Couldn’t finish setting up your account. Check your connection and try again."
+            }
         }
     }
 

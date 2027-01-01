@@ -23,6 +23,22 @@ class HaydnSharedTest {
             "Check the spelling and order of all 24 recovery words.",
             HaydnErrorCopy.account(IllegalArgumentException(HaydnErrorCopy.CHECK_WORDS), restoring = true),
         )
+        assertEquals(
+            HaydnErrorCopy.CLOCK_WRONG,
+            HaydnErrorCopy.account(unexpected, restoring = true, reason = HaydnErrorCopy.CLOCK_WRONG),
+        )
+        assertEquals(
+            HaydnErrorCopy.CLOCK_WRONG,
+            HaydnErrorCopy.account(IllegalStateException(HaydnErrorCopy.CHECK_CONNECTION), restoring = true, reason = HaydnErrorCopy.CLOCK_WRONG),
+        )
+        assertEquals(
+            HaydnErrorCopy.CLOCK_WRONG,
+            HaydnErrorCopy.account(IllegalStateException(HaydnErrorCopy.SETUP_PENDING), restoring = true, reason = HaydnErrorCopy.CLOCK_WRONG),
+        )
+        assertEquals(
+            HaydnErrorCopy.CHECK_WORDS,
+            HaydnErrorCopy.account(IllegalArgumentException(HaydnErrorCopy.CHECK_WORDS), restoring = true, reason = HaydnErrorCopy.CLOCK_WRONG),
+        )
         val full = IllegalStateException("${HaydnErrorCopy.FULL_QUEUE} (internal detail)")
         assertEquals(HaydnErrorCopy.FULL_QUEUE, HaydnErrorCopy.send(full, "Couldn’t send."))
         val paused = IllegalArgumentException(HaydnErrorCopy.SENDING_PAUSED)
@@ -36,6 +52,7 @@ class HaydnSharedTest {
         val shown = listOf(
             EMPTY_RECORDING, LONG_RECORDING, EMPTY_FILE, LARGE_FILE, TOO_LARGE_FILE, LARGE_FILE_IN_GROUP, LARGE_FILE_IN_SPACE, LARGE_FILE_IN_NOTES,
             FILE_GONE, UNREADABLE_VIDEO, TRIMMED_VIDEO, ARCHIVED, CONTACT_DELETED, SENDING_PAUSED, PHONE_FULL, FULL_QUEUE, ALREADY_ASKED,
+            CLOCK_WRONG,
             FILE_COMES_AGAIN, FILE_EXPIRED, FILE_UNAVAILABLE, SPACE_FILE_GONE, PHOTO_GONE,
             send(IllegalArgumentException("not a JPEG"), ""), download(IllegalStateException()),
         ) + NoRoom.entries.map { it.message }
