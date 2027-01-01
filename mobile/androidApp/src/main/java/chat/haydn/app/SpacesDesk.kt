@@ -157,6 +157,7 @@ internal fun SpaceDesk.sentence(entry: SpaceDesk.Entry, channels: List<SpaceChan
         "files_kept" -> "$by set how long files stay in $here: ${keepFilesLabel(entry.detail.toIntOrNull() ?: 0)}"
         "files_full" -> "Too many files came in on this day, most of them in $here" + (if (entry.whom.isEmpty()) "" else ", and there from $whom") +
             ". Whoever sent many had to wait until the next day."
+        "text_full" -> "Messages take up most of their room in this Space. When it is full, new ones push out the oldest photos and files."
         "channel_gone" -> "$by deleted #${entry.detail}"
         "message_gone" -> "$by deleted a message of $whom in $channel"
         "report_closed" -> "$by closed a report about $whom in $channel"

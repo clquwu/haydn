@@ -28,6 +28,10 @@ class SpaceDeskTest {
         )
         assertEquals("Alice set how long files stay in #a deleted channel: 7 days", said("files_kept", detail = "7", channel = "x"))
         assertTrue("#a deleted channel, and there from Bob." in said("files_full", "b", channel = "x"))
+        assertEquals(
+            "Messages take up most of their room in this Space. When it is full, new ones push out the oldest photos and files.",
+            said("text_full"),
+        )
         assertTrue("Update Haydn" in said("something new"))
     }
 
