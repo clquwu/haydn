@@ -175,48 +175,45 @@ internal fun AndroidHaydnBetaController.keepSpaceHubsInStep() {
     val calls = RunningCalls()
     spaceHubUpkeep.calls = calls
     val job = controllerScope.launch(start = CoroutineStart.LAZY) {
-        var cancelled = false
-        try {
-            quietly {
-                if (!urgent) delay(wait.asideMs())
-                spaceHubUpkeep.lock.withLock {
-                    // First, because a hub that was taken off must not get the Space back from an old list.
-                    if (cleanUp) {
-                        spaceHubUpkeep.nextCleanUpAtMs.set(now + CLEAN_UP_EVERY_MS)
-                        state.value.spaces.filter { it.leavingHubs.isNotEmpty() }.forEach {
-                            runCatching { finishLeaving(it.id, calls) }.onFailure { err -> if (err is CancellationException) throw err }
-                        }
-                        finishDeletingSpaces(calls)
-                        dropAccountsOfDeletedSpaces(calls)
+        quietly {
+            if (!urgent) delay(wait.asideMs())
+            spaceHubUpkeep.lock.withLock {
+                // First, because a hub that was taken off must not get the Space back from an old list.
+                if (cleanUp && (!urgent || wait.quietMs(now) == 0L)) {
+                    spaceHubUpkeep.nextCleanUpAtMs.set(now + CLEAN_UP_EVERY_MS)
+                    state.value.spaces.filter { it.leavingHubs.isNotEmpty() }.forEach {
+                        runCatching { finishLeaving(it.id, calls) }.onFailure { err -> if (err is CancellationException) throw err }
                     }
-                    val listings = spaceListings(calls)
-                    for (space in state.value.spaces.filter { it.hubs.size > 1 && it.interruptedHubs.isEmpty() }) {
-                        val forced = spaceHubUpkeep.copySoon.remove(space.id)
-                        if (forced || wait.isOpen || !space.isLeftAlone(SystemClock.elapsedRealtime(), wait)) {
-                            runCatching { keepInStep(space.id, listings, calls) }.onFailure { err -> if (err is CancellationException) throw err }
-                        }
+                    finishDeletingSpaces(calls)
+                    dropAccountsOfDeletedSpaces(calls)
+                }
+                val listings = spaceListings(calls)
+                for (space in state.value.spaces.filter { it.hubs.size > 1 && it.interruptedHubs.isEmpty() }) {
+                    val forced = spaceHubUpkeep.copySoon.remove(space.id)
+                    if (forced) spaceHubUpkeep.copies.remove(space.id)
+                    if (forced || wait.isOpen || !space.isLeftAlone(SystemClock.elapsedRealtime(), wait)) {
+                        runCatching { keepInStep(space.id, listings, calls) }.onFailure { err -> if (err is CancellationException) throw err }
                     }
-                    while (true) {
-                        val again = spaceHubUpkeep.copySoon.toList()
-                        if (again.isEmpty()) break
-                        spaceHubUpkeep.copySoon.removeAll(again.toSet())
-                        for (id in again) {
-                            val s = state.value.spaces.firstOrNull { it.id == id } ?: continue
-                            if (s.hubs.size > 1 && s.interruptedHubs.isEmpty()) {
-                                runCatching { keepInStep(id, listings, calls) }.onFailure { err -> if (err is CancellationException) throw err }
-                            }
+                }
+                while (true) {
+                    val again = spaceHubUpkeep.copySoon.toList()
+                    if (again.isEmpty()) break
+                    spaceHubUpkeep.copySoon.removeAll(again.toSet())
+                    for (id in again) {
+                        val s = state.value.spaces.firstOrNull { it.id == id } ?: continue
+                        if (s.hubs.size > 1 && s.interruptedHubs.isEmpty()) {
+                            spaceHubUpkeep.copies.remove(id)
+                            runCatching { keepInStep(id, listings, calls) }.onFailure { err -> if (err is CancellationException) throw err }
                         }
                     }
                 }
             }
-        } catch (e: CancellationException) {
-            cancelled = true
-            throw e
-        } finally {
-            if (spaceHubUpkeep.background === coroutineContext[Job]) spaceHubUpkeep.background = null
-            spaceHubUpkeep.running.set(false)
-            if (!cancelled && spaceHubUpkeep.copySoon.isNotEmpty()) keepSpaceHubsInStep()
         }
+    }
+    job.invokeOnCompletion { cause ->
+        if (spaceHubUpkeep.background === job) spaceHubUpkeep.background = null
+        spaceHubUpkeep.running.set(false)
+        if (cause == null && spaceHubUpkeep.copySoon.isNotEmpty()) keepSpaceHubsInStep()
     }
     spaceHubUpkeep.background = job
     job.start()
@@ -230,7 +227,6 @@ internal fun AndroidHaydnBetaController.copyToOtherHubsNow(spaceId: String) {
     val space = state.value.spaces.firstOrNull { it.id == spaceId } ?: return
     if (space.hubs.size <= 1 || !space.isAdmin() || space.interruptedHubs.isNotEmpty()) return
     spaceHubUpkeep.copySoon.add(spaceId)
-    spaceHubUpkeep.copies.remove(spaceId)
     spaceHubUpkeep.nextAtMs.set(0L)
     keepSpaceHubsInStep()
 }
