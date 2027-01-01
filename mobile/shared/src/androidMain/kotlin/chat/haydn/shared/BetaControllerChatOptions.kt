@@ -1,7 +1,7 @@
 package chat.haydn.shared
 
 /**
- * Muting, pinning, marking as unread and blocking. All of it stays on this phone.
+ * Muting, pinning and marking as unread stay on this phone. Blocking is in the contact list (up to the last 64).
  */
 internal fun PersistedBetaBundle.withChat(id: String, change: (BetaConversation) -> BetaConversation) = copy(
     appState = appState.copy(conversations = appState.conversations.map { if (it.id == id) change(it) else it }),
@@ -36,6 +36,7 @@ internal fun PersistedBetaBundle.withBlocked(id: String): PersistedBetaBundle {
     val gone = requests.map { "inv|$it" } + handles.map { "hreq|${it.originOperatorUrl}|${it.id}" } + open.map { "msg|${it.id}|" }
     return archived.copy(
         blockedAccounts = archived.blockedAccounts + account,
+        unblockedHere = archived.unblockedHere - account,
         unnotifiedIncomingKeys = archived.unnotifiedIncomingKeys.filterNot { key -> gone.any { key == it || it.endsWith('|') && key.startsWith(it) } },
         appState = archived.appState.copy(
             conversations = archived.appState.conversations.map {
@@ -72,6 +73,7 @@ internal fun PersistedBetaBundle.withUnblockedAccount(account: String, nowMs: Lo
     return copy(
         declinedAskers = declinedAskers - account,
         blockedAccounts = blockedAccounts - account,
+        unblockedHere = if (directoryUnchecked.isNotEmpty()) unblockedHere + account else unblockedHere,
         blockedNames = blockedNames - account,
         unblocksToTell = unblocksToTell + declinedAskers[account].orEmpty().associateWith { appState.relayUrls.toSet() },
         askedOwnAccountAtMs = nowMs,

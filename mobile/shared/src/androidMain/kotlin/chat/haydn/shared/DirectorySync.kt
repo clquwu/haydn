@@ -160,6 +160,7 @@ internal fun PersistedBetaBundle.directorySnapshot(): Pair<RecoveryDirectoryPayl
         usernameKeyPubHex = sealedIntroPubHex,
         writer = directoryWriter,
         seen = directorySeen,
+        blocked = blockedText(blockedAccounts),
     )
     // The time of a chat is that of the oldest message still in the state, so it moves with every new message.
     val stable = payload.copy(updatedAtMs = 0L, contacts = contacts.map { it.copy(createdAtMs = 0L) }, writer = "", seen = emptyMap())

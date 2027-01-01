@@ -1131,4 +1131,47 @@ class DirectorySyncTest {
         assertTrue(ahead.hasEverything())
         assertEquals(4, names(phone).size)
     }
+
+    @Test
+    fun blockedAccountsRoundTripKeepLast64AndRespectUnblocks() {
+        val all = (1..100).map { hexId(it) }
+        val encoded = blockedText(all)
+        assertEquals(2_732, encoded.length)
+        val payload = RecoveryDirectoryPayload(revision = 1, updatedAtMs = 10, writer = "w", blocked = encoded)
+        assertEquals(all.takeLast(64).toSet(), payload.blockedAccounts())
+        // First page fits with 64 blocked accounts.
+        val pages = RecoveryBackupCrypto.splitDirectory(payload)
+        assertEquals(encoded, pages.first().blocked)
+        assertTrue(pages.drop(1).all { it.blocked.isEmpty() })
+        assertTrue(RecoveryBackupCrypto.toBytes(pages.first()).size <= RecoveryBackupCrypto.DIRECTORY_BUCKET_BYTES - 4)
+
+        // Invalid text gives nobody.
+        for (bad in listOf("not-base64!!!", "AAAA", blockedText(all.take(1)).dropLast(4))) {
+            assertEquals(emptySet(), payload.copy(blocked = bad).blockedAccounts(), bad)
+        }
+
+        // Restore brings blocked accounts back; unblocking while directory is unchecked prevents a late list from re-blocking.
+        val bob = hexId(5)
+        val carol = hexId(6)
+        val restored = PersistedBetaBundle(
+            directoryUnchecked = mapOf(A to 0L),
+            restoredNamesAtMs = 5L,
+            appState = HaydnAppState(
+                isOnboarded = true,
+                meAccountIdHex = hexId(999),
+                conversations = listOf(
+                    BetaConversation("c-bob", "c-bob", "Bob", bob, isReadOnlyArchive = true),
+                    BetaConversation("c-carol", "c-carol", "Carol", carol, isReadOnlyArchive = true),
+                ),
+            ),
+        ).withDirectory(RecoveryDirectoryPayload(revision = 1, updatedAtMs = 10, writer = "w", blocked = blockedText(listOf(bob, carol, hexId(999)))), late = false, nowMs = 20)
+        assertEquals(setOf(bob, carol), restored.blockedAccounts)
+        assertTrue(restored.appState.conversations.all { it.blocked })
+
+        val unblocked = restored.withUnblockedAccount(bob, nowMs = 30)
+        assertEquals(setOf(bob), unblocked.unblockedHere)
+        val afterLate = unblocked.withDirectory(RecoveryDirectoryPayload(revision = 2, updatedAtMs = 40, writer = "w", blocked = blockedText(listOf(bob, carol))), late = true, nowMs = 50)
+        assertEquals(setOf(carol), afterLate.blockedAccounts)
+        assertFalse(afterLate.appState.conversations.first { it.id == "c-bob" }.blocked)
+    }
 }

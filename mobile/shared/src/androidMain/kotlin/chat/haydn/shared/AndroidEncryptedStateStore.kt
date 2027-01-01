@@ -523,6 +523,8 @@ data class PersistedBetaBundle(
     val expiringRows: Map<String, Map<String, Long>> = emptyMap(),
     /** A server only blocks on itself, so requests from these are also turned away on the others. */
     val blockedAccounts: Set<String> = emptySet(),
+    /** People unblocked after a restore, so a late contact list doesn't block them again. */
+    val unblockedHere: Set<String> = emptySet(),
     /** Names of blocked people that this phone has no chat with. */
     val blockedNames: Map<String, String> = emptyMap(),
     /** By person, the accounts that their declined requests came from. Servers only know these, see [withUnblockedAccount]. */

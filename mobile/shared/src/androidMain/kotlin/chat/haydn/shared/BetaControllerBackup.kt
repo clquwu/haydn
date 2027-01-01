@@ -188,8 +188,17 @@ internal fun PersistedBetaBundle.withDirectory(found: RecoveryDirectoryPayload, 
     val before = if (late && decides && !backupOn && appState.messageBackupEnabled) withBackupFoundOff(appState.relayUrls.map { it.trim().trimEnd('/') }, nowMs) else this
     // A restored chat can't hear about new names itself.
     val newNames = late && restoredNamesAtMs in 1 until directory.updatedAtMs
+    val restoredBlocked = when {
+        !late -> directory.blockedAccounts() - appState.meAccountIdHex
+        newNames -> {
+            val openPeers = appState.conversations.filter { !it.isGroup && !it.isReadOnlyArchive }.mapTo(HashSet()) { it.peerAccountIdHex }
+            directory.blockedAccounts() - appState.meAccountIdHex - unblockedHere - openPeers
+        }
+        else -> emptySet()
+    }
     return before.copy(
         restoredNamesAtMs = maxOf(restoredNamesAtMs, directory.updatedAtMs),
+        blockedAccounts = blockedAccounts + restoredBlocked,
         // A chat that this phone is in knows better.
         restoredChats = restoredChats + directory.contacts.filter { it.conversationId !in conversationMeta && it.conversationId !in smallGroups }
             .associate { it.conversationId to RestoredChat(it.maker, it.makerPhone, it.letterbox, it.goesOn, sinceMs = if (it.goesOn == null || oldPhoneStays) 0L else nowMs) }.filterValues { it != RestoredChat() },
@@ -204,7 +213,9 @@ internal fun PersistedBetaBundle.withDirectory(found: RecoveryDirectoryPayload, 
         sealedIntroPrivHex = if (late && sealedIntroPrivHex.isNotEmpty()) sealedIntroPrivHex else directory.usernameKeyPrivHex.ifEmpty { sealedIntroPrivHex },
         sealedIntroPubHex = if (late && sealedIntroPubHex.isNotEmpty()) sealedIntroPubHex else directory.usernameKeyPubHex.ifEmpty { sealedIntroPubHex },
         appState = before.appState.copy(
-            conversations = appState.conversations.withRestoredContacts(directory.contacts, newNames),
+            conversations = appState.conversations.withRestoredContacts(directory.contacts, newNames).map {
+                if (!it.isGroup && it.peerAccountIdHex in restoredBlocked) it.copy(blocked = true) else it
+            },
             messageBackupEnabled = if (decides) backupOn else appState.messageBackupEnabled,
             spacesInBackup = appState.spacesInBackup + directory.spaces.map { it.spaceId },
             lastSyncLabel = if (directory.contacts.isEmpty()) appState.lastSyncLabel else "Restored ${directory.contacts.size} contacts",

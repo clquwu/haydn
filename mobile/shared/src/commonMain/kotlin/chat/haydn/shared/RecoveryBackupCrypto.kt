@@ -1,5 +1,7 @@
 package chat.haydn.shared
 
+import kotlin.io.encoding.Base64
+import kotlin.io.encoding.ExperimentalEncodingApi
 import kotlinx.serialization.EncodeDefault
 import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.SerialName
@@ -634,7 +636,38 @@ data class RecoveryDirectoryPayload(
     /** Two phones can use the same revision. This says which install wrote it, and the newest list it knew from each one. */
     val writer: String,
     @EncodeDefault(EncodeDefault.Mode.NEVER) val seen: Map<String, Long> = emptyMap(),
+    /** Accounts that the user blocked, 32 bytes each in base64. Only on the first page. */
+    @EncodeDefault(EncodeDefault.Mode.NEVER) val blocked: String = "",
 )
+
+private const val MOST_BLOCKED_IN_DIRECTORY = 64
+
+/** Up to the last 64 blocked account IDs, 32 bytes each, in base64 (at most 2,732 characters). */
+@OptIn(ExperimentalEncodingApi::class)
+internal fun blockedText(accounts: Collection<String>): String {
+    val raw = accounts.mapNotNull { id ->
+        id.takeIf { it.length == 64 && it.all { c -> c in '0'..'9' || c in 'a'..'f' || c in 'A'..'F' } }?.hexToBytes()
+    }.takeLast(MOST_BLOCKED_IN_DIRECTORY)
+    if (raw.isEmpty()) return ""
+    val out = ByteArray(raw.size * 32)
+    raw.forEachIndexed { i, bytes -> bytes.copyInto(out, i * 32) }
+    return Base64.encode(out)
+}
+
+/** Blocked accounts stored in the directory head, or empty if the text is not valid. */
+@OptIn(ExperimentalEncodingApi::class)
+internal fun RecoveryDirectoryPayload.blockedAccounts(): Set<String> {
+    if (blocked.isEmpty()) return emptySet()
+    val bytes = runCatching { Base64.decode(blocked) }.getOrNull() ?: return emptySet()
+    if (bytes.isEmpty() || bytes.size % 32 != 0 || bytes.size > MOST_BLOCKED_IN_DIRECTORY * 32) return emptySet()
+    return buildSet {
+        var at = 0
+        while (at < bytes.size) {
+            add(bytes.copyOfRange(at, at + 32).toHexLower())
+            at += 32
+        }
+    }
+}
 
 @OptIn(ExperimentalSerializationApi::class)
 @Serializable
