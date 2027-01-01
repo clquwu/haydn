@@ -69,7 +69,7 @@ internal fun MediaCache.keep(sealed: SealedFile, since: Int): Boolean {
 
 internal fun AndroidEncryptedStateStore.forgetFile(chat: String, file: ChatFile) {
     file.partNames(chat).forEachIndexed { part, name ->
-        for (store in listOf(mediaCache, directFiles, noteFiles)) store.forget(name)
+        for (store in listOf(mediaCache, postFiles, directFiles, noteFiles)) store.forget(name)
         largeFiles.forget(pieceName(file.id, part))
     }
 }

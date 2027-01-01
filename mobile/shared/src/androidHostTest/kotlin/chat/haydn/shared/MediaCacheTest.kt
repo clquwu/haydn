@@ -3,6 +3,7 @@ package chat.haydn.shared
 import java.nio.file.Files
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
+import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -56,6 +57,61 @@ class MediaCacheTest {
             assertFalse(cache.has("short"))
         } finally {
             dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun durablePutSyncsFileRenameAndFolderInOrderAndCleansUpOnFolderFailure() {
+        val dir = tempDir()
+        try {
+            val steps = mutableListOf<String>()
+            var failFolder = false
+            val recorder = object : DiskSync {
+                override fun writeFile(file: java.io.File, bytes: ByteArray) {
+                    steps += "file"
+                    RealDiskSync.writeFile(file, bytes)
+                }
+
+                override fun rename(from: java.io.File, to: java.io.File): Boolean {
+                    steps += "rename"
+                    return RealDiskSync.rename(from, to)
+                }
+
+                override fun syncFolder(folder: java.io.File) {
+                    steps += "folder"
+                    if (failFolder) throw java.io.IOException("folder sync failed")
+                    RealDiskSync.syncFolder(folder)
+                }
+            }
+            val cache = MediaCache(dir, lasts = true, disk = recorder) { key.copyOf() }
+            cache.put("ok", "durable".encodeToByteArray())
+            assertEquals(listOf("file", "rename", "folder"), steps)
+            assertTrue(cache.has("ok"))
+
+            steps.clear()
+            failFolder = true
+            cache.put("bad", "lost".encodeToByteArray())
+            assertEquals(listOf("file", "rename", "folder"), steps)
+            assertFalse(cache.has("bad"))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun waitingFileSurvivesCacheFolderDeletion() {
+        val cacheDir = tempDir()
+        val postDir = tempDir()
+        try {
+            val postFiles = MediaCache(postDir, maxBytes = Long.MAX_VALUE, lasts = true) { key.copyOf() }
+            val content = "waiting post file".encodeToByteArray()
+            postFiles.put("part0", content)
+            cacheDir.deleteRecursively()
+            assertTrue(postFiles.has("part0"))
+            assertContentEquals(content, postFiles.get("part0"))
+        } finally {
+            cacheDir.deleteRecursively()
+            postDir.deleteRecursively()
         }
     }
 }

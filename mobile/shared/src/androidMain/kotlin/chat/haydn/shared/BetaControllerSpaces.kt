@@ -387,10 +387,20 @@ internal fun AndroidHaydnBetaController.sendWaitingPosts(spaceId: String) = cont
                         replyToEventId = post.replyToEventId,
                         mentions = post.mentions,
                         files = post.files,
-                        partOf = { file, part -> stateStore.mediaCache.get(partName(file.id, part)) },
+                        partOf = { file, part -> stateStore.keptPart(file.id, part) },
                     )
                     val reload = serializedTx {
                         takeInEventLocked(target, post.channelId, hub, event)
+                    }
+                    val cacheTurn = stateStore.mediaCache.turn
+                    for (file in post.files) {
+                        for (part in 0 until FilePieces.partsIn(file.size)) {
+                            val name = partName(file.id, part)
+                            stateStore.postFiles.get(name)?.let { bytes ->
+                                stateStore.mediaCache.put(name, bytes, cacheTurn)
+                                stateStore.postFiles.forget(name)
+                            }
+                        }
                     }
                     if (reload != null) quietly { loadSpaceChannel(spaceId, reload) }
                 },

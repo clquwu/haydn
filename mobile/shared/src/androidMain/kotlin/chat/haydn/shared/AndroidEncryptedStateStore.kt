@@ -920,19 +920,22 @@ class AndroidEncryptedStateStore(context: Context) {
     internal val pictures = MediaCache(File(appContext.noBackupFilesDir, "haydn-pictures")) { mediaKey() }
 
     /** Those that came straight from another phone, or went to it. No server has them. */
-    internal val directFiles = MediaCache(File(appContext.noBackupFilesDir, "haydn-direct"), maxBytes = 300L * 1024 * 1024) { mediaKey() }
+    internal val directFiles = MediaCache(File(appContext.noBackupFilesDir, "haydn-direct"), maxBytes = 300L * 1024 * 1024, lasts = true) { mediaKey() }
 
     /** Nobody else has them, so they stay until the note is deleted. */
-    internal val noteFiles = MediaCache(File(appContext.noBackupFilesDir, "haydn-notes"), maxBytes = Long.MAX_VALUE) { mediaKey() }
+    internal val noteFiles = MediaCache(File(appContext.noBackupFilesDir, "haydn-notes"), maxBytes = Long.MAX_VALUE, lasts = true) { mediaKey() }
 
     /** The pieces of large files, until their message is gone. */
-    internal val largeFiles = MediaCache(File(appContext.noBackupFilesDir, "haydn-large"), maxBytes = Long.MAX_VALUE) { mediaKey() }
+    internal val largeFiles = MediaCache(File(appContext.noBackupFilesDir, "haydn-large"), maxBytes = Long.MAX_VALUE, lasts = true) { mediaKey() }
+
+    /** Files of posts that no hub has yet. */
+    internal val postFiles = MediaCache(File(appContext.noBackupFilesDir, "haydn-posts"), maxBytes = Long.MAX_VALUE, lasts = true) { mediaKey() }
 
     internal fun freeBytes(): Long = appContext.noBackupFilesDir.usableSpace
 
     /** An encrypted part of a file, if it is on this phone. */
-    internal fun keptPart(fileId: String, part: Int): ByteArray? = partName(fileId, part).let { mediaCache.get(it) ?: directFiles.get(it) ?: noteFiles.get(it) } ?: largeFiles.get(pieceName(fileId, part))
-    internal fun hasPart(fileId: String, part: Int): Boolean = partName(fileId, part).let { mediaCache.has(it) || directFiles.has(it) || noteFiles.has(it) } || largeFiles.has(pieceName(fileId, part))
+    internal fun keptPart(fileId: String, part: Int): ByteArray? = partName(fileId, part).let { mediaCache.get(it) ?: postFiles.get(it) ?: directFiles.get(it) ?: noteFiles.get(it) } ?: largeFiles.get(pieceName(fileId, part))
+    internal fun hasPart(fileId: String, part: Int): Boolean = partName(fileId, part).let { mediaCache.has(it) || postFiles.has(it) || directFiles.has(it) || noteFiles.has(it) } || largeFiles.has(pieceName(fileId, part))
 
     private fun mediaKey(): ByteArray? = keyStore.keyIn(mediaKeySlot, create = true)
 
@@ -1521,6 +1524,7 @@ class AndroidEncryptedStateStore(context: Context) {
         pictures.clear()
         directFiles.clear()
         noteFiles.clear()
+        postFiles.clear()
         largeFiles.clear()
         CoppiceKeyStore.eraseNamespace(appContext, namespace)
         CoppiceKeyStore.eraseNamespace(appContext, witnessNamespace)

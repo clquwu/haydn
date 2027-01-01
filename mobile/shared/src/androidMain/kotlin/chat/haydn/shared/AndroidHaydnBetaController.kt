@@ -1152,6 +1152,7 @@ class AndroidHaydnBetaController(
                 // and pin revision/digest compatibility BEFORE assigning `bundle = loaded`!
                 val reconciled = reopenExistingAccountStatus(loaded).withPicturesInUse()
                 stateStore.pictures.keepOnly(reconciled.appState.pictures.values)
+                stateStore.postFiles.keepOnly(reconciled.appState.spaces.flatMap { space -> space.waitingPosts.flatMap { post -> post.files.flatMap { file -> (0 until FilePieces.partsIn(file.size)).map { partName(file.id, it) } } } })
                 // Hydrate fail-closed in-memory fence from persisted conversation metadata (Audit R4-H01 / R5-H09)
                 reconciled.conversationMeta.forEach { (gid, m) ->
                     if (m.egressFenced) liveFencedConversations.add(gid)
@@ -3638,7 +3639,11 @@ class AndroidHaydnBetaController(
     }
 
     override suspend fun discardSpacePost(spaceId: String, eventId: String): Result<Unit> = serializedTx {
-        runCatching { changeSpaceLocked(spaceId) { it.withoutPosts(setOf(eventId)) } }
+        runCatching {
+            val files = bundle.appState.spaces.firstOrNull { it.id == spaceId }?.waitingPosts?.firstOrNull { it.eventId == eventId }?.files.orEmpty()
+            changeSpaceLocked(spaceId) { it.withoutPosts(setOf(eventId)) }
+            files.forEach { file -> (0 until FilePieces.partsIn(file.size)).forEach { stateStore.postFiles.forget(partName(file.id, it)) } }
+        }
     }
 
     override suspend fun loadOlderSpaceMessages(

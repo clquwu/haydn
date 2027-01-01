@@ -25,7 +25,7 @@ internal fun fileToSend(displayName: String, mimeType: String, rawBytes: ByteArr
 
 /** From here on it is a post that waits, like one with text. */
 private suspend fun AndroidHaydnBetaController.postSpaceFile(chat: SpaceChat, sealed: SealedFile, info: SpaceFileInfo, turn: Int) {
-    check(withContext(Dispatchers.IO) { stateStore.mediaCache.keep(sealed, turn) }) { "No room on this phone" }
+    check(withContext(Dispatchers.IO) { stateStore.postFiles.keep(sealed, turn) }) { "No room on this phone" }
     val file = SpacePostFile(sealed.file.id, sealed.parts.sumOf { it.size.toLong() }, info.encode())
     serializedTx { addPostLocked(chat.spaceId, chat.channelId, "", null, files = listOf(file)) }
     sendWaitingPosts(chat.spaceId)
@@ -38,7 +38,7 @@ private suspend fun sending(bytes: ByteArray, work: suspend () -> Unit): Result<
 }
 
 internal suspend fun AndroidHaydnBetaController.sendSpaceFile(chat: SpaceChat, displayName: String, mimeType: String, rawBytes: ByteArray): Result<Unit> = sending(rawBytes) {
-    val turn = stateStore.mediaCache.turn
+    val turn = stateStore.postFiles.turn
     require(rawBytes.isNotEmpty()) { HaydnErrorCopy.EMPTY_FILE }
     require(rawBytes.size <= MAX_SPACE_FILE_BYTES) { HaydnErrorCopy.LARGE_FILE_IN_SPACE }
     val (name, mime, bytes) = fileToSend(displayName, mimeType, rawBytes, MAX_SPACE_FILE_BYTES)
@@ -48,7 +48,7 @@ internal suspend fun AndroidHaydnBetaController.sendSpaceFile(chat: SpaceChat, d
 }
 
 internal suspend fun AndroidHaydnBetaController.sendSpaceVoiceNote(chat: SpaceChat, audio: ByteArray, durationMs: Int): Result<Unit> = sending(audio) {
-    val turn = stateStore.mediaCache.turn
+    val turn = stateStore.postFiles.turn
     require(audio.isNotEmpty()) { HaydnErrorCopy.EMPTY_RECORDING }
     require(audio.size <= MAX_FILE_BYTES) { HaydnErrorCopy.LONG_RECORDING }
     val sealed = sealFile(chat.id, audio)

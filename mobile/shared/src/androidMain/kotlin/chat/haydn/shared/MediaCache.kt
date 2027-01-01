@@ -1,14 +1,41 @@
 package chat.haydn.shared
 
 import java.io.File
+import java.io.FileOutputStream
+import java.nio.channels.FileChannel
+import java.nio.file.StandardOpenOption
 import javax.crypto.AEADBadTagException
+
+internal interface DiskSync {
+    fun writeFile(file: File, bytes: ByteArray)
+    fun rename(from: File, to: File): Boolean
+    fun syncFolder(folder: File)
+}
+
+internal object RealDiskSync : DiskSync {
+    override fun writeFile(file: File, bytes: ByteArray) {
+        FileOutputStream(file).use { it.write(bytes); it.fd.sync() }
+    }
+
+    override fun rename(from: File, to: File): Boolean = from.renameTo(to)
+
+    override fun syncFolder(folder: File) {
+        FileChannel.open(folder.toPath(), StandardOpenOption.READ).use { it.force(true) }
+    }
+}
 
 /**
  * Pictures, GIFs and voice notes that were already downloaded, so that they aren't downloaded again.
  * Names and contents are encrypted with [key], and what was not used for longest goes first. A file from a chat also
  * keeps its own encryption: once its message is gone, nobody can open it, even before it is deleted here.
  */
-class MediaCache(private val folder: File, private val maxBytes: Long = MAX_BYTES, private val key: () -> ByteArray?) {
+class MediaCache internal constructor(
+    private val folder: File,
+    private val maxBytes: Long = MAX_BYTES,
+    private val lasts: Boolean = false,
+    private val disk: DiskSync = RealDiskSync,
+    private val key: () -> ByteArray?,
+) {
     private var secret: ByteArray? = null
     private var size = -1L
 
@@ -51,8 +78,20 @@ class MediaCache(private val folder: File, private val maxBytes: Long = MAX_BYTE
             if (size < 0) size = files().sumOf { it.length() }
             val sealed = PlatformCrypto.aes256GcmEncrypt(secret, content, id.encodeToByteArray())
             val unfinished = File(folder, UNFINISHED)
-            unfinished.writeBytes(sealed)
-            if (!unfinished.renameTo(file)) return@quietly
+            if (lasts) {
+                disk.writeFile(unfinished, sealed)
+                if (!disk.rename(unfinished, file)) return@quietly
+                // A new name is only safe once its folder is saved too.
+                try {
+                    disk.syncFolder(folder)
+                } catch (e: Throwable) {
+                    file.delete()
+                    throw e
+                }
+            } else {
+                unfinished.writeBytes(sealed)
+                if (!unfinished.renameTo(file)) return@quietly
+            }
             size += sealed.size
             if (size > maxBytes) {
                 // Android may have deleted some of it meanwhile.
