@@ -1863,7 +1863,7 @@ private fun HaydnBetaApp(
         HaydnFixtureMapper.toFixture(chatState, pendingRecoveryWords, chats, noThread, clockWrong = clockWrong, online = online)
     }
 
-    HaydnTheme {
+    HaydnTheme { AskBeforeLinks(state.callsHideIp) {
         val motion = MaterialTheme.motionScheme
         val end = if (LocalLayoutDirection.current == LayoutDirection.Ltr) 1 else -1
         Box(Modifier.fillMaxSize()) {
@@ -2745,7 +2745,7 @@ private fun HaydnBetaApp(
                 onHangup = { scope.launch { withContext(NonCancellable) { controller.endActiveCall("hangup", callId) } } },
             )
         }
-    }
+    } }
 }
 
 private const val NO_CALL_SERVER_TEXT = "No call server is available to hide your IP address. Try again later."
