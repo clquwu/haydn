@@ -70,6 +70,7 @@ test('a deleted chat is gone from the phone and the search', async ({ phones: { 
   const before = deletedThere();
   await askToDelete(alice, 'Delete chat', 'Delete the chat with Bob?');
   await text(alice, 'Cancel').tap();
+  await expect(text(alice, 'Delete the chat with Bob?')).not.toBeVisible();
   adb(alice, 'shell', 'input keyevent KEYCODE_BACK');
   await expect(text(alice, `Secret ${tag}`)).toBeVisible();
   await askToDelete(alice, 'Delete chat', 'Delete the chat with Bob?');

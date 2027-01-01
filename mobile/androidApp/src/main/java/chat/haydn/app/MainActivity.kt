@@ -610,6 +610,7 @@ private fun HaydnBetaApp(
 
     val saver = remember(controller) { screenSaver { controller.state.value.activeConversationId } }
     var screen by rememberSaveable(state.meAccountIdHex, stateSaver = saver) { mutableStateOf(BetaScreen.Inbox) }
+    var deleteError by remember { mutableStateOf<Pair<String, String>?>(null) }
     /** The channel that is open in Spaces, as the ID of a chat, and its name. */
     var spaceChat by rememberSaveable { mutableStateOf<Pair<String, String>?>(null) }
     val openChatId: () -> String? = {
@@ -2064,14 +2065,18 @@ private fun HaydnBetaApp(
                                     },
                                     onDelete = {
                                         showChatInfo = false
+                                        val deletingId = activeThreadConvo.id
+                                        deleteError = null
                                         // The others in a group are told first, which can take a while.
                                         if (activeThreadConvo.isGroup) Toast.makeText(context, "Deleting…", Toast.LENGTH_SHORT).show()
                                         scope.launch {
-                                            controller.deleteChat(activeThreadConvo.id).onSuccess {
+                                            controller.deleteChat(deletingId).onSuccess {
                                                 if (screen == BetaScreen.Thread && controller.state.value.activeConversation == null) screen = BetaScreen.Inbox
                                                 Toast.makeText(context, "Deleted", Toast.LENGTH_SHORT).show()
                                             }.onFailure {
-                                                Toast.makeText(context, (it as? NotDoneException)?.userMessage ?: "Couldn’t delete it. Try again.", Toast.LENGTH_LONG).show()
+                                                val msg = (it as? NotDoneException)?.userMessage ?: "Couldn’t delete it. Try again."
+                                                if (screen == BetaScreen.Thread && controller.state.value.activeConversation?.id == deletingId) deleteError = deletingId to msg
+                                                else Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
                                             }
                                         }
                                     },
@@ -2121,6 +2126,7 @@ private fun HaydnBetaApp(
                                 // What was there before, from an earlier visit, isn't being written now.
                                 if (draft != null && chatId != null) snapshotFlow { draft.text.toString() }.drop(1).collect { if (it.isNotBlank()) controller.tellTyping(chatId) }
                             }
+                            Box(Modifier.fillMaxSize()) {
                             HaydnThreadScreen(
                                 fixture = fixture,
                                 modifier = Modifier.fillMaxSize(),
@@ -2268,6 +2274,28 @@ private fun HaydnBetaApp(
                                     VoiceNoteBar()
                                 },
                             )
+                            deleteError?.takeIf { it.first == chatId }?.let { (_, msg) ->
+                                androidx.compose.material3.Surface(
+                                    modifier = Modifier
+                                        .align(Alignment.TopCenter)
+                                        .padding(top = 64.dp, start = 16.dp, end = 16.dp)
+                                        .fillMaxWidth()
+                                        .semantics { liveRegion = LiveRegionMode.Polite },
+                                    color = MaterialTheme.colorScheme.errorContainer,
+                                    contentColor = MaterialTheme.colorScheme.onErrorContainer,
+                                    shape = MaterialTheme.shapes.medium,
+                                    tonalElevation = 2.dp,
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(start = 16.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Text(msg, modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+                                        TextButton(onClick = { deleteError = null }) { Text("OK") }
+                                    }
+                                }
+                            }
+                            }
                         }
 
                         BetaScreen.Recovery -> HaydnRecoveryScreen(
