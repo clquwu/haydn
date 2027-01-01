@@ -117,4 +117,10 @@ class InvitesTest {
             assertTrue(sent.isTimeToAsk(at, at + pause) && sent.isTimeToAsk(at, at - 1), "$age")
         }
     }
+
+    @Test
+    fun expiredInviteMentionsTheClockWhenItIsWrong() {
+        assertEquals(HaydnErrorCopy.CLOCK_WRONG, expiredInvite(clockWrong = true))
+        assertEquals("This invite has expired or is no longer available.", expiredInvite(clockWrong = false))
+    }
 }

@@ -800,7 +800,7 @@ private fun HaydnBetaApp(
                     is java.io.IOException -> whyUnreachable(controller.state.value, error) ?: "Couldn’t reach the server. Check your connection and try again."
                     is IllegalArgumentException -> when {
                         error.message == "Invalid username format" -> HandlePolicy.FORMAT_ERROR
-                        error.message == "Invite not found or expired." || error.message == "This invitation has expired." -> "This invite has expired or is no longer available."
+                        error.message == "Invite not found or expired." -> "This invite has expired or is no longer available."
                         error.message?.startsWith("No account found") == true -> "No one uses that username. Check the spelling."
                         else -> fallback
                     }

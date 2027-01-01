@@ -71,6 +71,9 @@ private const val TRENDING_GIFS_LIFE_MS = 10L * 60 * 1000
 
 internal const val ANDROID_MAX_OUTBOX_BYTES = 4 * 1024 * 1024
 
+internal fun expiredInvite(clockWrong: Boolean) =
+    if (clockWrong) HaydnErrorCopy.CLOCK_WRONG else "This invite has expired or is no longer available."
+
 internal class MalformedMailboxFrameException(message: String, cause: Throwable? = null) : Exception(message, cause)
 
 internal class CoppiceCommandError(val code: String) : IllegalStateException("Coppice error: $code")
@@ -1705,12 +1708,12 @@ class AndroidHaydnBetaController(
         val inviteExpiresSecs = preview.expiresAtMs / 1000L
         val nowSecs = PlatformCrypto.nowEpochMillis() / 1000L
         val boundedExpires = minOf(offerExpiresSecs, inviteExpiresSecs, nowSecs + 7L * 24 * 3600L)
-        require(boundedExpires > nowSecs) { "This invitation has expired." }
+        if (boundedExpires <= nowSecs) throw NotDoneException(expiredInvite(PhoneClock.isWrong.value))
         // Coppice refuses an invite made even one second in the future, but two phones' clocks always differ a little.
         val issuedSecs = offerObj.optLong("issued", 0L)
         if (issuedSecs > nowSecs) {
             if (again.isNotEmpty()) throw IOException("The clock of the other phone is ahead")
-            require(issuedSecs - nowSecs <= MAX_CLOCK_DIFFERENCE_SECS) { "Check the date and time on this phone, then try again." }
+            if (issuedSecs - nowSecs > MAX_CLOCK_DIFFERENCE_SECS) throw NotDoneException("Check the date and time on this phone, then try again.")
             val held = HeldInviteRequest(token, trimmed, expectedCreatorAccount, expectedOfferSha256, strictOriginUrl, issuedSecs, preview.expiresAtMs, creatorName, creatorReal)
             commitBundle(
                 bundle.copy(
@@ -1722,7 +1725,7 @@ class AndroidHaydnBetaController(
         }
 
         require(Regex("^[0-9a-f]{64}$").matches(creatorReal)) { "This invite doesn't say who it is from." }
-        require(creatorReal != app.meAccountIdHex) { "This is your own invite." }
+        if (creatorReal == app.meAccountIdHex) throw NotDoneException("This is your own invite.")
 
         // Audit R7-H05: if we already persisted an unsubmitted PendingOutgoingInvite for this token, reuse its
         // exact sealed envelope & receipt for idempotent reservation retry!
