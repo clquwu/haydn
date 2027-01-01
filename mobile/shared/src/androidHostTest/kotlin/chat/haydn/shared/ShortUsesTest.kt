@@ -247,4 +247,71 @@ class ShortUsesTest {
         assertNull(failed.overdue(now + hour - 1).firstOrNull())
         assertEquals(OwnWork.REQUESTS, failed.overdue(now + 3 * hour).firstOrNull())
     }
+
+    @Test
+    fun leavingResignsAWaitingSaveAtTheSameFixedTimeAndDeletionDropsTheOldOne() = runTest {
+        val fixedAt = 2 * hour
+        var list = 1
+        var locked = false
+        var failSign = false
+        var signedCount = 0
+        val sent = mutableListOf<Pair<Long, Int>>()
+        val ways = object : ShortUses.Ways {
+            override suspend fun look(): List<OwnWork> = emptyList()
+            override suspend fun nextSaveInMs(): Long = fixedAt - currentTime
+            override suspend fun signAhead(work: OwnWork, inMs: Long): ShortUses.Later? {
+                if (work != OwnWork.SAVE) return null
+                signedCount++
+                if (failSign) throw IOException("cannot sign")
+                val version = list
+                return ShortUses.Later(fixedAt - currentTime, isRenewed = true) { sent += currentTime to version }
+            }
+            override suspend fun work(on: OwnWork) = Unit
+        }
+        val uses = ShortUses(backgroundScope, { currentTime }, Random(1), { locked }, ways)
+        uses.begins()
+        advanceTimeBy(15 * second)
+        assertEquals(1, signedCount)
+
+        // Leaving after 15 seconds signs nothing.
+        list = 2
+        uses.signsSaveAgain()
+        advanceTimeBy(15 * second)
+        assertEquals(1, signedCount)
+
+        // Leaving after 5 minutes re-signs with the newer list and sends only once at the fixed time.
+        advanceTimeBy(5 * minute)
+        uses.signsSaveAgain()
+        advanceTimeBy(fixedAt - currentTime + minute)
+        assertEquals(2, signedCount)
+        assertEquals(listOf(fixedAt to 2), sent)
+
+        // After a deletion, the old save never goes out even if the phone is locked or signing fails.
+        for (mode in listOf("locked", "failSign")) {
+            val nextFixed = currentTime + 2 * hour
+            var v = 1
+            var isLocked = false
+            var fails = false
+            val out = mutableListOf<Pair<Long, Int>>()
+            val w = object : ShortUses.Ways {
+                override suspend fun look(): List<OwnWork> = emptyList()
+                override suspend fun nextSaveInMs(): Long = nextFixed - currentTime
+                override suspend fun signAhead(work: OwnWork, inMs: Long): ShortUses.Later? {
+                    if (work != OwnWork.SAVE) return null
+                    if (fails) throw IOException("boom")
+                    val snap = v
+                    return ShortUses.Later(nextFixed - currentTime, isRenewed = true) { out += currentTime to snap }
+                }
+                override suspend fun work(on: OwnWork) = Unit
+            }
+            val u = ShortUses(backgroundScope, { currentTime }, Random(1), { isLocked }, w)
+            u.begins()
+            advanceTimeBy(15 * second)
+            v = 2
+            if (mode == "locked") isLocked = true else fails = true
+            u.signsSaveAgain(hasDeleted = true)
+            advanceTimeBy(3 * hour)
+            assertTrue(out.isEmpty(), mode)
+        }
+    }
 }

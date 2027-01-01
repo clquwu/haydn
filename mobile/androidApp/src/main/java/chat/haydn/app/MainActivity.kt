@@ -140,6 +140,7 @@ import chat.haydn.shared.attachmentDisplayName
 import chat.haydn.shared.UsernameTakenException
 import chat.haydn.shared.securityCode
 import chat.haydn.shared.useBegins
+import chat.haydn.shared.useEnds
 import chat.haydn.shared.videoLook
 import chat.haydn.ui.haydn.ChatOptions
 import chat.haydn.ui.haydn.HaydnContactDevicesScreen
@@ -208,6 +209,7 @@ class MainActivity : FragmentActivity() {
     override fun onStop() {
         stopped = true
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        if (!isChangingConfigurations) HaydnAppControllerHolder.get(this).useEnds()
         authSession.stop(SystemClock.elapsedRealtime())
         super.onStop()
     }

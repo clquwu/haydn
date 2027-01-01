@@ -269,6 +269,7 @@ private fun AndroidHaydnBetaController.eraseChatLocked(id: String, letters: List
     hydratedOlderMessages.remove(id)
     chatsLostByServer -= id
     refusedChats -= id
+    shortUses.signsSaveAgain(hasDeleted = true)
     // It is deleted. What doesn't work now is done with the next sync.
     runCatching {
         stateStore.pictures.keepOnly(bundle.appState.pictures.values.toSet())

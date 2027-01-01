@@ -9,6 +9,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 /*
  * Many people open a messenger for a few seconds and lock the phone again. What the real account does by itself starts a minute or
@@ -73,6 +75,8 @@ internal class ShortUses(
 
     private var use: Job? = null
     private var isWorking = false
+    private val signing = Mutex()
+    @Volatile private var saveSignedAtMs = 0L
     private val later = ConcurrentHashMap<OwnWork, Waiting>()
     /** When something of it last got through while the phone could be locked. */
     private val wentWellAtMs = ConcurrentHashMap<OwnWork, Long>()
@@ -97,14 +101,33 @@ internal class ShortUses(
         if (isLocked()) return
         // What goes through later needs no use, even if it takes several steps.
         val now = ways.look().firstOrNull { work -> !waits(work) && wentWellAtMs[work]?.let { nowMs() - it < GOES_ON_MS } != true }
-        for (work in AHEAD) if (work != now && mayReplace(work)) {
-            val inMs = random.nextLong(LATER_MS, LATEST_MS)
-            attempt {
-                val fromMs = nowMs()
-                ways.signAhead(work, inMs)?.let { signed -> goesOut(work, fromMs + (signed.inMs ?: inMs), signed) }
-            }
+        signing.withLock {
+            for (work in AHEAD) if (work != now && mayReplace(work)) signs(work)
         }
         if (now != null && !isLocked()) ways.work(now)
+    }
+
+    private suspend fun signs(work: OwnWork) {
+        val inMs = random.nextLong(LATER_MS, LATEST_MS)
+        attempt {
+            val fromMs = nowMs()
+            ways.signAhead(work, inMs)?.let { signed -> goesOut(work, fromMs + (signed.inMs ?: inMs), signed) }
+        }
+    }
+
+    /**
+     * The save that waits gets what is new by now, for the same time, so servers learn nothing from it. If it [hasDeleted] things in
+     * it, it doesn't go out any more, even if no new one can be signed.
+     */
+    fun signsSaveAgain(hasDeleted: Boolean = false) {
+        scope.launch {
+            signing.withLock {
+                val waiting = later[OwnWork.SAVE]?.takeIf { it.isRenewed && waits(OwnWork.SAVE) } ?: return@withLock
+                if (hasDeleted) { if (!waiting.drop()) return@withLock }
+                else if (isLocked() || nowMs() - saveSignedAtMs < SIGN_AGAIN_MS || !mayReplace(OwnWork.SAVE)) return@withLock
+                if (!isLocked()) signs(OwnWork.SAVE)
+            }
+        }
     }
 
     fun isSaveComing() = waits(OwnWork.SAVE)
@@ -116,6 +139,7 @@ internal class ShortUses(
         !waits(work) || later[work]?.isRenewed == true && ways.nextSaveInMs() > LATER_MS && later[work]?.drop() == true
 
     private fun goesOut(work: OwnWork, atMs: Long, signed: Later) {
+        if (work == OwnWork.SAVE) saveSignedAtMs = nowMs()
         val isTaken = AtomicBoolean()
         later[work] = Waiting(scope.launch { attempt { askAt(work, atMs, signed, isTaken) } }, signed.isRenewed, isTaken)
     }
@@ -161,6 +185,7 @@ internal class ShortUses(
         const val CHECK_MS = 10_000L
         /** Longer than a night. */
         const val GOES_ON_MS = 16 * HOUR_MS
+        const val SIGN_AGAIN_MS = 60_000L
         private val AHEAD = listOf(OwnWork.REQUESTS, OwnWork.SAVE)
     }
 }
@@ -170,6 +195,9 @@ internal class FoundRequests(val fetched: FetchedRequests, val marks: Map<String
 
 /** The phone was unlocked, or the app came to the front. Asks no server by itself, see [ShortUses]. */
 fun AndroidHaydnBetaController.useBegins() = shortUses.begins()
+
+/** The app is left, so a waiting save gets what is new by now. */
+fun AndroidHaydnBetaController.useEnds() = shortUses.signsSaveAgain()
 
 internal class ControllerShortUses(private val app: AndroidHaydnBetaController) : ShortUses.Ways {
     private fun wantsRequests() = app.bundle.getsRequests() && (app.bundle.isTimeForRequests(PlatformCrypto.nowEpochMillis()) || app.ownAccount.hasNewsOfRequests())
