@@ -295,6 +295,23 @@ internal fun AndroidHaydnBetaController.requireDeviceSignature(
         .put("scope", scopeHex)
         .put("revision", 1)
         .put("digest", digestHex)
+    requireDocumentSignature(
+        accountIdHex = accountIdHex,
+        statementJson = statementJson,
+        deviceHex = document.getString("device"),
+        signatureHex = document.getString("signature"),
+        document = docObj,
+    )
+}
+
+/** Throws unless [deviceHex] in [statementJson] of [accountIdHex] signed [document]. Callers must verify [statementJson] first. */
+internal fun AndroidHaydnBetaController.requireDocumentSignature(
+    accountIdHex: String,
+    statementJson: String,
+    deviceHex: String,
+    signatureHex: String,
+    document: JSONObject,
+) {
     val cmd = JSONObject()
         .put("op", "verify_device_document")
         .put(
@@ -305,9 +322,9 @@ internal fun AndroidHaydnBetaController.requireDeviceSignature(
                 .put("account", accountIdHex)
                 .put("statement", JSONObject(statementJson)),
         )
-        .put("document", docObj)
-        .put("device", document.getString("device").lowercase())
-        .put("signature", document.getString("signature").lowercase())
+        .put("document", document)
+        .put("device", deviceHex.lowercase())
+        .put("signature", signatureHex.lowercase())
         .toString()
         .toByteArray(Charsets.UTF_8)
     decodeOk(CoppiceIdentity.call(cmd))

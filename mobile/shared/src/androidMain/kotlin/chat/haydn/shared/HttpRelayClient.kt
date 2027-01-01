@@ -158,10 +158,13 @@ class HttpRelayClient(
     fun saysDeleted(accountIdHex: String): Boolean = operatorUrls.any { "$it|$accountIdHex" in deletedThere }
 
     /** The status of a question for the newest account record. Null without an answer. */
-    internal suspend fun accountStatus(server: String, accountIdHex: String): Int? = withContext(Dispatchers.IO) {
+    internal suspend fun accountStatus(server: String, accountIdHex: String): Int? = latestAnswer(server, accountIdHex)?.first
+
+    /** Status and body of a question for the newest account record. Null without an answer. */
+    internal suspend fun latestAnswer(server: String, accountIdHex: String): Pair<Int, ByteArray>? = withContext(Dispatchers.IO) {
         requireHex64(accountIdHex, "accountIdHex")
         try {
-            getRaw("$server/v1/accounts/$accountIdHex/statements/latest", MAX_JSON_BYTES).first
+            getRaw("$server/v1/accounts/$accountIdHex/statements/latest", MAX_JSON_BYTES)
         } catch (_: IOException) {
             null
         }
