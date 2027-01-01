@@ -174,4 +174,33 @@ class ChatDeletionTest {
         val again = listOf(archived(NOTES_CHAT, "n2", now + 1)).without(next.hiddenInBackup.keys)
         assertEquals(1, again.size)
     }
+
+    @Test
+    fun aRestoredChatDeletedBeforeItWentOnIsQueuedAndDeletedOnEveryServer() {
+        val on = GoesOn("5e".repeat(32), lockedFor(1), listOf(a, b), "a1".repeat(32))
+        val restored = PersistedBetaBundle(
+            restoredChats = mapOf(gone to RestoredChat(sinceMs = now, goesOn = on, opened = "secret")),
+            appState = HaydnAppState(
+                meAccountIdHex = "me", relayUrls = listOf(a), activeConversationId = gone,
+                conversations = listOf(chat(gone, "bob"), chat(other, "ann")),
+            ),
+        )
+        val deleted = restored.withoutChat(gone, now) { hour }
+        val one = deleted.restoredToDelete.single()
+        assertEquals(RestoredToDelete(on, "secret", now + hour), one)
+        assertEquals(setOf(a, b), deleted.serversToTell())
+        val saved = kotlinx.serialization.json.Json.encodeToString(PersistedBetaBundle.serializer(), deleted.copy(restoredToDelete = emptyList(), chatsToErase = emptyMap()))
+        assertFalse(gone in saved, "the ID is still somewhere")
+        assertFalse("bob" in saved, "the person is still somewhere")
+
+        val made = account("made", a)
+        val swapped = deleted.withKeysToDelete(one, made, now + hour) { 2 * hour }
+        assertTrue(swapped.restoredToDelete.isEmpty())
+        assertEquals(listOf(setOf(a, b)), swapped.accountsToDelete.map { it.dueAtMs.keys })
+        assertEquals(listOf(setOf(b)), swapped.withAccountGone(made, a).accountsToDelete.map { it.dueAtMs.keys })
+        assertTrue(swapped.withAccountGone(made, a).withAccountGone(made, b).accountsToDelete.isEmpty())
+
+        assertTrue(deleted.withoutHopelessDeletions(now + 24 * hour) === deleted)
+        assertTrue(deleted.withoutHopelessDeletions(now + 42 * 24 * hour).restoredToDelete.isEmpty())
+    }
 }

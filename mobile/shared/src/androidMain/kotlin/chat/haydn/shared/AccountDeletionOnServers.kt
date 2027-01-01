@@ -157,8 +157,7 @@ private suspend fun AndroidHaydnBetaController.deleteChatAccounts(server: String
     val relay = serializedTx { relayFor(server) }
     for (account in bundle.chatAccounts().filter { server in it.on }) {
         val id = account.accountIdHex
-        val code = relay.deleteAccount(server, id, proofSigner("POST", "/v1/accounts/$id/delete", me = account))
-        if (code !in ACCOUNT_IS_GONE) throw IOException("An account of a chat is still there (HTTP $code)")
+        if (!relay.deletesAccount(server, account, proofSigner("POST", "/v1/accounts/$id/delete", me = account))) throw IOException("An account of a chat is still there")
     }
 }
 

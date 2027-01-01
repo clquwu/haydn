@@ -539,6 +539,7 @@ data class PersistedBetaBundle(
     val deletedChats: Map<String, Long> = emptyMap(),
     /** What is left to do for them, see `ChatDeletion.kt`. */
     val accountsToDelete: List<AccountToDelete> = emptyList(),
+    val restoredToDelete: List<RestoredToDelete> = emptyList(),
     val lastLetters: List<LastLetter> = emptyList(),
     /** Those whose keys are still in the SDK's folders, with the files that this phone may still have copies of. */
     val chatsToErase: Map<String, List<ChatFile>> = emptyMap(),

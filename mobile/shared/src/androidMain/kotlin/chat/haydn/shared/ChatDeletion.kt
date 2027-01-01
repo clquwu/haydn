@@ -7,6 +7,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.Serializable
@@ -38,6 +39,10 @@ private const val STAYS_AWAY = Long.MAX_VALUE
 @Serializable
 data class AccountToDelete(val account: ChatAccount, val dueAtMs: Map<String, Long>)
 
+/** A restored chat that was deleted before it went on. Its servers only listen to keys that this phone still has to make. */
+@Serializable
+data class RestoredToDelete(val on: GoesOn, val opened: String, val atMs: Long)
+
 /** That this phone left a group, for a server that didn't answer then. */
 @Serializable
 data class LastLetter(val box: GroupBox, val message: String, val untilMs: Long)
@@ -49,7 +54,7 @@ private fun ConversationCryptoMeta.allServers() =
 
 /** Servers that still have to delete something of a chat that is gone here. */
 internal fun PersistedBetaBundle.serversToTell(): Set<String> =
-    (accountsToDelete.flatMap { it.dueAtMs.keys } + lastLetters.map { clean(it.box.server) }).toSet()
+    (accountsToDelete.flatMap { it.dueAtMs.keys } + restoredToDelete.flatMap { it.on.servers.map(::clean) } + lastLetters.map { clean(it.box.server) }).toSet()
 
 /** Whether the user deleted this chat here. A group that they were added to again is there. */
 internal fun PersistedBetaBundle.isDeleted(chat: String): Boolean = deletedChats.isNotEmpty() && backupChat(chat) in deletedChats && chat !in smallGroups
@@ -84,8 +89,10 @@ internal fun PersistedBetaBundle.withoutChat(id: String, nowMs: Long, files: Lis
         AccountToDelete(it, (it.on + servers).map(::clean).filter(String::isNotEmpty).distinct().associateWith { nowMs + stays + later() })
     }
     val sentStays = chat.sentStaysMs(nowMs)
+    val toOpen = restoredChats[id]?.takeIf { meta == null && it.keys == null && it.opened.isNotEmpty() }
+        ?.let { r -> r.goesOn?.takeIf { it.side.isNotEmpty() }?.let { RestoredToDelete(it, r.opened, nowMs + later()) } }
     val accounts = listOfNotNull(
-        leaving(meta?.me ?: registrations.values.firstOrNull()?.me ?: restoredChats[id]?.keys, meta?.allServers().orEmpty(), sentStays), leaving(meta?.callsAs),
+        leaving(meta?.me ?: registrations.values.firstOrNull()?.me ?: restoredChats[id]?.keys, meta?.allServers() ?: restoredChats[id]?.goesOn?.servers.orEmpty(), sentStays), leaving(meta?.callsAs),
         leaving(group?.sendsAs, stays = sentStays), leaving(group?.callsAs), leaving(group?.me, group?.shared?.boxes.orEmpty().map { it.box.server }, stays = BOXES_STAY_MS),
     ).filter { it.dueAtMs.isNotEmpty() }
 
@@ -140,6 +147,7 @@ internal fun PersistedBetaBundle.withoutChat(id: String, nowMs: Long, files: Lis
         leftOwnRecordOn = leftOwnRecordOn + (meta?.allServers().orEmpty() - own),
         deletedChats = deletedChats + (tag to (group?.shared?.key?.number ?: if (chat.isGroup) STAYS_AWAY else 0L)),
         accountsToDelete = accountsToDelete + accounts,
+        restoredToDelete = restoredToDelete + listOfNotNull(toOpen),
         chatsToErase = chatsToErase + (id to files),
         appState = appState.copy(
             conversations = chats,
@@ -178,13 +186,25 @@ internal fun PersistedBetaBundle.withAccountGone(account: ChatAccount, server: S
     },
 )
 
+/** [one] now has keys of this phone, so its secret goes and every server of it is told like any other account. */
+internal fun PersistedBetaBundle.withKeysToDelete(one: RestoredToDelete, account: ChatAccount, nowMs: Long, later: () -> Long): PersistedBetaBundle {
+    if (one !in restoredToDelete) return this
+    val servers = (account.on + one.on.servers).map(::clean).filter(String::isNotEmpty).distinct()
+    return copy(
+        restoredToDelete = restoredToDelete - one,
+        accountsToDelete = accountsToDelete + AccountToDelete(account, servers.associateWith { nowMs + later() }),
+    )
+}
+
 /** A server that is gone for good must not be asked forever. */
 internal fun PersistedBetaBundle.withoutHopelessDeletions(nowMs: Long): PersistedBetaBundle {
     val accounts = accountsToDelete.mapNotNull { one ->
         one.copy(dueAtMs = one.dueAtMs.filterValues { nowMs - it < GIVEN_UP_MS }).takeIf { it.dueAtMs.isNotEmpty() }
     }
+    val toOpen = restoredToDelete.filter { nowMs - it.atMs < GIVEN_UP_MS }
     val letters = lastLetters.filter { nowMs < it.untilMs }
-    return if (accounts == accountsToDelete && letters == lastLetters) this else copy(accountsToDelete = accounts, lastLetters = letters)
+    return if (accounts == accountsToDelete && toOpen == restoredToDelete && letters == lastLetters) this
+    else copy(accountsToDelete = accounts, restoredToDelete = toOpen, lastLetters = letters)
 }
 
 /** What each box of a group still has to get, so that the others hear that this phone left. */
@@ -293,13 +313,38 @@ internal suspend fun AndroidHaydnBetaController.finishDeletedChats() {
         }
         if (isGone) commitBundle(bundle.withAccountGone(one.account, server)) else closeRetryAtMs[server] = now + TRY_AGAIN_MS
     }
+    controllerScope.launch { runCatching { openRestoredToDelete() } }
+}
+
+/** Makes keys for them. From then on they are deleted like any other account, each server at a time of its own. */
+private suspend fun AndroidHaydnBetaController.openRestoredToDelete() = goingOn.withLock {
+    val now = PlatformCrypto.nowEpochMillis()
+    val one = serializedTx { bundle.restoredToDelete.firstOrNull { now >= it.atMs && now >= (closeRetryAtMs[it.on.account] ?: 0L) } } ?: return@withLock
+    try {
+        val made = publishChatAccount(accountAgain(one.on, one.opened), one.on.servers)
+        serializedTx { if (one in bundle.restoredToDelete) commitBundle(bundle.withKeysToDelete(one, made, now, ::laterMs)) }
+    } catch (e: IOException) {
+        closeRetryAtMs[one.on.account] = now + TRY_AGAIN_MS
+    }
 }
 
 private suspend fun AndroidHaydnBetaController.deleteChatAccount(server: String, account: ChatAccount): Boolean {
     val id = account.accountIdHex
     val relay = relayClientFor(listOf(server), through = bundle.appState.relayUrls)
-    return relay.deleteAccount(server, id, proofSigner("POST", "/v1/accounts/$id/delete", me = account)) in ACCOUNT_IS_GONE
+    return relay.deletesAccount(server, account, proofSigner("POST", "/v1/accounts/$id/delete", me = account))
 }
 
-/** 401: it doesn't know the account, so it can't check who asks. */
-internal val ACCOUNT_IS_GONE = setOf(204, 401, 404, 410)
+internal val ACCOUNT_IS_GONE = setOf(204, 404, 410)
+
+/** Whether [server] no longer has this [account]. A 401 can also mean that it has an older list of phones, or that a clock is wrong. */
+internal suspend fun HttpRelayClient.deletesAccount(server: String, account: ChatAccount, proof: OperatorProofSigner): Boolean {
+    val id = account.accountIdHex
+    val code = deleteAccount(server, id, proof)
+    if (code != 401) return code in ACCOUNT_IS_GONE
+    when (accountStatus(server, id)) {
+        404, 410 -> return true
+        200 -> publishAccountStatement(id, account.statementJson, requireAllOperators = true, allowOutage = false, forChat = true)
+        else -> return false
+    }
+    return deleteAccount(server, id, proof) in ACCOUNT_IS_GONE
+}

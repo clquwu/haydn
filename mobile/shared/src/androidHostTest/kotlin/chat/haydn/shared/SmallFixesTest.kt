@@ -546,6 +546,42 @@ class OnlyServerIsTheGatewayTest {
     }
 
     @Test
+    fun accountCountsAsGoneOnlyOn204Or404Or410() {
+        fun scenario(replies: List<String?>): Pair<Boolean, List<String>> {
+            val seen = mutableListOf<String>()
+            val queue = ArrayDeque(replies)
+            val gone = localServer().onRequest { socket, head, _ ->
+                seen += head.lineSequence().first().substringBeforeLast(' ')
+                val reply = queue.removeFirstOrNull()
+                if (reply == null) socket.close() else socket.reply(reply)
+            }.use { server ->
+                runBlocking {
+                    HttpRelayClient(listOf(server.url), autoTwoHopOhttp = false)
+                        .deletesAccount(server.url, testMe) { "proof" }
+                }
+            }
+            return gone to seen
+        }
+        val id = testMe.accountIdHex
+        val (gone404, seen404) = scenario(listOf("401 Unauthorized", "404 Not Found"))
+        assertTrue(gone404)
+        assertEquals(listOf("POST /v1/accounts/$id/delete", "GET /v1/accounts/$id/statements/latest"), seen404)
+
+        val (gonePub, seenPub) = scenario(listOf("401 Unauthorized", "200 OK", "200 OK", "204 No Content"))
+        assertTrue(gonePub)
+        assertEquals(
+            listOf("POST /v1/accounts/$id/delete", "GET /v1/accounts/$id/statements/latest", "POST /v1/accounts/$id/statements?chat=1", "POST /v1/accounts/$id/delete"),
+            seenPub,
+        )
+
+        val (twice401, _) = scenario(listOf("401 Unauthorized", "200 OK", "200 OK", "401 Unauthorized"))
+        assertFalse(twice401)
+
+        val (noAnswer, _) = scenario(listOf("401 Unauthorized", null))
+        assertFalse(noAnswer)
+    }
+
+    @Test
     fun aServerThatCannotTellWhatChangedIsAnError() {
         localServer().onRequest { socket, _, _ -> socket.reply("404 Not Found") }.use { server ->
             assertFailsWith<IOException> { runBlocking { HttpRelayClient(listOf(server.url), autoTwoHopOhttp = false).changeName(server.url) { "proof" } } }

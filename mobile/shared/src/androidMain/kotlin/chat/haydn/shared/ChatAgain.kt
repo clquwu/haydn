@@ -243,7 +243,7 @@ internal fun PersistedBetaBundle.withOwnGroupAgain(group: String, nowMs: Long): 
 }
 
 /** With keys of this phone only. The phone before isn't on the account's list any more. */
-private suspend fun AndroidHaydnBetaController.accountAgain(on: GoesOn, opened: String): ChatAccount {
+internal suspend fun AndroidHaydnBetaController.accountAgain(on: GoesOn, opened: String): ChatAccount {
     val before = newestListOf(on.account, on.servers)
     val secret = Base64.decode(opened)
     val made = try { accountFrom(secret, before) } finally { secret.fill(0) }
