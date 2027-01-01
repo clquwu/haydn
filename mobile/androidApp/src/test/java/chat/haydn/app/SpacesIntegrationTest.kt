@@ -490,8 +490,8 @@ class SpacesIntegrationTest {
             for (by in listOf(admin, boss, helper, moderator)) assertFalse(by.canRemove(them) || by.canChangeRolesOf(them))
         }
         assertTrue(helper.canRemove(member) && helper.canChangeRolesOf(member))
-        assertTrue("they can remove a moderator, but not change roles that can do more", helper.canRemove(moderator) && !helper.canChangeRolesOf(moderator))
-        assertTrue(admin.canChangeRolesOf(moderator))
+        assertFalse("only admins can remove a moderator, and helpers cannot change roles that can do more", helper.canRemove(moderator) || helper.canChangeRolesOf(moderator))
+        assertTrue(admin.canRemove(moderator) && admin.canChangeRolesOf(moderator))
         assertFalse(member.canRemove(member) || owner.canRemove(owner))
         assertFalse(space.canModerateStageTarget("mod", moderator, "x", isAdmin = boss.admin))
     }

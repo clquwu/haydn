@@ -30,8 +30,10 @@ internal class SpaceAccess(private val mask: Long = 0, val owner: Boolean = fals
     fun only(permissions: Long) = mask and permissions
     /** The hub lets nobody give away what they don't have, and only the owner makes admins. */
     fun canGive(role: SpaceRoleInfo) = has(role.permissions) && (owner || role.permissions and ADMIN == 0L)
+    /** The same as on the hub: only admins act against moderators. */
+    fun canRemove(them: SpaceAccess) =
+        members && !them.owner && (owner || !them.admin) && (admin || !(them.messages || them.members))
     /** The hub refuses changes to the owner, to admins unless the owner makes them, and to roles that can do more. */
-    fun canRemove(them: SpaceAccess) = members && !them.owner && (owner || !them.admin)
     fun canChangeRolesOf(them: SpaceAccess) = roles && !them.owner && (owner || !them.admin) && (admin || has(them.mask))
     private fun getsIn(channel: SpaceChannelInfo) = channel.onlyRoles.isEmpty() || admin || channel.onlyRoles.any { it in roleIds }
     fun canRead(channel: SpaceChannelInfo) = has(channel.minReadPerm) && getsIn(channel)
