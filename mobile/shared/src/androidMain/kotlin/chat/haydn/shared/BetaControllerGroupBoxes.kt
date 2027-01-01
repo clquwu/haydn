@@ -110,7 +110,7 @@ internal fun AndroidHaydnBetaController.introFor(group: String): (ByteArray) -> 
 private suspend fun AndroidHaydnBetaController.provenUntil(group: String, account: String, key: ByteArray, intro: GroupIntro): Pair<Long, KeyPhone>? = try {
     val given = verifyStatementJsonAndMeta(account, intro.statement, previousJson = null)
     val known = bundle.peerStatementsJson[account]?.let { verifyStatementJsonAndMeta(account, it, previousJson = null) }
-    val proof = JSONObject(intro.proof)
+    val proof = JSONObject(requireShallowJson(intro.proof))
     if (!mayProve(proof.getLong("statement_revision"), proof.getString("device").lowercase(), given, known)) null
     // Against the statement that came with it, so this never has to ask a server.
     else verifyPeerAsyncDeviceDocument(

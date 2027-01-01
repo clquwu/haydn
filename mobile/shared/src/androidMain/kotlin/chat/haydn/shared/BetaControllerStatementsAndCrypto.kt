@@ -474,10 +474,10 @@ internal fun AndroidHaydnBetaController.verifyStatementJsonAndMeta(
                 .put("application", HaydnConstants.IDENTITY_NAMESPACE)
                 .put("deployment", deploymentHex)
                 .put("account", accountIdHex)
-                .put("statement", JSONObject(statementJson)),
+                .put("statement", JSONObject(requireShallowJson(statementJson))),
         )
     if (previousJson != null) {
-        cmd.put("previous", JSONObject(previousJson))
+        cmd.put("previous", JSONObject(requireShallowJson(previousJson)))
     }
     val ok = decodeOk(CoppiceIdentity.call(cmd.toString().toByteArray(Charsets.UTF_8)))
     val rev = ok.getLong("revision")
@@ -526,7 +526,7 @@ internal fun AndroidHaydnBetaController.verifyGroupBinding(
                 .put("application", HaydnConstants.IDENTITY_NAMESPACE)
                 .put("deployment", deploymentHex)
                 .put("account", accountIdHex)
-                .put("statement", JSONObject(statementJson)),
+                .put("statement", JSONObject(requireShallowJson(statementJson))),
         )
         .put("group", groupIdHex)
         .put("offer", offerHex)

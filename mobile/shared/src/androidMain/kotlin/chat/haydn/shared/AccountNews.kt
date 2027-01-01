@@ -203,6 +203,9 @@ internal suspend fun AndroidHaydnBetaController.syncAccountNews(serversTell: Boo
                 return@serializedTx
             } catch (e: Exception) {
                 if (testBuild) android.util.Log.w("HaydnQuilibrium", "news that nobody signed: ${e.message}")
+            } catch (e: StackOverflowError) {
+                // Or the same letter would end the app after each start.
+                if (testBuild) android.util.Log.w("HaydnQuilibrium", "news that is too deep")
             }
             runCatching { quilibrium.took(box, letter.number) }
         }

@@ -4174,7 +4174,7 @@ class AndroidHaydnBetaController(
 /** A few chats at once, because opening one for every signature would take long. They make room for anything else, see [SdkRoom]. */
 private const val MOST_OPEN_ACCOUNTS = 3
 
-private const val MOST_LEVELS = 32
+internal const val MOST_LEVELS = 32
 
 /** Goes through it level by level, because calling itself could fill the stack too. */
 internal fun isDeeperThan(most: Int, root: Any, inside: (Any) -> List<Any>): Boolean {
