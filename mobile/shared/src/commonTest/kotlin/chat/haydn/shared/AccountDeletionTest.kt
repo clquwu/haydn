@@ -49,14 +49,20 @@ class AccountDeletionTest {
     }
 
     @Test
-    fun aContactIsGoneOnceNoServerShowsThem() {
-        assertTrue(saysAccountDeleted(listOf(410)))
-        assertTrue(saysAccountDeleted(listOf(410, 410)))
-        assertFalse(saysAccountDeleted(listOf(410, null)), "the other server may still have it")
-        assertFalse(saysAccountDeleted(listOf(404, 410)))
-        assertFalse(saysAccountDeleted(listOf(410, 200)))
-        assertFalse(saysAccountDeleted(listOf(410, 409)))
-        assertFalse(saysAccountDeleted(listOf(404, null)))
+    fun aContactIsGoneWithTheirNoteOrWhenTwoServersSaySo() {
+        val signed = AccountAnswer(410, isSigned = true)
+        assertTrue(saysAccountDeleted(listOf(signed)))
+        for (other in listOf(null, 404, 200, 410)) {
+            assertTrue(saysAccountDeleted(listOf(signed, AccountAnswer(other))), "with $other")
+        }
+        assertTrue(saysAccountDeleted(listOf(AccountAnswer(410), AccountAnswer(410))))
+        assertFalse(saysAccountDeleted(listOf(AccountAnswer(410))), "one server alone could make it up")
+        assertFalse(saysAccountDeleted(listOf(AccountAnswer(410), AccountAnswer(null))), "the other server may still have it")
+        assertFalse(saysAccountDeleted(listOf(AccountAnswer(404), AccountAnswer(410))))
+        assertFalse(saysAccountDeleted(listOf(AccountAnswer(410), AccountAnswer(200))))
+        assertFalse(saysAccountDeleted(listOf(AccountAnswer(410), AccountAnswer(409))))
+        assertFalse(saysAccountDeleted(listOf(AccountAnswer(200, isSigned = true))))
+        assertFalse(saysAccountDeleted(listOf(AccountAnswer(404), AccountAnswer(null))))
         assertFalse(saysAccountDeleted(emptyList()))
         assertTrue(saysAccountIsThere(listOf(200)))
         assertTrue(saysAccountIsThere(listOf(200, 200)))

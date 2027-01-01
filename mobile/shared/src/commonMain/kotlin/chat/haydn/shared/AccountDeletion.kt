@@ -37,8 +37,12 @@ internal fun AccountDeletion.after(server: String, answers: List<DeletionAnswer>
     unsure = if (DeletionAnswer.NOT_CONFIRMED in answers) unsure else unsure - server,
 )
 
-/** What the servers of a chat answer (HTTP status, null without an answer) when asked for the other person's account. */
-internal fun saysAccountDeleted(answers: List<Int?>): Boolean = answers.isNotEmpty() && answers.all { it == 410 }
+/** What a server of a chat answers when asked for the other person's account. [isSigned]: with a note that their phone signed. */
+internal data class AccountAnswer(val status: Int?, val isSigned: Boolean = false)
+
+/** One server alone could make it up, so without the note it takes two. */
+internal fun saysAccountDeleted(answers: List<AccountAnswer>): Boolean =
+    answers.any { it.status == 410 && it.isSigned } || answers.size >= 2 && answers.all { it.status == 410 }
 
 internal fun saysAccountIsThere(answers: List<Int?>): Boolean = answers.isNotEmpty() && answers.all { it == 200 }
 

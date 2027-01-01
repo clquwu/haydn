@@ -18,15 +18,19 @@ internal fun AndroidHaydnBetaController.isDeletedContact(accountIdHex: String): 
 }
 
 /**
- * One of the servers said that this person deleted their account. It counts only once every server of the chats with them says
- * 410. Chats that were archived before keep their own note. The user's other servers don't count: they may only have it
- * because this phone copied it there.
+ * One of the servers said that this person deleted their account. It counts once one server of the chats with them shows a
+ * note that their phone signed, or once at least two of them say 410 and none says otherwise. Chats that were archived before
+ * keep their own note. The user's other servers don't count: they may only have it because this phone copied it there.
  */
 internal suspend fun AndroidHaydnBetaController.noteDeletedContact(accountIdHex: String): Boolean {
     if (isDeletedContact(accountIdHex)) return true
     val allChats = bundle.conversationMeta.filterValues { it.peerAccountIdHex == accountIdHex }
     val servers = allChats.values.flatMap { listOf(it.originOperatorUrl, it.secondOperatorUrl) }.map { it.trim().trimEnd('/') }.filter { it.isNotEmpty() }.distinct()
-    if (!saysAccountDeleted(servers.map { relayClientForChat(it).accountStatus(it, accountIdHex) })) return false
+    val answers = servers.map { server ->
+        val (status, body) = relayClientForChat(server).latestAnswer(server, accountIdHex) ?: return@map AccountAnswer(null)
+        AccountAnswer(status, isSigned = status == 410 && isSignedDeletion(accountIdHex, server, body))
+    }
+    if (!saysAccountDeleted(answers)) return false
     val archivedIds = bundle.appState.conversations.filter { it.isReadOnlyArchive }.map { it.id }.toSet()
     val chats = allChats.filterKeys { it !in archivedIds }
     liveFencedConversations += chats.keys
