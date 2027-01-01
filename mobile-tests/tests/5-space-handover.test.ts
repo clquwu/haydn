@@ -185,8 +185,8 @@ test('giving a Space away goes on after the app was closed in the middle', async
       continue;
     }
     expect(await mayRename(bob)).toBe(false);
-    await rename(alice, `Back ${tag}`);
-    await shows(bob, `Back ${tag}`);
+    await rename(alice, `Went ${tag}`);
+    await shows(bob, `Went ${tag}`);
     return;
   }
   throw new Error('The Space was never given away');
