@@ -210,4 +210,15 @@ class AuthRequirementPolicyTest {
         challenge[0] = challenge[0].inc()
         assertFalse(verifyPasskeySignature(publicHex, challenge, signed))
     }
+
+    @Test
+    fun offersWordsAfterFailureWithPasskeyOnly() {
+        val withPasskey = ready.copy(passkeyEnabled = true)
+        val failure = AuthError("Couldn’t confirm your identity. Try again.")
+        val lost = AuthError("Lost", passkeyLost = true)
+        assertTrue(AuthRequirementPolicy.offersWords(withPasskey, failure))
+        assertFalse(AuthRequirementPolicy.offersWords(ready, failure))
+        assertFalse(AuthRequirementPolicy.offersWords(withPasskey, null))
+        assertFalse(AuthRequirementPolicy.offersWords(withPasskey, lost))
+    }
 }

@@ -95,6 +95,7 @@ internal fun HaydnAuthLockScreen(
 ) {
     var attempt by remember { mutableIntStateOf(0) }
     var failure by remember { mutableStateOf<AuthError?>(null) }
+    var wordsInstead by remember { mutableStateOf(false) }
     val description = if (state.passkeyEnabled) {
         "Use your fingerprint to open Haydn."
     } else {
@@ -135,11 +136,13 @@ internal fun HaydnAuthLockScreen(
                 ) {
                     Text("Unlock Haydn", textAlign = TextAlign.Center)
                 }
-                if (failure?.passkeyLost == true) {
+                if (failure?.passkeyLost == true || wordsInstead) {
                     Column(
                         Modifier.widthIn(max = 400.dp),
                         verticalArrangement = Arrangement.spacedBy(12.dp),
-                    ) { LostPasskey(controller, onCancel = { failure = AuthError("Haydn stays locked. Try again.") }) }
+                    ) { LostPasskey(controller, onCancel = { wordsInstead = false; failure = AuthError("Haydn stays locked. Try again.") }) }
+                } else if (AuthRequirementPolicy.offersWords(state, failure)) {
+                    OutlinedButton({ wordsInstead = true }, control) { Text("Use my 24 words instead", textAlign = TextAlign.Center) }
                 }
                 if (failure?.offerSettings == true) {
                     OutlinedButton(

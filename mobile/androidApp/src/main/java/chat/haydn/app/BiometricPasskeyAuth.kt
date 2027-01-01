@@ -75,6 +75,9 @@ internal object AuthRequirementPolicy {
             AuthError("Too many tries. Lock your phone, unlock it with your PIN, pattern or password.")
         else -> AuthError("Couldn’t confirm your identity. Try again.")
     }
+
+    /** A broken sensor never says that it is broken, so this is there after every failure. */
+    fun offersWords(state: HaydnAppState, error: AuthError?) = state.passkeyEnabled && error != null && !error.passkeyLost
 }
 
 internal class AuthError(val userMessage: String, val offerSettings: Boolean = false, val passkeyLost: Boolean = false) :

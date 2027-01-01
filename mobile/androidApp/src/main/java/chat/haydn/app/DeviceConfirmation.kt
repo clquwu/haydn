@@ -20,7 +20,7 @@ import chat.haydn.shared.HaydnBetaController
 internal fun recoveryInput(text: CharSequence): List<String>? =
     RecoveryWord.findAll(text).map { it.value.lowercase() }.toList().takeIf { it.size == 24 }
 
-/** The way out when [AuthError.passkeyLost]. The PIN isn't enough, because whoever has it can add a fingerprint. */
+/** The way out when the passkey is lost or the sensor doesn't work. The PIN isn't enough, because whoever has it can add a fingerprint. */
 @Composable
 internal fun LostPasskey(controller: HaydnBetaController, onCancel: () -> Unit) {
     val action = rememberEditorAction()

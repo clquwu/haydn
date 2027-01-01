@@ -37,6 +37,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import chat.haydn.shared.HandlePolicy
 import chat.haydn.shared.HaydnAppState
@@ -52,6 +53,7 @@ internal fun PasskeyRow(state: HaydnAppState, controller: HaydnBetaController, i
     val activity = LocalActivity.current as MainActivity
     val action = rememberEditorAction()
     var isLost by remember(state.passkeyEnabled) { mutableStateOf(false) }
+    var failure by remember(state.passkeyEnabled) { mutableStateOf<AuthError?>(null) }
     SettingSwitchRow(
         title = "Passkey for login & linking",
         subtitle = "Haydn then only accepts your fingerprint, not your phone’s PIN. Your passkey stays on this phone.",
@@ -62,7 +64,9 @@ internal fun PasskeyRow(state: HaydnAppState, controller: HaydnBetaController, i
         action.run("Confirm your identity…", "Couldn’t change your passkey settings. Try again.") {
             try {
                 changePasskeySetting(activity, controller, state, enable)
+                failure = null
             } catch (e: AuthError) {
+                failure = e
                 isLost = e.passkeyLost
                 throw e
             }
@@ -72,6 +76,9 @@ internal fun PasskeyRow(state: HaydnAppState, controller: HaydnBetaController, i
     Column(Modifier.padding(horizontal = 16.dp)) {
         action.Feedback()
         if (isLost) LostPasskey(controller, onCancel = { isLost = false })
+        else if (AuthRequirementPolicy.offersWords(state, failure)) {
+            OutlinedButton({ isLost = true }, SheetControl) { Text("Use my 24 words instead", textAlign = TextAlign.Center) }
+        }
     }
 }
 
