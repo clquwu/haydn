@@ -165,9 +165,12 @@ object HaydnErrorCopy {
         else -> null
     }
 
-    fun download(error: Throwable): String = when (val message = error.message) {
-        FILE_COMES_AGAIN, FILE_WAITS, FILE_EXPIRED, FILE_UNAVAILABLE, SPACE_FILE_GONE, SPACE_FILE_NOT_THERE, PHOTO_GONE -> message
-        else -> "Couldn’t verify or open this file. Ask the sender to send it again."
+    fun download(error: Throwable): String {
+        if (error.saysPhoneFull()) return PHONE_FULL
+        return when (val message = error.message) {
+            FILE_COMES_AGAIN, FILE_WAITS, FILE_EXPIRED, FILE_UNAVAILABLE, SPACE_FILE_GONE, SPACE_FILE_NOT_THERE, PHOTO_GONE, FILE_GONE, UNLOCK_ONCE -> message
+            else -> "Couldn’t verify or open this file. Ask the sender to send it again."
+        }
     }
 }
 

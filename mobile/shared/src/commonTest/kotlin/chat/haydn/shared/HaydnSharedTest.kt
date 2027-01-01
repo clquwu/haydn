@@ -54,6 +54,10 @@ class HaydnSharedTest {
         }
         assertFalse(unexpected.saysPhoneFull())
         assertEquals("Couldn’t send.", HaydnErrorCopy.send(unexpected, "Couldn’t send."))
+        assertEquals(HaydnErrorCopy.PHONE_FULL, HaydnErrorCopy.download(IllegalStateException("No space left on device")))
+        assertEquals(HaydnErrorCopy.FILE_GONE, HaydnErrorCopy.download(IllegalStateException(HaydnErrorCopy.FILE_GONE)))
+        assertEquals(HaydnErrorCopy.UNLOCK_ONCE, HaydnErrorCopy.download(IllegalStateException(HaydnErrorCopy.UNLOCK_ONCE)))
+        assertEquals("Couldn’t verify or open this file. Ask the sender to send it again.", HaydnErrorCopy.download(unexpected))
     }
 
     /** Android cuts off a short note (Toast) after two lines. On most phones 86 letters are the most that fit. */
