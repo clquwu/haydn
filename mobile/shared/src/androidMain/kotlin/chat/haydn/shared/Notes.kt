@@ -1,5 +1,19 @@
 package chat.haydn.shared
 
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
+
+internal enum class NoteFile { SAVED, FORGET, KEEP }
+
+/** [isThere]: whether the note is in what was read from the disk, or null if that couldn't be read. */
+internal fun afterFailedNote(wasCutOff: Boolean, isThere: Boolean?): NoteFile = when {
+    !wasCutOff -> NoteFile.FORGET
+    isThere == null -> NoteFile.KEEP
+    isThere -> NoteFile.SAVED
+    else -> NoteFile.FORGET
+}
+
 internal fun notesChat() = BetaConversation(
     id = NOTES_CHAT,
     coppiceGroupIdHex = NOTES_CHAT,
@@ -51,7 +65,21 @@ internal suspend fun AndroidHaydnBetaController.addNoteFile(account: String, con
             commitBundle(bundle.withNote(newNote().note(sealed.file)))
         }
     } catch (e: Throwable) {
-        stateStore.forgetFile(NOTES_CHAT, sealed.file)
-        throw e
+        val wasCutOff = stateStore.needsReload
+        val isThere = if (!wasCutOff) null else withContext(NonCancellable) {
+            serializedTx {
+                val reloaded = runCatching { if (stateStore.needsReload) reloadState() }.isSuccess
+                if (!reloaded) null
+                else bundle.appState.conversations.firstOrNull { it.isNotes }?.messages.orEmpty().any { it.file?.id == sealed.file.id }
+            }
+        }
+        when (afterFailedNote(wasCutOff, isThere)) {
+            NoteFile.SAVED -> if (e is CancellationException) throw e
+            NoteFile.FORGET -> {
+                stateStore.forgetFile(NOTES_CHAT, sealed.file)
+                throw e
+            }
+            NoteFile.KEEP -> throw e
+        }
     }
 }

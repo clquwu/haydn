@@ -39,4 +39,12 @@ class NotesTest {
         assertEquals("New", change(MessageChange("a", mine = true, atMs = 2_000, text = "New")).text)
         assertTrue(change(MessageChange("a", mine = true, atMs = 2_000)).isDeleted)
     }
+
+    @Test
+    fun noteFileDecisionAfterFailure() {
+        assertEquals(NoteFile.FORGET, afterFailedNote(wasCutOff = false, isThere = true))
+        assertEquals(NoteFile.KEEP, afterFailedNote(wasCutOff = true, isThere = null))
+        assertEquals(NoteFile.SAVED, afterFailedNote(wasCutOff = true, isThere = true))
+        assertEquals(NoteFile.FORGET, afterFailedNote(wasCutOff = true, isThere = false))
+    }
 }
