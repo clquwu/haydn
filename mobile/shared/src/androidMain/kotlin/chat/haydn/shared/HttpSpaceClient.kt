@@ -792,11 +792,12 @@ class HttpSpaceClient internal constructor(
     internal suspend fun updateSpace(
         hubs: List<String>, spaceId: String, name: String?, description: String?, icon: ByteArray?, newMembersWaitHours: Int?,
     ): Pair<String, SpaceManifestInfo> = withHubFailover(hubs) { hub ->
-        val req = JSONObject()
-        if (name != null) req.put("name", name)
-        if (description != null) req.put("description", description)
-        if (newMembersWaitHours != null) req.put("new_members_wait_hours", newMembersWaitHours)
-        if (icon != null) req.put("icon", if (icon.isEmpty()) "" else putPicture(hub, spaceId, icon))
+        val req = buildJsonObject {
+            if (name != null) put("name", name)
+            if (description != null) put("description", description)
+            if (newMembersWaitHours != null) put("new_members_wait_hours", newMembersWaitHours)
+            if (icon != null) put("icon", if (icon.isEmpty()) "" else putPicture(hub, spaceId, icon))
+        }
         val raw = requestJson("POST", "$hub${inSpace(spaceId)}/update", req.toString(), sessionTokenFor(hub))
         json.decodeFromString<SpaceManifestInfo>(raw).about(spaceId)
     }

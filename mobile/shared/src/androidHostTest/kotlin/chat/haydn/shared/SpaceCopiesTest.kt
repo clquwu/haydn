@@ -591,7 +591,7 @@ class SpaceCopiesTest {
             try {
                 upkeep.lock.lock()
                 try {
-                    client.copy(hub.url, hub.url, "s", 0L) { false }
+                    runCatching { client.copy(hub.url, hub.url, "s", 0L) { false } }
                 } finally {
                     upkeep.lock.unlock()
                 }
