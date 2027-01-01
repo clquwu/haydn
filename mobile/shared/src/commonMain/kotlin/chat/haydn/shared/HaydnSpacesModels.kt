@@ -258,6 +258,15 @@ internal fun HaydnAppState.withoutDeletedSpace(spaceId: String, waitingFor: List
     return copy(spaces = left, deletedSpaces = deletedSpaces.filterNot { it.id == spaceId } + note).withActiveSpaceIn(left)
 }
 
+/** How often Spaces are asked for news that aren't on the screen. */
+internal const val OTHER_SPACES_MS = 60_000L
+
+/** Which Spaces to ask now. The [open] one each time, or all of them if it is null. A new one never waits. */
+internal fun List<BetaSpace>.toAsk(open: String?, askedAtMs: Map<String, Long>, nowMs: Long): List<BetaSpace> = filter { space ->
+    val asked = askedAtMs[space.id]
+    open == null || space.id == open || asked == null || nowMs - asked !in 0 until OTHER_SPACES_MS
+}
+
 /** What the hubs said about the Spaces that were here when they were [asked]. */
 internal class SpacesRefresh(asked: List<BetaSpace>) {
     private val asked = asked.associateBy { it.id }

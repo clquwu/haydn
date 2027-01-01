@@ -164,7 +164,7 @@ test('several Spaces keep apart what belongs to them', async ({ phones: { alice,
   await send(alice, `News ${tag}`);
   await bob.screen.keyboard.hide();
   await bob.screen.getByLabel('Show channels or swipe right').tap();
-  await expect(bob.screen.getByLabel('1 unread').first()).toBeVisible({ timeout: 45_000 });
+  await expect(bob.screen.getByLabel('1 unread').first()).toBeVisible({ timeout: 90_000 });
   await go(bob, names[1]);
   await openChannel(bob, 'general');
   await expect(text(bob, `News ${tag}`)).toBeVisible();

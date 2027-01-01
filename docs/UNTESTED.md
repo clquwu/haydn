@@ -103,6 +103,7 @@ Already covered on two phones: setup, invites, text, reply, reaction, offline se
 - [x] Three members who never met: everyone can read and write
 - [x] Three members reacting and sharing files, and a member who was away while the others went on
 - [x] The owner's phone is lost: the group becomes read only, and says why
+- [ ] A locked phone in a group with one server down (U)
 
 ## App: account and safety
 - [x] Backup file: export and import with a password
@@ -179,6 +180,7 @@ Already covered on two phones: setup, invites, text, reply, reaction, offline se
 - [x] Transferring a Space while the first server is off: the old owner tells it once it is back, and the new owner brings the proof if the old one is offline
 - [x] Stage channels: moved on and off the stage by a moderator
 - [x] Unread counts
+- [ ] Unread counts of Spaces that aren't open (U)
 - [x] A private vault with three or more people (N)
 - [x] The app closed while a private vault is being made: there is one group, and the channel uses it (N)
 - [x] A voice channel that somebody joins after more than ten minutes, through the relay only (U)

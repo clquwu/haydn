@@ -112,13 +112,13 @@ internal fun SpacesScreenHost(
 
     // A search shows only what matches, so what comes meanwhile stays unread until the channel itself is on the screen again.
     val reading = visible && feed.query.isBlank()
-    // Messages in an open channel arrive live. New channels, names and unread counts are checked for, sooner while
-    // the list with them is on screen, and right away when it opens.
-    LaunchedEffect(lifecycle, controller, sid != null, visible) {
+    // Messages in an open channel arrive live. New channels, names and unread counts of this Space are checked for, sooner while
+    // the list with them is on screen, and right away when it opens. The other Spaces are asked once a minute.
+    LaunchedEffect(lifecycle, controller, sid, visible) {
         if (sid == null) return@LaunchedEffect
         lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
             while (isActive) {
-                controller.refreshSpacesAndDigests()
+                controller.refreshSpacesAndDigests(open = sid)
                 delay(if (visible) 20_000 else 5_000)
             }
         }

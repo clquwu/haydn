@@ -369,7 +369,8 @@ interface HaydnBetaController {
     suspend fun deleteSpaceChannel(spaceId: String, channelId: String): Result<SpaceManifestInfo>
     /** Searches text and author names in one channel, or in every channel the member can read when [channelId] is null. */
     suspend fun searchSpace(spaceId: String, channelId: String?, query: String): Result<SpaceSearchPage>
-    suspend fun refreshSpacesAndDigests(): Result<Unit>
+    /** Asks for news of the [open] Space, and of the others once a minute. Without one, it asks for all. */
+    suspend fun refreshSpacesAndDigests(open: String? = null): Result<Unit>
     /** A new link, and the end of all invites that would have ended by themselves. */
     suspend fun replaceSpaceInvites(spaceId: String): Result<Unit>
     suspend fun rotateSpaceInviteCode(spaceId: String): Result<SpaceManifestInfo>

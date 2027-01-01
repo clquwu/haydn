@@ -3704,9 +3704,9 @@ class AndroidHaydnBetaController(
         runCatching { searchSpaceNow(spaceId, channelId, query) }.onFailure { if (it is CancellationException) throw it }
 
     /** The user is in the Spaces, so none of them waits any more. */
-    override suspend fun refreshSpacesAndDigests(): Result<Unit> {
+    override suspend fun refreshSpacesAndDigests(open: String?): Result<Unit> {
         spaceNews.wait.open()
-        return runCatching { refreshSpacesNow() }.onFailure { if (it is CancellationException) throw it }
+        return runCatching { refreshSpacesNow(open = open) }.onFailure { if (it is CancellationException) throw it }
     }
 
     /** One hub had news while the user was elsewhere in the app. */

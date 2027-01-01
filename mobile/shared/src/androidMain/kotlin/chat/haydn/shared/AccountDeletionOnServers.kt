@@ -328,6 +328,7 @@ internal fun AndroidHaydnBetaController.eraseEverythingLocked() = erasure.run {
     holdUps.clear()
     spaceSessionTokens.clear()
     spaceNews.names.clear()
+    spaceHubUpkeep.askedAtMs.clear()
     sharedAccountRecords.clear()
     chatServerRetryAtMs.clear()
     secondServerRetryAtMs.clear()

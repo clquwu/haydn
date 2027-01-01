@@ -547,13 +547,32 @@ internal suspend fun AndroidHaydnBetaController.searchSpaceNow(
  * Asks the hubs without the transaction lock, so a slow one holds up nothing. Only taking in the answers needs it. With
  * [onlyOn] it asks this hub alone: it had news while the user was elsewhere in the app, and the others needn't hear of that.
  */
-internal suspend fun AndroidHaydnBetaController.refreshSpacesNow(onlyOn: String? = null) {
+internal suspend fun AndroidHaydnBetaController.refreshSpacesNow(onlyOn: String? = null, open: String? = null) {
     val app = serializedTx { bundle.appState }
     if (!app.isOnboarded || app.meAccountIdHex.isBlank() || app.spaces.isEmpty()) return
+    val askedAtMs = spaceHubUpkeep.askedAtMs
+    val now = SystemClock.elapsedRealtime()
+    askedAtMs.keys.retainAll(app.spaces.mapTo(HashSet()) { it.id })
+    val places = app.spaces.toAsk(open, askedAtMs, now)
+        .filter { onlyOn == null || it.alertsNow != SpaceAlerts.NONE }
+        .associateWith { it.activeHubUrl.ifBlank { app.spaceHubUrls.firstOrNull().orEmpty() } }
+        .filterValues { it.isNotBlank() && (onlyOn == null || it == onlyOn) }
+    val ids = places.keys.map { it.id }
+    // Also for a hub that doesn't answer, or it would hold up the open Space each time.
+    for (id in ids) askedAtMs[id] = now
+    var isDone = false
+    try {
+        takeNewsOf(app, places)
+        isDone = true
+    } finally {
+        // Another Space was opened meanwhile, so these answers were lost.
+        if (!isDone) ids.forEach(askedAtMs::remove)
+    }
+}
+
+private suspend fun AndroidHaydnBetaController.takeNewsOf(app: HaydnAppState, places: Map<BetaSpace, String>) {
     val refresh = SpacesRefresh(app.spaces)
     val listings = spaceListings()
-    val places = app.spaces.filter { onlyOn == null || it.alertsNow != SpaceAlerts.NONE }.associateWith { it.activeHubUrl.ifBlank { app.spaceHubUrls.firstOrNull().orEmpty() } }
-        .filterValues { it.isNotBlank() && (onlyOn == null || it == onlyOn) }
     listings.askAll(places.map { (space, hub) -> hub to space.id })
     for ((space, hub) in places) {
         val listing = listings.of(hub, space.id)

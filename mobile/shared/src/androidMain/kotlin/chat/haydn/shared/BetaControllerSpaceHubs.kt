@@ -84,6 +84,8 @@ internal class SpaceHubUpkeep {
     val chatTurn = Mutex()
     /** Spaces whose hub just left a request without an answer, while their open channel may still wait for it. */
     val unanswered = MutableSharedFlow<String>(extraBufferCapacity = 16, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+    /** When each Space was last asked for news, counted from when the phone started. */
+    val askedAtMs = ConcurrentHashMap<String, Long>()
 
     /** One change after the other in each Space. Always outside the transaction lock. */
     suspend fun <T> inTurn(spaceId: String, work: suspend () -> T): T = changing.computeIfAbsent(spaceId) { Mutex() }.withLock { work() }

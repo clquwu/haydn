@@ -28,6 +28,18 @@ class SpaceHubsTest {
     }
 
     @Test
+    fun onlyTheOpenSpaceIsAskedEachTime() {
+        val spaces = listOf("open", "other", "new").map { space.copy(manifest = space.manifest.copy(spaceId = it)) }
+        fun asked(open: String?, nowMs: Long) = spaces.toAsk(open, mapOf("open" to 100_000L, "other" to 100_000L), nowMs).map { it.id }
+        assertEquals(listOf("open", "new"), asked("open", 105_000))
+        assertEquals(listOf("open", "new"), asked("open", 159_999))
+        assertEquals(listOf("open", "other", "new"), asked("open", 160_000))
+        assertEquals(listOf("open", "other", "new"), asked("open", 99_999), "a time that is still to come")
+        assertEquals(listOf("other", "new"), asked("other", 105_000), "another one was opened")
+        assertEquals(listOf("open", "other", "new"), asked(null, 105_000), "before the account is deleted")
+    }
+
+    @Test
     fun aSpaceThatItsHubLostGoesOnWhereACopyIs() {
         val app = HaydnAppState(spaces = listOf(space))
         val refresh = SpacesRefresh(app.spaces).apply { movedTo["s"] = second }
