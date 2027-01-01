@@ -118,6 +118,8 @@ Already covered on two phones: setup, invites, text, reply, reaction, offline se
 - [x] With the app lock on, choose a file for longer than 30 seconds: it is not sent (the test can’t see the short message that says so)
 - [x] Turn the phone while “Save file” downloads and writes a large file: one whole file is saved (N)
 - [x] Get a message on a locked phone, unlock it without opening Haydn: no second alert. The next message alerts again (U)
+- [x] Glances at a locked phone don’t make it ask the server each time (`9-traffic`: 12 → 0 across 6 wake/sleep cycles)
+- [x] An open invite is asked about rarely while the app is in the background (`9-traffic`: 4 → 0 in 5 minutes after a 3-minute wait)
 - [x] Two phones on one account with a username: the first one signs it once more, then neither does again
 - [x] Unsent text stays while switching chats and channels and turning the phone, and is gone after the app lock (U)
 - [x] A restore that is cut off (app killed) while one of two servers is down (U)

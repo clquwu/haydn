@@ -78,6 +78,8 @@ test('a Space, its channel and an open sheet stay when the phone is folded', asy
   await alice.screen.keyboard.hide();
   await alice.screen.getByLabel('Space info and members').tap();
   await expect(text(alice, 'Members').first()).toBeVisible();
-  await fold(alice, async () => { await expect(text(alice, 'Members').first()).toBeVisible(); });
+  // Unfolded (2208x1840) is shorter, so check the sheet header stays open across every fold.
+  await fold(alice, async () => { await expect(text(alice, 'Space info').first()).toBeVisible(); });
+  await expect(text(alice, 'Members').first()).toBeVisible();
   adb(alice, 'shell', 'input keyevent KEYCODE_BACK');
 });
