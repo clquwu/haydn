@@ -232,6 +232,8 @@ internal class WebSocketConnection(
                 len = (len shl 8) or (ext[i].toLong() and 0xFFL)
             }
         }
+        // Larger ones aren't allowed (RFC 6455), and the answer to one couldn't be sent.
+        if (opcode >= 8 && (len > 125 || !fin)) throw IOException("A control frame can’t be this large")
         if (len < 0L || len > SpaceWsFrameCodec.MAX_RECEIVED_BYTES.toLong()) {
             throw IOException("WebSocket frame exceeds bounded limit")
         }

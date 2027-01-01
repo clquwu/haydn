@@ -4,6 +4,7 @@ import android.content.Context
 import android.util.Base64
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -196,7 +197,14 @@ class AndroidHaydnBetaController(
     @OptIn(ExperimentalCoroutinesApi::class)
     internal val singleWriter: CoroutineDispatcher = Dispatchers.IO.limitedParallelism(1)
     internal val txMutex = Mutex()
-    internal val controllerScope = CoroutineScope(SupervisorJob() + singleWriter)
+    private val uncaughtHandler = CoroutineExceptionHandler { _, error ->
+        if (error is Error) {
+            Thread.currentThread().let { thread -> thread.uncaughtExceptionHandler?.uncaughtException(thread, error) }
+        } else if (testBuild) {
+            android.util.Log.e("Haydn", "Uncaught in controllerScope: ${error.javaClass.simpleName}")
+        }
+    }
+    internal val controllerScope = CoroutineScope(SupervisorJob() + singleWriter + uncaughtHandler)
 
     /** How many are waiting for their turn. */
     internal val waitingTurns = java.util.concurrent.atomic.AtomicInteger()

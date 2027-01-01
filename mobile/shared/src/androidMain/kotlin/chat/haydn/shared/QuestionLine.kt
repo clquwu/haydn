@@ -3,6 +3,7 @@ package chat.haydn.shared
 import java.io.IOException
 import java.nio.ByteBuffer
 import java.util.concurrent.ConcurrentHashMap
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -230,6 +231,10 @@ internal class QuestionLine(
                 why = if (e.status == 404 || e.status == 405) NoLineException(forwarder) else e
             } catch (e: IOException) {
                 why = e
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                why = IOException("The connection failed", e)
             } finally {
                 synchronized(this@QuestionLine) { end(why) }
             }
@@ -241,7 +246,9 @@ internal class QuestionLine(
                 val watch = launch { delay(STUCK_MS); connection.cut() }
                 try {
                     connection.send(opcode, bytes)
-                } catch (_: IOException) {
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
                     connection.cut()
                     return@coroutineScope
                 } finally {

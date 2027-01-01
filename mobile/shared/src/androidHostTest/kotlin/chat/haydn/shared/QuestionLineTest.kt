@@ -16,6 +16,7 @@ import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -39,6 +40,7 @@ class QuestionLineTest {
         val heard = LinkedBlockingQueue<Heard>()
         val connections = AtomicInteger()
         val pings = AtomicInteger()
+        val pongs = LinkedBlockingQueue<ByteArray>()
         val ended = LinkedBlockingQueue<Unit>()
         @Volatile var socket: Socket? = null
         private val server: ServerSocket = localServer().onRequest { socket, head, _ ->
@@ -57,6 +59,7 @@ class QuestionLineTest {
                         val mask = input.readNBytes(4)
                         val bytes = input.readNBytes(length).also { for (i in it.indices) it[i] = (it[i].toInt() xor mask[i and 3].toInt()).toByte() }
                         if (opcode == 9) { pings.incrementAndGet(); if (answersPings) socket.frame(10, bytes) }
+                        if (opcode == 10) pongs += bytes
                         if (opcode != 2) continue
                         val question = ByteBuffer.wrap(bytes)
                         val (id, seconds) = question.getInt() to question.get().toInt()
@@ -332,8 +335,62 @@ class QuestionLineTest {
         assertEquals(listOf(ChangeQuestion(listOf("random"), waitSeconds = 120), ChangeQuestion(listOf("random"), "s", listOf(0), 120)), questions)
         job.cancel()
     }
+
+    @Test fun aTooLargePingOnlyEndsTheConnection() = Between().use { between ->
+        val uncaught = java.util.concurrent.ConcurrentLinkedQueue<Throwable>()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default + CoroutineExceptionHandler { _, t -> uncaught += t })
+        try {
+            runBlocking {
+                val line = QuestionLine(between.url, scope, HoldTimes(Random(1)))
+                val asked = async(Dispatchers.IO) { runCatching { line.ask("https://a.example", ByteArray(3)) } }
+                between.next()
+                between.socket!!.frame(9, ByteArray(300 * 1024))
+                assertTrue(asked.await().exceptionOrNull() is IOException)
+                assertTrue(uncaught.isEmpty(), "unexpected uncaught: $uncaught")
+                val again = async(Dispatchers.IO) { line.ask("https://a.example", ByteArray(3)) }
+                between.next().answer(200)
+                assertEquals(200, again.await().code)
+                assertEquals(2, between.connections.get())
+            }
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test fun pingLimitIs125Bytes() {
+        localServer().onRequest { socket, head, _ ->
+            val key = Regex("(?i)sec-websocket-key: (\\S+)").find(head)!!.groupValues[1]
+            val digest = java.security.MessageDigest.getInstance("SHA-1").digest((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").toByteArray())
+            socket.getOutputStream().write("HTTP/1.1 101 Switching Protocols\r\nSec-WebSocket-Accept: ${java.util.Base64.getEncoder().encodeToString(digest)}\r\n\r\n".toByteArray())
+            socket.frame(9, ByteArray(126))
+        }.use { server ->
+            val conn = WebSocketConnection()
+            try {
+                conn.connect(server.url, "/v1/forward/questions", 5_000)
+                assertFailsWith<IOException> { conn.read() }
+            } finally {
+                conn.cut()
+            }
+        }
+
+        withLine { between, line ->
+            val asked = async(Dispatchers.IO) { line.ask("https://a.example", ByteArray(3)) }
+            val q = between.next()
+            val payload = ByteArray(125) { it.toByte() }
+            between.socket!!.frame(9, payload)
+            val pong = checkNotNull(between.pongs.poll(5, TimeUnit.SECONDS)) { "125-byte ping was not answered" }
+            assertTrue(payload.contentEquals(pong))
+            q.answer(200)
+            assertEquals(200, asked.await().code)
+        }
+    }
 }
 
 private fun Socket.frame(opcode: Int, bytes: ByteArray) = synchronized(this) {
-    getOutputStream().run { write(byteArrayOf((0x80 or opcode).toByte(), bytes.size.toByte()) + bytes); flush() }
+    val head = when {
+        bytes.size < 126 -> byteArrayOf((0x80 or opcode).toByte(), bytes.size.toByte())
+        bytes.size <= 0xFFFF -> byteArrayOf((0x80 or opcode).toByte(), 126, (bytes.size ushr 8).toByte(), bytes.size.toByte())
+        else -> ByteBuffer.allocate(10).put((0x80 or opcode).toByte()).put(127).putLong(bytes.size.toLong()).array()
+    }
+    getOutputStream().run { write(head + bytes); flush() }
 }
