@@ -229,6 +229,30 @@ class TurnCheckTest {
         server.close()
         silent.close()
     }
+
+    @Test
+    fun turnCredentialsAreBoundedAndClamped() {
+        val many = (1..1000).map { "turn:t$it.example:3478?transport=udp" }
+        val checked = TurnCredentials(many, "u", "p", Long.MAX_VALUE).checked()
+        assertEquals(8, checked.urls.size)
+        assertEquals(86_400L, checked.ttlSeconds)
+        val negative = TurnCredentials(listOf("turn:a.example:3478", "stun:b.example", "turns:c.example:5349"), "u", "p", -1L).checked()
+        assertEquals(listOf("turn:a.example:3478", "turns:c.example:5349"), negative.urls)
+        assertEquals(0L, negative.ttlSeconds)
+    }
+
+    @Test
+    fun slowTurnChecksStopWithinTimeLimit() = runBlocking {
+        val urls = (1..10).map { "turn:t$it.example:3478?transport=udp" } + "turn:t1.example:3478?transport=tcp"
+        val started = System.nanoTime()
+        val result = withoutNeedlessTcp(listOf(TurnCredentials(urls, "u", "p", 600)), network = 99) {
+            Thread.sleep(400)
+            false
+        }
+        val tookMs = (System.nanoTime() - started) / 1_000_000L
+        assertEquals(urls, result.single().urls)
+        assertTrue(tookMs < 3_000L, "took ${tookMs}ms")
+    }
 }
 
 class NewAccountTest {

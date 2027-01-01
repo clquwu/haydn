@@ -53,8 +53,15 @@ private class Checked(val servers: List<TurnCredentials>, val network: Int, val 
 /** The same servers are used for many calls. Another network can block something else. */
 @Volatile private var lastChecked: Checked? = null
 
+/** Only what a call can use, and no more than any honest server names. */
+internal fun TurnCredentials.checked(): TurnCredentials = copy(
+    urls = urls.filter { turnUdpAddress(it) != null || turnTcpAddress(it) != null || it.startsWith("turns:") }.distinct().take(8),
+    ttlSeconds = ttlSeconds.coerceIn(0, 86_400),
+)
+
 internal suspend fun withoutNeedlessTcp(
     servers: List<TurnCredentials>, network: Int = NetworkWatch.returns.value,
+    answers: (Pair<String, Int>) -> Boolean = ::answersOverUdp,
 ): List<TurnCredentials> = withContext(Dispatchers.IO) {
     lastChecked?.takeIf { it.servers == servers && it.network == network }?.let { return@withContext it.result }
     coroutineScope {
@@ -62,7 +69,8 @@ internal suspend fun withoutNeedlessTcp(
             async {
                 val udp = server.urls.filter { turnUdpAddress(it) != null }
                 val started = System.nanoTime()
-                if (udp.size < server.urls.size && udp.any { answersOverUdp(turnUdpAddress(it)!!) }) server.copy(urls = udp) to System.nanoTime() - started
+                val answered = udp.any { System.nanoTime() - started < 2_000_000_000L && answers(turnUdpAddress(it)!!) }
+                if (udp.size < server.urls.size && answered) server.copy(urls = udp) to System.nanoTime() - started
                 else server to Long.MAX_VALUE
             }
         }.awaitAll()
@@ -134,7 +142,10 @@ internal suspend fun findAddressServer(
     val others = public.distinct().sortedBy { PlatformCrypto.sha256("$accountIdHex|$it".toByteArray()).toHexLower() }
         .mapNotNull { address -> turnUdpAddress("turn:$address")?.let { address to it } }
     val places = (own + others).toMap()
-    firstAnswers(own.map { it.first }, atOnce) { name -> name.takeIf { answers(places.getValue(it)) } }.firstOrNull()
+    val started = System.nanoTime()
+    firstAnswers(own.map { it.first }, atOnce) { name ->
+        if (System.nanoTime() - started >= 2_000_000_000L) null else name.takeIf { answers(places.getValue(it)) }
+    }.firstOrNull()
         ?: firstAnswers(others.map { it.first }, 1) { name -> name.takeIf { answers(places.getValue(it)) } }.firstOrNull()
 }
 

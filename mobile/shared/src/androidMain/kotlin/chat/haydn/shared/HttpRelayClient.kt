@@ -1729,7 +1729,7 @@ class HttpRelayClient(
                     val (code, body) = getRaw("$base/v1/turn/credentials", MAX_JSON_BYTES, extraHeaders = proof)
                     when (code) {
                         200 -> {
-                            val creds = json.decodeFromString<TurnCredentials>(body.toString(Charsets.UTF_8))
+                            val creds = json.decodeFromString<TurnCredentials>(body.toString(Charsets.UTF_8)).checked()
                                 .let { it.copy(goodUntilMs = sinceStart + it.ttlSeconds * 1000) }
                             if (creds.urls.isNotEmpty()) {
                                 failoverPool.recordSuccess(base, OperatorCapability.TURN)
