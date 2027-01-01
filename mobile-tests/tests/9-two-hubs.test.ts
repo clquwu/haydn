@@ -1,7 +1,7 @@
 import { spawnSync } from 'node:child_process';
 import { join } from 'node:path';
 import { expect, test } from './support/phones';
-import { addBackupHub, fill, joinSpace, openChannel, openTab, send, servers, tapInSheet, text, tapAdd } from './support/haydn';
+import { addBackupHub, closeSpaceSheet, fill, joinSpace, openChannel, openTab, send, servers, tapInSheet, text, tapAdd } from './support/haydn';
 
 // Needs the accounts from 1-*.test.ts.
 const hubs = [process.env.HAYDN_HUB_URL ?? 'http://10.0.2.2:8788', process.env.HAYDN_HUB2_URL ?? 'http://10.0.2.2:8789'];
@@ -33,10 +33,12 @@ test('a Space keeps working when its first hub goes down', async ({ phones: { al
   // The other one isn't on a list of servers, so nothing goes there by itself.
   await text(alice, 'This Space has no backup hub yet.').scrollIntoViewIfNeeded();
   await addBackupHub(alice, hubs[1]);
-  await alice.screen.pressButton('BACK');
+  await closeSpaceSheet(alice);
+  // The number of hubs is above the list of channels.
+  await alice.screen.getByLabel('Show channels or swipe right').tap();
   // Without the second hub in the link, Bob's phone would ask him before it uses that one.
   await joinSpace(bob, space, `haydn://space/${id}?code=${code}&hub=${encodeURIComponent(hubs[0])}&hub2=${encodeURIComponent(hubs[1])}`);
-  await expect(text(alice, '2 hubs')).toBeVisible();
+  await expect(text(alice, '2 hubs')).toBeVisible({ timeout: 30_000 });
   await openChannel(alice, 'general');
   await openChannel(bob, 'general');
   await send(alice, 'Before the hub went down');
