@@ -603,7 +603,7 @@ internal suspend fun AndroidHaydnBetaController.changeSpaceHubsNow(spaceId: Stri
         serializedTx {
             changeSpace(spaceId) {
                 it.copy(
-                    manifest = manifest, agreedHubs = hubs, leavingHubs = it.leavingHubs - hubs.toSet(),
+                    manifest = manifest, manifestHub = hubs.first(), agreedHubs = hubs, leavingHubs = it.leavingHubs - hubs.toSet(),
                     hubsCopiedAtMs = if (complete) it.hubsCopiedAtMs else 0L,
                 ).onHub(hubs.first())
             }

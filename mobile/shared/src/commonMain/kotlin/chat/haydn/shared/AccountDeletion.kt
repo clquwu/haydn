@@ -57,3 +57,16 @@ internal fun BetaConversation.withDeletedContact(): BetaConversation = copy(
 internal fun newerOwner(claimed: SpaceManifestInfo, others: List<SpaceManifestInfo>): String? =
     others.filter { it.spaceId == claimed.spaceId && it.manifestRevision > claimed.manifestRevision }
         .maxByOrNull { it.manifestRevision }?.founderAccountHex?.takeIf { it != claimed.founderAccountHex }
+
+/**
+ * Settings that may be given to [newerOwner]: the phone's own settings for this Space, and the answer of its main hub.
+ * A backup hub's answer is ignored, so one lying hub can't make this phone hand the Space over to a stranger.
+ */
+internal fun ownerCheckSettings(
+    claimed: SpaceManifestInfo,
+    knownSpace: BetaSpace?,
+    answersByHub: Map<String, SpaceManifestInfo>,
+): List<SpaceManifestInfo> {
+    val main = knownSpace?.hubs?.firstOrNull() ?: BetaSpace(claimed).listedHubs.firstOrNull()
+    return listOfNotNull(main?.let { answersByHub[it] }, knownSpace?.manifest)
+}

@@ -83,6 +83,14 @@ class AccountDeletionTest {
         assertNull(newerOwner(claimed, listOf(settings("bob", 3))))
         assertNull(newerOwner(claimed, listOf(settings("bob", 9, id = "other"), settings("me", 5))))
         assertNull(newerOwner(claimed, emptyList()))
+
+        val withHubs = settings("me", 4).copy(activeHubs = listOf(a, b))
+        val backupLie = settings("stranger", 99).copy(activeHubs = listOf(a, b))
+        val mainSame = settings("me", 5).copy(activeHubs = listOf(a, b))
+        assertNull(newerOwner(withHubs, ownerCheckSettings(withHubs, knownSpace = null, mapOf(b to backupLie, a to mainSame))))
+        assertNull(newerOwner(withHubs, ownerCheckSettings(withHubs, knownSpace = BetaSpace(withHubs), mapOf(b to backupLie))))
+        val mainNew = settings("bob", 6).copy(activeHubs = listOf(a, b))
+        assertEquals("bob", newerOwner(withHubs, ownerCheckSettings(withHubs, knownSpace = null, mapOf(b to backupLie, a to mainNew))))
     }
 
     @Test

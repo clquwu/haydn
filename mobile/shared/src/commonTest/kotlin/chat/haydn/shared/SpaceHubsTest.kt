@@ -268,15 +268,68 @@ class SpaceHubsTest {
         assertEquals(moved, moved.withAnswer(space, second, mine, onScreen = true))
 
         fun settings(revision: Long, name: String) = space.manifest.copy(manifestRevision = revision, name = name)
-        val renamed = space.copy(manifest = settings(3, "Renamed"))
+        val renamed = space.copy(manifest = settings(3, "Renamed"), manifestHub = first)
         assertEquals("Mine", space.withAnswer(space, first, settings(2, "Mine")).name)
         assertEquals("Renamed", renamed.withAnswer(space, first, settings(2, "Mine")).name)
         assertEquals("Mine", renamed.withAnswer(space, first, settings(4, "Mine")).name)
-        assertEquals(space.onHub(second, 0).copy(manifest = settings(2, "Mine")), space.withAnswer(space, second, settings(2, "Mine")).copy(leftMainAtMs = 0))
+        assertEquals(space.onHub(second, 0).copy(manifest = settings(2, "Mine"), manifestHub = second), space.withAnswer(space, second, settings(2, "Mine")).copy(leftMainAtMs = 0))
         assertEquals(moved, moved.withAnswer(space, second, settings(2, "Mine")))
         val behind = renamed.withAnswer(renamed, second, settings(2, "Mine"))
         assertEquals("Renamed" to second, behind.name to behind.activeHubUrl)
         assertEquals(renamed, renamed.withAnswer(renamed, first, settings(99, "Other").copy(spaceId = "b")))
+    }
+
+    @Test
+    fun aBackupHubCannotChangeOwnerAdminsOrHubList() {
+        val general = SpaceChannelInfo("general", "general", "General", kind = SpaceChannelKind.TEXT, privacyTier = SpaceChannelPrivacyTier.PUBLIC_SIGNED)
+        val news = SpaceChannelInfo("news", "news", "News", kind = SpaceChannelKind.TEXT, privacyTier = SpaceChannelPrivacyTier.PUBLIC_SIGNED)
+        val base = space.copy(manifest = space.manifest.copy(manifestRevision = 10, adminAccounts = listOf("admin"), channels = listOf(general)), manifestHub = first)
+        val lying = base.manifest.copy(
+            manifestRevision = 999_999,
+            founderAccountHex = "eve",
+            adminAccounts = listOf("eve"),
+            activeHubs = listOf(second),
+            channels = listOf(general, news),
+        )
+        val taken = base.takingSettings(second, lying, nowMs = 1_000L)
+        assertEquals(base.manifest.founderAccountHex, taken.manifest.founderAccountHex)
+        assertEquals(base.manifest.adminAccounts, taken.manifest.adminAccounts)
+        assertEquals(base.manifest.activeHubs, taken.manifest.activeHubs)
+        assertEquals(listOf(general, news), taken.manifest.channels)
+        assertEquals(second, taken.manifestHub)
+
+        // After that, the main hub answers with number 5: all of it is taken.
+        val fromMain = base.manifest.copy(manifestRevision = 5, name = "Real", channels = listOf(general))
+        val healed = taken.takingSettings(first, fromMain, nowMs = 1_000L)
+        assertEquals("Real", healed.name)
+        assertEquals(5L, healed.manifest.manifestRevision)
+        assertEquals(first, healed.manifestHub)
+
+        // A new main hub that is behind doesn't bring the old list back.
+        val moved = base.copy(manifest = base.manifest.copy(activeHubs = listOf(second), manifestRevision = 10), agreedHubs = listOf(second), manifestHub = second)
+        val oldFromNewMain = moved.manifest.copy(activeHubs = listOf(first, second), manifestRevision = 5)
+        assertEquals(listOf(second), moved.takingSettings(second, oldFromNewMain, nowMs = 1_000L).manifest.activeHubs)
+
+        // The user's own handover, answered by a backup, counts right away. The main hub with its lower number doesn't undo it.
+        val handed = base.manifest.copy(manifestRevision = 20_000, founderAccountHex = "bob")
+        val afterHandover = base.withAnswer(base, second, handed, isOwnChange = true)
+        assertEquals("bob", afterHandover.manifest.founderAccountHex)
+        assertEquals(first, afterHandover.manifestHub)
+        val staleMain = base.manifest.copy(manifestRevision = 11, founderAccountHex = "me")
+        assertEquals("bob", afterHandover.takingSettings(first, staleMain, nowMs = 1_000L).manifest.founderAccountHex)
+
+        // After 8 days without the main hub, a backup's list counts.
+        val away = base.copy(leftMainAtMs = 1_000L)
+        val afterWeek = away.takingSettings(second, lying, nowMs = 1_000L + 8 * 24 * 3_600_000L)
+        assertEquals("eve", afterWeek.manifest.founderAccountHex)
+        assertEquals(listOf(second), afterWeek.manifest.activeHubs)
+    }
+
+    @Test
+    fun interruptedChangeIgnoresUnknownHubs() {
+        val moving = saved.copy(leavingHubs = mapOf(first to 5L))
+        val rogue = moving.manifest.copy(activeHubs = listOf("https://rogue.example"), manifestRevision = moving.manifest.manifestRevision + 1)
+        assertEquals(moving, moving.afterInterruptedChange(listOf(rogue), all = false))
     }
 
     @Test

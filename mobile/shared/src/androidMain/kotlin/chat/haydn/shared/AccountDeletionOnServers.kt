@@ -199,8 +199,15 @@ private suspend fun AndroidHaydnBetaController.ownersElsewhere(): Pair<Map<Pair<
             for (hub in known) {
                 val claimed = runCatching { client.listSpaces(listOf(hub)).second }.getOrDefault(emptyList()).filter { it.founderAccountHex == client.me }
                 for (space in claimed) {
-                    val others = (known - hub).mapNotNull { manifests.getOrPut(it to space.spaceId) { runCatching { client.manifest(it, space.spaceId) } }.getOrNull() } +
-                        state.value.spaces.filter { it.id == space.spaceId }.map { it.manifest }
+                    val knownSpace = state.value.spaces.firstOrNull { it.id == space.spaceId }
+                    val mainHub = knownSpace?.hubs?.firstOrNull() ?: BetaSpace(space).listedHubs.firstOrNull()
+                    val answers = if (mainHub != null && mainHub != hub && mainHub in known) {
+                        manifests.getOrPut(mainHub to space.spaceId) { runCatching { client.manifest(mainHub, space.spaceId) } }
+                            .getOrNull()?.let { mapOf(mainHub to it) }.orEmpty()
+                    } else {
+                        emptyMap()
+                    }
+                    val others = ownerCheckSettings(space, knownSpace, answers)
                     all += space.spaceId
                     newerOwner(space, others)?.let { put(hub to space.spaceId, it) }
                 }

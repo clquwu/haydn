@@ -267,10 +267,13 @@ internal fun List<BetaSpace>.toAsk(open: String?, askedAtMs: Map<String, Long>, 
     open == null || space.id == open || asked == null || nowMs - asked !in 0 until OTHER_SPACES_MS
 }
 
+/** Seven days. Without this, members never learn of a move once the main hub is gone for good. */
+private const val MAIN_GONE_MS = 7 * 24 * 3_600_000L
+
 /** What the hubs said about the Spaces that were here when they were [asked]. */
 internal class SpacesRefresh(asked: List<BetaSpace>) {
     private val asked = asked.associateBy { it.id }
-    val newer = mutableMapOf<String, SpaceManifestInfo>()
+    val newer = mutableMapOf<String, Pair<String, SpaceManifestInfo>>()
     /** By Space, then by channel. */
     val digests = mutableMapOf<String, MutableMap<String, SpaceDigestInfo>>()
     /** This account isn't in them any more. */
@@ -295,9 +298,10 @@ internal class SpacesRefresh(asked: List<BetaSpace>) {
                 return@mapNotNull null
             }
             movedTo[sp.id]?.let { return@mapNotNull sp.onHub(it) }
-            val manifest = newer[sp.id]?.takeIf { it.isNewsFor(sp.manifest) } ?: sp.manifest
+            val next = newer[sp.id]?.takeIf { (hub, manifest) -> sp.hasNews(hub, manifest) }
+                ?.let { (hub, manifest) -> sp.takingSettings(hub, manifest) } ?: sp
             // The count of a channel that was read meanwhile is out of date.
-            sp.copy(manifest = manifest, isOverOnMain = overOnMain[sp.id] ?: sp.isOverOnMain).withDigests(digests[sp.id].orEmpty().filterKeys { sp.seenSeqByChannel[it] == before.seenSeqByChannel[it] })
+            next.copy(isOverOnMain = overOnMain[sp.id] ?: next.isOverOnMain).withDigests(digests[sp.id].orEmpty().filterKeys { sp.seenSeqByChannel[it] == before.seenSeqByChannel[it] })
         }
         val noted = gone.filter { it in deleted }.fold(now) { app, id -> app.withoutDeletedSpace(id) }
         return noted.copy(spaces = spaces).withActiveSpaceIn(spaces)
@@ -665,6 +669,8 @@ data class BetaSpace(
     val isQuietFromSetup: Boolean = false,
     /** Its servers and members see the profile picture of the user. */
     val showsMyPicture: Boolean = false,
+    /** Whose numbers [manifest] counts with. Each hub counts its own changes. */
+    val manifestHub: String = "",
     /** The user's account here, which is only for this Space. Nobody here learns the real one. */
     val me: String = "",
     /** The user's name here, as its members see it. */
@@ -782,8 +788,12 @@ data class BetaSpace(
 
     /** Goes on with an interrupted change if one of the [answers] of its hubs shows it, and forgets it if none of them [all] does. */
     internal fun afterInterruptedChange(answers: List<SpaceManifestInfo>, all: Boolean): BetaSpace {
-        val changed = answers.filter { it.manifestRevision > manifest.manifestRevision }.maxByOrNull { it.manifestRevision }
-            ?.let { copy(manifest = it) }
+        val allowedHubs = listedHubs.toSet() + leavingHubs.keys
+        val changed = answers.filter { answer ->
+            answer.spaceId == id && answer.manifestRevision > manifest.manifestRevision &&
+                BetaSpace(answer).listedHubs.all { it in allowedHubs }
+        }.maxByOrNull { it.manifestRevision }
+            ?.let { copy(manifest = it, manifestHub = "") }
             // Hubs that were being added are in the list now. They may still lack something.
             ?.let { next ->
                 val added = leavingHubs.keys.intersect((next.listedHubs - listedHubs.toSet()).toSet())
@@ -861,13 +871,37 @@ data class BetaSpace(
         return if (next.activeHubUrl == hub) next.withoutPosts(setOf(event.eventId)) else next
     }
 
+    /**
+     * With the settings that [hub] answered. The main hub is believed whatever its number is. From a backup, the owner, the
+     * admins and the list of hubs stay as they were, unless the main hub has been gone for a week.
+     */
+    internal fun takingSettings(hub: String, answer: SpaceManifestInfo, isOwnChange: Boolean = false, nowMs: Long = PlatformCrypto.nowEpochMillis()): BetaSpace {
+        if (answer.spaceId != id) return this
+        val isBehind = answer.manifestRevision < manifest.manifestRevision
+        if (isOwnChange || hub == (hubs.firstOrNull() ?: hub)) {
+            if (isBehind && (isOwnChange || manifestHub == hub)) return this
+            // A new main hub may need a moment until it has these, so it isn't believed with a lower number.
+            return copy(manifest = answer, manifestHub = BetaSpace(answer).listedHubs.firstOrNull() ?: hub)
+        }
+        if (isBehind) return this
+        val mainIsGone = leftMainAtMs > 0 && nowMs - leftMainAtMs > MAIN_GONE_MS
+        return copy(
+            manifest = if (mainIsGone) answer else answer.copy(
+                founderAccountHex = manifest.founderAccountHex, adminAccounts = manifest.adminAccounts, activeHubs = manifest.activeHubs,
+            ),
+            manifestHub = hub,
+        )
+    }
+
+    internal fun hasNews(hub: String, answer: SpaceManifestInfo): Boolean =
+        if (manifestHub == hub) answer.isNewsFor(manifest)
+        else hub == hubs.firstOrNull() || answer.manifestRevision >= manifest.manifestRevision
+
     /** With the settings that [hub] answered, unless newer ones came since this Space was [asked] about. */
-    internal fun withAnswer(asked: BetaSpace, hub: String, manifest: SpaceManifestInfo): BetaSpace {
+    internal fun withAnswer(asked: BetaSpace, hub: String, manifest: SpaceManifestInfo, isOwnChange: Boolean = false): BetaSpace {
         if (manifest.spaceId != id) return this
         if (activeHubUrl != hub && activeHubUrl != asked.activeHubUrl) return this
-        // A backup hub can be behind.
-        val newest = if (manifest.manifestRevision < this.manifest.manifestRevision) this else copy(manifest = manifest)
-        return newest.onHub(hub)
+        return takingSettings(hub, manifest, isOwnChange).onHub(hub)
     }
 
     val name: String get() = manifest.name

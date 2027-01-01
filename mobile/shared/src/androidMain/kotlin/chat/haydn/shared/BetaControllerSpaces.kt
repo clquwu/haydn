@@ -81,6 +81,7 @@ internal suspend fun AndroidHaydnBetaController.createSpaceNow(
     val defaultChannel = manifest.channels.firstOrNull { it.hostedText }?.channelId ?: "general"
     val space = BetaSpace(
         manifest = manifest,
+        manifestHub = usedHub,
         activeHubUrl = usedHub,
         activeChannelId = defaultChannel,
         membershipVerified = true,
@@ -110,6 +111,7 @@ internal class JoinedSpace(val me: String, val myName: String, val held: BetaSpa
         // The Space may be on more hubs than the invite says. The user decides about those.
         return (existing ?: BetaSpace(manifest = manifest, agreedHubs = asked)).onHub(hub).copy(
             manifest = manifest,
+            manifestHub = hub,
             activeChannelId = channelId,
             membershipVerified = true,
             isOverOnMain = false,
@@ -610,8 +612,8 @@ private suspend fun AndroidHaydnBetaController.takeNewsOf(app: HaydnAppState, pl
             }
         }
         if (listed != null && hub == space.hubs.firstOrNull()) refresh.overOnMain[space.id] = false
-        val next = listed?.takeIf { it.isNewsFor(space.manifest) }
-        if (next != null) refresh.newer[space.id] = next
+        val next = listed?.takeIf { space.hasNews(hub, it) }
+        if (next != null) refresh.newer[space.id] = hub to next
         val cursors = (next ?: space.manifest).channels.filter { it.hostedText }.map { Triple(space.id, it.channelId, space.seenSeqByChannel[it.channelId] ?: 0L) }
         for (page in cursors.chunked(200)) {
             runCatching { client.fetchDigests(hub, page) }.getOrDefault(emptyList())
@@ -1036,7 +1038,7 @@ internal suspend fun AndroidHaydnBetaController.transferSpaceOwnerNow(spaceId: S
         // Saved together with the answer, so that closing the app now doesn't leave the other hubs with the old owner.
         val waiting = asked.hubs - hub
         val handover = step?.takeIf { waiting.isNotEmpty() }?.let { SpaceHandover(newOwnerAccountHex, waiting, it) }
-        changeSpaceLocked(spaceId) { it.withAnswer(asked, hub, manifest).copy(handover = handover) }
+        changeSpaceLocked(spaceId) { it.withAnswer(asked, hub, manifest, isOwnChange = true).copy(handover = handover) }
     }.first.also { quietly { finishHandover(spaceId, spaceListings()) } }
 }
 
