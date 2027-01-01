@@ -73,7 +73,7 @@ test('somebody who is blocked asks again by username, and neither of the two see
   await bob.launchApp(APP);
   await openTab(bob, 'Chats');
   await bob.screen.getByLabel('New chat').tap();
-  await expect(text(bob, /^Requests/)).not.toBeVisible();
+  await expect(text(bob, /^Requests \(/)).toHaveCount(0);
 
   // Alice's phone says the same as with somebody who hasn't answered yet, also after a start.
   await alice.terminateApp(APP);

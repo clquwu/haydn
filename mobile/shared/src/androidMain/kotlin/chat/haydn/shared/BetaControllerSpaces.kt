@@ -112,6 +112,7 @@ internal class JoinedSpace(val me: String, val myName: String, val held: BetaSpa
             manifest = manifest,
             activeChannelId = channelId,
             membershipVerified = true,
+            isOverOnMain = false,
             me = me,
             myName = myName,
         ).let { if (page == null) it else it.withNewest(channelId, page) }
