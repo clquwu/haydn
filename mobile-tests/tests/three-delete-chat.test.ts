@@ -70,6 +70,7 @@ test('a deleted chat is gone from the phone and the search', async ({ phones: { 
   const before = deletedThere();
   await askToDelete(alice, 'Delete chat', 'Delete the chat with Bob?');
   await text(alice, 'Cancel').tap();
+  adb(alice, 'shell', 'input keyevent KEYCODE_BACK');
   await expect(text(alice, `Secret ${tag}`)).toBeVisible();
   await askToDelete(alice, 'Delete chat', 'Delete the chat with Bob?');
   await text(alice, 'Delete', { exact: true }).last().tap();
@@ -154,6 +155,13 @@ test('the two can start again', async ({ phones: { alice, bob } }) => {
 test('what was sent right before still arrives, also at a phone that was off', async ({ phones: { alice, bob } }) => {
   test.setTimeout(480_000);
   await chatAgain(alice, bob);
+  // Until the chat is set up, everything only waits on Alice's phone.
+  await send(alice, `Ready ${tag}`);
+  await expect.poll(async () => {
+    await openTab(bob, 'Chats');
+    await row(bob, 'Alice').first().tap();
+    return expect(text(bob, `Ready ${tag}`)).toBeVisible({ timeout: 8_000 }).then(() => true, () => false);
+  }, { timeout: 90_000 }).toBe(true);
   await openTab(bob, 'Chats');
   setOffline(bob, true);
   const before = deletedThere();
@@ -171,6 +179,7 @@ test('what was sent right before still arrives, also at a phone that was off', a
     await wait(120);
     // If the chat's account were gone by now, the servers would have thrown away what Bob hasn't fetched yet.
     console.log(`DELETE CHAT unread: ${before} accounts deleted before, ${deletedThere()} after`);
+    expect(deletedThere()).toEqual(before);
   } finally {
     setOffline(bob, false);
   }

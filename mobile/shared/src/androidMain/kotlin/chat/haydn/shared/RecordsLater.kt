@@ -126,11 +126,14 @@ internal fun PersistedBetaBundle.withPlannedRecords(now: Long, random: Random): 
     return if (chats == conversationMeta && next == recordOnServers) this else copy(conversationMeta = chats, recordOnServers = next)
 }
 
+internal fun AndroidHaydnBetaController.recordsSoon(): Boolean =
+    testBuild && File(appContext.filesDir, "records-soon").exists()
+
 internal fun AndroidHaydnBetaController.planRecords() {
     val now = PlatformCrypto.nowEpochMillis()
     val planned = bundle.withPlannedRecords(now, Random.Default)
     // Most tests on phones would wait for minutes. The one for this doesn't write the file.
-    val next = if (testBuild && File(appContext.filesDir, "records-soon").exists()) planned.withRecordsAt(now) else planned
+    val next = if (recordsSoon()) planned.withRecordsAt(now) else planned
     if (next != bundle) commitBundle(next)
 }
 
@@ -162,7 +165,7 @@ internal suspend fun AndroidHaydnBetaController.checkNewContacts() {
     val now = PlatformCrypto.nowEpochMillis()
     val due = bundle.conversationMeta.values.filter { it.isCheckOpen && it.mayAskAboutThem(now) && !isConversationFenced(it.groupIdHex) }
         .map { it.peerAccountIdHex }.distinct().filterNot(::isDeletedContact)
-    for (contact in due.shuffled()) if (!canWaitForList(contact)) runCatching { checkListOf(contact, quiet = true) }
+    for (contact in due.shuffled()) if (recordsSoon() || !canWaitForList(contact)) runCatching { checkListOf(contact, quiet = true) }
         .onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }
 }
 

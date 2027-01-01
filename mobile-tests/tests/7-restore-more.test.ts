@@ -5,7 +5,7 @@ import { emptyPhone, readWords, restoreFrom } from './support/restore';
 // Needs the chat from 1-chat.test.ts and the Space from 4-groups-spaces.test.ts. It replaces Bob's phone.
 test.describe.configure({ mode: 'serial' });
 test.skip(!!process.env.HAYDN_HUB_URL && !process.env.HAYDN_LOCAL_HTTPS, 'Only the local servers can be paused.');
-test.afterAll(() => servers('resume', 'space'));
+test.afterAll(() => { for (const hub of ['space', 'space2']) servers('resume', hub); });
 
 const RELAY = process.env.HAYDN_RELAY_URL ?? 'http://10.0.2.2:8787';
 const tag = Date.now().toString(36).slice(-4);
@@ -38,7 +38,8 @@ test('a restore while the Space server is off brings the Space back later, and t
   await new Promise((done) => setTimeout(done, 75_000));
 
   emptyPhone(bob);
-  servers('pause', 'space');
+  // Over https the Space is on both hubs.
+  for (const hub of ['space', 'space2']) servers('pause', hub);
   await restoreFrom(bob, 'Bob', words, RELAY);
   await openTab(bob, 'You');
   await expect(text(bob, new RegExp(`@${username}`)).first()).toBeVisible({ timeout: 60_000 });
@@ -50,7 +51,7 @@ test('a restore while the Space server is off brings the Space back later, and t
   await waiting.tap({ timeout: 60_000 });
   await text(bob, 'Try again').first().tap();
   await expect(text(bob, /Haydn tries again later\.$/).last()).toBeVisible({ timeout: 60_000 });
-  servers('resume', 'space');
+  for (const hub of ['space', 'space2']) servers('resume', hub);
   await expect.poll(async () => {
     if (await text(bob, 'Try again').first().isVisible()) await text(bob, 'Try again').first().tap().catch(() => {});
     await new Promise((done) => setTimeout(done, 3_000));

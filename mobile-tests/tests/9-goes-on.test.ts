@@ -12,7 +12,7 @@ const tag = Date.now().toString(36).slice(-4);
 
 test('a chat and the groups of both go on after a restore', async ({ phones: { alice, bob } }) => {
   test.setTimeout(20 * MINUTE);
-  startOver(alice, bob);
+  await startOver(alice, bob);
   await createAccount(alice, 'Alice');
   await createAccount(bob, 'Bob');
   await openTab(alice, 'Chats');
@@ -40,9 +40,13 @@ test('a chat and the groups of both go on after a restore', async ({ phones: { a
     await maker.screen.keyboard.hide();
     await text(maker, other).last().tap();
     await text(maker, 'Create group').last().tap();
-    await openChat(maker === alice ? bob : alice, name);
+    const guest = maker === alice ? bob : alice;
+    await openTab(guest, 'Chats');
+    // The key only goes out once the maker's phone has checked the new contact, with its next full sync.
+    await expect(text(guest, name).first()).toBeVisible({ timeout: 3 * MINUTE });
+    await openChat(guest, name);
     await send(maker, `Before in ${name}`);
-    await expect(text(maker === alice ? bob : alice, `Before in ${name}`)).toBeVisible();
+    await expect(text(guest, `Before in ${name}`)).toBeVisible();
   }
   await backUp(bob);
   const words = await readWords(bob);
