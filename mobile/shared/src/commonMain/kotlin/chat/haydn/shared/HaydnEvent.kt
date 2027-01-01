@@ -151,7 +151,10 @@ data class HaydnEvent(
                 require(kind.title.isNotBlank() && kind.title.encodeToByteArray().size <= 64)
                 require(kind.older.orEmpty().let { older -> older.size <= GroupBoxFormat.MOST_OLDER_KEYS && older.all { HEX64.matches(it.key) && it.number in 1 until kind.number } }) { "invalid older key of a group" }
             }
-            is EventKind.GroupAsk -> require(HEX64.matches(kind.groupId) && kind.has?.let(HEX64::matches) != false)
+            is EventKind.GroupAsk -> {
+                require(HEX64.matches(kind.groupId) && kind.has?.let(HEX64::matches) != false)
+                kind.list?.let { require(HEX64.matches(it.key) && it.number >= 0 && it.ownerKey.length in 1..200) }
+            }
             is EventKind.GroupRing -> require(isNonZeroHex32(kind.callIdHex))
             is EventKind.GroupJoin -> require(isNonZeroHex32(kind.callIdHex))
         }
@@ -204,7 +207,7 @@ data class HaydnEvent(
         val EVENT_PAD_BUCKETS: IntArray = intArrayOf(512, 2048, 8192, MAX_TRANSPORT_EVENT_BYTES)
 
         private val HEX64 = Regex("^[0-9a-f]{64}$")
-        private val EventJson = Json {
+        internal val EventJson = Json {
             // Newer apps may say more. Refusing that would make their messages vanish here without a trace.
             ignoreUnknownKeys = true
             encodeDefaults = true
@@ -575,6 +578,8 @@ sealed class EventKind {
         val older: List<Older>? = null,
         /** The member's phone says with [GroupAsk] that it has this slot, so that the one before can go. */
         val confirm: Boolean? = null,
+        /** The maker goes on with the group after a restore. Whoever left it before doesn't come back with this. */
+        val again: Boolean? = null,
     ) : EventKind() {
         /** [from]: everything up to this message is from before this member came. */
         @Serializable
@@ -590,7 +595,17 @@ sealed class EventKind {
      */
     @Serializable
     @SerialName("group_ask")
-    data class GroupAsk(@SerialName("group_id") val groupId: String, val has: String? = null) : EventKind()
+    data class GroupAsk(
+        @SerialName("group_id") val groupId: String,
+        val has: String? = null,
+        /** This phone isn't in the group any more. */
+        val left: Boolean? = null,
+        /** For the maker after a restore: the newest list of members from their phone before. */
+        val list: OldList? = null,
+    ) : EventKind() {
+        @Serializable
+        data class OldList(val message: String, val key: String, val number: Long, val ownerKey: String, val statement: String, val proof: String)
+    }
 
     /**
      * A call in a group begins. Nobody knows yet who will come, so there is nothing to connect to in it:

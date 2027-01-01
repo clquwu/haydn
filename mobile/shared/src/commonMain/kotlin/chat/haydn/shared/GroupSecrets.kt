@@ -173,6 +173,13 @@ data class GroupSecrets(
     val serversSaidAtMs: Long = 0,
     val nodesSaidAtMs: Long = 0,
     val onNodesAtMs: Long = 0,
+    /** On the maker's phone after a restore: members who are only here because the saved contact list named them. */
+    val again: Set<String> = emptySet(),
+    /** The number of the list of members that this rests on. 0 if nobody knows it. */
+    val savedListNumber: Long = 0,
+    /** On a member's phone: the owner's newest list as it came, and how the owner's phone proved its key. */
+    val listLetter: String = "",
+    val ownerIntro: GroupIntro? = null,
 ) {
     val key: GroupKey get() = keys.first()
     val current: List<KnownBox> get() = boxes.filter { it.replacedAtMs == 0L }
@@ -294,7 +301,8 @@ data class GroupSecrets(
      */
     fun withKeysOnlyOf(accounts: Set<String>, nowMs: Long): GroupSecrets =
         copy(memberKeys = memberKeys.filterKeys { it in accounts }, keysUntil = keysUntil.filter { (account, until) -> account in accounts || until * 1000 > nowMs },
-            keyPhones = keyPhones.filterKeys { it in accounts || (keysUntil[it] ?: 0) * 1000 > nowMs }, counts = counts.filterKeys { it in accounts }, letIn = letIn.filterKeys { it in accounts })
+            keyPhones = keyPhones.filterKeys { it in accounts || (keysUntil[it] ?: 0) * 1000 > nowMs }, counts = counts.filterKeys { it in accounts }, letIn = letIn.filterKeys { it in accounts },
+            again = again.intersect(accounts))
 
     // --- What got lost ---
 
@@ -451,7 +459,7 @@ data class GroupSecrets(
     fun withSlotThere(account: String, name: String): GroupSecrets? =
         takeIf { slots[account]?.let { GroupBoxFormat.slotName(it.hexToBytes()) } == name }?.copy(oldSlots = oldSlots - account)
 
-    fun withoutSlot(account: String): GroupSecrets = copy(slots = slots - account, oldSlots = oldSlots - account, since = since - account, toInvite = toInvite - account, slotsDueMs = slotsDueMs - account)
+    fun withoutSlot(account: String): GroupSecrets = copy(slots = slots - account, oldSlots = oldSlots - account, since = since - account, toInvite = toInvite - account, slotsDueMs = slotsDueMs - account, again = again - account)
 
     /** The keys before the current one that [account] was there for, and that somebody may still have used. */
     fun olderKeysFor(account: String): List<GroupKey> {

@@ -82,6 +82,7 @@ internal class ByteWriter {
 
 /** Fails when there is less than it says. */
 internal class ByteReader(private val bytes: ByteArray, private var at: Int = 0, private val end: Int = bytes.size) {
+    fun isAtEnd(): Boolean = at == end
     private fun next(count: Int): Int {
         require(count >= 0 && count <= end - at) { "The page ends too early" }
         return at.also { at += count }
@@ -149,6 +150,7 @@ private fun RecoveryContactEntry.toBytes(indexOf: (String) -> Int): ByteArray = 
         if (isGroup) {
             number(on.members.size)
             for (member in on.members) raw(member.hexToBytes())
+            number(on.rosterNumber.coerceIn(0, (1L shl 28) - 1).toInt())
         } else {
             text(on.account)
             text(on.locked)
@@ -160,7 +162,10 @@ private fun RecoveryContactEntry.toBytes(indexOf: (String) -> Int): ByteArray = 
 }
 
 private fun ByteReader.goesOn(isGroup: Boolean, addresses: List<String>): GoesOn =
-    if (isGroup) GoesOn(members = List(count()) { hex(GoesOn.MARK_CHARS / 2) })
+    if (isGroup) GoesOn(
+        members = List(count()) { hex(GoesOn.MARK_CHARS / 2) },
+        rosterNumber = if (isAtEnd()) 0L else number().toLong(),
+    )
     else GoesOn(text(), text(), List(count()) { addresses[number()] }, text())
 
 private fun ByteReader.contact(addresses: List<String>): RecoveryContactEntry {

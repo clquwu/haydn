@@ -1156,7 +1156,11 @@ internal suspend fun AndroidHaydnBetaController.pollConversationMessages(meta: C
                     addNotice(heldGroupNotice(decoded.eventIdHex, peerName, it, safeTs, formatTime(safeTs)))
                 }
             }
-            is EventKind.GroupAsk -> receiveGroupAsk(meta.peerAccountIdHex, k)
+            is EventKind.GroupAsk -> try {
+                skipUnlessUnsaved { receiveGroupAsk(meta.peerAccountIdHex, k) }
+            } catch (e: Throwable) {
+                stoppedBy = e
+            }
             else -> Unit
         }
         if (stoppedBy != null) break

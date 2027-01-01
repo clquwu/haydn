@@ -53,7 +53,7 @@ private suspend fun AndroidHaydnBetaController.sendNextWaitingEvent(account: Str
     // A key only goes to the phone that the user let in. If that one is gone, their record will say so soon.
     val phone = if (event.action == GROUP_KEYS) bundle.smallGroups[event.groupIdHex]?.shared?.letIn?.get(account)?.device else null
     val chat = findActiveDmMetaForAccount(account, phone)?.takeIf { !it.isCheckOpen } ?: return false
-    val wrapped = event.takeIf { it.groupIdHex !in bundle.archivedGroups() }?.wrapped(bundle.smallGroups[event.groupIdHex], account, ::vaultAdminProof)
+    val wrapped = event.takeIf { it.groupIdHex !in bundle.archivedGroups() || it.action == GROUP_LEFT }?.wrapped(bundle.smallGroups[event.groupIdHex], account, ::vaultAdminProof)
     // One that can't be sent at all must not hold up the ones behind it.
     if (wrapped == null) {
         commitBundle(bundle.withoutWaiting(account, event))
@@ -70,6 +70,8 @@ private suspend fun AndroidHaydnBetaController.sendNextWaitingEvent(account: Str
 internal fun WaitingGroupEvent.wrapped(group: SmallGroupMeta?, to: String, proof: (SmallGroupMeta) -> String? = { null }): HaydnEvent? = when (action) {
     GROUP_KEYS -> group?.keysFor(to)?.copy(vaultAdmin = proof(group))
     GROUP_ASK -> EventKind.GroupAsk(groupIdHex, has = payloadHex.ifEmpty { null })
+    GROUP_LEFT -> EventKind.GroupAsk(groupIdHex, left = true)
+    GROUP_LIST -> runCatching { HaydnEvent.EventJson.decodeFromString(EventKind.GroupAsk.OldList.serializer(), payloadHex.hexToBytes().decodeToString()) }.getOrNull()?.let { EventKind.GroupAsk(groupIdHex, list = it) }
     else -> null
 }?.let { kind ->
     HaydnEvent(eventIdHex = PlatformCrypto.randomBytes(16).toHexLower(), createdAtMs = PlatformCrypto.nowEpochMillis(), kind = kind)

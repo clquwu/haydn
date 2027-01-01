@@ -521,4 +521,45 @@ class GroupBoxesTest {
         assertFalse(mayProve(1, "phone", given, known = null))
         assertFalse(mayProve(2, "phone", given, statement(3, "other")), "that phone was removed since")
     }
+
+    @Test
+    fun an_old_list_only_takes_out_who_is_missing_and_never_adds_anybody() {
+        val stranger = "04".repeat(32)
+        val restored = bundle(started().copy(again = setOf(bob, carol), savedListNumber = 10L))
+        // Same or lower number changes nothing.
+        assertEquals(restored, restored.withOldList(group, GroupRoster("Trip", listOf(GroupRoster.Member(me, "Me")), number = 10L), now))
+        assertEquals(restored, restored.withOldList(group, GroupRoster("Trip", listOf(GroupRoster.Member(me, "Me")), number = 9L), now))
+        // Saved number 0 changes nothing.
+        val unknown = bundle(started().copy(again = setOf(bob, carol), savedListNumber = 0L))
+        assertEquals(unknown, unknown.withOldList(group, GroupRoster("Trip", listOf(GroupRoster.Member(me, "Me")), number = 20L), now))
+
+        // Higher number removes Carol (missing), keeps Bob, never adds stranger.
+        val after = restored.withOldList(
+            group,
+            GroupRoster("Trip", listOf(GroupRoster.Member(me, "Me"), GroupRoster.Member(bob, "Bob"), GroupRoster.Member(stranger, "Stranger")), number = 15L),
+            now,
+        )
+        assertEquals(listOf(me, bob), after.meta().memberAccountIds)
+        assertFalse(stranger in after.meta().memberAccountIds)
+        assertEquals(15L, after.meta().shared.savedListNumber)
+        assertEquals(GroupPlans(roster = true, newKey = true, newBoxes = true), after.meta().shared.plans)
+        assertTrue(after.notices().any { "Carol is no longer in this group." == it })
+    }
+
+    @Test
+    fun group_left_is_wrapped_for_an_archived_group_and_group_list_round_trips() {
+        val left = WaitingGroupEvent(group, "a".repeat(32), payloadHex = "", action = GROUP_LEFT)
+        val wrappedLeft = assertNotNull(left.wrapped(null, bob))
+        assertEquals(EventKind.GroupAsk(group, left = true), wrappedLeft.kind)
+
+        val old = EventKind.GroupAsk.OldList("msg", "ab".repeat(32), 7L, "ownerKey", "{}", "{}")
+        val listEvent = WaitingGroupEvent(
+            group,
+            "b".repeat(32),
+            payloadHex = HaydnEvent.EventJson.encodeToString(EventKind.GroupAsk.OldList.serializer(), old).encodeToByteArray().toHexLower(),
+            action = GROUP_LIST,
+        )
+        val wrappedList = assertNotNull(listEvent.wrapped(null, bob))
+        assertEquals(EventKind.GroupAsk(group, list = old), wrappedList.kind)
+    }
 }

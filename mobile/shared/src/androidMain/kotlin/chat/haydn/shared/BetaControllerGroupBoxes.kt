@@ -22,6 +22,8 @@ import org.json.JSONObject
 /** Actions of a [WaitingGroupEvent]: the group's key for one member, and the question for it. */
 internal const val GROUP_KEYS = "keys"
 internal const val GROUP_ASK = "ask"
+internal const val GROUP_LEFT = "left"
+internal const val GROUP_LIST = "list"
 
 /** A proof has to be good for as long as servers keep the message with it. */
 private const val PROOF_SECS = 20L * 86_400
@@ -320,6 +322,7 @@ internal fun SmallGroupMeta.keysFor(account: String): EventKind.GroupKeys? {
         vault = vault.ifEmpty { null },
         older = secrets.olderKeysFor(account).map { EventKind.GroupKeys.Older(it.number, it.keyHex) }.ifEmpty { null },
         confirm = if (account in secrets.oldSlots) true else null,
+        again = if (account in secrets.again) true else null,
     )
 }
 
@@ -632,6 +635,7 @@ internal suspend fun AndroidHaydnBetaController.receiveFromBox(group: String, me
     noteCount(group, sender, letter, atMs, now, fromNodes)
     if (sender in bundle.blockedAccounts && letter.letter.isHiddenIfBlocked()) return
     val isOwner = sender == meta.ownerAccountIdHex
+    if (isOwner && shown != null && letter.intro != null && shown.contentEquals(theirs) && secrets.ownerIntro != letter.intro) keep { it.copy(ownerIntro = letter.intro) }
     when (val what = letter.letter) {
         is GroupLetter.Event -> receiveInGroup(group, sender, what.bytes)
         is GroupLetter.Private -> if (what.to == me) {
@@ -640,7 +644,8 @@ internal suspend fun AndroidHaydnBetaController.receiveFromBox(group: String, me
         }
         is GroupLetter.NewKey -> if (isOwner) receiveNewKey(group, what)
         is GroupLetter.Roster -> if (isOwner) {
-            commitBundle(bundle.withRoster(group, what.roster, atMs))
+            val listed = bundle.withRoster(group, what.roster, atMs)
+            commitBundle(if (listed === bundle) listed else listed.withSecrets(group) { it.copy(listLetter = Base64.encode(message)) })
             val new = bundle.smallGroups[group]?.memberAccountIds.orEmpty() - meta.memberAccountIds.toSet()
             settleCallIn(group)
             lookAtHeld(group) { it.needsKeyOf in new }
@@ -799,6 +804,12 @@ internal suspend fun AndroidHaydnBetaController.receiveGroupKeys(sender: String,
     val now = PlatformCrypto.nowEpochMillis()
     val boxes = keys.boxes.map { GroupBox(it.server, it.id, it.token) }
     val from = keys.boxes.associate { it.id to it.from }
+    // Whatever its number is: only being added again brings a group back.
+    if (keys.again == true && (bundle.isDeleted(id) || id in bundle.archivedGroups() && known?.ownerAccountIdHex == sender)) {
+        val left = WaitingGroupEvent(id, PlatformCrypto.randomBytes(16).toHexLower(), payloadHex = "", action = GROUP_LEFT)
+        commitBundle(bundle.withWaiting(listOf(sender), left))
+        return deliverInBackground(listOf(sender))
+    }
     if (known == null && (bundle.staysDeleted(id, keys.number) || !bundle.takesNewGroupFrom(sender, id, phone, devices))) return
     val before = known?.shared
     // An older one that arrives late.
@@ -812,6 +823,16 @@ internal suspend fun AndroidHaydnBetaController.receiveGroupKeys(sender: String,
     }
     val secrets = if (before == null || isOver) fresh else before.withKeysAgain(fresh, now)
     val vaultAdmin = vaultAdminOf(keys, sender)
+    val sendsOldList = keys.again == true && isNewPhone && !isOver
+    val listEvent = if (sendsOldList) before?.oldList(id, sender)?.let {
+        WaitingGroupEvent(
+            id,
+            PlatformCrypto.randomBytes(16).toHexLower(),
+            payloadHex = HaydnEvent.EventJson.encodeToString(EventKind.GroupAsk.OldList.serializer(), it).encodeToByteArray().toHexLower(),
+            action = GROUP_LIST,
+        )
+    } else null
+    val nextSecrets = if (sendsOldList) secrets.copy(listLetter = "", ownerIntro = null) else secrets
     if (known == null) {
         val me = bundle.appState.meAccountIdHex
         val names = listOf(sender, me).associateWith { bundle.nameOfMember(it, "") }
@@ -820,14 +841,14 @@ internal suspend fun AndroidHaydnBetaController.receiveGroupKeys(sender: String,
                 SmallGroupMeta(
                     groupIdHex = id, title = DisplayNamePolicy.clean(keys.title) ?: return, ownerAccountIdHex = sender, memberAccountIds = names.keys.toList(),
                     memberDisplayNames = names, createdAtMs = atMs, vault = keys.vault?.takeIf { it.length <= 129 }.orEmpty(),
-                    vaultAdmin = vaultAdmin, shared = secrets,
+                    vaultAdmin = vaultAdmin, shared = nextSecrets,
                 ),
                 devices,
             ),
         )
     } else commitBundle(
         // Also one that this phone wasn't in for a while.
-        bundle.copy(smallGroups = bundle.smallGroups + (id to known.copy(shared = secrets, vaultAdmin = vaultAdmin.ifEmpty { known.vaultAdmin }, ownerLostReadOnly = false)))
+        bundle.copy(smallGroups = bundle.smallGroups + (id to known.copy(shared = nextSecrets, vaultAdmin = vaultAdmin.ifEmpty { known.vaultAdmin }, ownerLostReadOnly = false)))
             .withChat(id) {
                 val line = if (isNewPhone) "${known.memberDisplayNames[sender] ?: "Somebody"} set up Haydn on a new phone. This group goes on there." else null
                 it.copy(
@@ -836,14 +857,23 @@ internal suspend fun AndroidHaydnBetaController.receiveGroupKeys(sender: String,
                 )
             }
             .let {
+                val withList = if (listEvent != null) it.withWaiting(listOf(sender), listEvent) else it
                 // Then the owner's phone forgets the slot from before.
                 val there = WaitingGroupEvent(id, PlatformCrypto.randomBytes(16).toHexLower(), payloadHex = GroupBoxFormat.slotName(keys.slot.hexToBytes()), action = GROUP_ASK)
-                if (keys.confirm == true) it.withWaiting(listOf(sender), there) else it
+                if (keys.confirm == true) withList.withWaiting(listOf(sender), there) else withList
             },
     )
     if (before != null) lookAtHeld(id) { it.needsKeyOf.isEmpty() }
-    if (known != null && keys.confirm == true) deliverInBackground(listOf(sender))
+    if (known != null && (keys.confirm == true || listEvent != null)) deliverInBackground(listOf(sender))
     controllerScope.launch { runCatching { readGroups(null) } }
+}
+
+/** What the maker's phone before said last about who is in the group. Null if this phone can't prove it. */
+@OptIn(ExperimentalEncodingApi::class)
+private fun GroupSecrets.oldList(group: String, owner: String): EventKind.GroupAsk.OldList? {
+    val intro = ownerIntro ?: return null
+    val (key, _) = listLetter.takeIf { it.isNotEmpty() }?.let { open(group, Base64.decode(it)) } ?: return null
+    return EventKind.GroupAsk.OldList(listLetter, key.keyHex, key.number, memberKeys[owner] ?: return null, intro.statement, intro.proof)
 }
 
 /** A group that this phone isn't in yet. Only from somebody it has a chat with, and never in place of something else. */
@@ -912,16 +942,70 @@ internal fun GroupSecrets.withKeysAgain(new: GroupSecrets, nowMs: Long): GroupSe
 @OptIn(ExperimentalEncodingApi::class)
 private fun HeldPost.tag(): String = GroupBoxFormat.tagOf(Base64.decode(message))?.toHexLower().orEmpty()
 
-/** A member misses the group's key, or says that they have it. */
-internal fun AndroidHaydnBetaController.receiveGroupAsk(sender: String, ask: EventKind.GroupAsk) {
+/** A member misses the group's key, says that they have it, left, or shares the maker's previous list. */
+internal suspend fun AndroidHaydnBetaController.receiveGroupAsk(sender: String, ask: EventKind.GroupAsk) {
     val group = ask.groupId
     val meta = bundle.openGroups().firstOrNull { it.groupIdHex == group } ?: return
-    if (meta.ownerAccountIdHex != bundle.appState.meAccountIdHex || meta.keysFor(sender) == null) return
+    val me = bundle.appState.meAccountIdHex
+    if (meta.ownerAccountIdHex != me || sender !in meta.memberAccountIds) return
+    if (ask.left == true) {
+        commitBundle(bundle.withMemberLeft(group, sender, PlatformCrypto.nowEpochMillis()).withoutWaitingKeys(group, sender))
+        settleCallIn(group)
+        return postInBackground(group)
+    }
+    ask.list?.let { return takeOldList(meta, it) }
+    if (meta.keysFor(sender) == null) return
     val there = ask.has?.let { meta.shared.withSlotThere(sender, it) }
     if (there != null) return commitBundle(bundle.withSecrets(group) { there })
     commitBundle(bundle.withKeysFor(group, listOf(sender)))
     deliverInBackground(listOf(sender))
 }
+
+private fun AndroidHaydnBetaController.takeOldList(meta: SmallGroupMeta, old: EventKind.GroupAsk.OldList) {
+    val group = meta.groupIdHex
+    val roster = rosterFrom(group, old) ?: return
+    val next = bundle.withOldList(group, roster, PlatformCrypto.nowEpochMillis())
+    if (next === bundle) return
+    commitBundle(next)
+    if (next.smallGroups[group]?.shared?.plans?.isEmpty == false) {
+        settleCallIn(group)
+        postInBackground(group)
+    }
+}
+
+/**
+ * Only ever takes out people who are here because the saved contact list named them, and never adds anybody.
+ */
+internal fun PersistedBetaBundle.withOldList(group: String, roster: GroupRoster, nowMs: Long): PersistedBetaBundle {
+    val meta = smallGroups[group] ?: return this
+    val shared = meta.shared
+    if (shared.savedListNumber == 0L || roster.number <= shared.savedListNumber) return this
+    val onList = roster.members.mapTo(HashSet()) { it.account }
+    val out = (shared.again - onList).intersect(meta.memberAccountIds.toSet())
+    if (out.isEmpty()) return withSecrets(group) { it.copy(savedListNumber = roster.number) }
+    val names = meta.memberDisplayNames.filterKeys { it in meta.memberAccountIds && it !in out }
+    val notices = out.map { "${meta.memberDisplayNames[it] ?: "Somebody"} is no longer in this group." }
+    return out.fold(withMembers(group, meta.title, names, notices, nowMs)) { next, account ->
+        next.withoutWaitingKeys(group, account)
+    }.withSecrets(group) {
+        it.copy(savedListNumber = roster.number, plans = GroupPlans(roster = true, newKey = true, newBoxes = true))
+    }
+}
+
+/** It only ever takes people out. Whoever has the old phone could sign one too, and must not bring anybody in. */
+@OptIn(ExperimentalEncodingApi::class)
+private fun AndroidHaydnBetaController.rosterFrom(group: String, old: EventKind.GroupAsk.OldList): GroupRoster? = runCatching {
+    val me = bundle.appState.meAccountIdHex
+    val ownerKey = Base64.decode(old.ownerKey)
+    val letter = requireNotNull(GroupBoxFormat.open(group, old.key.hexToBytes(), old.number, Base64.decode(old.message)))
+    require(letter.sender == me && letter.isSignedWith(ownerKey))
+    val proof = JSONObject(requireShallowJson(old.proof))
+    val list = verifyStatementJsonAndMeta(me, old.statement, previousJson = null)
+    require(proof.getLong("statement_revision") == list.revision && proof.getString("device").lowercase() in list.deviceIds)
+    // Not whether it has ended: the phone that signed it is gone.
+    requireDeviceSignature(me, old.statement, proof, group, GroupBoxFormat.INTRO_SCOPE, GroupBoxFormat.introTranscript(group, me, ownerKey))
+    (letter.letter as GroupLetter.Roster).roster
+}.getOrNull()
 
 // --- What the user changes ---
 
@@ -948,7 +1032,13 @@ internal suspend fun AndroidHaydnBetaController.addToGroupInternal(group: String
     val accounts = meta.memberAccountIds + people.map { it.peerAccountIdHex }
     val names = accounts.zip(DisplayNamePolicy.distinct(meta.memberAccountIds.map { meta.memberDisplayNames[it] ?: "Member" } + people.map { it.title })).toMap()
     bundle.withMembers(group, meta.title, names, people.map { "You added ${names[it.peerAccountIdHex]}." }, PlatformCrypto.nowEpochMillis())
-        .withSecrets(group) { it.copy(plans = it.plans.copy(roster = true, newKey = true), letIn = it.letIn + people.associate { chat -> chat.peerAccountIdHex to phoneIn(bundle.conversationMeta.getValue(chat.id)) }) }
+        .withSecrets(group) {
+            it.copy(
+                again = it.again - people.map { chat -> chat.peerAccountIdHex }.toSet(),
+                plans = it.plans.copy(roster = true, newKey = true),
+                letIn = it.letIn + people.associate { chat -> chat.peerAccountIdHex to phoneIn(bundle.conversationMeta.getValue(chat.id)) },
+            )
+        }
 }
 
 internal suspend fun AndroidHaydnBetaController.removeFromGroupInternal(group: String, account: String): Result<Unit> = changeGroup(group) { meta ->

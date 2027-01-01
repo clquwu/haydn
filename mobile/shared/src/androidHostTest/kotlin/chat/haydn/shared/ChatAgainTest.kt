@@ -159,4 +159,36 @@ class ChatAgainTest {
         val full = fit(5_000).flatMap { it.contacts }
         assertTrue(full.size == 5_000 && full.all { it.title.isNotEmpty() } && full.any { it.goesOn != null }, "names come before that")
     }
+
+    @Test
+    fun rosterNumberSurvivesContactListAndDefaultsToZero() {
+        val withNumber = RecoveryContactEntry(group, "", "Trip", isGroup = true, maker = me, goesOn = GoesOn(members = listOf(GoesOn.memberMark(ada)), rosterNumber = 42L))
+        val back = DirectoryPage.read(DirectoryPage.write(ByteArray(0), emptyList(), listOf(withNumber))).third.single()
+        assertEquals(42L, back.goesOn?.rosterNumber)
+
+        val withoutNumber = RecoveryContactEntry(group, "", "Trip", isGroup = true, maker = me, goesOn = GoesOn(members = listOf(GoesOn.memberMark(ada))))
+        val raw = DirectoryPage.write(ByteArray(0), emptyList(), listOf(withoutNumber))
+        // Strip the trailing 0-byte rosterNumber varint from the contact blob (and decrement blob length & update nothing else).
+        val stripped = raw.copyOf(raw.size - 1)
+        // Layout: [format=1][head len=0][hubs=0][spaces=0][contacts=1][contact blob len][contact...]
+        stripped[5] = (stripped[5].toInt() - 1).toByte()
+        assertEquals(0L, DirectoryPage.read(stripped).third.single().goesOn?.rosterNumber)
+    }
+
+    @Test
+    fun ownGroupMarksRestoredMembersAsAgain() {
+        val entry = RecoveryContactEntry(group, "", "Trip", isGroup = true, memberNames = listOf("Me", "Ada"), maker = me, goesOn = GoesOn(members = listOf(GoesOn.memberMark(ada)), rosterNumber = 7L))
+        val payload = RecoveryDirectoryPayload(revision = 1, updatedAtMs = 5, contacts = listOf(entry, RecoveryContactEntry(old, ada, "Ada")), writer = "")
+        val restored = PersistedBetaBundle(appState = HaydnAppState(isOnboarded = true, meAccountIdHex = me, meName = "Me")).withDirectory(payload, late = false, nowMs = now)
+        val next = restored.withOwnGroupAgain(group, now)
+        val meta = next.smallGroups.getValue(group)
+        assertEquals(setOf(ada), meta.shared.again)
+        assertEquals(7L, meta.shared.savedListNumber)
+        val withSlot = meta.copy(shared = meta.shared.copy(slots = mapOf(ada to "aa".repeat(32)), boxes = listOf(KnownBox(GroupBox("https://a.example", "bb".repeat(32), "cc".repeat(32))))))
+        assertEquals(true, withSlot.keysFor(ada)?.again)
+        val addedAnew = withSlot.copy(shared = withSlot.shared.copy(again = withSlot.shared.again - ada))
+        assertNull(addedAnew.keysFor(ada)?.again)
+        assertFalse(ada in withSlot.shared.withoutSlot(ada).again)
+        assertFalse(ada in withSlot.shared.withKeysOnlyOf(emptySet(), now).again)
+    }
 }

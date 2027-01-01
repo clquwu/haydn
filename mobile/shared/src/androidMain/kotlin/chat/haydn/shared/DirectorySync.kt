@@ -109,7 +109,7 @@ internal fun PersistedBetaBundle.goesOn(chat: BetaConversation): GoesOn? {
     val group = smallGroups[chat.id]
     // The channel of a vault only goes on with its Space, which has no way for that yet.
     if (group != null) return if (group.ownerAccountIdHex != appState.meAccountIdHex || group.vault.isNotEmpty()) null
-    else GoesOn(members = group.memberAccountIds.filter { it != group.ownerAccountIdHex }.map(GoesOn::memberMark).sorted())
+    else GoesOn(members = group.memberAccountIds.filter { it != group.ownerAccountIdHex }.map(GoesOn::memberMark).sorted(), rosterNumber = group.shared.rosterNumber)
     val meta = conversationMeta[chat.id]?.takeIf { it.me.locked.isNotEmpty() && it.enrollmentComplete } ?: return null
     return GoesOn(meta.me.accountIdHex, meta.me.locked, listOf(meta.originOperatorUrl, meta.secondOperatorUrl).map { it.trim().trimEnd('/') }.filter { it.isNotEmpty() }.distinct(), meta.peerSide)
 }

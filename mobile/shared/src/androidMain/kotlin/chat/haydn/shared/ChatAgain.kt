@@ -220,7 +220,14 @@ internal fun PersistedBetaBundle.withOwnGroupAgain(group: String, nowMs: Long): 
     val names = DisplayNamePolicy.distinct(listOf(appState.meName.ifBlank { "Me" }) + people.map { it.title.ifBlank { "Member" } })
     // Nobody knows the last numbers any more. These are higher, also after another restore.
     val number = nowMs / MINUTE_MS
-    val secrets = GroupSecrets.new(nowMs).let { new -> new.copy(keys = new.keys.map { it.copy(number = number) }, rosterNumber = number) }
+    val secrets = GroupSecrets.new(nowMs).let { new ->
+        new.copy(
+            keys = new.keys.map { it.copy(number = number) },
+            rosterNumber = number,
+            again = people.map { it.peerAccountIdHex }.toSet(),
+            savedListNumber = restoredChats[group]?.goesOn?.rosterNumber ?: 0,
+        )
+    }
     val others = names.drop(1).joinToString()
     val line = "You set up Haydn on a new phone. " +
         if (people.isEmpty()) "Nobody else is in this group now." else "In this group, once your chats with them are set up again: $others."

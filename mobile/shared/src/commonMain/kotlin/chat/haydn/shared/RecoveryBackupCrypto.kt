@@ -562,6 +562,8 @@ data class GoesOn(
     @EncodeDefault(EncodeDefault.Mode.NEVER) val side: String = "",
     /** Only for a group: the others in it, see [memberMark]. */
     @EncodeDefault(EncodeDefault.Mode.NEVER) val members: List<String> = emptyList(),
+    /** Only for a group: the number of its list of members. */
+    @EncodeDefault(EncodeDefault.Mode.NEVER) val rosterNumber: Long = 0,
 ) {
     companion object {
         /** Enough to find somebody among the user's own chats. */
