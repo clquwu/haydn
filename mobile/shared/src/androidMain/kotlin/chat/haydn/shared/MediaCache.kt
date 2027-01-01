@@ -1,6 +1,7 @@
 package chat.haydn.shared
 
 import java.io.File
+import javax.crypto.AEADBadTagException
 
 /**
  * Pictures, GIFs and voice notes that were already downloaded, so that they aren't downloaded again.
@@ -23,7 +24,13 @@ class MediaCache(private val folder: File, private val maxBytes: Long = MAX_BYTE
     @Synchronized
     fun get(id: String): ByteArray? = quietly { secret ->
         val file = file(id, secret).takeIf { it.isFile } ?: return@quietly null
-        val content = runCatching { PlatformCrypto.aes256GcmDecrypt(secret, file.readBytes(), id.encodeToByteArray()) }.getOrNull()
+        // If this fails, quietly() answers null and the file stays: a full memory or a busy disk says nothing about it.
+        val sealed = file.readBytes()
+        val content = if (sealed.size < 28) null else try {
+            PlatformCrypto.aes256GcmDecrypt(secret, sealed, id.encodeToByteArray())
+        } catch (_: AEADBadTagException) {
+            null
+        }
         // Damaged, or cut off when the phone ran out of battery.
         if (content == null) remove(file) else file.setLastModified(System.currentTimeMillis())
         content
