@@ -174,6 +174,7 @@ Already covered on two phones: setup, invites, text, reply, reaction, offline se
 - [x] Changing and deleting a role, a channel's topic above its posts, and who may post in a channel
 - [x] Older posts, and transferring a Space to another owner
 - [x] Transferring a Space with two hubs (S)
+- [x] Transferring a Space while the first server is off: the old owner tells it once it is back, and the new owner brings the proof if the old one is offline
 - [x] Stage channels: moved on and off the stage by a moderator
 - [x] Unread counts
 - [x] A private vault with three or more people (N)
