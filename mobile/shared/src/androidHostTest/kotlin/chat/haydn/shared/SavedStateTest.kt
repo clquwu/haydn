@@ -31,6 +31,15 @@ class SavedStateTest {
         val lost = mutableListOf<String>()
         compare(before, savedStateJson.encodeToJsonElement(PersistedBetaBundle.serializer(), bundle), "", lost)
         assertEquals(emptyList(), lost)
+        assertEquals(emptyList<RestoredToDelete>(), bundle.restoredToDelete)
+        assertEquals(emptySet<String>(), bundle.unblockedHere)
+        bundle.smallGroups.values.forEach { group ->
+            assertEquals(emptySet<String>(), group.shared.again)
+            assertEquals(0L, group.shared.savedListNumber)
+            assertEquals("", group.shared.listLetter)
+            assertEquals(null, group.shared.ownerIntro)
+            assertEquals("", group.shared.ownerKey)
+        }
     }
 
     private fun compare(before: JsonElement, now: JsonElement?, at: String, lost: MutableList<String>) {

@@ -177,9 +177,10 @@ data class GroupSecrets(
     val again: Set<String> = emptySet(),
     /** The number of the list of members that this rests on. 0 if nobody knows it. */
     val savedListNumber: Long = 0,
-    /** On a member's phone: the owner's newest list as it came, and how the owner's phone proved its key. */
+    /** On a member's phone: the owner's newest list as it came, how the owner's phone proved its key, and that key (kept even after the old phone is gone). */
     val listLetter: String = "",
     val ownerIntro: GroupIntro? = null,
+    val ownerKey: String = "",
 ) {
     val key: GroupKey get() = keys.first()
     val current: List<KnownBox> get() = boxes.filter { it.replacedAtMs == 0L }

@@ -336,7 +336,7 @@ object RecoveryBackupCrypto {
         return Packed(pages, isWhole = next == order.size && nextSpace == payload.spaces.size && skipped == 0)
     }
 
-    private fun toBytes(payload: RecoveryDirectoryPayload): ByteArray = DirectoryPage.write(
+    internal fun toBytes(payload: RecoveryDirectoryPayload): ByteArray = DirectoryPage.write(
         json.encodeToString(payload.copy(contacts = emptyList(), spaces = emptyList())).encodeToByteArray(), payload.spaces, payload.contacts,
     )
 

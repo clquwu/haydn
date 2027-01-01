@@ -562,4 +562,39 @@ class GroupBoxesTest {
         val wrappedList = assertNotNull(listEvent.wrapped(null, bob))
         assertEquals(EventKind.GroupAsk(group, list = old), wrappedList.kind)
     }
+
+    @Test
+    @OptIn(kotlin.io.encoding.ExperimentalEncodingApi::class)
+    fun old_list_survives_owner_losing_old_phone() {
+        val ownerSigning = PlatformCrypto.newSigningKey()
+        val ownerKeyB64 = kotlin.io.encoding.Base64.encode(ownerSigning.publicKey)
+        val groupKey = ByteArray(32) { 9 }
+        val rosterLetter = GroupBoxFormat.seal(
+            group, groupKey, 3L, bob, ownerSigning.privateKey,
+            GroupLetter.Roster(roster("Trip", bob to "Bob", me to "Me")),
+            ownerSigning.publicKey, GroupIntro("stmt", "proof"), count = 1L, isNumbered = true,
+        )
+        val intro = GroupIntro("stmt", "proof")
+        val memberSecrets = GroupSecrets.joining(3L, groupKey.toHexLower(), "aa".repeat(32), listOf(box(1)), emptyMap(), bob, ownerKeyB64, now, KeyPhone("old", 1))
+            .copy(
+                listLetter = kotlin.io.encoding.Base64.encode(rosterLetter),
+                ownerIntro = intro,
+                ownerKey = ownerKeyB64,
+            )
+        val before = bundle(memberSecrets, owner = bob)
+        val after = before.withoutKeysOfGonePhones(bob, setOf("new"), 2)
+        val meta = after.meta()
+        assertTrue(meta.ownerLostReadOnly)
+        assertTrue(after.appState.conversations.first { it.id == group }.isReadOnlyArchive)
+        assertFalse(group in after.archivedGroups(), "owner-lost group is not a user-archived/left group")
+        assertNull(meta.shared.memberKeys[bob])
+
+        val old = assertNotNull(meta.shared.oldList(group, bob))
+        assertEquals(ownerKeyB64, old.ownerKey)
+        assertEquals(kotlin.io.encoding.Base64.encode(rosterLetter), old.message)
+        assertEquals(groupKey.toHexLower(), old.key)
+        assertEquals(3L, old.number)
+        assertEquals("stmt", old.statement)
+        assertEquals("proof", old.proof)
+    }
 }

@@ -10,6 +10,8 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFails
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
@@ -126,7 +128,7 @@ class AccountLockTest {
         assertEquals(changed.copy(accountLockHex = "nonsense"), changed.copy(accountLockHex = "nonsense").tyingAccounts())
     }
 
-    @Test fun theKeyForLateListsGoes() = kotlinx.coroutines.test.runTest {
+    @Test fun theKeyForLateListsGoes() = runTest {
         val key = KeyForLateLists(backgroundScope)
         assertNull(key.get(1))
         key.keep(words, nowMs = 10)
@@ -134,7 +136,7 @@ class AccountLockTest {
         assertNull(key.get(10 + 3_600_001))
         assertNull(key.get(11))
         key.keep(words, nowMs = 10)
-        kotlinx.coroutines.test.advanceTimeBy(KeyForLateLists.KEPT_MS + 1)
+        advanceTimeBy(KeyForLateLists.KEPT_MS + 1)
         assertNull(key.get(11), "gone after an hour even without asking")
         key.keep(words, nowMs = 10)
         key.forget()
