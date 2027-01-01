@@ -1,7 +1,5 @@
 package chat.haydn.app
 
-import android.content.ClipData
-import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.os.Bundle
@@ -131,7 +129,7 @@ internal fun CrashQuestion(report: CrashReport, onAnswer: (CrashChoice) -> Unit)
                 if (shows) {
                     SelectionContainer { Text(text, Modifier.fillMaxWidth(), style = MaterialTheme.typography.bodySmall) }
                     FilledTonalButton(
-                        onClick = { context.getSystemService(ClipboardManager::class.java)?.setPrimaryClip(ClipData.newPlainText("Haydn", text)) },
+                        onClick = { context.copySensitive("Haydn", text) },
                         modifier = SheetControl,
                     ) { Text("Copy report") }
                 }
