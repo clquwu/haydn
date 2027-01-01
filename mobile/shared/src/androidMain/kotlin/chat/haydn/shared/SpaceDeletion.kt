@@ -35,7 +35,7 @@ internal suspend fun HttpSpaceClient.isDeletedOnAll(hubs: List<String>, spaceId:
 }
 
 /** Deletes a Space of this account on every hub. Hubs that don't answer are asked again later. */
-internal suspend fun AndroidHaydnBetaController.deleteSpaceNow(spaceId: String) = spaceHubUpkeep.lock.withLock {
+internal suspend fun AndroidHaydnBetaController.deleteSpaceNow(spaceId: String) = spaceHubUpkeep.forUser {
     val app = state.value
     val space = app.spaces.firstOrNull { it.id == spaceId } ?: return@withLock
     if (!space.isMine) throw NotDoneException("Only the owner can delete a Space.")

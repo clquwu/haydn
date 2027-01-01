@@ -516,4 +516,93 @@ class SpaceCopiesTest {
         clientFor("bob", otherMain.url).copyBetween(asMember, otherMain.url) {}
         assertTrue(otherMain.proofs.isEmpty())
     }
+
+    @Test
+    fun copyStopsWhenAHubRepeatsAPage() = runBlocking {
+        val looper = localServer().onRequest { socket, head, _ ->
+            if (head.startsWith("GET") && "/replicate" in head) {
+                val body = buildJsonObject {
+                    put("manifest", parsed(manifest))
+                    put("next_page", "same")
+                    putJsonObject("channel_events") {}
+                }.toString()
+                socket.reply("200 OK", body.toByteArray())
+            } else {
+                socket.reply("200 OK", Json.encodeToString(space).toByteArray())
+            }
+        }.also { servers += it }
+        val client = HttpSpaceClient(
+            me = "me",
+            tokensByHub = ConcurrentHashMap(mapOf("${looper.url}|me" to ("token" to Long.MAX_VALUE))),
+        )
+        assertFailsWith<java.io.IOException> {
+            client.copy(looper.url, looper.url, "s", 0L) { false }
+        }
+    }
+
+    @Test
+    fun putFileRefusesPartsThatDoNotExist() = runBlocking {
+        val calls = java.util.concurrent.atomic.AtomicInteger()
+        val hub = localServer().onRequest { socket, _, _ ->
+            calls.incrementAndGet()
+            socket.reply("200 OK", """{"missing":[0,0,7000000]}""".toByteArray())
+        }.also { servers += it }
+        val client = HttpSpaceClient(
+            me = "me",
+            tokensByHub = ConcurrentHashMap(mapOf("${hub.url}|me" to ("token" to Long.MAX_VALUE))),
+        )
+        assertFailsWith<java.io.IOException> {
+            client.putFile(hub.url, "s", "general", "a".repeat(64), 100L) { ByteArray(100) }
+        }
+        assertEquals(1, calls.get())
+    }
+
+    @Test
+    fun userActionPreemptsHangingBackgroundCopy() = runBlocking {
+        val page = java.util.concurrent.atomic.AtomicInteger()
+        val started = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val hub = localServer().onRequest { socket, head, _ ->
+            if (head.startsWith("GET") && "/replicate" in head) {
+                val n = page.incrementAndGet()
+                if (n == 3) {
+                    started.complete(Unit)
+                    Thread.sleep(10_000)
+                }
+                val body = buildJsonObject {
+                    put("manifest", parsed(manifest))
+                    put("next_page", "p$n")
+                    putJsonObject("channel_events") {}
+                }.toString()
+                runCatching { socket.reply("200 OK", body.toByteArray()) }
+            } else {
+                runCatching { socket.reply("200 OK", Json.encodeToString(space).toByteArray()) }
+            }
+        }.also { servers += it }
+        val upkeep = SpaceHubUpkeep()
+        val calls = RunningCalls()
+        upkeep.calls = calls
+        val client = HttpSpaceClient(
+            me = "me",
+            tokensByHub = ConcurrentHashMap(mapOf("${hub.url}|me" to ("token" to Long.MAX_VALUE))),
+            runningCalls = calls,
+        )
+        val bg = kotlinx.coroutines.launch(kotlinx.coroutines.Dispatchers.IO) {
+            try {
+                upkeep.lock.lock()
+                try {
+                    client.copy(hub.url, hub.url, "s", 0L) { false }
+                } finally {
+                    upkeep.lock.unlock()
+                }
+            } finally {
+                upkeep.background = null
+            }
+        }
+        upkeep.background = bg
+        started.await()
+        val gotTurn = kotlinx.coroutines.withTimeout(2_000) {
+            upkeep.forUser { "done" }
+        }
+        assertEquals("done", gotTurn)
+    }
 }

@@ -17,14 +17,14 @@ internal suspend fun HttpSpaceClient.bringNewOwner(hub: String, main: String, sp
 }
 
 /** Tells the hubs that were away when the user gave the Space to somebody else. */
-internal suspend fun AndroidHaydnBetaController.finishHandover(spaceId: String, listings: SpaceListings) {
+internal suspend fun AndroidHaydnBetaController.finishHandover(spaceId: String, listings: SpaceListings, runningCalls: RunningCalls? = null) {
     val space = serializedTx { bundle.appState.spaces.firstOrNull { it.id == spaceId } } ?: return
     val handover = space.handover ?: return
     val done = if (space.isMine) handover.waitingFor else handover.waitingFor.filter { hub ->
         // One that was taken off the list must not hear from this phone any more.
         if (hub !in space.hubs) return@filter true
         val listed = listings.of(hub, spaceId).getOrNull() ?: return@filter false
-        spaceClient(spaceId).tellOfHandover(hub, listed, space, handover.to, handover.step)
+        spaceClient(spaceId, runningCalls).tellOfHandover(hub, listed, space, handover.to, handover.step)
     }
     if (done.isNotEmpty()) serializedTx { changeSpaceLocked(spaceId) { it.withHandoverDone(handover.to, done) } }
 }

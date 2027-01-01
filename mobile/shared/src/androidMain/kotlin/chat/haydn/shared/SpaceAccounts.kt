@@ -65,9 +65,10 @@ internal fun PersistedBetaBundle.withSpaceAccount(spaceId: String, change: (Spac
 private fun PersistedBetaBundle.keysOf(spaceId: String): ChatAccount = spaceAccounts[spaceId]?.keys ?: throw IOException("The account of this Space is gone")
 
 /** Asks servers as the user in [spaceId]. */
-internal fun AndroidHaydnBetaController.spaceClient(spaceId: String): HttpSpaceClient = spaceClientOf(bundle.keysOf(spaceId))
+internal fun AndroidHaydnBetaController.spaceClient(spaceId: String, runningCalls: RunningCalls? = null): HttpSpaceClient =
+    spaceClientOf(bundle.keysOf(spaceId), runningCalls)
 
-internal fun AndroidHaydnBetaController.spaceClientOf(keys: ChatAccount): HttpSpaceClient = HttpSpaceClient(
+internal fun AndroidHaydnBetaController.spaceClientOf(keys: ChatAccount, runningCalls: RunningCalls? = null): HttpSpaceClient = HttpSpaceClient(
     me = keys.accountIdHex,
     proxy = { WayOut.current().proxy },
     statementJsonProvider = { keys.statementJson },
@@ -75,6 +76,7 @@ internal fun AndroidHaydnBetaController.spaceClientOf(keys: ChatAccount): HttpSp
     tokensByHub = spaceSessionTokens,
     outages = spaceHubUpkeep.outages,
     compute = { account, bits -> accountWorks.compute(account, bits) },
+    runningCalls = runningCalls,
 )
 
 internal fun AndroidHaydnBetaController.newSpaceAccount(): SpaceAccount =

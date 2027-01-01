@@ -641,7 +641,8 @@ internal suspend fun AndroidHaydnBetaController.isOverOnOthers(client: HttpSpace
     return isOver
 }
 
-internal fun AndroidHaydnBetaController.spaceListings() = SpaceListings { hub, spaceId -> spaceClientOf(spaceKeys(spaceId)).listSpaces(listOf(hub)).second }
+internal fun AndroidHaydnBetaController.spaceListings(runningCalls: RunningCalls? = null) =
+    SpaceListings { hub, spaceId -> spaceClientOf(spaceKeys(spaceId), runningCalls).listSpaces(listOf(hub)).second }
 
 /** What each hub lists for the account of each Space, for one refresh. Asked once, also when it doesn't answer. */
 internal class SpaceListings(private val ask: suspend (hub: String, spaceId: String) -> List<SpaceManifestInfo>) {

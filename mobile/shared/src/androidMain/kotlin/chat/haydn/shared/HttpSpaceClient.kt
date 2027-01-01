@@ -136,6 +136,25 @@ internal data class MissingFiles(val files: List<MissingFile>, @SerialName("no_r
 @Serializable
 private data class PartsLeft(val missing: List<Int>)
 
+/** Open HTTP calls of one background job. [cut] ends them all at once, and refuses any new one after that. */
+internal class RunningCalls {
+    private val open = mutableSetOf<java.net.HttpURLConnection>()
+    private var cut = false
+
+    fun add(conn: java.net.HttpURLConnection): Boolean = synchronized(this) {
+        if (cut) false else { open += conn; true }
+    }
+
+    fun remove(conn: java.net.HttpURLConnection) {
+        synchronized(this) { open -= conn }
+    }
+
+    fun cut() {
+        val toClose = synchronized(this) { cut = true; open.toList().also { open.clear() } }
+        toClose.forEach { runCatching { it.disconnect() } }
+    }
+}
+
 /** One part of a Space from one hub for another. What the phone doesn't look at goes on as it came. */
 internal class SpaceExport(val raw: String, val head: Head) {
     @Serializable
@@ -165,6 +184,8 @@ class HttpSpaceClient(
     private val outages: ServerOutages = ServerOutages(),
     /** See [AccountWorks]. */
     private val compute: suspend (accountIdHex: String, bits: Int) -> String? = AccountWork::compute,
+    /** Open calls of a background job that the user may cut off. */
+    private val runningCalls: RunningCalls? = null,
 ) {
     private val json = Json { ignoreUnknownKeys = true }
 
@@ -261,6 +282,11 @@ class HttpSpaceClient(
     ): ByteArray {
         val request = openConn(url, method, token, proofHeader, code)
         val conn = request.connection
+        if (runningCalls != null && !runningCalls.add(conn)) {
+            runCatching { conn.disconnect() }
+            request.over()
+            throw CancellationException("The background call was stopped")
+        }
         val hub = url.substringBefore("/v1/")
         val sentAtMs = System.currentTimeMillis()
         // After a failure the next question gets less time, so that the other hub gets its turn.
@@ -301,6 +327,7 @@ class HttpSpaceClient(
             if (quick && e !is SpaceHttpStatusException) outages.failed(hub, sentAtMs, System.currentTimeMillis())
             throw e
         } finally {
+            runningCalls?.remove(conn)
             tooLong.cancel(false)
             runCatching { conn.disconnect() }
             request.over()
@@ -390,6 +417,8 @@ class HttpSpaceClient(
                         continue
                     } catch (retryErr: NotDoneException) {
                         throw retryErr
+                    } catch (retryErr: CancellationException) {
+                        throw retryErr
                     } catch (retryErr: Throwable) {
                         note(retryErr)
                         continue
@@ -399,6 +428,8 @@ class HttpSpaceClient(
                 if (e.statusCode in 400..499) throw e
                 note(e)
             } catch (e: NotDoneException) {
+                throw e
+            } catch (e: CancellationException) {
                 throw e
             } catch (t: Throwable) {
                 note(t)
@@ -685,6 +716,8 @@ class HttpSpaceClient(
             val url = "$hub${partRoute(spaceId, channelId, id, part)}?size=$size"
             val answer = withContext(Dispatchers.IO) { requestBytes("PUT", url, content, sessionTokenFor(hub), isFile = true) }
             return json.decodeFromString<PartsLeft>(answer.toString(Charsets.UTF_8)).missing
+                .distinct()
+                .also { if (it.any { part -> part !in 0 until FilePieces.partsIn(size) }) throw IOException("The hub asks for a part that doesn’t exist") }
         }
         var missing = put(0) ?: return false
         while (missing.isNotEmpty()) {
