@@ -455,5 +455,11 @@ class SpaceHubsTest {
         val goneAgainAt = leftAt + 60_000L
         val diedAgain = base.copy(mainBackSinceMs = goneAgainAt).takingSettings(second, hostile, nowMs = goneAgainAt + 8 * 24 * 60 * 60_000L)
         assertEquals("mallory", diedAgain.manifest.founderAccountHex)
+        // Main was seen alive recently via mainSeenAtMs -> backup cannot take over even >7 days after mainBackSinceMs.
+        val stillSeen = base.copy(
+            mainBackSinceMs = goneAgainAt,
+            mainSeenAtMs = goneAgainAt + 7 * 24 * 60 * 60_000L,
+        ).takingSettings(second, hostile, nowMs = goneAgainAt + 8 * 24 * 60 * 60_000L)
+        assertEquals("alice", stillSeen.manifest.founderAccountHex)
     }
 }

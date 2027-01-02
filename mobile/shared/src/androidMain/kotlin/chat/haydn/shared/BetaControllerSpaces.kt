@@ -390,7 +390,9 @@ internal fun AndroidHaydnBetaController.sendWaitingPosts(spaceId: String) = cont
                         partOf = { file, part -> stateStore.keptPart(file.id, part) },
                     )
                     val reload = serializedTx {
-                        takeInEventLocked(target, post.channelId, hub, event)
+                        val r = takeInEventLocked(target, post.channelId, hub, event)
+                        changeSpaceLocked(spaceId) { it.notingSentAway(hub, post.channelId, post.eventId, post.body, post.replyToEventId) }
+                        r
                     }
                     val cacheTurn = stateStore.mediaCache.turn
                     for (file in post.files) {
@@ -499,9 +501,14 @@ private suspend fun <T, R> AndroidHaydnBetaController.changeOnHub(
 }
 
 private suspend fun AndroidHaydnBetaController.changeMessage(
-    spaceId: String, channelId: String, ask: suspend HttpSpaceClient.(AskedSpace) -> Pair<String, SpaceMessageInfo>,
+    spaceId: String,
+    channelId: String,
+    onDone: (String, SpaceMessageInfo) -> Unit = { _, _ -> },
+    ask: suspend HttpSpaceClient.(AskedSpace) -> Pair<String, SpaceMessageInfo>,
 ): SpaceMessageInfo {
-    val (event, reload) = changeOnHub(spaceId, ask) { asked, hub, event -> takeInEventLocked(asked, channelId, hub, event) }
+    val (event, reload) = changeOnHub(spaceId, ask) { asked, hub, event ->
+        takeInEventLocked(asked, channelId, hub, event).also { onDone(hub, event) }
+    }
     // The hub has done it. If the messages don't load now, the open channel tries again by itself.
     if (reload != null) quietly { loadSpaceChannel(spaceId, reload) }
     return event
@@ -921,16 +928,27 @@ internal suspend fun loadOlder(
 
 internal suspend fun AndroidHaydnBetaController.editSpaceMessageNow(
     spaceId: String, channelId: String, eventId: String, newBody: String, found: SpaceMessageInfo?,
-): SpaceMessageInfo =
-    changeMessage(spaceId, channelId) { (space, hubs) ->
+): SpaceMessageInfo {
+    var replyTo: String? = null
+    return changeMessage(
+        spaceId,
+        channelId,
+        onDone = { hub, _ -> changeSpaceLocked(spaceId) { it.notingSentAway(hub, channelId, eventId, newBody, replyTo) } },
+    ) { (space, hubs) ->
         if (!newBody.fitsIntoPost()) throw NotDoneException(HaydnErrorCopy.LONG_EDIT)
         val channel = space.manifest.channels.firstOrNull { it.channelId == channelId } ?: error("Channel not found.")
         val shown = found ?: space.messagesByChannel[channelId]?.firstOrNull { it.eventId == eventId } ?: throw NotDoneException(HaydnErrorCopy.POST_GONE)
+        replyTo = shown.replyToEventId
         editMessage(hubs, spaceId, channelId, eventId, newBody, channel.privacyTier, shown)
     }
+}
 
 internal suspend fun AndroidHaydnBetaController.deleteSpaceMessageNow(spaceId: String, channelId: String, eventId: String): SpaceMessageInfo =
-    changeMessage(spaceId, channelId) { (_, hubs) -> deleteMessage(hubs, spaceId, channelId, eventId) }
+    changeMessage(
+        spaceId,
+        channelId,
+        onDone = { _, _ -> changeSpaceLocked(spaceId) { it.forgettingSentAway(eventId) } },
+    ) { (_, hubs) -> deleteMessage(hubs, spaceId, channelId, eventId) }
 
 internal suspend fun AndroidHaydnBetaController.toggleSpaceMessagePinNow(spaceId: String, channelId: String, eventId: String, pinned: Boolean): SpaceMessageInfo =
     changeMessage(spaceId, channelId) { (_, hubs) -> pinMessage(hubs, spaceId, channelId, eventId, pinned) }

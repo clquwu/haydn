@@ -178,15 +178,6 @@ internal fun AndroidHaydnBetaController.keepSpaceHubsInStep() {
         quietly {
             if (!urgent) delay(wait.asideMs())
             spaceHubUpkeep.lock.withLock {
-                // First, because a hub that was taken off must not get the Space back from an old list.
-                if (cleanUp && (!urgent || wait.quietMs(now) == 0L)) {
-                    spaceHubUpkeep.nextCleanUpAtMs.set(now + CLEAN_UP_EVERY_MS)
-                    state.value.spaces.filter { it.leavingHubs.isNotEmpty() }.forEach {
-                        runCatching { finishLeaving(it.id, calls) }.onFailure { err -> if (err is CancellationException) throw err }
-                    }
-                    finishDeletingSpaces(calls)
-                    dropAccountsOfDeletedSpaces(calls)
-                }
                 val listings = spaceListings(calls)
                 suspend fun drainCopySoon() {
                     while (true) {
@@ -218,6 +209,14 @@ internal fun AndroidHaydnBetaController.keepSpaceHubsInStep() {
                     }
                 }
                 drainCopySoon()
+                if (cleanUp && (!urgent || wait.quietMs(now) == 0L)) {
+                    spaceHubUpkeep.nextCleanUpAtMs.set(now + CLEAN_UP_EVERY_MS)
+                    state.value.spaces.filter { it.leavingHubs.isNotEmpty() }.forEach {
+                        runCatching { finishLeaving(it.id, calls) }.onFailure { err -> if (err is CancellationException) throw err }
+                    }
+                    finishDeletingSpaces(calls)
+                    dropAccountsOfDeletedSpaces(calls)
+                }
             }
         }
     }
@@ -262,34 +261,47 @@ private suspend fun AndroidHaydnBetaController.keepInStep(spaceId: String, listi
         }
         if (space.joinMainWith.isNotEmpty()) serializedTx { changeSpaceLocked(space.id) { it.copy(joinMainWith = "") } }
         val now = System.currentTimeMillis()
-        // Record that the main hub is back before any long copy so the 7-day rule cannot be bypassed and the 24h wait always runs.
-        if (space.mainBackSinceMs == 0L) {
-            space = space.copy(mainBackSinceMs = now)
-            serializedTx {
-                changeSpaceLocked(space.id) { if (it.activeHubUrl == space.activeHubUrl && it.mainBackSinceMs == 0L) it.copy(mainBackSinceMs = now) else it }
+        // Record that the main hub is back/seen before any long copy so the 7-day rule cannot be bypassed and the 24h wait always runs.
+        val firstSeen = space.mainBackSinceMs == 0L
+        space = space.copy(
+            mainBackSinceMs = if (firstSeen) now else space.mainBackSinceMs,
+            mainSeenAtMs = maxOf(space.mainSeenAtMs, now),
+        )
+        serializedTx {
+            changeSpaceLocked(space.id) {
+                if (it.activeHubUrl == space.activeHubUrl) {
+                    it.copy(
+                        mainBackSinceMs = if (it.mainBackSinceMs == 0L) now else it.mainBackSinceMs,
+                        mainSeenAtMs = maxOf(it.mainSeenAtMs, now),
+                    )
+                } else {
+                    it
+                }
             }
         }
         if (space.waitsForMain(now) && spaceHubUpkeep.copies[space.id]?.isDue(space.copyVersion, now) == false) return
         // A backup isn't believed about the owner. The main hub checks the signed handover itself.
         // Don't forward while the main hub still has to hear this phone's own handover.
         val mainMustHear = first in space.handover?.waitingFor.orEmpty()
-        val backupSaysMe = !mainMustHear && !space.isMine && space.me.isNotBlank() && listings.of(space.activeHubUrl, spaceId).getOrNull()
-            ?.any { it.spaceId == spaceId && it.founderAccountHex == space.me } == true
-        var canRetry = mainMustHear
-        if (shouldForwardNewOwner(space, first, backupSaysMe)) {
-            val client = spaceClient(spaceId, calls)
-            val result = forwardNewOwner(client, space.activeHubUrl, first, spaceId, space.me)
-            if (result.onMain != null) {
-                serializedTx { changeSpaceLocked(spaceId) { it.takingSettings(first, result.onMain) } }
-                spaceHubUpkeep.copies.remove(spaceId)
-                return // The next round copies as the owner.
+        val hasAll: Boolean? = runCatching {
+            val backupSaysMe = !mainMustHear && !space.isMine && space.me.isNotBlank() && listings.of(space.activeHubUrl, spaceId).getOrNull()
+                ?.any { it.spaceId == spaceId && it.founderAccountHex == space.me } == true
+            var canRetry = mainMustHear
+            if (shouldForwardNewOwner(space, first, backupSaysMe)) {
+                val client = spaceClient(spaceId, calls)
+                val result = forwardNewOwner(client, space.activeHubUrl, first, spaceId, space.me)
+                if (result.onMain != null) {
+                    serializedTx { changeSpaceLocked(spaceId) { it.takingSettings(first, result.onMain) } }
+                    spaceHubUpkeep.copies.remove(spaceId)
+                    return // The next round copies as the owner.
+                }
+                canRetry = result.canRetry
             }
-            canRetry = result.canRetry
-        }
-        // What was sent meanwhile goes first, so nobody comes back to a gap.
-        val inStep = space.isAdmin() && copyBetweenHubs(space, first, calls) == space.hubs.size - 1
-        // Also after the wait, because the main hub can have been away once more.
-        val hasAll = if (inStep) true else if (canRetry) null else spaceClient(space.id, calls).bringPostsTo(first, space, now)
+            // What was sent meanwhile goes first, so nobody comes back to a gap.
+            val inStep = space.isAdmin() && copyBetweenHubs(space, first, calls) == space.hubs.size - 1
+            // Also after the wait, because the main hub can have been away once more.
+            if (inStep) true else if (canRetry) null else spaceClient(space.id, calls).bringPostsTo(first, space, now)
+        }.onFailure { err -> if (err is CancellationException) throw err }.getOrNull()
         if (hasAll != true && space.waitsForMain(now)) {
             // Looking reads a lot, so new messages don't make it look sooner.
             val pauseMs = if (hasAll == null) SpaceCopy.UNCHANGED_MS else space.pauseForMainMs(now)
@@ -326,6 +338,15 @@ private const val OUTAGE_POSTS_MS = 7 * 24 * 60 * 60_000L
 
 /** How far back one try looks in a channel, in pages of 200 posts. */
 private const val OUTAGE_PAGES = 50
+private const val MAX_OUTAGE_PAGE_POSTS = 200
+private const val MAX_OUTAGE_PAGE_BYTES = 1_000_000L
+private const val MAX_COPY_PAGE_TOKEN_LEN = 256
+private const val COPY_CURSOR_MAX_AGE_MS = 7L * 24 * 60 * 60_000L
+private const val COPY_CURSOR_MAX_BYTES = 2L * 1024 * 1024 * 1024
+private const val MOST_FILES_PER_RUN = 200
+private const val MAX_FILES_RUN_MS = 3 * 60_000L
+
+private fun monotonicMs(): Long = runCatching { SystemClock.elapsedRealtime() }.getOrElse { System.nanoTime() / 1_000_000L }
 
 /**
  * Returns whether [main] has the newest posts of the hub that a Space is on, or null if that couldn't be found out. Only an
@@ -349,7 +370,7 @@ internal suspend fun HttpSpaceClient.bringPostsTo(main: String, space: BetaSpace
         for (id in digests.filter { it.channelId in channels && it.latestAtMs > (sinceMs ?: (nowMs - OUTAGE_POSTS_MS)) }.distinctBy { it.channelId }.map { it.channelId }) {
             val channel = channels[id] ?: continue
             val missing = try {
-                missingPosts(hub, main, space.id, id, sinceMs)
+                missingPosts(hub, main, space.id, id, sinceMs, space.sentAwayHashes)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -388,43 +409,64 @@ private class MissingPosts(
 )
 
 /** The posts of a channel that [here] has and [main] doesn't. Goes back until a whole page is on both, and at least to [sinceMs]. */
-private suspend fun HttpSpaceClient.missingPosts(here: String, main: String, spaceId: String, channelId: String, sinceMs: Long?): MissingPosts {
-    suspend fun page(hub: String, before: Long) = fetchEventsBefore(listOf(hub), spaceId, channelId, before, limit = 200).second.events
-    // After a restore a hub's numbers start higher, so often only an empty page shows that there is nothing before.
+private suspend fun HttpSpaceClient.missingPosts(
+    here: String, main: String, spaceId: String, channelId: String, sinceMs: Long?, sentAwayHashes: Map<String, String>,
+): MissingPosts {
+    suspend fun page(hub: String, before: Long): List<SpaceMessageInfo> {
+        val events = fetchEventsBefore(listOf(hub), spaceId, channelId, before, limit = MAX_OUTAGE_PAGE_POSTS).second.events
+        if (events.size > MAX_OUTAGE_PAGE_POSTS) throw IOException("Page has too many posts")
+        var pageBytes = 0L
+        for (e in events) {
+            pageBytes += e.body.length + e.eventId.length + e.authorAccountHex.length + (e.replyToEventId?.length ?: 0) + 128L
+            if (pageBytes > MAX_OUTAGE_PAGE_BYTES) throw IOException("Page is too large")
+        }
+        return events
+    }
     fun List<SpaceMessageInfo>.isStart() = isEmpty() || first().seq <= 1
-    var there = page(main, Long.MAX_VALUE)
-    var isWhole = there.isStart()
+    fun SpaceMessageInfo.isVerifiedOwn() =
+        authorAccountHex == me && sentAwayHashes[eventId] == awayPostHash(channelId, body, replyToEventId)
+
+    val firstMain = page(main, Long.MAX_VALUE)
+    val mainKnownIds = firstMain.mapTo(HashSet()) { it.eventId }
+    var mainOldestAtMs = firstMain.firstOrNull()?.createdAtMs ?: 0L
+    var mainOldestSeq = firstMain.firstOrNull()?.seq ?: 0L
+    var isWhole = firstMain.isStart()
+
     var before = Long.MAX_VALUE
-    var own = emptyList<SpaceMessageInfo>()
+    val own = LinkedHashMap<String, SpaceMessageInfo>()
     var hasOthers = false
     repeat(OUTAGE_PAGES) {
         val posts = page(here, before)
-        val oldest = posts.firstOrNull() ?: return MissingPosts(own, hasOthers)
+        val oldest = posts.firstOrNull() ?: return MissingPosts(own.values.toList(), hasOthers)
         var more = OUTAGE_PAGES
-        while (!isWhole && there.first().createdAtMs > oldest.createdAtMs && more-- > 0) {
-            val older = page(main, there.first().seq)
+        while (!isWhole && mainOldestAtMs > oldest.createdAtMs && more-- > 0) {
+            val older = page(main, mainOldestSeq)
             isWhole = older.isStart()
-            there = older + there
+            if (older.isNotEmpty()) {
+                for (e in older) mainKnownIds.add(e.eventId)
+                mainOldestAtMs = older.first().createdAtMs
+                mainOldestSeq = older.first().seq
+            }
         }
-        // Nobody knows what the main hub has before that. A post that it has already doesn't get there twice.
-        if (!isWhole && there.first().createdAtMs > oldest.createdAtMs) {
-            val known = there.mapTo(HashSet()) { it.eventId }
-            return MissingPosts(posts.filter { !it.deleted && it.authorAccountHex == me && it.eventId !in known } + own, hasOthers = true)
+        if (!isWhole && mainOldestAtMs > oldest.createdAtMs) {
+            for (p in posts) {
+                if (!p.deleted && p.eventId !in mainKnownIds && p.isVerifiedOwn()) own.putIfAbsent(p.eventId, p)
+            }
+            return MissingPosts(own.values.toList().reversed(), hasOthers = true)
         }
-        val new = posts.missingIn(there, isWhole)
-        own = new.filter { it.authorAccountHex == me } + own
-        if (new.any { it.authorAccountHex != me }) hasOthers = true
-        if (new.isEmpty() && (sinceMs == null || oldest.createdAtMs < sinceMs) || oldest.seq <= 1) return MissingPosts(own, hasOthers)
+        val windowSinceMs = if (isWhole) 0L else mainOldestAtMs
+        var anyMissing = false
+        for (p in posts) {
+            if (p.deleted || p.eventId in mainKnownIds || p.createdAtMs < windowSinceMs) continue
+            anyMissing = true
+            if (p.isVerifiedOwn()) own.putIfAbsent(p.eventId, p) else hasOthers = true
+        }
+        if (!anyMissing && (sinceMs == null || oldest.createdAtMs < sinceMs) || oldest.seq <= 1) {
+            return MissingPosts(own.values.toList().reversed(), hasOthers)
+        }
         before = oldest.seq
     }
-    return MissingPosts(own, hasOthers = true)
-}
-
-/** Those that [there], the newest posts of another hub, should have. What is older than those may still be there, unless [isWhole]. */
-private fun List<SpaceMessageInfo>.missingIn(there: List<SpaceMessageInfo>, isWhole: Boolean): List<SpaceMessageInfo> {
-    val known = there.mapTo(HashSet()) { it.eventId }
-    val sinceMs = if (isWhole) 0L else there.first().createdAtMs
-    return filter { !it.deleted && it.eventId !in known && it.createdAtMs >= sinceMs }
+    return MissingPosts(own.values.toList().reversed(), hasOthers = true)
 }
 
 /**
@@ -432,9 +474,27 @@ private fun List<SpaceMessageInfo>.missingIn(there: List<SpaceMessageInfo>, isWh
  * Only hubs in the Space's own settings take part, so its members and messages never reach another one.
  */
 internal suspend fun AndroidHaydnBetaController.copyBetweenHubs(space: BetaSpace, main: String, calls: RunningCalls? = null): Int {
-    val startedAtMs = System.currentTimeMillis()
     val brought = mutableMapOf<String, BroughtFiles>()
-    val same = spaceClient(space.id, calls).copyBetween(space, main, brought::put) {
+    var earliestStartedAtMs = System.currentTimeMillis()
+    val cursors = ConcurrentHashMap(space.copyCursors)
+    val same = spaceClient(space.id, calls).copyBetween(
+        space = space,
+        main = main,
+        onFiles = brought::put,
+        getCursor = { from, to -> cursors["$from|$to"] },
+        saveCursor = { from, to, cursor ->
+            val key = "$from|$to"
+            if (cursor == null) cursors.remove(key) else cursors[key] = cursor
+            serializedTx {
+                changeSpaceLocked(space.id) {
+                    val next = if (cursor == null) it.copyCursors - key else it.copyCursors + (key to cursor)
+                    it.copy(copyCursors = next)
+                }
+            }
+        },
+        onStarted = { started -> if (started > 0L && started < earliestStartedAtMs) earliestStartedAtMs = started },
+    ) {
+        cursors.clear()
         serializedTx { changeSpaceLocked(space.id) { it.withNothingCopied() } }
     }
     val isCopied = same == space.hubs.count { it != main }
@@ -442,7 +502,7 @@ internal suspend fun AndroidHaydnBetaController.copyBetweenHubs(space: BetaSpace
     serializedTx {
         changeSpace(space.id) {
             val next = it.copy(hubsWithoutRoom = it.hubsWithoutRoom - brought.keys + full)
-            if (isCopied) next.copy(hubsCopiedAtMs = startedAtMs, hubsCopiedByOwner = it.isMine) else next
+            if (isCopied) next.copy(hubsCopiedAtMs = earliestStartedAtMs, hubsCopiedByOwner = it.isMine) else next
         }
     }
     return same
@@ -450,7 +510,13 @@ internal suspend fun AndroidHaydnBetaController.copyBetweenHubs(space: BetaSpace
 
 /** [beforeFilling] is called before a hub gets the Space from the start. */
 internal suspend fun HttpSpaceClient.copyBetween(
-    space: BetaSpace, main: String, onFiles: (hub: String, BroughtFiles) -> Unit = { _, _ -> }, beforeFilling: suspend () -> Unit,
+    space: BetaSpace,
+    main: String,
+    onFiles: (hub: String, BroughtFiles) -> Unit = { _, _ -> },
+    getCursor: (from: String, to: String) -> CopyCursor? = { _, _ -> null },
+    saveCursor: suspend (from: String, to: String, CopyCursor?) -> Unit = { _, _, _ -> },
+    onStarted: (Long) -> Unit = {},
+    beforeFilling: suspend () -> Unit,
 ): Int {
     val client = this
     val byOwner = space.isMine
@@ -470,7 +536,14 @@ internal suspend fun HttpSpaceClient.copyBetween(
         try {
             // First collect what the others took while the main hub was away. Another hub may bring messages,
             // but not a new owner or admins. The main hub itself looks at who gets rights in another way.
-            if (!client.copy(hub, main, space.id, since, noNewRights = true, budget = CopyBudget()) { trusted.sameOwnerAndAdmins(it) }.hasAll(byOwner)) damaged += hub
+            val copied = client.copy(
+                hub, main, space.id, since, noNewRights = true,
+                budget = CopyBudget(),
+                cursor = getCursor(hub, main),
+                onCursor = { saveCursor(hub, main, it) },
+            ) { trusted.sameOwnerAndAdmins(it) }
+            onStarted(copied.startedAtMs)
+            if (copied.paused || !copied.hasAll(byOwner)) damaged += hub
             true
         } catch (e: CancellationException) {
             throw e
@@ -486,11 +559,20 @@ internal suspend fun HttpSpaceClient.copyBetween(
     if (empty.isNotEmpty()) beforeFilling()
     // Once a damaged channel is repaired, its older messages have to be copied too.
     return answered.count { hub ->
-        val copied = quietly { client.copy(main, hub, space.id, if (hub in empty) 0L else since) { true } }
+        val hubSince = if (hub in empty) 0L else since
+        val copied = quietly {
+            client.copy(
+                main, hub, space.id, hubSince,
+                budget = CopyBudget(),
+                cursor = getCursor(main, hub),
+                onCursor = { saveCursor(main, hub, it) },
+            ) { true }
+        }
+        if (copied != null) onStarted(copied.startedAtMs)
         // Not all of a large Space at once. The rest follows with the next copies.
         quietly { client.bringFiles(hub, main, space.id, FILES_PER_COPY) }?.let { onFiles(main, it) }
         quietly { client.bringFiles(main, hub, space.id, FILES_PER_COPY) }?.let { onFiles(hub, it) }
-        copied != null && copied.sameSettings && copied.hasAll(byOwner) && hub !in damaged
+        copied != null && !copied.paused && copied.sameSettings && copied.hasAll(byOwner) && hub !in damaged
     }
 }
 
@@ -501,17 +583,24 @@ internal class CopiedSpace(
     private val wasReadable: Boolean,
     /** The second hub took every message. It can't if its own channel is damaged. */
     val tookAll: Boolean,
+    /** True when the copy hit its per-run [CopyBudget] and saved a cursor to resume later. */
+    val paused: Boolean = false,
+    /** Wall-clock time when the first page of this (possibly resumed) copy began. */
+    val startedAtMs: Long = 0L,
 ) {
     /** Hubs always leave out unsigned messages from others than the owner, so that says nothing. */
-    fun hasAll(byOwner: Boolean) = wasReadable && (tookAll || !byOwner)
+    fun hasAll(byOwner: Boolean) = !paused && wasReadable && (tookAll || !byOwner)
 }
 
-/** Bounds a single background Space copy run from a backup hub so a hostile hub returning endless fresh page tokens cannot stall other Spaces. */
+/** Thrown internally when a copy run exhausts its [CopyBudget] and should resume on the next round. */
+internal class CopyBudgetReachedException : IOException("Copy limit reached")
+
+/** Bounds a single Space copy run so a hostile hub returning endless fresh page tokens cannot stall other Spaces. */
 internal class CopyBudget(
-    val maxBytes: Long = 200L * 1024 * 1024,
-    val maxMs: Long = 10 * 60_000L,
+    val maxBytes: Long = 100L * 1024 * 1024,
+    val maxMs: Long = 5 * 60_000L,
     val maxPages: Int = 100,
-    private val nowMs: () -> Long = System::currentTimeMillis,
+    private val nowMs: () -> Long = ::monotonicMs,
 ) {
     private val startedAtMs = nowMs()
     private var bytes = 0L
@@ -521,7 +610,7 @@ internal class CopyBudget(
         pages++
         bytes += pageBytes
         if (pages > maxPages || bytes > maxBytes || nowMs() - startedAtMs > maxMs) {
-            throw IOException("Copy limit reached")
+            throw CopyBudgetReachedException()
         }
     }
 }
@@ -532,30 +621,77 @@ internal class CopyBudget(
  * written anything into them.
  */
 internal suspend fun HttpSpaceClient.copy(
-    from: String, to: String, spaceId: String, sinceMs: Long, noNewRights: Boolean = false, code: String = "",
-    budget: CopyBudget? = null, trusted: (SpaceManifestInfo) -> Boolean,
+    from: String,
+    to: String,
+    spaceId: String,
+    sinceMs: Long,
+    noNewRights: Boolean = false,
+    code: String = "",
+    budget: CopyBudget? = null,
+    cursor: CopyCursor? = null,
+    onCursor: suspend (CopyCursor?) -> Unit = {},
+    nowMs: () -> Long = System::currentTimeMillis,
+    trusted: (SpaceManifestInfo) -> Boolean,
 ): CopiedSpace {
     val pages = HashSet<String>()
+    val resuming = cursor != null &&
+        cursor.sinceMs == sinceMs &&
+        cursor.page.isNotEmpty() &&
+        cursor.page.length <= MAX_COPY_PAGE_TOKEN_LEN &&
+        (nowMs() - cursor.startedAtMs) in 0..COPY_CURSOR_MAX_AGE_MS &&
+        cursor.totalBytes < COPY_CURSOR_MAX_BYTES
+    val startedAtMs = if (resuming) cursor!!.startedAtMs else nowMs()
     var page = ""
     var same = false
-    var readable = true
-    var tookAll = true
-    do {
-        val part = exportReplicationSnapshot(from, spaceId, sinceMs, page)
-        budget?.recordPage(part.raw.length.toLong())
-        val theirs = part.head.manifest.takeIf { page.isEmpty() }
-        val (ours, leftOut) = if (theirs != null && trusted(theirs)) applyCopy(to, spaceId, part.raw, noNewRights, code)
-            else applyReplicationSnapshot(to, spaceId, part.raw, messagesOnly = true)
-        if (theirs != null) same = theirs == ours
-        if (theirs != null && ours.icon.isNotEmpty()) bringIcon(from, to, spaceId, ours.icon)
-        if (part.head.unreadable.isNotEmpty()) readable = false
-        // Nobody misses the messages of a channel that was deleted on the second hub.
-        val channels = ours.channels.map { it.channelId }.toSet()
-        if (leftOut > part.head.messages.filterKeys { it !in channels }.values.sumOf { it.size }) tookAll = false
-        page = part.head.nextPage
-        if (page.isNotEmpty() && !pages.add(page)) throw IOException("The hub goes round in circles")
-    } while (page.isNotEmpty())
-    return CopiedSpace(same, readable, tookAll)
+    var readable = if (resuming) cursor!!.readable else true
+    var tookAll = if (resuming) cursor!!.tookAll else true
+    var totalBytes = if (resuming) cursor!!.totalBytes else 0L
+    try {
+        if (resuming) {
+            // Sync members/settings/icon from page "" before jumping back to the saved cursor.
+            val headPart = exportReplicationSnapshot(from, spaceId, Long.MAX_VALUE, "")
+            val headBytes = headPart.raw.encodeToByteArray().size.toLong()
+            budget?.recordPage(headBytes)
+            totalBytes += headBytes
+            val theirs = headPart.head.manifest
+            val (ours, _) = if (theirs != null && trusted(theirs)) applyCopy(to, spaceId, headPart.raw, noNewRights, code)
+                else applyReplicationSnapshot(to, spaceId, headPart.raw, messagesOnly = true)
+            if (theirs != null) same = theirs == ours
+            if (theirs != null && ours.icon.isNotEmpty()) bringIcon(from, to, spaceId, ours.icon)
+            if (headPart.head.unreadable.isNotEmpty()) readable = false
+            page = cursor!!.page
+            pages.add(page)
+        }
+        do {
+            val part = exportReplicationSnapshot(from, spaceId, sinceMs, page)
+            val partBytes = part.raw.encodeToByteArray().size.toLong()
+            budget?.recordPage(partBytes)
+            totalBytes += partBytes
+            val theirs = part.head.manifest.takeIf { page.isEmpty() }
+            val (ours, leftOut) = if (theirs != null && trusted(theirs)) applyCopy(to, spaceId, part.raw, noNewRights, code)
+                else applyReplicationSnapshot(to, spaceId, part.raw, messagesOnly = true)
+            if (theirs != null) same = theirs == ours
+            if (theirs != null && ours.icon.isNotEmpty()) bringIcon(from, to, spaceId, ours.icon)
+            if (part.head.unreadable.isNotEmpty()) readable = false
+            // Nobody misses the messages of a channel that was deleted on the second hub.
+            val channels = ours.channels.map { it.channelId }.toSet()
+            if (leftOut > part.head.messages.filterKeys { it !in channels }.values.sumOf { it.size }) tookAll = false
+            page = part.head.nextPage
+            if (page.length > MAX_COPY_PAGE_TOKEN_LEN) throw IOException("Invalid page token")
+            if (page.isNotEmpty()) {
+                if (!pages.add(page)) throw IOException("The hub goes round in circles")
+                onCursor(CopyCursor(sinceMs, startedAtMs, page, readable, tookAll, totalBytes))
+            } else {
+                onCursor(null)
+            }
+        } while (page.isNotEmpty())
+        return CopiedSpace(same, readable, tookAll, paused = false, startedAtMs = startedAtMs)
+    } catch (_: CopyBudgetReachedException) {
+        return CopiedSpace(same, readable, tookAll = false, paused = true, startedAtMs = startedAtMs)
+    } catch (e: SpaceHttpStatusException) {
+        if (e.statusCode in setOf(400, 403, 404)) onCursor(null)
+        throw e
+    }
 }
 
 private const val FILES_PER_COPY = 30L * 1024 * 1024
@@ -583,15 +719,23 @@ internal data class BroughtFiles(val isAll: Boolean, val hadNoRoom: Boolean)
 /** Brings the files that posts on [to] name and that only [from] has, up to [mostBytes] of them. */
 internal suspend fun HttpSpaceClient.bringFiles(from: String, to: String, spaceId: String, mostBytes: Long): BroughtFiles {
     var left = mostBytes
+    var processed = 0
+    val startedAtMs = monotonicMs()
     val gone = mutableSetOf<String>()
     while (true) {
+        if (processed >= MOST_FILES_PER_RUN || monotonicMs() - startedAtMs > MAX_FILES_RUN_MS) {
+            return BroughtFiles(isAll = false, hadNoRoom = false)
+        }
         val there = missingFiles(to, spaceId)
         // It could go on like this for as long as it likes, or say that a file is smaller than nothing.
         if (gone.size > MOST_NOT_FOUND || there.files.any { it.size !in 1..MAX_SEALED_FILE }) throw IOException("The hub asks for files that don't exist")
         val missing = there.files.filter { it.id !in gone }
         if (missing.isEmpty()) return BroughtFiles(isAll = true, there.noRoom > 0)
         for (file in missing) {
-            if (left < file.size) return BroughtFiles(isAll = false, there.noRoom > 0)
+            if (left < file.size || processed >= MOST_FILES_PER_RUN || monotonicMs() - startedAtMs > MAX_FILES_RUN_MS) {
+                return BroughtFiles(isAll = false, there.noRoom > 0)
+            }
+            processed++
             var sent = 0L
             // The hub that gets it checks each part.
             val isThere = try {
@@ -638,7 +782,8 @@ internal suspend fun AndroidHaydnBetaController.changeSpaceHubsNow(spaceId: Stri
         if (hubs == before) return@forUser
         // Before they hear of the account, so that deleting it reaches all of them.
         serializedTx { commitBundle(bundle.withSpaceAccount(spaceId) { hubs.fold(it, SpaceAccount::knownAt) }) }
-        val client = spaceClient(spaceId)
+        val calls = RunningCalls()
+        val client = spaceClient(spaceId, calls)
         val source = before.firstOrNull { hub ->
             quietly { client.listSpaces(listOf(hub)).second.any { it.spaceId == spaceId && it.founderAccountHex == client.me } } == true
         } ?: throw NotDoneException("None of this Space’s servers answered. Nothing was changed.")
@@ -693,9 +838,18 @@ internal suspend fun AndroidHaydnBetaController.changeSpaceHubsNow(spaceId: Stri
                 ).onHub(hubs.first())
             }
         }
-        for (hub in hubs - source) quietly { client.copy(source, hub, spaceId, if (hub in returning) 0L else sinceMs) { true } }
-        finishLeaving(spaceId)
+        for (hub in hubs - source) {
+            quietly {
+                client.copy(
+                    source, hub, spaceId, if (hub in returning) 0L else sinceMs,
+                    budget = CopyBudget(maxBytes = 200L * 1024 * 1024, maxMs = 10 * 60_000L, maxPages = 200),
+                ) { true }
+            }
+        }
     }
+    // Collect removed hubs in background upkeep so a hostile removed hub never blocks the user lock.
+    spaceHubUpkeep.nextCleanUpAtMs.set(0)
+    keepSpaceHubsInStep()
 }
 
 /**
@@ -707,7 +861,11 @@ internal suspend fun HttpSpaceClient.copyToNew(source: String, hub: String, spac
     val there = listSpaces(listOf(hub)).second.firstOrNull { it.spaceId == spaceId }
     if (there == null) beforeCopying()
     return try {
-        copy(source, hub, spaceId, 0L, code = code) { true }.hasAll(byOwner = true)
+        val copied = copy(
+            source, hub, spaceId, 0L, code = code,
+            budget = CopyBudget(maxBytes = 200L * 1024 * 1024, maxMs = 10 * 60_000L, maxPages = 200),
+        ) { true }
+        copied.hasAll(byOwner = true)
     } catch (e: SpaceHttpStatusException) {
         if (e.statusCode != 409 || there == null || hub in BetaSpace(there).listedHubs) throw e
         null
@@ -738,7 +896,19 @@ private suspend fun AndroidHaydnBetaController.finishLeaving(spaceId: String, ca
     val client = spaceClient(spaceId, calls)
     val done = space.leavingHubs.filterKeys { it !in hubs }.filter { (hub, sinceMs) ->
         try {
-            client.clearOut(hub, main, spaceId, hubs, sinceMs, isSettled)
+            val key = "$hub|$main"
+            client.clearOut(
+                hub, main, spaceId, hubs, sinceMs, isSettled,
+                cursor = space.copyCursors[key],
+                onCursor = { cursor ->
+                    serializedTx {
+                        changeSpaceLocked(spaceId) {
+                            val next = if (cursor == null) it.copyCursors - key else it.copyCursors + (key to cursor)
+                            it.copy(copyCursors = next)
+                        }
+                    }
+                },
+            )
         } catch (e: CancellationException) {
             throw e
         } catch (e: SpaceHttpStatusException) {
@@ -755,7 +925,14 @@ private suspend fun AndroidHaydnBetaController.finishLeaving(spaceId: String, ca
  * [isSettled] says that no hub can have a newer list than [hubs].
  */
 internal suspend fun HttpSpaceClient.clearOut(
-    hub: String, main: String, spaceId: String, hubs: List<String>, sinceMs: Long, isSettled: Boolean = true,
+    hub: String,
+    main: String,
+    spaceId: String,
+    hubs: List<String>,
+    sinceMs: Long,
+    isSettled: Boolean = true,
+    cursor: CopyCursor? = null,
+    onCursor: suspend (CopyCursor?) -> Unit = {},
 ): Boolean {
     try {
         changeHubs(hub, spaceId, hubs, leaving = hub)
@@ -778,7 +955,8 @@ internal suspend fun HttpSpaceClient.clearOut(
         if (e.statusCode != 404 && e.statusCode != 403) throw e
         0L
     }
-    if (!copy(hub, main, spaceId, since, noNewRights = true) { true }.tookAll) return false
+    val copied = copy(hub, main, spaceId, since, noNewRights = true, budget = CopyBudget(), cursor = cursor, onCursor = onCursor) { true }
+    if (copied.paused || !copied.tookAll) return false
     // It has the only copy of some. A large Space takes several times.
     if (!bringFiles(hub, main, spaceId, 4 * FILES_PER_COPY).isAll) return false
     changeHubs(hub, spaceId, hubs, leaving = hub, erase = true)

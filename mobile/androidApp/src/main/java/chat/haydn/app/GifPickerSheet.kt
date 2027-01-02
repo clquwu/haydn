@@ -295,7 +295,7 @@ internal fun GifPickerSheet(
                     "" -> "trend"
                     else -> "search"
                 }
-                if (cache != null) items(matches, key = { "$prefix:${it.id}:${it.mediaUrl}" }) { item ->
+                if (cache != null) items(matches, key = { "$prefix:${it.id.length}:${it.id}:${it.mediaUrl}" }) { item ->
                     Box(Modifier.fillMaxWidth().aspectRatio(1f).clip(RoundedCornerShape(18.dp))) {
                         GifTile(
                             cache, item.previewUrl, item.title.ifBlank { "GIF" }, Modifier.matchParentSize(),

@@ -660,8 +660,14 @@ data class BetaSpace(
     val handover: SpaceHandover? = null,
     /** When the main hub was first seen to answer again without the posts from the meantime. 0 if it wasn't. */
     val mainBackSinceMs: Long = 0L,
+    /** When the main hub was last seen to list this Space. Used so a hostile backup cannot bypass the 7-day takeover guard. */
+    val mainSeenAtMs: Long = 0L,
     /** Since when this phone uses other hubs than the main one. 0 if it does, or if nobody noted it. */
     val leftMainAtMs: Long = 0L,
+    /** SHA-256 hashes of channel, body, and reply ID for posts and edits this account sent while away from the main hub. */
+    val sentAwayHashes: Map<String, String> = emptyMap(),
+    /** Resumable replication cursors keyed by `"$from|$to"`. */
+    val copyCursors: Map<String, CopyCursor> = emptyMap(),
     /** The invite code this account joined with while the main hub was away, until that one knows the account too. */
     val joinMainWith: String = "",
     val alerts: SpaceAlerts = SpaceAlerts.MENTIONS,
@@ -739,7 +745,25 @@ data class BetaSpace(
         if (isMine && !hubsCopiedByOwner) 0L else (hubsCopiedAtMs - SpaceCopy.OVERLAP_MS).coerceAtLeast(0L)
 
     /** Before a hub gets all of it again. If that stops halfway, nobody could tell later that the hub lacks the older messages. */
-    internal fun withNothingCopied(): BetaSpace = copy(hubsCopiedAtMs = 0L, leavingHubs = leavingHubs.mapValues { 0L })
+    internal fun withNothingCopied(): BetaSpace = copy(hubsCopiedAtMs = 0L, leavingHubs = leavingHubs.mapValues { 0L }, copyCursors = emptyMap())
+
+    /** Remembers a post or edit this account actually sent while away from the main hub so a hostile backup cannot forge one. */
+    internal fun notingSentAway(hub: String, channelId: String, eventId: String, body: String, replyToEventId: String?): BetaSpace {
+        if (hub == listedHubs.firstOrNull()) return this
+        val hash = awayPostHash(channelId, body, replyToEventId)
+        val next = LinkedHashMap(sentAwayHashes)
+        next.remove(eventId)
+        next[eventId] = hash
+        while (next.size > MAX_SENT_AWAY_HASHES) {
+            val firstKey = next.keys.firstOrNull() ?: break
+            next.remove(firstKey)
+        }
+        return copy(sentAwayHashes = next)
+    }
+
+    /** Forgets a deleted post so a hostile backup cannot make this phone resurrect it. */
+    internal fun forgettingSentAway(eventId: String): BetaSpace =
+        if (eventId !in sentAwayHashes) this else copy(sentAwayHashes = sentAwayHashes - eventId)
 
     /** How much its messages take, by channel. Most Spaces stay as they are when a message arrives. */
     internal val roomByChannel: Map<String, Long> by lazy(LazyThreadSafetyMode.PUBLICATION) {
@@ -775,6 +799,8 @@ data class BetaSpace(
             seenSeqByChannel = emptyMap(),
             seenChangeByChannel = emptyMap(),
             mainBackSinceMs = 0L,
+            mainSeenAtMs = if (listedHubs.firstOrNull() == hubUrl) 0L else mainSeenAtMs,
+            sentAwayHashes = if (listedHubs.firstOrNull() == hubUrl) emptyMap() else sentAwayHashes,
             leftMainAtMs = when (listedHubs.firstOrNull()) {
                 hubUrl -> 0L
                 activeHubUrl -> nowMs
@@ -887,7 +913,7 @@ data class BetaSpace(
             return copy(manifest = answer, manifestHub = BetaSpace(answer).listedHubs.firstOrNull() ?: hub)
         }
         if (isBehind) return this
-        val mainIsGone = leftMainAtMs > 0 && nowMs - maxOf(leftMainAtMs, mainBackSinceMs) > MAIN_GONE_MS
+        val mainIsGone = leftMainAtMs > 0 && nowMs - maxOf(leftMainAtMs, mainBackSinceMs, mainSeenAtMs) > MAIN_GONE_MS
         return copy(
             manifest = if (mainIsGone) answer else answer.copy(
                 founderAccountHex = manifest.founderAccountHex, adminAccounts = manifest.adminAccounts, activeHubs = manifest.activeHubs,
@@ -956,6 +982,40 @@ internal fun memberLeafHash(member: SpaceMemberInfo): ByteArray {
         off += len
     }
     return PlatformCrypto.sha256(buf)
+}
+
+/** Saved progress for a paused Space copy between two hubs. */
+@Serializable
+data class CopyCursor(
+    val sinceMs: Long = 0L,
+    val startedAtMs: Long = 0L,
+    val page: String = "",
+    val readable: Boolean = true,
+    val tookAll: Boolean = true,
+    val totalBytes: Long = 0L,
+)
+
+private const val MAX_SENT_AWAY_HASHES = 500
+
+/** SHA-256 hex digest of length-prefixed channel, body, and reply ID for verifying posts echoed by a backup hub. */
+internal fun awayPostHash(channelId: String, body: String, replyToEventId: String?): String {
+    val fields = listOf(
+        channelId.encodeToByteArray(),
+        body.encodeToByteArray(),
+        (replyToEventId ?: "").encodeToByteArray(),
+    )
+    val buf = ByteArray(fields.sumOf { 4 + it.size })
+    var off = 0
+    for (f in fields) {
+        val len = f.size
+        buf[off++] = ((len ushr 24) and 0xFF).toByte()
+        buf[off++] = ((len ushr 16) and 0xFF).toByte()
+        buf[off++] = ((len ushr 8) and 0xFF).toByte()
+        buf[off++] = (len and 0xFF).toByte()
+        f.copyInto(buf, off)
+        off += len
+    }
+    return PlatformCrypto.sha256(buf).toHexLower()
 }
 
 /**

@@ -315,7 +315,14 @@ class SpaceCopiesTest {
         val tokens = ConcurrentHashMap(listOf(main, backup).associate { "${it.url}|bob" to ("token" to Long.MAX_VALUE) })
         val client = HttpSpaceClient("bob", tokensByHub = tokens)
         val channels = listOf(SpaceChannelInfo("general", "General", privacyTier = SpaceChannelPrivacyTier.MEMBERS_ONLY))
-        val away = BetaSpace(space.copy(channels = channels, activeHubs = listOf(main.url, backup.url)), activeHubUrl = backup.url)
+        fun hashesOf(vararg posts: SpaceMessageInfo) = posts.associate { it.eventId to awayPostHash("general", it.body, it.replyToEventId) }
+        val baseHashes = hashesOf(
+            post("bobs", "bob", 2, "Mine"),
+            post("own", "bob", 1),
+            post("on the earlier one", "bob", 1),
+            post("old own", "bob", 2),
+        )
+        val away = BetaSpace(space.copy(channels = channels, activeHubs = listOf(main.url, backup.url)), activeHubUrl = backup.url, sentAwayHashes = baseHashes)
         suspend fun mayGoBack(from: BetaSpace = away) = client.bringPostsTo(main.url, from, now) == true
 
         // Nobody has brought Ann's post yet. Bob's own one goes there from his phone, once.
@@ -349,7 +356,7 @@ class SpaceCopiesTest {
         backup.posts += bobs + anns
         main.posts.clear()
         main.posts += anns.mapIndexed { i, it -> it.copy(seq = 1L + i) }
-        assertTrue(mayGoBack())
+        assertTrue(mayGoBack(away.copy(sentAwayHashes = baseHashes + hashesOf(*bobs.toTypedArray()))))
         assertEquals(500, main.posts.map { it.eventId }.toSet().size)
 
         // Bob's own post is behind many that others have brought, and one is on the hub he used before that one failed too.
@@ -396,7 +403,10 @@ class SpaceCopiesTest {
         backup.posts += post("own", "bob", 1)
 
         // Slow mode in one channel doesn't keep the others waiting.
-        val both = away.copy(manifest = away.manifest.copy(channels = channels + channels.single().copy(channelId = "other", name = "Other")))
+        val both = away.copy(
+            manifest = away.manifest.copy(channels = channels + channels.single().copy(channelId = "other", name = "Other")),
+            sentAwayHashes = mapOf("own" to awayPostHash("other", "own", null)),
+        )
         main.posts.clear()
         main.slow = "/general/"
         assertEquals(null, client.bringPostsTo(main.url, both, now))
@@ -655,10 +665,9 @@ class SpaceCopiesTest {
             me = "me",
             tokensByHub = ConcurrentHashMap(mapOf("${hub.url}|me" to ("token" to Long.MAX_VALUE))),
         )
-        assertFailsWith<java.io.IOException> {
-            client.copy(hub.url, hub.url, "s", 0L, budget = CopyBudget(maxPages = 3)) { false }
-        }
-        // Fetches page 4 and aborts before applying it once the 3-page budget is exceeded.
+        val result = client.copy(hub.url, hub.url, "s", 0L, budget = CopyBudget(maxPages = 3)) { false }
+        assertTrue(result.paused)
+        // Fetches page 4 and pauses before applying it once the 3-page budget is exceeded.
         assertEquals(4, page.get())
     }
 
@@ -706,5 +715,98 @@ class SpaceCopiesTest {
         timeBudget.recordPage(10L)
         fakeNow = 6_001L
         assertFailsWith<java.io.IOException> { timeBudget.recordPage(10L) }
+    }
+
+    @Test
+    fun hostileBackupCannotForgeUserPostsOnMainHub() = runBlocking {
+        val now = 1_000_000_000_000L
+        fun post(id: String, by: String, seq: Long, body: String) =
+            SpaceMessageInfo(seq, "s", "general", id, by, by, createdAtMs = now - 1_000 + seq, body = body, privacyTier = SpaceChannelPrivacyTier.MEMBERS_ONLY)
+        val mainPosts = java.util.concurrent.CopyOnWriteArrayList<SpaceMessageInfo>()
+        val backupPosts = listOf(
+            post("real", "bob", 1, "Honest post"),
+            post("forged", "bob", 2, "I never wrote this"),
+            post("tampered", "bob", 3, "Modified text"),
+        )
+        val main = localServer().onRequest { socket, head, body ->
+            when {
+                "/digests" in head -> socket.reply("200 OK", Json.encodeToString(listOf(SpaceDigestInfo("s", "general", 0, 0, latestAtMs = 0L))).toByteArray())
+                head.startsWith("GET") -> socket.reply("200 OK", Json.encodeToString(SpaceEventsPage(mainPosts.toList(), emptyList(), 0, 0, latestSeq = 0)).toByteArray())
+                else -> {
+                    val sent = parsed(body)
+                    val new = post(sent.getValue("client_event_id").jsonPrimitive.content, "bob", 1, sent.getValue("body").jsonPrimitive.content)
+                    mainPosts += new
+                    socket.reply("200 OK", Json.encodeToString(new).toByteArray())
+                }
+            }
+        }.also { servers += it }
+        val backup = localServer().onRequest { socket, head, _ ->
+            if ("/digests" in head) socket.reply("200 OK", Json.encodeToString(listOf(SpaceDigestInfo("s", "general", 3, 3, latestAtMs = now))).toByteArray())
+            else socket.reply("200 OK", Json.encodeToString(SpaceEventsPage(backupPosts, emptyList(), 0, 0, latestSeq = 3)).toByteArray())
+        }.also { servers += it }
+        val client = HttpSpaceClient("bob", tokensByHub = ConcurrentHashMap(listOf(main, backup).associate { "${it.url}|bob" to ("token" to Long.MAX_VALUE) }))
+        val channels = listOf(SpaceChannelInfo("general", "General", privacyTier = SpaceChannelPrivacyTier.MEMBERS_ONLY))
+        val away = BetaSpace(
+            space.copy(channels = channels, activeHubs = listOf(main.url, backup.url)),
+            activeHubUrl = backup.url,
+            sentAwayHashes = mapOf(
+                "real" to awayPostHash("general", "Honest post", null),
+                "tampered" to awayPostHash("general", "Original text", null),
+            ),
+        )
+        assertEquals(false, client.bringPostsTo(main.url, away, now))
+        assertEquals(listOf("real" to "Honest post"), mainPosts.map { it.eventId to it.body })
+    }
+
+    @Test
+    fun missingPostsRejectsOversizedPages() = runBlocking {
+        val now = 1_000_000_000_000L
+        fun post(id: String, seq: Long, body: String = "x") =
+            SpaceMessageInfo(seq, "s", "general", id, "bob", "bob", createdAtMs = now - 1_000 + seq, body = body, privacyTier = SpaceChannelPrivacyTier.MEMBERS_ONLY)
+        val tooMany = List(201) { post("p$it", 1L + it) }
+        val tooBig = listOf(post("huge", 1, "a".repeat(1_000_100)))
+        val current = java.util.concurrent.atomic.AtomicReference(tooMany)
+        val backup = localServer().onRequest { socket, head, _ ->
+            if ("/digests" in head) socket.reply("200 OK", Json.encodeToString(listOf(SpaceDigestInfo("s", "general", 201, 201, latestAtMs = now))).toByteArray())
+            else socket.reply("200 OK", Json.encodeToString(SpaceEventsPage(current.get(), emptyList(), 0, 0, latestSeq = 201)).toByteArray())
+        }.also { servers += it }
+        val main = localServer().onRequest { socket, head, _ ->
+            if (head.startsWith("GET")) socket.reply("200 OK", Json.encodeToString(SpaceEventsPage(emptyList(), emptyList(), 0, 0, latestSeq = 0)).toByteArray())
+            else socket.reply("404 Not Found")
+        }.also { servers += it }
+        val client = HttpSpaceClient("bob", tokensByHub = ConcurrentHashMap(listOf(main, backup).associate { "${it.url}|bob" to ("token" to Long.MAX_VALUE) }))
+        val channels = listOf(SpaceChannelInfo("general", "General", privacyTier = SpaceChannelPrivacyTier.MEMBERS_ONLY))
+        val away = BetaSpace(space.copy(channels = channels, activeHubs = listOf(main.url, backup.url)), activeHubUrl = backup.url)
+        assertEquals(null, client.bringPostsTo(main.url, away, now))
+        current.set(tooBig)
+        assertEquals(null, client.bringPostsTo(main.url, away, now))
+    }
+
+    @Test
+    fun copyPausesAtBudgetAndResumesFromSavedCursor() = runBlocking {
+        val (from, to) = Hub("p1" to 10L, "p2" to 20L, "p3" to 30L) to Hub()
+        from.inParts = true
+        val client = client(from, to)
+        var saved: CopyCursor? = null
+        val first = client.copy(
+            from.url, to.url, "s", 0L,
+            budget = CopyBudget(maxPages = 2),
+            cursor = saved,
+            onCursor = { saved = it },
+        ) { true }
+        assertTrue(first.paused)
+        assertTrue(saved != null && saved!!.page.isNotEmpty())
+        assertEquals(setOf("p3", "p2"), to.messages.keys.toSet())
+
+        val second = client.copy(
+            from.url, to.url, "s", 0L,
+            budget = CopyBudget(maxPages = 5),
+            cursor = saved,
+            onCursor = { saved = it },
+        ) { true }
+        assertFalse(second.paused)
+        assertTrue(second.hasAll(byOwner = true))
+        assertEquals(null, saved)
+        assertEquals(setOf("p3", "p2", "p1"), to.messages.keys.toSet())
     }
 }
