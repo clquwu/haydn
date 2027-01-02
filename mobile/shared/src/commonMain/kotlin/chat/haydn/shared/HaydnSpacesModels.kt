@@ -745,7 +745,7 @@ data class BetaSpace(
         if (isMine && !hubsCopiedByOwner) 0L else (hubsCopiedAtMs - SpaceCopy.OVERLAP_MS).coerceAtLeast(0L)
 
     /** Before a hub gets all of it again. If that stops halfway, nobody could tell later that the hub lacks the older messages. */
-    internal fun withNothingCopied(): BetaSpace = copy(hubsCopiedAtMs = 0L, leavingHubs = leavingHubs.mapValues { 0L }, copyCursors = emptyMap())
+    internal fun withNothingCopied(): BetaSpace = copy(hubsCopiedAtMs = 0L, leavingHubs = leavingHubs.mapValues { 0L })
 
     /** Remembers a post or edit this account actually sent while away from the main hub so a hostile backup cannot forge one. */
     internal fun notingSentAway(hub: String, channelId: String, eventId: String, body: String, replyToEventId: String?): BetaSpace {
@@ -993,6 +993,8 @@ data class CopyCursor(
     val readable: Boolean = true,
     val tookAll: Boolean = true,
     val totalBytes: Long = 0L,
+    val done: Boolean = false,
+    val sameSettings: Boolean = false,
 )
 
 private const val MAX_SENT_AWAY_HASHES = 500

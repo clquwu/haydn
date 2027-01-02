@@ -350,13 +350,14 @@ class SpaceCopiesTest {
         assertFalse(mayGoBack())
         backup.down = false
 
-        // Several pages, the newest of which somebody else's phone has brought in part.
+        // Several pages, the newest of which somebody else's phone has brought in part. Must arrive oldest-first.
         val (bobs, anns) = List(450) { post("bob$it", "bob", 1L + it) } to List(50) { post("ann$it", "ann", 451L + it) }
         backup.posts.clear()
         backup.posts += bobs + anns
         main.posts.clear()
         main.posts += anns.mapIndexed { i, it -> it.copy(seq = 1L + i) }
         assertTrue(mayGoBack(away.copy(sentAwayHashes = baseHashes + hashesOf(*bobs.toTypedArray()))))
+        assertEquals(bobs.map { it.eventId }, main.posts.filter { it.authorAccountHex == "bob" }.map { it.eventId })
         assertEquals(500, main.posts.map { it.eventId }.toSet().size)
 
         // Bob's own post is behind many that others have brought, and one is on the hub he used before that one failed too.
@@ -764,7 +765,7 @@ class SpaceCopiesTest {
         fun post(id: String, seq: Long, body: String = "x") =
             SpaceMessageInfo(seq, "s", "general", id, "bob", "bob", createdAtMs = now - 1_000 + seq, body = body, privacyTier = SpaceChannelPrivacyTier.MEMBERS_ONLY)
         val tooMany = List(201) { post("p$it", 1L + it) }
-        val tooBig = listOf(post("huge", 1, "a".repeat(1_000_100)))
+        val tooBig = listOf(post("huge", 1, "a".repeat(2_000_100)))
         val current = java.util.concurrent.atomic.AtomicReference(tooMany)
         val backup = localServer().onRequest { socket, head, _ ->
             if ("/digests" in head) socket.reply("200 OK", Json.encodeToString(listOf(SpaceDigestInfo("s", "general", 201, 201, latestAtMs = now))).toByteArray())
@@ -808,5 +809,99 @@ class SpaceCopiesTest {
         assertTrue(second.hasAll(byOwner = true))
         assertEquals(null, saved)
         assertEquals(setOf("p3", "p2", "p1"), to.messages.keys.toSet())
+    }
+
+    @Test
+    fun copyResumesIntoRestoredHubThatRejectsSinceGreaterThanZero() = runBlocking {
+        val (from, to) = Hub("p1" to 10L, "p2" to 20L, "p3" to 30L) to Hub()
+        from.inParts = true
+        to.lacksMessages = true
+        val client = client(from, to)
+        var saved: CopyCursor? = null
+        val first = client.copy(
+            from.url, to.url, "s", 0L,
+            budget = CopyBudget(maxPages = 2),
+            cursor = saved,
+            onCursor = { saved = it },
+        ) { true }
+        assertTrue(first.paused)
+        assertTrue(saved != null && !saved!!.done)
+
+        // Even while the destination still rejects since > 0, resuming finishes without deleting the cursor on 404.
+        to.lacksMessages = true
+        val second = client.copy(
+            from.url, to.url, "s", 0L,
+            budget = CopyBudget(maxPages = 5),
+            cursor = saved,
+            onCursor = { saved = it },
+        ) { true }
+        assertFalse(second.paused)
+        assertTrue(second.hasAll(byOwner = true))
+        assertEquals(null, saved)
+        assertEquals(setOf("p3", "p2", "p1"), to.messages.keys.toSet())
+    }
+
+    @Test
+    fun keepDoneSkipsAlreadyFinishedDirectionWhileOtherResumes() = runBlocking {
+        val (main, backup) = Hub("m1" to 10L, "m2" to 20L, "m3" to 30L) to Hub("b1" to 40L)
+        main.inParts = true
+        val client = client(main, backup)
+        var bToMCursor: CopyCursor? = null
+        var mToBCursor: CopyCursor? = null
+
+        val bDone = client.copy(backup.url, main.url, "s", 0L, budget = CopyBudget(maxPages = 5), cursor = bToMCursor, onCursor = { bToMCursor = it }, keepDone = true) { true }
+        assertFalse(bDone.paused)
+        assertTrue(bToMCursor?.done == true)
+
+        val mFirst = client.copy(main.url, backup.url, "s", 0L, budget = CopyBudget(maxPages = 2), cursor = mToBCursor, onCursor = { mToBCursor = it }, keepDone = true) { true }
+        assertTrue(mFirst.paused)
+
+        // Re-running finished direction returns immediately without hitting the hub again.
+        backup.damaged = true
+        val bSkipped = client.copy(backup.url, main.url, "s", 0L, budget = CopyBudget(maxPages = 5), cursor = bToMCursor, onCursor = { bToMCursor = it }, keepDone = true) { true }
+        assertFalse(bSkipped.paused)
+        assertTrue(bSkipped.hasAll(byOwner = true))
+        backup.damaged = false
+
+        val mDone = client.copy(main.url, backup.url, "s", 0L, budget = CopyBudget(maxPages = 5), cursor = mToBCursor, onCursor = { mToBCursor = it }, keepDone = true) { true }
+        assertFalse(mDone.paused)
+        assertTrue(mToBCursor?.done == true)
+        assertEquals(setOf("m1", "m2", "m3", "b1"), backup.messages.keys.toSet())
+    }
+
+    @Test
+    fun bringPostsToStopsWhenOutageBudgetIsExhausted() = runBlocking {
+        val now = 1_000_000_000_000L
+        val calls = java.util.concurrent.atomic.AtomicInteger()
+        val channels = (1..10).map { SpaceChannelInfo("c$it", "C$it", privacyTier = SpaceChannelPrivacyTier.MEMBERS_ONLY) }
+        val backup = localServer().onRequest { socket, head, _ ->
+            calls.incrementAndGet()
+            if ("/digests" in head) socket.reply("200 OK", Json.encodeToString(channels.map { SpaceDigestInfo("s", it.channelId, 5, 5, latestAtMs = now) }).toByteArray())
+            else socket.reply("200 OK", Json.encodeToString(SpaceEventsPage(emptyList(), emptyList(), 0, 0, latestSeq = 5)).toByteArray())
+        }.also { servers += it }
+        val main = localServer().onRequest { socket, _, _ ->
+            calls.incrementAndGet()
+            socket.reply("200 OK", Json.encodeToString(SpaceEventsPage(emptyList(), emptyList(), 0, 0, latestSeq = 0)).toByteArray())
+        }.also { servers += it }
+        val client = HttpSpaceClient("bob", tokensByHub = ConcurrentHashMap(listOf(main, backup).associate { "${it.url}|bob" to ("token" to Long.MAX_VALUE) }))
+        val away = BetaSpace(space.copy(channels = channels, activeHubs = listOf(main.url, backup.url)), activeHubUrl = backup.url)
+        assertEquals(null, client.bringPostsTo(main.url, away, now, budget = OutageBudget(maxRequests = 4)))
+        assertTrue(calls.get() <= 5, "calls=${calls.get()}")
+    }
+
+    @Test
+    fun copyToNewPausesWithNotDoneExceptionAndResumesOnRetry() = runBlocking {
+        val (source, fresh) = Hub("a1" to 10L, "a2" to 20L, "a3" to 30L) to Hub()
+        source.inParts = true
+        fresh.isNew = true
+        val client = client(source, fresh)
+        var saved: CopyCursor? = null
+        assertFailsWith<NotDoneException> {
+            client.copyToNew(source.url, fresh.url, "s", budget = CopyBudget(maxPages = 2), cursor = saved, onCursor = { saved = it }) {}
+        }
+        assertTrue(saved != null && !saved!!.done)
+        assertEquals(true, client.copyToNew(source.url, fresh.url, "s", budget = CopyBudget(maxPages = 5), cursor = saved, onCursor = { saved = it }) {})
+        assertEquals(null, saved)
+        assertEquals(setOf("a1", "a2", "a3"), fresh.messages.keys.toSet())
     }
 }
