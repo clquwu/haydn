@@ -666,7 +666,7 @@ data class BetaSpace(
     val leftMainAtMs: Long = 0L,
     /** SHA-256 hashes of channel, body, and reply ID for posts and edits this account sent while away from the main hub. */
     val sentAwayHashes: Map<String, String> = emptyMap(),
-    /** Resumable replication cursors keyed by `"$from|$to"`. */
+    /** Resumable replication cursors keyed by `"$from|$to"`, `"leave|$hub|$main"`, or `"add|$source|$hub"`. */
     val copyCursors: Map<String, CopyCursor> = emptyMap(),
     /** The invite code this account joined with while the main hub was away, until that one knows the account too. */
     val joinMainWith: String = "",
@@ -995,6 +995,7 @@ data class CopyCursor(
     val totalBytes: Long = 0L,
     val done: Boolean = false,
     val sameSettings: Boolean = false,
+    val resumeSinceMs: Long = 0L,
 )
 
 private const val MAX_SENT_AWAY_HASHES = 500

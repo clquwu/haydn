@@ -842,31 +842,74 @@ class SpaceCopiesTest {
     }
 
     @Test
-    fun keepDoneSkipsAlreadyFinishedDirectionWhileOtherResumes() = runBlocking {
+    fun keepDoneCopiesIncrementallyWhileOtherDirectionResumes() = runBlocking {
+        val base = SpaceCopy.OVERLAP_MS * 10
+        var clock = base
         val (main, backup) = Hub("m1" to 10L, "m2" to 20L, "m3" to 30L) to Hub("b1" to 40L)
         main.inParts = true
         val client = client(main, backup)
         var bToMCursor: CopyCursor? = null
         var mToBCursor: CopyCursor? = null
 
-        val bDone = client.copy(backup.url, main.url, "s", 0L, budget = CopyBudget(maxPages = 5), cursor = bToMCursor, onCursor = { bToMCursor = it }, keepDone = true) { true }
+        val bDone = client.copy(backup.url, main.url, "s", 0L, budget = CopyBudget(maxPages = 5), cursor = bToMCursor, onCursor = { bToMCursor = it }, keepDone = true, nowMs = { clock }) { true }
         assertFalse(bDone.paused)
         assertTrue(bToMCursor?.done == true)
 
-        val mFirst = client.copy(main.url, backup.url, "s", 0L, budget = CopyBudget(maxPages = 2), cursor = mToBCursor, onCursor = { mToBCursor = it }, keepDone = true) { true }
+        val mFirst = client.copy(main.url, backup.url, "s", 0L, budget = CopyBudget(maxPages = 2), cursor = mToBCursor, onCursor = { mToBCursor = it }, keepDone = true, nowMs = { clock }) { true }
         assertTrue(mFirst.paused)
 
-        // Re-running finished direction returns immediately without hitting the hub again.
+        // A new post on backup arrives while main->backup is still resuming: it MUST still copy incrementally.
+        clock = base + 100L
+        backup.messages["b2"] = base + 50L
+        val bIncremental = client.copy(backup.url, main.url, "s", 0L, budget = CopyBudget(maxPages = 5), cursor = bToMCursor, onCursor = { bToMCursor = it }, keepDone = true, nowMs = { clock }) { true }
+        assertFalse(bIncremental.paused)
+        assertTrue("b2" in main.messages.keys, "new post after done must still copy incrementally")
+
+        // A damaged copy clears done so the next round retries instead of assuming completeness.
         backup.damaged = true
-        val bSkipped = client.copy(backup.url, main.url, "s", 0L, budget = CopyBudget(maxPages = 5), cursor = bToMCursor, onCursor = { bToMCursor = it }, keepDone = true) { true }
-        assertFalse(bSkipped.paused)
-        assertTrue(bSkipped.hasAll(byOwner = true))
+        val bDamaged = client.copy(backup.url, main.url, "s", 0L, budget = CopyBudget(maxPages = 5), cursor = bToMCursor, onCursor = { bToMCursor = it }, keepDone = true, nowMs = { clock }) { true }
+        assertFalse(bDamaged.hasAll(byOwner = true))
+        assertEquals(null, bToMCursor)
         backup.damaged = false
 
-        val mDone = client.copy(main.url, backup.url, "s", 0L, budget = CopyBudget(maxPages = 5), cursor = mToBCursor, onCursor = { mToBCursor = it }, keepDone = true) { true }
+        val mDone = client.copy(main.url, backup.url, "s", 0L, budget = CopyBudget(maxPages = 5), cursor = mToBCursor, onCursor = { mToBCursor = it }, keepDone = true, nowMs = { clock }) { true }
         assertFalse(mDone.paused)
         assertTrue(mToBCursor?.done == true)
-        assertEquals(setOf("m1", "m2", "m3", "b1"), backup.messages.keys.toSet())
+        assertEquals(setOf("m1", "m2", "m3", "b1", "b2"), backup.messages.keys.toSet())
+    }
+
+    @Test
+    fun hasActiveAddCursorProtectsPausedAddUntilExpired() {
+        val now = 10_000_000_000L
+        val s = BetaSpace(
+            space.copy(activeHubs = listOf("https://main.example")),
+            copyCursors = mapOf("add|https://main.example|https://new.example" to CopyCursor(sinceMs = 0L, startedAtMs = now - 60_000L, page = "p1")),
+        )
+        assertTrue(s.hasActiveAddCursor("https://new.example", now))
+        assertFalse(s.hasActiveAddCursor("https://other.example", now))
+        assertFalse(s.hasActiveAddCursor("https://new.example", now + 8L * 24 * 60 * 60_000L))
+    }
+
+    @Test
+    fun fourOhFourOnOneBackupDoesNotWipeOtherBackupsCursor() = runBlocking {
+        val (main, healthy) = Hub("p1" to 10L, "p2" to 20L, "p3" to 30L) to Hub()
+        val missing = Hub().also { it.lacksMessages = true }
+        main.inParts = true
+        val client = client(main, healthy, missing)
+        val copiedAt = SpaceCopy.OVERLAP_MS + 10L
+        val s = BetaSpace(space.copy(activeHubs = listOf(main.url, healthy.url, missing.url)), hubsCopiedAtMs = copiedAt, hubsCopiedByOwner = true, me = "me")
+        val saved = ConcurrentHashMap<String, CopyCursor>()
+        saved["${main.url}|${healthy.url}"] = CopyCursor(sinceMs = 10L, startedAtMs = System.currentTimeMillis(), page = "2", readable = true, tookAll = true, totalBytes = 10L, done = false, sameSettings = true, resumeSinceMs = 10L)
+        var filledCalled = false
+        client.copyBetween(
+            space = s,
+            main = main.url,
+            getCursor = { from, to -> saved["$from|$to"] },
+            saveCursor = { from, to, c -> if (c == null) saved.remove("$from|$to") else saved["$from|$to"] = c },
+            beforeFilling = { filledCalled = true },
+        )
+        assertTrue(filledCalled)
+        assertTrue(saved["${main.url}|${healthy.url}"]?.done == true, "healthy backup cursor must survive beforeFilling")
     }
 
     @Test
