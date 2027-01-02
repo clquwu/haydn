@@ -4,7 +4,7 @@
 
 Read [AGENTS.md](../AGENTS.md) for the rules, then this file. [HAYDN-UNIFIED-PLAN.md](HAYDN-UNIFIED-PLAN.md) has the background.
 
-**Two repositories:** this one holds the apps. The servers and their Rust code (`core/haydn-core`, `core/haydn-quil-client`, `services/`) are in `haydn-nodes`, expected next to this folder.
+**Two repositories:** this one holds the apps. The servers and their Rust code (`core/haydn-core`, `services/`) are in `haydn-nodes`, expected next to this folder.
 
 ## Current Project State
 
@@ -14,7 +14,7 @@ Read [AGENTS.md](../AGENTS.md) for the rules, then this file. [HAYDN-UNIFIED-PLA
 | **Coppice PQ E2EE SDK** | **Our own version, pinned & verified**: upstream `d26be6f` plus our open pull requests, in `core/vendor/coppice-client` (392/392 `engine-origin.json` hashes verified; `arm64-v8a` + `x86_64` `libcoppice_mobile.so` & `libcoppice_mobile_jni.so` built with NDK API 28 + 16 KiB ELF alignment) | [core/COPPICE-PIN.md](../core/COPPICE-PIN.md) · `core/vendor/coppice-client` |
 | **Android UI Design System** | **Locked & compiling** (`Material 3 Expressive 1.5.0`, Lumen base + Android 12+ Dynamic Phone Color + Koto `Unread`/`Earlier` grouping + `HorizontalFloatingToolbar` + floating pill composer with Voice Note & reactions, WCAG AA + Paparazzi tested) | `mobile/designSystem/src/main/java/chat/haydn/ui/haydn/` · renders in `docs/design/` |
 | **KMP Shared Engine (`mobile/shared`)** | **Built & tested (M1/Beta Android)** — BIP39 24-word seed, `AndroidHaydnBetaController` single-writer Coppice JNI (`CoppiceAccount`/`Owner`/`Bootstrap`/`Endpoint`), multi-operator `HttpRelayClient`, `AndroidEncryptedStateStore` (`noBackupFilesDir`), `AndroidVoiceRecorder` (tap-to-record/pause/review), `SafetyCode` | `mobile/shared/` · `mobile/androidApp/` · [docs/BETA-QUICKSTART.md](BETA-QUICKSTART.md) |
-| **Rust Core (`core/haydn-core`)** | **P0.2, P0.3, P0.4 PASS** — 108/108 crash-retry DM cycles (0 dupes, 0 revoked sends), Dispatch vs. Replicated Coppice Relay conformance decided, upstream purge & seed-free browser gates verified | haydn-nodes: `core/haydn-core/` · `docs/P0-CONFORMANCE-REPORT.md` |
+| **Rust Core (`core/haydn-core`)** | **P0.2, P0.3, P0.4 PASS** — 108/108 crash-retry DM cycles (0 dupes, 0 revoked sends), Dispatch vs. Replicated Coppice Relay conformance decided, upstream purge & seed-free browser gates verified | haydn-nodes: `core/haydn-core/` |
 | **Beta Relay (`services/haydn-relay`)** | **Built & E2E HTTP PQ tested** — SQLite-backed Coppice `ReplicaServer`, Falcon `AccountStatement` registry, single-use zero-preview-consumption invite landing `/i/{token}`, sealed owner RPC bridge, 7-day encrypted media blobs | haydn-nodes: `services/haydn-relay/` |
 | **Browser (`web/`)** | **Built**: shows the chats of a linked phone, which stays the only one that can read and send. Hidden in the first version of the app (`-Phaydn.linkedBrowser=true` shows it), until it had a security review of its own | `web/` |
 
@@ -105,7 +105,7 @@ A server that takes a message and drops it is noticed (`MessageCounts.kt`, `Beta
 
 Since 28 December 2026 a group has a key of its own, made by its owner's phone and sent through the private chats. Members read one box on two servers, or on one if its owner turned off chats on two servers or no second one can be used. The encryption is in `GroupBoxFormat.kt`, the rules in `GroupSecrets.kt`, and what needs a server in `BetaControllerGroupBoxes.kt`. The description, with what it doesn't protect against, is `docs/GROUPS.md` in `haydn-nodes`. This is an exception to the rule in AGENTS.md about using only the SDK for encryption, which the owner approved on 28 December 2026: the SDK's own groups can't be changed often enough above 32 people.
 
-- A group can have GROUP_SIZE people. While none of its servers answers, it goes on over Quilibrium (`GroupsOnNodes.kt`): each letter once for everybody, in an inbox that comes from the group's key. New files, calls and people who are added wait for a server. The phone test is `three-group-nodes.test.ts`. It needs three phones and private nodes.
+- A group can have 250 people. While none of its servers answers, it goes on over Quilibrium (`GroupsOnNodes.kt`): each letter once for everybody, in an inbox that comes from the group's key. New files, calls and people who are added wait for a server. The phone test is `three-group-nodes.test.ts`. It needs three phones and private nodes.
 - Only the owner's phone changes the group. If it is lost, the group can only be read until the owner restores the account. The new phone then makes a new key for the same group, see `docs/GROUPS.md` in `haydn-nodes`.
 
 ## Who decides about a Space

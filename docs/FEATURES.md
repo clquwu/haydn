@@ -25,7 +25,7 @@
 - When the servers lose a photo or file, the phone of the sender sends it again by itself: "Getting this photo again…"
 - Answer or mark as read from an alert. Alerts only show messages while the phone is unlocked, and a switch turns that off
 - Typing indicator, on by default. Read receipts, on by default
-- Notes to self, which stay on this phone
+- Notes to self. They are sent to nobody. With message backup on, their text is in your encrypted backup. Photos, files and voice notes in them stay on this phone
 - Disappearing messages, mute, pin, mark as unread, block
 - Delete a chat, a group or all notes: here at once and in the backup usually within 8 hours. What you sent still arrives, and the others keep what they have
 - When a server loses a message, the phones notice and send it again. If that fails, the chat says so
@@ -34,7 +34,7 @@
 - Audio and video calls
 
 **Groups**
-- 2 to GROUP_SIZE people with one shared key, and everything a chat has. Files always go over the servers, up to 50 MB. Lost ones over 7 MB aren't sent again
+- 2 to 250 people with one shared key, and everything a chat has. Files always go over the servers, up to 50 MB. Lost ones over 7 MB aren't sent again
 - Whoever made the group adds, removes and renames. Everybody can leave
 - Calls for up to 8 of its members, with up to 4 cameras at a time
 
@@ -65,7 +65,7 @@ What the other apps have is mostly general knowledge, not checked one by one tod
 
 | Missing in Haydn | Who has it | Planned |
 | :--- | :--- | :--- |
-| Groups with more than GROUP_SIZE people | All six. Signal 1,000, WhatsApp 1,024 | Not yet |
+| Groups with more than 250 people | All six. Signal 1,000, WhatsApp 1,024 | Not yet |
 | Several people who can add and remove in a group | All six | Not yet. Only the phone of its maker can |
 | Files over 50 MB while the other phone is off | WhatsApp and Telegram 2 GB, Signal 100 MB | Not yet |
 | iPhone | All six | After launch |
@@ -78,4 +78,3 @@ What the other apps have is mostly general knowledge, not checked one by one tod
 | Polls, threads, events | Discord, partly WhatsApp and Telegram | After launch |
 | Encrypted voice channels in communities | Discord | No, decided on 27 December 2026 |
 | Stickers, own emoji, bots, stories | Telegram, Discord, partly the others | Bots and own emoji: no |
-| A keyboard that doesn't learn from private chats | Signal | Not yet, a small change |

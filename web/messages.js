@@ -4,7 +4,7 @@ const RETRY_MS = 8_000;
 const utf8 = new TextEncoder();
 const bytes = (text) => utf8.encode(text).length;
 
-/** What fits into one message on the phone. A group's messages travel inside other messages, so there is less room. */
+/** What fits into one message on the phone. Groups have a lower limit here. */
 export const tooLong = (text, group) =>
   bytes(text) > 28 * 1024 || bytes(JSON.stringify(text)) > (group ? 7_700 : 32_000);
 

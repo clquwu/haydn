@@ -74,6 +74,7 @@ A debug build looks for some files in its own folder, so that a test doesn't hav
 - `files/sound-always`: disables WebRTC DTX (`usedtx=0`) so mute tests can tell unmuted audio from silence even on `-no-audio` emulators.
 - `files/saves-due`: forces periodic backup/record saves to become due immediately (used by `9-short-uses` / restore tests).
 - `files/address-servers`: overrides the relay URLs for address-list / server-list tests without changing saved account data.
+- `files/contacts-extra`: injects synthetic contacts on the next contact-list sync to test multi-page contact-list backup and restore (used by `9-long-list`).
 
 ## Tests that need more than this
 
