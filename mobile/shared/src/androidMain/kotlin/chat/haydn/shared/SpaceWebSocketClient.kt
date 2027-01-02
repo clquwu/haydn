@@ -143,7 +143,7 @@ internal class SpaceWebSocketClient(
     private fun command(vararg fields: Pair<String, String>) =
         JsonObject(fields.associate { (name, value) -> name to JsonPrimitive(value) }).toString()
 
-    private fun saysOk(reply: String) = json.parseToJsonElement(reply).jsonObject["ok"]?.jsonPrimitive?.booleanOrNull == true
+    private fun saysOk(reply: String) = json.readAnswer(reply).jsonObject["ok"]?.jsonPrimitive?.booleanOrNull == true
 
     private suspend fun dispatchIncomingText(
         text: String,
@@ -155,7 +155,7 @@ internal class SpaceWebSocketClient(
         onResyncRequired: suspend () -> Unit,
         onRefused: suspend (error: String) -> Unit,
     ) {
-        val obj = runCatching { json.parseToJsonElement(text).jsonObject }.getOrNull() ?: return
+        val obj = runCatching { json.readAnswer(text).jsonObject }.getOrNull() ?: return
         fun textOf(name: String) = (obj[name] as? JsonPrimitive)?.contentOrNull.orEmpty()
         if ("error" in obj) return onRefused(textOf("error"))
         when (textOf("type")) {

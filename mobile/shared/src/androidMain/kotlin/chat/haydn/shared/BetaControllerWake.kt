@@ -129,7 +129,11 @@ suspend fun AndroidHaydnBetaController.checkWake(relayUrl: String, channels: Lis
     val relay = relayClient()
     val call = activeCall.value
     val callAgeMs = call.began?.elapsedNow()?.inWholeMilliseconds
-    val answers = askForWake(relayUrl, channels, secondWakeServers, ::wakeQuestions) { server, those -> relay.checkWake(those, server) }
+    val answers = try {
+        askForWake(relayUrl, channels, secondWakeServers, ::wakeQuestions) { server, those -> relay.checkWake(those, server) }
+    } catch (e: StackOverflowError) {
+        throw IOException("The answer can't be read", e)
+    }
     if (callAgeMs != null) endIfOtherHungUp(call, callAgeMs, answers)
     return answers
 }
@@ -144,6 +148,8 @@ suspend fun AndroidHaydnBetaController.awaitWake(relayUrl: String, channels: Lis
     else holdForNews { relay.awaitWake(channels, relayUrl, last?.report?.now, it) }
     listOf(WakeAnswer(relayUrl, channels, report))
 } catch (_: IOException) {
+    checkWake(relayUrl, channels)
+} catch (_: StackOverflowError) {
     checkWake(relayUrl, channels)
 }
 

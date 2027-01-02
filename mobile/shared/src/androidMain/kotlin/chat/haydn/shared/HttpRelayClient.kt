@@ -356,7 +356,7 @@ class HttpRelayClient(
                 extraHeaders = mapOf("X-Haydn-Companion-Token" to tokenHex),
             )
             if (code !in 200..299) throw IOException("Browser channel poll failed (HTTP $code)")
-            val items = org.json.JSONArray(body.toString(Charsets.UTF_8))
+            val items = org.json.JSONArray(requireShallowJson(body.toString(Charsets.UTF_8)))
             List(items.length()) { i ->
                 val item = items.getJSONObject(i)
                 item.getLong("seq") to java.util.Base64.getDecoder().decode(item.getString("data"))
@@ -800,7 +800,7 @@ class HttpRelayClient(
                 when (code) {
                     200 -> {
                         val txt = body.toString(Charsets.UTF_8)
-                        val obj = JSONObject(txt)
+                        val obj = JSONObject(requireShallowJson(txt))
                         val rev = obj.getLong("revision")
                         val canonicalDigest = verifier(accountIdHex, txt)
                         failoverPool.recordSuccess(base, OperatorCapability.QUIL_ANCHOR)
@@ -871,7 +871,7 @@ class HttpRelayClient(
                                     MAX_JSON_BYTES,
                                 )
                                 if (cCode != 200) throw IOException("Donor repair fetch HTTP $cCode")
-                                val arr = JSONArray(cBody.toString(Charsets.UTF_8))
+                                val arr = JSONArray(requireShallowJson(cBody.toString(Charsets.UTF_8)))
                                 if (arr.length() == 0) break
                                 var maxR = cur - 1L
                                 for (i in 0 until arr.length()) {
@@ -897,7 +897,7 @@ class HttpRelayClient(
                         val (rbCode, rbBody) = getRaw("$base/v1/accounts/$accountIdHex/statements/latest", MAX_JSON_BYTES)
                         if (rbCode != 200) throw IOException("Post-repair readback HTTP $rbCode")
                         val rbTxt = rbBody.toString(Charsets.UTF_8)
-                        val rbRev = JSONObject(rbTxt).getLong("revision")
+                        val rbRev = JSONObject(requireShallowJson(rbTxt)).getLong("revision")
                         val rbDigest = verifier(accountIdHex, rbTxt)
                         rbRev == bestRev && rbDigest == bestDigest
                     }.getOrDefault(false)
@@ -967,7 +967,7 @@ class HttpRelayClient(
                         when (code) {
                             200 -> {
                                 val txt = body.toString(Charsets.UTF_8)
-                                val rev = JSONObject(txt).getLong("revision")
+                                val rev = JSONObject(requireShallowJson(txt)).getLong("revision")
                                 val digest = verifier(accountIdHex, txt)
                                 val prevAtRev = digestByRevision[rev]
                                 if (prevAtRev != null && prevAtRev != digest) {
@@ -1068,7 +1068,7 @@ class HttpRelayClient(
                             throw if (code == 503) SubsystemUnavailableException(503)
                             else IOException("Statement list failed (HTTP $code)")
                         }
-                        val arr = JSONArray(body.toString(Charsets.UTF_8))
+                        val arr = JSONArray(requireShallowJson(body.toString(Charsets.UTF_8)))
                         if (arr.length() == 0) {
                             exhausted = true
                             break
@@ -1109,7 +1109,7 @@ class HttpRelayClient(
                                 val (reCode, reBody) = getRaw("$base/v1/accounts/$accountIdHex/statements/latest", MAX_JSON_BYTES)
                                 if (reCode == 200) {
                                     val reTxt = reBody.toString(Charsets.UTF_8)
-                                    val reRev = JSONObject(reTxt).getLong("revision")
+                                    val reRev = JSONObject(requireShallowJson(reTxt)).getLong("revision")
                                     val reDigest = verifier(accountIdHex, reTxt)
                                     val prevAtRe = digestByRevision[reRev]
                                     if (prevAtRe != null && prevAtRe != reDigest) {
@@ -1191,7 +1191,7 @@ class HttpRelayClient(
                                         MAX_JSON_BYTES,
                                     )
                                     if (dCode != 200) throw IOException("Donor history repair HTTP $dCode")
-                                    val arr = JSONArray(dBody.toString(Charsets.UTF_8))
+                                    val arr = JSONArray(requireShallowJson(dBody.toString(Charsets.UTF_8)))
                                     if (arr.length() == 0) break
                                     var maxR = cur - 1L
                                     for (i in 0 until arr.length()) {
@@ -1221,7 +1221,7 @@ class HttpRelayClient(
                             val (rbCode, rbBody) = getRaw("$base/v1/accounts/$accountIdHex/statements/latest", MAX_JSON_BYTES)
                             if (rbCode != 200) throw IOException("Post-repair head readback HTTP $rbCode")
                             val rbTxt = rbBody.toString(Charsets.UTF_8)
-                            val rbRev = JSONObject(rbTxt).getLong("revision")
+                            val rbRev = JSONObject(requireShallowJson(rbTxt)).getLong("revision")
                             val rbDigest = verifier(accountIdHex, rbTxt)
                             if (rbRev != targetMaxRev || (targetMaxDigest.isNotEmpty() && rbDigest != targetMaxDigest)) {
                                 error("Exact operator head agreement failed on ${safeHostLabel(base)} ($rbRev != $targetMaxRev)")
@@ -1604,7 +1604,7 @@ class HttpRelayClient(
             when (code) {
                 201, 202 -> {
                     val authReqId = runCatching {
-                        JSONObject(respBody.toString(Charsets.UTF_8)).optString("request_id", "")
+                        JSONObject(requireShallowJson(respBody.toString(Charsets.UTF_8))).optString("request_id", "")
                     }.getOrDefault("")
                     HandleSubmitResult.Accepted(originOperatorUrl = base, requestId = authReqId)
                 }
@@ -1792,7 +1792,7 @@ class HttpRelayClient(
                 "application/json",
                 extraHeaders = headers,
             )
-            JSONObject(resp.toString(Charsets.UTF_8)).getLong("seq")
+            JSONObject(requireShallowJson(resp.toString(Charsets.UTF_8))).getLong("seq")
         }
     }
 
@@ -1830,7 +1830,7 @@ class HttpRelayClient(
                 "application/octet-stream",
                 extraHeaders = proofHeaderFor(base, proofForOp),
             )
-            val tok = JSONObject(resp.toString(Charsets.UTF_8)).getString("session_token")
+            val tok = JSONObject(requireShallowJson(resp.toString(Charsets.UTF_8))).getString("session_token")
             requireHex64(tok, "session_token")
             tok to base
         }
@@ -2125,7 +2125,7 @@ class HttpRelayClient(
         val headers = mapOf("X-Haydn-Box" to box.token) + listOfNotNull(along?.let { "X-Haydn-Wake" to it.header })
         val (code, reply) = sendRaw("POST", url, message, "application/octet-stream", extraHeaders = headers)
         when (code) {
-            200 -> json.parseToJsonElement(reply.toString(Charsets.UTF_8)).jsonObject.getValue("number").jsonPrimitive.content.toLong()
+            200 -> json.readAnswer(reply.toString(Charsets.UTF_8)).jsonObject.getValue("number").jsonPrimitive.content.toLong()
             404 -> null
             507 -> throw BoxIsFull()
             else -> throw IOException("HTTP $code")
@@ -2848,7 +2848,7 @@ class HttpRelayClient(
             else sendRawDirect(way, "GET", "$from/v1/forward/key", maxResp = 8 * 1024, extraHeaders = mapOf(FORWARD_TO to target), inAnyCase = inAnyCase)
         if (code != 200) throw IOException("The server's keys are not available (HTTP $code)")
         return try {
-            val reply = json.parseToJsonElement(body.decodeToString()).jsonObject
+            val reply = json.readAnswer(body.decodeToString()).jsonObject
             fun key(name: String) = reply.getValue(name).jsonPrimitive.content.also { require(HEX_64.matches(it)) }.hexToBytes()
             SealedServerKeys(key("identity_hex"), key("key_hex"))
         } catch (e: Exception) {

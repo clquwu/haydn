@@ -240,6 +240,8 @@ internal class RecordWatch(
             }
         } catch (e: CancellationException) {
             throw e
+        } catch (_: StackOverflowError) {
+            failed(there)
         } catch (_: Exception) {
             failed(there)
         }
@@ -296,6 +298,9 @@ internal class RecordWatch(
             true
         } catch (e: CancellationException) {
             throw e
+        } catch (_: StackOverflowError) {
+            failed(there)
+            false
         } catch (_: Exception) {
             failed(there)
             false

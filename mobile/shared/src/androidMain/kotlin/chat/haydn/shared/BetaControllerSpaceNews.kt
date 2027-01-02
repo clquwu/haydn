@@ -78,6 +78,8 @@ private suspend fun AndroidHaydnBetaController.watchHub(
             holdForNews { seconds -> turns.question(names, seconds).let { spaceClient(any).awaitNews(hub, it, it.waitSeconds) } }
         } catch (e: CancellationException) {
             throw e
+        } catch (_: StackOverflowError) {
+            null
         } catch (_: Exception) {
             null
         }

@@ -34,7 +34,7 @@ internal suspend fun forwardNewOwner(client: HttpSpaceClient, backup: String, ma
 internal suspend fun HttpSpaceClient.bringNewOwner(hub: String, main: String, spaceId: String): Boolean {
     val proof = ownerProof(hub, spaceId)?.ifEmpty { null } ?: return false
     // Without the time, a main hub that was restored from a backup would take this for everything it lacks.
-    val said = JsonObject(Json.parseToJsonElement(proof).jsonObject + ("since_ms" to JsonPrimitive(Long.MAX_VALUE)))
+    val said = JsonObject(Json.readAnswer(proof).jsonObject + ("since_ms" to JsonPrimitive(Long.MAX_VALUE)))
     // Whoever runs [hub] could have written other settings into it, so only the owner may come from there.
     applyReplicationSnapshot(main, spaceId, said.toString(), noNewRights = true)
     return true

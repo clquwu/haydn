@@ -127,7 +127,7 @@ internal suspend fun HttpSpaceClient.deleteSpaceOn(hub: String, spaceId: String,
  * Empty if the account made the Space, which every hub knows. Null if [hub] doesn't know this account as the owner.
  */
 internal suspend fun HttpSpaceClient.ownerProof(hub: String, spaceId: String): String? {
-    val copy = Json.parseToJsonElement(exportReplicationSnapshot(hub, spaceId, Long.MAX_VALUE, "").raw).jsonObject
+    val copy = Json.readAnswer(exportReplicationSnapshot(hub, spaceId, Long.MAX_VALUE, "").raw).jsonObject
     val manifest = copy.getValue("manifest").jsonObject
     if (manifest["founder_account_hex"]?.jsonPrimitive?.content != me) return null
     val origin = copy["origin"] as? JsonObject

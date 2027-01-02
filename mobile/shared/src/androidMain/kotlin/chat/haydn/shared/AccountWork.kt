@@ -135,10 +135,10 @@ internal fun manyNewAccounts(answer: ByteArray): Boolean = numberIn(answer, "new
 internal fun workAsked(answer: ByteArray): Int? = numberIn(answer, "work")
 
 internal fun devicesIn(answer: ByteArray): String? =
-    runCatching { Json.parseToJsonElement(answer.decodeToString()).jsonObject["statement"]?.jsonObject?.toString() }.getOrNull()
+    runCatching { Json.readAnswer(answer.decodeToString()).jsonObject["statement"]?.jsonObject?.toString() }.getOrNull()
 
 private fun numberIn(answer: ByteArray, name: String): Int? =
-    runCatching { Json.parseToJsonElement(answer.decodeToString()).jsonObject[name]?.jsonPrimitive?.int }.getOrNull()
+    runCatching { Json.readAnswer(answer.decodeToString()).jsonObject[name]?.jsonPrimitive?.int }.getOrNull()
 
 /** Keeps its memory between hashes. For one thread. */
 internal class Scrypt(private val n: Int, r: Int) {

@@ -116,6 +116,9 @@ internal class StandingQuestions(
             }
         } catch (e: CancellationException) {
             throw e
+        } catch (e: StackOverflowError) {
+            synchronized(this) { fail(there, IOException("The answer can't be read", e)) }
+            changes.update { it + 1 }
         } catch (e: Exception) {
             synchronized(this) { fail(there, e as? IOException ?: IOException(e)) }
             changes.update { it + 1 }
@@ -141,6 +144,8 @@ internal suspend fun askAboutNothing(random: () -> String, ask: suspend (ChangeQ
             if (!reply.waits) delay(Random.nextLong(20_000L, 40_000L))
         } catch (e: CancellationException) {
             throw e
+        } catch (_: StackOverflowError) {
+            delay(Random.nextLong(20_000L, 40_000L))
         } catch (_: Exception) {
             delay(Random.nextLong(20_000L, 40_000L))
         }

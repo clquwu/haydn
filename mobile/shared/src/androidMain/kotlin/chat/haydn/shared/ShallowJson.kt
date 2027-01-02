@@ -1,5 +1,9 @@
 package chat.haydn.shared
 
+import java.io.IOException
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonElement
+
 /**
  * Android's JSON parser calls itself for each level, so a deep text fills the stack. It also takes more than JSON, such as
  * comments and 'text'. Those could hide levels from this check, so they are refused.
@@ -25,4 +29,11 @@ internal fun requireShallowJson(text: String, most: Int = MOST_LEVELS): String {
         else -> { require(c in '0'..'9' || c in 'a'..'z' || c in 'A'..'Z' || c in "+-.") { "Not JSON" }; mayBegin = false }
     }
     return text
+}
+
+/** Parses a server answer only after checking its nesting depth so a hostile server cannot trigger a StackOverflowError. */
+internal fun Json.readAnswer(text: String): JsonElement = try {
+    parseToJsonElement(requireShallowJson(text))
+} catch (e: IllegalArgumentException) {
+    throw IOException("The answer can't be read", e)
 }

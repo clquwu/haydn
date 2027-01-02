@@ -86,7 +86,7 @@ internal suspend fun makeOnce(
 
 /** What a server says about the code for new Spaces, if that is why it refused. */
 internal fun spaceCodeIn(answer: ByteArray): SpaceCode? {
-    val said = runCatching { Json.parseToJsonElement(answer.decodeToString()).jsonObject["space_code"]?.jsonPrimitive?.content }.getOrNull() ?: return null
+    val said = runCatching { Json.readAnswer(answer.decodeToString()).jsonObject["space_code"]?.jsonPrimitive?.content }.getOrNull() ?: return null
     return SpaceCode.entries.firstOrNull { it.name.equals(said, ignoreCase = true) } ?: SpaceCode.NEEDED
 }
 
@@ -352,7 +352,9 @@ class HttpSpaceClient internal constructor(
         proofHeader = proofHeader,
         maxBytes = maxBytes,
         code = code,
-    )
+    ).also {
+        try { requireShallowJson(it) } catch (e: IllegalArgumentException) { throw IOException("The answer can't be read", e) }
+    }
 
     private fun sessionTokenFor(hubUrl: String): String {
         val hub = hubUrl.trim().trimEnd('/')
@@ -384,7 +386,7 @@ class HttpSpaceClient internal constructor(
             signInWorking("?work=$work", rounds - 1)
         }
         val raw = signInWorking("", AccountWork.MOST_ROUNDS)
-        val answer = json.parseToJsonElement(raw).jsonObject
+        val answer = json.readAnswer(raw).jsonObject
         return answer.getValue("token").jsonPrimitive.content to answer.getValue("expires_at_ms").jsonPrimitive.long
     }
 
@@ -470,7 +472,7 @@ class HttpSpaceClient internal constructor(
 
     /** Null if [hub] doesn't say it. It learns nothing about who asks but the address. */
     internal suspend fun whoCreates(hub: String): SpaceCreators? = withContext(Dispatchers.IO) {
-        val said = Json.parseToJsonElement(requestJsonBytes("GET", "$hub/v1/health", maxBytes = 64 * 1024)).jsonObject["spaces_created_by"]?.jsonPrimitive?.content
+        val said = Json.readAnswer(requestJsonBytes("GET", "$hub/v1/health", maxBytes = 64 * 1024)).jsonObject["spaces_created_by"]?.jsonPrimitive?.content
         SpaceCreators.entries.firstOrNull { it.name.equals(said, ignoreCase = true) }
     }
 
@@ -557,7 +559,7 @@ class HttpSpaceClient internal constructor(
     private fun spacesOn(hub: String): List<SpaceManifestInfo> {
         val raw = requestJson("GET", "$hub/v1/spaces", null, sessionTokenFor(hub))
         // One that this app can't read must not hide the others. Nothing takes it for removed: the hub still has it.
-        return json.parseToJsonElement(raw).jsonArray.mapNotNull { runCatching { json.decodeFromJsonElement<SpaceManifestInfo>(it) }.getOrNull() }
+        return json.readAnswer(raw).jsonArray.mapNotNull { runCatching { json.decodeFromJsonElement<SpaceManifestInfo>(it) }.getOrNull() }
     }
 
     /** True only if this hub still has the Space, which anyone may ask. */
@@ -914,7 +916,7 @@ class HttpSpaceClient internal constructor(
     /** What to ask for news with. */
     suspend fun newsName(hubUrl: String): String = withContext(Dispatchers.IO) {
         val hub = hubUrl.trim().trimEnd('/')
-        json.parseToJsonElement(requestJson("GET", "$hub/v1/news/name", null, sessionTokenFor(hub))).jsonObject.getValue("name").jsonPrimitive.content
+        json.readAnswer(requestJson("GET", "$hub/v1/news/name", null, sessionTokenFor(hub))).jsonObject.getValue("name").jsonPrimitive.content
     }
 
     /** What is new in some Spaces, once there is something, or after [seconds]. */

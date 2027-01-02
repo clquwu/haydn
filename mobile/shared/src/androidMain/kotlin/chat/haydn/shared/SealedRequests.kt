@@ -130,7 +130,7 @@ internal class SealedRequest(keys: SealedServerKeys, method: String, path: Strin
         val head = ByteArray(plain.getInt().also { require(it in 0..64 * 1024) })
         val body = ByteArray(plain.getInt().also { require(it in 0..plain.remaining() - head.size) })
         plain.get(head).get(body)
-        val fields = Json.parseToJsonElement(head.decodeToString()).jsonObject
+        val fields = Json.readAnswer(head.decodeToString()).jsonObject
         SealedReply(fields.getValue("status").jsonPrimitive.int, fields["backup_revision"]?.jsonPrimitive?.longOrNull ?: 0, body)
     } catch (e: Exception) {
         throw IOException("The reply could not be opened.", e)
