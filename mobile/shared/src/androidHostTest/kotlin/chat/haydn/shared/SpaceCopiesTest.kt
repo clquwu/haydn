@@ -636,16 +636,20 @@ class SpaceCopiesTest {
     }
 
     @Test
-    fun copyStopsAtPageBudgetWhenHubNeverEnds() = runBlocking {
+    fun copyStopsAtPageBudgetWhenHubNeverEnds() = runBlocking<Unit> {
         val page = java.util.concurrent.atomic.AtomicInteger()
-        val hub = localServer().onRequest { socket, _, _ ->
-            val n = page.incrementAndGet()
-            val body = buildJsonObject {
-                put("manifest", parsed(manifest))
-                put("next_page", "fresh-$n")
-                putJsonObject("channel_events") {}
-            }.toString()
-            socket.reply("200 OK", body.toByteArray())
+        val hub = localServer().onRequest { socket, head, _ ->
+            if (head.startsWith("GET") && "/replicate" in head) {
+                val n = page.incrementAndGet()
+                val body = buildJsonObject {
+                    put("manifest", parsed(manifest))
+                    put("next_page", "fresh-$n")
+                    putJsonObject("channel_events") {}
+                }.toString()
+                socket.reply("200 OK", body.toByteArray())
+            } else {
+                socket.reply("200 OK", Json.encodeToString(space).toByteArray())
+            }
         }.also { servers += it }
         val client = HttpSpaceClient(
             me = "me",
@@ -654,7 +658,8 @@ class SpaceCopiesTest {
         assertFailsWith<java.io.IOException> {
             client.copy(hub.url, hub.url, "s", 0L, budget = CopyBudget(maxPages = 3)) { false }
         }
-        assertEquals(3, page.get())
+        // Fetches page 4 and aborts before applying it once the 3-page budget is exceeded.
+        assertEquals(4, page.get())
     }
 
     @Test

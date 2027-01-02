@@ -518,7 +518,7 @@ class SpacesIntegrationTest {
         assertEquals(2, calls)
         assertTrue(roster.pageFresh)
         assertFalse(roster.refreshFailed)
-        assertEquals(emptyList(), roster.firstPage?.getOrNull()?.members)
+        assertEquals(emptyList<SpaceMemberInfo>(), roster.firstPage?.getOrNull()?.members)
     }
 }
 

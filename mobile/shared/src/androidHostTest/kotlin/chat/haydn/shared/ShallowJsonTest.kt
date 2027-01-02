@@ -26,7 +26,7 @@ class ShallowJsonTest {
     }
 
     @Test
-    fun spaceHubDeepJsonOnSessionAndNewsNameThrowsIoException() = runBlocking {
+    fun spaceHubDeepJsonOnSessionAndNewsNameThrowsIoException() = runBlocking<Unit> {
         val deep = ("{\"x\":" + "[".repeat(5_000) + "]".repeat(5_000) + "}").toByteArray()
         localServer().onRequest { socket, _, _ ->
             socket.reply("200 OK", deep)
