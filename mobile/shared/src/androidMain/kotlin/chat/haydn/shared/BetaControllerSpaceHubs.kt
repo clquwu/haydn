@@ -586,6 +586,7 @@ internal suspend fun HttpSpaceClient.copyBetween(
     if (byOwner && onMain != null && onMain.founderAccountHex != me &&
         others.any { hub -> quietly { client.bringNewOwner(hub, main, space.id) } == true }) onMain = listed()
     val trusted = onMain ?: space.manifest
+    val collectedFrom = mutableMapOf<String, Long>()
     val answered = others.filter { hub ->
         try {
             // First collect what the others took while the main hub was away. Another hub may bring messages,
@@ -596,7 +597,9 @@ internal suspend fun HttpSpaceClient.copyBetween(
                 cursor = getCursor(hub, main),
                 onCursor = { saveCursor(hub, main, it) },
                 keepDone = true,
+                byOwner = byOwner,
             ) { trusted.sameOwnerAndAdmins(it) }
+            if (copied.deliveredMessages > 0) collectedFrom[hub] = copied.usedSinceMs
             onStarted(copied.startedAtMs)
             if (copied.paused || !copied.hasAll(byOwner)) damaged += hub
             true
@@ -615,6 +618,7 @@ internal suspend fun HttpSpaceClient.copyBetween(
     // Once a damaged channel is repaired, its older messages have to be copied too.
     return answered.count { hub ->
         val hubSince = if (hub in empty) 0L else since
+        val otherNeedSinceMs = collectedFrom.filterKeys { it != hub }.values.minOrNull() ?: Long.MAX_VALUE
         val copied = quietly {
             client.copy(
                 main, hub, space.id, hubSince,
@@ -622,6 +626,8 @@ internal suspend fun HttpSpaceClient.copyBetween(
                 cursor = getCursor(main, hub),
                 onCursor = { saveCursor(main, hub, it) },
                 keepDone = true,
+                needSinceMs = otherNeedSinceMs,
+                byOwner = byOwner,
             ) { true }
         }
         if (copied != null) onStarted(copied.startedAtMs)
@@ -643,6 +649,10 @@ internal class CopiedSpace(
     val paused: Boolean = false,
     /** Wall-clock time when the first page of this (possibly resumed) copy began. */
     val startedAtMs: Long = 0L,
+    /** Lower bound `since_ms` actually queried on this copy run. */
+    val usedSinceMs: Long = 0L,
+    /** Number of message entries delivered during this copy run. */
+    val deliveredMessages: Int = 0,
 ) {
     /** Hubs always leave out unsigned messages from others than the owner, so that says nothing. */
     fun hasAll(byOwner: Boolean) = !paused && wasReadable && (tookAll || !byOwner)
@@ -687,37 +697,49 @@ internal suspend fun HttpSpaceClient.copy(
     cursor: CopyCursor? = null,
     onCursor: suspend (CopyCursor?) -> Unit = {},
     keepDone: Boolean = false,
+    needSinceMs: Long = Long.MAX_VALUE,
+    byOwner: Boolean = true,
     nowMs: () -> Long = System::currentTimeMillis,
     trusted: (SpaceManifestInfo) -> Boolean,
 ): CopiedSpace {
+    // If the destination no longer lists this Space (wiped/reinstalled), ignore any saved cursor so it gets a full copy.
+    val effectiveCursor = if (cursor != null) {
+        val destHasSpace = quietly { listSpaces(listOf(to)).second.any { it.spaceId == spaceId } }
+        if (destHasSpace == false) {
+            onCursor(null)
+            null
+        } else cursor
+    } else null
     val now = nowMs()
-    val doneMatch = cursor != null &&
-        cursor.done &&
-        cursor.sinceMs == sinceMs &&
-        cursor.sameSettings &&
-        cursor.readable &&
-        cursor.tookAll &&
-        (now - cursor.startedAtMs) in 0..COPY_CURSOR_MAX_AGE_MS
+    val doneMatch = effectiveCursor != null &&
+        effectiveCursor.done &&
+        effectiveCursor.sinceMs == sinceMs &&
+        effectiveCursor.sameSettings &&
+        effectiveCursor.readable &&
+        (effectiveCursor.tookAll || !byOwner) &&
+        (now - effectiveCursor.startedAtMs) in 0..COPY_CURSOR_MAX_AGE_MS
     val pages = HashSet<String>()
-    val resuming = cursor != null &&
-        !cursor.done &&
-        cursor.sinceMs == sinceMs &&
-        cursor.page.isNotEmpty() &&
-        cursor.page.length <= MAX_COPY_PAGE_TOKEN_LEN &&
-        (now - cursor.startedAtMs) in 0..COPY_CURSOR_MAX_AGE_MS &&
-        cursor.totalBytes < COPY_CURSOR_MAX_BYTES
+    val resuming = effectiveCursor != null &&
+        !effectiveCursor.done &&
+        effectiveCursor.sinceMs == sinceMs &&
+        effectiveCursor.page.isNotEmpty() &&
+        effectiveCursor.page.length <= MAX_COPY_PAGE_TOKEN_LEN &&
+        (now - effectiveCursor.startedAtMs) in 0..COPY_CURSOR_MAX_AGE_MS &&
+        effectiveCursor.totalBytes < COPY_CURSOR_MAX_BYTES
     val querySinceMs = when {
-        resuming -> cursor!!.resumeSinceMs
-        doneMatch -> (cursor!!.startedAtMs - SpaceCopy.OVERLAP_MS).coerceAtLeast(sinceMs)
+        resuming -> effectiveCursor!!.resumeSinceMs
+        doneMatch -> minOf((effectiveCursor!!.startedAtMs - SpaceCopy.OVERLAP_MS).coerceAtLeast(sinceMs), needSinceMs)
         else -> sinceMs
     }
-    val startedAtMs = if (resuming) cursor!!.startedAtMs else now
-    var page = if (resuming) cursor!!.page else ""
+    val startedAtMs = if (resuming) effectiveCursor!!.startedAtMs else now
+    var pendingRecopySinceMs = if (resuming) minOf(effectiveCursor!!.recopySinceMs, needSinceMs) else Long.MAX_VALUE
+    var page = if (resuming) effectiveCursor!!.page else ""
     if (resuming) pages.add(page)
-    var same = if (resuming) cursor!!.sameSettings else false
-    var readable = if (resuming) cursor!!.readable else true
-    var tookAll = if (resuming) cursor!!.tookAll else true
-    var totalBytes = if (resuming) cursor!!.totalBytes else 0L
+    var same = if (resuming) effectiveCursor!!.sameSettings else false
+    var readable = if (resuming) effectiveCursor!!.readable else true
+    var tookAll = if (resuming) effectiveCursor!!.tookAll else true
+    var totalBytes = if (resuming) effectiveCursor!!.totalBytes else 0L
+    var deliveredMessages = 0
     try {
         if (resuming) {
             // Sync settings/members/icon up front so bans reach backups immediately; tolerate 404 on restored hubs that reject since > 0.
@@ -744,6 +766,7 @@ internal suspend fun HttpSpaceClient.copy(
             val theirs = part.head.manifest.takeIf { page.isEmpty() }
             val (ours, leftOut) = if (theirs != null && trusted(theirs)) applyCopy(to, spaceId, part.raw, noNewRights, code)
                 else applyReplicationSnapshot(to, spaceId, part.raw, messagesOnly = true)
+            deliveredMessages += part.head.messages.values.sumOf { it.size }
             if (theirs != null) same = theirs == ours
             if (theirs != null && ours.icon.isNotEmpty()) bringIcon(from, to, spaceId, ours.icon)
             if (part.head.unreadable.isNotEmpty()) readable = false
@@ -765,15 +788,17 @@ internal suspend fun HttpSpaceClient.copy(
                         done = false,
                         sameSettings = same,
                         resumeSinceMs = querySinceMs,
+                        recopySinceMs = pendingRecopySinceMs,
                     ),
                 )
             }
         } while (page.isNotEmpty())
-        if (keepDone && same && readable && tookAll) {
+        if (resuming && pendingRecopySinceMs < startedAtMs && pendingRecopySinceMs < Long.MAX_VALUE) {
+            // Another backup delivered older messages while this push was paused; sweep from pendingRecopySinceMs next round.
             onCursor(
                 CopyCursor(
                     sinceMs = sinceMs,
-                    startedAtMs = startedAtMs,
+                    startedAtMs = (pendingRecopySinceMs + SpaceCopy.OVERLAP_MS).coerceAtLeast(0L),
                     page = "",
                     readable = true,
                     tookAll = true,
@@ -781,14 +806,32 @@ internal suspend fun HttpSpaceClient.copy(
                     done = true,
                     sameSettings = true,
                     resumeSinceMs = sinceMs,
+                    recopySinceMs = Long.MAX_VALUE,
+                ),
+            )
+            return CopiedSpace(same, readable, tookAll = false, paused = true, startedAtMs = startedAtMs, usedSinceMs = querySinceMs, deliveredMessages = deliveredMessages)
+        }
+        if (keepDone && same && readable && (tookAll || !byOwner)) {
+            onCursor(
+                CopyCursor(
+                    sinceMs = sinceMs,
+                    startedAtMs = startedAtMs,
+                    page = "",
+                    readable = true,
+                    tookAll = tookAll,
+                    totalBytes = totalBytes,
+                    done = true,
+                    sameSettings = true,
+                    resumeSinceMs = sinceMs,
+                    recopySinceMs = Long.MAX_VALUE,
                 ),
             )
         } else {
             onCursor(null)
         }
-        return CopiedSpace(same, readable, tookAll, paused = false, startedAtMs = startedAtMs)
+        return CopiedSpace(same, readable, tookAll, paused = false, startedAtMs = startedAtMs, usedSinceMs = querySinceMs, deliveredMessages = deliveredMessages)
     } catch (_: CopyBudgetReachedException) {
-        return CopiedSpace(same, readable, tookAll = false, paused = true, startedAtMs = startedAtMs)
+        return CopiedSpace(same, readable, tookAll = false, paused = true, startedAtMs = startedAtMs, usedSinceMs = querySinceMs, deliveredMessages = deliveredMessages)
     } catch (e: SpaceHttpStatusException) {
         if (e.statusCode in setOf(400, 403, 404)) onCursor(null)
         throw e
@@ -896,12 +939,12 @@ internal suspend fun AndroidHaydnBetaController.changeSpaceHubsNow(spaceId: Stri
         var complete = true
         val returning = mutableSetOf<String>()
         val startedAtMs = System.currentTimeMillis()
-        var followUpSinceMs = sinceMs
+        var minAddStartedAtMs = Long.MAX_VALUE
         for (hub in hubs - before.toSet()) {
             val addKey = "add|$source|$hub"
             val existingAdd = now.copyCursors[addKey]
             if (existingAdd != null && existingAdd.startedAtMs > 0L) {
-                followUpSinceMs = minOf(followUpSinceMs, (existingAdd.startedAtMs - SpaceCopy.OVERLAP_MS).coerceAtLeast(0L))
+                minAddStartedAtMs = minOf(minAddStartedAtMs, existingAdd.startedAtMs)
             }
             val copied = try {
                 client.copyToNew(
@@ -931,15 +974,18 @@ internal suspend fun AndroidHaydnBetaController.changeSpaceHubsNow(spaceId: Stri
             if (copied == null) returning += hub
             if (copied != true) complete = false
         }
+        val resumedAddStart = minAddStartedAtMs.takeIf { it < Long.MAX_VALUE }
+        val (followUpSinceMs, clampedCopiedAtMs) = addResumeBounds(sinceMs, now.hubsCopiedAtMs, resumedAddStart)
         // If the first one had a damaged channel, the others bring all they have.
-        val removed = (before - hubs.toSet()).associateWith { if (complete) sinceMs else 0L }
+        val removed = (before - hubs.toSet()).associateWith { if (complete) followUpSinceMs else 0L }
         var noted = emptyMap<String, Long>()
         serializedTx {
             changeSpace(spaceId) {
                 noted = it.leavingHubs
                 val freshCursors = it.copyCursors.filterKeys { k -> removed.keys.none { h -> k.startsWith("leave|$h|") } }
+                val nextCopiedAt = if (!complete) 0L else if (resumedAddStart != null) minOf(it.hubsCopiedAtMs, clampedCopiedAtMs) else it.hubsCopiedAtMs
                 // If the answer gets lost, the upkeep has to know that a hub lacks something.
-                it.copy(leavingHubs = noted + removed, hubsCopiedAtMs = if (complete) it.hubsCopiedAtMs else 0L, copyCursors = freshCursors)
+                it.copy(leavingHubs = noted + removed, hubsCopiedAtMs = nextCopiedAt, copyCursors = freshCursors)
             }
         }
         val manifest = try {
@@ -953,9 +999,12 @@ internal suspend fun AndroidHaydnBetaController.changeSpaceHubsNow(spaceId: Stri
         }
         serializedTx {
             changeSpace(spaceId) {
+                val nextCopiedAt = if (!complete) 0L else if (resumedAddStart != null) minOf(it.hubsCopiedAtMs, clampedCopiedAtMs) else it.hubsCopiedAtMs
+                val cleanedAddCursors = it.copyCursors.filterKeys { k -> !(k.startsWith("add|") && hubs.any { h -> k.endsWith("|$h") }) }
                 it.copy(
                     manifest = manifest, manifestHub = hubs.first(), agreedHubs = hubs, leavingHubs = it.leavingHubs - hubs.toSet(),
-                    hubsCopiedAtMs = if (complete) it.hubsCopiedAtMs else 0L,
+                    hubsCopiedAtMs = nextCopiedAt,
+                    copyCursors = cleanedAddCursors,
                 ).onHub(hubs.first())
             }
         }
@@ -974,6 +1023,14 @@ internal suspend fun AndroidHaydnBetaController.changeSpaceHubsNow(spaceId: Stri
     keepSpaceHubsInStep()
 }
 
+/** Clamps the follow-up `since_ms` and `hubsCopiedAtMs` when an `add|` copy resumed from an earlier timestamp. */
+internal fun addResumeBounds(sinceMs: Long, hubsCopiedAtMs: Long, resumedStartedAtMs: Long?): Pair<Long, Long> {
+    if (resumedStartedAtMs == null || resumedStartedAtMs <= 0L) return sinceMs to hubsCopiedAtMs
+    val followUp = minOf(sinceMs, (resumedStartedAtMs - SpaceCopy.OVERLAP_MS).coerceAtLeast(0L))
+    val copiedAt = if (hubsCopiedAtMs > 0L) minOf(hubsCopiedAtMs, resumedStartedAtMs) else 0L
+    return followUp to copiedAt
+}
+
 /**
  * Gives a new hub all of a Space, and returns whether everything arrived. Null if the Space was taken off that hub before:
  * it only opens it again once it is in the list. [beforeCopying] is called if the hub hasn't got the Space yet.
@@ -990,12 +1047,16 @@ internal suspend fun HttpSpaceClient.copyToNew(
 ): Boolean? {
     // If it is there, this may be another address of the same hub, which must not delete it.
     val there = listSpaces(listOf(hub)).second.firstOrNull { it.spaceId == spaceId }
+    val effectiveCursor = if (there == null && cursor != null) {
+        onCursor(null)
+        null
+    } else cursor
     if (there == null) beforeCopying()
     return try {
         val copied = copy(
             source, hub, spaceId, 0L, code = code,
             budget = budget,
-            cursor = cursor,
+            cursor = effectiveCursor,
             onCursor = onCursor,
         ) { true }
         if (copied.paused) {

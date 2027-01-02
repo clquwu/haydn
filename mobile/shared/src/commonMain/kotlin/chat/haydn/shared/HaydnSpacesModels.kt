@@ -996,6 +996,8 @@ data class CopyCursor(
     val done: Boolean = false,
     val sameSettings: Boolean = false,
     val resumeSinceMs: Long = 0L,
+    /** Earliest timestamp delivered by another backup while this push cursor was paused; triggers a sweep before marking in step. */
+    val recopySinceMs: Long = Long.MAX_VALUE,
 )
 
 private const val MAX_SENT_AWAY_HASHES = 500

@@ -913,6 +913,101 @@ class SpaceCopiesTest {
     }
 
     @Test
+    fun threeHubsPushPicksUpLateArrivingOutagePostsFromOtherBackup() = runBlocking {
+        val base = SpaceCopy.OVERLAP_MS * 10
+        val (main, backupA, backupB) = Triple(Hub("m1" to base + 10L), Hub("m1" to base + 10L), Hub("m1" to base + 10L))
+        // oldB was created well before backupA's done cursor (base + OVERLAP_MS * 2) so incremental alone would skip it.
+        backupB.messages["oldB"] = base + 50L
+        val client = client(main, backupA, backupB)
+        val s = BetaSpace(space.copy(activeHubs = listOf(main.url, backupA.url, backupB.url)), hubsCopiedAtMs = base + 1L, hubsCopiedByOwner = true, me = "me")
+        val saved = ConcurrentHashMap<String, CopyCursor>()
+        val later = base + SpaceCopy.OVERLAP_MS * 2
+        saved["${main.url}|${backupA.url}"] = CopyCursor(
+            sinceMs = 1L,
+            startedAtMs = later,
+            page = "",
+            readable = true,
+            tookAll = true,
+            totalBytes = 10L,
+            done = true,
+            sameSettings = true,
+            resumeSinceMs = 1L,
+        )
+        client.copyBetween(
+            space = s,
+            main = main.url,
+            getCursor = { from, to -> saved["$from|$to"] },
+            saveCursor = { from, to, c -> if (c == null) saved.remove("$from|$to") else saved["$from|$to"] = c },
+            beforeFilling = {},
+        )
+        assertTrue("oldB" in main.messages.keys, "backupB should deliver oldB to main")
+        assertTrue("oldB" in backupA.messages.keys, "backupA push must sweep back to include late oldB from backupB")
+
+        // Paused-push case: backupA is mid-page when another backup delivered an older message.
+        val (fromP, toP) = Hub("p1" to 10L, "p2" to 20L, "p3" to 30L) to Hub()
+        fromP.inParts = true
+        val clientP = client(fromP, toP)
+        var pausedCursor: CopyCursor? = null
+        val first = clientP.copy(
+            fromP.url, toP.url, "s", 0L,
+            budget = CopyBudget(maxPages = 2),
+            cursor = pausedCursor,
+            onCursor = { pausedCursor = it },
+            keepDone = true,
+        ) { true }
+        assertTrue(first.paused)
+        val second = clientP.copy(
+            fromP.url, toP.url, "s", 0L,
+            budget = CopyBudget(maxPages = 5),
+            cursor = pausedCursor,
+            onCursor = { pausedCursor = it },
+            keepDone = true,
+            needSinceMs = 10L,
+        ) { true }
+        assertTrue(second.paused, "must schedule a recopy sweep when needSinceMs < startedAtMs")
+        assertTrue(pausedCursor?.done == true)
+    }
+
+    @Test
+    fun lostCopyDestinationDropsSavedCursorAndCopiesAllMessages() = runBlocking {
+        val (main, lost) = Hub("p1" to 10L, "p2" to 20L, "p3" to 30L) to Hub()
+        main.inParts = true
+        lost.isNew = true
+        val client = client(main, lost)
+        var saved: CopyCursor? = CopyCursor(
+            sinceMs = 0L,
+            startedAtMs = System.currentTimeMillis(),
+            page = "2",
+            readable = true,
+            tookAll = true,
+            totalBytes = 10L,
+            done = false,
+            sameSettings = true,
+            resumeSinceMs = 0L,
+        )
+        val result = client.copy(
+            main.url, lost.url, "s", 0L,
+            budget = CopyBudget(maxPages = 5),
+            cursor = saved,
+            onCursor = { saved = it },
+        ) { true }
+        assertFalse(result.paused)
+        assertTrue(result.hasAll(byOwner = true))
+        assertEquals(null, saved)
+        assertEquals(setOf("p1", "p2", "p3"), lost.messages.keys.toSet())
+    }
+
+    @Test
+    fun addResumeBoundsClampsFollowUpAndCopiedAtMs() {
+        val hour = SpaceCopy.OVERLAP_MS
+        val resumed = 10 * hour
+        assertEquals(12 * hour to 15 * hour, addResumeBounds(12 * hour, 15 * hour, null))
+        assertEquals(9 * hour to 10 * hour, addResumeBounds(12 * hour, 15 * hour, resumed))
+        assertEquals(5 * hour to 8 * hour, addResumeBounds(5 * hour, 8 * hour, resumed))
+        assertEquals(0L to 0L, addResumeBounds(12 * hour, 0L, hour / 2))
+    }
+
+    @Test
     fun bringPostsToStopsWhenOutageBudgetIsExhausted() = runBlocking {
         val now = 1_000_000_000_000L
         val calls = java.util.concurrent.atomic.AtomicInteger()
