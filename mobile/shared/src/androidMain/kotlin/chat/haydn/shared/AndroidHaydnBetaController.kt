@@ -3523,6 +3523,24 @@ class AndroidHaydnBetaController(
 
     override suspend fun syncRecoveryDirectoryNow(): Result<Unit> = serializedTx {
         runCatching {
+            // Contacts that don't exist, to test multi-page contact list backup and restore.
+            if (testBuild) {
+                val extra = testLines("contacts-extra")?.firstOrNull()?.toIntOrNull()?.coerceIn(0, 500) ?: 0
+                File(appContext.filesDir, "contacts-extra").delete()
+                if (extra > 0) {
+                    val existingIds = bundle.appState.conversations.mapTo(HashSet()) { it.id }
+                    val fake = (1..extra).mapNotNull { i ->
+                        val id = i.toString(16).padStart(64, '0')
+                        if (id in existingIds) null else BetaConversation(
+                            id = id,
+                            coppiceGroupIdHex = id,
+                            title = "Fake Contact ${i.toString().padStart(3, '0')}",
+                            peerAccountIdHex = i.toString(16).padStart(64, 'f'),
+                        )
+                    }
+                    if (fake.isNotEmpty()) commitBundle(bundle.copy(appState = bundle.appState.copy(conversations = bundle.appState.conversations + fake)))
+                }
+            }
             // False if it couldn't even start, because the connection or the key is gone.
             check(syncRecoveryDirectoryLocked(force = true)) { "The contact list wasn’t sent" }
         }

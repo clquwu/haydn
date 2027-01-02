@@ -93,3 +93,9 @@ handed 1- 4-groups 7-handed-over
 forget 1- 4-groups 7-forget-space
 hubs1 1- 4-groups 5-space-delete 5-takeover-hubs 5-space-return
 hubs2 1- 4-groups 9-two-hubs 9-three-hubs 9-damaged-hub 9-large-space
+# Extra coverage
+spacecodes HAYDN_SPACES_CREATED_BY=invited 1- 9-space-codes
+bannedvault 1- 4-groups 9-banned-in-vault
+shortuse https 9-short-uses
+longlist https 1- 9-long-list
+delnote 1- 9-deletion-note

@@ -758,7 +758,7 @@ internal suspend fun HttpSpaceClient.copy(
     if (resuming) pages.add(page)
     var same = if (resuming) effectiveCursor!!.sameSettings else false
     var readable = if (resuming) effectiveCursor!!.readable else true
-    var tookAll = if (resuming) effectiveCursor!!.tookAll else true
+    var tookAll = if (resuming || doneMatch) effectiveCursor!!.tookAll else true
     var totalBytes = if (resuming) effectiveCursor!!.totalBytes else 0L
     var deliveredMessages = 0
     var deliveredNotified = false
