@@ -64,10 +64,11 @@ internal suspend fun SpaceManifestInfo.accessFor(
     return if (page.me.accountIdHex == me) accessOf(page.me) else SpaceAccess()
 }
 
-internal class SpaceRoster(me: String, known: SpaceAccess? = null) {
-    var firstPage by mutableStateOf<Result<SpaceMembersPage>?>(null)
+internal class SpaceRoster(me: String, known: SpaceAccess? = null, knownPage: SpaceMembersPage? = null) {
+    var firstPage by mutableStateOf<Result<SpaceMembersPage>?>(knownPage?.let(Result.Companion::success))
     var access by mutableStateOf(known ?: if (me.isBlank()) SpaceAccess() else defaultMemberAccess)
     var loaded = false
+    var pageFresh = false
 
     /** Without an answer the permissions stay as they were, and it asks again until there is one. */
     suspend fun load(manifest: SpaceManifestInfo, me: String, retryMs: Long = 5_000, loadFirst: suspend () -> Result<SpaceMembersPage>) {
@@ -76,8 +77,8 @@ internal class SpaceRoster(me: String, known: SpaceAccess? = null) {
             var failed = false
             val found = manifest.accessFor(me) {
                 val result = loadFirst()
-                firstPage = result
-                if (result.isFailure) failed = true
+                if (result.isSuccess || firstPage == null) firstPage = result
+                if (result.isSuccess) pageFresh = true else failed = true
                 result.getOrNull()
             }
             if (failed) {
@@ -98,8 +99,9 @@ internal fun rememberSpaceRoster(
 ): SpaceRoster {
     // Any change to the Space loads permissions again. Until then the last ones stay, or every open sheet would close.
     val known = remember(controller, space?.id, me) { arrayOfNulls<SpaceAccess>(1) }
+    val knownPage = remember(controller, space?.id, me) { arrayOfNulls<SpaceMembersPage>(1) }
     val roster = remember(controller, space?.id, me, space?.manifest?.manifestRevision,
-        space?.manifest?.membershipRootHex) { SpaceRoster(me, known[0]) }
+        space?.manifest?.membershipRootHex) { SpaceRoster(me, known[0], knownPage[0]) }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     LaunchedEffect(lifecycle, roster, request) {
         if (space == null) return@LaunchedEffect
@@ -107,8 +109,14 @@ internal fun rememberSpaceRoster(
         lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
             roster.load(space.manifest, me) { controller.spaceMembers(space.id, 0) }
             known[0] = roster.access
-            if (showMembers && roster.firstPage?.isSuccess != true) {
-                roster.firstPage = controller.spaceMembers(space.id, 0)
+            roster.firstPage?.getOrNull()?.let { knownPage[0] = it }
+            if (showMembers && !roster.pageFresh) {
+                val result = controller.spaceMembers(space.id, 0)
+                if (result.isSuccess || roster.firstPage == null) roster.firstPage = result
+                result.getOrNull()?.let {
+                    roster.pageFresh = true
+                    knownPage[0] = it
+                }
             }
         }
     }
