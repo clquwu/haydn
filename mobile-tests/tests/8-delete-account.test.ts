@@ -104,14 +104,14 @@ test('Bob has a chat, a Space of his own and a post in another one', async ({ ph
 
 test('a hub that does not answer is named, and trying again finishes it', async ({ phones: { bob } }) => {
   test.setTimeout(300_000);
-  deletedBefore = Number(relay('SELECT COUNT(*) FROM deleted_accounts'));
+  deletedBefore = Number(relay('SELECT COUNT(*) FROM deleted_accounts WHERE until_ms IS NULL'));
   servers('pause', 'space');
   const title = text(bob, 'Your account isn’t deleted everywhere yet');
   await deleteAccount(bob, true, () => text(bob, /^Deleting your account$|^Your account isn’t deleted/).first().isVisible());
   await expect(title).toBeVisible({ timeout: 150_000 });
   await expect(text(bob, HUB)).toBeVisible();
   await expect(text(bob, 'Keep my account')).not.toBeVisible();
-  expect(Number(relay('SELECT COUNT(*) FROM deleted_accounts'))).toBe(deletedBefore + 1);
+  expect(Number(relay('SELECT COUNT(*) FROM deleted_accounts WHERE until_ms IS NULL'))).toBe(deletedBefore + 1);
 
   servers('resume', 'space');
   await text(bob, 'Try again').tap();
