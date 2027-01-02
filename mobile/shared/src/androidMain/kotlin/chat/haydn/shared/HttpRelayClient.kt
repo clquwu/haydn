@@ -2694,8 +2694,8 @@ class HttpRelayClient(
         val request = openDirectConnection(url, way)
         val conn = request.connection.apply {
             requestMethod = method
-            connectTimeout = outages.timeoutMs(server, connectTimeoutFor(url))
-            readTimeout = if (quick) outages.timeoutMs(server, readTimeoutMs) else readTimeoutMs
+            connectTimeout = if (inAnyCase) connectTimeoutFor(url) else outages.timeoutMs(server, connectTimeoutFor(url))
+            readTimeout = if (quick && !inAnyCase) outages.timeoutMs(server, readTimeoutMs) else readTimeoutMs
             useCaches = false
             instanceFollowRedirects = false
             if (contentType != null) setRequestProperty("Content-Type", contentType)

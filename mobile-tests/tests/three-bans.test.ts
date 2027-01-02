@@ -1,5 +1,6 @@
 import { APP, expect, type Phone } from './support/phones';
-import { adb, allow, createAccount, fill, joinSpace, openChannel, openTab, tapInSheet, text } from './support/haydn';
+import { adb, createAccount, fill, joinSpace, openChannel, openTab, tapInSheet, text } from './support/haydn';
+import { emptyPhone } from './support/restore';
 import { befriend, startOver, test } from './support/three';
 
 startOver();
@@ -75,9 +76,8 @@ test('a moderator bans two people', async ({ phones: { alice, bob }, carol }) =>
   // The same phone twice, with a new account.
   for (const name of ['Carol', 'Carla']) {
     if (name === 'Carla') {
-      adb(carol, 'shell', 'pm', 'clear', APP);
+      emptyPhone(carol);
       await carol.launchApp(APP);
-      allow(carol);
     }
     await createAccount(carol, name);
     await carol.openUrl(link);

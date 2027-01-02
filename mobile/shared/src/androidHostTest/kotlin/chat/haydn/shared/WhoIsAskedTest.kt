@@ -354,4 +354,31 @@ class WhoIsAskedTest {
         repeat(2) { runBlocking { runCatching { client("abe", proxy = "127.0.0.1:9", outages = outages).awaitPiece(at("e"), id, PieceIs.THERE, 60) } } }
         assertEquals(setOf("GET" to 80_000), direct.toSet())
     }
+
+    @Test
+    fun keyProbeGivesClubAndOursTheSameTimeoutEvenWhenClubCountedAsDown() {
+        val timeouts = CopyOnWriteArrayList<Pair<String, Int>>()
+        for (name in listOf("b", "c")) {
+            val base = MadeUpServers.hosts.getValue("$name.made-up.example")
+            MadeUpServers.hosts["$name.made-up.example"] = { asked ->
+                if (asked.url.path == "/v1/forward/key") timeouts += name to asked.readTimeoutMs
+                base(asked)
+            }
+        }
+        // Club counts as down (silent while another server answered), target a is silent/down.
+        val outages = ServerOutages()
+        val now = System.currentTimeMillis()
+        outages.failed(at("c"), now - 1_000L, now)
+        outages.answered(at("b"), now)
+        assertTrue(outages.isDown(at("c")))
+        // Ensure c is still tried when probing keys so Club and ours get the exact same timeout.
+        down += "a"
+        list = listed("abc")
+        val asked = client("ab", outages = outages).run("accounts") { accountStatus(at("a"), id) }
+        val cKey = timeouts.filter { it.first == "c" }.map { it.second }
+        val bKey = timeouts.filter { it.first == "b" }.map { it.second }
+        assertTrue(cKey.isNotEmpty() && bKey.isNotEmpty(), "expected key probes to both c and b, got $timeouts")
+        assertEquals(bKey.toSet(), cKey.toSet(), "Club and ours must get the same readTimeoutMs in key probes")
+        assertTrue(asked.filter { it.by == "b" }.all { it.path == "/v1/forward/key" }, "nothing except /v1/forward/key should go through b: ${asked.map { it.by to it.path }}")
+    }
 }

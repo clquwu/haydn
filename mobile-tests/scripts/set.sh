@@ -124,6 +124,7 @@ for test in "$@"; do
 done
 if [ $mode_https = yes ]; then
     bash scripts/two-phones.sh servers-off
+    [ ! -f "$run/asked.log" ] || cp "$run/asked.log" "$results/$name/asked.log"
     # Fails too if a phone asked one of our two servers directly, instead of through the third one.
     python3 -I scripts/https/asked.py "$run/asked.log" 2>&1 | tee -a "$results/$name.log"; [ "${PIPESTATUS[0]}" = 0 ] || failed=1
 fi

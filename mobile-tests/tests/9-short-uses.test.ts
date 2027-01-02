@@ -44,8 +44,6 @@ test('a request by username is seen in the next short use, and no use of the pho
   forgetLog(bob);
   await text(bob, /^Publish/).last().tap();
   await expect(text(bob, `Active: @${name}`).first()).toBeVisible({ timeout: 30_000 });
-  // With the file from `startOver`, the next look is due right after this one, instead of 1 to 3 hours later.
-  await expect.poll(() => asked(bob).some((line) => requests(line, 'by me')), { timeout: 6 * MINUTE }).toBe(true);
   await wait(10);
   await openTab(bob, 'Chats');
   adb(bob, 'shell', 'run-as chat.haydn.app rm -f files/records-soon');

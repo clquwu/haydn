@@ -1,6 +1,6 @@
-import { APP, expect, test, type Phone } from './support/phones';
-import { adb, allow, enterPin, field, fill, openTab, send, text } from './support/haydn';
-import { restoreFrom } from './support/restore';
+import { expect, test, type Phone } from './support/phones';
+import { adb, enterPin, field, fill, openTab, send, text } from './support/haydn';
+import { emptyPhone, restoreFrom } from './support/restore';
 
 // Needs the chat from 1-chat.test.ts and the Space from 4-groups-spaces.test.ts.
 // Runs last: it replaces Alice’s phone, which archives her old chats.
@@ -58,8 +58,7 @@ test('Alice publishes a username and reads her recovery words', async ({ phones:
 test('a request sent while the phone is lost survives a restore from 24 words', async ({ phones: { alice, bob } }) => {
   // Without them the account would be gone for good.
   expect(words.split(' ')).toHaveLength(24);
-  adb(alice, 'shell', 'pm', 'clear', APP);
-  allow(alice);
+  emptyPhone(alice);
 
   await openTab(bob, 'Chats');
   await bob.screen.getByLabel('New chat').tap();

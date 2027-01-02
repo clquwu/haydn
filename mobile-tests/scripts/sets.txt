@@ -12,7 +12,7 @@ onelisted https 9-one-listed-server
 manychats https 9-many-chats
 over https 1- 9-start-over
 names https 1- 7-username-restore
-account https 1- 7-account
+account https 1- 4-groups 7-account
 safety https 1- 5-safety 7-words-saved
 delete1 https 1- 4-groups 8-delete-account
 asked https 9-who-is-asked
@@ -42,7 +42,7 @@ again https 1- 9-group-again
 archived https 1- 4-groups 9-archived-maker
 
 # Backup and restore
-backup https 1- 8-backup-errors 8-backup-file
+backup https 1- 8-backup-file 8-backup-errors
 gap https 1- 7-gap
 goeson https 9-goes-on
 back1 https 1- 4-groups 7-restore-more

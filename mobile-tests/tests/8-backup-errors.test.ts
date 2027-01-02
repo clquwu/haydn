@@ -2,13 +2,13 @@ import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { APP, expect, test } from './support/phones';
-import { adb, allow, fill, pushFile, setupStep, text } from './support/haydn';
+import { adb, fill, pushFile, setupStep, text } from './support/haydn';
+import { emptyPhone } from './support/restore';
 
 // Empties the app on Bob's phone and leaves it at the setup: run it last, or start over afterwards.
 test('files that are no backup are refused before a password is of any use', async ({ phones: { bob } }) => {
   test.setTimeout(240_000);
-  adb(bob, 'shell', 'pm', 'clear', APP);
-  allow(bob);
+  emptyPhone(bob);
   await bob.launchApp(APP);
   await setupStep(bob, 'I already have an account', 'Welcome back');
   const files: [string, string, RegExp][] = [

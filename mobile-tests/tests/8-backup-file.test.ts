@@ -1,5 +1,6 @@
 import { APP, expect, test, type Phone } from './support/phones';
-import { adb, allow, enterPin, field, fill, openTab, setupStep, skipLockStep, text, useServers } from './support/haydn';
+import { adb, enterPin, field, fill, openTab, setupStep, skipLockStep, text, useServers } from './support/haydn';
+import { emptyPhone } from './support/restore';
 
 // Needs the chat from 1-chat.test.ts. Bob's words must not be marked as saved yet, or the file asks for them. It replaces Bob's phone.
 const RELAY = process.env.HAYDN_RELAY_URL ?? 'http://10.0.2.2:8787';
@@ -39,8 +40,7 @@ test('an account can be moved with a backup file, and its messages come back', a
   // The file holds nothing readable.
   expect(adb(bob, 'shell', `cat ${file}`)).not.toMatch(/Bob|Alice/);
 
-  adb(bob, 'shell', 'pm', 'clear', APP);
-  allow(bob);
+  emptyPhone(bob);
   await bob.launchApp(APP);
   await useServers(bob, RELAY);
   await setupStep(bob, 'I already have an account', 'Welcome back');
@@ -84,7 +84,8 @@ test('an account can be moved with a backup file, and its messages come back', a
   await (await scrollTo(bob, 'Restore Haydn account')).tap();
   await skipLockStep(bob);
   await text(bob, 'Alice').last().tap();
-  await expect(text(bob, 'Archived · Read only')).toBeVisible();
+  await expect(bob.screen.getByLabel('Attach photo or file')).toBeVisible();
+  await expect(text(bob, /Archived · Read only/)).not.toBeVisible();
   // The other tests have added a lot below it since.
   const first = text(bob, 'Got all eight').first();
   for (let i = 0; i < 25 && !(await first.isVisible()); i++) await bob.screen.swipe('down');
