@@ -326,7 +326,14 @@ internal suspend fun AndroidHaydnBetaController.receiveGroupEvent(group: SmallGr
         }
         is EventKind.Reaction -> {
             val target = known.meant(k.targetIdHex, k.targetSender) ?: return
-            keep(bundle.withReaction(gid, target, sender, k.emoji, hydratedOlderMessages))
+            val currentGroup = bundle.smallGroups[gid] ?: group
+            val nextTimes = currentGroup.reactionTimes.withNewerReactionTime(target, sender, innerEvent.createdAtMs) ?: return
+            keep(
+                bundle.withReaction(gid, target, sender, k.emoji, hydratedOlderMessages).let { next ->
+                    val current = next.smallGroups[gid] ?: currentGroup
+                    next.copy(smallGroups = next.smallGroups + (gid to current.copy(reactionTimes = nextTimes)))
+                },
+            )
         }
         is EventKind.Edit -> keep(bundle.withGroupChange(gid, MessageChange(k.targetIdHex, sender, atMs = innerEvent.createdAtMs, text = k.body)))
         is EventKind.Delete -> keep(bundle.withGroupChange(gid, MessageChange(k.targetIdHex, sender, atMs = innerEvent.createdAtMs)))

@@ -644,4 +644,49 @@ class GroupBoxesTest {
         assertEquals(listOf("m2"), held.map { it.message })
         assertTrue(looking.isEmpty())
     }
+
+    @Test
+    fun junkHeldOnOneBoxWaitsUntilSavedAskTimeUnlessConfirmedOrMissing() {
+        val base = started()
+        val msg = byteArrayOf(1, 2, 3, 4)
+        val oneBox = base.withHeld(msg, atMs = now, nowMs = now, boxId = "b1", askAtMs = now + 3 * 3_600_000L)
+        assertFalse(oneBox.isStuck(now + 2 * 60_000L))
+        assertFalse(oneBox.isStuck(now + 3 * 3_600_000L - 1))
+        assertTrue(oneBox.isStuck(now + 3 * 3_600_000L))
+
+        val twoBoxes = oneBox.withHeldSeenOnBox(msg, "b2")
+        assertTrue(twoBoxes.held.single().onTwoBoxes)
+        assertTrue(twoBoxes.isStuck(now + 2 * 60_000L))
+
+        val sameBox = oneBox.withHeldSeenOnBox(msg, "b1")
+        assertFalse(sameBox.held.single().onTwoBoxes)
+        assertFalse(sameBox.isStuck(now + 2 * 60_000L))
+
+        val missingBox = oneBox.copy(boxes = oneBox.boxes.mapIndexed { i, b -> if (i == 0) b.copy(gone = true) else b })
+        assertTrue(missingBox.isStuck(now + 2 * 60_000L))
+
+        val missingMsg = oneBox.copy(counts = mapOf(bob to MessageCounts(came = 1, missing = listOf(MissingMessage(2, now)))))
+        assertTrue(missingMsg.isStuck(now + 2 * 60_000L))
+    }
+
+    @Test
+    fun freshJunkInHeldDoesNotBlockGivingUpMessagesMissingForThreeDays() {
+        val day = 24 * 3_600_000L
+        val counts = MessageCounts(came = 1, missing = listOf(MissingMessage(2, sinceMs = now)))
+        val withJunk = bundle(started().copy(counts = mapOf(bob to counts)).withHeld(byteArrayOf(9), now + 3 * day, now + 3 * day))
+        assertEquals(withJunk, withJunk.withLostInGroup(group, now + 2 * day) { "line" })
+        val givenUp = withJunk.withLostInGroup(group, now + 3 * day) { "line" }
+        assertTrue(givenUp.meta().shared.counts.getValue(bob).missing.isEmpty())
+    }
+
+    @Test
+    fun groupReactionTimestampsIgnoreOlderAndReplayedReactions() {
+        val first = emptyMap<String, Map<String, Long>>().withNewerReactionTime("m1", bob, 100L)!!
+        assertNull(first.withNewerReactionTime("m1", bob, 100L))
+        assertNull(first.withNewerReactionTime("m1", bob, 99L))
+        val newer = first.withNewerReactionTime("m1", bob, 101L)!!
+        assertEquals(101L, newer["m1"]?.get(bob))
+        val other = newer.withNewerReactionTime("m1", carol, 50L)!!
+        assertEquals(50L, other["m1"]?.get(carol))
+    }
 }

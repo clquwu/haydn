@@ -240,6 +240,122 @@ class SpaceFilesTest {
         for (other in listOf("", "ab12", "space:", "space:a", "space:a:", "space:a:b:c")) assertNull(SpaceChat.of(other), other)
     }
 
+    @Test
+    fun bringFilesPagesPastUnobtainableFilesAndNeverReportsIsAllWhileMoreRemains() = runBlocking {
+        val (main, backup) = listOf(Hub(), Hub())
+        val unobtainable = List(100) { idOf("gone-$it") }
+        val olderId = idOf("older-real")
+        main.files[olderId] = "older"
+        val pathsAsked = ConcurrentLinkedQueue<String>()
+        var mode = "paged"
+        var endlessCount = 0
+        val pagingBackup = localServer().onRequest { socket, head, body ->
+            val (method, path) = head.split(" ")
+            pathsAsked += "$method $path"
+            when {
+                path.contains("/files/missing") -> {
+                    val after = if ("after=" in path) path.substringAfter("after=").substringBefore("&") else null
+                    val bodyJson = when {
+                        mode == "missing_cursor" -> """{"files":[],"no_room":0,"more":1}"""
+                        mode == "cyclic_cursor" -> """{"files":[],"no_room":0,"more":1,"next":"loop"}"""
+                        mode == "endless_fresh_cursors" -> {
+                            endlessCount++
+                            """{"files":[],"no_room":0,"more":1,"next":"fresh-$endlessCount"}"""
+                        }
+                        after == null -> {
+                            val list = unobtainable.joinToString(",") { """{"channel_id":"general","id":"$it","size":1}""" }
+                            """{"files":[$list],"no_room":0,"more":1,"next":"p2"}"""
+                        }
+                        after == "p2" -> {
+                            if (backup.files.containsKey(olderId)) """{"files":[],"no_room":0,"more":0}"""
+                            else """{"files":[{"channel_id":"general","id":"$olderId","size":5}],"no_room":0,"more":0}"""
+                        }
+                        else -> """{"files":[],"no_room":0,"more":0}"""
+                    }
+                    socket.reply("200 OK", bodyJson.toByteArray())
+                }
+                method == "PUT" -> {
+                    val id = path.substringBefore("?").substringAfterLast("/files/").substringBefore("/")
+                    if (id == olderId) {
+                        backup.files[id] = body
+                        socket.reply("201 Created", """{"missing":[]}""".toByteArray())
+                    } else {
+                        socket.reply("410 Gone")
+                    }
+                }
+                else -> socket.reply("404 Not Found")
+            }
+        }.also { servers += it }
+        val client = client(main.url, pagingBackup.url)
+        assertEquals(BroughtFiles(isAll = true, hadNoRoom = false), withTimeout(20_000) {
+            client.bringFiles(main.url, pagingBackup.url, "s", mostBytes = 100)
+        })
+        assertEquals("older", backup.files[olderId])
+        assertTrue(pathsAsked.any { "after=p2" in it })
+
+        mode = "missing_cursor"
+        assertEquals(BroughtFiles(isAll = false, hadNoRoom = false), withTimeout(20_000) {
+            client.bringFiles(main.url, pagingBackup.url, "s", mostBytes = 100)
+        })
+        mode = "cyclic_cursor"
+        assertEquals(BroughtFiles(isAll = false, hadNoRoom = false), withTimeout(20_000) {
+            client.bringFiles(main.url, pagingBackup.url, "s", mostBytes = 100)
+        })
+        mode = "endless_fresh_cursors"
+        endlessCount = 0
+        assertEquals(BroughtFiles(isAll = false, hadNoRoom = false), withTimeout(20_000) {
+            client.bringFiles(main.url, pagingBackup.url, "s", mostBytes = 100)
+        })
+        assertEquals(200, endlessCount)
+    }
+
+    @Test
+    fun bringPostsToReturnsFalseWhenOwnPostFileIsGoneWith410() = runBlocking<Unit> {
+        val now = 10_000L
+        val fileId = idOf("expired-attachment")
+        val ownPostJson = """{"seq":1,"space_id":"s","channel_id":"general","event_id":"$EVENT","author_account_hex":"me","author_name":"Me","created_at_ms":${now - 1_000L},"body":"with photo","files":[{"id":"$fileId","size":100}]}"""
+        val backup = localServer().onRequest { socket, head, _ ->
+            val (method, path) = head.split(" ")
+            when {
+                method == "POST" && path == "/v1/digests" ->
+                    socket.reply("200 OK", """[{"space_id":"s","channel_id":"general","latest_seq":1,"unread_count":0,"latest_at_ms":${now - 1_000L}}]""".toByteArray())
+                method == "GET" && "/events?" in path ->
+                    socket.reply("200 OK", """{"events":[$ownPostJson],"changes":[],"changes_until":0,"latest_change":0,"latest_seq":1}""".toByteArray())
+                method == "GET" && "/files/$fileId/" in path ->
+                    socket.reply("410 Gone")
+                else -> socket.reply("404 Not Found")
+            }
+        }.also { servers += it }
+        val main = localServer().onRequest { socket, head, _ ->
+            val (method, path) = head.split(" ")
+            when {
+                method == "GET" && "/events?" in path ->
+                    socket.reply("200 OK", """{"events":[],"changes":[],"changes_until":0,"latest_change":0,"latest_seq":0}""".toByteArray())
+                method == "POST" && path.endsWith("/events") ->
+                    socket.reply("424 Failed Dependency")
+                method == "PUT" && "/files/$fileId" in path ->
+                    socket.reply("201 Created", """{"missing":[0]}""".toByteArray())
+                else -> socket.reply("404 Not Found")
+            }
+        }.also { servers += it }
+        val space = BetaSpace(
+            manifest = SpaceManifestInfo(
+                spaceId = "s",
+                name = "Test",
+                activeHubs = listOf(main.url, backup.url),
+                channels = listOf(SpaceChannelInfo(channelId = "general", name = "general")),
+            ),
+            activeHubUrl = backup.url,
+            leftMainAtMs = now - 5_000L,
+        )
+        val client = HttpSpaceClient(
+            me = "me",
+            tokensByHub = ConcurrentHashMap(mapOf("${main.url}|me" to ("token" to Long.MAX_VALUE), "${backup.url}|me" to ("token" to Long.MAX_VALUE))),
+            proofSigner = { _, _, _, _ -> "proof" },
+        )
+        assertEquals(false, withTimeout(20_000) { client.bringPostsTo(main.url, space, now) })
+    }
+
     private companion object {
         val EVENT = "ab".repeat(16)
     }

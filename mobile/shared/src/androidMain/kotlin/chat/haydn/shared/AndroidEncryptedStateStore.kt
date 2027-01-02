@@ -589,6 +589,8 @@ data class SmallGroupMeta(
     val sendsAs: ChatAccount? = null,
     /** Who asks for a server when this phone calls in the group. */
     val callsAs: ChatAccount? = null,
+    /** Timestamp of each member's last reaction per target message so older/replayed reactions are ignored. */
+    val reactionTimes: Map<String, Map<String, Long>> = emptyMap(),
 )
 
 @Serializable

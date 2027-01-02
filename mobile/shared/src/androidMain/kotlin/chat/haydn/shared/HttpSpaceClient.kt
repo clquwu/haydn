@@ -53,6 +53,8 @@ internal class SpaceHttpStatusException(
     val deviceList: String? = null,
     /** If it takes a new Space only with a code. */
     val spaceCode: SpaceCode? = null,
+    /** Why a hub returned 429, when it says. */
+    val why: String? = null,
 ) : IOException(message)
 
 /**
@@ -89,6 +91,10 @@ internal fun spaceCodeIn(answer: ByteArray): SpaceCode? {
     val said = runCatching { Json.readAnswer(answer.decodeToString()).jsonObject["space_code"]?.jsonPrimitive?.content }.getOrNull() ?: return null
     return SpaceCode.entries.firstOrNull { it.name.equals(said, ignoreCase = true) } ?: SpaceCode.NEEDED
 }
+
+/** The reason a hub gave for a 429 refusal, if any. */
+internal fun whyIn(answer: ByteArray): String? =
+    runCatching { Json.readAnswer(answer.decodeToString()).jsonObject["why"]?.jsonPrimitive?.content }.getOrNull()
 
 /** What an answer may take. A list of several hundred Spaces fits, and what a search finds with a thousand reactions to each post. */
 private const val MAX_ANSWER_BYTES = 8 * 1024 * 1024
@@ -128,9 +134,14 @@ private fun JsonObjectBuilder.putFiles(files: List<SpacePostFile>) {
 @Serializable
 internal data class MissingFile(@SerialName("channel_id") val channelId: String, val id: String, val size: Long)
 
-/** [noRoom]: how many more are missing that the hub wouldn't take. */
+/** [noRoom]: how many more are missing that the hub wouldn't take. [more]: how many remain after this page. */
 @Serializable
-internal data class MissingFiles(val files: List<MissingFile>, @SerialName("no_room") val noRoom: Int)
+internal data class MissingFiles(
+    val files: List<MissingFile>,
+    @SerialName("no_room") val noRoom: Int,
+    val more: Int = 0,
+    val next: String? = null,
+)
 
 /** What a hub still needs of a file. */
 @Serializable
@@ -320,7 +331,8 @@ class HttpSpaceClient internal constructor(
                 if (status == 429 && manyNewAccounts(resp)) throw NotDoneException(HaydnErrorCopy.MANY_NEW_ACCOUNTS)
                 val work = if (status == 428) workAsked(resp) else null
                 val devices = if (token == null && (status == 401 || status == 409)) devicesIn(resp) else null
-                throw SpaceHttpStatusException(status, "Space node HTTP $status", work, devices, if (status == 403) spaceCodeIn(resp) else null)
+                val why = if (status == 429) whyIn(resp) else null
+                throw SpaceHttpStatusException(status, "Space node HTTP $status", work, devices, if (status == 403) spaceCodeIn(resp) else null, why = why)
             }
             return resp
         } catch (e: IOException) {
@@ -344,6 +356,7 @@ class HttpSpaceClient internal constructor(
         proofHeader: String? = null,
         maxBytes: Int = MAX_ANSWER_BYTES,
         code: String = "",
+        maxElements: Int = MOST_JSON_ELEMENTS,
     ): String = requestJsonBytes(
         method = method,
         url = url,
@@ -353,7 +366,7 @@ class HttpSpaceClient internal constructor(
         maxBytes = maxBytes,
         code = code,
     ).also {
-        try { requireShallowJson(it) } catch (e: IllegalArgumentException) { throw IOException("The answer can't be read", e) }
+        try { requireShallowJson(it, mostElements = maxElements) } catch (e: IllegalArgumentException) { throw IOException("The answer can't be read", e) }
     }
 
     private fun sessionTokenFor(hubUrl: String): String {
@@ -808,8 +821,10 @@ class HttpSpaceClient internal constructor(
         hubs: List<String>, spaceId: String, channels: List<PlacedChannel>,
     ): Pair<String, SpaceManifestInfo> = changeSettings(hubs, spaceId, "${inSpace(spaceId)}/channels/sort", "{\"channels\":${json.encodeToString(channels)}}")
 
-    internal suspend fun missingFiles(hub: String, spaceId: String): MissingFiles =
-        ask<MissingFiles>(listOf(hub), "${inSpace(spaceId)}/files/missing").second
+    internal suspend fun missingFiles(hub: String, spaceId: String, after: String? = null): MissingFiles {
+        val query = if (after.isNullOrEmpty()) "" else "?after=${URLEncoder.encode(after, "UTF-8")}"
+        return ask<MissingFiles>(listOf(hub), "${inSpace(spaceId)}/files/missing$query").second
+    }
 
     suspend fun editMessage(
         hubs: List<String>,
@@ -1097,7 +1112,7 @@ class HttpSpaceClient internal constructor(
         val safeSpaceId = requireSafeId(spaceId, "spaceId")
         val hub = hubUrl.trim().trimEnd('/')
         val tok = sessionTokenFor(hub)
-        val raw = requestJson("GET", "$hub/v1/spaces/$safeSpaceId/replicate?since_ms=$sinceMs&page=${URLEncoder.encode(page, "UTF-8")}", null, tok, maxBytes = 32 * 1024 * 1024)
+        val raw = requestJson("GET", "$hub/v1/spaces/$safeSpaceId/replicate?since_ms=$sinceMs&page=${URLEncoder.encode(page, "UTF-8")}", null, tok, maxBytes = 32 * 1024 * 1024, maxElements = MOST_REPLICATE_JSON_ELEMENTS)
         SpaceExport(raw, json.decodeFromString<SpaceExport.Head>(raw).also { it.manifest.about(safeSpaceId) })
     }
 
@@ -1145,29 +1160,6 @@ class HttpSpaceClient internal constructor(
     ): Pair<String, SpaceVoiceSnapshot> {
         val req = JSONObject().put("target_account", requireHexAccount(targetAccountIdHex, "targetAccountIdHex")).put("muted", muted)
         return change(hubs, "${inSpace(spaceId)}/voice/${requireSafeId(channelId, "channelId")}/mod-mute", req.toString())
-    }
-
-    suspend fun fetchSpaceAnchor(
-        hubs: List<String>,
-        spaceId: String,
-    ): Pair<String, SpaceAnchorStatusInfo> = ask(hubs, "${inSpace(spaceId)}/anchor")
-
-    suspend fun publishSpaceAnchor(
-        hubs: List<String>,
-        manifest: SpaceManifestInfo,
-    ): Pair<String, SpaceManifestAnchorInfo> {
-        val safeSpaceId = requireSafeId(manifest.spaceId, "spaceId")
-        val digest = SpaceManifestVerifier.anchorDigestHex(manifest)
-        val routeTarget = "/v1/spaces/$safeSpaceId/anchor"
-        val bodyBytes = JSONObject()
-            .put("space_id", safeSpaceId)
-            .put("manifest_revision", manifest.manifestRevision)
-            .put("anchor_digest_hex", digest)
-            .toString()
-            .toByteArray(Charsets.UTF_8)
-        return withHubFailover(hubs) { hub ->
-            json.decodeFromString<SpaceManifestAnchorInfo>(signed(hub, routeTarget, bodyBytes))
-        }
     }
 
     companion object {

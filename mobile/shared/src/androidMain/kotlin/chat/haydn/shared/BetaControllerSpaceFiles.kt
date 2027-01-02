@@ -60,6 +60,8 @@ internal suspend fun AndroidHaydnBetaController.fetchFromSpace(chat: SpaceChat, 
 } catch (e: CancellationException) {
     throw e
 } catch (e: Exception) {
-    if ((e as? SpaceHttpStatusException)?.statusCode == 410) error(HaydnErrorCopy.SPACE_FILE_GONE)
+    val http = e as? SpaceHttpStatusException
+    if (http?.statusCode == 410) error(HaydnErrorCopy.SPACE_FILE_GONE)
+    if (http?.statusCode == 429) HaydnErrorCopy.spaceRateLimitMessage(http.why)?.let { throw java.io.IOException(it) }
     throw java.io.IOException(HaydnErrorCopy.FILE_UNAVAILABLE)
 } ?: throw java.io.IOException(HaydnErrorCopy.SPACE_FILE_NOT_THERE)

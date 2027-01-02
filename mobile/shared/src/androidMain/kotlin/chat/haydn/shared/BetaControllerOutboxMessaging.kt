@@ -858,17 +858,24 @@ internal suspend fun AndroidHaydnBetaController.pollConversationMessages(meta: C
         }
     }
 
-    if (readEveryServer) {
-        val looked = bundle.withCounts(meta.groupIdHex, bundle.countsOf(meta.groupIdHex).looked(startedAtMs), startedAtMs)
-        if (looked != bundle) commitBundle(looked)
-    }
-
     val liveMeta = bundle.conversationMeta[meta.groupIdHex] ?: meta
     val nextCursor = page.getLong("after")
     val msgs = page.getJSONArray("messages")
-    if (msgs.length() == 0 && nextCursor == liveMeta.messageCursor) return allRead
+    if (msgs.length() == 0 && nextCursor == liveMeta.messageCursor) {
+        if (readEveryServer) {
+            val looked = bundle.withCounts(meta.groupIdHex, bundle.countsOf(meta.groupIdHex).looked(startedAtMs), startedAtMs)
+            if (looked != bundle) commitBundle(looked)
+        }
+        return allRead
+    }
 
-    val convo = bundle.appState.conversations.firstOrNull { it.id == meta.groupIdHex } ?: return false
+    val convo = bundle.appState.conversations.firstOrNull { it.id == meta.groupIdHex } ?: run {
+        if (readEveryServer) {
+            val looked = bundle.withCounts(meta.groupIdHex, bundle.countsOf(meta.groupIdHex).looked(startedAtMs), startedAtMs)
+            if (looked != bundle) commitBundle(looked)
+        }
+        return false
+    }
     val existingIds = convo.messages.map { it.eventIdHex }.toMutableSet()
     val mutableMsgs = convo.messages.toMutableList()
     var newUnread = convo.unreadCount
@@ -1210,7 +1217,8 @@ internal suspend fun AndroidHaydnBetaController.pollConversationMessages(meta: C
             .let { changes.fold(it) { b, change -> b.withWaitingChange(convo.id, change) }.withChangesMade(convo.id) }
             .let { b ->
                 val awayUntilMs = b.awayUntil(nowMs)
-                b.withCounts(convo.id, heard.fold(b.countsOf(convo.id)) { counts, event -> counts.heard(event, nowMs, awayUntilMs) }, nowMs)
+                val baseCounts = if (readEveryServer) b.countsOf(convo.id).looked(startedAtMs) else b.countsOf(convo.id)
+                b.withCounts(convo.id, heard.fold(baseCounts) { counts, event -> counts.heard(event, nowMs, awayUntilMs) }, nowMs)
             },
     )
     largeFileNews.forEach { it() }

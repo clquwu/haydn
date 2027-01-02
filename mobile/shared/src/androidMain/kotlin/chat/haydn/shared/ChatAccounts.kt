@@ -31,6 +31,8 @@ data class ChatAccount(
     val on: List<String> = emptyList(),
     /** Its secret, see [AccountLock]. Empty if this phone can't lock anything, and in accounts that never go on after a restore. */
     val locked: String = "",
+    /** Earlier signed device-list revisions so a server that has not seen this account yet can replay from revision 1. */
+    val earlierStatements: List<String> = emptyList(),
 )
 
 /** Made ahead, so that a new chat doesn't have to wait for the computation and that nobody sees when it began. */
@@ -206,7 +208,14 @@ internal suspend fun AndroidHaydnBetaController.publishChatAccount(account: Chat
             val relay = relayClientFor(listOf(server), through = bundle.appState.relayUrls, holdsUpNobody = holdsUpNobody)
             async {
                 try {
-                    relay.publishAccountStatement(account.accountIdHex, account.statementJson, requireAllOperators = true, allowOutage = false, forChat = true)
+                    relay.publishAccountStatement(
+                        account.accountIdHex,
+                        account.statementJson,
+                        requireAllOperators = true,
+                        allowOutage = false,
+                        forChat = true,
+                        earlierStatements = account.earlierStatements,
+                    )
                     toldAtMs[account.namespace + server] = PlatformCrypto.nowEpochMillis()
                     null
                 } catch (e: CancellationException) {

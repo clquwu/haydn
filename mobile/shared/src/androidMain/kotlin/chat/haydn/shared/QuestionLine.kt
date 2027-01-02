@@ -123,6 +123,7 @@ internal class QuestionLine(
         val isOld get() = WayOut.now?.let { !isAllowed(it) } == true
         private val connection = WebSocketConnection(isAllowed = isAllowed)
         private val outgoing = Channel<Pair<Int, ByteArray>>(Channel.UNLIMITED)
+        private val pongWaiting = java.util.concurrent.atomic.AtomicBoolean(false)
         private val open = HashMap<Int, CompletableDeferred<LineAnswer>>()
         private var lastId = 0
         private var real = 0
@@ -242,6 +243,7 @@ internal class QuestionLine(
 
         private suspend fun write() = coroutineScope {
             for ((opcode, bytes) in outgoing) {
+                if (opcode == SpaceWsFrameCodec.OPCODE_PONG) pongWaiting.set(false)
                 // A write waits for as long as the other side takes nothing.
                 val watch = launch { delay(STUCK_MS); connection.cut() }
                 try {
@@ -279,7 +281,9 @@ internal class QuestionLine(
                 when (frame.opcode) {
                     SpaceWsFrameCodec.OPCODE_BINARY -> answered(frame.payload)
                     SpaceWsFrameCodec.OPCODE_PING -> {
-                        outgoing.trySend(SpaceWsFrameCodec.OPCODE_PONG to frame.payload)
+                        if (pongWaiting.compareAndSet(false, true)) {
+                            if (outgoing.trySend(SpaceWsFrameCodec.OPCODE_PONG to frame.payload).isFailure) pongWaiting.set(false)
+                        }
                         pinged()
                     }
                     SpaceWsFrameCodec.OPCODE_CLOSE -> return

@@ -92,7 +92,19 @@ data class BoxPost(
 
 /** A message that this phone can't open or check yet. */
 @Serializable
-data class HeldPost(val message: String, val atMs: Long, val heldAtMs: Long, val needsKeyOf: String = "", val fromNodes: Boolean = false)
+data class HeldPost(
+    val message: String,
+    val atMs: Long,
+    val heldAtMs: Long,
+    val needsKeyOf: String = "",
+    val fromNodes: Boolean = false,
+    /** Saved random time (1 to 6 hours after [heldAtMs]) before asking owner for an unknown-tag letter seen on only one box. */
+    val askAtMs: Long = 0L,
+    /** First box ID that delivered this letter, so delivery from a second box confirms it is real. */
+    val boxId: String = "",
+    /** True once two distinct boxes delivered this same held letter. */
+    val onTwoBoxes: Boolean = false,
+)
 
 /** What the owner's phone still has to do after a change. The new list of members and the title are in the group already. */
 @Serializable
@@ -326,13 +338,42 @@ data class GroupSecrets(
 
     // --- What can't be read yet ---
 
-    fun withHeld(message: ByteArray, atMs: Long, nowMs: Long, needsKeyOf: String = "", fromNodes: Boolean = false): GroupSecrets {
+    fun withHeld(
+        message: ByteArray,
+        atMs: Long,
+        nowMs: Long,
+        needsKeyOf: String = "",
+        fromNodes: Boolean = false,
+        boxId: String = "",
+        askAtMs: Long = 0L,
+    ): GroupSecrets {
         val text = Base64.encode(message)
         if (held.any { it.message == text }) {
-            return copy(held = held.map { if (it.message == text) it.copy(needsKeyOf = needsKeyOf) else it })
+            return copy(
+                held = held.map {
+                    if (it.message != text) it
+                    else {
+                        val twoBoxes = it.onTwoBoxes || (boxId.isNotEmpty() && it.boxId.isNotEmpty() && it.boxId != boxId)
+                        it.copy(needsKeyOf = needsKeyOf, boxId = it.boxId.ifEmpty { boxId }, onTwoBoxes = twoBoxes)
+                    }
+                },
+            )
         }
         var chars = 0
-        return copy(held = (held + HeldPost(text, atMs, nowMs, needsKeyOf, fromNodes)).takeLast(MOST_HELD_POSTS).takeLastWhile { chars += it.message.length; chars <= MOST_HELD_CHARS })
+        return copy(
+            held = (held + HeldPost(text, atMs, nowMs, needsKeyOf, fromNodes, askAtMs = askAtMs, boxId = boxId))
+                .takeLast(MOST_HELD_POSTS)
+                .takeLastWhile { chars += it.message.length; chars <= MOST_HELD_CHARS },
+        )
+    }
+
+    /** Marks an already-held letter as delivered by a second distinct box. Returns [this] if unchanged. */
+    fun withHeldSeenOnBox(message: ByteArray, boxId: String): GroupSecrets {
+        if (boxId.isEmpty() || held.isEmpty()) return this
+        val text = Base64.encode(message)
+        val match = held.firstOrNull { it.message == text } ?: return this
+        if (match.onTwoBoxes || match.boxId.isEmpty() || match.boxId == boxId) return this
+        return copy(held = held.map { if (it.message == text) it.copy(onTwoBoxes = true) else it })
     }
 
     // --- Each message comes from two servers ---

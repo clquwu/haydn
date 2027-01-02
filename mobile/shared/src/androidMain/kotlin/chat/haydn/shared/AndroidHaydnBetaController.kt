@@ -2220,7 +2220,11 @@ class AndroidHaydnBetaController(
                                     )
                                 ),
                                 appState = bundle.appState.copy(
-                                    lastError = "@$clean’s inbox is full. Haydn tries again later.",
+                                    lastError = if (submitRes.why == "sender_limit") {
+                                        "You have too many open requests. Haydn tries again later."
+                                    } else {
+                                        "@$clean’s inbox is full. Haydn tries again later."
+                                    },
                                 ),
                             ),
                         )
@@ -2355,7 +2359,7 @@ class AndroidHaydnBetaController(
 
     // --- Conversations, Small Groups & Messaging ---
 
-    override suspend fun selectConversation(conversationId: String) = serializedTx {
+    override suspend fun selectConversation(conversationId: String) = urgentTx {
         forgetOtherChats(setOf(conversationId), bundle.localHistory, hydratedOlderMessages, loadedHistoryPages)
         // It counts as read once it is on the screen, see setForegroundThread.
         // Writing everything takes a moment, so that waits for the next change, or until the user leaves the app.
@@ -3945,12 +3949,6 @@ class AndroidHaydnBetaController(
         muted: Boolean,
     ): Result<Unit> =
         runCatching { modMuteSpaceVoiceNow(spaceId, channelId, targetAccountIdHex, muted) }.onFailure { if (it is CancellationException) throw it }
-
-    override suspend fun refreshSpaceAnchor(spaceId: String): Result<SpaceAnchorStatusInfo> =
-        runCatching { refreshSpaceAnchorNow(spaceId) }.onFailure { if (it is CancellationException) throw it }
-
-    override suspend fun publishSpaceManifestAnchor(spaceId: String): Result<SpaceManifestAnchorInfo> =
-        runCatching { publishSpaceManifestAnchorNow(spaceId) }.onFailure { if (it is CancellationException) throw it }
 
     override suspend fun activateSpacePrivateVault(
         spaceId: String,

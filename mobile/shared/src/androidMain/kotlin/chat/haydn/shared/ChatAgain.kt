@@ -245,10 +245,10 @@ internal fun PersistedBetaBundle.withOwnGroupAgain(group: String, nowMs: Long): 
 
 /** With keys of this phone only. The phone before isn't on the account's list any more. */
 internal suspend fun AndroidHaydnBetaController.accountAgain(on: GoesOn, opened: String): ChatAccount {
-    val before = newestListOf(on.account, on.servers)
+    val (before, earlier) = historyOf(on.account, on.servers)
     val secret = Base64.decode(opened)
     val made = try { accountFrom(secret, before) } finally { secret.fill(0) }
-    if (made.accountIdHex == on.account) return made
+    if (made.accountIdHex == on.account) return made.copy(earlierStatements = earlier)
     eraseChatAccount(made.namespace)
     throw IOException("This isn't the secret of the account")
 }
@@ -261,6 +261,19 @@ private suspend fun AndroidHaydnBetaController.newestListOf(account: String, ser
         is StatementFetchResult.NotFound -> null
         else -> throw IOException("The servers of this chat don't answer")
     }
+}
+
+/** Latest statement (null if none of [servers] knows [account]) plus earlier signed revisions to replay on a new server. */
+private suspend fun AndroidHaydnBetaController.historyOf(account: String, servers: List<String>): Pair<String?, List<String>> {
+    val relay = relayClientFor(servers.filter(::mayContact).ifEmpty { throw IOException("No server of this chat") }, through = bundle.appState.relayUrls)
+    val latest = when (val found = relay.fetchLatestAccountStatementChecked(account, statementVerifier(), requireAllOperators = false, allowOutage = true)) {
+        is StatementFetchResult.Found -> found.statementJson
+        is StatementFetchResult.NotFound -> null
+        else -> throw IOException("The servers of this chat don't answer")
+    }
+    if (latest == null) return null to emptyList()
+    val earlier = (relay.fetchAccountStatementsFrom(account, fromRevision = 1L) + latest).distinct()
+    return latest to earlier
 }
 
 private fun AndroidHaydnBetaController.digestOf(account: String, list: String) = verifyStatementJsonAndMeta(account, list, previousJson = null).digestHex

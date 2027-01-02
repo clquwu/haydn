@@ -86,6 +86,18 @@ object HaydnErrorCopy {
 
     internal const val SLOW_MODE = "Slow mode is on. Wait a moment before you send again."
     internal const val TOO_FAST = "Too many messages or changes at once. Try again in a minute."
+    internal const val SPACE_FILES_TODAY = "Not sent. You reached today’s file limit for this Space. Try again tomorrow."
+    internal const val SPACE_TEXT_TODAY = "Not sent. You reached today’s message limit for this Space. Try again tomorrow."
+    internal const val SPACE_READ_TODAY = "Too much reading in this Space today. Try again tomorrow."
+
+    internal fun spaceRateLimitMessage(why: String?): String? = when (why) {
+        "files_today" -> SPACE_FILES_TODAY
+        "text_today" -> SPACE_TEXT_TODAY
+        "read_today" -> SPACE_READ_TODAY
+        "slow_mode" -> SLOW_MODE
+        "too_fast" -> TOO_FAST
+        else -> null
+    }
     internal const val LONG_EDIT = "This message is too long. Shorten it and save again."
     const val TIMEOUT = "A moderator put you in timeout. You can read, but not post or change anything."
     internal const val NO_POSTING = "You can’t post in this channel."

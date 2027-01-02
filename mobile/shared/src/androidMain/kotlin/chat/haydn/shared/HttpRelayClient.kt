@@ -17,6 +17,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
@@ -434,6 +435,7 @@ class HttpRelayClient(
         internal fun joinerBody(accountIdHex: String): ByteArray = """{"account":"$accountIdHex"}""".toByteArray()
 
         private const val MAX_JSON_BYTES = 1 * 1024 * 1024
+        private const val MAX_HANDLE_INBOX_BYTES = 4 * 1024 * 1024
         /** Half a megabyte, or one long message more. */
         private const val MAX_BOX_PAGE = 1024 * 1024
         private const val MAX_RPC_BYTES = 8 * 1024 * 1024
@@ -723,6 +725,8 @@ class HttpRelayClient(
         allowOutage: Boolean = false,
         /** It is only for one chat. Those have places of their own on a server. */
         forChat: Boolean = false,
+        /** Earlier signed revisions (e.g., after restore) to replay in order if a new server returns 409. */
+        earlierStatements: List<String> = emptyList(),
     ) = withContext(Dispatchers.IO) {
         requireHex64(accountIdHex, "accountIdHex")
         val operators = failoverPool.orderedFor(OperatorCapability.QUIL_ANCHOR, System.currentTimeMillis())
@@ -730,21 +734,51 @@ class HttpRelayClient(
         var okCount = 0
         var failCount = 0
         var lastErr: Throwable? = null
-        val bytes = statementJson.toByteArray(Charsets.UTF_8)
+        val ordered = if (earlierStatements.isEmpty()) emptyList() else {
+            (earlierStatements + statementJson).mapNotNull { raw ->
+                runCatching { json.readAnswer(raw).jsonObject["revision"]?.jsonPrimitive?.content?.toLongOrNull()?.let { it to raw } }.getOrNull()
+            }.distinctBy { it.first }.sortedBy { it.first }
+        }
+        val targetRev = ordered.lastOrNull()?.first
         var work: String? = null
+        suspend fun postWithWork(base: String, stmt: String, markChat: Boolean): Pair<Int, ByteArray> {
+            val url = "$base/v1/accounts/$accountIdHex/statements"
+            val bytes = stmt.toByteArray(Charsets.UTF_8)
+            fun query() = listOfNotNull("chat=1".takeIf { markChat }, work?.let { "work=$it" }).joinToString("&").let { if (it.isEmpty()) "" else "?$it" }
+            var (code, reply) = sendRaw("POST", url + query(), bytes, "application/json", 12_000)
+            var rounds = 0
+            while (code == 428 && rounds++ < AccountWork.MOST_ROUNDS) {
+                // New here. The same result counts on every server, unless one asks for more.
+                val bits = workAsked(reply) ?: throw IOException("This server didn’t say how much to compute")
+                work = compute(accountIdHex, bits) ?: throw IOException("This server asks for too much computing")
+                val next = sendRaw("POST", url + query(), bytes, "application/json", 12_000)
+                code = next.first
+                reply = next.second
+            }
+            return code to reply
+        }
         for (base in operators) {
             try {
                 val url = "$base/v1/accounts/$accountIdHex/statements"
-                fun query() = listOfNotNull("chat=1".takeIf { forChat }, work?.let { "work=$it" }).joinToString("&").let { if (it.isEmpty()) "" else "?$it" }
-                var (code, reply) = sendRaw("POST", url + query(), bytes, "application/json", 12_000)
-                var rounds = 0
-                while (code == 428 && rounds++ < AccountWork.MOST_ROUNDS) {
-                    // New here. The same result counts on every server, unless one asks for more.
-                    val bits = workAsked(reply) ?: throw IOException("This server didn’t say how much to compute")
-                    work = compute(accountIdHex, bits) ?: throw IOException("This server asks for too much computing")
-                    val next = sendRaw("POST", url + query(), bytes, "application/json", 12_000)
-                    code = next.first
-                    reply = next.second
+                var (code, reply) = postWithWork(base, statementJson, markChat = forChat)
+                if (code == 409 && ordered.size > 1) {
+                    val serverRev = runCatching {
+                        val (gCode, gBody) = getRaw("$base/v1/accounts/$accountIdHex/statements/latest", MAX_JSON_BYTES)
+                        when (gCode) {
+                            200 -> json.readAnswer(gBody.toString(Charsets.UTF_8)).jsonObject["revision"]?.jsonPrimitive?.content?.toLongOrNull() ?: 0L
+                            404 -> 0L
+                            else -> 0L
+                        }
+                    }.getOrDefault(0L)
+                    for ((rev, stmt) in ordered) {
+                        if (rev <= serverRev) continue
+                        val (rCode, rReply) = postWithWork(base, stmt, markChat = forChat && rev == 1L)
+                        code = rCode
+                        reply = rReply
+                        if (code in 200..299) continue
+                        if (code == 409 && targetRev != null && rev < targetRev) continue
+                        break
+                    }
                 }
                 if (code == 503) throw SubsystemUnavailableException(code)
                 if (code == 429 && manyNewAccounts(reply)) throw NewAccountsLaterException()
@@ -762,6 +796,22 @@ class HttpRelayClient(
         if (okCount == 0 || (requireAllOperators && failCount > 0 && !outageOnly)) {
             throw (lastErr ?: IOException("Statement publication failed on $failCount/${operators.size} operators"))
         }
+    }
+
+    /** Fetches signed statement revisions starting at [fromRevision] from the first answering operator. */
+    suspend fun fetchAccountStatementsFrom(accountIdHex: String, fromRevision: Long = 1L): List<String> = withContext(Dispatchers.IO) {
+        requireHex64(accountIdHex, "accountIdHex")
+        val operators = failoverPool.orderedFor(OperatorCapability.QUIL_ANCHOR, System.currentTimeMillis())
+        for (base in operators) {
+            val res = runCatching {
+                val (code, body) = getRaw("$base/v1/accounts/$accountIdHex/statements?from_revision=$fromRevision", MAX_JSON_BYTES)
+                if (code != 200) return@runCatching null
+                val arr = json.readAnswer(body.toString(Charsets.UTF_8)).jsonArray
+                arr.map { it.toString() }
+            }.getOrNull()
+            if (!res.isNullOrEmpty()) return@withContext res
+        }
+        emptyList()
     }
 
     /**
@@ -1612,7 +1662,12 @@ class HttpRelayClient(
                     HandleSubmitResult.Accepted(originOperatorUrl = base, requestId = authReqId)
                 }
                 404 -> HandleSubmitResult.NotFound(originOperatorUrl = base)
-                429 -> HandleSubmitResult.RateLimited(originOperatorUrl = base)
+                429 -> {
+                    val why = runCatching {
+                        json.readAnswer(respBody.toString(Charsets.UTF_8)).jsonObject["why"]?.jsonPrimitive?.content?.ifEmpty { null }
+                    }.getOrNull()
+                    HandleSubmitResult.RateLimited(originOperatorUrl = base, why = why)
+                }
                 503 -> throw SubsystemUnavailableException(code)
                 else -> throw IOException("Handle request failed (HTTP $code)")
             }
@@ -1637,7 +1692,7 @@ class HttpRelayClient(
             try {
                 val (code, body) = getRaw(
                     "$base/v1/handles/inbox/$accountIdHex",
-                    MAX_JSON_BYTES,
+                    MAX_HANDLE_INBOX_BYTES,
                     extraHeaders = proofHeaderFor(base, proofForOp),
                 )
                 if (code == 503) throw SubsystemUnavailableException(code)

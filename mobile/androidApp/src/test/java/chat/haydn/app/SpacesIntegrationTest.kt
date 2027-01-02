@@ -119,28 +119,6 @@ class SpacesIntegrationTest {
         assertEquals(listOf(Listener("Lea", account = "b")), listeners(listOf(listener)))
     }
 
-    @Test fun anchorStatusRequiresBothHubMatchAndLocalVerification() {
-        val digest = SpaceManifestVerifier.anchorDigestHex(manifest)
-        val local = SpaceManifestAnchorInfo(space.id, 1, digest,
-            signerAccountHex = manifest.founderAccountHex, proofBase64 = "A".repeat(96),
-            quilTopicHex = SpaceManifestVerifier.deriveQuilTopicHex(space.id), quilBloomFilterHex = "010203",
-            quilDispatchStatus = "local_verified_checkpoint")
-        val status = SpaceAnchorStatusInfo(space.id, currentManifestRevision = 1, currentAnchorDigestHex = digest,
-            matchesCurrentManifest = true, anchor = local)
-        assertEquals("Its server says: signed by an admin (rev 1)", status.checkpointLabel(manifest))
-        val ready = status.copy(anchor = local.copy(quilDispatchStatus = "quil_frame_ready"))
-        assertEquals("Its server says: ready for Quilibrium (rev 1)", ready.checkpointLabel(manifest))
-        val confirmed = status.copy(anchor = local.copy(quilDispatchStatus = "quil_broadcast_confirmed:receipt"))
-        assertEquals("Its server says: sent to Quilibrium", confirmed.checkpointLabel(manifest))
-        val unconfirmed = status.copy(anchor = local.copy(quilDispatchStatus = "quil_broadcast_confirmed"))
-        assertEquals("Its server says: signed by an admin (rev 1)", unconfirmed.checkpointLabel(manifest))
-        val pending = "Not anchored at current revision yet"
-        assertEquals(pending, confirmed.copy(matchesCurrentManifest = false).checkpointLabel(manifest))
-        assertEquals(pending, ready.copy(matchesCurrentManifest = false).checkpointLabel(manifest))
-        assertEquals(pending, ready.copy(anchor = local.copy(proofBase64 = "")).checkpointLabel(manifest))
-        assertEquals(pending, ready.checkpointLabel(manifest.copy(manifestRevision = 2)))
-    }
-
     @Test fun requiresBothTheExactVaultLinkAndLocalCoppiceBacking() {
         val linked = space.toSpace(null, listOf(group))
         assertTrue(linked.channel("vault")!!.privacyClaims)

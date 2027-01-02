@@ -3,11 +3,12 @@ import { APP, expect, test, type Phone } from './support/phones';
 import { RELAY, adb, createAccount, field, fill, lock, openChat, openTab, send, startOver, text, unlock } from './support/haydn';
 import { forgetLog, talk, wait } from './support/quilibrium';
 import { backUp, emptyPhone, readWords, restoreFrom } from './support/restore';
+import { befriend } from './support/three';
 
 /*
  * Somebody who only uses their phone for 15 seconds at a time still sees who asks for a chat by username. The question about that is
  * signed during a use for a time up to 45 minutes later, and sent while the phone is locked. So this shows that a server takes such
- * a signature. The contact list and the message backup are saved in the same way, also with nothing new, and a restore gets both back.
+ * a signature. No use of the phone shows in the signatures once there is a chat. The contact list and the message backup are saved in the same way, also with nothing new, and a restore gets both back.
  * Takes up to 75 minutes, and empties both phones. An emulator doesn't sleep as deeply as a phone.
  */
 const name = `short_${Date.now().toString(36).slice(-5)}`;
@@ -30,8 +31,11 @@ test.describe.configure({ mode: 'serial' });
 test('a request by username is seen in the next short use, and no use of the phone shows in the signatures', async ({ phones: { alice, bob } }) => {
   test.setTimeout(75 * MINUTE);
   await startOver(alice, bob);
-  await createAccount(alice, 'Alice');
   await createAccount(bob, 'Bob');
+  await befriend(bob, alice, 'Carol');
+  emptyPhone(alice);
+  await alice.launchApp(APP);
+  await createAccount(alice, 'Alice');
   adb(bob, 'logcat', '-G', '16M');
   await openTab(bob, 'You');
   await text(bob, 'Username').first().tap();
@@ -61,6 +65,8 @@ test('a request by username is seen in the next short use, and no use of the pho
   await wait(15);
   lock(bob);
   const endedAt = now(bob);
+  const early = asked(bob).filter((line) => line.at > lockedAt && requests(line, 'by me'));
+  expect(early, 'the own clock asked during the short use').toEqual([]);
   await expect.poll(() => asked(bob).some((line) => requests(line, 'ahead by me') && line.at > lockedAt), { timeout: 48 * MINUTE, intervals: [20_000] }).toBe(true);
   const ahead = asked(bob).filter((line) => requests(line, 'ahead by me') && line.at > lockedAt);
   note(`asked ${ahead.map((line) => `${((line.at - endedAt) / MINUTE).toFixed(1)} minutes`).join(', ')} after a use of ${((endedAt - usedAt) / 1_000).toFixed(0)} s`);

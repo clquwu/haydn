@@ -7,6 +7,8 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
@@ -391,7 +393,7 @@ internal fun AndroidHaydnBetaController.sendWaitingPosts(spaceId: String) = cont
                     )
                     val reload = serializedTx {
                         val r = takeInEventLocked(target, post.channelId, hub, event)
-                        changeSpaceLocked(spaceId) { it.notingSentAway(hub, post.channelId, post.eventId, post.body, post.replyToEventId) }
+                        changeSpaceLocked(spaceId) { it.notingSentAway(hub, post.channelId, post.eventId, post.body, post.replyToEventId, post.mentions, post.files) }
                         r
                     }
                     val cacheTurn = stateStore.mediaCache.turn
@@ -458,7 +460,7 @@ internal suspend fun sendInOrder(
             send(post)
         } catch (e: SpaceHttpStatusException) {
             when (e.statusCode) {
-                429 -> refuse(post, tooFast(post))
+                429 -> refuse(post, HaydnErrorCopy.spaceRateLimitMessage(e.why) ?: tooFast(post))
                 403 -> refuse(post, HaydnErrorCopy.NO_POSTING)
                 423 -> refuse(post, timeout())
                 401, 408 -> return false
@@ -594,6 +596,7 @@ private suspend fun AndroidHaydnBetaController.takeNewsOf(app: HaydnAppState, pl
     val refresh = SpacesRefresh(app.spaces)
     val listings = spaceListings()
     listings.askAll(places.map { (space, hub) -> hub to space.id })
+    val digestPages = mutableListOf<Triple<HttpSpaceClient, String, List<Triple<String, String, Long>>>>()
     for ((space, hub) in places) {
         val listing = listings.of(hub, space.id)
         val failure = listing.exceptionOrNull()
@@ -633,8 +636,18 @@ private suspend fun AndroidHaydnBetaController.takeNewsOf(app: HaydnAppState, pl
         if (next != null) refresh.newer[space.id] = hub to next
         val cursors = (next ?: space.manifest).channels.filter { it.hostedText }.map { Triple(space.id, it.channelId, space.seenSeqByChannel[it.channelId] ?: 0L) }
         for (page in cursors.chunked(200)) {
-            runCatching { client.fetchDigests(hub, page) }.getOrDefault(emptyList())
-                .forEach { refresh.digests.getOrPut(it.spaceId) { mutableMapOf() }[it.channelId] = it }
+            digestPages += Triple(client, hub, page)
+        }
+    }
+    if (digestPages.isNotEmpty()) {
+        val turns = Semaphore(6)
+        val fetched = coroutineScope {
+            digestPages.map { (client, hub, page) ->
+                async { turns.withPermit { runCatching { client.fetchDigests(hub, page) }.getOrDefault(emptyList()) } }
+            }.awaitAll()
+        }
+        for (items in fetched) {
+            items.forEach { refresh.digests.getOrPut(it.spaceId) { mutableMapOf() }[it.channelId] = it }
         }
     }
     serializedTx {
@@ -930,15 +943,19 @@ internal suspend fun AndroidHaydnBetaController.editSpaceMessageNow(
     spaceId: String, channelId: String, eventId: String, newBody: String, found: SpaceMessageInfo?,
 ): SpaceMessageInfo {
     var replyTo: String? = null
+    var mentions: List<SpaceMention> = emptyList()
+    var files: List<SpacePostFile> = emptyList()
     return changeMessage(
         spaceId,
         channelId,
-        onDone = { hub, _ -> changeSpaceLocked(spaceId) { it.notingSentAway(hub, channelId, eventId, newBody, replyTo) } },
+        onDone = { hub, _ -> changeSpaceLocked(spaceId) { it.notingSentAway(hub, channelId, eventId, newBody, replyTo, mentions, files) } },
     ) { (space, hubs) ->
         if (!newBody.fitsIntoPost()) throw NotDoneException(HaydnErrorCopy.LONG_EDIT)
         val channel = space.manifest.channels.firstOrNull { it.channelId == channelId } ?: error("Channel not found.")
         val shown = found ?: space.messagesByChannel[channelId]?.firstOrNull { it.eventId == eventId } ?: throw NotDoneException(HaydnErrorCopy.POST_GONE)
         replyTo = shown.replyToEventId
+        mentions = shown.mentions
+        files = shown.files
         editMessage(hubs, spaceId, channelId, eventId, newBody, channel.privacyTier, shown)
     }
 }
@@ -1133,33 +1150,3 @@ internal suspend fun AndroidHaydnBetaController.setSpaceVoiceRoleNow(spaceId: St
 
 internal suspend fun AndroidHaydnBetaController.modMuteSpaceVoiceNow(spaceId: String, channelId: String, targetAccountIdHex: String, muted: Boolean) =
     changeVoice(spaceId) { (_, hubs) -> modMuteStage(hubs, spaceId, channelId, targetAccountIdHex, muted) }
-
-/** Asks for a Space's Quilibrium checkpoint, and checks that it is about the settings here, but not who signed it. */
-internal suspend fun AndroidHaydnBetaController.refreshSpaceAnchorNow(spaceId: String): SpaceAnchorStatusInfo {
-    val (asked, hubs) = serializedTx { candidateHubsFor(spaceId) }
-    val (usedHub, status) = spaceClient(spaceId).fetchSpaceAnchor(hubs, spaceId)
-    val verifiedAnchor = status.anchor?.takeIf { SpaceManifestVerifier.verifyAnchor(it, asked.manifest) }
-    serializedTx {
-        changeSpaceLocked(spaceId) { now ->
-            // Moved meanwhile, so this answer is not about it.
-            if (now.activeHubUrl != asked.activeHubUrl) now
-            else now.copy(latestAnchor = listOfNotNull(verifiedAnchor, now.latestAnchor).firstOrNull { SpaceManifestVerifier.verifyAnchor(it, now.manifest) }).onHub(usedHub)
-        }
-    }
-    return status.copy(
-        matchesCurrentManifest = verifiedAnchor != null && status.matchesCurrentManifest,
-        anchor = verifiedAnchor,
-    )
-}
-
-/** Phase 7: Publish a Falcon-signed Quilibrium L1 manifest anchor checkpoint (admin only). */
-internal suspend fun AndroidHaydnBetaController.publishSpaceManifestAnchorNow(spaceId: String): SpaceManifestAnchorInfo =
-    changeOnHub(spaceId, { (space, hubs) -> publishSpaceAnchor(hubs, space.manifest) }) { asked, hub, anchor ->
-        require(SpaceManifestVerifier.verifyAnchor(anchor, asked.manifest)) {
-            "Space hub returned an invalid manifest anchor."
-        }
-        changeSpaceLocked(spaceId) { now ->
-            if (now.activeHubUrl != asked.activeHubUrl || !SpaceManifestVerifier.verifyAnchor(anchor, now.manifest)) now
-            else now.copy(latestAnchor = anchor).onHub(hub)
-        }
-    }.first

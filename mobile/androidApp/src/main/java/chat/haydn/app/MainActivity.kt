@@ -584,6 +584,7 @@ private fun HaydnBetaApp(
     if (session.requiresUnlock(state) && !onboardingBusy) {
         DisposableEffect(Unit) {
             activity.drafts.clear()
+            ChatAlerts.clearUnsent()
             activity.waiting.joinForm.forgetHellos()
             activity.voiceNotes.pause()
             onSetSecureScreen(true)
@@ -740,6 +741,12 @@ private fun HaydnBetaApp(
                 val loaded = messageId != null && controller.ensureMessageLoadedInThread(id, messageId).getOrNull() == true
                 val chat = controller.state.value.activeConversation
                 if (screen != BetaScreen.Inbox || chat?.id != id) return@launch
+                ChatAlerts.takeUnsent(id)?.let { unsent ->
+                    activity.drafts.inChat(controller.state.value.meAccountIdHex, id).edit {
+                        if (length > 0) append("\n")
+                        append(unsent)
+                    }
+                }
                 searchTarget = if (loaded && chat.messages.any { it.eventIdHex == messageId && !it.hiddenLocally }) {
                     id to messageId
                 } else {
@@ -761,7 +768,17 @@ private fun HaydnBetaApp(
     LaunchedEffect(waiting.chatToOpen, screen, state.isOnboarded, openingChat) {
         val id = waiting.chatToOpen ?: return@LaunchedEffect
         if (!state.isOnboarded || openingChat) return@LaunchedEffect
-        if (screen == BetaScreen.Thread && state.activeConversationId == id || state.conversations.none { it.id == id }) waiting.chatToOpen = null
+        if (screen == BetaScreen.Thread && state.activeConversationId == id || state.conversations.none { it.id == id }) {
+            if (screen == BetaScreen.Thread && state.activeConversationId == id) {
+                ChatAlerts.takeUnsent(id)?.let { unsent ->
+                    activity.drafts.inChat(controller.state.value.meAccountIdHex, id).edit {
+                        if (length > 0) append("\n")
+                        append(unsent)
+                    }
+                }
+            }
+            waiting.chatToOpen = null
+        }
         else if (screen != BetaScreen.Inbox) screen = BetaScreen.Inbox
         else {
             waiting.chatToOpen = null
@@ -1221,7 +1238,7 @@ private fun HaydnBetaApp(
     fun sendPhotos(chatId: String, words: String, asked: Boolean = false, done: () -> Unit) {
         val chosen = photosIn(chatId)
         val photos = chosen.list
-        val once = chosen.viewOnce && photos.none { it.isVideo }
+        val once = chosen.viewOnce
         if (attachmentSendBusy || photos.isEmpty()) return
         if (!asked && state.tellAboutPhotoPlaces && photos.any { it.hadPlace }) {
             askAboutPlaces = { sendPhotos(chatId, words, asked = true, done) }

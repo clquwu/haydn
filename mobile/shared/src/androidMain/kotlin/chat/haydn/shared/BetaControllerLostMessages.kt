@@ -190,9 +190,13 @@ private suspend fun AndroidHaydnBetaController.ownMessages(meta: ConversationCry
 internal fun PersistedBetaBundle.withLostInGroup(group: String, nowMs: Long, line: () -> String = ::newEventId): PersistedBetaBundle {
     val meta = smallGroups[group] ?: return this
     val secrets = meta.shared
-    if (secrets.mayFindMore(nowMs)) return this
+    if (secrets.onNodesAtMs != 0L && nowMs - secrets.onNodesAtMs < AFTER_OUTAGE_MS) return this
+    val mayFind = secrets.mayFindMore(nowMs)
     return secrets.counts.entries.fold(this) { next, (account, counts) ->
-        val lost = counts.toGiveUpInGroup(nowMs)
+        val lost = counts.toGiveUpInGroup(nowMs).let { all ->
+            if (!mayFind) all
+            else counts.missing.filter { it.number in all && nowMs - it.sinceMs >= 3L * 24 * 3_600_000L }.map { it.number }
+        }
         if (lost.isEmpty()) next
         // Nothing of theirs is shown, so nothing is missing either.
         else if (account in blockedAccounts) next.withCountsInGroup(group, account, counts.withoutMissing(lost.toSet()), nowMs)

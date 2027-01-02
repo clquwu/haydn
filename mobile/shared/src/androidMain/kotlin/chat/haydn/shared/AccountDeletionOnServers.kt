@@ -55,6 +55,7 @@ internal suspend fun AndroidHaydnBetaController.noteDeletedContact(accountIdHex:
 internal fun PersistedBetaBundle.withContactBack(
     account: String,
     devicesOf: (String) -> Set<String>,
+    takeBackDrafts: (String, List<PersistedOutboxDraft>) -> List<PersistedOutboxDraft> = { _, drafts -> drafts },
 ): PersistedBetaBundle {
     val reopened = appState.conversations.filter {
         !it.isGroup && it.peerAccountIdHex == account && it.archiveDividerNote == HaydnErrorCopy.CONTACT_DELETED
@@ -62,14 +63,25 @@ internal fun PersistedBetaBundle.withContactBack(
     val keyChanged = reopened.filter { it.trustStatus == BetaTrustStatus.KEY_CHANGED }.map { it.id }.toSet()
     val reopenIds = reopened.map { it.id }.toSet()
     val unfenceIds = reopenIds - keyChanged
+    val stoppedByChat = mutableMapOf<String, List<PersistedOutboxDraft>>()
+    val failedIds = mutableSetOf<String>()
+    for (id in unfenceIds) {
+        val quarantined = outboxDrafts[id].orEmpty().filter { it.status == "quarantined" && it.quarantineReason == HaydnErrorCopy.CONTACT_DELETED }
+        if (quarantined.isEmpty()) continue
+        val stopped = takeBackDrafts(id, quarantined)
+        stoppedByChat[id] = stopped
+        if (stopped.size < quarantined.size) failedIds += id
+    }
+    val actualReopenIds = reopenIds - failedIds
+    val actualUnfenceIds = unfenceIds - failedIds
     val devices = devicesOf(account)
     val reopenedGroups = smallGroups.values.filter {
         it.ownerAccountIdHex == account && it.ownerLostReadOnly && it.shared.isFromOneOf(account, devices)
     }.map { it.groupIdHex }.toSet()
-    if (reopenIds.isEmpty() && reopenedGroups.isEmpty()) return this
-    return copy(
+    if (actualReopenIds.isEmpty() && reopenedGroups.isEmpty()) return this
+    val updated = copy(
         conversationMeta = conversationMeta.mapValues { (id, meta) ->
-            if (id in unfenceIds) meta.copy(egressFenced = false) else meta
+            if (id in actualUnfenceIds) meta.copy(egressFenced = false) else meta
         },
         smallGroups = smallGroups.mapValues { (id, group) ->
             if (id !in reopenedGroups) group
@@ -78,12 +90,15 @@ internal fun PersistedBetaBundle.withContactBack(
         appState = appState.copy(
             conversations = appState.conversations.map { chat ->
                 when (chat.id) {
-                    in reopenIds, in reopenedGroups -> chat.copy(isReadOnlyArchive = false, archiveDividerNote = null)
+                    in actualReopenIds, in reopenedGroups -> chat.copy(isReadOnlyArchive = false, archiveDividerNote = null)
                     else -> chat
                 }
             },
         ),
     )
+    return stoppedByChat.entries.fold(updated) { next, (id, stopped) ->
+        if (stopped.isEmpty()) next else next.withoutSends(id, stopped)
+    }
 }
 
 /** Once a day per contact, asks whether servers that said deleted actually have the account after all. */
@@ -100,11 +115,19 @@ internal suspend fun AndroidHaydnBetaController.lookAgainForDeletedContacts() {
         val servers = chats.values.flatMap { listOf(it.originOperatorUrl, it.secondOperatorUrl) }
             .map { it.trim().trimEnd('/') }.filter { it.isNotEmpty() }.distinct()
         if (!saysAccountIsThere(servers.map { relayClientForChat(it).accountStatus(it, account) })) continue
-        val updated = bundle.withContactBack(account) { id ->
-            bundle.peerStatementsJson[id]
-                ?.let { runCatching { verifyStatementJsonAndMeta(id, it, previousJson = null).deviceIds }.getOrNull() }
-                .orEmpty()
-        }
+        val updated = bundle.withContactBack(
+            account,
+            devicesOf = { id ->
+                bundle.peerStatementsJson[id]
+                    ?.let { runCatching { verifyStatementJsonAndMeta(id, it, previousJson = null).deviceIds }.getOrNull() }
+                    .orEmpty()
+            },
+            takeBackDrafts = { id, drafts ->
+                val meta = bundle.conversationMeta[id] ?: return@withContactBack emptyList()
+                if (!meta.enrollmentComplete) drafts
+                else runCatching { withEndpointOffline(meta) { ep -> drafts.filter { takeBack(ep, it.sequence) } } }.getOrDefault(emptyList())
+            },
+        )
         if (updated !== bundle) {
             commitBundle(updated)
             chats.keys.filter { updated.conversationMeta[it]?.egressFenced != true }.forEach { liveFencedConversations -= it }

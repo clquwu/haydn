@@ -18,6 +18,7 @@ import chat.haydn.shared.summary
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 
@@ -57,6 +58,56 @@ internal object ChatAlerts {
 
     /** What is up right now, by chat. */
     private val shown = HashMap<String, ChatAlert>()
+
+    /** Replies from alerts that did not finish sending yet. Memory only, cleared when the app locks. */
+    private val unsent = HashMap<String, MutableList<String>>()
+
+    /** Replies from alerts whose send is currently running, so they are not offered as drafts while in flight. */
+    private val sending = HashMap<String, MutableList<String>>()
+
+    @Synchronized
+    fun markSending(chat: String, text: String) {
+        sending.getOrPut(chat) { mutableListOf() }.add(text)
+    }
+
+    @Synchronized
+    fun finishSending(chat: String, text: String) {
+        val list = sending[chat] ?: return
+        val at = list.lastIndexOf(text)
+        if (at >= 0) list.removeAt(at)
+        if (list.isEmpty()) sending.remove(chat)
+    }
+
+    @Synchronized
+    fun keepUnsent(chat: String, text: String) {
+        val list = unsent.getOrPut(chat) { mutableListOf() }
+        if (list.lastOrNull() != text) list.add(text)
+    }
+
+    @Synchronized
+    fun forgetUnsent(chat: String, text: String) {
+        val list = unsent[chat] ?: return
+        val at = list.lastIndexOf(text)
+        if (at >= 0) list.removeAt(at)
+        if (list.isEmpty()) unsent.remove(chat)
+    }
+
+    @Synchronized
+    fun takeUnsent(chat: String): String? {
+        val list = unsent.remove(chat) ?: return null
+        val inFlight = sending[chat].orEmpty().toMutableList()
+        val kept = mutableListOf<String>()
+        for (item in list) {
+            if (inFlight.remove(item)) continue
+            kept.add(item)
+        }
+        return kept.joinToString("\n").ifEmpty { null }
+    }
+
+    @Synchronized
+    fun clearUnsent() {
+        unsent.clear()
+    }
 
     fun isLocked(context: Context) = context.getSystemService(KeyguardManager::class.java)?.isKeyguardLocked != false
 
@@ -169,14 +220,45 @@ internal object ChatAlerts {
 class HaydnAnswerReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val chat = intent.getStringExtra(ChatAlerts.EXTRA_CHAT) ?: return
+        val action = intent.action
         val text = RemoteInput.getResultsFromIntent(intent)?.getCharSequence(ChatAlerts.KEY_TEXT)?.toString()?.trim()
+        val app = context.applicationContext
         val pending = goAsync()
-        CoroutineScope(SupervisorJob() + Dispatchers.Default).launch {
+        val isReply = action == ChatAlerts.ACTION_ANSWER && !text.isNullOrEmpty()
+        if (isReply) ChatAlerts.markSending(chat, text!!)
+        // Keep the send running even if Android's broadcast window runs out.
+        val work = replyScope.async {
             try {
-                // Android gives this ten seconds. What is on its way by then waits in the chat, like any other message.
-                val done = withTimeoutOrNull(8_500L) { act(context, intent.action, chat, text) }
-                if (done == false && !text.isNullOrEmpty()) ChatAlerts.notSent(context, HaydnAlerts.MESSAGE_CHANNEL, chat, text)
-                else ChatAlerts.cancelAnswered(context, HaydnAlerts.MESSAGE_CHANNEL, chat)
+                runCatching { act(app, action, chat, text) }.getOrDefault(false)
+            } finally {
+                if (isReply) ChatAlerts.finishSending(chat, text!!)
+            }
+        }
+        replyScope.launch {
+            try {
+                // Android gives this ten seconds. Never dismiss a reply unless sendText actually succeeded.
+                val done = withTimeoutOrNull(8_500L) { work.await() }
+                if (isReply) {
+                    if (done == true) {
+                        ChatAlerts.forgetUnsent(chat, text!!)
+                        ChatAlerts.cancelAnswered(app, HaydnAlerts.MESSAGE_CHANNEL, chat)
+                    } else if (done == false) {
+                        ChatAlerts.keepUnsent(chat, text!!)
+                        ChatAlerts.notSent(app, HaydnAlerts.MESSAGE_CHANNEL, chat, text)
+                    } else {
+                        ChatAlerts.notSent(app, HaydnAlerts.MESSAGE_CHANNEL, chat, text!!)
+                        replyScope.launch {
+                            if (work.await()) {
+                                ChatAlerts.forgetUnsent(chat, text)
+                                ChatAlerts.cancelAnswered(app, HaydnAlerts.MESSAGE_CHANNEL, chat)
+                            } else if (!ChatAlerts.isLocked(app) && !AuthRequirementPolicy.requiresAppLock(HaydnAppControllerHolder.get(app).state.value)) {
+                                ChatAlerts.keepUnsent(chat, text)
+                            }
+                        }
+                    }
+                } else {
+                    ChatAlerts.cancelAnswered(app, HaydnAlerts.MESSAGE_CHANNEL, chat)
+                }
             } finally {
                 pending.finish()
             }
@@ -193,7 +275,14 @@ class HaydnAnswerReceiver : BroadcastReceiver() {
         if (action == ChatAlerts.ACTION_ANSWER) {
             if (text.isNullOrEmpty()) return true
             if (controller.sendText(chat, text, null).isFailure) return false
+            ChatAlerts.forgetUnsent(chat, text)
+            replyScope.launch { runCatching { controller.markRead(chat) } }
+            return true
         }
-        return runCatching { controller.markRead(chat) }.isSuccess || action == ChatAlerts.ACTION_ANSWER
+        return runCatching { controller.markRead(chat) }.isSuccess
+    }
+
+    private companion object {
+        val replyScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     }
 }

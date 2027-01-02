@@ -111,7 +111,7 @@ internal fun ChosenPhotosRow(chosen: ChosenPhotos, enabled: Boolean, canBeOnce: 
     }
     FlowRow(Modifier.padding(horizontal = 16.dp), Arrangement.spacedBy(8.dp)) {
         // Only photos can be opened once.
-        if (canBeOnce && photos.none { it.isVideo }) FilterChip(
+        if (canBeOnce && photos.any { !it.isVideo }) FilterChip(
             chosen.viewOnce, { chosen.viewOnce = !chosen.viewOnce }, { Text("View once") }, enabled = enabled,
             leadingIcon = { Icon(Icons.Rounded.LooksOne, null, Modifier.size(18.dp)) },
         )
@@ -119,6 +119,14 @@ internal fun ChosenPhotosRow(chosen: ChosenPhotos, enabled: Boolean, canBeOnce: 
             chosen.original, { chosen.original = !chosen.original }, { Text("Original quality") },
             Modifier.semantics { stateDescription = if (chosen.original) "On, sent in full size" else "Off, sent smaller" }, enabled = enabled,
             leadingIcon = { Icon(Icons.Rounded.HighQuality, null, Modifier.size(18.dp)) },
+        )
+    }
+    if (canBeOnce && chosen.viewOnce && photos.any { it.isVideo } && photos.any { !it.isVideo }) {
+        Text(
+            "Only photos are sent as view once. Videos are sent normally.",
+            Modifier.padding(horizontal = 16.dp, vertical = 2.dp),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
     }
 }

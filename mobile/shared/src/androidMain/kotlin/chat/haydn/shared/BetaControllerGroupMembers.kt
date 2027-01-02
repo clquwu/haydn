@@ -51,7 +51,9 @@ private suspend fun AndroidHaydnBetaController.sendNextWaitingEvent(account: Str
     // Nobody gets a group's key whose account wasn't checked, see `RecordsLater.kt`. It goes out after that.
     val event = bundle.waitingGroupEvents[account]?.firstOrNull() ?: return false
     // A key only goes to the phone that the user let in. If that one is gone, their record will say so soon.
-    val phone = if (event.action == GROUP_KEYS) bundle.smallGroups[event.groupIdHex]?.shared?.letIn?.get(account)?.device else null
+    val knownLetIn = if (event.action == GROUP_KEYS) bundle.smallGroups[event.groupIdHex]?.shared?.letIn?.get(account) else null
+    val phone = knownLetIn?.device
+    val needsLetIn = event.action == GROUP_KEYS && knownLetIn == null
     val chat = findActiveDmMetaForAccount(account, phone)?.takeIf { !it.isCheckOpen } ?: return false
     val wrapped = event.takeIf { it.groupIdHex !in bundle.archivedGroups() || it.action == GROUP_LEFT }?.wrapped(bundle.smallGroups[event.groupIdHex], account, ::vaultAdminProof)
     // One that can't be sent at all must not hold up the ones behind it.
@@ -61,7 +63,11 @@ private suspend fun AndroidHaydnBetaController.sendNextWaitingEvent(account: Str
     }
     // What is next for this member is saved before it is sent, and what came of this one with it.
     val delivery = enqueueAndTransmitControlEvent(ensureConversationAuthorizedForSend(chat.groupIdHex), wrapped, saveNow = false) {
-        it.withoutWaiting(account, event)
+        it.withoutWaiting(account, event).let { next ->
+            if (!needsLetIn) next else next.withSecrets(event.groupIdHex) { secrets ->
+                if (account in secrets.letIn) secrets else secrets.copy(letIn = secrets.letIn + (account to phoneIn(chat)))
+            }
+        }
     }
     return delivery != BetaDeliveryStatus.QUARANTINED_REVOKED
 }

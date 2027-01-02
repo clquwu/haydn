@@ -148,7 +148,7 @@ data class InboxFetchResult<T>(
 sealed class HandleSubmitResult {
     data class Accepted(val originOperatorUrl: String, val requestId: String) : HandleSubmitResult()
     data class NotFound(val originOperatorUrl: String) : HandleSubmitResult()
-    data class RateLimited(val originOperatorUrl: String) : HandleSubmitResult()
+    data class RateLimited(val originOperatorUrl: String, val why: String? = null) : HandleSubmitResult()
 }
 
 @Serializable

@@ -38,7 +38,12 @@ test('Alice publishes a username and reads her recovery words', async ({ phones:
     return false;
   }, { timeout: 20_000 }).toBe(true);
   await enterPin(alice, () => text(alice, 'Reveal all').isVisible());
-  await text(alice, 'Reveal all').tap();
+  await expect.poll(async () => {
+    if (await text(alice, 'Hide all').isVisible()) return true;
+    await text(alice, 'Reveal all').tap({ timeout: 2_000 }).catch(() => {});
+    await new Promise((done) => setTimeout(done, 500));
+    return text(alice, 'Hide all').isVisible();
+  }, { timeout: 15_000 }).toBe(true);
   const found: Record<string, string> = {};
   for (let i = 0; i < 4 && Object.keys(found).length < 24; i++) {
     if (i > 0) await alice.screen.swipe('up');

@@ -771,7 +771,7 @@ class SentDraftsTest {
             conversationMeta = mapOf("open" to meta("open"), "changed" to meta("changed"), "old" to meta("old")),
             smallGroups = mapOf("g1" to group("g1", "dev1"), "g2" to group("g2", "dev-gone")),
         )
-        val after = before.withContactBack("bob") { setOf("dev1") }
+        val after = before.withContactBack("bob", devicesOf = { setOf("dev1") })
         val byId = after.appState.conversations.associateBy { it.id }
         assertFalse(byId.getValue("open").isReadOnlyArchive)
         assertNull(byId.getValue("open").archiveDividerNote)
@@ -792,6 +792,42 @@ class SentDraftsTest {
         assertTrue(byId.getValue("g2").isReadOnlyArchive)
         assertTrue(after.smallGroups.getValue("g2").ownerLostReadOnly)
         assertTrue(after.smallGroups.getValue("g2").shared.boxes.single().gone)
+    }
+
+    @Test
+    fun reopeningAChatAfterFalseDeletionTakesBackQuarantinedDrafts() {
+        val chat = BetaConversation("dm", "dm", "Bob", peerAccountIdHex = "bob", isReadOnlyArchive = true, archiveDividerNote = HaydnErrorCopy.CONTACT_DELETED)
+        val meta = ConversationCryptoMeta("dm", isOwner = true, ownerContactHex = "me", ownerPublicKeyHex = "pk", peerAccountIdHex = "bob", me = testMe, peerSide = "side", peerDeviceIdHex = "phone", egressFenced = true)
+        val deletedDraft = PersistedOutboxDraft(
+            eventIdHex = "e1", sequence = 1L, eventBytesB64 = "",
+            status = "quarantined", quarantineReason = HaydnErrorCopy.CONTACT_DELETED, number = 3L,
+        )
+        val otherDraft = PersistedOutboxDraft(
+            eventIdHex = "e2", sequence = 2L, eventBytesB64 = "",
+            status = "quarantined", quarantineReason = "other reason", number = 4L,
+        )
+        val before = PersistedBetaBundle(
+            appState = HaydnAppState(conversations = listOf(chat)),
+            conversationMeta = mapOf("dm" to meta),
+            outboxDrafts = mapOf("dm" to listOf(deletedDraft, otherDraft)),
+        )
+        // If SDK take-back fails, chat stays fenced and drafts remain.
+        val blocked = before.withContactBack("bob", devicesOf = { emptySet() }, takeBackDrafts = { _, _ -> emptyList() })
+        assertTrue(blocked.conversationMeta.getValue("dm").egressFenced)
+        assertTrue(blocked.appState.conversations.single().isReadOnlyArchive)
+        assertEquals(2, blocked.outboxDrafts.getValue("dm").size)
+
+        // When SDK take-back succeeds, only the CONTACT_DELETED quarantined draft is removed via withoutSends.
+        val taken = mutableListOf<Long>()
+        val reopened = before.withContactBack("bob", devicesOf = { emptySet() }) { _, drafts ->
+            taken += drafts.map { it.sequence }
+            drafts
+        }
+        assertEquals(listOf(1L), taken)
+        assertFalse(reopened.conversationMeta.getValue("dm").egressFenced)
+        assertFalse(reopened.appState.conversations.single().isReadOnlyArchive)
+        assertEquals(listOf(2L), reopened.outboxDrafts.getValue("dm").map { it.sequence })
+        assertEquals(listOf(3L), reopened.countsOf("dm").takenBack)
     }
 
     @Test

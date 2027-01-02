@@ -908,4 +908,14 @@ class SpaceRetriesTest {
         assertTrue(tries.isDue(now, network = 2))
         assertEquals(10_000, tries.waitMs(now))
     }
+
+    @Test
+    fun space429WhyReasonsProduceClearMessagesWithoutEmDashes() {
+        val reasons = listOf("files_today", "text_today", "read_today", "slow_mode", "too_fast")
+        val messages = reasons.map { requireNotNull(HaydnErrorCopy.spaceRateLimitMessage(it)) { "Missing message for $it" } }
+        assertEquals(reasons.size, messages.toSet().size)
+        for (msg in messages) assertFalse('—' in msg, msg)
+        assertEquals(HaydnErrorCopy.SPACE_FILES_TODAY, whyIn("""{"why":"files_today"}""".toByteArray()).let(HaydnErrorCopy::spaceRateLimitMessage))
+        assertEquals(null, HaydnErrorCopy.spaceRateLimitMessage("unknown_reason"))
+    }
 }

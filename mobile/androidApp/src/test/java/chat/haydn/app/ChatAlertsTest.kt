@@ -42,4 +42,31 @@ class ChatAlertsTest {
         val many = (1..9).map { message("m$it", "Text $it") }
         assertEquals((5..9).map { "Text $it" }, state.copy(conversations = listOf(chat.copy(messages = many, unreadIds = many.map { it.eventIdHex }))).said().map { it.second })
     }
+
+    @Test
+    fun unsentRepliesStayUntilTakenForgottenOrCleared() {
+        ChatAlerts.clearUnsent()
+        ChatAlerts.keepUnsent("dm", "First")
+        ChatAlerts.keepUnsent("dm", "First")
+        ChatAlerts.keepUnsent("dm", "Second")
+        ChatAlerts.forgetUnsent("dm", "First")
+        assertEquals("Second", ChatAlerts.takeUnsent("dm"))
+        assertEquals(null, ChatAlerts.takeUnsent("dm"))
+        ChatAlerts.keepUnsent("dm", "Secret")
+        ChatAlerts.clearUnsent()
+        assertEquals(null, ChatAlerts.takeUnsent("dm"))
+    }
+
+    @Test
+    fun inFlightReplyIsNotOfferedAsDraftUntilItFails() {
+        ChatAlerts.clearUnsent()
+        ChatAlerts.markSending("dm", "Slow")
+        ChatAlerts.keepUnsent("dm", "Slow")
+        ChatAlerts.keepUnsent("dm", "Other")
+        assertEquals("Other", ChatAlerts.takeUnsent("dm"))
+        ChatAlerts.finishSending("dm", "Slow")
+        ChatAlerts.keepUnsent("dm", "Slow")
+        assertEquals("Slow", ChatAlerts.takeUnsent("dm"))
+        ChatAlerts.clearUnsent()
+    }
 }

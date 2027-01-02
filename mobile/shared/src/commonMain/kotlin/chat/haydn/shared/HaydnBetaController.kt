@@ -434,8 +434,6 @@ interface HaydnBetaController {
         targetAccountIdHex: String,
         muted: Boolean,
     ): Result<Unit>
-    suspend fun refreshSpaceAnchor(spaceId: String): Result<SpaceAnchorStatusInfo>
-    suspend fun publishSpaceManifestAnchor(spaceId: String): Result<SpaceManifestAnchorInfo>
     // Phase 3: Real Coppice PQ E2EE backing for PrivateVault channels
     suspend fun activateSpacePrivateVault(
         spaceId: String,

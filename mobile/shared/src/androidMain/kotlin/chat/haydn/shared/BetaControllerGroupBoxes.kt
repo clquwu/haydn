@@ -30,6 +30,14 @@ private const val PROOF_SECS = 20L * 86_400
 private const val ASK_AGAIN_MS = 3_600_000L
 /** The message with the key may still be on its way. */
 private const val HOLD_BEFORE_ASKING_MS = 60_000L
+private const val RANDOM_ASK_MIN_MS = 3_600_000L
+private const val RANDOM_ASK_SPAN_MS = 5 * 3_600_000L
+private const val RANDOM_ASK_MAX_MS = RANDOM_ASK_MIN_MS + RANDOM_ASK_SPAN_MS
+
+private fun randomAskAtMs(nowMs: Long): Long {
+    val draw = PlatformCrypto.randomBytes(2).fold(0L) { sum, byte -> sum * 256 + (byte.toInt() and 0xff) }
+    return nowMs + RANDOM_ASK_MIN_MS + draw * RANDOM_ASK_SPAN_MS / 65_536L
+}
 private const val ANSWER_AGAIN_MS = 10 * 60_000L
 private const val READ_AGAIN_MS = 60_000L
 private const val DAY_MS = 24 * 3_600_000L
@@ -412,11 +420,17 @@ private suspend fun AndroidHaydnBetaController.makeBoxes(group: String): List<Gr
         else serverChoice.partners(boxes[0].server, left.filter(::hasRoom), group, own, ::isDown)).firstOrNull() ?: break
         tried += server
         try {
-            val account = accountForBoxes(group, server)
+            var account = accountForBoxes(group, server)
             val box = GroupBox(server, PlatformCrypto.randomBytes(32).toHexLower(), PlatformCrypto.randomBytes(32).toHexLower())
             // Known before it exists, so it is closed if this stops halfway.
             serializedTx { commitBundle(bundle.withSecrets(group) { it.copy(tried = it.tried + box) }) }
-            relayClientForChat(server).makeBox(box) { body -> proofSigner("POST", "/v1/boxes", body, account) }
+            try {
+                relayClientForChat(server).makeBox(box) { body -> proofSigner("POST", "/v1/boxes", body, account) }
+            } catch (e: IOException) {
+                if (e.message != "HTTP 401") throw e
+                account = accountForBoxes(group, server, forceRepublish = true)
+                relayClientForChat(server).makeBox(box) { body -> proofSigner("POST", "/v1/boxes", body, account) }
+            }
             boxes += box
         } catch (e: IOException) {
             error = e
@@ -427,9 +441,10 @@ private suspend fun AndroidHaydnBetaController.makeBoxes(group: String): List<Gr
 }
 
 /** An account only for this group's boxes, so the server can't tell whose they are. */
-private suspend fun AndroidHaydnBetaController.accountForBoxes(group: String, server: String): ChatAccount = serializedTx {
+private suspend fun AndroidHaydnBetaController.accountForBoxes(group: String, server: String, forceRepublish: Boolean = false): ChatAccount = serializedTx {
     val meta = requireNotNull(bundle.smallGroups[group])
-    val known = meta.me?.let { publishChatAccount(it, listOf(server)) } ?: takeChatAccount(listOf(server))
+    val base = if (forceRepublish) meta.me?.copy(on = meta.me.on - clean(server)) else meta.me
+    val known = base?.let { publishChatAccount(it, listOf(server)) } ?: takeChatAccount(listOf(server))
     if (known != meta.me) commitBundle(bundle.withoutSpare(known).copy(smallGroups = bundle.smallGroups + (group to meta.copy(me = known))))
     if (clean(server) !in known.on) throw IOException("This server doesn’t know the account of the group")
     known
@@ -531,7 +546,13 @@ private suspend fun AndroidHaydnBetaController.askOwnerForKeys(group: String) {
 }
 
 internal fun GroupSecrets.isStuck(nowMs: Long): Boolean =
-    current.all { it.gone } || missedAtMs > askedOwnerAtMs || held.any { it.needsKeyOf.isEmpty() && nowMs - it.heldAtMs > HOLD_BEFORE_ASKING_MS }
+    current.all { it.gone } || missedAtMs > askedOwnerAtMs || held.any { post ->
+        post.needsKeyOf.isEmpty() && (
+            ((post.onTwoBoxes || current.any { it.gone } || counts.values.any { it.missing.isNotEmpty() }) && nowMs - post.heldAtMs > HOLD_BEFORE_ASKING_MS) ||
+                (post.askAtMs > 0L && nowMs >= post.askAtMs) ||
+                (post.askAtMs == 0L && nowMs - post.heldAtMs >= RANDOM_ASK_MAX_MS)
+            )
+    }
 
 // --- Reading ---
 
@@ -610,7 +631,7 @@ private suspend fun AndroidHaydnBetaController.receivePage(group: String, boxId:
     val now = PlatformCrypto.nowEpochMillis()
     val noted = bundle.withSecrets(group) { it.withPageRead(boxId, isLost = page.lost > after) }.withMissedNoted(group, now)
     if (noted != bundle) commitBundle(noted)
-    for (arrived in page.messages) skipUnlessUnsaved { receiveFromBox(group, arrived.message, arrived.atMs) }
+    for (arrived in page.messages) skipUnlessUnsaved { receiveFromBox(group, arrived.message, arrived.atMs, boxId = boxId) }
     val last = page.messages.lastOrNull()?.number ?: page.lost
     commitBundle(bundle.withSecrets(group) { it.withRead(boxId, last) })
 }
@@ -629,19 +650,31 @@ internal fun PersistedBetaBundle.withMissedNoted(group: String, nowMs: Long): Pe
 internal fun GroupLetter.isHiddenIfBlocked(): Boolean = this is GroupLetter.Event || this is GroupLetter.Private
 
 /** [again]: it was held before. Returns false if it has to wait here. */
-internal suspend fun AndroidHaydnBetaController.receiveFromBox(group: String, message: ByteArray, atMs: Long, again: Boolean = false, fromNodes: Boolean = false): Boolean {
+internal suspend fun AndroidHaydnBetaController.receiveFromBox(
+    group: String,
+    message: ByteArray,
+    atMs: Long,
+    again: Boolean = false,
+    fromNodes: Boolean = false,
+    boxId: String = "",
+): Boolean {
     val secrets = bundle.openGroups().firstOrNull { it.groupIdHex == group }?.shared ?: return true
     val hash = secrets.hashOf(message)
-    if (!again && secrets.hasSeen(hash) || GroupBoxFormat.tagOf(message) == null) return true
+    if (GroupBoxFormat.tagOf(message) == null) return true
+    if (!again && secrets.hasSeen(hash)) {
+        val marked = secrets.withHeldSeenOnBox(message, boxId)
+        if (marked !== secrets) keepOutcome(bundle.withSecrets(group) { marked }, savedLater = true)
+        return true
+    }
     // Only marked afterwards: if the app is closed in between, the message comes again.
-    return takenIn({ handleFromBox(group, message, atMs, fromNodes) }) {
+    return takenIn({ handleFromBox(group, message, atMs, fromNodes, boxId) }) {
         if (!again) keepOutcome(bundle.withSecrets(group) { it.withSeen(hash) }, savedLater = true)
     }
 }
 
 internal suspend fun takenIn(handle: suspend () -> Boolean, mark: () -> Unit): Boolean = handle().also { mark() }
 
-private suspend fun AndroidHaydnBetaController.handleFromBox(group: String, message: ByteArray, atMs: Long, fromNodes: Boolean): Boolean {
+private suspend fun AndroidHaydnBetaController.handleFromBox(group: String, message: ByteArray, atMs: Long, fromNodes: Boolean, boxId: String): Boolean {
     // It can become read-only between two messages.
     val meta = bundle.openGroups().firstOrNull { it.groupIdHex == group } ?: return true
     val secrets = meta.shared
@@ -649,7 +682,7 @@ private suspend fun AndroidHaydnBetaController.handleFromBox(group: String, mess
     val now = PlatformCrypto.nowEpochMillis()
     fun keep(change: (GroupSecrets) -> GroupSecrets) = keepOutcome(bundle.withSecrets(group, change), savedLater = true)
     val (key, letter) = secrets.open(group, message) ?: run {
-        keep { it.withHeld(message, atMs, now, fromNodes = fromNodes) }
+        keep { it.withHeld(message, atMs, now, fromNodes = fromNodes, boxId = boxId, askAtMs = randomAskAtMs(now)) }
         return false
     }
     val sender = letter.sender
@@ -865,7 +898,7 @@ internal suspend fun AndroidHaydnBetaController.receiveGroupKeys(sender: String,
     val record = bundle.peerStatementsJson[sender]?.let { verifyStatementJsonAndMeta(sender, it, previousJson = null) }
     val devices = record?.deviceIds.orEmpty()
     // Whatever its number is: only being added again brings a group back.
-    if (keys.again == true && (bundle.isDeleted(id) || id in bundle.archivedGroups() && known?.ownerAccountIdHex == sender)) {
+    if ((keys.again == true || keys.confirm == true) && (bundle.isDeleted(id) || id in bundle.archivedGroups() && known?.ownerAccountIdHex == sender)) {
         val left = WaitingGroupEvent(id, PlatformCrypto.randomBytes(16).toHexLower(), payloadHex = "", action = GROUP_LEFT)
         commitBundle(bundle.withWaiting(listOf(sender), left))
         return deliverInBackground(listOf(sender))

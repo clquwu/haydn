@@ -21,7 +21,9 @@ class SavedStateTest {
         "sdkOfferExpiresSecs", "deliveryBytesB64", "anchorExpiresSecs", "offerSlot", "verifiedAtMs", "ownerAnchorVerified", "pendingFinalizedNotifyJson",
         "bootstrapIssuedAtSecs", "acceptanceDecisionKey", "unretiredSinceLastRetire", "twoWayExchangesCompleted",
         // Read, but nothing ever wrote them.
-        "usedReadinessNonces", "usedOwnerProofNonces")
+        "usedReadinessNonces", "usedOwnerProofNonces",
+        // Removed dead Quilibrium manifest anchor field.
+        "latestAnchor")
 
     @Test
     fun everythingThatAnEarlierVersionSavedIsStillThere() {

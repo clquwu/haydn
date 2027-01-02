@@ -548,37 +548,6 @@ data class SpaceSfuGrantInfo(
 )
 
 @Serializable
-data class SpaceManifestAnchorInfo(
-    @SerialName("space_id") val spaceId: String,
-    @SerialName("manifest_revision") val manifestRevision: Long,
-    @SerialName("anchor_digest_hex") val anchorDigestHex: String,
-    @SerialName("previous_manifest_hash") val previousManifestHash: String = "",
-    @SerialName("membership_root_hex") val membershipRootHex: String = "",
-    @SerialName("revocation_root_hex") val revocationRootHex: String = "",
-    @SerialName("active_hubs") val activeHubs: List<String> = emptyList(),
-    @SerialName("quil_topic_hex") val quilTopicHex: String = "",
-    @SerialName("quil_bloom_filter_hex") val quilBloomFilterHex: String = "",
-    @SerialName("signer_account_hex") val signerAccountHex: String = "",
-    @SerialName("signer_device_id_hex") val signerDeviceIdHex: String = "",
-    @SerialName("signed_origin") val signedOrigin: String = "",
-    @SerialName("signer_statement_revision") val signerStatementRevision: Long = 0L,
-    @SerialName("anchored_at_ms") val anchoredAtMs: Long = 0L,
-    @SerialName("proof_base64") val proofBase64: String = "",
-    @SerialName("quil_dispatch_status") val quilDispatchStatus: String = "",
-)
-
-@Serializable
-data class SpaceAnchorStatusInfo(
-    @SerialName("space_id") val spaceId: String,
-    @SerialName("quil_topic_hex") val quilTopicHex: String = "",
-    @SerialName("quil_bloom_filter_hex") val quilBloomFilterHex: String = "",
-    @SerialName("current_manifest_revision") val currentManifestRevision: Long = 0L,
-    @SerialName("current_anchor_digest_hex") val currentAnchorDigestHex: String = "",
-    @SerialName("matches_current_manifest") val matchesCurrentManifest: Boolean = false,
-    val anchor: SpaceManifestAnchorInfo? = null,
-)
-
-@Serializable
 data class SpaceDigestInfo(
     @SerialName("space_id") val spaceId: String,
     @SerialName("channel_id") val channelId: String,
@@ -632,8 +601,6 @@ data class BetaSpace(
     val vaultConversationIdByChannel: Map<String, String> = emptyMap(),
     /** Groups that look made for a PrivateVault channel. The user decides whether to use them. */
     val offeredVaultByChannel: Map<String, String> = emptyMap(),
-    /** The last checkpoint of these settings that a hub showed. The phone doesn't check who signed it. */
-    val latestAnchor: SpaceManifestAnchorInfo? = null,
     /** When the last message was sent that this phone saw in a channel, before the Space went to another hub. */
     val readUntilMsByChannel: Map<String, Long> = emptyMap(),
     /** When this phone last brought all of the Space's hubs up to date. */
@@ -748,9 +715,17 @@ data class BetaSpace(
     internal fun withNothingCopied(): BetaSpace = copy(hubsCopiedAtMs = 0L, leavingHubs = leavingHubs.mapValues { 0L })
 
     /** Remembers a post or edit this account actually sent while away from the main hub so a hostile backup cannot forge one. */
-    internal fun notingSentAway(hub: String, channelId: String, eventId: String, body: String, replyToEventId: String?): BetaSpace {
+    internal fun notingSentAway(
+        hub: String,
+        channelId: String,
+        eventId: String,
+        body: String,
+        replyToEventId: String?,
+        mentions: List<SpaceMention> = emptyList(),
+        files: List<SpacePostFile> = emptyList(),
+    ): BetaSpace {
         if (hub == listedHubs.firstOrNull()) return this
-        val hash = awayPostHash(channelId, body, replyToEventId)
+        val hash = awayPostHash(channelId, body, replyToEventId, mentions, files)
         val next = LinkedHashMap(sentAwayHashes)
         next.remove(eventId)
         next[eventId] = hash
@@ -958,9 +933,10 @@ data class BetaSpace(
 
     val name: String get() = manifest.name
 
-    /** A hub gives the same answer when messages come too fast for the channel and when somebody changes too much. */
-    internal fun tooFast(channelId: String): String =
-        if (manifest.channels.any { it.channelId == channelId && it.slowModeSecs > 0 }) HaydnErrorCopy.SLOW_MODE else HaydnErrorCopy.TOO_FAST
+    /** A hub gives a reason in `"why"` when available; otherwise fall back to slow-mode check on the channel. */
+    internal fun tooFast(channelId: String, why: String? = null): String =
+        HaydnErrorCopy.spaceRateLimitMessage(why)
+            ?: if (manifest.channels.any { it.channelId == channelId && it.slowModeSecs > 0 }) HaydnErrorCopy.SLOW_MODE else HaydnErrorCopy.TOO_FAST
 
     // A send acknowledgement can arrive ahead of posts we have not fetched yet.
     // Only advance past our own message if the previous sequence is already known.
@@ -1025,13 +1001,30 @@ data class CopyCursor(
 
 private const val MAX_SENT_AWAY_HASHES = 500
 
-/** SHA-256 hex digest of length-prefixed channel, body, and reply ID for verifying posts echoed by a backup hub. */
-internal fun awayPostHash(channelId: String, body: String, replyToEventId: String?): String {
-    val fields = listOf(
-        channelId.encodeToByteArray(),
-        body.encodeToByteArray(),
-        (replyToEventId ?: "").encodeToByteArray(),
-    )
+/** SHA-256 hex digest of length-prefixed channel, body, reply ID, mentions, and files for verifying posts echoed by a backup hub. */
+internal fun awayPostHash(
+    channelId: String,
+    body: String,
+    replyToEventId: String?,
+    mentions: List<SpaceMention> = emptyList(),
+    files: List<SpacePostFile> = emptyList(),
+): String {
+    val fields = buildList {
+        add(channelId.encodeToByteArray())
+        add(body.encodeToByteArray())
+        add((replyToEventId ?: "").encodeToByteArray())
+        add(mentions.size.toString().encodeToByteArray())
+        for (m in mentions) {
+            add(m.account.encodeToByteArray())
+            add(m.name.encodeToByteArray())
+        }
+        add(files.size.toString().encodeToByteArray())
+        for (f in files) {
+            add(f.id.encodeToByteArray())
+            add(f.size.toString().encodeToByteArray())
+            add(f.info.encodeToByteArray())
+        }
+    }
     val buf = ByteArray(fields.sumOf { 4 + it.size })
     var off = 0
     for (f in fields) {
@@ -1051,9 +1044,6 @@ internal fun awayPostHash(channelId: String, body: String, replyToEventId: Strin
  * `services/haydn-space-node/src/model.rs` (`haydn.space.anchor.v2|`) byte-for-byte.
  */
 object SpaceManifestVerifier {
-    private val HEX_6_RE = Regex("^[0-9a-fA-F]{6}$")
-    private val B64_RE = Regex("^[A-Za-z0-9+/]+={0,2}$")
-
     private fun appendLengthPrefixed(out: MutableList<Byte>, bytes: ByteArray) {
         val len = bytes.size
         out.add(((len ushr 24) and 0xFF).toByte())
@@ -1061,32 +1051,6 @@ object SpaceManifestVerifier {
         out.add(((len ushr 8) and 0xFF).toByte())
         out.add((len and 0xFF).toByte())
         for (b in bytes) out.add(b)
-    }
-
-    fun deriveQuilTopicHex(spaceId: String): String {
-        val prefix = "haydn.quil.space.manifest.v1|".encodeToByteArray()
-        val idBytes = spaceId.encodeToByteArray()
-        val input = ByteArray(prefix.size + idBytes.size)
-        prefix.copyInto(input, 0)
-        idBytes.copyInto(input, prefix.size)
-        val topic = PlatformCrypto.sha256(input)
-        topic[0] = (topic[0].toInt() and 0x3F).toByte()
-        if (topic.all { it == 0.toByte() }) {
-            topic[31] = 1
-        }
-        return topic.toHexLower()
-    }
-
-    private fun isValidProofBase64(raw: String): Boolean {
-        val s = raw.trim()
-        if (s.length < 88 || s.length % 4 != 0 || !B64_RE.matches(s)) return false
-        val pad = when {
-            s.endsWith("==") -> 2
-            s.endsWith("=") -> 1
-            else -> 0
-        }
-        val decodedLen = (s.length / 4) * 3 - pad
-        return decodedLen >= 64
     }
 
     fun anchorDigestHex(manifest: SpaceManifestInfo): String {
@@ -1154,24 +1118,6 @@ object SpaceManifestVerifier {
             for (field in listOf("new-members-wait", manifest.newMembersWaitHours.toString())) appendLengthPrefixed(buf, field.encodeToByteArray())
         }
         return PlatformCrypto.sha256(buf.toByteArray()).toHexLower()
-    }
-
-    fun verifyAnchor(anchor: SpaceManifestAnchorInfo, manifest: SpaceManifestInfo): Boolean {
-        val isAuthorizedSigner = anchor.signerAccountHex.isNotBlank() && (
-            anchor.signerAccountHex == manifest.founderAccountHex ||
-                anchor.signerAccountHex in manifest.adminAccounts
-            )
-        return anchor.spaceId == manifest.spaceId &&
-            anchor.manifestRevision == manifest.manifestRevision &&
-            isAuthorizedSigner &&
-            anchor.anchorDigestHex.equals(anchorDigestHex(manifest), ignoreCase = true) &&
-            anchor.previousManifestHash == manifest.previousManifestHash &&
-            anchor.membershipRootHex.equals(manifest.membershipRootHex, ignoreCase = true) &&
-            anchor.revocationRootHex.equals(manifest.revocationRootHex, ignoreCase = true) &&
-            anchor.activeHubs == manifest.activeHubs &&
-            anchor.quilTopicHex.equals(deriveQuilTopicHex(manifest.spaceId), ignoreCase = true) &&
-            HEX_6_RE.matches(anchor.quilBloomFilterHex) &&
-            isValidProofBase64(anchor.proofBase64)
     }
 }
 

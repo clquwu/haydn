@@ -52,11 +52,6 @@ internal fun SpaceManagement(
             AudioStage(space, me, controller, access, action, roster)
         }
     }
-    ExpandableRow("Quilibrium anchor", Icons.Rounded.Verified) {
-        key(space.id, manifest.manifestRevision) {
-            SpaceAnchor(space, controller, action, admin = space.isAdmin(me))
-        }
-    }
     if (me == manifest.founderAccountHex) {
         SheetHint("Transfer ownership under Members before leaving this Space.")
         DeleteSpace(space, controller, action, close)
@@ -71,65 +66,6 @@ internal fun SpaceManagement(
             }
         }
         if (silent) ForgetSpace(space, "Its server may still list you as a member and keep what you wrote.", controller, action, close)
-    }
-}
-
-/** The phone only checks that a checkpoint is about these settings. Who signed it, and whether it was sent, is the hub's word. */
-internal fun SpaceAnchorStatusInfo.checkpointLabel(manifest: SpaceManifestInfo): String {
-    val checkpoint = anchor
-    if (!matchesCurrentManifest || spaceId != manifest.spaceId || currentManifestRevision != manifest.manifestRevision ||
-        checkpoint == null || !currentAnchorDigestHex.equals(checkpoint.anchorDigestHex, ignoreCase = true) ||
-        !SpaceManifestVerifier.verifyAnchor(checkpoint, manifest)
-    ) return "Not anchored at current revision yet"
-    val status = checkpoint.quilDispatchStatus
-    return when {
-        status.startsWith("quil_broadcast_confirmed:") -> "Its server says: sent to Quilibrium"
-        status == "quil_frame_ready" -> "Its server says: ready for Quilibrium (rev $currentManifestRevision)"
-        else -> "Its server says: signed by an admin (rev $currentManifestRevision)"
-    }
-}
-
-@Composable
-private fun SpaceAnchor(space: BetaSpace, controller: HaydnBetaController, action: EditorAction, admin: Boolean) {
-    if (space.manifest.channels.any { it.needsUpdate }) {
-        // A checkpoint covers everything about each channel, also what this version doesn't know.
-        SheetHint("This Space has a channel from a newer version. Update Haydn to check its anchor.")
-        return
-    }
-    var refresh by remember { mutableIntStateOf(0) }
-    val result by key(refresh) {
-        produceState<Result<SpaceAnchorStatusInfo>?>(null) {
-            value = controller.refreshSpaceAnchor(space.id)
-        }
-    }
-    val status = result?.getOrNull()?.takeIf { it.spaceId == space.id }
-    val manifest = space.manifest
-    when {
-        result == null -> SheetHint("Checking anchor…")
-        status == null -> {
-            SheetHint("Could not check the current anchor.")
-            val saved = space.latestAnchor
-            if (saved != null && SpaceManifestVerifier.verifyAnchor(saved, manifest)) {
-                SheetHint("Last one from its server · rev ${saved.manifestRevision} · ${saved.anchorDigestHex.take(12)}")
-            }
-            TextButton({ refresh++ }, SheetControl, enabled = !action.busy) { Text("Try again") }
-        }
-        else -> {
-            Text(status.checkpointLabel(manifest), style = MaterialTheme.typography.titleSmall)
-            SheetHint("Manifest revision · ${status.currentManifestRevision}")
-            SheetHint("Anchor digest · ${status.currentAnchorDigestHex.take(12)}")
-            SheetHint("Quilibrium Dispatch topic · ${status.quilTopicHex.take(12)}")
-            SheetHint("Bloom filter · ${status.quilBloomFilterHex.take(6)}")
-        }
-    }
-    if (admin) {
-        Button({
-            action.run("Saving signed checkpoint…", "Could not save the signed checkpoint.") {
-                controller.publishSpaceManifestAnchor(space.id).getOrThrow()
-                refresh++
-                null
-            }
-        }, SheetControl, enabled = result != null && !action.busy) { Text("Save signed checkpoint") }
     }
 }
 

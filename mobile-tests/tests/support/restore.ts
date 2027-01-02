@@ -17,7 +17,7 @@ export async function readWords(phone: Phone) {
   await enterPin(phone, () => text(phone, 'Reveal all').isVisible());
   await expect.poll(async () => {
     if (await text(phone, 'Hide all').isVisible()) return true;
-    await text(phone, 'Reveal all').tap().catch(() => {});
+    await text(phone, 'Reveal all').tap({ timeout: 2_000 }).catch(() => {});
     await new Promise((done) => setTimeout(done, 500));
     return text(phone, 'Hide all').isVisible();
   }, { timeout: 15_000 }).toBe(true);

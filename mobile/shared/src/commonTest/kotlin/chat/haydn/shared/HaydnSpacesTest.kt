@@ -167,34 +167,6 @@ class HaydnSpacesTest {
             ),
         )
         assertFalse(digest == SpaceManifestVerifier.anchorDigestHex(withVault))
-
-        val topicHex = SpaceManifestVerifier.deriveQuilTopicHex(m1.spaceId)
-        assertEquals("1079f889f8d525cf89bcf2a7cf5f21eaac3845f08e0ffb7c727378d333a36957", topicHex)
-        val validProofB64 = "A".repeat(96) // 72 decoded bytes (>= 64 byte floor)
-
-        val validAnchor = SpaceManifestAnchorInfo(
-            spaceId = m1.spaceId,
-            manifestRevision = m1.manifestRevision,
-            anchorDigestHex = digest,
-            previousManifestHash = m1.previousManifestHash,
-            membershipRootHex = m1.membershipRootHex,
-            revocationRootHex = m1.revocationRootHex,
-            activeHubs = m1.activeHubs,
-            quilTopicHex = topicHex,
-            quilBloomFilterHex = "010203",
-            signerAccountHex = founderHex,
-            proofBase64 = validProofB64,
-        )
-        assertTrue(SpaceManifestVerifier.verifyAnchor(validAnchor, m1))
-        // Every tamper vector MUST fail closed!
-        assertFalse(SpaceManifestVerifier.verifyAnchor(validAnchor, m1.copy(manifestRevision = 4L)))
-        assertFalse(SpaceManifestVerifier.verifyAnchor(validAnchor, m1.copy(membershipRootHex = "ff".repeat(32))))
-        assertFalse(SpaceManifestVerifier.verifyAnchor(validAnchor.copy(signerAccountHex = "cc".repeat(32)), m1))
-        assertFalse(SpaceManifestVerifier.verifyAnchor(validAnchor.copy(previousManifestHash = "99".repeat(32)), m1))
-        assertFalse(SpaceManifestVerifier.verifyAnchor(validAnchor.copy(activeHubs = reorderedHubs.activeHubs), m1))
-        assertFalse(SpaceManifestVerifier.verifyAnchor(validAnchor.copy(quilTopicHex = "00".repeat(32)), m1))
-        assertFalse(SpaceManifestVerifier.verifyAnchor(validAnchor.copy(quilBloomFilterHex = "zzzzzz"), m1))
-        assertFalse(SpaceManifestVerifier.verifyAnchor(validAnchor.copy(proofBase64 = "ZmFrZQ=="), m1))
     }
 
     @Test

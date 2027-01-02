@@ -349,6 +349,7 @@ private const val COPY_CURSOR_MAX_AGE_MS = 7L * 24 * 60 * 60_000L
 private const val COPY_CURSOR_MAX_BYTES = 2L * 1024 * 1024 * 1024
 /** Also counts files that can't be had, so a hub that asks for such files without end is left alone until the next run. */
 private const val MOST_FILES_PER_RUN = 200
+private const val MAX_MISSING_PAGES_PER_RUN = 200
 private const val MAX_FILES_RUN_MS = 3 * 60_000L
 
 private fun monotonicMs(): Long = runCatching { SystemClock.elapsedRealtime() }.getOrElse { System.nanoTime() / 1_000_000L }
@@ -415,11 +416,19 @@ internal suspend fun HttpSpaceClient.bringPostsTo(
                 for (post in missing.own) {
                     try {
                         budget.checkTime()
-                        postMessage(listOf(main), space.id, id, post.eventId, post.body, channel.privacyTier, post.replyToEventId)
+                        postMessage(
+                            listOf(main), space.id, id, post.eventId, post.body, channel.privacyTier, post.replyToEventId,
+                            mentions = post.mentions,
+                            files = post.files,
+                            partOf = { file, part -> filePart(listOf(hub), space.id, id, file.id, part) { true } },
+                        )
                     } catch (e: OutageBudgetReachedException) {
                         throw e
                     } catch (e: CancellationException) {
                         throw e
+                    } catch (_: NotDoneException) {
+                        // A file attached to this post may be gone on the source hub; leave it for an admin copy.
+                        hasAll = false
                     } catch (e: Exception) {
                         val status = (e as? SpaceHttpStatusException)?.statusCode
                         // Slow mode counts for this channel only.
@@ -428,8 +437,8 @@ internal suspend fun HttpSpaceClient.bringPostsTo(
                             break
                         }
                         if (status !in 400..499 || status in setOf(401, 408)) return null
-                        // This account may not post there any more, but an admin's phone can still bring it.
-                        if (status == 403) hasAll = false
+                        // This account may not post there any more, or a file is gone on the source hub; an admin's phone can still bring it.
+                        if (status == 403 || status == 410) hasAll = false
                     }
                 }
             }
@@ -463,14 +472,16 @@ private suspend fun HttpSpaceClient.missingPosts(
         if (events.size > MAX_OUTAGE_PAGE_POSTS) throw IOException("Page has too many posts")
         var pageBytes = 0L
         for (e in events) {
-            pageBytes += e.body.length + e.eventId.length + e.authorAccountHex.length + (e.replyToEventId?.length ?: 0) + 128L
+            pageBytes += e.body.length + e.eventId.length + e.authorAccountHex.length + (e.replyToEventId?.length ?: 0) +
+                e.mentions.sumOf { it.account.length + it.name.length + 16L } +
+                e.files.sumOf { it.id.length + it.info.length + 24L } + 128L
             if (pageBytes > MAX_OUTAGE_PAGE_BYTES) throw IOException("Page is too large")
         }
         return events
     }
     fun List<SpaceMessageInfo>.isStart() = isEmpty() || first().seq <= 1
     fun SpaceMessageInfo.isVerifiedOwn() =
-        authorAccountHex == me && sentAwayHashes[eventId] == awayPostHash(channelId, body, replyToEventId)
+        authorAccountHex == me && sentAwayHashes[eventId] == awayPostHash(channelId, body, replyToEventId, mentions, files)
 
     val firstMain = page(main, Long.MAX_VALUE)
     val mainKnownIds = firstMain.mapTo(HashSet()) { it.eventId }
@@ -899,15 +910,25 @@ internal suspend fun HttpSpaceClient.bringFiles(from: String, to: String, spaceI
     var processed = 0
     val startedAtMs = monotonicMs()
     val gone = mutableSetOf<String>()
+    var hadNoRoom = false
+    var after: String? = null
+    val seenCursors = mutableSetOf<String>()
+    var passHadMissing = false
+    var pages = 0
     while (true) {
-        val there = missingFiles(to, spaceId)
+        if (pages >= MAX_MISSING_PAGES_PER_RUN || monotonicMs() - startedAtMs > MAX_FILES_RUN_MS) {
+            return BroughtFiles(isAll = false, hadNoRoom)
+        }
+        pages++
+        val there = missingFiles(to, spaceId, after)
+        if (there.noRoom > 0) hadNoRoom = true
         // It could say that a file is smaller than nothing, which would make room for more.
         if (there.files.any { it.size !in 1..MAX_SEALED_FILE }) throw IOException("The hub asks for files that don't exist")
         val missing = there.files.filter { it.id !in gone }
-        if (missing.isEmpty()) return BroughtFiles(isAll = true, there.noRoom > 0)
+        if (missing.isNotEmpty()) passHadMissing = true
         for (file in missing) {
             if (left < file.size || processed >= MOST_FILES_PER_RUN || monotonicMs() - startedAtMs > MAX_FILES_RUN_MS) {
-                return BroughtFiles(isAll = false, there.noRoom > 0)
+                return BroughtFiles(isAll = false, hadNoRoom)
             }
             processed++
             var sent = 0L
@@ -924,6 +945,18 @@ internal suspend fun HttpSpaceClient.bringFiles(from: String, to: String, spaceI
                 left -= sent
             }
             if (!isThere) gone += file.id
+        }
+        if (there.more > 0) {
+            val next = there.next
+            // Never report isAll = true while the hub says more pages remain.
+            if (next.isNullOrEmpty() || !seenCursors.add(next)) return BroughtFiles(isAll = false, hadNoRoom)
+            after = next
+        } else if (!passHadMissing) {
+            return BroughtFiles(isAll = true, hadNoRoom)
+        } else {
+            after = null
+            seenCursors.clear()
+            passHadMissing = false
         }
     }
 }

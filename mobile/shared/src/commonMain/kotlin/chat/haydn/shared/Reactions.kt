@@ -32,3 +32,20 @@ internal fun Map<String, String>.changedBy(changes: Map<String, String>?): Map<S
     REST_AS_SAVED in changes -> (this + changes - REST_AS_SAVED).filterValues { it.isNotEmpty() }
     else -> changes
 }
+
+/**
+ * Records [atMs] for [actor]'s reaction to [target] if it is strictly newer than what was recorded,
+ * returning the updated map (bounded to [MAX_REACTIONS_APART] targets), or null if older/replayed.
+ */
+internal fun Map<String, Map<String, Long>>.withNewerReactionTime(
+    target: String,
+    actor: String,
+    atMs: Long,
+): Map<String, Map<String, Long>>? {
+    val prior = this[target]?.get(actor)
+    if (prior != null && atMs <= prior) return null
+    val people = this[target].orEmpty() + (actor to atMs)
+    val next = this - target + (target to people)
+    return if (next.size <= MAX_REACTIONS_APART) next
+    else next.entries.drop(next.size - MAX_REACTIONS_APART).associate { it.key to it.value }
+}

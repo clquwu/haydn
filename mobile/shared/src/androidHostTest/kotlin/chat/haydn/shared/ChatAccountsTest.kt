@@ -12,6 +12,8 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 
 class ChatAccountsTest {
     private fun id(n: Int) = "%064x".format(n)
@@ -259,6 +261,51 @@ class ChatAccountsTest {
             assertEquals(setOf("b"), ChatAccountNames(file).all().keys)
         } finally {
             file.delete()
+        }
+    }
+
+    @Test fun replaysEarlierStatementRevisionsOn409WhenMovingToANewServer() = kotlinx.coroutines.runBlocking {
+        val acct = id(42)
+        val rev1 = """{"revision":1,"sig":"one"}"""
+        val rev2 = """{"revision":2,"sig":"two"}"""
+        val posts = java.util.concurrent.CopyOnWriteArrayList<Pair<String, String>>()
+        val knownRev = java.util.concurrent.atomic.AtomicLong(0L)
+        localServer().onRequest { socket, head, body ->
+            val (method, path) = head.split(" ")
+            when {
+                method == "GET" && path.endsWith("/statements/latest") ->
+                    if (knownRev.get() == 0L) socket.reply("404 Not Found")
+                    else socket.reply("200 OK", """{"revision":${knownRev.get()}}""".toByteArray())
+                method == "POST" && "/statements" in path -> {
+                    posts += path to body
+                    val rev = Json.parseToJsonElement(body).jsonObject["revision"]!!.jsonPrimitive.content.toLong()
+                    if (rev != knownRev.get() + 1L) socket.reply("409 Conflict")
+                    else {
+                        knownRev.set(rev)
+                        socket.reply("200 OK", """{"ok":true}""".toByteArray())
+                    }
+                }
+                else -> socket.reply("404 Not Found")
+            }
+        }.use { server ->
+            val relay = HttpRelayClient(
+                operatorUrls = listOf(server.url),
+                autoTwoHopOhttp = false,
+            )
+            val restored = ChatAccount(acct, id(43), rev2, "haydn.chat.account.42", 0L, earlierStatements = listOf(rev1))
+            relay.publishAccountStatement(
+                restored.accountIdHex,
+                restored.statementJson,
+                requireAllOperators = true,
+                allowOutage = false,
+                forChat = true,
+                earlierStatements = restored.earlierStatements,
+            )
+            assertEquals(2L, knownRev.get())
+            assertEquals(3, posts.size)
+            assertTrue("chat=1" in posts[0].first && "\"revision\":2" in posts[0].second)
+            assertTrue("chat=1" in posts[1].first && "\"revision\":1" in posts[1].second)
+            assertTrue("chat=1" !in posts[2].first && "\"revision\":2" in posts[2].second)
         }
     }
 }

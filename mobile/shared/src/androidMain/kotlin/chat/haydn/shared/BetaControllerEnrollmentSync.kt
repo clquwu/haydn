@@ -15,6 +15,11 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 
+/** Shared expiry for bootstrap requests and invites, matching the 7-day mailbox lifetime. */
+private const val BOOTSTRAP_REQUEST_LIFE_SECS = 7L * 24 * 3600L
+private const val BOOTSTRAP_REQUEST_SKEW_SECS = 3600L
+private const val BOOTSTRAP_RENEW_AFTER_SECS = 6L * 24 * 3600L
+
 internal suspend fun AndroidHaydnBetaController.completeJoinerBootstrapFromDecision(
     pendingKey: String,
     /** Whose account has to have answered. Null while only the answer names it, which [creatorReal] signed. */
@@ -227,7 +232,7 @@ internal suspend fun AndroidHaydnBetaController.completeJoinerBootstrapFromDecis
 
     // Audit C-02 / Neon R5-M03: sign bootstrap_request via Coppice `bind_bootstrap` and record `bootstrapSentAtSecs`!
     val nowSecs = PlatformCrypto.nowEpochMillis() / 1000L
-    val bsExpires = nowSecs + 3600L
+    val bsExpires = nowSecs + BOOTSTRAP_REQUEST_LIFE_SECS
     val bsScope = PlatformCrypto.sha256(SetupTexts.bootstrap(groupId, ownerPub))
     val bsBinding = bindBootstrapRequest(groupId, ownerPub, requestHex, bsScope, bsExpires)
 
@@ -552,7 +557,7 @@ internal suspend fun AndroidHaydnBetaController.serviceOwnerPendingRpcsAndEnroll
                     val nowSecs = PlatformCrypto.nowEpochMillis() / 1000L
                     // Audit R2-H04 / Neon R11-H01 / Codex R11-H02: expired or out-of-window bootstrap_request
                     // is an explicit TERMINAL skip so an offline owner advances cleanly to a newer renewal!
-                    if (expires <= nowSecs || expires > nowSecs + 7200L) {
+                    if (expires <= nowSecs || expires > nowSecs + BOOTSTRAP_REQUEST_LIFE_SECS + BOOTSTRAP_REQUEST_SKEW_SECS) {
                         terminalSkip = true
                         return@runCatching
                     }
@@ -1329,7 +1334,7 @@ internal suspend fun AndroidHaydnBetaController.advanceJoinerEnrollment(meta: Co
     val needsBootstrapPost = updatedMeta.enrollmentStage == "bootstrap_pending" ||
         (updatedMeta.enrollmentStage == "bootstrap_sent" &&
             updatedMeta.bootstrapSentAtSecs > 0L &&
-            nowSecsGlobal - updatedMeta.bootstrapSentAtSecs >= 3300L &&
+            nowSecsGlobal - updatedMeta.bootstrapSentAtSecs >= BOOTSTRAP_RENEW_AFTER_SECS &&
             updatedMeta.bootstrapCreated)
     if (needsBootstrapPost) {
         runCatching {
@@ -1345,7 +1350,7 @@ internal suspend fun AndroidHaydnBetaController.advanceJoinerEnrollment(meta: Co
             val requestHex = sdkRoom.use("request", make = { CoppiceBootstrap.open(bsCfg, bsKs) }) { bs ->
                 decodeOk(bs.call("""{"op":"status"}""".toByteArray())).getString("request")
             }
-            val bsExpires = nowSecsGlobal + 3600L
+            val bsExpires = nowSecsGlobal + BOOTSTRAP_REQUEST_LIFE_SECS
             val bsScope = PlatformCrypto.sha256(SetupTexts.bootstrap(meta.groupIdHex, meta.ownerPublicKeyHex))
             val bsBinding = bindBootstrapRequest(meta.groupIdHex, meta.ownerPublicKeyHex, requestHex, bsScope, bsExpires)
             postSignedMailbox(
