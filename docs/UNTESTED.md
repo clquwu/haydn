@@ -143,6 +143,9 @@ Already covered on two phones: setup, invites, text, reply, reaction, offline se
 - [x] Crash reports: an error in the app, in the background, no memory left, a crash in a library, a freeze, a crash at every start, no connection, a server without them, five a day, saying no, always, never, the shrunk app, dark mode and the largest text (28 December, Android 16; `9-crash-reports`)
 - [ ] The same on Android 9, 10 and 11, where the system says less about why an app closed (U)
 - [ ] The same with the real servers
+- [x] Multi-page contact list (350+ contacts) saved and restored from the 24 words (`9-long-list`)
+- [x] Single-server account deletion with a signed deletion note closing the contact's chat (`9-deletion-note`)
+- [ ] Short 15-second phone uses signing username requests and backups ahead of time (U; `9-short-uses` failed on 2 January 2027 on Android 16: no `handles/inbox` request signed ahead was seen within 48 minutes on the locked phone, cause not known yet. Only the question before a backup, `GET backup/slots`, went out, and the backup test didn't run. Unit-tested in `ShortUsesTest`)
 
 ## App: network settings
 - [x] Nothing goes around a proxy that is down
@@ -191,6 +194,8 @@ Already covered on two phones: setup, invites, text, reply, reaction, offline se
 - [x] A chat of 800 messages: read back to the first one, searched, and all there after a restore. Also on the real servers, like the next one
 - [x] A chat of 1,000 messages with a gap, because a stored piece could not be read for a while: "Load older messages" at the gap fills it
 - [x] A copied post without its author's signature says "Not signed by the author"
+- [x] Space creation codes when a server is set to `invited`: refused without a code, single-use code creates one Space, joining needs no code (`9-space-codes`)
+- [x] Banning a Space member who is in a private vault shows the notice to the vault maker and removes them from the vault (`9-banned-in-vault`)
 
 ## Linked browser
 Not in the first version, so none of this holds up the launch.
