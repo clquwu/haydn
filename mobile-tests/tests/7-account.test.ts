@@ -72,7 +72,7 @@ test('a request sent while the phone is lost survives a restore from 24 words', 
 
   // The old chat goes on by itself, see the next test.
   await expect(text(alice, 'Bob').first()).toBeVisible();
-  await expect(text(alice, /Archived · Read only/)).not.toBeVisible();
+  await expect(text(alice, 'You set up Haydn on a new phone.').first()).toBeVisible();
   await alice.screen.getByLabel('New chat').tap();
   await text(alice, /^Requests/).first().tap();
   await expect(text(alice, 'Accept')).toBeVisible();
