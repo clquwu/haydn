@@ -2,7 +2,7 @@ import { APP, expect, test, type Phone } from './support/phones';
 import { adb, settingsRow, tapInSheet, text } from './support/haydn';
 import { emptyPhone, readWords, restoreFrom } from './support/restore';
 
-// Needs the chat from 1-chat.test.ts and the debug-only hook from 9-long-list.patch (files/contacts-extra).
+// Needs the chat from 1-chat.test.ts and the test-build-only contacts-extra hook in AndroidHaydnBetaController.kt.
 // Note: 350 contacts (~30 KB) exercises paging across two directory pages (first is 16 KB, later ones 32-256 KB, max 4 pages), not the hard cap.
 const RELAY = process.env.HAYDN_RELAY_URL ?? 'http://10.0.2.2:8787';
 const EXTRA = 350;
@@ -46,10 +46,12 @@ test('350+ contacts save across directory pages and all come back after a 24-wor
   try {
     await (await settingsRow(alice, 'Encrypted key backup')).tap();
     await tapInSheet(alice, text(alice, 'Sync contact list now'));
-    // Wait for the sync result before scrolling, or scrollIntoViewIfNeeded swipes 10 times before it exists.
+    // Wait for the sync result (scrolling down once on smaller screens) before checking Last saved.
+    let swipes = 0;
     await expect.poll(async () => {
       if (await text(alice, 'Contact sync requested.').isVisible()) return 'ok';
       if (await text(alice, /Your contact list is full\./).isVisible()) return 'full';
+      if (swipes++ < 2) await alice.screen.swipe('up');
       return 'wait';
     }, { timeout: 90_000, intervals: [1_000] }).toBe('ok');
     await expect(text(alice, /Your contact list is full\./)).toHaveCount(0);

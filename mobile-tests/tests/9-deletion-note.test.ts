@@ -33,7 +33,7 @@ test('a single server with a signed deletion note closes the contact chat', asyn
   await tap(bob, 'Delete my account');
   await expect(text(bob, 'Delete your account?')).toBeVisible();
   await text(bob, 'Delete for good').tap();
-  await enterPin(bob, () => text(bob, 'Create account').isVisible());
+  await enterPin(bob, () => text(bob, /^(Deleting your account|Create account)$/).first().isVisible());
   await expect(text(bob, 'Create account')).toBeVisible({ timeout: 120_000 });
 
   expect(noteCount('relay-data')).toBeGreaterThanOrEqual(before + 1);
