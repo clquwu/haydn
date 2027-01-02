@@ -15,7 +15,12 @@ export async function readWords(phone: Phone) {
     return false;
   }, { timeout: 20_000 }).toBe(true);
   await enterPin(phone, () => text(phone, 'Reveal all').isVisible());
-  await text(phone, 'Reveal all').tap();
+  await expect.poll(async () => {
+    if (await text(phone, 'Hide all').isVisible()) return true;
+    await text(phone, 'Reveal all').tap().catch(() => {});
+    await new Promise((done) => setTimeout(done, 500));
+    return text(phone, 'Hide all').isVisible();
+  }, { timeout: 15_000 }).toBe(true);
   const found: Record<string, string> = {};
   for (let i = 0; i < 4 && Object.keys(found).length < 24; i++) {
     if (i > 0) await phone.screen.swipe('up');
