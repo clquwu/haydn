@@ -634,4 +634,59 @@ class SpaceCopiesTest {
             client.manifest(hub.url, "s")
         }
     }
+
+    @Test
+    fun copyStopsAtPageBudgetWhenHubNeverEnds() = runBlocking {
+        val page = java.util.concurrent.atomic.AtomicInteger()
+        val hub = localServer().onRequest { socket, _, _ ->
+            val n = page.incrementAndGet()
+            val body = buildJsonObject {
+                put("manifest", parsed(manifest))
+                put("next_page", "fresh-$n")
+                putJsonObject("channel_events") {}
+            }.toString()
+            socket.reply("200 OK", body.toByteArray())
+        }.also { servers += it }
+        val client = HttpSpaceClient(
+            me = "me",
+            tokensByHub = ConcurrentHashMap(mapOf("${hub.url}|me" to ("token" to Long.MAX_VALUE))),
+        )
+        assertFailsWith<java.io.IOException> {
+            client.copy(hub.url, hub.url, "s", 0L, budget = CopyBudget(maxPages = 3)) { false }
+        }
+        assertEquals(3, page.get())
+    }
+
+    @Test
+    fun bringPostsToDeduplicatesRepeatedDigests() = runBlocking {
+        val now = 1_000_000_000_000L
+        val eventLookups = java.util.concurrent.atomic.AtomicInteger()
+        val repeatedDigests = (1..1_000).map { SpaceDigestInfo("s", "general", 5, 5, latestAtMs = now) } +
+            SpaceDigestInfo("s", "not-requested", 5, 5, latestAtMs = now)
+        val backup = localServer().onRequest { socket, head, _ ->
+            when {
+                "/digests" in head -> socket.reply("200 OK", Json.encodeToString(repeatedDigests).toByteArray())
+                head.startsWith("GET") -> {
+                    eventLookups.incrementAndGet()
+                    socket.reply("200 OK", Json.encodeToString(SpaceEventsPage(emptyList(), emptyList(), 0, 0, latestSeq = 5)).toByteArray())
+                }
+                else -> socket.reply("404 Not Found")
+            }
+        }.also { servers += it }
+        val main = localServer().onRequest { socket, head, _ ->
+            if (head.startsWith("GET")) socket.reply("200 OK", Json.encodeToString(SpaceEventsPage(emptyList(), emptyList(), 0, 0, latestSeq = 5)).toByteArray())
+            else socket.reply("404 Not Found")
+        }.also { servers += it }
+        val client = HttpSpaceClient(
+            me = "me",
+            tokensByHub = ConcurrentHashMap(listOf(backup, main).associate { "${it.url}|me" to ("token" to Long.MAX_VALUE) }),
+        )
+        val s = BetaSpace(
+            space.copy(activeHubs = listOf(main.url, backup.url), channels = listOf(SpaceChannelInfo("general", "General", privacyTier = SpaceChannelPrivacyTier.MEMBERS_ONLY))),
+            activeHubUrl = backup.url,
+            leftMainAtMs = now - 60_000L,
+        )
+        client.bringPostsTo(main.url, s, now)
+        assertEquals(1, eventLookups.get())
+    }
 }

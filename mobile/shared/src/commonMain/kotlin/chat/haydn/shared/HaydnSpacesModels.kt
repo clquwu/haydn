@@ -887,7 +887,7 @@ data class BetaSpace(
             return copy(manifest = answer, manifestHub = BetaSpace(answer).listedHubs.firstOrNull() ?: hub)
         }
         if (isBehind) return this
-        val mainIsGone = leftMainAtMs > 0 && nowMs - leftMainAtMs > MAIN_GONE_MS
+        val mainIsGone = mainBackSinceMs == 0L && leftMainAtMs > 0 && nowMs - leftMainAtMs > MAIN_GONE_MS
         return copy(
             manifest = if (mainIsGone) answer else answer.copy(
                 founderAccountHex = manifest.founderAccountHex, adminAccounts = manifest.adminAccounts, activeHubs = manifest.activeHubs,

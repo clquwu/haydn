@@ -431,4 +431,25 @@ class SpaceHubsTest {
         assertEquals("s", loaded.id)
         assertNull(loaded.handover)
     }
+
+    @Test
+    fun backupCannotTakeOverAfterMainHubIsBack() {
+        val leftAt = 1_000_000L
+        val eightDaysLater = leftAt + 8 * 24 * 60 * 60_000L
+        val base = space.copy(
+            manifest = space.manifest.copy(founderAccountHex = "alice", adminAccounts = listOf("alice"), activeHubs = listOf(first, second), manifestRevision = 2),
+            activeHubUrl = second,
+            leftMainAtMs = leftAt,
+            mainBackSinceMs = 0L,
+        )
+        val hostile = base.manifest.copy(founderAccountHex = "mallory", adminAccounts = listOf("mallory"), activeHubs = listOf(second), manifestRevision = 3)
+        // Main still gone after 8 days -> backup may take over.
+        val whileGone = base.takingSettings(second, hostile, nowMs = eightDaysLater)
+        assertEquals("mallory", whileGone.manifest.founderAccountHex)
+        // Main came back -> backup cannot take over even 8 days after leaving main.
+        val mainBack = base.copy(mainBackSinceMs = leftAt + 60_000L).takingSettings(second, hostile, nowMs = eightDaysLater)
+        assertEquals("alice", mainBack.manifest.founderAccountHex)
+        assertEquals(listOf("alice"), mainBack.manifest.adminAccounts)
+        assertEquals(listOf(first, second), mainBack.manifest.activeHubs)
+    }
 }

@@ -113,7 +113,7 @@ internal class SpaceHubUpkeep {
     fun channelOnScreen(spaceId: String): String? = shown.get()?.takeIf { it.first == spaceId }?.second
 }
 
-/** For Spaces whose hubs didn't answer, by the name of their turn. They are asked again after a minute, then after twice as long each time, up to an hour. */
+/** For Spaces whose hubs didn't answer, by the name of their turn. They are asked again after a minute (or a chosen first pause), then after twice as long each time, up to an hour. */
 internal class RestorePauses {
     private class Pause(val sinceMs: Long, val lengthMs: Long)
     private val pauses = ConcurrentHashMap<String, Pause>()
@@ -188,25 +188,38 @@ internal fun AndroidHaydnBetaController.keepSpaceHubsInStep() {
                     dropAccountsOfDeletedSpaces(calls)
                 }
                 val listings = spaceListings(calls)
-                for (space in state.value.spaces.filter { it.hubs.size > 1 && it.interruptedHubs.isEmpty() }) {
-                    val forced = spaceHubUpkeep.copySoon.remove(space.id)
-                    if (forced) spaceHubUpkeep.copies.remove(space.id)
-                    if (forced || wait.isOpen || !space.isLeftAlone(SystemClock.elapsedRealtime(), wait)) {
-                        runCatching { keepInStep(space.id, listings, calls) }.onFailure { err -> if (err is CancellationException) throw err }
-                    }
-                }
-                while (true) {
-                    val again = spaceHubUpkeep.copySoon.toList()
-                    if (again.isEmpty()) break
-                    spaceHubUpkeep.copySoon.removeAll(again.toSet())
-                    for (id in again) {
+                suspend fun drainCopySoon() {
+                    while (true) {
+                        val id = spaceHubUpkeep.copySoon.firstOrNull() ?: break
+                        if (!spaceHubUpkeep.copySoon.remove(id)) continue
                         val s = state.value.spaces.firstOrNull { it.id == id } ?: continue
                         if (s.hubs.size > 1 && s.interruptedHubs.isEmpty()) {
                             spaceHubUpkeep.copies.remove(id)
-                            runCatching { keepInStep(id, listings, calls) }.onFailure { err -> if (err is CancellationException) throw err }
+                            try {
+                                keepInStep(id, listings, calls)
+                            } catch (e: CancellationException) {
+                                spaceHubUpkeep.copySoon.add(id)
+                                throw e
+                            } catch (_: Exception) {
+                            }
                         }
                     }
                 }
+                for (space in state.value.spaces.filter { it.hubs.size > 1 && it.interruptedHubs.isEmpty() }) {
+                    drainCopySoon()
+                    val forced = spaceHubUpkeep.copySoon.remove(space.id)
+                    if (forced) spaceHubUpkeep.copies.remove(space.id)
+                    if (forced || wait.isOpen || !space.isLeftAlone(SystemClock.elapsedRealtime(), wait)) {
+                        try {
+                            keepInStep(space.id, listings, calls)
+                        } catch (e: CancellationException) {
+                            if (forced) spaceHubUpkeep.copySoon.add(space.id)
+                            throw e
+                        } catch (_: Exception) {
+                        }
+                    }
+                }
+                drainCopySoon()
             }
         }
     }
@@ -233,7 +246,7 @@ internal fun AndroidHaydnBetaController.copyToOtherHubsNow(spaceId: String) {
 
 private suspend fun AndroidHaydnBetaController.keepInStep(spaceId: String, listings: SpaceListings, calls: RunningCalls) {
     quietly { finishHandover(spaceId, listings, calls) }
-    val space = serializedTx { bundle.appState.spaces.firstOrNull { it.id == spaceId } } ?: return
+    var space = serializedTx { bundle.appState.spaces.firstOrNull { it.id == spaceId } } ?: return
     val first = space.hubs.first()
     val away = space.activeHubUrl.isNotBlank() && space.activeHubUrl != first
     if (away) {
@@ -251,7 +264,19 @@ private suspend fun AndroidHaydnBetaController.keepInStep(spaceId: String, listi
         }
         if (space.joinMainWith.isNotEmpty()) serializedTx { changeSpaceLocked(space.id) { it.copy(joinMainWith = "") } }
         val now = System.currentTimeMillis()
-        if (space.mainBackSinceMs != 0L && spaceHubUpkeep.copies[space.id]?.isDue(space.copyVersion, now) == false) return
+        // Record that the main hub is back before any long copy so the 7-day rule cannot be bypassed and the 24h wait always runs.
+        if (space.mainBackSinceMs == 0L) {
+            space = space.copy(mainBackSinceMs = now)
+            serializedTx {
+                changeSpaceLocked(space.id) { if (it.activeHubUrl == space.activeHubUrl && it.mainBackSinceMs == 0L) it.copy(mainBackSinceMs = now) else it }
+            }
+        }
+        if (!space.waitsForMain(now)) {
+            spaceHubUpkeep.copies.remove(space.id)
+            serializedTx { changeSpaceLocked(space.id) { it.backOn(first, compared = space) } }
+            return
+        }
+        if (spaceHubUpkeep.copies[space.id]?.isDue(space.copyVersion, now) == false) return
         // A backup isn't believed about the owner. The main hub checks the signed handover itself.
         // Don't forward while the main hub still has to hear this phone's own handover.
         val mainMustHear = first in space.handover?.waitingFor.orEmpty()
@@ -276,9 +301,6 @@ private suspend fun AndroidHaydnBetaController.keepInStep(spaceId: String, listi
             // Looking reads a lot, so new messages don't make it look sooner.
             val pauseMs = if (hasAll == null) SpaceCopy.UNCHANGED_MS else space.pauseForMainMs(now)
             spaceHubUpkeep.copies[space.id] = SpaceCopy(space.copyVersion, now, complete = false, pauseMs)
-            if (space.mainBackSinceMs == 0L) serializedTx {
-                changeSpaceLocked(space.id) { if (it.activeHubUrl == space.activeHubUrl) it.copy(mainBackSinceMs = now) else it }
-            }
             return
         }
         spaceHubUpkeep.copies.remove(space.id)
@@ -331,7 +353,7 @@ internal suspend fun HttpSpaceClient.bringPostsTo(main: String, space: BetaSpace
                 // after a day anyway. Posts on one that isn't used any more come with an admin's phone.
                 ?: if (hub == here) return null else emptyList()
         }
-        for (id in digests.filter { it.latestAtMs > (sinceMs ?: (nowMs - OUTAGE_POSTS_MS)) }.map { it.channelId }) {
+        for (id in digests.filter { it.channelId in channels && it.latestAtMs > (sinceMs ?: (nowMs - OUTAGE_POSTS_MS)) }.distinctBy { it.channelId }.map { it.channelId }) {
             val channel = channels[id] ?: continue
             val missing = try {
                 missingPosts(hub, main, space.id, id, sinceMs)
@@ -496,8 +518,29 @@ internal class CopiedSpace(
  * what is about people if somebody could do more afterwards or a channel would be gone. Whoever runs [from] could have
  * written anything into them.
  */
+/** Bounds a single Space copy run so a hostile hub returning endless fresh page tokens cannot stall other Spaces. */
+internal class CopyBudget(
+    val maxBytes: Long = 200L * 1024 * 1024,
+    val maxMs: Long = 10 * 60_000L,
+    val maxPages: Int = 100,
+    private val nowMs: () -> Long = System::currentTimeMillis,
+) {
+    private val startedAtMs = nowMs()
+    private var bytes = 0L
+    private var pages = 0
+
+    fun recordPage(pageBytes: Long) {
+        pages++
+        bytes += pageBytes
+        if (pages > maxPages || bytes > maxBytes || nowMs() - startedAtMs > maxMs) {
+            throw IOException("Copy limit reached")
+        }
+    }
+}
+
 internal suspend fun HttpSpaceClient.copy(
-    from: String, to: String, spaceId: String, sinceMs: Long, noNewRights: Boolean = false, code: String = "", trusted: (SpaceManifestInfo) -> Boolean,
+    from: String, to: String, spaceId: String, sinceMs: Long, noNewRights: Boolean = false, code: String = "",
+    budget: CopyBudget = CopyBudget(), trusted: (SpaceManifestInfo) -> Boolean,
 ): CopiedSpace {
     val pages = HashSet<String>()
     var page = ""
@@ -506,6 +549,7 @@ internal suspend fun HttpSpaceClient.copy(
     var tookAll = true
     do {
         val part = exportReplicationSnapshot(from, spaceId, sinceMs, page)
+        budget.recordPage(part.raw.length.toLong())
         val theirs = part.head.manifest.takeIf { page.isEmpty() }
         val (ours, leftOut) = if (theirs != null && trusted(theirs)) applyCopy(to, spaceId, part.raw, noNewRights, code)
             else applyReplicationSnapshot(to, spaceId, part.raw, messagesOnly = true)
