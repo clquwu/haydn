@@ -1810,9 +1810,6 @@ private fun HaydnBetaApp(
                         spaceToJoin = spaceToJoin,
                     )
                     res.onSuccess {
-                        if (words == null && chosenPicture != null) {
-                            controller.setProfilePicture(chosenPicture)
-                        }
                         // Whoever just set it up or restored it is at the phone.
                         val account = controller.state.value
                         if (generation == session.generation && account.isOnboarded && !account.passkeyEnabled) {
@@ -1826,6 +1823,9 @@ private fun HaydnBetaApp(
                         account.lastError?.takeIf { !token.isNullOrBlank() && it.startsWith("Your account is ready.") }?.let {
                             openJoin(token.orEmpty().trim(), intro)
                             inviteError = it
+                        }
+                        if (words == null && chosenPicture != null) {
+                            runCatching { controller.setProfilePicture(chosenPicture) }
                         }
                     }
                     res.onFailure { onboardingError = HaydnErrorCopy.account(it, restoring = words != null, reason = whyUnreachable(controller.state.value, it)) }

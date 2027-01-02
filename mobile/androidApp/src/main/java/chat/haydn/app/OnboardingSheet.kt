@@ -66,6 +66,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.KeyboardType
@@ -167,7 +169,7 @@ fun HaydnOnboardingScreen(
         revokeOtherDevices: Boolean,
         publicUsername: String?,
         spaceToJoin: String?,
-        profilePicture: ByteArray? = null,
+        profilePicture: ByteArray?,
     ) -> Unit,
 ) {
     val importedName = remember { ImportedField() }
@@ -207,7 +209,6 @@ fun HaydnOnboardingScreen(
     fun forgetBackup() {
         restoreWordsInput.clearText()
         importedWords = false
-        chosenPicture = null
         importedName.fill(null)
         importedServers.fill(null)
     }
@@ -231,7 +232,7 @@ fun HaydnOnboardingScreen(
     val wordCount = RecoveryWord.findAll(restoreWordsInput.text).count()
     val ready = when (step) {
         SetupStep.Welcome -> !blocked
-        SetupStep.Name -> displayName.text.isNotBlank()
+        SetupStep.Name -> displayName.text.isNotBlank() && !pictureAction.busy
         SetupStep.Username -> !usernameInvalid
         SetupStep.Invite -> !blocked && !usernameInvalid && displayName.text.isNotBlank()
         SetupStep.Words -> !importPending && wordCount == 24
@@ -343,20 +344,21 @@ fun HaydnOnboardingScreen(
                                                     .size(88.dp)
                                                     .clip(CircleShape)
                                                     .background(MaterialTheme.colorScheme.surfaceContainerHighest)
-                                                    .clickable(enabled = current && !pictureAction.busy) { pickPicture() },
+                                                    .clearAndSetSemantics {}
+                                                    .clickable(role = Role.Button, enabled = current && !pictureAction.busy) { pickPicture() },
                                                 contentAlignment = Alignment.Center,
                                             ) {
                                                 if (chosenPreview != null) {
                                                     Image(
                                                         bitmap = chosenPreview,
-                                                        contentDescription = "Profile picture preview",
+                                                        contentDescription = null,
                                                         contentScale = ContentScale.Crop,
                                                         modifier = Modifier.fillMaxSize(),
                                                     )
                                                 } else {
                                                     Icon(
                                                         Icons.Rounded.AddAPhoto,
-                                                        contentDescription = "Add profile picture",
+                                                        contentDescription = null,
                                                         tint = MaterialTheme.colorScheme.onSurfaceVariant,
                                                         modifier = Modifier.size(32.dp),
                                                     )

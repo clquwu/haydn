@@ -195,12 +195,11 @@ internal fun AndroidHaydnBetaController.keepSpaceHubsInStep() {
                         val s = state.value.spaces.firstOrNull { it.id == id } ?: continue
                         if (s.hubs.size > 1 && s.interruptedHubs.isEmpty()) {
                             spaceHubUpkeep.copies.remove(id)
-                            try {
-                                keepInStep(id, listings, calls)
-                            } catch (e: CancellationException) {
-                                spaceHubUpkeep.copySoon.add(id)
-                                throw e
-                            } catch (_: Exception) {
+                            runCatching { keepInStep(id, listings, calls) }.onFailure { err ->
+                                if (err is CancellationException) {
+                                    spaceHubUpkeep.copySoon.add(id)
+                                    throw err
+                                }
                             }
                         }
                     }
@@ -210,12 +209,11 @@ internal fun AndroidHaydnBetaController.keepSpaceHubsInStep() {
                     val forced = spaceHubUpkeep.copySoon.remove(space.id)
                     if (forced) spaceHubUpkeep.copies.remove(space.id)
                     if (forced || wait.isOpen || !space.isLeftAlone(SystemClock.elapsedRealtime(), wait)) {
-                        try {
-                            keepInStep(space.id, listings, calls)
-                        } catch (e: CancellationException) {
-                            if (forced) spaceHubUpkeep.copySoon.add(space.id)
-                            throw e
-                        } catch (_: Exception) {
+                        runCatching { keepInStep(space.id, listings, calls) }.onFailure { err ->
+                            if (err is CancellationException) {
+                                if (forced) spaceHubUpkeep.copySoon.add(space.id)
+                                throw err
+                            }
                         }
                     }
                 }
@@ -271,12 +269,7 @@ private suspend fun AndroidHaydnBetaController.keepInStep(spaceId: String, listi
                 changeSpaceLocked(space.id) { if (it.activeHubUrl == space.activeHubUrl && it.mainBackSinceMs == 0L) it.copy(mainBackSinceMs = now) else it }
             }
         }
-        if (!space.waitsForMain(now)) {
-            spaceHubUpkeep.copies.remove(space.id)
-            serializedTx { changeSpaceLocked(space.id) { it.backOn(first, compared = space) } }
-            return
-        }
-        if (spaceHubUpkeep.copies[space.id]?.isDue(space.copyVersion, now) == false) return
+        if (space.waitsForMain(now) && spaceHubUpkeep.copies[space.id]?.isDue(space.copyVersion, now) == false) return
         // A backup isn't believed about the owner. The main hub checks the signed handover itself.
         // Don't forward while the main hub still has to hear this phone's own handover.
         val mainMustHear = first in space.handover?.waitingFor.orEmpty()
@@ -477,7 +470,7 @@ internal suspend fun HttpSpaceClient.copyBetween(
         try {
             // First collect what the others took while the main hub was away. Another hub may bring messages,
             // but not a new owner or admins. The main hub itself looks at who gets rights in another way.
-            if (!client.copy(hub, main, space.id, since, noNewRights = true) { trusted.sameOwnerAndAdmins(it) }.hasAll(byOwner)) damaged += hub
+            if (!client.copy(hub, main, space.id, since, noNewRights = true, budget = CopyBudget()) { trusted.sameOwnerAndAdmins(it) }.hasAll(byOwner)) damaged += hub
             true
         } catch (e: CancellationException) {
             throw e
@@ -513,12 +506,7 @@ internal class CopiedSpace(
     fun hasAll(byOwner: Boolean) = wasReadable && (tookAll || !byOwner)
 }
 
-/**
- * Copies in parts. The first one also has the members and settings, if they are [trusted]. With [noNewRights], [to] only takes
- * what is about people if somebody could do more afterwards or a channel would be gone. Whoever runs [from] could have
- * written anything into them.
- */
-/** Bounds a single Space copy run so a hostile hub returning endless fresh page tokens cannot stall other Spaces. */
+/** Bounds a single background Space copy run from a backup hub so a hostile hub returning endless fresh page tokens cannot stall other Spaces. */
 internal class CopyBudget(
     val maxBytes: Long = 200L * 1024 * 1024,
     val maxMs: Long = 10 * 60_000L,
@@ -538,9 +526,14 @@ internal class CopyBudget(
     }
 }
 
+/**
+ * Copies in parts. The first one also has the members and settings, if they are [trusted]. With [noNewRights], [to] only takes
+ * what is about people if somebody could do more afterwards or a channel would be gone. Whoever runs [from] could have
+ * written anything into them.
+ */
 internal suspend fun HttpSpaceClient.copy(
     from: String, to: String, spaceId: String, sinceMs: Long, noNewRights: Boolean = false, code: String = "",
-    budget: CopyBudget = CopyBudget(), trusted: (SpaceManifestInfo) -> Boolean,
+    budget: CopyBudget? = null, trusted: (SpaceManifestInfo) -> Boolean,
 ): CopiedSpace {
     val pages = HashSet<String>()
     var page = ""
@@ -549,7 +542,7 @@ internal suspend fun HttpSpaceClient.copy(
     var tookAll = true
     do {
         val part = exportReplicationSnapshot(from, spaceId, sinceMs, page)
-        budget.recordPage(part.raw.length.toLong())
+        budget?.recordPage(part.raw.length.toLong())
         val theirs = part.head.manifest.takeIf { page.isEmpty() }
         val (ours, leftOut) = if (theirs != null && trusted(theirs)) applyCopy(to, spaceId, part.raw, noNewRights, code)
             else applyReplicationSnapshot(to, spaceId, part.raw, messagesOnly = true)

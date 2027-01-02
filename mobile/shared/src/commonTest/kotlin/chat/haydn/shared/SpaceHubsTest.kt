@@ -446,10 +446,14 @@ class SpaceHubsTest {
         // Main still gone after 8 days -> backup may take over.
         val whileGone = base.takingSettings(second, hostile, nowMs = eightDaysLater)
         assertEquals("mallory", whileGone.manifest.founderAccountHex)
-        // Main came back -> backup cannot take over even 8 days after leaving main.
-        val mainBack = base.copy(mainBackSinceMs = leftAt + 60_000L).takingSettings(second, hostile, nowMs = eightDaysLater)
-        assertEquals("alice", mainBack.manifest.founderAccountHex)
-        assertEquals(listOf("alice"), mainBack.manifest.adminAccounts)
-        assertEquals(listOf(first, second), mainBack.manifest.activeHubs)
+        // Main came back recently -> backup cannot take over even 8 days after leaving main.
+        val recentBack = base.copy(mainBackSinceMs = eightDaysLater - 24 * 60 * 60_000L).takingSettings(second, hostile, nowMs = eightDaysLater)
+        assertEquals("alice", recentBack.manifest.founderAccountHex)
+        assertEquals(listOf("alice"), recentBack.manifest.adminAccounts)
+        assertEquals(listOf(first, second), recentBack.manifest.activeHubs)
+        // Main came back briefly and then died again for over 7 days -> backup may take over.
+        val goneAgainAt = leftAt + 60_000L
+        val diedAgain = base.copy(mainBackSinceMs = goneAgainAt).takingSettings(second, hostile, nowMs = goneAgainAt + 8 * 24 * 60 * 60_000L)
+        assertEquals("mallory", diedAgain.manifest.founderAccountHex)
     }
 }

@@ -1049,7 +1049,7 @@ private suspend fun AndroidHaydnBetaController.checkHandleRequests(
                         val (nonce, _) = verifyPeerAsyncDeviceDocument(
                             peerAccountIdHex = hreq.senderAccount,
                             peerLatestStmtJson = r.statementJson,
-                            docEnvObj = JSONObject(hreq.introProofJson),
+                            docEnvObj = JSONObject(requireShallowJson(hreq.introProofJson)),
                             groupHex = handleGroupHex,
                             scopeLabel = HANDLE_REQUEST_SCOPE,
                             transcriptBytes = hreq.transcript(app.meAccountIdHex),

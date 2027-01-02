@@ -1721,7 +1721,7 @@ class AndroidHaydnBetaController(
             }
             else -> error("Could not verify creator's signed account statement across operators.")
         }
-        val offerObj = JSONObject(preview.creatorOfferJson)
+        val offerObj = JSONObject(requireShallowJson(preview.creatorOfferJson))
         val offerExpiresSecs = offerObj.getLong("expires")
         val inviteExpiresSecs = preview.expiresAtMs / 1000L
         val nowSecs = PlatformCrypto.nowEpochMillis() / 1000L
@@ -2304,7 +2304,7 @@ class AndroidHaydnBetaController(
             val (verifiedNonce, verifiedExpires) = verifyPeerAsyncDeviceDocument(
                 peerAccountIdHex = request.asker,
                 peerLatestStmtJson = senderStmt,
-                docEnvObj = JSONObject(request.introProofJson),
+                docEnvObj = JSONObject(requireShallowJson(request.introProofJson)),
                 groupHex = handleGroupHex,
                 scopeLabel = HANDLE_REQUEST_SCOPE,
                 transcriptBytes = request.transcript(bundle.appState.meAccountIdHex),

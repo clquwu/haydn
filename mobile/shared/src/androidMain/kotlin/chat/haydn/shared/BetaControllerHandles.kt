@@ -323,7 +323,7 @@ internal suspend fun chosenUsername(
 /** Throws if no phone of this account signed the username. It may have been one that is gone, a long time ago. */
 private suspend fun AndroidHaydnBetaController.signedUsername(found: ExactHandleLookup) {
     val me = bundle.appState.meAccountIdHex
-    val proof = JSONObject(found.sealedIntroProofJson)
+    val proof = JSONObject(requireShallowJson(found.sealedIntroProofJson))
     val revision = proof.getInt("statement_revision")
     fun signedUnder() = bundle.myHistory.takeIf { it.accountIdHex == me }?.statements?.getOrNull(revision - 1)
     // After a restore it isn't known yet.

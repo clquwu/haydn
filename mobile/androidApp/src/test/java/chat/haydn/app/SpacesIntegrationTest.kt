@@ -507,8 +507,13 @@ class SpacesIntegrationTest {
         var calls = 0
         roster.load(manifest, "alice", retryMs = 1) {
             calls++
-            if (calls == 1) Result.failure(java.io.IOException("down"))
-            else Result.success(pageFor(alice))
+            if (calls == 1) {
+                Result.failure(java.io.IOException("down"))
+            } else {
+                assertTrue(roster.refreshFailed)
+                assertEquals(page1, roster.firstPage?.getOrNull())
+                Result.success(pageFor(alice))
+            }
         }
         assertEquals(2, calls)
         assertTrue(roster.pageFresh)

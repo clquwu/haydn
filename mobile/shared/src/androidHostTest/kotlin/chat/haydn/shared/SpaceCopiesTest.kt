@@ -689,4 +689,17 @@ class SpaceCopiesTest {
         client.bringPostsTo(main.url, s, now)
         assertEquals(1, eventLookups.get())
     }
+
+    @Test
+    fun copyBudgetEnforcesByteAndTimeLimits() {
+        val byteBudget = CopyBudget(maxBytes = 100L)
+        byteBudget.recordPage(60L)
+        assertFailsWith<java.io.IOException> { byteBudget.recordPage(50L) }
+
+        var fakeNow = 1_000L
+        val timeBudget = CopyBudget(maxMs = 5_000L, nowMs = { fakeNow })
+        timeBudget.recordPage(10L)
+        fakeNow = 6_001L
+        assertFailsWith<java.io.IOException> { timeBudget.recordPage(10L) }
+    }
 }

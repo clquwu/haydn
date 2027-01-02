@@ -229,7 +229,7 @@ private suspend fun AndroidHaydnBetaController.refreshPeerStatementsStrict(peerA
     check(bundle.peerStatementsJson[peerAccount] == cachedJson) { "The account changed meanwhile" }
     if (fetched.isDeleted) {
         if (noteDeletedContact(peerAccount)) throw IOException("The account was deleted")
-        throw UnprovenAccountDeletionException()
+        if (fetched.newer.isFailure) throw UnprovenAccountDeletionException()
     }
     val newer = fetched.newer.getOrThrow()
     val before = cachedJson?.let { verifyStatementJsonAndMeta(peerAccount, it, previousJson = null) }
