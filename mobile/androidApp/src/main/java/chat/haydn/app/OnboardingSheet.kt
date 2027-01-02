@@ -12,7 +12,10 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -34,6 +37,7 @@ import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.AddAPhoto
 import androidx.compose.material.icons.rounded.Dns
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -58,7 +62,10 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.KeyboardType
@@ -73,6 +80,9 @@ import chat.haydn.shared.DisplayNamePolicy
 import chat.haydn.shared.HandlePolicy
 import chat.haydn.shared.HaydnErrorCopy
 import chat.haydn.shared.InvitePreview
+import chat.haydn.shared.MOST_ICON_PIXELS
+import chat.haydn.shared.decodePhoto
+import chat.haydn.shared.profilePicture
 import chat.haydn.ui.haydn.HaydnLogo
 import chat.haydn.ui.haydn.HaydnReveal
 import chat.haydn.ui.haydn.HaydnTheme
@@ -157,11 +167,18 @@ fun HaydnOnboardingScreen(
         revokeOtherDevices: Boolean,
         publicUsername: String?,
         spaceToJoin: String?,
+        profilePicture: ByteArray? = null,
     ) -> Unit,
 ) {
     val importedName = remember { ImportedField() }
     val displayName = importedName.state
     val username = remember { TextFieldState() }
+    var chosenPicture by remember { mutableStateOf<ByteArray?>(null) }
+    val pictureAction = rememberEditorAction()
+    val pickPicture = rememberPicturePicker(pictureAction, ::profilePicture) { chosenPicture = it }
+    val chosenPreview = remember(chosenPicture) {
+        chosenPicture?.let { decodePhoto(it, side = 256, mostPixels = MOST_ICON_PIXELS, isOwn = true)?.asImageBitmap() }
+    }
     // Audit R2-L03: keep invite tokens & intro text RAM-only (NEVER persist in SavedInstanceState!)
     val inviteForm = remember(initialInviteToken) { JoinForm(initialInviteToken.orEmpty(), usual = "") }
     val inviteCode = inviteForm.input
@@ -190,6 +207,7 @@ fun HaydnOnboardingScreen(
     fun forgetBackup() {
         restoreWordsInput.clearText()
         importedWords = false
+        chosenPicture = null
         importedName.fill(null)
         importedServers.fill(null)
     }
@@ -233,6 +251,7 @@ fun HaydnOnboardingScreen(
             restoring && revokeOtherDevices,
             if (restoring) null else username.text.toString().trim().ifBlank { null },
             haydnSpace.takeIf { !restoring && joinsHaydnSpace && it.isNotEmpty() },
+            if (restoring) null else chosenPicture,
         )
     }
 
@@ -314,6 +333,47 @@ fun HaydnOnboardingScreen(
                                     }
                                     SetupStep.Name -> {
                                         SetupTitle("What’s your name?", "A first name or nickname is enough.")
+                                        Column(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalAlignment = Alignment.CenterHorizontally,
+                                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                                        ) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(88.dp)
+                                                    .clip(CircleShape)
+                                                    .background(MaterialTheme.colorScheme.surfaceContainerHighest)
+                                                    .clickable(enabled = current && !pictureAction.busy) { pickPicture() },
+                                                contentAlignment = Alignment.Center,
+                                            ) {
+                                                if (chosenPreview != null) {
+                                                    Image(
+                                                        bitmap = chosenPreview,
+                                                        contentDescription = "Profile picture preview",
+                                                        contentScale = ContentScale.Crop,
+                                                        modifier = Modifier.fillMaxSize(),
+                                                    )
+                                                } else {
+                                                    Icon(
+                                                        Icons.Rounded.AddAPhoto,
+                                                        contentDescription = "Add profile picture",
+                                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                        modifier = Modifier.size(32.dp),
+                                                    )
+                                                }
+                                            }
+                                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                                TextButton(onClick = pickPicture, enabled = current && !pictureAction.busy) {
+                                                    Text(if (chosenPicture != null) "Change photo" else "Add photo (optional)")
+                                                }
+                                                if (chosenPicture != null) {
+                                                    TextButton(onClick = { chosenPicture = null }, enabled = current && !pictureAction.busy) {
+                                                        Text("Remove")
+                                                    }
+                                                }
+                                            }
+                                            pictureAction.Feedback()
+                                        }
                                         DisplayNameField(displayName, enabled = current, onNext = ::goOn)
                                     }
                                     SetupStep.Username -> {

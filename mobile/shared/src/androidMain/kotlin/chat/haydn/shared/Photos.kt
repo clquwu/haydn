@@ -99,6 +99,24 @@ fun squareIcon(picture: ByteArray): ByteArray = smallSquare(picture, listOf(ICON
 /** Small enough for a message. */
 fun profilePicture(picture: ByteArray): ByteArray = smallSquare(picture, listOf(192, 160, 128, 96), EventKind.Profile.MAX_PICTURE_BYTES)
 
+/** Finds the highest quality in [low]..[high] for which [encode] returns a result that fits, via binary search. */
+internal fun pickBestQuality(low: Int = 30, high: Int = 85, encode: (Int) -> ByteArray?): ByteArray? {
+    var lo = low
+    var hi = high
+    var best: ByteArray? = null
+    while (lo <= hi) {
+        val mid = (lo + hi) ushr 1
+        val candidate = encode(mid)
+        if (candidate != null) {
+            best = candidate
+            lo = mid + 1
+        } else {
+            hi = mid - 1
+        }
+    }
+    return best
+}
+
 private fun smallSquare(picture: ByteArray, sides: List<Int>, mostBytes: Int): ByteArray {
     val whole = requireNotNull(decodePhoto(picture, side = 1024, isOwn = true)) { "This image can't be read." }
     val side = minOf(whole.width, whole.height)
@@ -108,7 +126,7 @@ private fun smallSquare(picture: ByteArray, sides: List<Int>, mostBytes: Int): B
     return try {
         sides.firstNotNullOf { size ->
             val small = Bitmap.createScaledBitmap(square, size, size, true)
-            listOf(85, 70, 50, 30).firstNotNullOfOrNull { quality -> small.compressed(webp, quality).takeIf { it.size <= mostBytes } }
+            pickBestQuality(30, 85) { quality -> small.compressed(webp, quality).takeIf { it.size <= mostBytes } }
                 .also { if (small !== square) small.recycle() }
         }
     } finally {

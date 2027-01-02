@@ -1780,7 +1780,7 @@ private fun HaydnBetaApp(
                 checkImportSession()
                 controller.importEncryptedKeyBackup(json, passphrase).also { checkImportSession() }
             },
-            onComplete = { name, words, editedRelayUrlOrNull, token, intro, revokeOthers, publicUsername, spaceToJoin ->
+            onComplete = { name, words, editedRelayUrlOrNull, token, intro, revokeOthers, publicUsername, spaceToJoin, chosenPicture ->
                 val capturedIntentId = deepLinkIntentId
                 val capturedDeepLinkToken = deepLinkToken
                 scope.launch {
@@ -1810,6 +1810,9 @@ private fun HaydnBetaApp(
                         spaceToJoin = spaceToJoin,
                     )
                     res.onSuccess {
+                        if (words == null && chosenPicture != null) {
+                            controller.setProfilePicture(chosenPicture)
+                        }
                         // Whoever just set it up or restored it is at the phone.
                         val account = controller.state.value
                         if (generation == session.generation && account.isOnboarded && !account.passkeyEnabled) {
