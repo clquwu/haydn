@@ -199,9 +199,6 @@ class SpaceHandoverTest {
 
     @Test
     fun forwardNewOwnerBringsProofWhenBackupClaimsMeAndHandlesRefusal() = runBlocking {
-        val bobSpace = SpaceManifestInfo("s", "Club", founderAccountHex = bob, adminAccounts = listOf(bob), manifestRevision = 10)
-        val mySpace = SpaceManifestInfo("s", "Club", founderAccountHex = me, adminAccounts = listOf(me), manifestRevision = 11)
-        val proofCopy = """{"manifest":${Json.encodeToString(mySpace)},"members":{},"channel_events":{},"changes":{},"origin":{"creator":"$bob","salt":"s","changes":[{"proof":"sig"}]},"statements":[]}"""
         var mainStatus = "200 OK"
         var mainOwner = bob
         var proofs = 0
@@ -211,19 +208,24 @@ class SpaceHandoverTest {
                     proofs++
                     if (mainStatus == "200 OK") {
                         mainOwner = me
-                        socket.reply("200 OK", Json.encodeToString(mySpace).toByteArray())
+                        socket.reply("200 OK", """{"space_id":"s","name":"Club","founder_account_hex":"$me","admin_accounts":["$me"],"manifest_revision":11}""".toByteArray())
                     } else {
                         socket.reply(mainStatus)
                     }
                 }
                 head.startsWith("GET") && "/manifest" in head -> {
-                    val m = if (mainOwner == me) mySpace else bobSpace
-                    socket.reply("200 OK", Json.encodeToString(m).toByteArray())
+                    val owner = if (mainOwner == me) me else bob
+                    val rev = if (mainOwner == me) 11 else 10
+                    socket.reply("200 OK", """{"space_id":"s","name":"Club","founder_account_hex":"$owner","admin_accounts":["$owner"],"manifest_revision":$rev}""".toByteArray())
                 }
                 else -> socket.reply("404 Not Found")
             }
         }
-        val backup = localServer().onRequest { socket, head, _ ->
+        val backup = localServer()
+        val bobSpace = SpaceManifestInfo("s", "Club", founderAccountHex = bob, adminAccounts = listOf(bob), manifestRevision = 10, activeHubs = listOf(main.url, backup.url))
+        val mySpace = SpaceManifestInfo("s", "Club", founderAccountHex = me, adminAccounts = listOf(me), manifestRevision = 11, activeHubs = listOf(main.url, backup.url))
+        val proofCopy = """{"manifest":${Json.encodeToString(mySpace)},"members":{"$me":{"account_id_hex":"$me","display_name":"Me","role_ids":["member","owner"],"joined_at_ms":1,"banned":false}},"channel_events":{},"changes":{},"origin":{"creator":"$bob","salt":"s","changes":[{"proof":"sig"}]},"statements":[]}"""
+        backup.onRequest { socket, head, _ ->
             if (head.startsWith("GET") && "/replicate" in head) socket.reply("200 OK", proofCopy.toByteArray())
             else socket.reply("404 Not Found")
         }
@@ -248,14 +250,36 @@ class SpaceHandoverTest {
             assertNull(temp.onMain)
             assertTrue(temp.canRetry)
 
-            // Main accepts: returns manifest with me as founder; takingSettings flips isMine.
+            // Main returns 200 but still names Bob: no owner change.
             mainStatus = "200 OK"
+            val staleMain = localServer().onRequest { socket, head, _ ->
+                if (head.startsWith("POST") && "/replicate" in head) socket.reply("200 OK", Json.encodeToString(bobSpace).toByteArray())
+                else if (head.startsWith("GET") && "/manifest" in head) socket.reply("200 OK", Json.encodeToString(bobSpace).toByteArray())
+                else socket.reply("404 Not Found")
+            }
+            staleMain.use {
+                val sc = HttpSpaceClient(
+                    me = me,
+                    statementJsonProvider = { "{}" },
+                    proofSigner = { _, _, _, _ -> "proof" },
+                    tokensByHub = ConcurrentHashMap(listOf(staleMain, backup).associate { "${it.url}|$me" to ("token" to Long.MAX_VALUE) }),
+                )
+                val unchanged = forwardNewOwner(sc, backup.url, staleMain.url, "s", me)
+                assertNull(unchanged.onMain)
+                assertFalse(unchanged.canRetry)
+            }
+
+            // Main accepts: returns manifest with me as founder; takingSettings from main flips isMine, while backup does not.
             val accepted = forwardNewOwner(c, backup.url, main.url, "s", me)
             assertEquals(me, accepted.onMain?.founderAccountHex)
             assertFalse(accepted.canRetry)
             val saved = BetaSpace(bobSpace, activeHubUrl = backup.url, me = me, manifestHub = backup.url)
             assertFalse(saved.isMine)
-            assertTrue(saved.takingSettings(main.url, accepted.onMain!!).isMine)
+            assertTrue(shouldForwardNewOwner(saved, main.url, backupSaysMe = true))
+            assertFalse(shouldForwardNewOwner(saved.copy(handover = SpaceHandover(bob, listOf(main.url), 1)), main.url, backupSaysMe = true))
+            assertFalse(shouldForwardNewOwner(saved, main.url, backupSaysMe = false))
+            assertFalse(saved.takingSettings(backup.url, mySpace).isMine)
+            assertTrue(saved.takingSettings(main.url, accepted.onMain!!.copy(activeHubs = listOf(main.url, backup.url))).isMine)
         } }
     }
 }

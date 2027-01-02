@@ -8,6 +8,10 @@ import kotlinx.serialization.json.jsonObject
 
 internal data class NewOwnerForward(val onMain: SpaceManifestInfo? = null, val canRetry: Boolean = false)
 
+/** True only when a backup claims we own the Space and we aren't waiting to tell [main] about our own handover. */
+internal fun shouldForwardNewOwner(space: BetaSpace, main: String, backupSaysMe: Boolean): Boolean =
+    backupSaysMe && !space.isMine && space.me.isNotBlank() && main !in space.handover?.waitingFor.orEmpty()
+
 /**
  * Brings a signed handover from a backup hub to the main hub when the saved owner is still somebody else.
  * A backup isn't believed on its own: [main] checks the signatures, and only its answer changes the saved owner.

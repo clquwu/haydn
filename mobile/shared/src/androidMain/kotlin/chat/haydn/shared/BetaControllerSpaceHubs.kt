@@ -253,10 +253,12 @@ private suspend fun AndroidHaydnBetaController.keepInStep(spaceId: String, listi
         val now = System.currentTimeMillis()
         if (space.mainBackSinceMs != 0L && spaceHubUpkeep.copies[space.id]?.isDue(space.copyVersion, now) == false) return
         // A backup isn't believed about the owner. The main hub checks the signed handover itself.
-        val saysMine = !space.isMine && space.me.isNotBlank() && listings.of(space.activeHubUrl, spaceId).getOrNull()
+        // Don't forward while the main hub still has to hear this phone's own handover.
+        val mainMustHear = first in space.handover?.waitingFor.orEmpty()
+        val backupSaysMe = !mainMustHear && !space.isMine && space.me.isNotBlank() && listings.of(space.activeHubUrl, spaceId).getOrNull()
             ?.any { it.spaceId == spaceId && it.founderAccountHex == space.me } == true
-        var canRetry = false
-        if (saysMine) {
+        var canRetry = mainMustHear
+        if (shouldForwardNewOwner(space, first, backupSaysMe)) {
             val client = spaceClient(spaceId, calls)
             val result = forwardNewOwner(client, space.activeHubUrl, first, spaceId, space.me)
             if (result.onMain != null) {
