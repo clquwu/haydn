@@ -252,10 +252,24 @@ private suspend fun AndroidHaydnBetaController.keepInStep(spaceId: String, listi
         if (space.joinMainWith.isNotEmpty()) serializedTx { changeSpaceLocked(space.id) { it.copy(joinMainWith = "") } }
         val now = System.currentTimeMillis()
         if (space.mainBackSinceMs != 0L && spaceHubUpkeep.copies[space.id]?.isDue(space.copyVersion, now) == false) return
+        // A backup isn't believed about the owner. The main hub checks the signed handover itself.
+        val saysMine = !space.isMine && space.me.isNotBlank() && listings.of(space.activeHubUrl, spaceId).getOrNull()
+            ?.any { it.spaceId == spaceId && it.founderAccountHex == space.me } == true
+        var canRetry = false
+        if (saysMine) {
+            val client = spaceClient(spaceId, calls)
+            val result = forwardNewOwner(client, space.activeHubUrl, first, spaceId, space.me)
+            if (result.onMain != null) {
+                serializedTx { changeSpaceLocked(spaceId) { it.takingSettings(first, result.onMain) } }
+                spaceHubUpkeep.copies.remove(spaceId)
+                return // The next round copies as the owner.
+            }
+            canRetry = result.canRetry
+        }
         // What was sent meanwhile goes first, so nobody comes back to a gap.
         val inStep = space.isAdmin() && copyBetweenHubs(space, first, calls) == space.hubs.size - 1
         // Also after the wait, because the main hub can have been away once more.
-        val hasAll = if (inStep) true else spaceClient(space.id, calls).bringPostsTo(first, space, now)
+        val hasAll = if (inStep) true else if (canRetry) null else spaceClient(space.id, calls).bringPostsTo(first, space, now)
         if (hasAll != true && space.waitsForMain(now)) {
             // Looking reads a lot, so new messages don't make it look sooner.
             val pauseMs = if (hasAll == null) SpaceCopy.UNCHANGED_MS else space.pauseForMainMs(now)

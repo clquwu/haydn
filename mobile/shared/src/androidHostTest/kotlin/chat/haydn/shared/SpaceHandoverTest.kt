@@ -196,4 +196,66 @@ class SpaceHandoverTest {
             assertFalse(client.hasSpace(hub.url, "s"))
         }
     }
+
+    @Test
+    fun forwardNewOwnerBringsProofWhenBackupClaimsMeAndHandlesRefusal() = runBlocking {
+        val bobSpace = SpaceManifestInfo("s", "Club", founderAccountHex = bob, adminAccounts = listOf(bob), manifestRevision = 10)
+        val mySpace = SpaceManifestInfo("s", "Club", founderAccountHex = me, adminAccounts = listOf(me), manifestRevision = 11)
+        val proofCopy = """{"manifest":${Json.encodeToString(mySpace)},"members":{},"channel_events":{},"changes":{},"origin":{"creator":"$bob","salt":"s","changes":[{"proof":"sig"}]},"statements":[]}"""
+        var mainStatus = "200 OK"
+        var mainOwner = bob
+        var proofs = 0
+        val main = localServer().onRequest { socket, head, _ ->
+            when {
+                head.startsWith("POST") && "/replicate" in head -> {
+                    proofs++
+                    if (mainStatus == "200 OK") {
+                        mainOwner = me
+                        socket.reply("200 OK", Json.encodeToString(mySpace).toByteArray())
+                    } else {
+                        socket.reply(mainStatus)
+                    }
+                }
+                head.startsWith("GET") && "/manifest" in head -> {
+                    val m = if (mainOwner == me) mySpace else bobSpace
+                    socket.reply("200 OK", Json.encodeToString(m).toByteArray())
+                }
+                else -> socket.reply("404 Not Found")
+            }
+        }
+        val backup = localServer().onRequest { socket, head, _ ->
+            if (head.startsWith("GET") && "/replicate" in head) socket.reply("200 OK", proofCopy.toByteArray())
+            else socket.reply("404 Not Found")
+        }
+        main.use { backup.use {
+            val c = HttpSpaceClient(
+                me = me,
+                statementJsonProvider = { "{}" },
+                proofSigner = { _, _, _, _ -> "proof" },
+                tokensByHub = ConcurrentHashMap(listOf(main, backup).associate { "${it.url}|$me" to ("token" to Long.MAX_VALUE) }),
+            )
+            // Main refuses (403): no owner change, no retry pause.
+            mainStatus = "403 Forbidden"
+            val refused = forwardNewOwner(c, backup.url, main.url, "s", me)
+            assertNull(refused.onMain)
+            assertFalse(refused.canRetry)
+            assertEquals(1, proofs)
+            assertEquals(bob, mainOwner)
+
+            // Main temporarily down (503): retries later.
+            mainStatus = "503 Service Unavailable"
+            val temp = forwardNewOwner(c, backup.url, main.url, "s", me)
+            assertNull(temp.onMain)
+            assertTrue(temp.canRetry)
+
+            // Main accepts: returns manifest with me as founder; takingSettings flips isMine.
+            mainStatus = "200 OK"
+            val accepted = forwardNewOwner(c, backup.url, main.url, "s", me)
+            assertEquals(me, accepted.onMain?.founderAccountHex)
+            assertFalse(accepted.canRetry)
+            val saved = BetaSpace(bobSpace, activeHubUrl = backup.url, me = me, manifestHub = backup.url)
+            assertFalse(saved.isMine)
+            assertTrue(saved.takingSettings(main.url, accepted.onMain!!).isMine)
+        } }
+    }
 }

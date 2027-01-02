@@ -6,6 +6,26 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
 
+internal data class NewOwnerForward(val onMain: SpaceManifestInfo? = null, val canRetry: Boolean = false)
+
+/**
+ * Brings a signed handover from a backup hub to the main hub when the saved owner is still somebody else.
+ * A backup isn't believed on its own: [main] checks the signatures, and only its answer changes the saved owner.
+ */
+internal suspend fun forwardNewOwner(client: HttpSpaceClient, backup: String, main: String, spaceId: String, me: String): NewOwnerForward = try {
+    if (client.bringNewOwner(backup, main, spaceId)) {
+        val onMain = client.manifest(main, spaceId)
+        NewOwnerForward(onMain = onMain.takeIf { it.founderAccountHex == me })
+    } else {
+        NewOwnerForward()
+    }
+} catch (e: CancellationException) {
+    throw e
+} catch (e: Exception) {
+    val status = (e as? SpaceHttpStatusException)?.statusCode
+    NewOwnerForward(canRetry = status == null || status !in 400..499 || status in setOf(401, 408, 429))
+}
+
 /** Tells [main] who the owner is, with the signed handover that [hub] has. False if [hub] doesn't know it either. */
 internal suspend fun HttpSpaceClient.bringNewOwner(hub: String, main: String, spaceId: String): Boolean {
     val proof = ownerProof(hub, spaceId)?.ifEmpty { null } ?: return false
