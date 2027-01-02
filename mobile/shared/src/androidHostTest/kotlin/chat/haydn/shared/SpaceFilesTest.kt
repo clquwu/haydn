@@ -47,7 +47,7 @@ class SpaceFilesTest {
                 path.endsWith("/desk") -> socket.reply("200 OK", """{"invites":[{"code":"of${files.size}","ends_ms":5,"by":"me"}]}""".toByteArray())
                 path.endsWith("/end") -> socket.reply("204 No Content").also { ended += path.substringAfter("/invites/") }
                 lie != null && path.endsWith("/files/missing") -> socket.reply("200 OK", """{"files":[${lie!!()}],"no_room":0}""".toByteArray())
-                path.endsWith("/files/missing") -> socket.reply("200 OK", (wanted - files.keys).entries
+                path.endsWith("/files/missing") -> socket.reply("200 OK", (wanted - files.keys).entries.take(100)
                     .joinToString(",", """{"files":[""", """],"no_room":$noRoom}""") { """{"channel_id":"general","id":"${it.key}","size":${it.value}}""" }.toByteArray())
                 id in gone -> socket.reply("410 Gone")
                 method == "PUT" -> if (isFull) socket.reply("507 Insufficient Storage") else {
@@ -174,8 +174,26 @@ class SpaceFilesTest {
         assertTrue(bad.files.isEmpty())
         var asked = 0
         bad.lie = { List(100) { """{"channel_id":"general","id":"${idOf("${asked++}")}","size":1}""" }.joinToString(",") }
-        assertFailsWith<IOException> { withTimeout(20_000) { client.bringFiles(main.url, bad.url, "s", mostBytes = 100) } }
-        assertTrue(asked in 1_000..5_000, "$asked")
+        val brought = withTimeout(20_000) { client.bringFiles(main.url, bad.url, "s", mostBytes = 100) }
+        assertEquals(BroughtFiles(isAll = false, hadNoRoom = false), brought)
+        assertEquals(300, asked, "two full lists, and the one after which it stops")
+        assertEquals(200, main.asked.size, "the main hub is asked once for each file")
+        assertTrue(bad.files.isEmpty())
+    }
+
+    @Test
+    fun manyFilesTakeSeveralRunsAndAFullHubIsStillNoticed() = runBlocking {
+        val (main, backup) = listOf(Hub(), Hub())
+        for (content in List(250) { "file $it" }) {
+            main.files[idOf(content)] = content
+            backup.wanted[idOf(content)] = content.length.toLong()
+        }
+        backup.noRoom = 1
+        val client = client(main.url, backup.url)
+        assertEquals(BroughtFiles(isAll = false, hadNoRoom = true), client.bringFiles(main.url, backup.url, "s", mostBytes = 10_000))
+        assertEquals(200, backup.files.size)
+        assertEquals(BroughtFiles(isAll = true, hadNoRoom = true), client.bringFiles(main.url, backup.url, "s", mostBytes = 10_000))
+        assertEquals(main.files.toMap(), backup.files.toMap())
     }
 
     @Test

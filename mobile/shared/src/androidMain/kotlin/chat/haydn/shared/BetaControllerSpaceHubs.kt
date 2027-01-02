@@ -347,6 +347,7 @@ private const val MAX_OUTAGE_PAGE_BYTES = 2_000_000L
 private const val MAX_COPY_PAGE_TOKEN_LEN = 256
 private const val COPY_CURSOR_MAX_AGE_MS = 7L * 24 * 60 * 60_000L
 private const val COPY_CURSOR_MAX_BYTES = 2L * 1024 * 1024 * 1024
+/** Also counts files that can't be had, so a hub that asks for such files without end is left alone until the next run. */
 private const val MOST_FILES_PER_RUN = 200
 private const val MAX_FILES_RUN_MS = 3 * 60_000L
 
@@ -875,9 +876,6 @@ internal suspend fun HttpSpaceClient.copy(
 
 private const val FILES_PER_COPY = 30L * 1024 * 1024
 
-/** Far more than a hub names at once. */
-private const val MOST_NOT_FOUND = 2_000
-
 /** What hubs take, with what the encryption adds. */
 private const val MAX_SEALED_FILE = 21L * 1024 * 1024
 
@@ -902,12 +900,9 @@ internal suspend fun HttpSpaceClient.bringFiles(from: String, to: String, spaceI
     val startedAtMs = monotonicMs()
     val gone = mutableSetOf<String>()
     while (true) {
-        if (processed >= MOST_FILES_PER_RUN || monotonicMs() - startedAtMs > MAX_FILES_RUN_MS) {
-            return BroughtFiles(isAll = false, hadNoRoom = false)
-        }
         val there = missingFiles(to, spaceId)
-        // It could go on like this for as long as it likes, or say that a file is smaller than nothing.
-        if (gone.size > MOST_NOT_FOUND || there.files.any { it.size !in 1..MAX_SEALED_FILE }) throw IOException("The hub asks for files that don't exist")
+        // It could say that a file is smaller than nothing, which would make room for more.
+        if (there.files.any { it.size !in 1..MAX_SEALED_FILE }) throw IOException("The hub asks for files that don't exist")
         val missing = there.files.filter { it.id !in gone }
         if (missing.isEmpty()) return BroughtFiles(isAll = true, there.noRoom > 0)
         for (file in missing) {
