@@ -332,19 +332,27 @@ private suspend fun AndroidHaydnBetaController.openRestoredToDelete() = goingOn.
 private suspend fun AndroidHaydnBetaController.deleteChatAccount(server: String, account: ChatAccount): Boolean {
     val id = account.accountIdHex
     val relay = relayClientFor(listOf(server), through = bundle.appState.relayUrls)
-    return relay.deletesAccount(server, account, proofSigner("POST", "/v1/accounts/$id/delete", me = account))
+    val statementProof: (ByteArray) -> OperatorProofSigner = { body ->
+        proofSigner("POST", "/v1/accounts/$id/statements?chat=1", body, account)
+    }
+    return relay.deletesAccount(server, account, proofSigner("POST", "/v1/accounts/$id/delete", me = account), statementProof)
 }
 
 internal val ACCOUNT_IS_GONE = setOf(204, 404, 410)
 
 /** Whether [server] no longer has this [account]. A 401 can also mean that it has an older list of phones, or that a clock is wrong. */
-internal suspend fun HttpRelayClient.deletesAccount(server: String, account: ChatAccount, proof: OperatorProofSigner): Boolean {
+internal suspend fun HttpRelayClient.deletesAccount(
+    server: String,
+    account: ChatAccount,
+    proof: OperatorProofSigner,
+    statementProof: ((ByteArray) -> OperatorProofSigner)? = null,
+): Boolean {
     val id = account.accountIdHex
     val code = deleteAccount(server, id, proofForOp = proof)
     if (code != 401) return code in ACCOUNT_IS_GONE
     when (accountStatus(server, id)) {
         404, 410 -> return true
-        200 -> publishAccountStatement(id, account.statementJson, requireAllOperators = true, allowOutage = false, forChat = true)
+        200 -> publishAccountStatement(id, account.statementJson, requireAllOperators = true, allowOutage = false, forChat = true, proofForOp = statementProof)
         else -> return false
     }
     return deleteAccount(server, id, proofForOp = proof) in ACCOUNT_IS_GONE

@@ -268,16 +268,17 @@ class ChatAccountsTest {
         val acct = id(42)
         val rev1 = """{"revision":1,"sig":"one"}"""
         val rev2 = """{"revision":2,"sig":"two"}"""
-        val posts = java.util.concurrent.CopyOnWriteArrayList<Pair<String, String>>()
+        val posts = java.util.concurrent.CopyOnWriteArrayList<Triple<String, String, String?>>()
         val knownRev = java.util.concurrent.atomic.AtomicLong(0L)
         localServer().onRequest { socket, head, body ->
             val (method, path) = head.split(" ")
+            val proofHeader = head.lineSequence().firstOrNull { it.startsWith("x-haydn-proof:", ignoreCase = true) }?.substringAfter(':')?.trim()
             when {
                 method == "GET" && path.endsWith("/statements/latest") ->
                     if (knownRev.get() == 0L) socket.reply("404 Not Found")
                     else socket.reply("200 OK", """{"revision":${knownRev.get()}}""".toByteArray())
                 method == "POST" && "/statements" in path -> {
-                    posts += path to body
+                    posts += Triple(path, body, proofHeader)
                     val rev = Json.parseToJsonElement(body).jsonObject["revision"]!!.jsonPrimitive.content.toLong()
                     if (rev != knownRev.get() + 1L) socket.reply("409 Conflict")
                     else {
@@ -300,12 +301,18 @@ class ChatAccountsTest {
                 allowOutage = false,
                 forChat = true,
                 earlierStatements = restored.earlierStatements,
+                proofForOp = { body ->
+                    val text = body.decodeToString()
+                    if (text != rev2) throw IllegalArgumentException("Must only sign current statementJson, got $text")
+                    val signer: OperatorProofSigner = { origin -> "proof:$origin:$text" }
+                    signer
+                },
             )
             assertEquals(2L, knownRev.get())
             assertEquals(3, posts.size)
-            assertTrue("chat=1" in posts[0].first && "\"revision\":2" in posts[0].second)
-            assertTrue("chat=1" in posts[1].first && "\"revision\":1" in posts[1].second)
-            assertTrue("chat=1" !in posts[2].first && "\"revision\":2" in posts[2].second)
+            assertTrue("chat=1" in posts[0].first && "\"revision\":2" in posts[0].second && posts[0].third?.endsWith(":$rev2") == true)
+            assertTrue("chat=1" in posts[1].first && "\"revision\":1" in posts[1].second && posts[1].third == null)
+            assertTrue("chat=1" !in posts[2].first && "\"revision\":2" in posts[2].second && posts[2].third == null)
         }
     }
 }

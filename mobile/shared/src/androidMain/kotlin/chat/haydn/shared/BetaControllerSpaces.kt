@@ -643,7 +643,17 @@ private suspend fun AndroidHaydnBetaController.takeNewsOf(app: HaydnAppState, pl
         val turns = Semaphore(6)
         val fetched = coroutineScope {
             digestPages.map { (client, hub, page) ->
-                async { turns.withPermit { runCatching { client.fetchDigests(hub, page) }.getOrDefault(emptyList()) } }
+                async {
+                    turns.withPermit {
+                        try {
+                            client.fetchDigests(hub, page)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Exception) {
+                            emptyList()
+                        }
+                    }
+                }
             }.awaitAll()
         }
         for (items in fetched) {

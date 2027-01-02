@@ -5,10 +5,14 @@ import java.util.concurrent.ConcurrentHashMap
 import kotlin.io.encoding.Base64
 import kotlin.io.encoding.ExperimentalEncodingApi
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
 import org.json.JSONObject
 
 /*
@@ -568,8 +572,17 @@ internal fun AndroidHaydnBetaController.groupsHaveWork(): Boolean = bundle.group
 
 /** False if a server didn't answer. */
 internal suspend fun AndroidHaydnBetaController.readGroups(news: News?): Boolean {
-    var allRead = true
-    for (group in serializedTx { groupsWithNews(news) }) allRead = readGroup(group, news) && allRead
+    val groups = serializedTx { groupsWithNews(news) }
+    val allRead = if (groups.size <= 1) {
+        groups.fold(true) { ok, group -> readGroup(group, news) && ok }
+    } else {
+        val turns = Semaphore(4)
+        coroutineScope {
+            groups.map { group ->
+                async { turns.withPermit { readGroup(group, news) } }
+            }.awaitAll()
+        }.all { it }
+    }
     serializedTx { noteServersOfGroups() }
     return allRead
 }
@@ -581,7 +594,7 @@ internal suspend fun AndroidHaydnBetaController.readGroup(group: String, news: N
     var before: List<String>?
     var rounds = 0
     do {
-        val boxes = bundle.smallGroups[group]?.shared?.readable.orEmpty().map { it.box }
+        val boxes = serializedTx { bundle.smallGroups[group]?.shared?.readable.orEmpty().map { it.box } }
         before = boxes.map { it.id }
         for (box in boxes) {
             val mark = news?.chats?.get(box.id)
@@ -590,10 +603,14 @@ internal suspend fun AndroidHaydnBetaController.readGroup(group: String, news: N
             allRead = allRead && finished
             if (mark != null) serializedTx { changeMemory.watch.looked(box.id, mark, finished) }
         }
-    } while (bundle.smallGroups[group]?.shared?.readable?.map { it.box.id }.orEmpty().any { it !in before.orEmpty() } && ++rounds < 5)
-    if (allRead) serializedTx {
-        val next = bundle.withSecrets(group) { it.withLooked(startedAtMs) }.withLostInGroup(group, startedAtMs)
-        if (next != bundle) commitBundle(next)
+    } while (serializedTx { bundle.smallGroups[group]?.shared?.readable?.map { it.box.id }.orEmpty().any { it !in before.orEmpty() } } && ++rounds < 5)
+    serializedTx {
+        if (allRead) {
+            val next = bundle.withSecrets(group) { it.withLooked(startedAtMs) }.withLostInGroup(group, startedAtMs)
+            if (next != bundle) commitBundle(next) else saveOutcomes()
+        } else {
+            saveOutcomes()
+        }
     }
     // Somebody may have left, or asked for something.
     carryOutPlans(group)
@@ -605,7 +622,7 @@ private suspend fun AndroidHaydnBetaController.readBox(group: String, box: Group
     if (!mayContact(box.server)) return true
     if (waitsForNodesInstead(group, box.server)) return false
     repeat(MOST_PAGES) {
-        val after = bundle.smallGroups[group]?.shared?.boxes?.firstOrNull { it.box.id == box.id }?.read ?: return true
+        val after = serializedTx { bundle.smallGroups[group]?.shared?.boxes?.firstOrNull { it.box.id == box.id }?.read } ?: return true
         val page = try {
             relayClientForChat(box.server).readBox(box, after)
         } catch (_: IOException) {
@@ -631,9 +648,16 @@ private suspend fun AndroidHaydnBetaController.receivePage(group: String, boxId:
     val now = PlatformCrypto.nowEpochMillis()
     val noted = bundle.withSecrets(group) { it.withPageRead(boxId, isLost = page.lost > after) }.withMissedNoted(group, now)
     if (noted != bundle) commitBundle(noted)
-    for (arrived in page.messages) skipUnlessUnsaved { receiveFromBox(group, arrived.message, arrived.atMs, boxId = boxId) }
+    var hadNew = false
+    for (arrived in page.messages) skipUnlessUnsaved {
+        val seenBefore = bundle.smallGroups[group]?.shared?.let { secrets ->
+            GroupBoxFormat.tagOf(arrived.message) == null || secrets.hasSeen(secrets.hashOf(arrived.message))
+        } ?: true
+        if (!seenBefore) hadNew = true
+        receiveFromBox(group, arrived.message, arrived.atMs, boxId = boxId)
+    }
     val last = page.messages.lastOrNull()?.number ?: page.lost
-    commitBundle(bundle.withSecrets(group) { it.withRead(boxId, last) })
+    keepOutcome(bundle.withSecrets(group) { it.withRead(boxId, last) }, savedLater = !hadNew)
 }
 
 /** Servers deleted messages before this phone read them, and no other server has them either. */

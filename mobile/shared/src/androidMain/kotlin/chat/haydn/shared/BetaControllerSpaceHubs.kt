@@ -347,7 +347,7 @@ private const val MAX_OUTAGE_PAGE_BYTES = 2_000_000L
 private const val MAX_COPY_PAGE_TOKEN_LEN = 256
 private const val COPY_CURSOR_MAX_AGE_MS = 7L * 24 * 60 * 60_000L
 private const val COPY_CURSOR_MAX_BYTES = 2L * 1024 * 1024 * 1024
-/** Also counts files that can't be had, so a hub that asks for such files without end is left alone until the next run. */
+/** Counts only files actually transferred; unobtainable files are bounded by page and time limits. */
 private const val MOST_FILES_PER_RUN = 200
 private const val MAX_MISSING_PAGES_PER_RUN = 200
 private const val MAX_FILES_RUN_MS = 3 * 60_000L
@@ -601,6 +601,7 @@ internal suspend fun HttpSpaceClient.copyBetween(
     val since = space.notCopiedSinceMs()
     val others = space.hubs.filterNot { it == main }
     val empty = mutableSetOf<String>()
+    val forbidden = mutableSetOf<String>()
     val damaged = mutableSetOf<String>()
     // Read from the main hub itself: this phone may have taken its copy from another one meanwhile.
     suspend fun listed() = runCatching { client.listSpaces(listOf(main)).second.firstOrNull { it.spaceId == space.id } }
@@ -634,6 +635,7 @@ internal suspend fun HttpSpaceClient.copyBetween(
             // It has no copy yet, or doesn't know the new owner yet. It gets everything.
             val behind = e.statusCode == 404 || e.statusCode == 403
             if (behind) empty += hub
+            if (e.statusCode == 403) forbidden += hub
             behind
         } catch (_: Exception) {
             false
@@ -642,6 +644,9 @@ internal suspend fun HttpSpaceClient.copyBetween(
     if (empty.isNotEmpty()) beforeFilling()
     // Once a damaged channel is repaired, its older messages have to be copied too.
     return answered.count { hub ->
+        // A backup that was away during an ownership handover rejects copies > 1 MiB from the new owner until it receives the small proof.
+        // Do NOT send the proof to 404 (wiped) hubs, or copy() would see the Space listed and keep a stale cursor.
+        if (hub in forbidden && byOwner) quietly { client.bringNewOwner(main, hub, space.id) }
         val hubSince = if (hub in empty) 0L else since
         val otherNeedSinceMs = collectedFrom.filterKeys { it != hub }.values.minOrNull() ?: Long.MAX_VALUE
         val copied = quietly {
@@ -930,7 +935,6 @@ internal suspend fun HttpSpaceClient.bringFiles(from: String, to: String, spaceI
             if (left < file.size || processed >= MOST_FILES_PER_RUN || monotonicMs() - startedAtMs > MAX_FILES_RUN_MS) {
                 return BroughtFiles(isAll = false, hadNoRoom)
             }
-            processed++
             var sent = 0L
             // The hub that gets it checks each part.
             val isThere = try {
@@ -944,12 +948,13 @@ internal suspend fun HttpSpaceClient.bringFiles(from: String, to: String, spaceI
             } finally {
                 left -= sent
             }
+            if (isThere || sent > 0L) processed++
             if (!isThere) gone += file.id
         }
         if (there.more > 0) {
             val next = there.next
             // Never report isAll = true while the hub says more pages remain.
-            if (next.isNullOrEmpty() || !seenCursors.add(next)) return BroughtFiles(isAll = false, hadNoRoom)
+            if (next.isNullOrEmpty() || next.length > MAX_COPY_PAGE_TOKEN_LEN || !seenCursors.add(next)) return BroughtFiles(isAll = false, hadNoRoom)
             after = next
         } else if (!passHadMissing) {
             return BroughtFiles(isAll = true, hadNoRoom)
@@ -1227,7 +1232,8 @@ internal suspend fun HttpSpaceClient.clearOut(
     val copied = copy(hub, main, spaceId, since, noNewRights = true, budget = CopyBudget(), cursor = cursor, onCursor = onCursor, keepDone = true) { true }
     if (copied.paused || !copied.tookAll) return false
     // It has the only copy of some. A large Space takes several times.
-    if (!bringFiles(hub, main, spaceId, 4 * FILES_PER_COPY).isAll) return false
+    val brought = bringFiles(hub, main, spaceId, 4 * FILES_PER_COPY)
+    if (!brought.isAll || brought.hadNoRoom) return false
     onCursor(null)
     changeHubs(hub, spaceId, hubs, leaving = hub, erase = true)
     return true

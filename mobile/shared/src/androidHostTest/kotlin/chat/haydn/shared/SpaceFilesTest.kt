@@ -8,6 +8,7 @@ import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlinx.coroutines.runBlocking
@@ -173,10 +174,10 @@ class SpaceFilesTest {
         assertFailsWith<IOException> { withTimeout(20_000) { client.bringFiles(main.url, bad.url, "s", mostBytes = 100) } }
         assertTrue(bad.files.isEmpty())
         var asked = 0
-        bad.lie = { List(100) { """{"channel_id":"general","id":"${idOf("${asked++}")}","size":1}""" }.joinToString(",") }
+        bad.lie = { """{"channel_id":"general","id":"${idOf("${asked++}")}","size":1}""" }
         val brought = withTimeout(20_000) { client.bringFiles(main.url, bad.url, "s", mostBytes = 100) }
         assertEquals(BroughtFiles(isAll = false, hadNoRoom = false), brought)
-        assertEquals(300, asked, "two full lists, and the one after which it stops")
+        assertEquals(200, asked, "bounded by the 200-page limit")
         assertEquals(200, main.asked.size, "the main hub is asked once for each file")
         assertTrue(bad.files.isEmpty())
     }
@@ -257,6 +258,7 @@ class SpaceFilesTest {
                     val after = if ("after=" in path) path.substringAfter("after=").substringBefore("&") else null
                     val bodyJson = when {
                         mode == "missing_cursor" -> """{"files":[],"no_room":0,"more":1}"""
+                        mode == "oversized_cursor" -> """{"files":[],"no_room":0,"more":1,"next":"${"x".repeat(257)}"}"""
                         mode == "cyclic_cursor" -> """{"files":[],"no_room":0,"more":1,"next":"loop"}"""
                         mode == "endless_fresh_cursors" -> {
                             endlessCount++
@@ -297,6 +299,10 @@ class SpaceFilesTest {
         assertEquals(BroughtFiles(isAll = false, hadNoRoom = false), withTimeout(20_000) {
             client.bringFiles(main.url, pagingBackup.url, "s", mostBytes = 100)
         })
+        mode = "oversized_cursor"
+        assertEquals(BroughtFiles(isAll = false, hadNoRoom = false), withTimeout(20_000) {
+            client.bringFiles(main.url, pagingBackup.url, "s", mostBytes = 100)
+        })
         mode = "cyclic_cursor"
         assertEquals(BroughtFiles(isAll = false, hadNoRoom = false), withTimeout(20_000) {
             client.bringFiles(main.url, pagingBackup.url, "s", mostBytes = 100)
@@ -307,6 +313,239 @@ class SpaceFilesTest {
             client.bringFiles(main.url, pagingBackup.url, "s", mostBytes = 100)
         })
         assertEquals(200, endlessCount)
+    }
+
+    @Test
+    fun bringFilesCopiesOlderFileAfter250UnobtainableFiles() = runBlocking {
+        val (main, backup) = listOf(Hub(), Hub())
+        val unobtainable = List(250) { idOf("gone-many-$it") }
+        val olderId = idOf("older-after-250")
+        main.files[olderId] = "older"
+        val pagingBackup = localServer().onRequest { socket, head, body ->
+            val (method, path) = head.split(" ")
+            when {
+                path.contains("/files/missing") -> {
+                    val after = if ("after=" in path) path.substringAfter("after=").substringBefore("&") else null
+                    val bodyJson = when (after) {
+                        null -> {
+                            val list = unobtainable.subList(0, 100).joinToString(",") { """{"channel_id":"general","id":"$it","size":1}""" }
+                            """{"files":[$list],"no_room":0,"more":1,"next":"p2"}"""
+                        }
+                        "p2" -> {
+                            val list = unobtainable.subList(100, 200).joinToString(",") { """{"channel_id":"general","id":"$it","size":1}""" }
+                            """{"files":[$list],"no_room":0,"more":1,"next":"p3"}"""
+                        }
+                        "p3" -> {
+                            val list = unobtainable.subList(200, 250).joinToString(",") { """{"channel_id":"general","id":"$it","size":1}""" }
+                            """{"files":[$list],"no_room":0,"more":1,"next":"p4"}"""
+                        }
+                        "p4" -> {
+                            if (backup.files.containsKey(olderId)) """{"files":[],"no_room":0,"more":0}"""
+                            else """{"files":[{"channel_id":"general","id":"$olderId","size":5}],"no_room":0,"more":0}"""
+                        }
+                        else -> """{"files":[],"no_room":0,"more":0}"""
+                    }
+                    socket.reply("200 OK", bodyJson.toByteArray())
+                }
+                method == "PUT" -> {
+                    val id = path.substringBefore("?").substringAfterLast("/files/").substringBefore("/")
+                    if (id == olderId) {
+                        backup.files[id] = body
+                        socket.reply("201 Created", """{"missing":[]}""".toByteArray())
+                    } else {
+                        socket.reply("410 Gone")
+                    }
+                }
+                else -> socket.reply("404 Not Found")
+            }
+        }.also { servers += it }
+        val client = client(main.url, pagingBackup.url)
+        assertEquals(BroughtFiles(isAll = true, hadNoRoom = false), withTimeout(20_000) {
+            client.bringFiles(main.url, pagingBackup.url, "s", mostBytes = 100)
+        })
+        assertEquals("older", backup.files[olderId])
+    }
+
+    @Test
+    fun clearOutReturnsFalseAndDoesNotEraseLeavingHubWhenHadNoRoom() = runBlocking {
+        val erased = java.util.concurrent.atomic.AtomicBoolean(false)
+        lateinit var mainUrl: String
+        lateinit var leavingUrl: String
+        val main = localServer().onRequest { socket, head, _ ->
+            val (method, path) = head.split(" ")
+            val manifest = """{"space_id":"s","name":"Test","active_hubs":["$mainUrl"]}"""
+            when {
+                method == "GET" && "/replicate" in path ->
+                    socket.reply("200 OK", """{"manifest":$manifest,"messages":{},"next_page":"","unreadable":[]}""".toByteArray())
+                method == "POST" && "/replicate" in path ->
+                    socket.reply("200 OK", """{"space_id":"s","name":"Test","active_hubs":["$mainUrl"],"left_out":0}""".toByteArray())
+                path.contains("/files/missing") ->
+                    socket.reply("200 OK", """{"files":[],"no_room":1,"more":0}""".toByteArray())
+                else -> socket.reply("404 Not Found")
+            }
+        }.also { servers += it }
+        val leaving = localServer().onRequest { socket, head, body ->
+            val (method, path) = head.split(" ")
+            val manifest = """{"space_id":"s","name":"Test","active_hubs":["$mainUrl"]}"""
+            when {
+                method == "POST" && path.endsWith("/hubs") -> {
+                    if (Json.parseToJsonElement(body).jsonObject["erase"]?.jsonPrimitive?.content == "true") {
+                        erased.set(true)
+                    }
+                    socket.reply("200 OK", manifest.toByteArray())
+                }
+                method == "GET" && "/replicate" in path ->
+                    socket.reply("200 OK", """{"manifest":$manifest,"messages":{},"next_page":"","unreadable":[]}""".toByteArray())
+                else -> socket.reply("404 Not Found")
+            }
+        }.also { servers += it }
+        mainUrl = main.url
+        leavingUrl = leaving.url
+        val client = HttpSpaceClient(
+            me = "me",
+            tokensByHub = ConcurrentHashMap(mapOf("$mainUrl|me" to ("token" to Long.MAX_VALUE), "$leavingUrl|me" to ("token" to Long.MAX_VALUE))),
+            proofSigner = { _, _, _, _ -> "proof" },
+        )
+        assertFalse(withTimeout(20_000) { client.clearOut(leavingUrl, mainUrl, "s", listOf(mainUrl), 0L) })
+        assertFalse(erased.get(), "leaving hub copy must not be erased when main reported no_room")
+    }
+
+    @Test
+    fun copyBetweenSendsSmallOwnerProofBeforeLargeFullCopyOn403() = runBlocking<Unit> {
+        val me = "ab".repeat(32)
+        val gotProof = java.util.concurrent.atomic.AtomicBoolean(false)
+        val postSizes = ConcurrentLinkedQueue<Int>()
+        val bigPad = "x".repeat(1_200_000)
+        var mainUrl = ""
+        var backupUrl = ""
+        val main = localServer().onRequest { socket, head, _ ->
+            val (method, path) = head.split(" ")
+            when {
+                method == "GET" && path == "/v1/spaces" ->
+                    socket.reply("200 OK", """[{"space_id":"s","name":"Big","founder_account_hex":"$me","active_hubs":["$mainUrl","$backupUrl"]}]""".toByteArray())
+                method == "GET" && "/replicate" in path && "since_ms=${Long.MAX_VALUE}" in path -> {
+                    val member = """{"account_id_hex":"$me","display_name":"Owner","role_ids":["member"],"joined_at_ms":1,"banned":false}"""
+                    val body = """{"manifest":{"space_id":"s","name":"Big","founder_account_hex":"$me","active_hubs":["$mainUrl","$backupUrl"]},"members":{"$me":$member},"channel_events":{},"changes":{},"origin":{"changes":[{"from":"${"cd".repeat(32)}","to":"$me"}]}}"""
+                    socket.reply("200 OK", body.toByteArray())
+                }
+                method == "GET" && "/replicate" in path -> {
+                    val body = """{"manifest":{"space_id":"s","name":"Big","founder_account_hex":"$me","active_hubs":["$mainUrl","$backupUrl"]},"members":{},"channel_events":{"general":[{"body":"$bigPad"}]},"changes":{},"next_page":"","unreadable":[]}"""
+                    socket.reply("200 OK", body.toByteArray())
+                }
+                else -> socket.reply("404 Not Found")
+            }
+        }.also { servers += it }
+        val backup = localServer().onRequest { socket, head, body ->
+            val (method, path) = head.split(" ")
+            when {
+                method == "GET" && "/replicate" in path ->
+                    if (!gotProof.get()) socket.reply("403 Forbidden")
+                    else socket.reply("200 OK", """{"manifest":{"space_id":"s","name":"Big","founder_account_hex":"$me","active_hubs":["$mainUrl","$backupUrl"]},"members":{},"channel_events":{},"changes":{},"next_page":"","unreadable":[]}""".toByteArray())
+                method == "POST" && "/replicate" in path -> {
+                    val bytes = body.toByteArray().size
+                    postSizes += bytes
+                    if (!gotProof.get()) {
+                        if (bytes > 1024 * 1024) {
+                            socket.reply("403 Forbidden")
+                        } else {
+                            gotProof.set(true)
+                            socket.reply("200 OK", """{"space_id":"s","name":"Big","founder_account_hex":"$me","active_hubs":["$mainUrl","$backupUrl"],"left_out":0}""".toByteArray())
+                        }
+                    } else {
+                        socket.reply("200 OK", """{"space_id":"s","name":"Big","founder_account_hex":"$me","active_hubs":["$mainUrl","$backupUrl"],"left_out":0}""".toByteArray())
+                    }
+                }
+                path.contains("/files/missing") ->
+                    socket.reply("200 OK", """{"files":[],"no_room":0,"more":0}""".toByteArray())
+                else -> socket.reply("404 Not Found")
+            }
+        }.also { servers += it }
+        mainUrl = main.url
+        backupUrl = backup.url
+        val space = BetaSpace(
+            manifest = SpaceManifestInfo(
+                spaceId = "s",
+                name = "Big",
+                founderAccountHex = me,
+                activeHubs = listOf(mainUrl, backupUrl),
+            ),
+            activeHubUrl = mainUrl,
+            me = me,
+        )
+        val client = HttpSpaceClient(
+            me = me,
+            tokensByHub = ConcurrentHashMap(mapOf("$mainUrl|$me" to ("token" to Long.MAX_VALUE), "$backupUrl|$me" to ("token" to Long.MAX_VALUE))),
+            proofSigner = { _, _, _, _ -> "proof" },
+        )
+        val copied = withTimeout(20_000) {
+            client.copyBetween(space, mainUrl, beforeFilling = {})
+        }
+        assertEquals(1, copied)
+        assertTrue(gotProof.get(), "backup must receive small ownerProof before large full copy")
+        val sizes = postSizes.toList()
+        assertTrue(sizes.size >= 2 && sizes[0] < 1024 * 1024 && sizes[1] > 1024 * 1024, "expected small proof then >1 MiB copy, got $sizes")
+    }
+
+    @Test
+    fun copyBetweenDoesNotSendOwnerProofTo404WipedHubWithSavedCursor() = runBlocking<Unit> {
+        val me = "ab".repeat(32)
+        val gotProof = java.util.concurrent.atomic.AtomicBoolean(false)
+        val askedSince = ConcurrentLinkedQueue<Long>()
+        var mainUrl = ""
+        var backupUrl = ""
+        val main = localServer().onRequest { socket, head, _ ->
+            val (method, path) = head.split(" ")
+            when {
+                method == "GET" && path == "/v1/spaces" ->
+                    socket.reply("200 OK", """[{"space_id":"s","name":"Wiped","founder_account_hex":"$me","active_hubs":["$mainUrl","$backupUrl"]}]""".toByteArray())
+                method == "GET" && "/replicate" in path -> {
+                    val since = path.substringAfter("since_ms=").substringBefore("&").toLongOrNull() ?: 0L
+                    askedSince += since
+                    val body = """{"manifest":{"space_id":"s","name":"Wiped","founder_account_hex":"$me","active_hubs":["$mainUrl","$backupUrl"]},"members":{},"channel_events":{},"changes":{},"next_page":"","unreadable":[]}"""
+                    socket.reply("200 OK", body.toByteArray())
+                }
+                else -> socket.reply("404 Not Found")
+            }
+        }.also { servers += it }
+        val backup = localServer().onRequest { socket, head, body ->
+            val (method, path) = head.split(" ")
+            when {
+                method == "GET" && path == "/v1/spaces" ->
+                    socket.reply("200 OK", "[]".toByteArray())
+                method == "GET" && "/replicate" in path ->
+                    socket.reply("404 Not Found")
+                method == "POST" && "/replicate" in path -> {
+                    if ("since_ms\":${Long.MAX_VALUE}" in body) gotProof.set(true)
+                    socket.reply("200 OK", """{"space_id":"s","name":"Wiped","founder_account_hex":"$me","active_hubs":["$mainUrl","$backupUrl"],"left_out":0}""".toByteArray())
+                }
+                path.contains("/files/missing") ->
+                    socket.reply("200 OK", """{"files":[],"no_room":0,"more":0}""".toByteArray())
+                else -> socket.reply("404 Not Found")
+            }
+        }.also { servers += it }
+        mainUrl = main.url
+        backupUrl = backup.url
+        val space = BetaSpace(
+            manifest = SpaceManifestInfo(
+                spaceId = "s",
+                name = "Wiped",
+                founderAccountHex = me,
+                activeHubs = listOf(mainUrl, backupUrl),
+            ),
+            activeHubUrl = mainUrl,
+            me = me,
+        )
+        val client = HttpSpaceClient(
+            me = me,
+            tokensByHub = ConcurrentHashMap(mapOf("$mainUrl|$me" to ("token" to Long.MAX_VALUE), "$backupUrl|$me" to ("token" to Long.MAX_VALUE))),
+            proofSigner = { _, _, _, _ -> "proof" },
+        )
+        val staleCursor = CopyCursor(sinceMs = 123_456L, page = "old-page", startedAtMs = 123_456L)
+        withTimeout(20_000) {
+            client.copyBetween(space, mainUrl, getCursor = { _, _ -> staleCursor }, beforeFilling = {})
+        }
+        assertFalse(gotProof.get(), "404 wiped hub must NOT receive ownerProof before full copy")
+        assertTrue(askedSince.any { it == 0L }, "wiped hub must be filled from sinceMs = 0, saw $askedSince")
     }
 
     @Test

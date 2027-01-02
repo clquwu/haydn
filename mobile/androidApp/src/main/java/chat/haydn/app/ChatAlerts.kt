@@ -243,15 +243,17 @@ class HaydnAnswerReceiver : BroadcastReceiver() {
                         ChatAlerts.forgetUnsent(chat, text!!)
                         ChatAlerts.cancelAnswered(app, HaydnAlerts.MESSAGE_CHANNEL, chat)
                     } else if (done == false) {
-                        ChatAlerts.keepUnsent(chat, text!!)
-                        ChatAlerts.notSent(app, HaydnAlerts.MESSAGE_CHANNEL, chat, text)
+                        if (!AuthRequirementPolicy.requiresAppLock(HaydnAppControllerHolder.get(app).state.value)) {
+                            ChatAlerts.keepUnsent(chat, text!!)
+                        }
+                        ChatAlerts.notSent(app, HaydnAlerts.MESSAGE_CHANNEL, chat, text!!)
                     } else {
                         ChatAlerts.notSent(app, HaydnAlerts.MESSAGE_CHANNEL, chat, text!!)
                         replyScope.launch {
                             if (work.await()) {
                                 ChatAlerts.forgetUnsent(chat, text)
                                 ChatAlerts.cancelAnswered(app, HaydnAlerts.MESSAGE_CHANNEL, chat)
-                            } else if (!ChatAlerts.isLocked(app) && !AuthRequirementPolicy.requiresAppLock(HaydnAppControllerHolder.get(app).state.value)) {
+                            } else if (!AuthRequirementPolicy.requiresAppLock(HaydnAppControllerHolder.get(app).state.value)) {
                                 ChatAlerts.keepUnsent(chat, text)
                             }
                         }

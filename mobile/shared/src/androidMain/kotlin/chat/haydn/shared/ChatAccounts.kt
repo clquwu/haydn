@@ -215,6 +215,9 @@ internal suspend fun AndroidHaydnBetaController.publishChatAccount(account: Chat
                         allowOutage = false,
                         forChat = true,
                         earlierStatements = account.earlierStatements,
+                        proofForOp = { body ->
+                            proofSigner("POST", "/v1/accounts/${account.accountIdHex}/statements?chat=1", body, account)
+                        },
                     )
                     toldAtMs[account.namespace + server] = PlatformCrypto.nowEpochMillis()
                     null

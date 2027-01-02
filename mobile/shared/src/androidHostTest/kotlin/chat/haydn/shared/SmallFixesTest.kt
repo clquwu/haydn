@@ -594,7 +594,7 @@ class OnlyServerIsTheGatewayTest {
             }.use { server ->
                 runBlocking {
                     HttpRelayClient(listOf(server.url), autoTwoHopOhttp = false)
-                        .deletesAccount(server.url, testMe) { "proof" }
+                        .deletesAccount(server.url, testMe, proof = { "proof" })
                 }
             }
             return gone to seen
@@ -682,7 +682,7 @@ class OnlyServerIsTheGatewayTest {
             runBlocking {
                 relay.deleteAccount(server.url, testMe.accountIdHex, note = "bm90ZQ==") { "proof" }
                 relay.deleteAccount(server.url, testMe.accountIdHex) { "proof" }
-                assertTrue(relay.deletesAccount(server.url, testMe) { "proof" })
+                assertTrue(relay.deletesAccount(server.url, testMe, proof = { "proof" }))
             }
         }
         assertEquals(listOf("bm90ZQ==", null, null), seen)

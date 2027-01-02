@@ -727,6 +727,8 @@ class HttpRelayClient(
         forChat: Boolean = false,
         /** Earlier signed revisions (e.g., after restore) to replay in order if a new server returns 409. */
         earlierStatements: List<String> = emptyList(),
+        /** Optional body-bound RequestProof signer attached when posting with `chat=1`. */
+        proofForOp: ((ByteArray) -> OperatorProofSigner)? = null,
     ) = withContext(Dispatchers.IO) {
         requireHex64(accountIdHex, "accountIdHex")
         val operators = failoverPool.orderedFor(OperatorCapability.QUIL_ANCHOR, System.currentTimeMillis())
@@ -745,13 +747,15 @@ class HttpRelayClient(
             val url = "$base/v1/accounts/$accountIdHex/statements"
             val bytes = stmt.toByteArray(Charsets.UTF_8)
             fun query() = listOfNotNull("chat=1".takeIf { markChat }, work?.let { "work=$it" }).joinToString("&").let { if (it.isEmpty()) "" else "?$it" }
-            var (code, reply) = sendRaw("POST", url + query(), bytes, "application/json", 12_000)
+            // Only sign `?chat=1` for the current statementJson; older replayed revisions don't list this device's key and cannot be signed.
+            fun headers() = if (markChat && proofForOp != null && stmt == statementJson) proofHeaderFor(base, proofForOp(bytes)) else emptyMap()
+            var (code, reply) = sendRaw("POST", url + query(), bytes, "application/json", 12_000, extraHeaders = headers())
             var rounds = 0
             while (code == 428 && rounds++ < AccountWork.MOST_ROUNDS) {
                 // New here. The same result counts on every server, unless one asks for more.
                 val bits = workAsked(reply) ?: throw IOException("This server didn’t say how much to compute")
                 work = compute(accountIdHex, bits) ?: throw IOException("This server asks for too much computing")
-                val next = sendRaw("POST", url + query(), bytes, "application/json", 12_000)
+                val next = sendRaw("POST", url + query(), bytes, "application/json", 12_000, extraHeaders = headers())
                 code = next.first
                 reply = next.second
             }
