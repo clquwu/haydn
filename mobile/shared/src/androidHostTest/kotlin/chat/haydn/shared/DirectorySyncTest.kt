@@ -365,6 +365,14 @@ class DirectorySyncTest {
         assertTrue(pauses.isOver("https://other.example", now))
         pauses.end(hub)
         assertTrue(pauses.isOver(hub, now), "the user asked for it")
+
+        // Custom shorter first pause (used by isOverOnOthers for multi-hub kick/ban checks).
+        pauses.failed(hub, now, offline = false, firstMs = 15_000L)
+        assertFalse(pauses.isOver(hub, now + 10_000L))
+        assertTrue(pauses.isOver(hub, now + 15_000L))
+        pauses.failed(hub, now + 15_000L, offline = false, firstMs = 15_000L)
+        assertFalse(pauses.isOver(hub, now + 40_000L))
+        assertTrue(pauses.isOver(hub, now + 45_000L))
     }
 
     /** Its first message lets a group into a full list. Which chats are in it decides, not every message. */

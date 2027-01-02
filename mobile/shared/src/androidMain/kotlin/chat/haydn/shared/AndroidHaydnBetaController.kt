@@ -3560,6 +3560,7 @@ class AndroidHaydnBetaController(
     // --- Zero-SPOF Multi-Hub Spaces ---
 
     internal val spaceHubUpkeep = SpaceHubUpkeep()
+    internal val unprovenDeletionPauses = RestorePauses()
     internal val leaversLooks = LeaversLooks()
     internal val spaceSessionTokens = java.util.concurrent.ConcurrentHashMap<String, Pair<String, Long>>()
     internal val spaceVaultMutex = Mutex()

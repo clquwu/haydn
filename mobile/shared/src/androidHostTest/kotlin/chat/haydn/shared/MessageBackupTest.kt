@@ -2576,4 +2576,17 @@ class MessageBackupTest {
         ahead.all()
         assertBackedUp(phone, kept())
     }
+
+    @Test
+    fun putBackupChunkTurnsHttp507IntoNotDoneException() = runBlocking {
+        localServer().onRequest { socket, _, _ ->
+            socket.reply("507 Insufficient Storage")
+        }.use { hub ->
+            val client = HttpRelayClient(operatorUrls = listOf(hub.url))
+            val err = assertFailsWith<NotDoneException> {
+                client.putBackupChunk("ab".repeat(32), byteArrayOf(1, 2, 3)) { "proof" }
+            }
+            assertEquals(HaydnErrorCopy.NO_ROOM_FOR_BACKUP, err.userMessage)
+        }
+    }
 }

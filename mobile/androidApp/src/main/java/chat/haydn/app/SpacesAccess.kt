@@ -69,6 +69,7 @@ internal class SpaceRoster(me: String, known: SpaceAccess? = null, knownPage: Sp
     var access by mutableStateOf(known ?: if (me.isBlank()) SpaceAccess() else defaultMemberAccess)
     var loaded = false
     var pageFresh = false
+    var refreshFailed by mutableStateOf(false)
 
     /** Without an answer the permissions stay as they were, and it asks again until there is one. */
     suspend fun load(manifest: SpaceManifestInfo, me: String, retryMs: Long = 5_000, loadFirst: suspend () -> Result<SpaceMembersPage>) {
@@ -78,7 +79,13 @@ internal class SpaceRoster(me: String, known: SpaceAccess? = null, knownPage: Sp
             val found = manifest.accessFor(me) {
                 val result = loadFirst()
                 if (result.isSuccess || firstPage == null) firstPage = result
-                if (result.isSuccess) pageFresh = true else failed = true
+                if (result.isSuccess) {
+                    pageFresh = true
+                    refreshFailed = false
+                } else {
+                    refreshFailed = firstPage?.isSuccess == true
+                    failed = true
+                }
                 result.getOrNull()
             }
             if (failed) {
@@ -113,9 +120,12 @@ internal fun rememberSpaceRoster(
             if (showMembers && !roster.pageFresh) {
                 val result = controller.spaceMembers(space.id, 0)
                 if (result.isSuccess || roster.firstPage == null) roster.firstPage = result
-                result.getOrNull()?.let {
+                if (result.isSuccess) {
                     roster.pageFresh = true
-                    knownPage[0] = it
+                    roster.refreshFailed = false
+                    result.getOrNull()?.let { knownPage[0] = it }
+                } else {
+                    roster.refreshFailed = roster.firstPage?.isSuccess == true
                 }
             }
         }

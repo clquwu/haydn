@@ -19,7 +19,7 @@ internal object CallSound {
     /**
      * [sdp] of the other phone, as WebRTC is to read it here:
      * - Every packet has the same size, because the size of encrypted ones can give words away.
-     * - Next to nothing is sent while nobody speaks.
+     * - When [pauses] is true (default), next to nothing is sent while nobody speaks (`usedtx=1`). Debug tests can turn it off via `files/sound-always`.
      * - No loudness: it would be readable outside the encryption, and nothing here uses it.
      */
     fun tuned(sdp: String, packetMs: Int, pauses: Boolean = true): String {

@@ -955,8 +955,8 @@ internal suspend fun AndroidHaydnBetaController.pollConversationMessages(meta: C
             is EventKind.LargeFileGot -> largeFileNews += { onLargeFileGot(convo.id, k) }
             is EventKind.LargeFilePass -> largeFileNews += { onLargeFilePass(convo.id, k, decoded.createdAtMs) }
             is EventKind.LargeFileLater -> largeFileNews += { onLargeFileLater(convo.id, k) }
-            is EventKind.FileLost -> largeFileNews += { keepOutcome(withLostFile(convo.id, k), savedLater = true) }
-            is EventKind.FileAgain -> largeFileNews += { keepOutcome(withNewCopy(convo.id, sender = null, k), savedLater = true) }
+            is EventKind.FileLost -> largeFileNews += { keepOutcome(withLostFile(convo.id, k), savedLater = false) }
+            is EventKind.FileAgain -> largeFileNews += { keepOutcome(withNewCopy(convo.id, sender = null, k), savedLater = false) }
             is EventKind.Text -> {
                 val quoted = mutableMsgs.quoted(k.replyToHex) ?: bundle.quotedMessage(convo.id, k.replyToHex, hydratedOlderMessages, nowMs)
                 mutableMsgs.add(

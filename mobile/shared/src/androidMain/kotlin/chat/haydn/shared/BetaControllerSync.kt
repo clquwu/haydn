@@ -498,10 +498,24 @@ private fun AndroidHaydnBetaController.beginSyncWithoutServers(): SyncRound? {
 
 /** Also when the account was deleted: its chats are closed then, and there is nothing more to check. */
 private suspend fun AndroidHaydnBetaController.isUpToDate(peer: String, quiet: Boolean, issues: MutableList<String>): Boolean {
-    if (isDeletedContact(peer)) return true
-    val checked = runCatching { checkListOf(peer, quiet) }.isSuccess || isDeletedContact(peer)
-    if (!checked) issues += "checking your contacts’ accounts for changes"
-    return checked
+    if (isDeletedContact(peer)) {
+        unprovenDeletionPauses.end(peer)
+        return true
+    }
+    val now = System.currentTimeMillis()
+    if (!unprovenDeletionPauses.isOver(peer, now)) return false
+    val result = runCatching { checkListOf(peer, quiet) }
+    if (result.isSuccess || isDeletedContact(peer)) {
+        unprovenDeletionPauses.end(peer)
+        return true
+    }
+    if (result.exceptionOrNull() is UnprovenAccountDeletionException) {
+        // Keep the chat open and messages waiting, without reporting "Sync incomplete" or forcing full syncs every round.
+        unprovenDeletionPauses.failed(peer, now, offline = !state.value.relayConnected)
+        return false
+    }
+    issues += "checking your contacts’ accounts for changes"
+    return false
 }
 
 /** Something this phone started and has to finish. What is about usernames is up to [OwnClock]. */

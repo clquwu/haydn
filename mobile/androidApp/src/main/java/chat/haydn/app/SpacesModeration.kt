@@ -29,6 +29,7 @@ internal fun SpaceMembers(
     }
     val page = result?.getOrNull()
     if (result?.isFailure == true) SheetHint("Could not load members.") else if (page == null) SheetHint("Loading members…")
+    else if (cursor == 0 && roster.refreshFailed) SheetHint("Couldn’t refresh the member list.")
     val access = roster.access
     page?.members?.forEach { member ->
         val id = member.accountIdHex

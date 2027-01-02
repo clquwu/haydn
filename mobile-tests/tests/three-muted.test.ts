@@ -10,7 +10,10 @@ const MUTE = 'Mute microphone', UNMUTE = 'Unmute microphone', SOUND = 25;
 const press = (phone: Phone, label: string) => phone.screen.getByLabel(label).tap();
 
 test.afterAll(({ phones: { alice, bob }, carol }) => {
-  for (const phone of [alice, bob, carol]) adb(phone, 'shell', 'run-as chat.haydn.app rm -f files/sound-always');
+  for (const phone of [alice, bob, carol]) {
+    adb(phone, 'shell', 'run-as chat.haydn.app rm -f files/sound-always');
+    adb(phone, 'shell', 'run-as chat.haydn.app touch files/records-soon');
+  }
 });
 
 test('muting in a group call, while others join and leave', async ({ phones: { alice, bob }, carol }) => {

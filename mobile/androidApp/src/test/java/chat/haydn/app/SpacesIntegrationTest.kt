@@ -495,6 +495,26 @@ class SpacesIntegrationTest {
         assertFalse(member.canRemove(member) || owner.canRemove(owner))
         assertFalse(space.canModerateStageTarget("mod", moderator, "x", isAdmin = boss.admin))
     }
+
+    @Test
+    fun rosterKeepsKnownPageOnFailedReloadAndSetsRefreshFailed() = runBlocking {
+        val alice = SpaceMemberInfo("alice", "Alice", listOf("member"))
+        val bob = SpaceMemberInfo("bob", "Bob", listOf("member"))
+        val page1 = pageFor(alice, bob)
+        val roster = SpaceRoster("alice", known = SpaceAccess(DEFAULT_MEMBER_PERMS), knownPage = page1)
+        assertEquals(page1, roster.firstPage?.getOrNull())
+        assertFalse(roster.refreshFailed)
+        var calls = 0
+        roster.load(manifest, "alice", retryMs = 1) {
+            calls++
+            if (calls == 1) Result.failure(java.io.IOException("down"))
+            else Result.success(pageFor(alice))
+        }
+        assertEquals(2, calls)
+        assertTrue(roster.pageFresh)
+        assertFalse(roster.refreshFailed)
+        assertEquals(emptyList(), roster.firstPage?.getOrNull()?.members)
+    }
 }
 
 /** What a hub answers to [me]. */

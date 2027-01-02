@@ -220,11 +220,17 @@ internal fun PersistedBetaBundle.withListOf(contact: String, before: Set<String>
     return if (stopped.isEmpty() || !wentNow && contact in archivedMembers()) this else withoutLostPhone(contact, kept)
 }
 
+/** Thrown when a server claims an account was deleted without a signed note (or second server agreeing). */
+internal class UnprovenAccountDeletionException : IOException("Account deletion not yet proven")
+
 private suspend fun AndroidHaydnBetaController.refreshPeerStatementsStrict(peerAccount: String, fetched: PeerStatements) {
     val cachedJson = fetched.cachedJson
     // Nothing else changes them in between.
     check(bundle.peerStatementsJson[peerAccount] == cachedJson) { "The account changed meanwhile" }
-    if (fetched.isDeleted && noteDeletedContact(peerAccount)) throw IOException("The account was deleted")
+    if (fetched.isDeleted) {
+        if (noteDeletedContact(peerAccount)) throw IOException("The account was deleted")
+        throw UnprovenAccountDeletionException()
+    }
     val newer = fetched.newer.getOrThrow()
     val before = cachedJson?.let { verifyStatementJsonAndMeta(peerAccount, it, previousJson = null) }
     val prevDevices = before?.devicePubKeys ?: emptySet()

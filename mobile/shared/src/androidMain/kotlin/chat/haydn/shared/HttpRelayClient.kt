@@ -799,6 +799,7 @@ class HttpRelayClient(
                 val (code, body) = answer.getOrThrow()
                 when (code) {
                     200 -> {
+                        deletedThere -= "$base|$accountIdHex"
                         val txt = body.toString(Charsets.UTF_8)
                         val obj = JSONObject(requireShallowJson(txt))
                         val rev = obj.getLong("revision")
@@ -966,6 +967,7 @@ class HttpRelayClient(
                         if (code == 409) waitingForRecord += "$base|$accountIdHex" else waitingForRecord -= "$base|$accountIdHex"
                         when (code) {
                             200 -> {
+                                deletedThere -= "$base|$accountIdHex"
                                 val txt = body.toString(Charsets.UTF_8)
                                 val rev = JSONObject(requireShallowJson(txt)).getLong("revision")
                                 val digest = verifier(accountIdHex, txt)
@@ -1068,6 +1070,7 @@ class HttpRelayClient(
                             throw if (code == 503) SubsystemUnavailableException(503)
                             else IOException("Statement list failed (HTTP $code)")
                         }
+                        deletedThere -= "$base|$accountIdHex"
                         val arr = JSONArray(requireShallowJson(body.toString(Charsets.UTF_8)))
                         if (arr.length() == 0) {
                             exhausted = true

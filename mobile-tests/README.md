@@ -71,6 +71,10 @@ The keys for this are made on your computer by [scripts/https/keys.sh](scripts/h
 
 A debug build looks for some files in its own folder, so that a test doesn't have to wait for hours. `two-phones.sh` puts `records-soon` on every phone: what usually happens at a random time in the next hours then happens at once. A test that is about these waits takes the file away.
 
+- `files/sound-always`: disables WebRTC DTX (`usedtx=0`) so mute tests can tell unmuted audio from silence even on `-no-audio` emulators.
+- `files/saves-due`: forces periodic backup/record saves to become due immediately (used by `9-short-uses` / restore tests).
+- `files/address-servers`: overrides the relay URLs for address-list / server-list tests without changing saved account data.
+
 ## Tests that need more than this
 
 They are skipped, or their set doesn't start, until you give them what they need.
