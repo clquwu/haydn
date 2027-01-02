@@ -765,6 +765,29 @@ data class BetaSpace(
     internal fun forgettingSentAway(eventId: String): BetaSpace =
         if (eventId !in sentAwayHashes) this else copy(sentAwayHashes = sentAwayHashes - eventId)
 
+    /** Persists that [fromHub] delivered messages from [usedSinceMs] onto [main], lowering every other backup's push cursor so no late-arriving posts are skipped across rounds. */
+    internal fun notingCollectedFrom(main: String, fromHub: String, usedSinceMs: Long): BetaSpace {
+        var changed = false
+        val updated = copyCursors.toMutableMap()
+        for (other in hubs) {
+            if (other == main || other == fromHub) continue
+            val key = "$main|$other"
+            val cur = updated[key] ?: continue
+            val next = if (cur.done) {
+                val lowered = minOf(cur.startedAtMs, (usedSinceMs + SpaceCopy.OVERLAP_MS).coerceAtLeast(0L))
+                if (lowered != cur.startedAtMs) cur.copy(startedAtMs = lowered) else cur
+            } else {
+                val lowered = minOf(cur.recopySinceMs, usedSinceMs)
+                if (lowered != cur.recopySinceMs) cur.copy(recopySinceMs = lowered) else cur
+            }
+            if (next != cur) {
+                updated[key] = next
+                changed = true
+            }
+        }
+        return if (changed) copy(copyCursors = updated) else this
+    }
+
     /** How much its messages take, by channel. Most Spaces stay as they are when a message arrives. */
     internal val roomByChannel: Map<String, Long> by lazy(LazyThreadSafetyMode.PUBLICATION) {
         messagesByChannel.mapValues { (_, list) -> list.sumOf { it.room } }

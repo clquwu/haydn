@@ -914,36 +914,81 @@ class SpaceCopiesTest {
 
     @Test
     fun threeHubsPushPicksUpLateArrivingOutagePostsFromOtherBackup() = runBlocking {
-        val base = SpaceCopy.OVERLAP_MS * 10
-        val (main, backupA, backupB) = Triple(Hub("m1" to base + 10L), Hub("m1" to base + 10L), Hub("m1" to base + 10L))
-        // oldB was created well before backupA's done cursor (base + OVERLAP_MS * 2) so incremental alone would skip it.
-        backupB.messages["oldB"] = base + 50L
+        val hour = SpaceCopy.OVERLAP_MS
+        val now = System.currentTimeMillis()
+        val copiedAt = now - 7 * hour
+        val since = copiedAt - hour // == now - 8h
+        val t1 = now - 2 * hour
+        val oldTime = now - 6 * hour // older than t1 - OVERLAP_MS (now - 3h), so incremental alone would miss it.
+
+        val (main, backupA, backupB) = Triple(Hub("m1" to now - 5 * hour), Hub("m1" to now - 5 * hour), Hub("m1" to now - 5 * hour))
+        backupB.messages["oldB"] = oldTime
         val client = client(main, backupA, backupB)
-        val s = BetaSpace(space.copy(activeHubs = listOf(main.url, backupA.url, backupB.url)), hubsCopiedAtMs = base + 1L, hubsCopiedByOwner = true, me = "me")
-        val saved = ConcurrentHashMap<String, CopyCursor>()
-        val later = base + SpaceCopy.OVERLAP_MS * 2
-        saved["${main.url}|${backupA.url}"] = CopyCursor(
-            sinceMs = 1L,
-            startedAtMs = later,
-            page = "",
-            readable = true,
-            tookAll = true,
-            totalBytes = 10L,
-            done = true,
-            sameSettings = true,
-            resumeSinceMs = 1L,
+        var s = BetaSpace(
+            space.copy(activeHubs = listOf(main.url, backupA.url, backupB.url)),
+            hubsCopiedAtMs = copiedAt,
+            hubsCopiedByOwner = true,
+            me = "me",
+            copyCursors = mapOf(
+                "${main.url}|${backupA.url}" to CopyCursor(
+                    sinceMs = since,
+                    startedAtMs = t1,
+                    page = "",
+                    readable = true,
+                    tookAll = true,
+                    totalBytes = 10L,
+                    done = true,
+                    sameSettings = true,
+                    resumeSinceMs = since,
+                ),
+            ),
         )
+        val saved = ConcurrentHashMap(s.copyCursors)
+
+        // Round 2: backupB delivers oldB to main while backupA is offline (main->A does not run in this round).
+        // onCollected must persist the lowered main|A cursor BEFORE backupB saves its done cursor.
+        val bRes = client.copy(
+            backupB.url, main.url, "s", since, noNewRights = true,
+            budget = CopyBudget(),
+            cursor = saved["${backupB.url}|${main.url}"],
+            onCursor = { c ->
+                val k = "${backupB.url}|${main.url}"
+                if (c == null) saved.remove(k) else saved[k] = c
+                s = s.copy(copyCursors = saved.toMap())
+            },
+            keepDone = true,
+            byOwner = true,
+            onDelivered = { usedSinceMs ->
+                s = s.notingCollectedFrom(main.url, backupB.url, usedSinceMs)
+                for ((k, v) in s.copyCursors) saved[k] = v
+            },
+        ) { true }
+        assertFalse(bRes.paused)
+        assertTrue("oldB" in main.messages.keys, "backupB should deliver oldB to main")
+        assertTrue(saved["${main.url}|${backupA.url}"]!!.startedAtMs <= since + hour, "main|A startedAtMs must be lowered on disk")
+
+        // Round 3: backupA returns. backupB's done cursor only queries recent messages, yet backupA still sweeps oldB from main.
+        backupA.messages.remove("oldB")
         client.copyBetween(
             space = s,
             main = main.url,
             getCursor = { from, to -> saved["$from|$to"] },
-            saveCursor = { from, to, c -> if (c == null) saved.remove("$from|$to") else saved["$from|$to"] = c },
+            saveCursor = { from, to, c ->
+                val k = "$from|$to"
+                if (c == null) saved.remove(k) else saved[k] = c
+                s = s.copy(copyCursors = saved.toMap())
+            },
+            onCollected = { fromHub, usedSinceMs ->
+                s = s.notingCollectedFrom(main.url, fromHub, usedSinceMs)
+                for ((k, v) in s.copyCursors) saved[k] = v
+            },
             beforeFilling = {},
         )
-        assertTrue("oldB" in main.messages.keys, "backupB should deliver oldB to main")
-        assertTrue("oldB" in backupA.messages.keys, "backupA push must sweep back to include late oldB from backupB")
+        assertTrue("oldB" in backupA.messages.keys, "backupA push must sweep back across rounds to include late oldB")
+    }
 
-        // Paused-push case: backupA is mid-page when another backup delivered an older message.
+    @Test
+    fun recopyBranchClearsCursorWhenResumedPushWasIncomplete() = runBlocking {
         val (fromP, toP) = Hub("p1" to 10L, "p2" to 20L, "p3" to 30L) to Hub()
         fromP.inParts = true
         val clientP = client(fromP, toP)
@@ -956,6 +1001,9 @@ class SpaceCopiesTest {
             keepDone = true,
         ) { true }
         assertTrue(first.paused)
+
+        // When resumed push is incomplete (tookAll = false for owner), recopy branch must clear cursor rather than marking done.
+        toP.refusesUnsigned = true
         val second = clientP.copy(
             fromP.url, toP.url, "s", 0L,
             budget = CopyBudget(maxPages = 5),
@@ -963,9 +1011,10 @@ class SpaceCopiesTest {
             onCursor = { pausedCursor = it },
             keepDone = true,
             needSinceMs = 10L,
+            byOwner = true,
         ) { true }
-        assertTrue(second.paused, "must schedule a recopy sweep when needSinceMs < startedAtMs")
-        assertTrue(pausedCursor?.done == true)
+        assertTrue(second.paused)
+        assertEquals(null, pausedCursor)
     }
 
     @Test

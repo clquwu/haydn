@@ -544,6 +544,17 @@ internal suspend fun AndroidHaydnBetaController.copyBetweenHubs(space: BetaSpace
             }
         },
         onStarted = { started -> if (started > 0L && started < earliestStartedAtMs) earliestStartedAtMs = started },
+        onCollected = { fromHub, usedSinceMs ->
+            serializedTx {
+                changeSpaceLocked(space.id) { current ->
+                    current.notingCollectedFrom(main, fromHub, usedSinceMs).also { updated ->
+                        for ((k, v) in updated.copyCursors) {
+                            if (k.startsWith("$main|")) cursors[k] = v
+                        }
+                    }
+                }
+            }
+        },
     ) {
         serializedTx { changeSpaceLocked(space.id) { it.withNothingCopied() } }
     }
@@ -570,6 +581,7 @@ internal suspend fun HttpSpaceClient.copyBetween(
     getCursor: (from: String, to: String) -> CopyCursor? = { _, _ -> null },
     saveCursor: suspend (from: String, to: String, CopyCursor?) -> Unit = { _, _, _ -> },
     onStarted: (Long) -> Unit = {},
+    onCollected: suspend (fromHub: String, usedSinceMs: Long) -> Unit = { _, _ -> },
     beforeFilling: suspend () -> Unit,
 ): Int {
     val client = this
@@ -598,6 +610,7 @@ internal suspend fun HttpSpaceClient.copyBetween(
                 onCursor = { saveCursor(hub, main, it) },
                 keepDone = true,
                 byOwner = byOwner,
+                onDelivered = { onCollected(hub, it) },
             ) { trusted.sameOwnerAndAdmins(it) }
             if (copied.deliveredMessages > 0) collectedFrom[hub] = copied.usedSinceMs
             onStarted(copied.startedAtMs)
@@ -699,13 +712,21 @@ internal suspend fun HttpSpaceClient.copy(
     keepDone: Boolean = false,
     needSinceMs: Long = Long.MAX_VALUE,
     byOwner: Boolean = true,
+    onDelivered: suspend (usedSinceMs: Long) -> Unit = {},
     nowMs: () -> Long = System::currentTimeMillis,
     trusted: (SpaceManifestInfo) -> Boolean,
 ): CopiedSpace {
     // If the destination no longer lists this Space (wiped/reinstalled), ignore any saved cursor so it gets a full copy.
+    // If the listing check itself fails, keep the cursor and fail this run rather than risking a partial resume.
     val effectiveCursor = if (cursor != null) {
-        val destHasSpace = quietly { listSpaces(listOf(to)).second.any { it.spaceId == spaceId } }
-        if (destHasSpace == false) {
+        val destHasSpace = try {
+            listSpaces(listOf(to)).second.any { it.spaceId == spaceId }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            throw IOException("Could not check destination Space list", e)
+        }
+        if (!destHasSpace) {
             onCursor(null)
             null
         } else cursor
@@ -740,6 +761,13 @@ internal suspend fun HttpSpaceClient.copy(
     var tookAll = if (resuming) effectiveCursor!!.tookAll else true
     var totalBytes = if (resuming) effectiveCursor!!.totalBytes else 0L
     var deliveredMessages = 0
+    var deliveredNotified = false
+    suspend fun notifyDeliveredOnce() {
+        if (!deliveredNotified && deliveredMessages > 0) {
+            deliveredNotified = true
+            onDelivered(querySinceMs)
+        }
+    }
     try {
         if (resuming) {
             // Sync settings/members/icon up front so bans reach backups immediately; tolerate 404 on restored hubs that reject since > 0.
@@ -777,6 +805,7 @@ internal suspend fun HttpSpaceClient.copy(
             if (page.length > MAX_COPY_PAGE_TOKEN_LEN) throw IOException("Invalid page token")
             if (page.isNotEmpty()) {
                 if (!pages.add(page)) throw IOException("The hub goes round in circles")
+                notifyDeliveredOnce()
                 onCursor(
                     CopyCursor(
                         sinceMs = sinceMs,
@@ -793,22 +822,27 @@ internal suspend fun HttpSpaceClient.copy(
                 )
             }
         } while (page.isNotEmpty())
+        notifyDeliveredOnce()
         if (resuming && pendingRecopySinceMs < startedAtMs && pendingRecopySinceMs < Long.MAX_VALUE) {
             // Another backup delivered older messages while this push was paused; sweep from pendingRecopySinceMs next round.
-            onCursor(
-                CopyCursor(
-                    sinceMs = sinceMs,
-                    startedAtMs = (pendingRecopySinceMs + SpaceCopy.OVERLAP_MS).coerceAtLeast(0L),
-                    page = "",
-                    readable = true,
-                    tookAll = true,
-                    totalBytes = totalBytes,
-                    done = true,
-                    sameSettings = true,
-                    resumeSinceMs = sinceMs,
-                    recopySinceMs = Long.MAX_VALUE,
-                ),
-            )
+            if (same && readable && (tookAll || !byOwner)) {
+                onCursor(
+                    CopyCursor(
+                        sinceMs = sinceMs,
+                        startedAtMs = (pendingRecopySinceMs + SpaceCopy.OVERLAP_MS).coerceAtLeast(0L),
+                        page = "",
+                        readable = true,
+                        tookAll = tookAll,
+                        totalBytes = totalBytes,
+                        done = true,
+                        sameSettings = true,
+                        resumeSinceMs = sinceMs,
+                        recopySinceMs = Long.MAX_VALUE,
+                    ),
+                )
+            } else {
+                onCursor(null)
+            }
             return CopiedSpace(same, readable, tookAll = false, paused = true, startedAtMs = startedAtMs, usedSinceMs = querySinceMs, deliveredMessages = deliveredMessages)
         }
         if (keepDone && same && readable && (tookAll || !byOwner)) {
@@ -831,6 +865,7 @@ internal suspend fun HttpSpaceClient.copy(
         }
         return CopiedSpace(same, readable, tookAll, paused = false, startedAtMs = startedAtMs, usedSinceMs = querySinceMs, deliveredMessages = deliveredMessages)
     } catch (_: CopyBudgetReachedException) {
+        notifyDeliveredOnce()
         return CopiedSpace(same, readable, tookAll = false, paused = true, startedAtMs = startedAtMs, usedSinceMs = querySinceMs, deliveredMessages = deliveredMessages)
     } catch (e: SpaceHttpStatusException) {
         if (e.statusCode in setOf(400, 403, 404)) onCursor(null)
